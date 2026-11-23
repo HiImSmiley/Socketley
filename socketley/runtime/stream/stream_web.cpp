@@ -13,6 +13,7 @@
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/http/http_framing.h"
+#include "../../shared/http/ws_protocol.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/http/request_head.h"
@@ -151,7 +152,105 @@ size_t web_front::size() const { return m_http.size(); }
 
 std::shared_ptr<socketley::http::server_conn> web_front::make_conn() { return std::make_shared<wconn>(); }
 
-bool web_front::keeps_open(const socketley::http::server_conn& c) const { return static_cast<const wconn&>(c).sse; }
+bool web_front::keeps_open(const socketley::http::server_conn& c) const
+{
+    const auto& w = static_cast<const wconn&>(c);
+    return w.sse || (w.nats_ws && w.keep_alive);
+}
+
+void web_front::closing(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<wconn>(sc);
+    if (!c->nats_ws)
+        return;
+    c->nats_ws = false;
+    for (auto it = m_nats_ws.begin(); it != m_nats_ws.end(); ++it)
+        if (it->second.lock() == c)
+        {
+            m_run.nats_ws_in(3, it->first, {}, nullptr);
+            m_nats_ws.erase(it);
+            break;
+        }
+}
+
+void web_front::open_nats(const std::shared_ptr<wconn>& c, const web_request& rq)
+{
+    std::string up = rq.header("upgrade");
+    std::transform(up.begin(), up.end(), up.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    const std::string key = rq.header("sec-websocket-key");
+    if (up != "websocket" || key.empty())
+        return respond(c, 426, R"({"error_code":426,"message":"/~nats is NATS over a WebSocket"})", "application/json",
+                       "Upgrade: websocket\r\n");
+    if (!m_run.m_owner.get_nats_port())
+        return respond(c, 404, R"x({"error_code":404,"message":"the stream serves no NATS (--nats)"})x");
+    const uint64_t id = m_next_ws++;
+    m_nats_ws[id] = c;
+    c->nats_ws = true;
+    c->keep_alive = true;
+    std::string o;
+    ::ws_handshake_response_into(o, key);
+    c->out += o;
+    m_http.flush(c);
+    m_run.nats_ws_in(1, id, {}, &c->acl_peer);
+}
+
+void web_front::nats_read(const std::shared_ptr<wconn>& c)
+{
+    uint64_t id = 0;
+    for (const auto& [i, w] : m_nats_ws)
+        if (w.lock() == c)
+            id = i;
+    std::string buf(std::string_view(c->in));
+    size_t used = 0;
+    std::string bytes;
+    while (used < buf.size())
+    {
+        ::ws_frame_view f{};
+        const auto r = ::ws_parse_frame_inplace(buf.data() + used, buf.size() - used, f);
+        if (r == ::ws_parse::incomplete)
+            break;
+        if (r == ::ws_parse::invalid || !f.masked)
+        {
+            c->keep_alive = false;
+            used = buf.size();
+            break;
+        }
+        used += f.consumed;
+        if (f.opcode == ::WS_OP_CLOSE)
+        {
+            ::ws_frame_close_into(c->out);
+            c->keep_alive = false;
+            used = buf.size();
+            break;
+        }
+        if (f.opcode == ::WS_OP_PING)
+            ::ws_frame_pong_into(c->out, std::string_view(f.payload_ptr, f.payload_len));
+        else if (f.opcode <= ::WS_OP_BINARY)
+            bytes.append(f.payload_ptr, f.payload_len);
+    }
+    c->in.consume(used);
+    if (!bytes.empty() && id)
+        m_run.nats_ws_in(2, id, bytes, nullptr);
+    m_http.flush(c);
+}
+
+void web_front::nats_out(uint64_t id, std::string_view bytes, bool close)
+{
+    auto it = m_nats_ws.find(id);
+    auto c = it == m_nats_ws.end() ? nullptr : it->second.lock();
+    if (!c || c->dead)
+        return;
+    if (!bytes.empty())
+        ::ws_frame_binary_into(c->out, bytes);
+    if (close)
+    {
+        ::ws_frame_close_into(c->out);
+        c->keep_alive = false;
+        c->nats_ws = false;
+        m_nats_ws.erase(it);
+    }
+    m_http.flush(c);
+}
 
 bool web_front::written(const std::shared_ptr<socketley::http::server_conn>& sc)
 {
@@ -165,8 +264,12 @@ bool web_front::written(const std::shared_ptr<socketley::http::server_conn>& sc)
 void web_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 {
     auto c = std::static_pointer_cast<wconn>(sc);
+    if (c->nats_ws)
+        return nats_read(c);
     while (socketley::http::conn_server::takes_more(*c))
     {
+        if (c->nats_ws)
+            return nats_read(c);
         socketley::http::request_view v;
         int status = 400;
         web_request rq;
@@ -230,6 +333,9 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
         respond(c, 204, {}, {}, socketley::http::cors::preflight("GET, POST, DELETE", "Authorization, Content-Type, Last-Event-ID"));
         return;
     }
+    // NATS over a WebSocket signs in by its CONNECT, as on --nats.
+    if (rq.path == "/~nats" && rq.method == "GET")
+        return open_nats(c, rq);
     // A webhook is let in by its signature, and nothing else of it signs in.
     if (rq.path.starts_with("/~in/"))
     {

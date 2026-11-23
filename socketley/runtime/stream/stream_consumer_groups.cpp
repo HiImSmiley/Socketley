@@ -187,11 +187,15 @@ bool group_coordinator::memberless(const group& g)
 {
     if (g.kind == group_kind::consumer)
         return !g.cg || g.cg->members.empty();
+    if (g.kind == group_kind::streams)
+        return !g.sg || g.sg->members.empty();
     return g.members.empty() && g.waiting_join.empty() && g.state == group_state::empty;
 }
 
 bool group_coordinator::subscribed_to(const group& g, std::string_view topic)
 {
+    if (g.kind == group_kind::streams)
+        return g.sg && !g.sg->members.empty();
     if (g.kind != group_kind::consumer)
         return g.state != group_state::empty;
     if (g.cg)
@@ -967,6 +971,13 @@ void group_coordinator::consumer_tick(group& g, int64_t now_ms)
 int16_t group_coordinator::may_fetch(std::string_view group_id, std::string_view member_id, int32_t epoch) const
 {
     const group* g = find(group_id);
+    if (g && g->kind == group_kind::streams && g->sg)
+    {
+        auto st = g->sg->members.find(std::string(member_id));
+        if (st == g->sg->members.end())
+            return err::unknown_member_id;
+        return epoch == st->second.epoch || epoch == st->second.previous_epoch ? err::none : err::stale_member_epoch;
+    }
     if (!g || g->kind != group_kind::consumer || !g->cg)
         return err::none;
     auto it = g->cg->members.find(std::string(member_id));

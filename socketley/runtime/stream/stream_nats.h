@@ -9,6 +9,7 @@
 // on the node that leads it.
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -42,6 +43,9 @@ struct nconn : socketley::http::server_conn
     int64_t last_ping_ms{0}, pings_out{0};
     // Told an error it does not outlive (-ERR with close): let go once that line is written.
     bool closing{false};
+    // A client over --web's WebSocket (P4): no socket here, what it is sent handed to the shard holding its
+    // connection, and its INFO without TLS, which the web port's entrance gives.
+    std::function<void(nconn&)> bridge;
 };
 
 class nats_front : public socketley::http::conn_hooks
@@ -57,6 +61,10 @@ public:
     void tick(int64_t now_ms);
     // Records came to a partition led here: the JetStream consumers of its stream deliver on.
     void appended(const partition& p);
+    // NATS over --web's WebSocket: a client held by `shard`'s web port, by its id there; its bytes in, and its end.
+    void bridge_open(uint32_t shard, uint64_t id, const sockaddr_storage& peer);
+    void bridge_in(uint32_t shard, uint64_t id, std::string_view bytes);
+    void bridge_closed(uint32_t shard, uint64_t id);
 
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
@@ -91,6 +99,9 @@ private:
     void ok(const std::shared_ptr<nconn>& c);
     std::string info(const nconn& c) const;
     bool allowed(const nconn& c, bool write, std::string_view subject) const;
+    // What `c` was answered sent: on its socket, or to the web port holding a WebSocket client.
+    void flush_conn(const std::shared_ptr<nconn>& c);
+    std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<nconn>> m_bridged;
 
     // JetStream.
     void js_api(const std::shared_ptr<nconn>& c, const std::string& subject, const std::string& reply,
@@ -109,6 +120,18 @@ private:
     bool read_at(js_stream& s, uint64_t seq, std::string& subject, std::string& hdr, std::string& data, int64_t& ts,
                  uint64_t& got_seq);
     void enforce_limits(js_stream& s);
+    // KV and the object store (P4): each subject's sequences, kept for a stream that limits messages a subject,
+    // rolls up, or is read directly; a sequence let go of as a MSG.DELETE does it.
+    void build_index(js_stream& s);
+    uint64_t last_of(const js_stream& s, const std::string& subject) const;
+    void forget_seq(js_stream& s, uint64_t seq);
+    void save_deleted(js_stream& s);
+    void direct_get(const std::shared_ptr<nconn>& c, const std::string& subject, const std::string& reply,
+                    std::string_view body);
+    // The message a MSG.GET or DIRECT.GET asks for: by sequence, the newest of a subject, or the next of a subject
+    // from a sequence on.
+    bool find_msg(js_stream& s, uint64_t seq, const std::string& last_by_subj, const std::string& next_by_subj,
+                  std::string& subject, std::string& hdr, std::string& data, int64_t& ts, uint64_t& got);
     std::string stream_info(const js_stream& s) const;
     std::string consumer_info(const js_stream& s, const js_consumer& k) const;
 

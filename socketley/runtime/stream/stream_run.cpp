@@ -377,6 +377,16 @@ bool stream_run::start(std::string& why)
             return false;
         }
     }
+    // AMQP 0-9-1 on shard 0, which leads the queues' topics.
+    if (const uint16_t amqp = m_owner.get_amqp_port(); amqp && m_shard == 0)
+    {
+        m_amqp = std::make_unique<amqp_front>(*this);
+        if (!m_amqp->start(amqp, why))
+        {
+            why = "--amqp " + std::to_string(amqp) + ": " + why;
+            return false;
+        }
+    }
     m_boot.start_accepting();
     arm_tick();
     return true;
@@ -497,6 +507,8 @@ void stream_run::stop()
         m_web->stop();
     if (m_nats)
         m_nats->stop();
+    if (m_amqp)
+        m_amqp->stop();
     if (m_notify)
         m_notify->stop();
     // Answers still waiting for a sync are let go: their connections close with the run.
@@ -551,7 +563,8 @@ bool stream_run::drained()
 
 size_t stream_run::conn_count() const
 {
-    return m_boot.size() + (m_own ? m_own->size() : 0) + (m_web ? m_web->size() : 0) + (m_nats ? m_nats->size() : 0);
+    return m_boot.size() + (m_own ? m_own->size() : 0) + (m_web ? m_web->size() : 0) + (m_nats ? m_nats->size() : 0) +
+           (m_amqp ? m_amqp->size() : 0);
 }
 
 void stream_run::on_cqe(struct io_uring_cqe* cqe)
@@ -575,8 +588,10 @@ void stream_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     if (m_web && m_web->on_cqe(req, cqe))
         return;
-    if (m_nats)
-        m_nats->on_cqe(req, cqe);
+    if (m_nats && m_nats->on_cqe(req, cqe))
+        return;
+    if (m_amqp)
+        m_amqp->on_cqe(req, cqe);
 }
 
 void stream_run::on_loop_turn()
@@ -586,6 +601,8 @@ void stream_run::on_loop_turn()
         m_own->on_loop_turn();
     if (m_nats)
         m_nats->on_loop_turn();
+    if (m_amqp)
+        m_amqp->on_loop_turn();
     if (m_web)
         m_web->on_loop_turn();
     // Answers made ready during the turn, sent now that nothing they answer is still on the stack.
@@ -655,6 +672,8 @@ void stream_run::tick()
         m_web->tick(now);
     if (m_nats)
         m_nats->tick(now);
+    if (m_amqp)
+        m_amqp->tick(now);
     pump_routes(now);
     pump_transforms(now);
     if (m_cluster)
@@ -667,6 +686,7 @@ void stream_run::tick()
     node_tick(now);
     txn_tick(now);
     share_tick(now);
+    streams_tick(now);
     watch_tier(now);
     pump_dir_moves(now);
     scrub_tick(now);
@@ -693,6 +713,14 @@ void stream_run::tick()
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
+        // Expired delegation tokens leave the file once a minute; the connections they signed in end with them.
+        if (m_shard == 0 && !m_tokens.empty() && now - m_last_token_sweep_ms >= 60000)
+        {
+            m_last_token_sweep_ms = now;
+            token_store next = m_tokens;
+            if (std::string why; next.sweep(wall::now_ms()) && !save_tokens(next, why))
+                LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": meta/tokens: " + why).c_str());
+        }
         flush_audit();
         std::erase_if(m_conn_rate, [&](const auto& kv) { return kv.second.first != now / 1000; });
         std::erase_if(m_pid_rate, [&](const auto& kv) { return now - kv.second.first >= 60000; });
@@ -731,7 +759,9 @@ void stream_run::tick()
             // An account removed, given another password or another standing since it signed in is let go too.
             const bool account_changed =
                 kc.authed && kc.account_from && kc.account_from != from_idp && kc.principal.starts_with("User:") &&
-                account_print(std::string_view(kc.principal).substr(5), kc.account_from) != kc.account_print;
+                (kc.account_from == from_token
+                     ? !m_tokens.by_id(kc.token_id) || m_tokens.by_id(kc.token_id)->expiry_ms <= wall_now
+                     : account_print(std::string_view(kc.principal).substr(5), kc.account_from) != kc.account_print);
             if ((!kc.authed && now - kc.opened_ms > 10000) || (kc.session_ends_ms && wall_now > kc.session_ends_ms) ||
                 (!kc.idp_sub.empty() && m_idp && !m_idp->holds(kc.idp_sub, kc.idp_signed_in_ms, kc.idp_sid, admin)) ||
                 account_changed)
@@ -1590,6 +1620,13 @@ void stream_run::load_meta()
         if (!fresh.load(text, why))
             return false;
         m_scram = std::move(fresh);
+        return true;
+    });
+    reread(m_state_dir + "/meta/tokens", m_tokens_stamp, [&](const std::string& text, std::string& why) {
+        token_store fresh;
+        if (!fresh.load(text, why))
+            return false;
+        m_tokens = std::move(fresh);
         return true;
     });
 }
@@ -3675,6 +3712,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::nodes_remove:
         case verb::nodes_balance:
             return nodes_verb(ticket, payload);
+        case verb::nats_ws:
+            return nats_ws_verb(ticket, payload);
         case verb::mirror_list:
         case verb::mirror_add:
         case verb::mirror_promote:
@@ -4552,6 +4591,11 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             // client has joined takes it.
             if (const int16_t e = m_groups.may_commit(group, -1, ""); e != err::none)
                 return answer("error: group " + group + " has members a Kafka client joined, who commit for it");
+            // A mirror's carried MirrorMaker 2 checkpoint: only where the group has no offset of its own there.
+            if (bool only_if_none = false; r.flag(only_if_none) && only_if_none)
+                if (const auto* g = m_groups.find(group))
+                    if (auto ot = g->offsets.find(topic); ot != g->offsets.end() && ot->second.contains(static_cast<int32_t>(part)))
+                        return answer("kept");
             committed cm;
             cm.offset = static_cast<int64_t>(offset);
             cm.metadata = metadata;
@@ -4921,6 +4965,7 @@ std::string stream_run::stats() const
         st::put(out, "mirror_bytes", m_mirror->bytes);
         st::put(out, "mirror_failures", m_mirror->failures);
         st::put(out, "mirror_offsets_carried", m_mirror->offsets_carried);
+        st::put(out, "mirror_checkpoints_carried", m_mirror->checkpoints_carried);
     }
     if (m_tier)
     {
@@ -4941,6 +4986,18 @@ std::string stream_run::stats() const
     st::put(out, "recovered_torn_bytes", m_c.torn_bytes);
     st::put(out, "connections", conn_count());
     st::put(out, "fetch_sessions", m_sessions.size());
+    if (m_amqp)
+    {
+        st::put(out, "amqp_connections", m_amqp->size());
+        st::put(out, "amqp_channels", m_amqp->channel_count());
+        st::put(out, "amqp_queues", m_amqp->queue_count());
+        st::put(out, "amqp_published", m_amqp->published);
+        st::put(out, "amqp_delivered", m_amqp->delivered);
+        st::put(out, "amqp_acknowledged", m_amqp->acknowledged);
+        st::put(out, "amqp_dead_lettered", m_amqp->dead_lettered);
+        st::put(out, "amqp_returned", m_amqp->returned);
+        st::put(out, "amqp_refused", m_amqp->refused);
+    }
     st::put(out, "fetch_waiting", m_parked.size());
     st::put(out, "disk_free_bytes", m_disk_free);
     st::put(out, "acl_denied", m_acl_denied);

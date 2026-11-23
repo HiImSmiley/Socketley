@@ -44,12 +44,7 @@ uint64_t fnv_of(std::string_view s)
 
 std::string share_key(std::string_view group, std::string_view topic, int32_t p)
 {
-    std::string k(group);
-    k += '\0';
-    k += topic;
-    k += '\0';
-    k += std::to_string(p);
-    return k;
+    return share::state_key(group, topic, p);
 }
 }   // namespace
 
@@ -61,6 +56,9 @@ std::string stream_run::group_config(std::string_view group, std::string_view ke
 
 share::limits stream_run::share_limits(std::string_view group) const
 {
+    if (m_amqp)
+        if (const share::limits* ql = m_amqp->limits_for(group))
+            return *ql;
     share::limits l;
     const auto num = [&](std::string_view key, int64_t dflt) {
         const std::string v = group_config(group, key, "");
@@ -193,10 +191,11 @@ stream_run::share_part* stream_run::share_part_of(const std::string& group, cons
                 return;
             if (value.empty() || !share::load(value, s.st))
             {
-                // share.auto.offset.reset: latest unless the group says earliest.
+                // share.auto.offset.reset: latest unless the group says earliest; a queue holds all it was given.
                 s.st = share::partition_state{};
-                s.st.start = group_config(group, "share.auto.offset.reset", "latest") == "earliest" ? q->log->start()
-                                                                                                    : readable_end(*q);
+                const bool earliest = group_config(group, "share.auto.offset.reset", "latest") == "earliest" ||
+                                      (m_amqp && m_amqp->limits_for(group));
+                s.st.start = earliest ? q->log->start() : readable_end(*q);
                 s.st.seen_end = s.st.start;
             }
             s.loaded = true;

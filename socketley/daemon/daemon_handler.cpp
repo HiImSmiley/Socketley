@@ -4953,7 +4953,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     // Tiered storage: what each partition has in the bucket, and topics made again from the bucket's manifests.
-    if (verb == "tier" && (pa.count == 4 || pa.count == 5) && (pa.args[3] == "status" || pa.args[3] == "restore"))
+    if (verb == "tier" && (pa.count == 4 || pa.count == 5 || pa.count == 6) &&
+        (pa.args[3] == "status" || pa.args[3] == "restore" || pa.args[3] == "replica"))
     {
         if (pa.args[3] == "status" && pa.count == 4)
         {
@@ -4969,10 +4970,20 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             conn->write_buf = out;
             return 0;
         }
-        if (pa.args[3] == "restore")
+        if (pa.args[3] == "restore" && pa.count <= 5)
         {
             auto w = start(sm::verb::tier_restore);
             w.bytes(pa.count == 5 ? pa.args[4] : std::string_view());
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply);
+        }
+        // tier replica <cluster id> [topic]: another cluster's tiered topics in the bucket served read-only here.
+        if (pa.args[3] == "replica" && pa.count >= 5)
+        {
+            auto w = start(sm::verb::tier_restore);
+            w.bytes(pa.count == 6 ? pa.args[5] : std::string_view());
+            w.bytes(pa.args[4]);
             if (!ask(0, w.take(), reply))
                 return 2;
             return told(reply);

@@ -140,6 +140,7 @@ constexpr config_key config_keys[] = {
     { "nats",               "--nats",               key_kind::scalar  },
     { "client_metrics",     "--client-metrics",     key_kind::text    },
     { "scrub",              "--scrub",              key_kind::scalar  },
+    { "amqp",               "--amqp",               key_kind::scalar  },
     { "mpu_expire",         "--mpu-expire",         key_kind::scalar  },
     { "scrub",              "--scrub",              key_kind::scalar  },
     { "compress",           "--compress",           key_kind::scalar  },

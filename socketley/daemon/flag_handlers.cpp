@@ -2964,6 +2964,20 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_nats_port(static_cast<uint16_t>(port));
             return 0;
         }
+        // AMQP 0-9-1 on this port.
+        case fnv1a("--amqp"):
+        {
+            uint32_t port = 0;
+            const auto [p, ec] = std::from_chars(next.data(), next.data() + next.size(), port);
+            if (next.empty() || ec != std::errc() || p != next.data() + next.size() || port == 0 || port > 65535)
+            {
+                flag_out() << "--amqp requires a port such as 5672\n";
+                return 1;
+            }
+            ++i;
+            sm->set_amqp_port(static_cast<uint16_t>(port));
+            return 0;
+        }
         // Mirrors: the sources (<name>=<host:port>, comma-separated) and the file of their credentials.
         case fnv1a("--replicate"):
         {

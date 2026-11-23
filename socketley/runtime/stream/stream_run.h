@@ -36,12 +36,14 @@
 #include "../../shared/http/notifier.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
+#include "stream_tokens.h"
 #include "stream_topics.h"
 #include "stream_txn.h"
 #include "stream_share.h"
 #include "stream_tier.h"
 #include "stream_mirror.h"
 #include "stream_nats.h"
+#include "stream_amqp.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_replica.h"
@@ -222,6 +224,8 @@ struct kconn : socketley::http::server_conn
     std::unique_ptr<socketley::sasl::scram_server> scram;
     // SaslHandshake v0 agreed a mechanism, so the frames that follow are bare SASL tokens until it is done.
     bool bare_sasl{false};
+    // Signed in by a delegation token (P4): its id, while it stands; such a connection makes and renews no token.
+    std::string token_id;
     // The peer is this machine, where PLAIN on a port without TLS gives the password to nobody else.
     bool loopback{false};
     // When the access token it signed in with expires, after which it must sign in again (KIP-368); 0 for never.
@@ -384,6 +388,8 @@ class stream_run : public io_handler, public socketley::http::conn_hooks, public
     friend class tier;
     friend class mirror;
     friend class nats_front;
+    friend class amqp_front;
+    friend class amqp10_session;
 
 public:
     stream_run(stream_instance& owner, event_loop& loop);
@@ -724,6 +730,7 @@ private:
         {"transaction.version", 0, 2, 2},  // KIP-890 part 2: every end raises the epoch, Produce v12 adds
         {"eligible.leader.replicas.version", 0, 1, 1},   // KIP-966's ELR is kept
         {"share.version", 0, 1, 1},        // KIP-932's share groups are served
+        {"streams.version", 0, 1, 1},      // KIP-1071's streams groups are served
     };
     bool feature_range(std::string_view name, int16_t& min, int16_t& max, int16_t& now) const;
     void recover_producer(partition& p, const seglog::batch_view& b);
@@ -1067,6 +1074,13 @@ private:
     uint64_t m_telemetry_pushes{0}, m_telemetry_bytes{0};
     // ─── NATS (P3) ───
     std::unique_ptr<nats_front> m_nats;
+    // NATS over --web's WebSocket (P4): a web port's client to shard 0's NATS front (op 1 open with `peer`, 2 bytes,
+    // 3 closed), and shard 0's answer back to the shard holding it.
+    void nats_ws_in(uint8_t op, uint64_t id, std::string_view bytes, const sockaddr_storage* peer);
+    void nats_ws_out(uint32_t shard, uint64_t id, std::string_view bytes, bool close);
+    void nats_ws_verb(uint64_t ticket, std::string_view payload);
+    // ─── AMQP 0-9-1 (P4) ───
+    std::unique_ptr<amqp_front> m_amqp;
     // ─── mirrors (P3) ───
     std::unique_ptr<mirror> m_mirror;
     void mirror_verb(uint64_t ticket, std::string_view payload);
@@ -1196,7 +1210,7 @@ private:
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.
     void load_users(bool first);
     // Where an account stands, which sign_in keeps and the sweep compares.
-    static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4;
+    static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4, from_token = 5;
     // Signed in as `user`; false when the stream's script's on_auth refused it, the connection then not signed in.
     bool sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
     // socketley.audit (P2): who changed what, and who was refused administering, a record each keyed by the principal,
@@ -1372,6 +1386,25 @@ private:
     mutable std::unordered_map<std::string, bool> m_acl_decisions;
     std::string m_acl_api_stamp;
     scram_store m_scram;
+    // Delegation tokens (P4), kept by shard 0 in meta/tokens and read by every shard; the HMAC key in
+    // meta/token-secret, shard 0's alone.
+    token_store m_tokens;
+    std::string m_tokens_stamp, m_token_secret;
+    int64_t m_last_token_sweep_ms{0};
+    bool save_tokens(const token_store& next, std::string& why);
+    bool create_token(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool renew_token(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r, bool expire);
+    bool describe_tokens(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // Kafka Streams groups (P4, KIP-1071) at their coordinator.
+    bool streams_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool streams_group_describe(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // Members silent past the session leave; groups whose internal topics are still missing ask for them again.
+    void streams_tick(int64_t now_ms);
+    // A group's topology laid against the topics: tasks counted, missing internal topics asked of shard 0, and a
+    // new target when the tasks or members changed.
+    void streams_refresh(const std::string& id, streams::group& g, bool members_changed);
+    std::set<std::string> m_streams_creating;
+    int64_t m_last_streams_tick_ms{0};
     std::string m_scram_stamp;
     std::string m_users_stamp;
     // A hash no password matches, checked for a name nobody has so it costs what a real one does.

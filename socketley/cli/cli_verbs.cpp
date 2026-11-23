@@ -129,7 +129,7 @@ constexpr verb verbs[] = {
     {"stream", "nodes", "stream", shape::name_verb_rest, {}, "nodes [promote|reload|drain <node> [--throttle <bytes/s>]|undrain <node>|remove <node>|balance [--dry-run] [--throttle <bytes/s>]]"},
     {"stream", "move", "stream", shape::name_verb_rest, {}, "move <topic>/<partition> --to <broker>[,<broker>...]"},
     {"stream", "elect", "stream", shape::name_verb_rest, {}, "elect [<topic>[/<partition>]] [--unclean]"},
-    {"stream", "tier", "stream", shape::name_verb_rest, {}, "tier status | restore [<topic>]"},
+    {"stream", "tier", "stream", shape::name_verb_rest, {}, "tier status | restore [<topic>] | replica <cluster id> [<topic>]"},
     {"stream", "mirror", "stream", shape::name_verb_rest, {}, "mirror list | add <topic> --from <source>[:<topic>] | promote <topic>"},
     {"stream", "replay", "stream", shape::name_verb_rest, {},
      "replay <topic> --from <position> [--to <position>] --into <topic>"},

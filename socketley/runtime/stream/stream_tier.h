@@ -92,7 +92,9 @@ public:
     std::string status() const;
     // `tier restore`: the manifests in the bucket for `topic` (empty: every topic), each one's topic id, partitions and
     // range, as lines "<topic> <topic id> <partitions>"; `done` with the lines or an error.
-    void find_manifests(const std::string& topic, std::function<void(bool, std::string)> done);
+    // With `cluster`, only that cluster's manifests (a read replica's origin).
+    void find_manifests(const std::string& topic, std::function<void(bool, std::string)> done,
+                        const std::string& cluster = {});
 
     uint64_t uploaded_bytes{0}, upload_failures{0}, reads{0}, cache_bytes{0};
     uint64_t backlog() const;
@@ -101,6 +103,8 @@ private:
     struct part_state
     {
         std::string topic, topic_id;
+        // A read replica (P4): the cluster whose objects it reads, and none of its own uploaded or let go.
+        std::string cluster;
         int32_t index{0};
         bool leads{false}, loaded{false}, loading{false}, uploading{false};
         tier_manifest m;

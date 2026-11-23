@@ -609,6 +609,18 @@ int16_t group_coordinator::may_commit(std::string_view group_id, int32_t generat
         return !g || memberless(*g) ? err::none : err::unknown_member_id;
     if (!g)
         return err::unknown_member_id;
+    // A Kafka Streams member commits with its member epoch, as a KIP-848 member does.
+    if (g->kind == group_kind::streams)
+    {
+        if (!g->sg)
+            return err::unknown_member_id;
+        auto it = g->sg->members.find(std::string(member_id));
+        if (it == g->sg->members.end())
+            return err::unknown_member_id;
+        if (generation != it->second.epoch && generation != it->second.previous_epoch)
+            return err::stale_member_epoch;
+        return err::none;
+    }
     if (g->kind == group_kind::consumer)
     {
         if (!g->cg)

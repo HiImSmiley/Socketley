@@ -49,6 +49,11 @@ const std::vector<config_key>& topic_config_keys()
         // The cluster id of the site a mirror's records were first written at, carried along a chain of mirrors, so a
         // site never mirrors its own records back (active-active's loop).
         {"mirror.origin", "", config_key::text},
+        // A read replica (P4, Redpanda's read replicas): the cluster id whose tiered objects in the --storage bucket
+        // this topic serves, read-only, its records read from the bucket alone.
+        {"remote.readreplica", "", config_key::text},
+        // The AMQP queue the topic is (P4): <vhost>/<queue>, kept by --amqp.
+        {"amqp", "", config_key::text},
     };
     return keys;
 }

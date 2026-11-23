@@ -110,6 +110,12 @@ constexpr api_range served[] = {
     {68, 0, 1},   // ConsumerGroupHeartbeat (KIP-848)
     {69, 0, 1},   // ConsumerGroupDescribe
     {75, 0, 0},   // DescribeTopicPartitions
+    {88, 0, 1},   // StreamsGroupHeartbeat (KIP-1071)
+    {89, 0, 1},   // StreamsGroupDescribe
+    {38, 1, 3},   // CreateDelegationToken (P4)
+    {39, 1, 2},   // RenewDelegationToken
+    {40, 1, 2},   // ExpireDelegationToken
+    {41, 1, 3},   // DescribeDelegationToken
 };
 
 const api_range* served_range(int16_t key)
@@ -256,7 +262,7 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     switch (c->forwarded ? -1 : api)
     {
         case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 43: case 44: case 45: case 47:
-        case 49: case 51: case 26:
+        case 49: case 51: case 26: case 38: case 39: case 40:
             for (const auto& s : k::api_specs)
                 if (s.key == api)
                     audit(std::string("request.") + s.name, "cluster", true);
@@ -335,6 +341,12 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 66: return list_transactions(c, v, corr, r);
         case 45: return alter_reassignments(c, v, corr, r);
         case 46: return list_reassignments(c, v, corr, r);
+        case 38: return create_token(c, v, corr, r);
+        case 88: return streams_group_heartbeat(c, v, corr, r);
+        case 89: return streams_group_describe(c, v, corr, r);
+        case 39: return renew_token(c, v, corr, r, false);
+        case 40: return renew_token(c, v, corr, r, true);
+        case 41: return describe_tokens(c, v, corr, r);
         default: break;
     }
     if (!c->forwarded)
@@ -1140,6 +1152,13 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 pr.error_message = "the topic is a mirror, read-only until socketley <stream> mirror promote";
                 pr.error_message_null = false;
             }
+            // A read replica serves another cluster's records from the bucket and takes none.
+            else if (tm->configs.contains("remote.readreplica"))
+            {
+                e = err::policy_violation;
+                pr.error_message = "the topic is a read replica of another cluster's tiered topic, read-only";
+                pr.error_message_null = false;
+            }
             else if (!(part = local(tm->name, pq.index)) && m_one_broker)
             {
                 relay[owner_shard(tm->name, pq.index)].emplace_back(ti, pi);
@@ -1911,6 +1930,8 @@ void stream_run::wake_fetches(partition& p)
     wake_consumes(p);
     if (m_nats)
         m_nats->appended(p);
+    if (m_amqp)
+        m_amqp->appended(p);
     for (auto& weak : p.waiting)
         if (auto w = weak.lock(); w && !w->done && !w->queued)
         {
@@ -2971,15 +2992,19 @@ bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t
     for (const auto& [id, g] : m_groups.all())
     {
         const bool consumer = g->kind == group_kind::consumer && g->cg;
-        const std::string_view state = consumer ? consumer_state_name(*g->cg) : group_state_name(g->state);
-        const std::string_view type = consumer ? "consumer" : "classic";
+        const bool streams = g->kind == group_kind::streams && g->sg;
+        const std::string_view state = consumer ? consumer_state_name(*g->cg)
+                                     : streams  ? streams_state_name(*g->sg)
+                                                : group_state_name(g->state);
+        const std::string_view type = consumer ? "consumer" : streams ? "streams" : "classic";
         if (!may(*c, acl_op::describe, acl_resource::group, id))
             continue;
         if (!named(q.states_filter, state) || !named(q.types_filter, type))
             continue;
         auto& lg = resp.groups.emplace_back();
         lg.group_id = g->id;
-        lg.protocol_type = consumer ? std::string_view("consumer") : std::string_view(g->protocol_type);
+        lg.protocol_type = consumer ? std::string_view("consumer") : streams ? std::string_view("streams")
+                                                                             : std::string_view(g->protocol_type);
         lg.group_state = state;
         lg.group_type = type;
     }
@@ -4847,7 +4872,7 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
     k::SaslHandshakeResponse resp;
     // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only over TLS or from this machine.
     // The --users file's accounts and those AlterUserScramCredentials gave.
-    const bool accounts = !m_owner.get_users().empty() || !m_scram.empty();
+    const bool accounts = !m_owner.get_users().empty() || !m_scram.empty() || !m_tokens.empty();
     const bool keys = !m_owner.get_keys().empty();
     // A bearer token is as good as a password for its hour, so it is taken where PLAIN is.
     const bool tokens = m_idp && (c->loopback || c->ssl);
@@ -5067,9 +5092,19 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
             return refuse(err::sasl_authentication_failed, why);
         }
         socketley::sasl::scram_credential cred;
-        const std::string* text = m_users.scram_of(user, c->sasl == 3);
-        if (!text && !m_users.hash_of(user))
-            text = m_scram.of(user, c->sasl == 3);
+        const std::string* text = nullptr;
+        // A delegation token signs in as its id, with the extension tokenauth=true (KIP-48).
+        if (c->scram->extension("tokenauth") == "true")
+        {
+            if (const delegation_token* t = m_tokens.by_id(user); t && t->expiry_ms > socketley::wall::now_ms())
+                text = c->sasl == 3 ? &t->scram512 : &t->scram256;
+        }
+        else
+        {
+            text = m_users.scram_of(user, c->sasl == 3);
+            if (!text && !m_users.hash_of(user))
+                text = m_scram.of(user, c->sasl == 3);
+        }
         // A name nobody has, or one without the field, is given a stand-in, so the answer says nothing of who exists.
         if (!text || !socketley::sasl::scram_parse(*text, cred))
             cred = socketley::sasl::scram_server::stand_in(hash, m_stand_in_secret, user);
@@ -5085,6 +5120,26 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
                                   "mechanism ") + mech);
     }
     const std::string user = c->scram->user();
+    if (c->scram->extension("tokenauth") == "true")
+    {
+        const delegation_token* t = m_tokens.by_id(user);
+        if (!t || t->expiry_ms <= socketley::wall::now_ms())
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, "the delegation token expired");
+        }
+        // The token's owner is who the connection acts as, until the token expires.
+        const auto [type, owner] = principal_parts(t->owner);
+        (void)type;
+        const int64_t ends = t->expiry_ms;
+        if (!sign_in(c, std::string(owner), from_token))
+            return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
+        c->principal = t->owner;
+        c->token_id = user;
+        c->session_ends_ms = ends;
+        answer(c, err::none, std::string(), final_msg);
+        return true;
+    }
     if (!sign_in(c, user, m_users.scram_of(user, c->sasl == 3) || m_users.hash_of(user) ? from_users : from_api))
         return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
     answer(c, err::none, std::string(), final_msg);

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <charconv>
 
+#include <unistd.h>
+
 #include "stream_instance.h"
 #include "stream_run.h"
 #include "kafka/kafka_errors.h"
@@ -12,6 +14,7 @@
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -645,11 +648,110 @@ void mirror::tick(int64_t now_ms)
                 fetch_from(s, b);
             }
         }
-        if (m_run.m_shard == 0 && now_ms - s.groups_ms >= groups_every_ms)
+        if (now_ms - s.groups_ms >= groups_every_ms)
         {
             s.groups_ms = now_ms;
-            carry_groups(s);
+            if (m_run.m_shard == 0)
+                carry_groups(s);
+            import_checkpoints(s);
         }
+    }
+}
+
+void mirror::import_checkpoints(source_state& s)
+{
+    const std::string name = s.cfg.name + ".checkpoints.internal";
+    const topic_meta* cp = m_run.m_topics.find(name);
+    if (!cp)
+        return;
+    const auto topics = topics_of(s.cfg.name);
+    // The newest checkpoint of each group and partition, of the partitions of the checkpoints topic led here.
+    std::map<std::tuple<std::string, std::string, int32_t>, int64_t> latest;
+    for (int32_t i = 0; i < static_cast<int32_t>(cp->owners.size()); ++i)
+    {
+        partition* p = m_run.local(name, i);
+        if (!p || !p->log || !p->leader)
+            continue;
+        int64_t& from = m_checkpoints_read[{name, i}];
+        from = std::max(from, p->log->start());
+        const int64_t end = stream_run::readable_end(*p);
+        std::string opened;
+        while (from < end)
+        {
+            seglog::span sp;
+            if (p->log->read(from, 1u << 20, sp) != seglog::read_status::ok || sp.len == 0)
+                break;
+            std::string buf(sp.len, '\0');
+            if (::pread(sp.fd, buf.data(), sp.len, static_cast<off_t>(sp.pos)) != static_cast<ssize_t>(sp.len))
+                break;
+            bool progressed = false;
+            for (size_t at = 0; at + seglog::batch_prefix <= buf.size();)
+            {
+                seglog::batch_view b;
+                const char* bad = nullptr;
+                if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad) || b.base_offset >= end)
+                    break;
+                if (!b.control())
+                    seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& r) {
+                        if (r.offset < from || r.value_null)
+                            return;
+                        // Checkpoint's key: group, topic (int16 length each), partition int32; its value: version
+                        // int16, upstream offset int64, downstream offset int64, metadata.
+                        size_t k = 0;
+                        const auto str = [&](std::string_view in, std::string& out) {
+                            if (k + 2 > in.size())
+                                return false;
+                            const size_t n = static_cast<uint8_t>(in[k]) << 8 | static_cast<uint8_t>(in[k + 1]);
+                            if (k + 2 + n > in.size())
+                                return false;
+                            out.assign(in.substr(k + 2, n));
+                            k += 2 + n;
+                            return true;
+                        };
+                        std::string group, topic;
+                        if (!str(r.key, group) || !str(r.key, topic) || k + 4 > r.key.size() || r.value.size() < 18)
+                            return;
+                        const int32_t part = static_cast<int32_t>(seglog::load_be32(r.key.data() + k));
+                        int64_t upstream = 0;
+                        for (int b8 = 0; b8 < 8; ++b8)
+                            upstream = upstream << 8 | static_cast<uint8_t>(r.value[2 + b8]);
+                        if (upstream >= 0 && part >= 0)
+                            latest[{group, topic, part}] = upstream;
+                    }, bad);
+                from = std::max(from, b.last_offset() + 1);
+                at += b.size();
+                progressed = true;
+            }
+            if (!progressed)
+                break;
+        }
+    }
+    const auto alive = m_alive;
+    for (const auto& [key, upstream] : latest)
+    {
+        const auto& [group, topic, part] = key;
+        const auto lt = topics.find(topic);
+        if (lt == topics.end())
+            continue;
+        const topic_meta* tm = m_run.m_topics.find(lt->second);
+        if (!tm || static_cast<size_t>(part) >= tm->owners.size())
+            continue;
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::commit));
+        w.bytes(group);
+        w.bytes(lt->second);
+        w.u32(static_cast<uint32_t>(part));
+        w.u64(static_cast<uint64_t>(upstream));
+        w.bytes("");
+        w.flag(true);   // only where the group has no offset there yet
+        const int32_t broker = m_run.m_clustered ? m_run.coordinator_broker("__consumer_offsets", group)
+                                                 : m_run.broker_id(m_run.coordinator_shard(group));
+        if (broker < 0)
+            continue;
+        m_run.ask_broker(broker, w.take(), [this, alive](bool ok, std::string_view a) {
+            if (*alive && ok && a == "ok")
+                ++checkpoints_carried;
+        });
     }
 }
 

@@ -31,6 +31,8 @@ namespace
 // A piece read back from the bucket: at least this, or the batch it begins with when that is larger.
 constexpr uint64_t piece_bytes = 4u << 20;
 constexpr int64_t manifest_reload_ms = 60000;
+// How soon a read replica sees what its origin uploaded.
+constexpr int64_t replica_reload_ms = 10000;
 constexpr int64_t remote_retain_every_ms = 60000;
 
 std::string base20(int64_t base)
@@ -153,7 +155,8 @@ std::string tier::key_of(std::string_view topic, int32_t index)
 
 std::string tier::prefix_of(const part_state& s) const
 {
-    return m_cluster_id + "/" + s.topic + "-" + s.topic_id + "/" + std::to_string(s.index) + "/";
+    return (s.cluster.empty() ? m_cluster_id : s.cluster) + "/" + s.topic + "-" + s.topic_id + "/" +
+           std::to_string(s.index) + "/";
 }
 
 tier::part_state* tier::state(const std::string& topic, int32_t index)
@@ -216,9 +219,14 @@ void tier::watch(const topic_meta& t, partition& p, bool leads)
         s.topic = t.name;
         s.topic_id = topic_store::id_text(t.id);
         s.index = p.index;
+        if (auto rr = t.configs.find("remote.readreplica"); rr != t.configs.end())
+            s.cluster = rr->second;
         // Nothing goes from the disk until the bucket's manifest says what it holds.
         p.log->set_retain_limit(p.log->start());
     }
+    // A read replica uploads nothing and lets nothing in the bucket go: the origin cluster does both.
+    if (!s.cluster.empty())
+        leads = false;
     const bool now_leads = leads && !s.leads;
     s.leads = leads;
     if (!s.loaded)
@@ -511,7 +519,7 @@ void tier::tick(int64_t now_ms)
             continue;
         }
         // A follower's view of what the bucket holds, so it lets go only of that.
-        if (!s.leads && now_ms - s.last_reload_ms >= manifest_reload_ms)
+        if (!s.leads && now_ms - s.last_reload_ms >= (s.cluster.empty() ? manifest_reload_ms : replica_reload_ms))
         {
             s.loaded = true;
             s.last_reload_ms = now_ms;
@@ -526,6 +534,16 @@ void tier::tick(int64_t now_ms)
                               {
                                   it->second.m = std::move(m);
                                   set_limit(it->second);
+                                  // A read replica's empty log moves on to where the origin's bucket now ends, and
+                                  // its readers are woken for what came.
+                                  part_state& st = it->second;
+                                  if (!st.cluster.empty() && !st.m.segments.empty())
+                                      if (partition* q = m_run.local(st.topic, st.index);
+                                          q && q->log && q->log->end() <= st.m.segments.back().last)
+                                      {
+                                          q->log->start_at(st.m.segments.back().last + 1);
+                                          m_run.wake_fetches(*q);
+                                      }
                               }
                           });
             continue;
@@ -750,7 +768,8 @@ std::string tier::status() const
     return out;
 }
 
-void tier::find_manifests(const std::string& topic, std::function<void(bool, std::string)> done)
+void tier::find_manifests(const std::string& topic, std::function<void(bool, std::string)> done,
+                          const std::string& cluster)
 {
     if (!ready())
         return done(false, "the tier's storage cannot be reached");
@@ -763,8 +782,9 @@ void tier::find_manifests(const std::string& topic, std::function<void(bool, std
     w->done = std::move(done);
     // Every manifest.json in the bucket: "<cluster>/<topic>-<id>/<partition>/manifest.json".
     auto page = std::make_shared<std::function<void(std::string)>>();
-    *page = [this, alive = m_alive, w, page, topic](std::string token) {
-        m_client->list(m_target.bucket, "", token, [this, alive, w, page, topic](socketley::storage::s3_client::result r) {
+    *page = [this, alive = m_alive, w, page, topic, cluster](std::string token) {
+        m_client->list(m_target.bucket, cluster.empty() ? std::string() : cluster + "/", token,
+                       [this, alive, w, page, topic, cluster](socketley::storage::s3_client::result r) {
             if (!*alive)
                 return;
             if (!r.ok)
@@ -784,6 +804,8 @@ void tier::find_manifests(const std::string& topic, std::function<void(bool, std
                 // <cluster>/<topic>-<id>/<partition>/manifest.json
                 const size_t a = key.find('/'), b = key.find('/', a + 1), c = key.find('/', b + 1);
                 if (a == std::string::npos || b == std::string::npos || c == std::string::npos)
+                    continue;
+                if (!cluster.empty() && key.substr(0, a) != cluster)
                     continue;
                 const std::string tid = key.substr(a + 1, b - a - 1);
                 const size_t dash = tid.rfind('-');
@@ -864,9 +886,15 @@ void stream_run::tier_verb(uint64_t ticket, std::string_view payload)
         return complete(ticket, why);
     if (m_shard != 0)
         return complete(ticket, "error: a restore is shard 0's to make");
+    // `tier replica <cluster>`: the topics another cluster tiered into this bucket, made read replicas of it.
+    std::string replica_of;
+    if (!r.bytes(replica_of, 255))
+        replica_of.clear();
+    if (!replica_of.empty() && replica_of == m_cluster_id)
+        return complete(ticket, "error: " + replica_of + " is this stream's own cluster id; tier restore makes its topics");
     // Each topic the bucket's manifests name and the stream does not have, made with their id and partitions;
     // its partitions then begin where the bucket ends, and reads below go to it.
-    m_tier->find_manifests(topic, [this, alive = m_alive, ticket](bool ok, std::string lines) {
+    m_tier->find_manifests(topic, [this, alive = m_alive, ticket, replica_of](bool ok, std::string lines) {
         if (!*alive)
             return;
         if (!ok)
@@ -890,6 +918,8 @@ void stream_run::tier_verb(uint64_t ticket, std::string_view payload)
             t.name = name;
             std::memcpy(t.id.data(), raw.data(), 16);
             t.configs["remote.storage.enable"] = "true";
+            if (!replica_of.empty())
+                t.configs["remote.readreplica"] = replica_of;
             auto load = broker_loads();
             auto rload = replica_loads();
             const int32_t rf = static_cast<int32_t>(std::min<size_t>(m_owner.get_replicas(), std::max<size_t>(1, m_nodes.nodes.size())));
@@ -915,8 +945,9 @@ void stream_run::tier_verb(uint64_t ticket, std::string_view payload)
                 LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
             tell_siblings();
         }
-        complete(ticket, std::to_string(made) + " topics restored from the bucket");
-    });
+        complete(ticket, std::to_string(made) + (replica_of.empty() ? " topics restored from the bucket"
+                                                                    : " read replicas made of cluster " + replica_of));
+    }, replica_of);
 }
 
 }   // namespace socketley::stream

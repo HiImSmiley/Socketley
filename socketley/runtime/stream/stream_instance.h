@@ -57,6 +57,9 @@ public:
     // NATS (P3): the core protocol and JetStream on this port, on shard 0; 0 for none.
     void set_nats_port(uint16_t p) { m_nats = p; }
     uint16_t get_nats_port() const { return m_nats; }
+    // AMQP 0-9-1 (P4): exchanges and queues on the log on this port, on shard 0; 0 for none.
+    void set_amqp_port(uint16_t p) { m_amqp = p; }
+    uint16_t get_amqp_port() const { return m_amqp; }
     uint16_t web_port() const override { return m_web; }
     void set_origins(std::string_view o) { m_origins = std::string(o); }
     std::string_view get_origins() const { return m_origins; }
@@ -176,6 +179,7 @@ private:
     uint16_t m_nats{0};
     std::string m_client_metrics;
     int64_t m_scrub_ms{0};
+    uint16_t m_amqp{0};
     uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};

@@ -13,7 +13,7 @@ constexpr int16_t invalid_record_state = 121;
 bool done(rec_state s) { return s == rec_state::acknowledged || s == rec_state::archived; }
 
 // Let go of a record: available again, or archived once delivered as often as the limit allows.
-void let_go(entry& e, int64_t offset, const limits& l, std::vector<int64_t>& archived)
+void let_go(partition_state& s, entry& e, int64_t offset, const limits& l, std::vector<int64_t>& archived)
 {
     e.member.clear();
     e.lock_until = 0;
@@ -23,7 +23,10 @@ void let_go(entry& e, int64_t offset, const limits& l, std::vector<int64_t>& arc
         archived.push_back(offset);
     }
     else
+    {
         e.state = rec_state::available;
+        s.available.insert(offset);
+    }
 }
 
 void put64(std::string& o, int64_t v)
@@ -62,14 +65,14 @@ bool expire(partition_state& s, int64_t now, const limits& l, std::vector<int64_
     for (auto& [off, e] : s.inflight)
         if (e.state == rec_state::acquired && e.lock_until <= now)
         {
-            let_go(e, off, l, archived);
+            let_go(s, e, off, l, archived);
             changed = true;
         }
     return changed;
 }
 
 std::vector<acquired> acquire(partition_state& s, const std::vector<batch_span>& batches, const std::string& member,
-                              int64_t now, const limits& l, int32_t max_records)
+                              int64_t now, const limits& l, int32_t max_records, bool whole)
 {
     std::vector<acquired> out;
     int32_t taken = 0;
@@ -85,12 +88,15 @@ std::vector<acquired> acquire(partition_state& s, const std::vector<batch_span>&
         ++taken;
     };
     // Those available again, in order.
-    for (auto& [off, e] : s.inflight)
+    while (!s.available.empty())
     {
         if (taken >= max_records)
             return out;
-        if (e.state == rec_state::available)
-            take(off, e);
+        const int64_t off = *s.available.begin();
+        s.available.erase(s.available.begin());
+        auto it = s.inflight.find(off);
+        if (it != s.inflight.end() && it->second.state == rec_state::available)
+            take(off, it->second);
     }
     // New ones, as many as the in-flight bound leaves room for.
     for (const auto& b : batches)
@@ -108,9 +114,12 @@ std::vector<acquired> acquire(partition_state& s, const std::vector<batch_span>&
             continue;
         }
         // A batch is taken whole, as Kafka acquires it, even past `max_records`.
-        for (int64_t o = from; o <= b.last; ++o)
+        int64_t o = from;
+        for (; o <= b.last && (whole || taken < max_records); ++o)
             take(o, s.inflight[o]);
-        s.seen_end = b.last + 1;
+        s.seen_end = o;
+        if (o <= b.last)
+            break;
     }
     return out;
 }
@@ -149,7 +158,7 @@ int16_t acknowledge(partition_state& s, const std::string& member, int64_t first
                 e.member.clear();
                 break;
             case 2:
-                let_go(e, o, l, archived);
+                let_go(s, e, o, l, archived);
                 break;
             case 3:
                 e.state = rec_state::archived;
@@ -172,7 +181,7 @@ bool release_member(partition_state& s, const std::string& member, const limits&
     for (auto& [off, e] : s.inflight)
         if (e.state == rec_state::acquired && e.member == member)
         {
-            let_go(e, off, l, archived);
+            let_go(s, e, off, l, archived);
             changed = true;
         }
     return changed;
@@ -184,6 +193,7 @@ void advance(partition_state& s, int64_t log_start)
     {
         s.start = log_start;
         s.inflight.erase(s.inflight.begin(), s.inflight.lower_bound(log_start));
+        s.available.erase(s.available.begin(), s.available.lower_bound(log_start));
     }
     if (s.seen_end < s.start)
         s.seen_end = s.start;
@@ -256,9 +266,49 @@ bool load(std::string_view b, partition_state& s)
         if (!ok || l < f || l - f > 100000 || (st != 0 && st != 2 && st != 4))
             return false;
         for (int64_t o = f; o <= l; ++o)
+        {
             s.inflight[o] = {static_cast<rec_state>(st), d, 0, {}};
+            if (st == 0)
+                s.available.insert(o);
+        }
     }
     return ok;
+}
+
+std::string state_key(std::string_view group, std::string_view topic, int32_t p)
+{
+    std::string k(group);
+    k += '\0';
+    k += topic;
+    k += '\0';
+    k += std::to_string(p);
+    return k;
+}
+
+size_t archive_ready(partition_state& s, size_t n, int64_t end, std::vector<int64_t>& archived)
+{
+    size_t done_n = 0;
+    while (done_n < n && !s.available.empty())
+    {
+        const int64_t off = *s.available.begin();
+        s.available.erase(s.available.begin());
+        auto it = s.inflight.find(off);
+        if (it == s.inflight.end() || it->second.state != rec_state::available)
+            continue;
+        it->second.state = rec_state::archived;
+        archived.push_back(off);
+        ++done_n;
+    }
+    if (s.seen_end < s.start)
+        s.seen_end = s.start;
+    while (done_n < n && s.seen_end < end)
+    {
+        s.inflight[s.seen_end].state = rec_state::archived;
+        archived.push_back(s.seen_end);
+        ++s.seen_end;
+        ++done_n;
+    }
+    return done_n;
 }
 
 std::map<std::string, std::map<std::string, std::vector<int32_t>>> assign(

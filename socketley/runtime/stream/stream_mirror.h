@@ -66,7 +66,7 @@ public:
     bool has_source(std::string_view name) const;
 
     uint64_t lag() const;
-    uint64_t bytes{0}, batches{0}, failures{0}, offsets_carried{0};
+    uint64_t bytes{0}, batches{0}, failures{0}, offsets_carried{0}, checkpoints_carried{0};
 
 private:
     struct broker
@@ -109,6 +109,12 @@ private:
     void apply(source_state& s, int32_t broker_id, std::string_view body);
     void grow(source_state& s);
     void carry_groups(source_state& s);
+    // MirrorMaker 2's checkpoints (P4): a topic <source>.checkpoints.internal here, which MM2 wrote while it copied
+    // that source to this stream, read on from where it was, each group's upstream offset of a mirrored topic
+    // committed on the mirror (whose offsets are the source's) where the group has none there yet, so a move from
+    // MM2 to these mirrors takes the groups along.
+    void import_checkpoints(source_state& s);
+    std::map<std::pair<std::string, int32_t>, int64_t> m_checkpoints_read;
 
     stream_run& m_run;
     event_loop& m_loop;

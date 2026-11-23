@@ -1096,6 +1096,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_nats = sm->get_nats_port();
             cfg.stream_client_metrics = std::string(sm->get_client_metrics());
             cfg.stream_scrub_ms = sm->get_scrub_ms();
+            cfg.stream_amqp = sm->get_amqp_port();
             cfg.stream_replicate_key = std::string(sm->get_replicate_key());
             cfg.no_cluster = sm->get_no_cluster();
             break;
@@ -1845,6 +1846,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("client_metrics", cfg.stream_client_metrics);
             if (cfg.stream_scrub_ms)
                 append_int_field("scrub_ms", cfg.stream_scrub_ms);
+            if (cfg.stream_amqp)
+                append_int_field("amqp", cfg.stream_amqp);
             if (!cfg.stream_replicate_key.empty())
                 append_str_field("replicate_key", cfg.stream_replicate_key);
             if (cfg.no_cluster)
@@ -2397,6 +2400,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_nats = static_cast<uint16_t>(json_get_uint32(d, "nats", 0));
             cfg.stream_client_metrics = json_get_string(d, "client_metrics");
             cfg.stream_scrub_ms = static_cast<int64_t>(json_get_size(d, "scrub_ms"));
+            cfg.stream_amqp = static_cast<uint16_t>(json_get_uint32(d, "amqp", 0));
             cfg.stream_replicate_key = json_get_string(d, "replicate_key");
             cfg.no_cluster = json_get_bool(d, "no_cluster");
             break;

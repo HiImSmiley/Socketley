@@ -11,6 +11,7 @@
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/json/json_doc.h"
+#include "../../shared/ipc/stream_command.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -210,6 +211,10 @@ struct nats_front::js_consumer
     std::deque<pull> waiting;
     int64_t last_sent_ms{0};
     bool dirty{false};
+    // deliver_policy last_per_subject: the newest message of each subject it filters, sent before what comes next.
+    std::deque<uint64_t> first_seqs;
+    // headers_only: the message's headers and its size, not its data (a KV's keys listed).
+    bool headers_only{false};
 };
 
 struct nats_front::js_stream
@@ -228,6 +233,11 @@ struct nats_front::js_stream
     std::set<uint64_t> deleted;
     std::map<std::string, std::unique_ptr<js_consumer>> consumers;
     int64_t saved_ms{0};
+    bool allow_rollup{false}, allow_direct{false}, deny_delete{false}, deny_purge{false}, discard_new_per_subject{false};
+    // Each subject's sequences, oldest first, for a stream that needs them (a KV bucket, an object store).
+    bool indexed{false};
+    std::map<std::string, std::vector<uint64_t>> by_subject;
+    std::unordered_map<uint64_t, std::string> subject_of;
 };
 
 // ─── the server ─────────────────────────────────────────────────────────────
@@ -275,7 +285,7 @@ std::string nats_front::info(const nconn& c) const
     if (auth)
         o += ",\"auth_required\":true";
     // TLS from the first byte (a client's TLS-handshake-first), as the Kafka port speaks it.
-    if (m_run.m_owner.get_tls())
+    if (m_run.m_owner.get_tls() && !c.bridge)
         o += ",\"tls_required\":true,\"tls_available\":true,\"tls_handshake_first\":true";
     o += "}\r\n";
     return o;
@@ -289,7 +299,75 @@ void nats_front::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     c->last_ping_ms = socketley::wall::now_ms_coarse();
     m_conns.push_back(c);
     c->queue_out(info(*c));
-    m_server.flush(c);
+    flush_conn(c);
+}
+
+void nats_front::flush_conn(const std::shared_ptr<nconn>& c)
+{
+    if (c->bridge)
+        c->bridge(*c);
+    else
+        m_server.flush(c);
+}
+
+void nats_front::bridge_open(uint32_t shard, uint64_t id, const sockaddr_storage& peer)
+{
+    if (m_bridged.size() >= max_conns)
+    {
+        m_run.nats_ws_out(shard, id, {}, true);
+        return;
+    }
+    auto c = std::make_shared<nconn>();
+    c->peer = peer;
+    c->client = socketley::http::key_bar::client(c->peer, {});
+    c->id = m_next_conn++;
+    c->last_ping_ms = socketley::wall::now_ms_coarse();
+    c->bridge = [this, shard, id](nconn& nc) {
+        // Whatever it was answered goes to the web port's connection, and its end when it is closed.
+        std::string bytes = std::move(nc.out);
+        nc.out.clear();
+        while (!nc.out_more.empty())
+        {
+            bytes += nc.out_more.front();
+            nc.out_more.pop_front();
+        }
+        nc.out_more_bytes = 0;
+        const bool end = !nc.keep_alive;
+        if (!bytes.empty() || end)
+            m_run.nats_ws_out(shard, id, bytes, end);
+        if (end)
+            nc.dead = true;
+    };
+    m_bridged[{shard, id}] = c;
+    m_conns.push_back(c);
+    c->queue_out(info(*c));
+    flush_conn(c);
+}
+
+void nats_front::bridge_in(uint32_t shard, uint64_t id, std::string_view bytes)
+{
+    auto it = m_bridged.find({shard, id});
+    if (it == m_bridged.end())
+        return m_run.nats_ws_out(shard, id, {}, true);
+    auto c = it->second;
+    if (c->dead)
+        return;
+    c->in.append(bytes);
+    if (!c->waiting)
+        serve(c);
+    if (c->dead)
+        bridge_closed(shard, id);
+}
+
+void nats_front::bridge_closed(uint32_t shard, uint64_t id)
+{
+    auto it = m_bridged.find({shard, id});
+    if (it == m_bridged.end())
+        return;
+    auto c = it->second;
+    m_bridged.erase(it);
+    c->dead = true;
+    c->subs.clear();
 }
 
 void nats_front::closing(const std::shared_ptr<socketley::http::server_conn>& sc)
@@ -426,8 +504,11 @@ void nats_front::connect(const std::shared_ptr<nconn>& c, std::string_view json)
                                 ++m_run.m_c.auth_failed;
                                 err(cc, "Authorization Violation", true);
                             }
-                            m_server.flush(cc);
-                            m_server.resume(cc);
+                            flush_conn(cc);
+                            if (cc->bridge)
+                                serve(cc);
+                            else
+                                m_server.resume(cc);
                         });
 }
 
@@ -447,7 +528,7 @@ void nats_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         err(c, "Maximum Payload Violation", true);
         c->in.clear();
     }
-    m_server.flush(c);
+    flush_conn(c);
 }
 
 bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
@@ -565,6 +646,14 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
         }
         c->subs[sid] = {subject, queue, 0, 0};
         ok(c);
+        // A push consumer whose subject this is begins to deliver now.
+        for (auto& [sn, st] : m_streams)
+            for (auto& [kn, k] : st->consumers)
+                if (!k->deliver_subject.empty() && matches(subject, k->deliver_subject))
+                {
+                    pump(*st);
+                    break;
+                }
         return true;
     }
     if (verb == "UNSUB")
@@ -609,7 +698,7 @@ void nats_front::send_msg(const std::shared_ptr<nconn>& c, const std::string& si
     o.append(payload);
     o += "\r\n";
     c->queue_out(std::move(o));
-    m_server.flush(c);
+    flush_conn(c);
     ++messages_out;
 }
 
@@ -739,6 +828,13 @@ void nats_front::load_streams()
         s->max_msgs_per_subject = num_of(doc, "max_msgs_per_subject", -1);
         s->discard = str_of(doc, "discard", "old");
         s->duplicate_window_ms = num_of(doc, "duplicate_window", 120000000000) / 1000000;
+        s->allow_rollup = bool_of(doc, "allow_rollup_hdrs", false);
+        s->allow_direct = bool_of(doc, "allow_direct", false);
+        s->deny_delete = bool_of(doc, "deny_delete", false);
+        s->deny_purge = bool_of(doc, "deny_purge", false);
+        s->discard_new_per_subject = bool_of(doc, "discard_new_per_subject", false);
+        s->indexed = s->max_msgs_per_subject > 0 || s->allow_rollup || s->allow_direct || sname.starts_with("KV_") ||
+                     sname.starts_with("OBJ_");
         s->created_ms = num_of(doc, "created_ms", socketley::wall::now_ms());
         // The deleted messages and the consumers, kept beside the partition.
         if (partition* p = m_run.local(name, 0); p && p->log)
@@ -801,6 +897,8 @@ void nats_front::load_streams()
                     s->consumers[c->name] = std::move(c);
                 }
         }
+        if (s->indexed)
+            build_index(*s);
         m_streams[sname] = std::move(s);
     }
     std::erase_if(m_streams, [&](const auto& kv) { return !seen.contains(kv.first); });
@@ -891,6 +989,162 @@ void nats_front::enforce_limits(js_stream& s)
             p->log->delete_before(std::min(keep_from, p->log->high_watermark()));
     }
     std::erase_if(s.deleted, [&](uint64_t seq) { return static_cast<int64_t>(seq) <= p->log->start(); });
+    if (s.indexed)
+        for (auto it = s.by_subject.begin(); it != s.by_subject.end();)
+        {
+            auto& seqs = it->second;
+            const auto cut = std::upper_bound(seqs.begin(), seqs.end(), static_cast<uint64_t>(p->log->start()));
+            for (auto x = seqs.begin(); x != cut; ++x)
+                s.subject_of.erase(*x);
+            seqs.erase(seqs.begin(), cut);
+            it = seqs.empty() ? s.by_subject.erase(it) : std::next(it);
+        }
+}
+
+void nats_front::build_index(js_stream& s)
+{
+    s.by_subject.clear();
+    s.subject_of.clear();
+    partition* p = m_run.local(s.topic, 0);
+    if (!p || !p->log)
+        return;
+    std::string opened;
+    p->log->replay([&](const char* bp, const seglog::batch_view& b) {
+        if (b.control())
+            return;
+        const char* bad = nullptr;
+        seglog::for_each_record_opened(bp, b, opened, [&](const seglog::record_view& r) {
+            const uint64_t seq = static_cast<uint64_t>(r.offset) + 1;
+            if (s.deleted.contains(seq))
+                return;
+            std::string subject(r.key);
+            s.by_subject[subject].push_back(seq);
+            s.subject_of[seq] = std::move(subject);
+        }, bad);
+    });
+}
+
+uint64_t nats_front::last_of(const js_stream& s, const std::string& subject) const
+{
+    const auto it = s.by_subject.find(subject);
+    return it == s.by_subject.end() || it->second.empty() ? 0 : it->second.back();
+}
+
+void nats_front::save_deleted(js_stream& s)
+{
+    partition* p = m_run.local(s.topic, 0);
+    if (!p || !p->log)
+        return;
+    std::string text;
+    for (const uint64_t d : s.deleted)
+        text += std::to_string(d) + "\n";
+    socketley::replace_file(p->log->dir() + "/nats-deleted", text, socketley::durability::data, nullptr);
+}
+
+void nats_front::forget_seq(js_stream& s, uint64_t seq)
+{
+    s.deleted.insert(seq);
+    if (auto it = s.subject_of.find(seq); it != s.subject_of.end())
+    {
+        if (auto bs = s.by_subject.find(it->second); bs != s.by_subject.end())
+        {
+            std::erase(bs->second, seq);
+            if (bs->second.empty())
+                s.by_subject.erase(bs);
+        }
+        s.subject_of.erase(it);
+    }
+}
+
+bool nats_front::find_msg(js_stream& s, uint64_t seq, const std::string& last_by_subj, const std::string& next_by_subj,
+                          std::string& subject, std::string& hdr, std::string& data, int64_t& ts, uint64_t& got)
+{
+    partition* p = m_run.local(s.topic, 0);
+    if (!p || !p->log)
+        return false;
+    if (!last_by_subj.empty())
+    {
+        if (s.indexed)
+        {
+            // The newest of the subjects the filter names.
+            uint64_t best = 0;
+            for (const auto& [sj, seqs] : s.by_subject)
+                if (!seqs.empty() && matches(last_by_subj, sj))
+                    best = std::max(best, seqs.back());
+            return best && read_at(s, best, subject, hdr, data, ts, got) && got == best;
+        }
+        // The newest of the subject: looked for from the end, a batch at a time backwards by offsets.
+        for (int64_t at = p->log->end(); at > p->log->start(); --at)
+            if (read_at(s, static_cast<uint64_t>(at), subject, hdr, data, ts, got) && got == static_cast<uint64_t>(at) &&
+                matches(last_by_subj, subject))
+                return true;
+        return false;
+    }
+    if (!next_by_subj.empty())
+    {
+        if (s.indexed)
+        {
+            uint64_t best = UINT64_MAX;
+            for (const auto& [sj, seqs] : s.by_subject)
+                if (matches(next_by_subj, sj))
+                    if (auto it = std::lower_bound(seqs.begin(), seqs.end(), std::max<uint64_t>(seq, 1)); it != seqs.end())
+                        best = std::min(best, *it);
+            return best != UINT64_MAX && read_at(s, best, subject, hdr, data, ts, got) && got == best;
+        }
+        for (uint64_t at = std::max<uint64_t>(seq, 1); at <= static_cast<uint64_t>(p->log->end()); at = got + 1)
+        {
+            if (!read_at(s, at, subject, hdr, data, ts, got))
+                return false;
+            if (matches(next_by_subj, subject))
+                return true;
+        }
+        return false;
+    }
+    return seq > 0 && read_at(s, seq, subject, hdr, data, ts, got) && got == seq;
+}
+
+void nats_front::direct_get(const std::shared_ptr<nconn>& c, const std::string& subject, const std::string& reply,
+                            std::string_view body)
+{
+    // $JS.API.DIRECT.GET.<stream> with a request, or $JS.API.DIRECT.GET.<stream>.<subject> for the subject's newest.
+    const auto t = tokens(subject);
+    if (t.size() < 5 || reply.empty())
+        return;
+    const std::string sname(t[4]);
+    std::string last;
+    for (size_t i = 5; i < t.size(); ++i)
+        last += (last.empty() ? "" : ".") + std::string(t[i]);
+    js_stream* s = stream_named(sname);
+    const auto status = [&](std::string_view line) { deliver(reply, {}, "NATS/1.0 " + std::string(line) + "\r\n\r\n", {}, nullptr); };
+    if (!s || !s->allow_direct)
+        return status("404 Message Not Found");
+    if (!c->admin && !m_run.may_as(c->principal, c->peer, acl_op::read, acl_resource::topic, s->topic, nullptr))
+        return status("408 Permissions Violation");
+    uint64_t seq = 0;
+    std::string next;
+    if (last.empty())
+    {
+        jv doc;
+        socketley::json::json_reader rd(body);
+        if (!rd.document(doc))
+            return status("408 Bad Request");
+        seq = static_cast<uint64_t>(std::max<int64_t>(0, num_of(doc, "seq", 0)));
+        last = str_of(doc, "last_by_subj");
+        next = str_of(doc, "next_by_subj");
+    }
+    std::string sj, hdr, data;
+    int64_t ts = 0;
+    uint64_t got = 0;
+    if (!find_msg(*s, seq, last, next, sj, hdr, data, ts, got))
+        return status("404 Message Not Found");
+    // The message with the stream's own headers before its own, as nats-server answers a direct get.
+    std::string h = "NATS/1.0\r\nNats-Stream: " + s->name + "\r\nNats-Subject: " + sj + "\r\nNats-Sequence: " +
+                    std::to_string(got) + "\r\nNats-Time-Stamp: " + rfc3339(ts) + "\r\n";
+    if (const size_t first = hdr.find("\r\n"); first != std::string::npos && hdr.size() > first + 2)
+        h += hdr.substr(first + 2);
+    else
+        h += "\r\n";
+    deliver(reply, {}, h, data, nullptr);
 }
 
 void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, const std::string& subject,
@@ -917,6 +1171,23 @@ void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, cons
         if (!okn || want != static_cast<uint64_t>(p->log->end()))
             return ack_error(400, 10071, "wrong last sequence: " + std::to_string(p->log->end()));
     }
+    // A KV's optimistic writes: the subject's newest sequence must be the one named (0: the subject has none).
+    if (const std::string el = header_value(headers, "Nats-Expected-Last-Subject-Sequence"); !el.empty())
+    {
+        bool okn = true;
+        const uint64_t want = to_u64(el, okn);
+        if (!s.indexed)
+            build_index(s), s.indexed = true;
+        if (!okn || want != last_of(s, subject))
+            return ack_error(400, 10071, "wrong last sequence: " + std::to_string(last_of(s, subject)));
+    }
+    const std::string rollup = header_value(headers, "Nats-Rollup");
+    if (!rollup.empty() && (!s.allow_rollup || (rollup != "sub" && rollup != "all")))
+        return ack_error(400, 10115, "rollup not permitted");
+    if (s.discard == "new" && s.discard_new_per_subject && s.max_msgs_per_subject > 0 && s.indexed)
+        if (auto it = s.by_subject.find(subject);
+            it != s.by_subject.end() && static_cast<int64_t>(it->second.size()) >= s.max_msgs_per_subject)
+            return ack_error(503, 10077, "maximum messages per subject exceeded");
     // The duplicate window by Nats-Msg-Id.
     const std::string msg_id = header_value(headers, "Nats-Msg-Id");
     while (!s.dedup_order.empty() && now - s.dedup_order.front().first > s.duplicate_window_ms)
@@ -943,6 +1214,36 @@ void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, cons
         return ack_error(503, 10077, "the stream could not store the message");
     ++js_stored;
     const uint64_t seq = static_cast<uint64_t>(a.base) + 1;
+    if (s.indexed)
+    {
+        bool dropped = false;
+        // A rollup keeps this message alone of its subject, or of the stream.
+        if (rollup == "sub")
+            if (auto it = s.by_subject.find(subject); it != s.by_subject.end())
+                for (const uint64_t old : std::vector<uint64_t>(it->second))
+                {
+                    forget_seq(s, old);
+                    dropped = true;
+                }
+        if (rollup == "all")
+            for (const auto& [sj, seqs] : std::map<std::string, std::vector<uint64_t>>(s.by_subject))
+                for (const uint64_t old : seqs)
+                {
+                    forget_seq(s, old);
+                    dropped = true;
+                }
+        s.by_subject[subject].push_back(seq);
+        s.subject_of[seq] = subject;
+        // max_msgs_per_subject: the subject's oldest let go (a KV's history).
+        if (s.max_msgs_per_subject > 0)
+            while (static_cast<int64_t>(s.by_subject[subject].size()) > s.max_msgs_per_subject)
+            {
+                forget_seq(s, s.by_subject[subject].front());
+                dropped = true;
+            }
+        if (dropped)
+            save_deleted(s);
+    }
     if (!msg_id.empty())
     {
         s.dedup[msg_id] = {seq, now};
@@ -974,14 +1275,23 @@ std::string nats_front::stream_info(const js_stream& s) const
     return "{\"config\":" + s.config_json + ",\"created\":" + q(rfc3339(s.created_ms)) + ",\"state\":{\"messages\":" +
            std::to_string(msgs) + ",\"bytes\":" + std::to_string(bytes) + ",\"first_seq\":" + std::to_string(first) +
            ",\"last_seq\":" + std::to_string(last) + ",\"num_deleted\":" + std::to_string(s.deleted.size()) +
-           ",\"consumer_count\":" + std::to_string(s.consumers.size()) + "}}";
+           ",\"num_subjects\":" + std::to_string(s.by_subject.size()) + ",\"consumer_count\":" +
+           std::to_string(s.consumers.size()) + "}}";
 }
 
 std::string nats_front::consumer_info(const js_stream& s, const js_consumer& k) const
 {
     partition* p = const_cast<stream_run&>(m_run).local(s.topic, 0);
     const int64_t last = p && p->log ? p->log->end() : 0;
-    const uint64_t pending = last > static_cast<int64_t>(k.next_seq) - 1 ? static_cast<uint64_t>(last) - (k.next_seq - 1) : 0;
+    uint64_t pending = last > static_cast<int64_t>(k.next_seq) - 1 ? static_cast<uint64_t>(last) - (k.next_seq - 1) : 0;
+    // A filtered consumer of an indexed stream counts only its subjects' messages, as nats-server does.
+    if (s.indexed && !k.filters.empty())
+    {
+        pending = k.first_seqs.size();
+        for (const auto& [sj, seqs] : s.by_subject)
+            if (std::any_of(k.filters.begin(), k.filters.end(), [&](const std::string& f) { return matches(f, sj); }))
+                pending += static_cast<uint64_t>(seqs.end() - std::lower_bound(seqs.begin(), seqs.end(), k.next_seq));
+    }
     return "{\"stream_name\":" + q(s.name) + ",\"name\":" + q(k.name) + ",\"created\":" + q(rfc3339(k.created_ms)) +
            ",\"config\":" + k.config_json + ",\"delivered\":{\"consumer_seq\":" + std::to_string(k.cseq) +
            ",\"stream_seq\":" + std::to_string(k.delivered_sseq) + "},\"ack_floor\":{\"consumer_seq\":" +
@@ -1008,6 +1318,8 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
     const auto fail = [&](std::string_view type, int code, int err_code, std::string_view why) {
         reply_json(reply, js_error(type, code, err_code, why));
     };
+    if (t.size() >= 5 && t[2] == "DIRECT" && t[3] == "GET")
+        return direct_get(c, subject, reply, body);
     if (op == "INFO")
     {
         size_t consumers = 0;
@@ -1131,7 +1443,19 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             return fail(type, 404, 10059, "stream not found");
         partition* p = m_run.local(s->topic, 0);
         if (action == "INFO")
-            return reply_json(reply, "{\"type\":" + q(type) + "," + stream_info(*s).substr(1));
+        {
+            std::string info = stream_info(*s);
+            // subjects_filter: each matching subject's message count in the state (a KV's keys, an object list).
+            if (const std::string sf = str_of(doc, "subjects_filter"); !sf.empty() && s->indexed && info.size() > 2)
+            {
+                std::string subjects;
+                for (const auto& [sj, seqs] : s->by_subject)
+                    if (matches(sf, sj))
+                        subjects += (subjects.empty() ? "" : ",") + q(sj) + ":" + std::to_string(seqs.size());
+                info.insert(info.size() - 2, ",\"subjects\":{" + subjects + "}");
+            }
+            return reply_json(reply, "{\"type\":" + q(type) + "," + info.substr(1));
+        }
         if (action == "DELETE")
         {
             std::string why;
@@ -1143,6 +1467,34 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
         {
             if (!p || !p->log)
                 return fail(type, 503, 10008, "stream is led elsewhere");
+            if (s->deny_purge)
+                return fail(type, 400, 10011, "stream purge is not permitted");
+            // A purge of the subjects a filter names, each keeping its newest `keep`, below `seq` when given.
+            if (const std::string filter = str_of(doc, "filter"); !filter.empty())
+            {
+                if (!s->indexed)
+                {
+                    build_index(*s);
+                    s->indexed = true;
+                }
+                const int64_t keep = std::max<int64_t>(0, num_of(doc, "keep", 0));
+                const int64_t below = num_of(doc, "seq", 0);
+                std::vector<uint64_t> gone;
+                for (const auto& [sj, seqs] : s->by_subject)
+                {
+                    if (!matches(filter, sj))
+                        continue;
+                    const size_t until = seqs.size() > static_cast<size_t>(keep) ? seqs.size() - static_cast<size_t>(keep) : 0;
+                    for (size_t i = 0; i < until; ++i)
+                        if (below <= 0 || seqs[i] < static_cast<uint64_t>(below))
+                            gone.push_back(seqs[i]);
+                }
+                for (const uint64_t g : gone)
+                    forget_seq(*s, g);
+                save_deleted(*s);
+                return reply_json(reply, "{\"type\":" + q(type) + ",\"success\":true,\"purged\":" +
+                                             std::to_string(gone.size()) + "}");
+            }
             const int64_t before = p->log->end() - p->log->start();
             int64_t upto = p->log->high_watermark();
             if (const int64_t seq = num_of(doc, "seq", 0); seq > 0)
@@ -1160,16 +1512,8 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             int64_t ts = 0;
             uint64_t got = 0;
             bool found = false;
-            if (const int64_t seq = num_of(doc, "seq", 0); seq > 0)
-                found = read_at(*s, static_cast<uint64_t>(seq), sj, hdr, data, ts, got) && got == static_cast<uint64_t>(seq);
-            else if (const std::string last = str_of(doc, "last_by_subj"); !last.empty() && p && p->log)
-            {
-                // The newest of the subject: looked for from the end, a batch at a time backwards by offsets.
-                for (int64_t at = p->log->end(); at > p->log->start() && !found; --at)
-                    if (read_at(*s, static_cast<uint64_t>(at), sj, hdr, data, ts, got) && got == static_cast<uint64_t>(at) &&
-                        matches(last, sj))
-                        found = true;
-            }
+            found = find_msg(*s, static_cast<uint64_t>(std::max<int64_t>(0, num_of(doc, "seq", 0))),
+                             str_of(doc, "last_by_subj"), str_of(doc, "next_by_subj"), sj, hdr, data, ts, got);
             if (!found)
                 return fail(type, 404, 10037, "no message found");
             return reply_json(reply, "{\"type\":" + q(type) + ",\"message\":{\"subject\":" + q(sj) + ",\"seq\":" +
@@ -1180,13 +1524,12 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
         if (msg_op && t[4] == "DELETE")
         {
             const int64_t seq = num_of(doc, "seq", 0);
+            if (s->deny_delete)
+                return fail(type, 400, 10010, "message delete not permitted");
             if (!p || !p->log || seq <= p->log->start() || seq > p->log->end())
                 return fail(type, 400, 10057, "no message found");
-            s->deleted.insert(static_cast<uint64_t>(seq));
-            std::string text;
-            for (const uint64_t d : s->deleted)
-                text += std::to_string(d) + "\n";
-            socketley::replace_file(p->log->dir() + "/nats-deleted", text, socketley::durability::data, nullptr);
+            forget_seq(*s, static_cast<uint64_t>(seq));
+            save_deleted(*s);
             return reply_json(reply, "{\"type\":" + q(type) + ",\"success\":true}");
         }
         return fail(type, 400, 10003, "unknown stream operation");
@@ -1278,6 +1621,7 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             k->max_deliver = num_of(*cfg, "max_deliver", -1);
             k->max_ack_pending = num_of(*cfg, "max_ack_pending", 1000);
             k->idle_heartbeat_ms = num_of(*cfg, "idle_heartbeat", 0) / 1000000;
+            k->headers_only = bool_of(*cfg, "headers_only", false);
             if (const std::string fs = str_of(*cfg, "filter_subject"); !fs.empty())
                 k->filters.push_back(fs);
             for (const auto& fs : strings_of(*cfg, "filter_subjects"))
@@ -1301,7 +1645,25 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             const uint64_t last = p && p->log ? static_cast<uint64_t>(p->log->end()) : 0;
             if (k->deliver_policy == "new")
                 k->next_seq = last + 1;
-            else if (k->deliver_policy == "last" || k->deliver_policy == "last_per_subject")
+            else if (k->deliver_policy == "last_per_subject")
+            {
+                // The newest of each subject the consumer filters, oldest first, then what comes after.
+                if (!s->indexed)
+                {
+                    build_index(*s);
+                    s->indexed = true;
+                }
+                std::vector<uint64_t> newest;
+                for (const auto& [sj, seqs] : s->by_subject)
+                    if (!seqs.empty() &&
+                        (k->filters.empty() || std::any_of(k->filters.begin(), k->filters.end(),
+                                                           [&](const std::string& f) { return matches(f, sj); })))
+                        newest.push_back(seqs.back());
+                std::sort(newest.begin(), newest.end());
+                k->first_seqs.assign(newest.begin(), newest.end());
+                k->next_seq = last + 1;
+            }
+            else if (k->deliver_policy == "last")
                 k->next_seq = std::max<uint64_t>(first, last);
             else if (k->deliver_policy == "by_start_sequence")
                 k->next_seq = std::max<uint64_t>(first, static_cast<uint64_t>(num_of(*cfg, "opt_start_seq", 1)));
@@ -1321,8 +1683,11 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             const std::string info = consumer_info(*s, *k);
             s->consumers[name] = std::move(k);
             save_consumers(*s);
+            // Answered before the first delivery, as nats-server does: a client asks the consumer's info next and
+            // reads what came before that answer as delivered.
+            reply_json(reply, "{\"type\":" + q(type) + "," + info.substr(1));
             pump(*s);
-            return reply_json(reply, "{\"type\":" + q(type) + "," + info.substr(1));
+            return;
         }
         const std::string cname(next_op ? t[6] : (t.size() >= 6 ? t[5] : std::string_view()));
         auto kit = s->consumers.find(cname);
@@ -1401,6 +1766,18 @@ void nats_front::pump_consumer(js_stream& s, js_consumer& k, int64_t now_ms)
     partition* p = m_run.local(s.topic, 0);
     if (!p || !p->log)
         return;
+    // A push consumer delivers only while someone listens on its subject, as nats-server's does: a client may make
+    // the consumer before it subscribes, and what came before would be lost.
+    if (push)
+    {
+        bool heard = false;
+        for (const auto& w : m_conns)
+            if (auto c = w.lock(); c && c->connected && !c->dead)
+                for (const auto& [sid, sub] : c->subs)
+                    heard = heard || matches(sub.subject, k.deliver_subject);
+        if (!heard)
+            return;
+    }
     const uint64_t last = static_cast<uint64_t>(stream_run::readable_end(*p));
     for (;;)
     {
@@ -1414,6 +1791,12 @@ void nats_front::pump_consumer(js_stream& s, js_consumer& k, int64_t now_ms)
         {
             seq = k.redeliver.front();
             k.redeliver.pop_front();
+            again = true;
+        }
+        else if (!k.first_seqs.empty())
+        {
+            seq = k.first_seqs.front();
+            k.first_seqs.pop_front();
             again = true;
         }
         else if (k.next_seq <= last)
@@ -1451,11 +1834,28 @@ void nats_front::pump_consumer(js_stream& s, js_consumer& k, int64_t now_ms)
         const uint32_t deliveries = ++k.deliveries[got];
         const uint64_t cseq = ++k.cseq;
         k.delivered_sseq = std::max(k.delivered_sseq, got);
-        const uint64_t pending = last > got ? last - got : 0;
+        uint64_t pending = last > got ? last - got : 0;
+        if (s.indexed && !k.filters.empty())
+        {
+            pending = k.first_seqs.size();
+            for (const auto& [sj, seqs] : s.by_subject)
+                if (std::any_of(k.filters.begin(), k.filters.end(), [&](const std::string& f) { return matches(f, sj); }))
+                    pending += static_cast<uint64_t>(seqs.end() - std::lower_bound(seqs.begin(), seqs.end(), k.next_seq));
+        }
         const std::string ack = "$JS.ACK." + s.name + "." + k.name + "." + std::to_string(deliveries) + "." +
                                 std::to_string(got) + "." + std::to_string(cseq) + "." + std::to_string(ts * 1000000) +
                                 "." + std::to_string(pending);
         const std::string to = push ? k.deliver_subject : k.waiting.front().reply;
+        if (k.headers_only)
+        {
+            // Its headers and its size alone.
+            const std::string size_line = "Nats-Msg-Size: " + std::to_string(data.size()) + "\r\n";
+            if (const size_t first = hdr.find("\r\n"); first != std::string::npos)
+                hdr.insert(first + 2, size_line);
+            else
+                hdr = "NATS/1.0\r\n" + size_line + "\r\n";
+            data.clear();
+        }
         // The message to its consumer, its subject the original, its reply the ack subject.
         {
             std::erase_if(m_conns, [](const std::weak_ptr<nconn>& w) {
@@ -1636,12 +2036,94 @@ void nats_front::tick(int64_t now_ms)
             if (++c->pings_out > 2)
             {
                 err(c, "Stale Connection", true);
-                m_server.flush(c);
+                flush_conn(c);
                 continue;
             }
             c->queue_out("PING\r\n");
-            m_server.flush(c);
+            flush_conn(c);
         }
+}
+
+}   // namespace socketley::stream
+
+// ─── NATS over --web's WebSocket (P4) ───────────────────────────────────────
+
+namespace socketley::stream
+{
+
+void stream_run::nats_ws_in(uint8_t op, uint64_t id, std::string_view bytes, const sockaddr_storage* peer)
+{
+    // Shard 0 holds the NATS front: here at once, from another shard over the channel.
+    if (m_shard == 0)
+    {
+        if (!m_nats)
+            return nats_ws_out(m_shard, id, {}, true);
+        if (op == 1)
+            m_nats->bridge_open(m_shard, id, peer ? *peer : sockaddr_storage{});
+        else if (op == 2)
+            m_nats->bridge_in(m_shard, id, bytes);
+        else
+            m_nats->bridge_closed(m_shard, id);
+        return;
+    }
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::nats_ws));
+    w.u8(op);
+    w.u32(m_shard);
+    w.u64(id);
+    w.bytes(op == 1 && peer ? std::string_view(reinterpret_cast<const char*>(peer), sizeof *peer) : bytes);
+    ask(0, w.take(), [](bool, std::string_view) {});
+}
+
+void stream_run::nats_ws_out(uint32_t shard, uint64_t id, std::string_view bytes, bool close)
+{
+    if (shard == m_shard)
+    {
+        if (m_web)
+            m_web->nats_out(id, bytes, close);
+        return;
+    }
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::nats_ws));
+    w.u8(close ? 5 : 4);
+    w.u32(shard);
+    w.u64(id);
+    w.bytes(bytes);
+    ask(shard, w.take(), [](bool, std::string_view) {});
+}
+
+void stream_run::nats_ws_verb(uint64_t ticket, std::string_view payload)
+{
+    // Only the stream's own shards speak this, as the channel stamps them: no other runtime opens NATS clients here.
+    if (request_channel::serving().from != m_owner.get_name())
+        return complete(ticket, "error: only the stream's own shards");
+    socketley::bytes::reader r(payload);
+    uint8_t vb = 0, op = 0;
+    uint32_t shard = 0;
+    uint64_t id = 0;
+    std::string bytes;
+    if (!r.marker(command_prefix) || !r.u8(vb) || !r.u8(op) || !r.u32(shard) || !r.u64(id) || !r.bytes(bytes, 64u << 20))
+        return complete(ticket, "error: the command is cut off");
+    complete(ticket, "ok");
+    if (op >= 4)
+    {
+        if (m_web)
+            m_web->nats_out(id, bytes, op == 5);
+        return;
+    }
+    if (m_shard != 0 || !m_nats)
+        return nats_ws_out(shard, id, {}, true);
+    if (op == 1)
+    {
+        sockaddr_storage peer{};
+        if (bytes.size() == sizeof peer)
+            std::memcpy(&peer, bytes.data(), sizeof peer);
+        m_nats->bridge_open(shard, id, peer);
+    }
+    else if (op == 2)
+        m_nats->bridge_in(shard, id, bytes);
+    else
+        m_nats->bridge_closed(shard, id);
 }
 
 }   // namespace socketley::stream

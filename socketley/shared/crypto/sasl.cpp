@@ -195,6 +195,20 @@ bool scram_server::client_first(std::string_view msg, std::string& user, std::st
     return true;
 }
 
+std::string_view scram_server::extension(std::string_view key) const
+{
+    const std::string_view bare(m_client_first_bare);
+    for (size_t at = 0; at < bare.size();)
+    {
+        const size_t comma = std::min(bare.find(',', at), bare.size());
+        const std::string_view a = bare.substr(at, comma - at);
+        if (a.size() > key.size() && a.starts_with(key) && a[key.size()] == '=')
+            return a.substr(key.size() + 1);
+        at = comma + 1;
+    }
+    return {};
+}
+
 std::string scram_server::server_first(const scram_credential& c, std::string_view nonce)
 {
     m_cred = c;

@@ -2955,6 +2955,23 @@ project "fuzz_metrics_otlp"
 
     fuzz_target_settings()
 
+project "fuzz_amqp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_amqp.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/amqp/amqp_wire.cpp",
+        "socketley/runtime/stream/amqp/amqp10_codec.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_kafka_request"
     kind "ConsoleApp"
     language "C++"

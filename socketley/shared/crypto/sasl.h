@@ -80,6 +80,8 @@ public:
     // Whether the client's proof is right; the server-final-message ("v=...") to send it, or "e=..." when not.
     bool client_final(std::string_view msg, std::string& server_final, std::string& why);
     const std::string& user() const { return m_user; }
+    // An extension of the client-first-message (RFC 5802 5.1, Kafka's tokenauth=true): its value, empty when absent.
+    std::string_view extension(std::string_view key) const;
 
 private:
     scram_hash m_hash;

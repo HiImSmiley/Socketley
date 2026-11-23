@@ -45,6 +45,8 @@ struct wconn : socketley::http::server_conn
     // A sign-in by the idp's cookie or a person's token, which the stream ends with.
     std::string idp_sub, idp_sid;
     int64_t idp_signed_in_ms{0};
+    // NATS over WebSocket (P4, /~nats): its frames' bytes go to shard 0's NATS front, which answers through this.
+    bool nats_ws{false};
 };
 
 class web_front : public socketley::http::conn_hooks
@@ -65,6 +67,9 @@ public:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     bool keeps_open(const socketley::http::server_conn& c) const override;
     bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    // What shard 0's NATS front sent a WebSocket client of this port, or its end.
+    void nats_out(uint64_t id, std::string_view bytes, bool close);
 
 private:
     // The webhooks taken, by their signature, until their time is past: a delivery sent again is answered and not
@@ -127,6 +132,11 @@ private:
     void pump_sse(const std::shared_ptr<wconn>& c);
     void took_records(const std::shared_ptr<wconn>& c, uint32_t part, std::string_view reply);
     void inbox(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic);
+    // /~nats: the WebSocket handshake, then the client's frames read.
+    void open_nats(const std::shared_ptr<wconn>& c, const web_request& rq);
+    void nats_read(const std::shared_ptr<wconn>& c);
+    std::map<uint64_t, std::weak_ptr<wconn>> m_nats_ws;
+    uint64_t m_next_ws{1};
 
     stream_run& m_run;
     socketley::http::conn_server m_http;

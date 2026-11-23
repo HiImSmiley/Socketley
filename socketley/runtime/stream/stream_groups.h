@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "stream_streams.h"
 #include "stream_topics.h"
 #include "../../shared/util/regex.h"
 
@@ -183,15 +184,31 @@ struct consumer_answer
     std::optional<tp_set> assignment;
 };
 
-enum class group_kind : uint8_t { classic, consumer };
+enum class group_kind : uint8_t { classic, consumer, streams };
 // KIP-848's state of a consumer group: Empty, Assigning, Reconciling, Stable.
 const char* consumer_state_name(const consumer_group& cg);
+// KIP-1071's state of a streams group: Empty, NotReady, Assigning, Reconciling, Stable.
+inline const char* streams_state_name(const streams::group& g)
+{
+    if (g.members.empty())
+        return "Empty";
+    if (!g.status.empty() && g.status.front().first != streams::assignment_delayed)
+        return "NotReady";
+    if (g.assignment_epoch < g.epoch)
+        return "Assigning";
+    for (const auto& [id, m] : g.members)
+        if (m.epoch != g.assignment_epoch)
+            return "Reconciling";
+    return "Stable";
+}
 
 struct group
 {
     std::string id;
     group_kind kind{group_kind::classic};
     std::unique_ptr<consumer_group> cg;
+    // A Kafka Streams group (KIP-1071).
+    std::shared_ptr<streams::group> sg;
     group_state state{group_state::empty};
     std::string protocol_type;
     std::string protocol_name;
@@ -280,6 +297,9 @@ public:
     static bool memberless(const group& g);
     // The partitions of a KIP-848 group's topics no member is subscribed to, for OffsetDelete.
     static bool subscribed_to(const group& g, std::string_view topic);
+
+    // The group of that id, made when there is none.
+    group& make(std::string_view id) { return get_or_make(id); }
 
 private:
     group& get_or_make(std::string_view id);
