@@ -117,6 +117,21 @@ workspace "Socketley"
         end
     end
 
+    -- GCC 12 (Ubuntu 22.04's g++-12, which builds the package on the oldest glibc served) warns where it cannot follow
+    -- a std::string's length through `"literal" + std::string&&` and pair moves: -Wrestrict, -Wstringop-overflow and
+    -- -Warray-bounds on memcpy in char_traits.h with bounds past PTRDIFF_MAX (GCC bugs 105329, 105651, fixed in 13).
+    -- Measured 2026-11-23: 52 such warnings at 50 places of every runtime and none of them real. Those three are turned
+    -- off for GCC 12 alone, asked of the compiler the build uses; every later GCC keeps them.
+    if os.outputof then
+        local cxx = os.getenv("CXX") or "g++"
+        local major = os.outputof(cxx .. " -dumpversion 2>/dev/null")
+        if major and major:match("^12") then
+            local quiet = { "-Wno-restrict", "-Wno-stringop-overflow", "-Wno-array-bounds" }
+            buildoptions(quiet)
+            linkoptions(quiet)
+        end
+    end
+
     -- Which linker Dev can actually use, asked rather than assumed.
     --
     -- This was `-fuse-ld=lld-18`, and it meant Dev did not link at all under the
