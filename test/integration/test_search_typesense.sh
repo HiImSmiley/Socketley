@@ -43,7 +43,7 @@ T GET '/collections/books/documents/search?q=*&query_by=title&filter_by=year:>19
 T GET '/collections/books/documents/search?q=*&query_by=title&facet_by=author' | J 'print("facets", sorted((c["value"], c["count"]) for c in d["facet_counts"][0]["counts"]))'
 T GET '/collections/books/documents/search?q=*&query_by=title&group_by=author&group_limit=1' | J 'print("group_by", d["found"], [(g["group_key"], len(g["hits"])) for g in d["grouped_hits"]])'
 T PUT /collections/books/synonyms/s1 --data '{"synonyms":["sand","dune"]}' | J 'print("synonym", d.get("id"))'
-T GET '/collections/books/documents/search?q=sand&query_by=title' | J 'print("by synonym", [h["document"]["id"] for h in d["hits"]])'
+T GET '/collections/books/documents/search?q=sand&query_by=title' | J 'print("by synonym", sorted(h["document"]["id"] for h in d["hits"]))'
 T PUT /collections/books/overrides/o1 --data '{"rule":{"query":"tolkien","match":"exact"},"includes":[{"id":"3","position":1}],"excludes":[{"id":"2"}]}' | J 'print("override", d.get("id"))'
 T GET '/collections/books/documents/search?q=tolkien&query_by=author' | J 'print("curated", [h["document"]["id"] for h in d["hits"]])'
 T PUT /aliases/library --data '{"collection_name":"books"}' | J 'print("alias", d)'

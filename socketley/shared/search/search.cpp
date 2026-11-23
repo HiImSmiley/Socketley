@@ -919,6 +919,7 @@ enum class rule_kind : uint8_t
     word_position,
     exactness,
     other,
+    exact_field,   // x-socketley-exactField: a field that is the query whole first, as Typesense's exact match
 };
 
 rule_kind kind_of(const std::string& rule)
@@ -930,6 +931,7 @@ rule_kind kind_of(const std::string& rule)
            : rule == "wordPosition"  ? rule_kind::word_position
            : rule == "exactness"     ? rule_kind::exactness
                                      : rule_kind::other;
+           : rule == "x-socketley-exactField" ? rule_kind::exact_field
 }
 
 class searcher
@@ -1760,10 +1762,10 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
         p.rank = p.max_rank - std::min(cost, max);
         return p;
     }
-    if (kind == rule_kind::exactness)
+    if (kind == rule_kind::exactness || kind == rule_kind::exact_field)
     {
         // A field that starts with the query's words, in order and as typed; all of it when its count is theirs.
-        std::vector<std::string> exact;
+        std::vector<std::string> typed;
         bool run = true;
         for (uint32_t t = 0; t < m_q.terms.size() && run; ++t)
         {
@@ -1773,54 +1775,78 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
                 break;
             }
             for (const auto& w : m_q.terms[t].words)
-                exact.push_back(w);
+                typed.push_back(w);
         }
-        const char* type = "noExactMatch";
-        if (!exact.empty())
-        {
-            size_t seg = 0, local = 0;
-            if (m_v.locate(o, seg, local))
+        // Where a field starts with these words in order, and whether it is all of them.
+        const auto match_type = [&](const std::vector<std::string>& exact) {
+            const char* type = "noExactMatch";
+            if (!exact.empty())
             {
-                const segment& s = *m_v.segs[seg];
-                std::vector<uint32_t> ps;
-                std::map<uint16_t, std::vector<bool>> per_field;
-                for (size_t k = 0; k < exact.size(); ++k)
+                size_t seg = 0, local = 0;
+                if (m_v.locate(o, seg, local))
                 {
-                    if (exact[k].empty())
-                        continue;
-                    // A word the document does not hold has no position in it: no search for one.
-                    if (!m_words.docs(exact[k], false).contains(o))
-                        break;
-                    ps.clear();
-                    m_words.positions(exact[k], o, ps);
-                    for (const uint32_t pos : ps)
-                        if (pos_at(pos) == bucketed(static_cast<uint32_t>(k)))
-                        {
-                            auto& v = per_field[pos_fid(pos)];
-                            v.resize(exact.size(), false);
-                            v[k] = true;
-                        }
-                }
-                for (const auto& [fid, got] : per_field)
-                {
-                    bool all = true;
+                    const segment& s = *m_v.segs[seg];
+                    std::vector<uint32_t> ps;
+                    std::map<uint16_t, std::vector<bool>> per_field;
                     for (size_t k = 0; k < exact.size(); ++k)
-                        all = all && (exact[k].empty() || got[k]);
-                    if (!all)
-                        continue;
-                    uint32_t count = 0xffff;
-                    for (const uint32_t x : s.fields_of(local))
-                        if ((x >> 16) == fid)
-                            count = x & 0xffff;
-                    if (count == exact.size() && count <= 30)
                     {
-                        type = "exactMatch";
-                        break;
+                        if (exact[k].empty())
+                            continue;
+                        // A word the document does not hold has no position in it: no search for one.
+                        if (!m_words.docs(exact[k], false).contains(o))
+                            break;
+                        ps.clear();
+                        m_words.positions(exact[k], o, ps);
+                        for (const uint32_t pos : ps)
+                            if (pos_at(pos) == bucketed(static_cast<uint32_t>(k)))
+                            {
+                                auto& v = per_field[pos_fid(pos)];
+                                v.resize(exact.size(), false);
+                                v[k] = true;
+                            }
                     }
-                    type = "matchesStart";
+                    for (const auto& [fid, got] : per_field)
+                    {
+                        bool all = true;
+                        for (size_t k = 0; k < exact.size(); ++k)
+                            all = all && (exact[k].empty() || got[k]);
+                        if (!all)
+                            continue;
+                        uint32_t count = 0xffff;
+                        for (const uint32_t x : s.fields_of(local))
+                            if ((x >> 16) == fid)
+                                count = x & 0xffff;
+                        if (count == exact.size() && count <= 30)
+                        {
+                            type = "exactMatch";
+                            break;
+                        }
+                        type = "matchesStart";
+                    }
                 }
             }
         }
+            return type;
+        };
+        const char* type = match_type(typed);
+        // The field rule takes a one-word query's synonyms as typed too, as Typesense counts an exact match.
+        if (kind == rule_kind::exact_field && std::strcmp(type, "exactMatch") != 0 && m_q.terms.size() == 1 &&
+            !m_nodes.empty() && active[0])
+            for (const deriv& d : m_nodes[0].derivs)
+                if (d.typos == 0 && !d.prefix_of && !d.range && !d.exact && !d.words.empty() &&
+                    std::strcmp(match_type(d.words), "exactMatch") == 0)
+                {
+                    type = "exactMatch";
+                    break;
+                }
+        // The field rule knows only a field that is the query whole, and every other document alike.
+        if (kind == rule_kind::exact_field)
+        {
+            p.rank = std::strcmp(type, "exactMatch") == 0 ? 2 : 1;
+            p.max_rank = 2;
+            if (detail)
+                p.json = std::string("\"matchType\":\"") + (p.rank == 2 ? "exactMatch" : "noExactMatch") + "\"";
+            return p;
         if (std::strcmp(type, "exactMatch") == 0 || std::strcmp(type, "matchesStart") == 0)
         {
             p.rank = std::strcmp(type, "exactMatch") == 0 ? 3 : 2;
@@ -1937,7 +1963,8 @@ bool searcher::parse_rules(search_error& err)
     for (const std::string& r : m_s.ranking_rules)
     {
         const bool relevancy = r == "words" || r == "typo" || r == "proximity" || r == "attribute" ||
-                               r == "attributeRank" || r == "wordPosition" || r == "exactness";
+                               r == "attributeRank" || r == "wordPosition" || r == "exactness" ||
+                               r == "x-socketley-exactField";
         if (m_placeholder && relevancy)
             continue;
         if (relevancy && m_r.strategy == matching::all && r == "words")

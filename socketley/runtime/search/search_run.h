@@ -415,6 +415,8 @@ private:
     void load_ts_meta();
     void save_ts_meta();
     std::map<std::string, std::string> m_ts_aliases;
+    // Typesense 30's synonym and curation sets by name, each its items (objects with an `id`), which collections name.
+    std::map<std::string, json::jvalue> m_ts_synonym_sets, m_ts_curation_sets;
     std::map<std::string, uint64_t> m_ts_key_ids;   // a key's uid -> the number Typesense calls it by
     uint64_t m_ts_next_key{1};
     uint64_t m_ts_next_doc{1};
@@ -699,13 +701,13 @@ private:
     void finish(task& t, std::string details, std::string error);
     void finish_batch(std::vector<task*>& batch);
     void persist_task(const task& t);
-    void load_tasks();
-    void save_meta();
     // A task's line of tasks.log as it stands: what it sent only while it is still to run.
     std::string task_line(const task& t) const;
     // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
     // a replica may still be sent; one behind them is sent a copy.
     void compact_tasks(size_t keep);
+    void load_tasks();
+    void save_meta();
     void save_keys();
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
     bool load_api_keys();

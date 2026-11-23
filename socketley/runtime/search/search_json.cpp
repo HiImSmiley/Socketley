@@ -399,7 +399,7 @@ jvalue sorted_set(std::vector<std::string> v)
 bool valid_rule(const std::string& r)
 {
     static const std::set<std::string> plain = {"words", "typo", "proximity", "attribute", "attributeRank",
-                                                "wordPosition", "sort", "exactness"};
+                                                "wordPosition", "sort", "exactness", "x-socketley-exactField"};
     if (plain.count(r))
         return true;
     const size_t colon = r.rfind(':');

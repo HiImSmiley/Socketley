@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <set>
+#include <tuple>
 
 #include "../../shared/crypto/mac.h"
 #include "../../shared/json/json_escape.h"
@@ -16,9 +18,9 @@
 #include "search_es.h"
 #include "search_instance.h"
 #include "search_json.h"
+#include "ts_filter.h"
 
 namespace socketley::search
-#include "ts_filter.h"
 {
 
 namespace
@@ -202,15 +204,37 @@ uint64_t search_run::ts_settings(const std::string& uid, const jvalue& meta)
     star.items.push_back(st);
     patch.members.emplace_back("filterableAttributes", star);
     patch.members.emplace_back("sortableAttributes", star);
+    // Typesense's text match: words, typos, proximity, the field's place in query_by, a field that is the query whole
+    // first (its prioritize_exact_match) -- no word position, no start of a field -- and only then the sort.
+    jvalue rules;
+    rules.k = jvalue::kind::array;
+    for (const char* r : {"words", "typo", "proximity", "attributeRank", "x-socketley-exactField", "sort"})
+    {
+        jvalue x;
+        x.k = jvalue::kind::string;
+        x.s = r;
+        rules.items.push_back(x);
+    }
+    patch.members.emplace_back("rankingRules", rules);
     for (const auto& [ts_name, meili] : {std::pair<const char*, const char*>{"token_separators", "separatorTokens"},
                                          {"symbols_to_index", "nonSeparatorTokens"}})
         if (const jvalue* x = ts_at(meta, ts_name); x && x->k == jvalue::kind::array)
             patch.members.emplace_back(meili, *x);
     jvalue syn;
     syn.k = jvalue::kind::object;
+    // The collection's own definitions (the API before 30) and the items of each synonym set it names.
+    std::vector<const jvalue*> synonym_defs;
     if (const jvalue* defs = ts_at(meta, "x-synonyms"); defs && defs->k == jvalue::kind::object)
         for (const auto& [id, d] : defs->members)
+            synonym_defs.push_back(&d);
+    if (const jvalue* sets = ts_at(meta, "synonym_sets"); sets && sets->k == jvalue::kind::array)
+        for (const jvalue& name : sets->items)
+            if (const auto it = m_ts_synonym_sets.find(text_of(name)); it != m_ts_synonym_sets.end())
+                for (const jvalue& item : it->second.items)
+                    synonym_defs.push_back(&item);
+    for (const jvalue* dp : synonym_defs)
         {
+            const jvalue& d = *dp;
             const jvalue* words = ts_at(d, "synonyms");
             if (!words || words->k != jvalue::kind::array)
                 continue;
@@ -271,6 +295,10 @@ void search_run::load_ts_meta()
     if (const jvalue* a = ts_at(d, "aliases"))
         for (const auto& [k, v] : a->members)
             m_ts_aliases[k] = text_of(v);
+    for (auto [slot, sets] : {std::pair{"synonym_sets", &m_ts_synonym_sets}, {"curation_sets", &m_ts_curation_sets}})
+        if (const jvalue* a = ts_at(d, slot); a && a->k == jvalue::kind::object)
+            for (const auto& [k, v] : a->members)
+                (*sets)[k] = v;
     if (const jvalue* ks = ts_at(d, "keys"))
         for (const auto& [uid, id] : ks->members)
         {
@@ -296,7 +324,21 @@ void search_run::save_ts_meta()
         out += (first ? "" : ",") + q(uid) + ":" + std::to_string(id);
         first = false;
     }
-    out += "}}";
+    out += "}";
+    for (auto [slot, sets] : {std::pair{"synonym_sets", &m_ts_synonym_sets}, {"curation_sets", &m_ts_curation_sets}})
+    {
+        out += std::string(",\"") + slot + "\":{";
+        first = true;
+        for (const auto& [name, items] : *sets)
+        {
+            std::string one;
+            write_json(one, items);
+            out += (first ? "" : ",") + q(name) + ":" + one;
+            first = false;
+        }
+        out += "}";
+    }
+    out += "}";
     const std::string path = m_dir + "/ts.json";
     m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
 }
@@ -433,6 +475,159 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             return *e;
         return out(200, first == "stats.json" ? "{\"latency_ms\":{},\"requests_per_second\":{},\"pending_write_batches\":0}"
                                               : "{\"system_memory_used_bytes\":\"0\",\"typesense_memory_active_bytes\":\"0\"}");
+    }
+
+    // ---- synonym and curation sets (Typesense 30): named lists of items that collections take by name ----
+    if (first == "synonym_sets" || first == "curation_sets")
+    {
+        const bool synonyms = first == "synonym_sets";
+        auto& sets = synonyms ? m_ts_synonym_sets : m_ts_curation_sets;
+        const std::string kind = synonyms ? "Synonym set" : "Curation set";
+        const auto set_json = [&](const std::string& name, const jvalue& items) {
+            std::string list;
+            write_json(list, items);
+            return "{\"items\":" + list + ",\"name\":" + q(name) + "}";
+        };
+        // An item as Typesense keeps it: its id, and a synonym's root (empty for every word alike).
+        const auto shaped = [&](jvalue item, const std::string& id, std::string& why) {
+            std::erase_if(item.members, [](const auto& kv) { return kv.first == "id"; });
+            if (synonyms)
+            {
+                const jvalue* words = ts_at(item, "synonyms");
+                if (!words || words->k != jvalue::kind::array)
+                    why = "Could not find an array of `synonyms`";
+                if (!ts_at(item, "root"))
+                {
+                    jvalue root;
+                    root.k = jvalue::kind::string;
+                    item.members.emplace_back("root", root);
+                }
+            }
+            else if (!ts_at(item, "rule"))
+                why = "Parameter `rule` is required.";
+            jvalue idv;
+            idv.k = jvalue::kind::string;
+            idv.s = id;
+            item.members.insert(item.members.begin(), {"id", idv});
+            return item;
+        };
+        // Every collection naming the set takes its synonyms again; curation sets are read as a search starts.
+        const auto refresh = [&](const std::string& name) {
+            std::vector<uint64_t> waits;
+            if (!synonyms)
+                return waits;
+            for (const auto& [uid, ix] : m_indexes)
+            {
+                const jvalue meta = ts_meta(*ix);
+                if (const jvalue* named = ts_at(meta, "synonym_sets"); named && named->k == jvalue::kind::array)
+                    for (const jvalue& n : named->items)
+                        if (text_of(n) == name)
+                        {
+                            waits.push_back(ts_settings(uid, meta));
+                            break;
+                        }
+            }
+            return waits;
+        };
+        const auto reply = [&](std::vector<uint64_t> waits, std::string body) {
+            return es_wait(r, std::move(waits), [body] {
+                response x;
+                x.body = body;
+                return x;
+            });
+        };
+        if (p.size() == 1)
+        {
+            if (m != "GET")
+                return fail(405, "Method Not Allowed");
+            if (auto e = auth("settings.get"))
+                return *e;
+            std::string list;
+            for (const auto& [name, items] : sets)
+                list += (list.empty() ? "" : ",") + set_json(name, items);
+            return out(200, "[" + list + "]");
+        }
+        const std::string name = p[1];
+        const auto it = sets.find(name);
+        if (auto e = auth(m == "GET" ? "settings.get" : "settings.update"))
+            return *e;
+        if (p.size() == 2)
+        {
+            if (m == "GET")
+                return it == sets.end() ? fail(404, kind + " `" + name + "` not found.") : out(200, set_json(name, it->second));
+            if (m == "DELETE")
+            {
+                if (it == sets.end())
+                    return fail(404, kind + " `" + name + "` not found.");
+                sets.erase(it);
+                save_ts_meta();
+                return reply(refresh(name), "{\"name\":" + q(name) + "}");
+            }
+            if (m != "PUT")
+                return fail(405, "Method Not Allowed");
+            jvalue b;
+            if (!read_body(b) || !ts_at(b, "items") || ts_at(b, "items")->k != jvalue::kind::array)
+                return fail(400, "Parameter `items` is required.");
+            jvalue items;
+            items.k = jvalue::kind::array;
+            for (const jvalue& x : ts_at(b, "items")->items)
+            {
+                std::string why;
+                const std::string id = ts_at(x, "id") ? text_of(*ts_at(x, "id")) : std::to_string(items.items.size());
+                items.items.push_back(shaped(x, id, why));
+                if (!why.empty())
+                    return fail(400, why);
+            }
+            sets[name] = items;
+            save_ts_meta();
+            return reply(refresh(name), set_json(name, items));
+        }
+        if (it == sets.end())
+            return fail(404, kind + " `" + name + "` not found.");
+        if (p.size() < 3 || p[2] != "items" || p.size() > 4)
+            return fail(404, "Not Found");
+        jvalue& items = it->second;
+        if (p.size() == 3)
+        {
+            if (m != "GET")
+                return fail(405, "Method Not Allowed");
+            std::string list;
+            write_json(list, items);
+            return out(200, list);
+        }
+        const std::string id = p[3];
+        const auto at = std::find_if(items.items.begin(), items.items.end(),
+                                     [&](const jvalue& x) { return ts_at(x, "id") && text_of(*ts_at(x, "id")) == id; });
+        const auto item_json = [](const jvalue& x) {
+            std::string one;
+            write_json(one, x);
+            return one;
+        };
+        if (m == "GET")
+            return at == items.items.end() ? fail(404, "Could not find that `id`.") : out(200, item_json(*at));
+        if (m == "DELETE")
+        {
+            if (at == items.items.end())
+                return fail(404, "Could not find that `id`.");
+            items.items.erase(at);
+            save_ts_meta();
+            return reply(refresh(name), "{\"id\":" + q(id) + "}");
+        }
+        if (m != "PUT")
+            return fail(405, "Method Not Allowed");
+        jvalue b;
+        if (!read_body(b) || b.k != jvalue::kind::object)
+            return fail(400, "Bad JSON.");
+        std::string why;
+        jvalue item = shaped(b, id, why);
+        if (!why.empty())
+            return fail(400, why);
+        if (at != items.items.end())
+            *at = item;
+        else
+            items.items.push_back(item);
+        save_ts_meta();
+        return reply(refresh(name), item_json(item));
     }
 
     // ---- aliases ----
@@ -652,6 +847,12 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             return fail(400, "Collection name `" + name + "` is not valid.");
         if (find_index(name))
             return fail(409, "A collection with name `" + name + "` already exists.");
+        for (auto [slot, sets, kind] : {std::tuple{"synonym_sets", &m_ts_synonym_sets, "Synonym set"},
+                                        {"curation_sets", &m_ts_curation_sets, "Curation set"}})
+            if (const jvalue* named = ts_at(b, slot); named && named->k == jvalue::kind::array)
+                for (const jvalue& n : named->items)
+                    if (!sets->count(text_of(n)))
+                        return fail(404, std::string(kind) + " `" + text_of(n) + "` not found.");
         task t;
         t.type = "indexCreation";
         t.index_uid = name;
@@ -704,8 +905,19 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             if (auto e = auth("settings.update", uid))
                 return *e;
             jvalue b, meta = ts_meta(*ix);
-            if (!read_body(b) || !ts_at(b, "fields"))
+            if (!read_body(b) || (!ts_at(b, "fields") && !ts_at(b, "synonym_sets") && !ts_at(b, "curation_sets")))
                 return fail(400, "Parameter `fields` is required.");
+            // The sets a collection takes, each one that is there, in place of those it took.
+            for (auto [slot, sets, kind] : {std::tuple{"synonym_sets", &m_ts_synonym_sets, "Synonym set"},
+                                            {"curation_sets", &m_ts_curation_sets, "Curation set"}})
+                if (const jvalue* named = ts_at(b, slot); named && named->k == jvalue::kind::array)
+                {
+                    for (const jvalue& n : named->items)
+                        if (!sets->count(text_of(n)))
+                            return fail(404, std::string(kind) + " `" + text_of(n) + "` not found.");
+                    std::erase_if(meta.members, [&](const auto& kv) { return kv.first == slot; });
+                    meta.members.emplace_back(slot, *named);
+                }
             jvalue* fields = nullptr;
             for (auto& [k, v] : meta.members)
                 if (k == "fields")
@@ -717,7 +929,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
                 meta.members.emplace_back("fields", a);
                 fields = &meta.members.back().second;
             }
-            for (const jvalue& f : ts_at(b, "fields")->items)
+            for (const jvalue& f : ts_at(b, "fields") ? ts_at(b, "fields")->items : std::vector<jvalue>{})
             {
                 const std::string name = ts_at(f, "name") ? text_of(*ts_at(f, "name")) : "";
                 std::erase_if(fields->items, [&](const jvalue& x) { return ts_at(x, "name") && text_of(*ts_at(x, "name")) == name; });
@@ -882,6 +1094,11 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
         write_json(s, d);
         return s;
     };
+    // A stored document as a reader gets it: its displayedAttributes only, as the Meilisearch API shows it.
+    const auto shown_of = [&](const view& v, std::string_view stored) {
+        const std::vector<std::string>& d = v.settings->displayed;
+        return shown(std::find(d.begin(), d.end(), "*") == d.end() ? retrieved(v, stored, {"*"}) : std::string(stored));
+    };
     if (p.size() == 3)
     {
         if (m == "POST")
@@ -955,6 +1172,8 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
         if (auto e = auth("documents.add", uid))
             return *e;
         std::vector<jvalue> good;
+        // The ids this import takes, which a later line of it finds there as Typesense does.
+        std::set<std::string> taken;
         std::string lines;
         const bool return_id = params.count("return_id") && params.at("return_id") == "true";
         std::string_view rest = r.body;
@@ -973,7 +1192,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             if (why.empty())
             {
                 id = keyed(d);
-                const bool had = es_exists(uid, es_key(id));
+                const bool had = taken.count(id) || es_exists(uid, es_key(id));
                 if (action == "create" && had)
                     why = "A document with id " + id + " already exists.";
                 else if (action == "update" && !had)
@@ -985,6 +1204,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             if (why.empty())
             {
                 lines += "{\"success\":true" + (return_id ? ",\"id\":" + q(id) : std::string()) + "}";
+                taken.insert(id);
                 good.push_back(std::move(d));
             }
             else
@@ -1005,6 +1225,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
         if (auto e = auth("documents.get", uid))
             return *e;
         std::string all;
+        // Only the documents the asker's `_acl` tokens open, as a search finds them.
         for (const auto& v : ix->views())
             (w.master ? v->live : acl_visible(*v, acl_tokens_of(w))).each([&](uint32_t o) {
                 all += (all.empty() ? "" : "\n") + shown_of(*v, v->doc(o).text);
@@ -1075,6 +1296,11 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
                                   std::vector<std::pair<double, std::string>>* union_hits, uint64_t* union_found)
 {
     status = 200;
+    // Each filter_by apart -- the query's, a scoped key's, an override's -- each read whole and then joined, so no
+    // one of them can close another's parenthesis.
+    std::vector<std::string> filters;
+    if (const auto f = sp.find("filter_by"); f != sp.end() && !f->second.empty())
+        filters.push_back(f->second);
     // A scoped key's parameters: its filter_by joins the query's, the rest stand in for the query's.
     for (const auto& [k, v] : embedded.members)
     {
@@ -1096,21 +1322,25 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     const int64_t t0 = now_ns();
     const jvalue meta = ts_meta(*ix);
     std::string text = sp.count("q") ? sp["q"] : std::string();
-    // A stored document as a reader gets it: its displayedAttributes only, as the Meilisearch API shows it.
-    const auto shown_of = [&](const view& v, std::string_view stored) {
-        const std::vector<std::string>& d = v.settings->displayed;
-        return shown(std::find(d.begin(), d.end(), "*") == d.end() ? retrieved(v, stored, {"*"}) : std::string(stored));
-    };
     if (text == "*")
         text.clear();
     // Curation: the overrides whose rule the query meets pin and hide documents, filter, or take the matched words out.
     std::vector<std::pair<std::string, size_t>> pinned;
     std::vector<std::string> hidden;
+    std::vector<const jvalue*> curations;
     if (const jvalue* defs = ts_at(meta, "x-overrides"); defs && defs->k == jvalue::kind::object)
+        for (const auto& [id, d] : defs->members)
+            curations.push_back(&d);
+    if (const jvalue* sets = ts_at(meta, "curation_sets"); sets && sets->k == jvalue::kind::array)
+        for (const jvalue& name : sets->items)
+            if (const auto it = m_ts_curation_sets.find(text_of(name)); it != m_ts_curation_sets.end())
+                for (const jvalue& item : it->second.items)
+                    curations.push_back(&item);
     {
         const int64_t now_s = now_ns() / 1'000'000'000;
-        for (const auto& [id, d] : defs->members)
+        for (const jvalue* dp : curations)
         {
+            const jvalue& d = *dp;
             const jvalue* rule = ts_at(d, "rule");
             if (!rule)
                 continue;
@@ -1143,6 +1373,9 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
                 if (at != std::string::npos)
                     text.erase(at, rq.size());
             }
+            // The first rule met ends the curation unless it says to go on (stop_processing, true by default).
+            if (const jvalue* stop = ts_at(d, "stop_processing"); !stop || stop->k != jvalue::kind::boolean || stop->b)
+                break;
         }
     }
     // The Meilisearch query it is.
@@ -1195,6 +1428,10 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     for (const std::string& s : split(sp.count("sort_by") ? sp["sort_by"] : std::string(), ','))
         if (!s.starts_with("_text_match"))
             sorts.push_back(s);
+    // No sort_by: Typesense's own, the text match and then default_sorting_field descending.
+    if (sorts.empty() && !sp.count("sort_by"))
+        if (const jvalue* dsf = ts_at(meta, "default_sorting_field"); dsf && !text_of(*dsf).empty())
+            sorts.push_back(text_of(*dsf) + ":desc");
     if (!sorts.empty())
         mq.members.emplace_back("sort", list(sorts));
     const std::vector<std::string> facet_by = sp.count("facet_by") ? split(sp["facet_by"], ',') : std::vector<std::string>{};
@@ -1255,7 +1492,6 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     api_error err;
     if (!one_search(mq, w, uid, false, body, res, err))
     {
-        // Only the documents the asker's `_acl` tokens open, as a search finds them.
         status = err.status;
         return q(err.message);
     }
@@ -1341,11 +1577,6 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
         if (group_by.empty() && hits.size() > per_page)
             hits.resize(per_page);
     }
-    // Each filter_by apart -- the query's, a scoped key's, an override's -- each read whole and then joined, so no
-    // one of them can close another's parenthesis.
-    std::vector<std::string> filters;
-    if (const auto f = sp.find("filter_by"); f != sp.end() && !f->second.empty())
-        filters.push_back(f->second);
     uint64_t found = 0;
     for (const char* k : {"totalHits", "estimatedTotalHits"})
         if (const jvalue* x = ts_at(mr, k))
