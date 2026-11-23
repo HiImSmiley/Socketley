@@ -920,15 +920,12 @@ std::unique_ptr<index> index::open(const options& opts, std::string& why)
 
 bool index::manifest_changed()
 {
-    struct stat st{};
-    if (::stat((m_opts.dir + "/MANIFEST").c_str(), &st) != 0)
+    // By what it says, not by stat: replaced twice within one tick of the file system's clock, a manifest can come back
+    // with the inode (ext4 hands a freed one out again), the size and the time it had one read before.
+    std::string text;
+    if (!read_whole_file(m_opts.dir + "/MANIFEST", text) || text == m_manifest_seen)
         return false;
-    const std::array<uint64_t, 4> stamp{static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
-                                        static_cast<uint64_t>(st.st_mtim.tv_sec),
-                                        static_cast<uint64_t>(st.st_mtim.tv_nsec)};
-    if (stamp == m_manifest_stamp)
-        return false;
-    m_manifest_stamp = stamp;
+    m_manifest_seen = std::move(text);
     return true;
 }
 
@@ -939,7 +936,7 @@ bool index::refresh(std::string& why)
     if (load(why))
         return true;
     // A segment the writer merged away meanwhile: the next manifest names what replaced it.
-    m_manifest_stamp = {};
+    m_manifest_seen.clear();
     return false;
 }
 

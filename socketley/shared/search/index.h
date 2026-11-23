@@ -335,7 +335,8 @@ private:
     std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
     std::vector<uint64_t> m_retired;                    // segment files to delete once unused
     std::vector<std::weak_ptr<const segment>> m_retired_segs;
-    std::array<uint64_t, 4> m_manifest_stamp{};
+    // The manifest as last seen, by what it says (manifest_changed).
+    std::string m_manifest_seen;
     // Which of m_seg_ids are RAM segments, by id, and the journal generation the manifest names.
     std::vector<uint64_t> m_ram_ids;
     uint64_t m_journal_from{0};
