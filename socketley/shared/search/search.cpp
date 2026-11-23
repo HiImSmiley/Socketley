@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <deque>
 #include <memory>
 #include <functional>
@@ -1194,8 +1195,10 @@ private:
     score_part rank_of(const std::string& rule, rule_kind kind, ordinal o, bool detail);
     // Whether a rule ranks every document of this query alike.
     bool constant_rule(rule_kind kind) const;
-    void bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<score_part>& stack);
-    void emit(std::vector<ordinal>& docs, std::vector<score_part>& stack);
+    // Over a span of one buffer: each bucket is put in order where it lies and its groups ranked where they lie, so a
+    // level allocates no vector per group and copies no document twice.
+    void bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<score_part>& stack);
+    void emit(std::span<ordinal> docs, std::vector<score_part>& stack);
     std::string render(ordinal o, const std::vector<score_part>& parts);
     void facets(search_result& out);
 
@@ -2390,7 +2393,7 @@ bool searcher::parse_rules(search_error& err)
     return true;
 }
 
-void searcher::emit(std::vector<ordinal>& docs, std::vector<score_part>& stack)
+void searcher::emit(std::span<ordinal> docs, std::vector<score_part>& stack)
 {
     std::sort(docs.begin(), docs.end());
     for (const ordinal o : docs)
@@ -2426,7 +2429,7 @@ void searcher::emit(std::vector<ordinal>& docs, std::vector<score_part>& stack)
     }
 }
 
-void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<score_part>& stack)
+void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<score_part>& stack)
 {
     if (m_stop || m_out.size() >= m_need || docs.empty())
         return;
@@ -2582,11 +2585,10 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
             while (j < all.size() && all[order[j]].p.sortable.k == head.sortable.k &&
                    all[order[j]].p.sortable.number == head.sortable.number && all[order[j]].p.sortable.text == head.sortable.text)
                 ++j;
-            std::vector<ordinal> group;
             for (size_t k = i; k < j; ++k)
-                group.push_back(all[order[k]].o);
+                docs[k] = all[order[k]].o;
             stack.push_back(head);
-            bucket_sort(std::move(group), rule + 1, stack);
+            bucket_sort(docs.subspan(i, j - i), rule + 1, stack);
             stack.pop_back();
             i = j;
         }
@@ -2598,7 +2600,7 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
     if (!legacy && constant_rule(kind))
     {
         stack.push_back(rank_of(r, kind, docs.front(), true));
-        bucket_sort(std::move(docs), rule + 1, stack);
+        bucket_sort(docs, rule + 1, stack);
         stack.pop_back();
         return;
     }
@@ -2701,10 +2703,8 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         while (j < ranks.size() && ranks[order[j]].rank == head.rank && ranks[order[j]].max_rank == head.max_rank &&
                (!legacy || legacy_json[order[j]] == legacy_json[order[i]]))
             ++j;
-        std::vector<ordinal> group;
-        group.reserve(j - i);
         for (size_t k = i; k < j; ++k)
-            group.push_back(ranks[order[k]].o);
+            docs[k] = ranks[order[k]].o;
         // The details are the bucket's alone: rendered for its head, where every document ranked without them.
         if (legacy)
         {
@@ -2717,7 +2717,7 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         }
         else
             stack.push_back(rank_of(r, kind, head.o, true));
-        bucket_sort(std::move(group), rule + 1, stack);
+        bucket_sort(docs.subspan(i, j - i), rule + 1, stack);
         stack.pop_back();
         i = j;
     }
@@ -3601,7 +3601,8 @@ bool searcher::run(search_result& out, search_error& err)
             });
     }
     std::vector<score_part> stack;
-    bucket_sort(m_universe.to_vector(), 0, stack);
+    std::vector<ordinal> ranked = m_universe.to_vector();
+    bucket_sort(ranked, 0, stack);
     out.total = m_universe.size() >= m_distinct_dropped ? m_universe.size() - m_distinct_dropped : 0;
     out.cut = m_cut;
     // Counted and faceted over what was checked, never over what was not.
