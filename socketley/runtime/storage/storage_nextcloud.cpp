@@ -3,6 +3,7 @@
 // oc: properties and hrefs under the client's root), and chunked uploads v2 made into one file by the file layer.
 #include "storage_run.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -30,6 +31,31 @@ namespace nc = nextcloud;
 
 // A login begun and not polled for within this long is forgotten.
 constexpr int64_t login_ttl_secs = 20 * 60;
+// Login Flow v2 sign-ins under way at once: each is a file, and beginning one takes no credentials.
+constexpr size_t max_pending_logins = 512;
+
+// Whether another sign-in may begin in `dir`: the ones past their time removed first, then fewer than the most.
+bool room_for_login(const std::string& dir)
+{
+    DIR* d = ::opendir(dir.c_str());
+    if (!d)
+        return true;
+    size_t live = 0;
+    const int64_t now = socketley::wall::now_sec();
+    while (const dirent* e = ::readdir(d))
+    {
+        if (e->d_name[0] == '.')
+            continue;
+        const std::string path = dir + "/" + e->d_name;
+        struct stat sb{};
+        if (::stat(path.c_str(), &sb) == 0 && now - sb.st_mtime > login_ttl_secs)
+            ::unlink(path.c_str());
+        else
+            ++live;
+    }
+    ::closedir(d);
+    return live < max_pending_logins;
+}
 constexpr std::string_view uploads_folder = ".socketley-uploads/";
 
 bool hex_token(std::string_view t)
@@ -186,6 +212,11 @@ bool storage_run::nc_request(const std::shared_ptr<conn>& c)
             }
             const std::string token = socketley::random_hex(32);
             const std::string dir = m_store.options().dir + "/.fs/nc-login";
+            if (!room_for_login(dir))
+            {
+                app_reply(c, 503, "Too many sign-ins are under way; try again in a few minutes.\n");
+                return true;
+            }
             if ((::mkdir((m_store.options().dir + "/.fs").c_str(), 0700) != 0 && errno != EEXIST) ||
                 (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) ||
                 !socketley::replace_file(nc_login_path(token), "pending\n", socketley::durability::none))

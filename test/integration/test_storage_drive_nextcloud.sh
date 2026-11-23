@@ -62,6 +62,10 @@ got=$(nc -X POST --data "token=$token" "$endpoint")
 check "the poll hands the app the credentials" \
     "$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['loginName'] == sys.argv[2] and d['appPassword'] == sys.argv[3])" "$got" "$KA" "$SA" 2>&1)" True
 check "once" "$(code -X POST --data "token=$token" "$endpoint")" 404
+# Beginning a sign-in takes no credentials, so how many may be under way at once is bounded (512).
+for _ in $(seq 1 520); do nc -o /dev/null -X POST "$U/index.php/login/v2"; done
+check "past 512 sign-ins under way, the next one is refused (503)" "$(code -X POST "$U/index.php/login/v2")" 503
+check "and the server's folder holds no more than that" "$(ls "$T/d/.fs/nc-login" | wc -l)" 512
 
 # remote.php: the user's files.
 F="$U/remote.php/dav/files/ann"
