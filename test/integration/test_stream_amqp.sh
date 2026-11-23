@@ -15,6 +15,7 @@
 #   * an inequivalent redeclare taken, an exclusive queue outliving its connection
 #   * a durable queue, its binding or its messages lost over a restart, a transient one kept
 #   * the queue's records unreadable to Kafka (their routing key and body)
+#   * a Kafka fetch waiting on the queue's topic not woken by a publish (it waited out its max wait)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -160,6 +161,24 @@ conn.close()
 _, part = k.fetch(k.Conn(kport), "amqp._2f.events", 0, 0)
 recs = [(x[1], x[2]) for b in k.read_batches(part[4]) for x in b[2]]
 check("a Kafka fetch of amqp._2f.events gives its messages", recs[:2] == [(b"events", b"e0"), (b"events", b"e1")], recs[:3])
+# A Kafka fetch parked at the end of the queue's topic is answered by the next publish, not at its max wait.
+import threading, time
+_, end, _ = k.list_offsets(k.Conn(kport), "amqp._2f.events", 0, -1)
+def later():
+    time.sleep(0.5)
+    c2 = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", port,
+                                 credentials=pika.PlainCredentials("ops", "opsadminkey0123456789")))
+    ch2 = c2.channel()
+    ch2.confirm_delivery()
+    ch2.basic_publish("", "events", b"woke")
+    c2.close()
+threading.Thread(target=later).start()
+t0 = time.monotonic()
+_, part = k.fetch(k.Conn(kport, timeout=15), "amqp._2f.events", 0, end, max_wait=8000)
+waited = time.monotonic() - t0
+got = [x[2] for b in k.read_batches(part[4]) for x in b[2]]
+check("a Kafka fetch waiting on the queue's topic is answered when a message is published to it",
+      got[:1] == [b"woke"] and waited < 4, (got[:2], round(waited, 2)))
 PY
 )
 

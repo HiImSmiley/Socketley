@@ -2034,7 +2034,13 @@ void amqp_front::flush_pending()
             for (const auto& r : refs)
                 r->one(ok);
             if (auto it = m_queues.find(key); it != m_queues.end())
+            {
+                // Kafka consumers of the queue's topic, and in a cluster its followers, wait on the partition: told
+                // now rather than at their max wait (looked up again, as it may have gone meanwhile).
+                if (partition* pp = m_run.local(it->second->topic, 0))
+                    m_run.wake_fetches(*pp);
                 pump(*it->second);
+            }
             flush_touched();
         });
         if (q.max_length >= 0 || q.max_bytes >= 0)
