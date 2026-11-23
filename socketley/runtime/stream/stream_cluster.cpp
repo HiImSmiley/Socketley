@@ -764,7 +764,9 @@ void stream_cluster::ask_controller_verb(std::string payload, std::function<void
 {
     const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
     link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
-    if (!l)
+    // A leader whose link is down is not asked: a learner keeps a gone leader as its leader (it never times out), and
+    // the question would wait out its 30 s for nobody.
+    if (!l || l->state != link::phase::ready)
         return done(false, "error: no node leads the cluster's controller now; ask again");
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
@@ -838,8 +840,15 @@ bool stream_cluster::promote(const nodes_config& file, std::string& why)
     if (file.voters != std::vector<std::string>{m_self->name})
         return why = "the nodes file must name this node the only voter first (a line `voters " + m_self->name +
                      "`), so a restart keeps it one", false;
+    // A learner never times its leader out (only a voter campaigns), so the leader it knows stays known after that
+    // node is gone: gone is its link down, which a voter that still runs never lets be for long.
     if (const raft::node_id leader = m_group.core().leader(); leader != raft::no_node)
-        return why = "node " + std::to_string(leader - 1) + " leads the controller; promote only when it is gone", false;
+    {
+        const auto it = m_out.find(static_cast<uint32_t>(leader - 1));
+        if (it != m_out.end() && it->second && it->second->state == socketley::cluster::peer_link::phase::ready)
+            return why = "node " + std::to_string(leader - 1) + " leads the controller; promote only when it is gone",
+                   false;
+    }
     std::vector<raft::node_id> learners;
     for (const auto& n : m_nodes.nodes)
         if (n.number != m_self->number)
