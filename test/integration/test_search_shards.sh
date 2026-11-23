@@ -42,7 +42,7 @@ docs = [{"id": i, "title": " ".join(random.choice(words) for _ in range(4)), "co
 print(json.dumps(docs))
 PY
 for p in "$P1" "$P2" "$P4"; do
-    wait_task "$p" "$(api "$p" PATCH /indexes/m/settings --data '{"filterableAttributes":["color","price","tags"],"sortableAttributes":["price"]}' | task_of)" >/dev/null
+    wait_task "$p" "$(api "$p" PATCH /indexes/m/settings --data '{"filterableAttributes":["color","price","tags"],"sortableAttributes":["price"],"pagination":{"maxTotalHits":5000}}' | task_of)" >/dev/null
     wait_task "$p" "$(api "$p" POST /indexes/m/documents --data-binary @"$T/docs.json" | task_of)" >/dev/null
 done
 
