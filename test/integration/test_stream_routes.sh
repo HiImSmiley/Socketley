@@ -303,6 +303,34 @@ done
 [ "$st" -gt 0 ] && ok || bad "stats count what the routes delivered" "$("$BIN" stats rt 2>&1 | grep route)"
 fi
 
+# ─── the rules from the CLI (B.51): routes with its counts, a rule's group in lag, dlq list and replay ───
+"$BIN" rt produce flaky --key y --header trace=t1 '{"doomed":2}' >/dev/null 2>&1
+in_dlq() { "$BIN" rt dlq flaky list 2>/dev/null | grep -q 'doomed":2'; }
+for _ in $(seq 1 100); do in_dlq && break; sleep 0.3; done
+out=$("$BIN" rt routes 2>&1)
+head -1 <<<"$out" | grep -q $'^RULE\tDELIVERED\tRETRIED\tDEAD\tBEHIND\tLAST ERROR\tTEXT$' && ok || bad "routes names its columns" "$(head -1 <<<"$out")"
+frow=$(awk -F'\t' '$7 ~ /\/flaky/' <<<"$out")
+[ "$(cut -f4 <<<"$frow")" -ge 1 ] 2>/dev/null && grep -q 500 <<<"$(cut -f6 <<<"$frow")" && ok \
+    || bad "the flaky rule counts its dead letters and names its last error (500)" "$frow"
+drow=$(awk -F'\t' '$7 ~ /db:\/\/shop/' <<<"$out")
+[ "$(cut -f2 <<<"$drow")" -ge 1 ] 2>/dev/null && ok || bad "the db rule counts what it delivered" "$drow"
+grep -q '__route\.[0-9]' <<<"$("$BIN" rt lag 2>&1)" && ok || bad "a rule's position is a group in lag (__route.<n>)" "$("$BIN" rt lag 2>&1 | head -5)"
+lst=$("$BIN" rt dlq flaky list 2>&1)
+grep 'doomed":2' <<<"$lst" | grep -q $'\tflaky\t' && grep 'doomed":2' <<<"$lst" | grep -q 500 && ok \
+    || bad "dlq list gives a dead letter's place, origin, reason and value" "$lst"
+"$BIN" rt topic create back --partitions 1 >/dev/null 2>&1
+out=$("$BIN" rt dlq flaky replay --to back 2>&1)
+grep -qE '^sent again: [1-9]' <<<"$out" && ok || bad "dlq replay --to sends the dead letters again" "$out"
+got=$("$BIN" rt consume back --from earliest --count 100 --format json --print key,headers 2>&1)
+python3 - "$got" <<'PY' && ok || bad "replayed with its key and its own headers, the socketley-* ones dropped" "$got"
+import json, sys
+rows = [json.loads(l) for l in sys.argv[1].splitlines() if l.strip()]
+r = [x for x in rows if x.get("value") == '{"doomed":2}']
+assert r, rows
+h = r[0].get("headers") or {}
+assert r[0].get("key") == "y" and h.get("trace") == "t1" and not any(k.startswith("socketley-") for k in h), r[0]
+PY
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
