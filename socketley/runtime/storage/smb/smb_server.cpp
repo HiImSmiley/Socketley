@@ -5222,12 +5222,13 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         {
             if (!*alive)
                 return;
-            if (err != fs::fs_err::ok)
+            // A backing that keeps no rights names the entry by the name signed in with.
+            if (err != fs::fs_err::ok && err != fs::fs_err::not_supported)
             {
                 r(status_of(err), {});
                 return;
             }
-            const std::string me = sid_bytes(user_sid(v.caller.empty() ? w.user : v.caller));
+            const std::string me = sid_bytes(user_sid(err != fs::fs_err::ok || v.caller.empty() ? w.user : v.caller));
             m_store.space(w, share, [this, alive, me, room, r, give](uint64_t total, uint64_t free)
             {
                 if (!*alive)

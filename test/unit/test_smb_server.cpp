@@ -1638,6 +1638,7 @@ TEST_CASE("NETWORK_INTERFACE_INFO names the bound address, loopback too, and eve
         }
     }
     CHECK(network_interface_info("203.0.113.77").empty());
+}
 
 namespace
 {
