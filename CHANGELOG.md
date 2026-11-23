@@ -294,7 +294,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   indexes from the leader), nodes are added and removed by editing the nodes file (`join` on a new node), and API
   keys are the leader's on every node.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
-  `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
+  `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.  The graph walks int8 codes
+  calibrated per segment (or sign bits with `binaryQuantized`) and orders what it found by the f32 vectors, read from
+  the segment's `.v` file through the block cache; `x-socketley-diskFormat: f16` halves that file.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
   mappings, aliases and templates; `_doc`, `_bulk`, `_mget`, `_update`, `_delete_by_query`; `_search`, `_count`,
   `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),

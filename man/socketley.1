@@ -23256,6 +23256,30 @@ says how many the vectors gave.
 .B _vectors
 is shown only with
 .BR retrieveVectors .
+A graph walks its vectors' int8 codes, each dimension calibrated on the
+segment's least and greatest, and orders what it found by the f32 vectors,
+which stay in the segment's
+.B .v
+file and are read through the block cache
+.RB ( SOCKETLEY_SEARCH_DOC_CACHE ).
+.B binaryQuantized
+(or
+.B x\-socketley\-quantization
+.BR binary )
+walks one sign bit a dimension instead and orders three times as many, for
+embedders of several hundred dimensions and more;
+.B x\-socketley\-quantization none
+walks the f32 in memory, and
+.B x\-socketley\-diskFormat f16
+halves the file. A mapping's
+.B dense_vector
+takes
+.B index_options.type
+the same way:
+.B hnsw
+walks the f32,
+.B bbq_hnsw
+the bits, the others the int8 codes.
 .B /indexes/{uid}/similar
 (POST, or GET with its parameters in the query string) finds the documents
 nearest to one by its own vector:
