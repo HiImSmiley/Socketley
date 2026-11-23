@@ -1391,8 +1391,13 @@ void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t 
     p->w.i32(b.remainder);
     auto alive = m_alive;
     auto step = std::make_shared<std::function<void()>>();
-    *step = [this, alive, i, t, size, iflags, b, p, step, next]()
+    std::weak_ptr<std::function<void()>> w_step = step;
+    *step = [this, alive, i, t, size, iflags, b, p, w_step, next]()
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto step = w_step.lock();
+        if (!step)
+            return;
         if (!*alive)
             return;
         if (p->off >= size)
@@ -1495,9 +1500,15 @@ void rsync_server::delete_extras(size_t dir, std::function<void()> next)
     auto p = std::make_shared<pass>();
     auto alive = m_alive;
     auto page = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> w_page = page;
     auto remove_all = std::make_shared<std::function<void(size_t)>>();
-    *remove_all = [this, alive, t, key, prefix, p, next, remove_all](size_t k)
+    std::weak_ptr<std::function<void(size_t)>> w_remove_all = remove_all;
+    *remove_all = [this, alive, t, key, prefix, p, next, w_remove_all](size_t k)
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto remove_all = w_remove_all.lock();
+        if (!remove_all)
+            return;
         if (!*alive)
             return;
         if (k == p->gone.size())
@@ -1531,8 +1542,12 @@ void rsync_server::delete_extras(size_t dir, std::function<void()> next)
         }
         m_store.remove(m_who, t.share, key + name, false, on);
     };
-    *page = [this, alive, t, key, prefix, p, named, page, remove_all]()
+    *page = [this, alive, t, key, prefix, p, named, w_page, remove_all]()
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto page = w_page.lock();
+        if (!page)
+            return;
         m_store.list(m_who, t.share, key, p->cursor, 1000,
                      [this, alive, prefix, p, named, page, remove_all](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
         {
@@ -1566,9 +1581,15 @@ void rsync_server::prune(fs::share share, std::string key, std::string rel, std:
     auto p = std::make_shared<pass>();
     auto alive = m_alive;
     auto page = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> w_page = page;
     auto each = std::make_shared<std::function<void(size_t)>>();
-    *each = [this, alive, share, key, rel, p, done, each](size_t k)
+    std::weak_ptr<std::function<void(size_t)>> w_each = each;
+    *each = [this, alive, share, key, rel, p, done, w_each](size_t k)
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto each = w_each.lock();
+        if (!each)
+            return;
         if (!*alive)
             return;
         if (k == p->items.size())
@@ -1612,8 +1633,12 @@ void rsync_server::prune(fs::share share, std::string key, std::string rel, std:
             m_store.remove(m_who, share, key + name + "/", false, removed);
         });
     };
-    *page = [this, alive, share, key, p, page, each]()
+    *page = [this, alive, share, key, p, w_page, each]()
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto page = w_page.lock();
+        if (!page)
+            return;
         m_store.list(m_who, share, key, p->cursor, 1000,
                      [alive, p, page, each](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
         {
@@ -2208,9 +2233,15 @@ void rsync_server::walk(target t, std::string name, bool deep, std::function<voi
     p->name = std::move(name);
     auto alive = m_alive;
     auto page = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> w_page = page;
     auto each = std::make_shared<std::function<void(size_t)>>();
-    *each = [this, alive, p, deep, each, done](size_t k)
+    std::weak_ptr<std::function<void(size_t)>> w_each = each;
+    *each = [this, alive, p, deep, w_each, done](size_t k)
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto each = w_each.lock();
+        if (!each)
+            return;
         if (!*alive)
             return;
         if (k == p->got.size() || m_incoming.size() > max_entries)
@@ -2259,8 +2290,12 @@ void rsync_server::walk(target t, std::string name, bool deep, std::function<voi
             (*each)(k + 1);
         });
     };
-    *page = [this, alive, p, page, each]()
+    *page = [this, alive, p, w_page, each]()
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto page = w_page.lock();
+        if (!page)
+            return;
         m_store.list(m_who, p->t.share, p->t.key, p->cursor, 1000,
                      [alive, p, page, each](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
         {
@@ -2668,6 +2703,7 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
         p->lit = f.size();
     };
     auto step = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> w_step = step;
     const auto end_file = [this, p]()
     {
         p->out->end(m_w);
@@ -2677,8 +2713,12 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
         run();
         kick();
     };
-    *step = [this, alive, t, size, delta, p, step, search, end_file]()
+    *step = [this, alive, t, size, delta, p, w_step, search, end_file]()
     {
+        // Held by what calls it next, not by itself, so it goes once nothing will.
+        auto step = w_step.lock();
+        if (!step)
+            return;
         if (!*alive)
             return;
         if (p->off >= size)
