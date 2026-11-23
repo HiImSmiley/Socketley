@@ -10741,13 +10741,17 @@ a key's secret, a login profile's password, or with
 a device password, or the account's password and its code (keyboard-interactive).
 The host keys are made at the first start in
 .IR <dir>/.ssh/
-(Ed25519, ECDSA P-256, RSA 3072); with
+(Ed25519, RSA 3072); with
 .B \-\-idp
 and
 .B \-\-domain
 the idp signs a host certificate for the first domain, renewed before it ends.
-Strict key exchange (no Terrapin), ML-KEM-768 with X25519, X25519, ECDH P-256/384;
+Strict key exchange (no Terrapin), ML-KEM-768 with X25519, X25519;
 chacha20-poly1305, AES-GCM, AES-CTR with ETM MACs; no SHA-1 and no ssh-rsa.
+The NIST curves are not offered (no ecdh-sha2-nistp256/384, no ECDSA host key): a
+client that knows nothing else is refused at the key exchange; every OpenSSH since
+6.5, PuTTY 0.68, WinSCP, FileZilla, rclone and paramiko have X25519. A user's own
+ECDSA key still signs in.
 Changed like
 .BR \-\-smb .
 See
@@ -17355,6 +17359,10 @@ is called again for that object.
 .SS socketley.storage
 Any runtime's script may use a storage runtime by name, in this daemon or in another
 process.
+It reaches every bucket of that storage: the daemon's runtimes run as one user with
+one state directory and are its administrator's configuration, so a bucket is no
+boundary between them (a storage's users and their password hashes alone go only to
+the daemon and to idp runtimes).
 The daemon does not stop while the script waits:
 .PP
 .nf
