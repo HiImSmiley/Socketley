@@ -125,7 +125,7 @@ want fuzz_search_tokenizer && build fuzz_search_tokenizer "$ROOT/test/fuzz/fuzz_
     "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
     "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
     "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_tokenizer
+    "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_search_filter && build fuzz_search_filter "$ROOT/test/fuzz/fuzz_search_filter.cpp" \
     "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
     "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
@@ -136,7 +136,7 @@ want fuzz_search_filter && build fuzz_search_filter "$ROOT/test/fuzz/fuzz_search
     "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
     "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
     "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_filter
+    "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_search_query && build fuzz_search_query "$ROOT/test/fuzz/fuzz_search_query.cpp" \
     "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
     "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
@@ -147,7 +147,7 @@ want fuzz_search_query && build fuzz_search_query "$ROOT/test/fuzz/fuzz_search_q
     "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
     "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
     "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_query
+    "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_search_segment && build fuzz_search_segment "$ROOT/test/fuzz/fuzz_search_segment.cpp" \
     "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
     "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
@@ -158,7 +158,7 @@ want fuzz_search_segment && build fuzz_search_segment "$ROOT/test/fuzz/fuzz_sear
     "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
     "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
     "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_segment
+    "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_search_fst && build fuzz_search_fst "$ROOT/test/fuzz/fuzz_search_fst.cpp" \
     "$ROOT/socketley/shared/search/fst.cpp"
 want fuzz_search_cjk_dict && build fuzz_search_cjk_dict "$ROOT/test/fuzz/fuzz_search_cjk_dict.cpp" \
@@ -280,7 +280,7 @@ want fuzz_decoders && build fuzz_decoders "$ROOT/test/fuzz/fuzz_decoders.cpp" "$
     "$ROOT/socketley/shared/net/public_suffix.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
     "$ROOT/socketley/shared/persist/tar_archive.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" fuzz_decoders -lpthread
+    "$ROOT/socketley/shared/util/crc.cpp" -lpthread
 want fuzz_smb2 && build fuzz_smb2 "$ROOT/test/fuzz/fuzz_smb2.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp"
 want fuzz_ntlmssp && build fuzz_ntlmssp "$ROOT/test/fuzz/fuzz_ntlmssp.cpp" "$ROOT/socketley/shared/crypto/ntlm.cpp" \
