@@ -15809,6 +15809,53 @@ the share is not renamed at all. Over S3 the retention holds as S3's object lock
 does: an overwrite makes a new version and the held one stays. Give it a bucket
 that keeps versions; in one that does not, only the drives hold it.
 .TP
+.B veto
+Names or globs, separated by commas (or by slashes, as Samba writes
+.BR /*.tmp/.DS_Store/ ),
+that no part of a path may have: not listed, not found, and neither made nor
+renamed to, such as
+.BR "veto = .DS_Store, Thumbs.db, ~$*" .
+.TP
+.B extensions_denied
+File endings, such as
+.BR "exe, js, scr" ,
+a file is not written with: an open to write one, and a rename to one, is
+refused (ACCESS_DENIED). What is there already is read as before.
+.TP
+.B hide_dot
+.BR on :
+a name beginning with a period is shown hidden (FILE_ATTRIBUTE_HIDDEN), as
+Samba's hide dot files does.
+.TP
+.B max_file
+The largest file, such as
+.BR 10G :
+a write or a size past it is STATUS_FILE_TOO_LARGE.
+.TP
+.B home
+.BR on :
+each user's share is the folder of its name under the share's, such as
+.B scans/alice/
+for alice, made as the user writes into it; a guest is not offered the share.
+.TP
+.B recycle
+A number of days, such as
+.BR 30d :
+in a bucket that keeps versions, what was removed through the share, and the
+versions a save replaced, are removed for good that many days after, by the
+lifecycle rule
+.BI socketley\-recycle\- share
+of the bucket, which the runtime keeps as the file says (and takes away with the
+share or the setting); the bucket's other rules stay. In a bucket that keeps no
+versions it keeps nothing, which the log says.
+.TP
+.B quota
+The share's size, such as
+.BR 500G :
+clients see it as the volume's, less what the share's folder holds, and a file
+saved past it is DISK_FULL. The folder's bytes are counted over every shard at
+most every 30 seconds.
+.TP
 .BR read ", " write ", " admin
 Users, by the names their credentials have,
 .BI group: name
@@ -15894,14 +15941,7 @@ and the same in any case. Before the first share, the file may name
 (see
 .BR Protection ).
 Settings the drives do not act on yet
-.RB ( recycle ,
-.BR quota ,
-.BR home ,
-.BR hide_dot ,
-.BR veto ,
-.BR extensions_denied ,
-.BR max_file ,
-.BR encrypt ,
+.RB ( encrypt ,
 .BR bind_user ,
 .BR mesh_login ,
 .BR lock_home )
