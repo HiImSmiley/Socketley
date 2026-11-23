@@ -5491,6 +5491,26 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                     add("tls_user=" + std::to_string(r.tls_user.size()) + " names");
                 if (!r.from.empty())
                     add("from=" + std::to_string(r.from.size()) + " blocks");
+                if (r.audit != share_audit_writes)
+                    add(r.audit == share_audit_off ? "audit=off" : "audit=all");
+                if (!r.av)
+                    add("av=off");
+                if (r.worm_ms)
+                    add("worm=" + std::to_string(r.worm_ms / 86400000) + "d");
+                if (!r.veto.empty())
+                    add("veto=" + std::to_string(r.veto.size()) + " names");
+                if (!r.extensions_denied.empty())
+                    add("extensions_denied=" + std::to_string(r.extensions_denied.size()));
+                if (r.hide_dot)
+                    add("hide_dot");
+                if (r.max_file)
+                    add("max_file=" + std::to_string(r.max_file >> 20) + "M");
+                if (r.home)
+                    add("home");
+                if (r.recycle_days)
+                    add("recycle=" + std::to_string(r.recycle_days) + "d");
+                if (r.quota_bytes)
+                    add("quota=" + std::to_string(r.quota_bytes >> 20) + "M");
                 row({r.name, r.bucket, r.prefix.empty() ? "/" : r.prefix, set.empty() ? "-" : set});
             }
         else
