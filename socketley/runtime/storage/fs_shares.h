@@ -80,6 +80,9 @@ struct share_rule
     // `quota = 500G`: the share's size, which its clients see as the volume's and which its files may not pass together
     // (0: the bucket's and the store's limits alone).
     uint64_t quota_bytes{0};
+    // `lock_home = <node>`: the node of the cluster whose table decides the bucket's opens for writing and their
+    // byte-range locks, for every node (share_P76 6.16); empty for each node its own.
+    std::string lock_home;
 };
 
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.
@@ -113,5 +116,7 @@ struct share_set
 bool parse_shares(std::string_view text, share_set& out, std::string& why);
 // The file at `path` read and parsed, as parse_shares.
 bool load_shares(const std::string& path, share_set& out, std::string& why);
+// The node `bucket`'s locks are kept at (lock_home of a share of it), empty for none.
+std::string lock_home_of(const share_set& s, std::string_view bucket);
 
 }   // namespace socketley::storage

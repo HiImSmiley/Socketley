@@ -121,6 +121,10 @@ public:
     std::shared_ptr<conn> judge(const fs::who& w);
     // The same for a request through share `s`, which carries what the share grants its user.
     std::shared_ptr<conn> judge(const fs::who& w, const fs::share& s);
+    // An open entered in shard 0's table once its lock home (`home`, empty for none) gave it `token`.
+    void enter_open(const fs::who& w, const std::shared_ptr<conn>& c, const fs::share& s, std::string key,
+                    fs::open_ask ask, std::string home, uint64_t token,
+                    std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb);
 
 private:
     // A folder's rename, its keys listed and then each renamed.

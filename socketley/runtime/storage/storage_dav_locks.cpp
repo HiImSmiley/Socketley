@@ -110,6 +110,7 @@ void storage_run::fs_tick()
 {
     const int64_t now = static_cast<int64_t>(m_store.now_ms());
     m_locks.sweep(now);
+    lock_home_tick();
     // A break no client acknowledged in time is taken as given, and the opens that waited on it go on.
     if (m_store.shard() == 0)
         if (auto keys = m_handles.expire(now); !keys.empty())
@@ -540,6 +541,9 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             std::vector<fs::lease_break> breaks;
             const auto before = m_handles.leases_of(bucket);
             const fs::fs_err s = m_handles.admit(bucket, id, ask, now, got, breaks);
+            // Another node's open of a bucket kept here lasts while that node renews it (lock_home_tick).
+            if (s == fs::fs_err::ok && (id >> 48) >= m_store.shards())
+                m_remote_opens[id] = now;
             bytes::writer w;
             w.u32(got.lease_state);
             w.u32(got.epoch);
@@ -663,11 +667,29 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             if (!r.u64(id))
                 break;
             bool remove_now = false;
+            m_remote_opens.erase(id);
             std::vector<std::string> changed = m_handles.release(id, remove_now);
             state_told(std::move(changed), [answer, remove_now]()
             {
                 answer(err_reply(fs::fs_err::ok) + std::string(1, remove_now ? '\1' : '\0'));
             });
+            return;
+        }
+        // Another node still holds these opens of buckets kept here.
+        case 'O':
+        {
+            uint32_t n = 0;
+            if (!r.u32(n))
+                break;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                uint64_t id = 0;
+                if (!r.u64(id))
+                    break;
+                if (auto it = m_remote_opens.find(id); it != m_remote_opens.end())
+                    it->second = now;
+            }
+            answer(err_reply(fs::fs_err::ok));
             return;
         }
         // A file set to be removed when its last open closes (a disposition), or that no longer is.
@@ -896,6 +918,9 @@ void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
     for (fs::lease_break& b : breaks)
     {
         const uint32_t shard = static_cast<uint32_t>(b.open >> 48);
+        // Another node's open (a lock home's) holds no lease, so there is none to break there.
+        if (shard >= m_store.shards())
+            continue;
         if (shard == m_store.shard())
         {
             break_delivered(b);
@@ -1111,6 +1136,12 @@ void storage_run::flushes_sent(const std::vector<uint64_t>& opens, std::function
     for (const uint64_t id : opens)
     {
         const uint32_t shard = static_cast<uint32_t>(id >> 48);
+        // Another node's open commits its writes there, and they come here as the cluster's changes do.
+        if (shard >= m_store.shards())
+        {
+            one();
+            continue;
+        }
         if (shard == m_store.shard())
         {
             flush_delivered(id, one);

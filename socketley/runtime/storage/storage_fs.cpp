@@ -2430,6 +2430,8 @@ public:
         // A handle its client closed told shard 0 already (closing); one dropped otherwise lets go here.
         if (m_closed)
             return;
+        if (m_home_token)
+            m_run.lock_home_release(m_home, m_home_token);
         bytes::writer w;
         w.u64(m_id);
         m_run.handle_op("G" + w.take(), [](fs::fs_err) {});
@@ -2625,10 +2627,42 @@ public:
             w.flag(r.exclusive);
         }
         auto alive = m_alive;
-        m_run.handle_op("B" + w.take(), [alive, cb](fs::fs_err e)
+        if (!m_home_token)
         {
-            if (*alive)
+            m_run.handle_op("B" + w.take(), [alive, cb](fs::fs_err e)
+            {
+                if (*alive)
+                    cb(e);
+            });
+            return;
+        }
+        // Held at a lock home: taken here, then there, and given up here again where the home refuses them.
+        std::string undo = w.take();
+        m_run.handle_op("B" + std::string(undo), [this, alive, cb, ranges, unlock, undo](fs::fs_err e) mutable
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok || !m_home_token)
+            {
                 cb(e);
+                return;
+            }
+            m_run.lock_home_ranges(m_home, m_home_token, ranges, unlock, [this, alive, cb, unlock, undo](fs::fs_err h) mutable
+            {
+                if (!*alive)
+                    return;
+                if (h == fs::fs_err::ok || unlock)
+                {
+                    cb(fs::fs_err::ok);
+                    return;
+                }
+                undo[8] = '\1';
+                m_run.handle_op("B" + undo, [alive, cb, h](fs::fs_err)
+                {
+                    if (*alive)
+                        cb(h);
+                });
+            });
         });
     }
 
@@ -2692,6 +2726,13 @@ public:
         m_run.handle_op("d" + w.take(), std::move(cb));
     }
 
+    // The open is held at the bucket's lock home too, as `token` there.
+    void held_at(std::string home, uint64_t token)
+    {
+        m_home = std::move(home);
+        m_home_token = token;
+    }
+
     void closing(std::function<void(bool, bool)> cb) override
     {
         if (m_closed)
@@ -2700,6 +2741,8 @@ public:
             return;
         }
         m_closed = true;
+        if (m_home_token)
+            m_run.lock_home_release(m_home, std::exchange(m_home_token, 0));
         bytes::writer w;
         w.u64(m_id);
         m_run.handle_call("c" + w.take(), [cb = std::move(cb)](fs::fs_err e, std::string_view rest)
@@ -2865,6 +2908,8 @@ private:
     std::string           m_bucket, m_key;
     uint64_t              m_id{0};
     std::string           m_lease;
+    std::string           m_home;
+    uint64_t              m_home_token{0};
     std::shared_ptr<std::function<void(const fs::lease_break&)>> m_sink{
         std::make_shared<std::function<void(const fs::lease_break&)>>()};
     std::function<void(const fs::lease_break&)> m_on_break;
@@ -4777,6 +4822,36 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
         cb(fs::fs_err::lock_conflict, nullptr, {});
         return;
     }
+    // A bucket another node keeps the locks of: no lease here, whose breaks that node could not send, and an open for
+    // writing asked of that node first.
+    if (const replication_target* home = m_run.lock_home_elsewhere(s.bucket))
+    {
+        ask.lease.want = 0;
+        if (ask.uses & (fs::use_write | fs::use_delete))
+        {
+            std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+            const std::string name = home->name;
+            m_run.lock_home_open(*home, s.bucket, key, ask, [this, alive, w, c, s, key, ask, cb, name](fs::fs_err e, uint64_t token)
+            {
+                if (alive.expired() || !*alive.lock())
+                    return;
+                if (e != fs::fs_err::ok)
+                {
+                    cb(e, nullptr, {});
+                    return;
+                }
+                enter_open(w, c, s, key, ask, name, token, cb);
+            });
+            return;
+        }
+    }
+    enter_open(w, c, s, key, ask, {}, 0, std::move(cb));
+}
+
+void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& c, const fs::share& s, std::string key,
+                                 fs::open_ask ask, std::string home, uint64_t token,
+                                 std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
+{
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
     bytes::writer bw;
@@ -4792,7 +4867,7 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
     bw.flag(ask.directory);
     bw.flag(ask.may_wait);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.handle_call("H" + bw.take(), [this, alive, w, c, s, key, id, ask, cb](fs::fs_err e, std::string_view more)
+    m_run.handle_call("H" + bw.take(), [this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
     {
         if (alive.expired() || !*alive.lock())
             return;
@@ -4805,11 +4880,15 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
         got.epoch = static_cast<uint16_t>(epoch);
         if (e != fs::fs_err::ok)
         {
+            if (token)
+                m_run.lock_home_release(home, token);
             cb(e, nullptr, {});
             return;
         }
         auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, key, id,
                                                   got.lease_state || got.breaking ? ask.lease.key : std::string{});
+        if (token)
+            h->held_at(home, token);
         // The file as it is now, after what other shards' opens wrote was committed for this one.
         const auto found = [](fs::open_got& g, const object_meta& m)
         {

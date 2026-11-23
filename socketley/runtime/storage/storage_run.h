@@ -14,6 +14,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -124,6 +125,8 @@ struct storage_counters
     // Renames another node sent that were made here without its bytes, and those whose bytes had to be asked for.
     uint64_t cluster_moves_in{0};
     uint64_t cluster_moves_fetched{0};
+    // Opens of a bucket whose lock home did not answer, decided on this node instead.
+    uint64_t lock_home_unreached{0};
     // The network drives (share_P76 8.7): commits of a staging by how they ended, renames of files and of folders.
     uint64_t drive_commits_ok{0};
     uint64_t drive_commits_conflict{0};
@@ -1507,6 +1510,37 @@ public:
     bool cluster_mark(const std::shared_ptr<conn>& c, object_meta& m, s3_error& err);
     // Applies a record of a bucket's or a version's change another node sent.
     void op_cluster(const std::shared_ptr<conn>& c);
+
+    // ---- lock homes (storage_lock_home.cpp): a bucket whose opens for writing another node's table decides ----
+    struct lock_link;
+    // The node that keeps `bucket`'s locks where that is another node the cluster file names; null otherwise.
+    const replication_target* lock_home_elsewhere(const std::string& bucket);
+    // An open for writing asked of `home`: `cb` with ok and its token there, its refusal, or ok and no token where the
+    // home did not answer (decided here, counted and logged).
+    void lock_home_open(const replication_target& home, const std::string& bucket, const std::string& key,
+                        const fs::open_ask& ask, std::function<void(fs::fs_err, uint64_t)> cb);
+    // An open's byte-range locks taken or given up at its home too.
+    void lock_home_ranges(const std::string& home, uint64_t token, const std::vector<fs::range_req>& ranges,
+                          bool unlock, std::function<void(fs::fs_err)> cb);
+    void lock_home_release(const std::string& home, uint64_t token);
+    // Renews this shard's tokens at their homes, and on a home's shard 0 drops other nodes' opens not renewed.
+    void lock_home_tick();
+    // A request of another node's lock link: an open, its close, its byte-range locks, or its renewal.
+    void op_cluster_lock(const std::shared_ptr<conn>& c);
+    void lock_home_send(const replication_target& home, std::string body, std::function<void(bool, std::string)> done);
+    void lock_home_pump(lock_link& l);
+    void lock_home_unreached(const std::string& home, const std::string& why);
+    std::map<std::string, std::shared_ptr<lock_link>> m_lock_links;
+    hash_pool m_lock_resolver{1};
+    bool m_lock_resolver_attached{false};
+    std::vector<replication_target> m_cluster_nodes;
+    // The tokens this shard's opens hold at each home.
+    std::map<std::string, std::set<uint64_t>> m_lock_tokens;
+    int64_t m_lock_renewed_ms{0};
+    int64_t m_lock_home_warned_ms{0};
+    // A home's shard 0: the opens other nodes hold in its table, by when each was last renewed.
+    std::unordered_map<uint64_t, int64_t> m_remote_opens;
+    uint64_t m_next_remote_open{1};
     // The IAM document as a record for another node, empty for none, and one another node sent taken when it is the
     // newer, in storage_iam.cpp; blocking, as an IAM change is.
     std::string iam_record();

@@ -57,6 +57,7 @@ void storage_run::set_cluster(cluster_config cfg)
     for (const replication_target& p : cfg.peers)
         if (!p.http.host.empty())
             m_cluster_hosts.push_back(p.http.host);
+    m_cluster_nodes = cfg.peers;
     m_repl.set_sync(cfg.sync, cfg.sync_ms);
     m_repl.set_nodes(std::move(cfg.peers));
     m_store.set_mirror(true);
@@ -221,6 +222,11 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
     if (q.method == "GET")
     {
         app_reply(c, 200, m_cluster_id + "\n", "text/plain");
+        return;
+    }
+    if (q.get_query(cluster_query) == "lock")
+    {
+        op_cluster_lock(c);
         return;
     }
     cluster_record rec;

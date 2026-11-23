@@ -833,6 +833,8 @@ void storage_run::stop()
     m_notify.stop();
     m_share_hooks.stop();
     m_repl.stop();
+    if (m_lock_resolver_attached)
+        m_lock_resolver.retire(m_loop);
     m_scrub.stop();
     m_compact.stop();
     m_tier.stop();

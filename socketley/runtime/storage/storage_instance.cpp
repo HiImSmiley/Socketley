@@ -860,6 +860,7 @@ std::string storage_instance::stats_lines() const
         << "cluster_moves_fetched:" << m_run->counters().cluster_moves_fetched << "\n"
         << "cluster_failed:" << m_run->replication().counters().node_failed << "\n"
         << "cluster_in:" << m_run->counters().cluster_in << "\n"
+        << "cluster_lock_home_unreached:" << m_run->counters().lock_home_unreached << "\n"
         << "cluster_seeds:" << m_run->replication().counters().node_seeds << "\n"
         << "cluster_seeded:" << m_run->replication().counters().node_seeded << "\n"
         << "cluster_seeding:" << m_run->replication().node_seeding() << "\n"

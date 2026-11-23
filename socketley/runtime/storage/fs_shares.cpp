@@ -82,7 +82,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "lock_home"};
+    "bind_user", "mesh_login", "encrypt"};
 
 // A size: a number and K, M, G or T (powers of 1024); 0 for none.
 uint64_t size_of(std::string_view value)
@@ -471,6 +471,14 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             else
                 cur->worm_ms = n * mult;
         }
+        else if (key == "lock_home")
+        {
+            if (value.empty() || value.size() > 128 ||
+                value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+                    std::string_view::npos)
+                return fail("lock_home names one node of the cluster file: letters, digits, '-', '_' and '.'");
+            cur->lock_home = std::string(value);
+        }
         else if (key == "squash")
         {
             if (value.empty() || value.size() > 128 || value.find_first_of(" \t,") != std::string_view::npos)
@@ -480,7 +488,27 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         else
             return fail(key + " is no share setting");
     }
-    return ended();
+    if (!ended())
+        return false;
+    // A bucket's locks are kept at one node, whichever of its shares says so.
+    for (const share_rule& a : out.shares)
+        for (const share_rule& b : out.shares)
+            if (&a != &b && a.bucket == b.bucket && !a.lock_home.empty() && !b.lock_home.empty() &&
+                a.lock_home != b.lock_home)
+            {
+                why = "the shares " + a.name + " and " + b.name + " of bucket " + a.bucket +
+                      " name two lock homes; a bucket's locks are kept at one node";
+                return false;
+            }
+    return true;
+}
+
+std::string lock_home_of(const share_set& s, std::string_view bucket)
+{
+    for (const share_rule& r : s.shares)
+        if (r.bucket == bucket && !r.lock_home.empty())
+            return r.lock_home;
+    return {};
 }
 
 std::string tls_user_of(const share_rule& r, std::string_view cn)
