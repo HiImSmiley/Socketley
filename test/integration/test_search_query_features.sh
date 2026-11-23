@@ -49,9 +49,12 @@ print(json.dumps([{"id": i, "t": " ".join(random.choice(w) + random.choice(w) fo
 PY
 wait_task "$P" "$(api "$P" PATCH /indexes/big/settings --data '{"filterableAttributes":["n"]}' | task_of)" >/dev/null
 wait_task "$P" "$(api "$P" POST /indexes/big/documents --data-binary @"$T/big.json" | task_of)" >/dev/null
-h=$(curl -s -D - -o "$T/out" -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:$P/indexes/big/search" --data '{"q":"alphabeta gammadelta omeg","searchCutoffMs":1,"limit":5}' | tr -d '\r')
+# searchCutoffMs is the index's setting (Meilisearch takes it in no search), set for this search and reset after.
+wait_task "$P" "$(api "$P" PATCH /indexes/big/settings --data '{"searchCutoffMs":1}' | task_of)" >/dev/null
+h=$(curl -s -D - -o "$T/out" -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:$P/indexes/big/search" --data '{"q":"alphabeta gammadelta omeg","limit":5}' | tr -d '\r')
 same "a search past searchCutoffMs is marked" "$(echo "$h" | grep -ci '^x-socketley-cutoff: true')" "1"
 same "and still answers its hits" "$(jq_py 'print(len(d["hits"]) > 0)' < "$T/out")" "True"
+wait_task "$P" "$(api "$P" PATCH /indexes/big/settings --data '{"searchCutoffMs":null}' | task_of)" >/dev/null
 
 # Searches go on while a settings change cuts every document again; each answers, from old or new settings.
 t=$(api "$P" PATCH /indexes/big/settings --data '{"searchableAttributes":["t"],"stopWords":["alphaalpha"]}' | task_of)

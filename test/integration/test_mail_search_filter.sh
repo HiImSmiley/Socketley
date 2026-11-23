@@ -48,8 +48,10 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
+# The trigram filters are the path a runtime with its search index off takes; with it on, the index holds the mailbox
+# and its .fts is deleted (test_mail_search_index.sh covers that path).
 "$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --jmap "$JM" \
-    --shards 2 -s >/dev/null 2>&1
+    --shards 2 --search off -s >/dev/null 2>&1
 for p in "$P" "$IM" "$JM"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"; done
 
 LATIN=$(printf 'Ein Zebrafish und sch\xf6ne G\xe4ste' | base64)
