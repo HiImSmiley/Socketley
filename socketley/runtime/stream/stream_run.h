@@ -320,6 +320,9 @@ struct fetch_session
     // The epoch the next incremental fetch must carry, once the full answer that opened the session advanced it to 1.
     int32_t epoch{0};
     int64_t last_used_ms{0};
+    // The shard's count of session uses at this one's last use: which was used least recently, exactly (the coarse
+    // clock gives many sessions the same millisecond).
+    uint64_t last_use{0};
     struct entry
     {
         std::string topic;
@@ -676,6 +679,7 @@ private:
     // The answer cut to what changed for an incremental fetch, the session told what was said, and its id set.
     void close_fetch_answer(fetch_wait& w, socketley::kafka::FetchResponse& resp);
     std::unordered_map<int32_t, std::shared_ptr<fetch_session>> m_sessions;
+    uint64_t m_session_uses{0};
     // A new producer id for `principal` within its 100 a minute; false with how long it is to wait.
     bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
     // Within the new connections its address may open this second.

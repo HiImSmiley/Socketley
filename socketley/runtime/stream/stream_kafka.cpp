@@ -1792,7 +1792,7 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
             // The least recently used gives way, as Kafka's cache evicts.
             auto oldest = m_sessions.begin();
             for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it)
-                if (it->second->last_used_ms < oldest->second->last_used_ms)
+                if (it->second->last_use < oldest->second->last_use)
                     oldest = it;
             m_sessions.erase(oldest);
         }
@@ -1809,6 +1809,7 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
         std::stable_sort(s->parts.begin(), s->parts.end(),
                          [](const auto& a, const auto& b) { return a.topic < b.topic; });
         s->last_used_ms = now;
+        s->last_use = ++m_session_uses;
         s->rebuild();
         q.topics = s->view;
         m_sessions[s->id] = s;
@@ -1849,6 +1850,7 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
     }
     std::stable_sort(s.parts.begin(), s.parts.end(), [](const auto& a, const auto& b) { return a.topic < b.topic; });
     s.last_used_ms = now;
+    s.last_use = ++m_session_uses;
     s.rebuild();
     q.topics = s.view;
     q.forgotten_topics_data.clear();
@@ -1881,6 +1883,7 @@ void stream_run::close_fetch_answer(fetch_wait& w, k::FetchResponse& resp)
     resp.session_id = s.id;
     s.epoch = s.epoch == INT32_MAX ? 1 : s.epoch + 1;
     s.last_used_ms = wall::now_ms_coarse();
+    s.last_use = ++m_session_uses;
     for (auto& tr : resp.responses)
     {
         std::string name(tr.topic);
