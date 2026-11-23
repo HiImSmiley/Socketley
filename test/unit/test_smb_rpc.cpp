@@ -233,3 +233,46 @@ TEST_CASE("an answer longer than the client's fragments is sent in fragments, AL
     CHECK(static_cast<uint8_t>(f[2]) == 3);
     CHECK(g32(f, 24) == 0x1C010003);
 }
+
+TEST_CASE("\\lsarpc opens its policy by LsarOpenPolicy as by OpenPolicy2, and closes it")
+{
+    rpc::pipe p;
+    p.which = rpc::iface::lsarpc;
+    p.server_name = "NAS";
+    p.domain = "NAS";
+    const std::string lsarpc("\x78\x57\x34\x12\x34\x12\xcd\xab\xef\x00\x01\x23\x45\x67\x89\xab", 16);
+    std::string b;
+    p16(b, 4280);
+    p16(b, 4280);
+    p32(b, 0);
+    b += '\x01';
+    b += std::string(3, '\0');
+    p16(b, 0);
+    b += '\x01';
+    b += '\0';
+    b += lsarpc;
+    p16(b, 0);
+    p16(b, 0);
+    b += ndr20;
+    p32(b, 2);
+    REQUIRE(!p.answer(pdu(11, 1, b)).empty());
+    REQUIRE(p.bound);
+    // Both opens: a 20-byte handle and STATUS_SUCCESS (rpcclient's lookupsids uses opnum 6, Windows opnum 44).
+    for (const uint16_t opnum : {uint16_t{6}, uint16_t{44}})
+    {
+        CAPTURE(opnum);
+        std::string stub;
+        p32(stub, 0);   // SystemName: null
+        stub += std::string(24, '\0');   // ObjectAttributes
+        p32(stub, 0x02000000);   // DesiredAccess
+        const std::string a = p.answer(request(opnum, stub));
+        REQUIRE(a.size() >= 24 + 24);
+        CHECK(static_cast<uint8_t>(a[2]) == 2);   // RESPONSE
+        CHECK(g32(a, a.size() - 4) == 0);
+        CHECK(a.size() - 24 == 24);
+    }
+    // An operation it does not have is a fault, not an answer.
+    const std::string f = p.answer(request(99, std::string(20, '\0')));
+    REQUIRE(f.size() >= 3);
+    CHECK(static_cast<uint8_t>(f[2]) == 3);   // FAULT
+}

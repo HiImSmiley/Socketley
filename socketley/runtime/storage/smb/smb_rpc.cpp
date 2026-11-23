@@ -25,8 +25,9 @@ constexpr std::string_view ndr20_uuid  = std::string_view("\x04\x5d\x88\x8a\xeb\
 // lsarpc 12345778-1234-abcd-ef00-0123456789ab v0.0, wkssvc 6bffd098-a112-3610-9833-46c3f87e345a v1.0.
 constexpr std::string_view lsarpc_uuid = std::string_view("\x78\x57\x34\x12\x34\x12\xcd\xab\xef\x00\x01\x23\x45\x67\x89\xab", 16);
 constexpr std::string_view wkssvc_uuid = std::string_view("\x98\xd0\xff\x6b\x12\xa1\x10\x36\x98\x33\x46\xc3\xf8\x7e\x34\x5a", 16);
-constexpr uint16_t op_lsa_close = 0, op_lsa_lookup_sids = 15, op_lsa_open_policy2 = 44, op_lsa_lookup_sids2 = 57,
-                   op_lsa_lookup_names3 = 68, op_lsa_lookup_sids3 = 76, op_lsa_lookup_names4 = 77;
+constexpr uint16_t op_lsa_close = 0, op_lsa_open_policy = 6, op_lsa_lookup_sids = 15, op_lsa_open_policy2 = 44,
+                   op_lsa_lookup_sids2 = 57, op_lsa_lookup_names3 = 68, op_lsa_lookup_sids3 = 76,
+                   op_lsa_lookup_names4 = 77;
 constexpr uint16_t op_wksta_get_info = 0;
 constexpr uint32_t status_ok = 0, status_some_not_mapped = 0x00000107, status_none_mapped = 0xC0000073,
                    status_invalid_parameter = 0xC000000D;
@@ -529,7 +530,9 @@ std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::strin
     ndr o;
     switch (opnum)
     {
-        // A policy handle that names nothing more than the association: every lookup is answered alike.
+        // A policy handle that names nothing more than the association: every lookup is answered alike. Samba's
+        // rpcclient and older clients open it with LsarOpenPolicy, whose answer is OpenPolicy2's.
+        case op_lsa_open_policy:
         case op_lsa_open_policy2:
         {
             o.u32(0);
