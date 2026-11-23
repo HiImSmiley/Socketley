@@ -40,7 +40,7 @@ grep -q '^shop:\$scrypt\$[^ ]* scram-sha-256=salt=.*,iterations=4096 scram-sha-5
     && ok || bad "the stream with --users is made and started" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys, time, hashlib, hmac, base64, os, struct, socket
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -178,6 +178,7 @@ except Exception:
 waited = time.monotonic() - t0
 check("a client that does not sign in is let go after about ten seconds", closed and 8 < waited < 15, waited)
 print("done")
+print("end")
 PY
 )
 
@@ -198,7 +199,7 @@ fi
 
 
 # An address that keeps failing is refused for a while, whatever it then sends.
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -216,6 +217,7 @@ c.call(17, 1, k.W().string("PLAIN").b)
 r = c.call(36, 1, k.W().bytes_(b"\0shop\0pencil").b)
 e, msg = r.i16(), r.string()
 check("after ten failures the right password is refused too, saying why", e == 58 and "too many" in (msg or ""), (e, msg))
+print("end")
 PY
 )
 

@@ -46,7 +46,7 @@ for t in qt kc ck kp; do "$BIN" q topic create "$t" --partitions 1 >/dev/null 2>
 echo "  SKIP: none of kcat, confluent-kafka and kafka-python has DescribeClientQuotas or AlterClientQuotas; the APIs are checked by hand"
 
 run_py() {
-    tally < <(timeout 120 python3 - "$P" "$HERE" "$1" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$1" 2>&1 <<'PY'
 import sys, time
 port, phase = int(sys.argv[1]), sys.argv[3]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -162,6 +162,7 @@ if phase == "enforce":
         if seen:
             break
     check("request_percentage throttles a client that keeps the loop busier than its share", seen > 0, seen)
+print("end")
 PY
 )
 }
@@ -193,7 +194,7 @@ else
     echo "  SKIP: kcat is not installed; the librdkafka command-line arm did not run"
 fi
 if python3 -c "import confluent_kafka" 2>/dev/null; then
-    tally < <(timeout 90 python3 - "$B" 2>&1 <<'PY'
+    tally_to_end < <(timeout 90 python3 -u - "$B" 2>&1 <<'PY'
 import sys, json, time
 import confluent_kafka as ck
 B = sys.argv[1]
@@ -211,13 +212,14 @@ p.poll(1.2)
 el = time.time() - t0
 print(("ok " if el >= 3 and max(throttles or [0]) > 0 else "bad ") +
       "confluent-kafka under a 20 kB/s quota takes three seconds or more for 100 kB, and its statistics show the throttle -- %.1fs %s" % (el, max(throttles or [0])))
+print("end")
 PY
 )
 else
     echo "  SKIP: python module confluent_kafka is not installed (confluent-kafka); its arm did not run"
 fi
 if python3 -c "import kafka" 2>/dev/null; then
-    tally < <(timeout 90 python3 - "$B" 2>&1 <<'PY'
+    tally_to_end < <(timeout 90 python3 -u - "$B" 2>&1 <<'PY'
 import sys, time
 import kafka
 B = sys.argv[1]
@@ -231,6 +233,7 @@ thr = max([v for g in p.metrics().values() for k, v in g.items() if "throttle-ti
 p.close()
 print(("ok " if el >= 3 and thr > 0 else "bad ") +
       "kafka-python under a 20 kB/s quota takes three seconds or more for 100 kB, and its metrics show the throttle -- %.1fs %s" % (el, thr))
+print("end")
 PY
 )
 else

@@ -36,7 +36,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 "$BIN" cs topic create latest --partitions 1 --compact --config segment.bytes=16384 >/dev/null 2>&1 \
     && ok || bad "a compacted topic of small segments is made" ""
 
-tally < <(timeout 120 python3 - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
 import sys, time, subprocess
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); BIN = sys.argv[3]
 import lib_kafka as k
@@ -84,6 +84,7 @@ gz = [g for g in got if int(g[2].split(b"-")[1]) < 20]
 check("no record of the gzip rounds is left, each key written again after them", not gz, [g[:2] for g in gz[:3]])
 e, end, _ = k.list_offsets(c, "latest", 0, -1)
 check("the log's end is where it was", end == 400, end)
+print("end")
 PY
 )
 

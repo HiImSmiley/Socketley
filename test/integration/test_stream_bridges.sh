@@ -52,7 +52,7 @@ for room in kitchen hall kitchen; do
 done
 "$BIN" mqtt-pub broker nowhere/x "lost" >/dev/null 2>&1
 
-tally < <(timeout 60 python3 - "$PS" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$PS" "$HERE" 2>&1 <<'PY'
 import sys, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -79,6 +79,7 @@ heads = dict(recs[0][4]) if recs else {}
 check("the record says the topic it was published on", heads.get(b"mqtt.topic", b"").startswith(b"sensor/"), heads)
 check("and carries the CloudEvents attributes", heads.get(b"ce_specversion") == b"1.0" and b"ce_id" in heads, heads)
 check("its value is the payload", recs and recs[0][3].startswith(b"21."), recs[:1])
+print("end")
 PY
 )
 

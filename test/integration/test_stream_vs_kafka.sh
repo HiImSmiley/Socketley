@@ -43,7 +43,7 @@ printf 'ops opsadminkey0123456789 admin\n' > "$SOCKETLEY_TMPD/keys"; chmod 600 "
     && ok || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PS " && break; sleep 0.1; done
 
-tally < <(timeout 240 python3 - "$PS" "$PK" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 240 python3 -u - "$PS" "$PK" "$HERE" 2>&1 <<'PY'
 import sys, time
 ps, pk = int(sys.argv[1]), int(sys.argv[2]); sys.path.insert(0, sys.argv[3])
 import lib_kafka as k
@@ -123,6 +123,7 @@ kk = scenario(pk)
 for key in kk:
     check(key, s.get(key), kk.get(key))
 print("compared %d %d" % (len(s), len(kk)))
+print("end")
 PY
 )
 

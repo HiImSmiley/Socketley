@@ -205,7 +205,7 @@ for mod in kafka confluent_kafka; do
     WP=$((P + $([ $mod = kafka ] && echo 33 || echo 36)))
     wrong_stream "$WP"
     d0=$(dups)
-    tally < <(timeout 240 python3 - "$mod" "$c" "$P" "$PS" "$PT" "$T/ca.pem" "$WP" 2>&1 <<'PY'
+    tally_to_end < <(timeout 240 python3 -u - "$mod" "$c" "$P" "$PS" "$PT" "$T/ca.pem" "$WP" 2>&1 <<'PY'
 import sys, time, threading
 mod, c, port, sport, tport, ca = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
 wport = int(sys.argv[7])
@@ -418,6 +418,7 @@ TB = "127.0.0.1:%d" % tport
 check(who + " produces over TLS", produce(producer(TB, **tls), c + "-t", ["t1", "t2"]))
 got = read(c + "-t", TB, **tls)
 check(who + " consumes over TLS", got == ["t1", "t2"], got)
+print("end")
 PY
 )
     d1=$(dups)

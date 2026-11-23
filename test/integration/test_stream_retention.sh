@@ -35,7 +35,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 "$BIN" rt topic create sized --keep forever --config segment.bytes=16384 --config retention.bytes=40000 >/dev/null 2>&1 \
     && ok || bad "sized is made" ""
 
-tally < <(timeout 150 python3 - "$P" "$HERE" "$T" 2>&1 <<'PY'
+tally_to_end < <(timeout 150 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
 import sys, time, os, glob
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); data = sys.argv[3] + "/data"
 import lib_kafka as k
@@ -80,6 +80,7 @@ while time.time() < deadline:
 check("retention.bytes lets go of the oldest segments", size < 80 * 1000, size)
 e, start, _ = k.list_offsets(c, "sized", 0, -2)
 check("and moves the start", start > 0, start)
+print("end")
 PY
 )
 

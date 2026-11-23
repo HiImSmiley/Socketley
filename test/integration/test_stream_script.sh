@@ -117,7 +117,7 @@ for _ in $(seq 1 100); do [ "$("$BIN" o consume orders.dlq --from earliest --cou
 [ "$("$BIN" o consume orders.dlq --from earliest --count 10 --format json --print headers 2>/dev/null | grep -c 'cannot read boom')" = 1 ] && ok \
     || bad "a record the function fails on goes to orders.dlq with the reason" "$("$BIN" o consume orders.dlq --from earliest --format json --print headers)"
 
-tally < <(timeout 60 python3 - "$PO" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$PO" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -133,6 +133,7 @@ _, err, _ = k.produce(a, "payments", 0, k.batch([(b"k1", b"ok", []), (None, b"no
 check("on_produce refuses a batch with a keyless record (INVALID_RECORD, 87)", err == 87, err)
 _, err, base = k.produce(a, "payments", 0, k.batch([(b"k1", b"ok", []), (b"k2", b"ok2", [])]))
 check("and takes one where each has a key", err == 0 and base == 0, (err, base))
+print("end")
 PY
 )
 if python3 -c 'import confluent_kafka' 2>/dev/null; then

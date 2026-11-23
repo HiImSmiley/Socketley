@@ -129,7 +129,7 @@ if command -v kcat >/dev/null 2>&1; then
 else echo "  SKIP: kcat is not installed"; fi
 N=$((10 * CK + 5 * KP + 3 * KC))
 
-tally < <(timeout 120 python3 - "$P" "$P2" "$PK" "$PD" "$PM" "$HERE" "$T" "$WHSEC" "$N" "$BIN" "$CK$KP$KC" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$P2" "$PK" "$PD" "$PM" "$HERE" "$T" "$WHSEC" "$N" "$BIN" "$CK$KP$KC" 2>&1 <<'PY'
 import json, os, socket, subprocess, sys, time, urllib.request, urllib.error
 P, P2, PK, PD, PM = (int(x) for x in sys.argv[1:6]); sys.path.insert(0, sys.argv[6]); T, WHSEC, N, BIN = sys.argv[7], sys.argv[8], int(sys.argv[9]), sys.argv[10]
 CK, KP, KC = (c == "1" for c in sys.argv[11])
@@ -260,6 +260,7 @@ else:
     check("one it refused (400) goes to refused.dlq at once", fr and hr.get(b"socketley-attempts") == b"1" and b"400" in hr.get(b"socketley-dlq-reason", b""), hr)
     check("a record two streams route to each other stops after eight rules, into the dead letters", until(loop_ends, 30),
       subprocess.run([BIN, "stats", "rt"], capture_output=True, text=True).stdout)
+print("end")
 PY
 )
 

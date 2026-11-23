@@ -37,7 +37,7 @@ printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
     && ok || bad "the stream is made with --amqp" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PA " && break; sleep 0.1; done
 
-tally < <(timeout 120 python3 -W ignore::DeprecationWarning - "$PA" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u -W ignore::DeprecationWarning - "$PA" 2>&1 <<'PY'
 import sys, pika
 from proton import Message
 from proton.handlers import MessagingHandler
@@ -176,6 +176,7 @@ cont = Container(Both())
 cont.run()
 check("request/response over a dynamic reply queue", sorted(cli.answers) == ["ONE", "THREE", "TWO"], cli.answers)
 pc.close()
+print("end")
 PY
 )
 

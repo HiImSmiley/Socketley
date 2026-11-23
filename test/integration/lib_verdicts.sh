@@ -12,6 +12,17 @@ tally() {
     done
 }
 
+# tally_to_end: tally, and a FAIL when the script did not print its last line "end" -- a Python script its timeout
+# kills dies with its buffered stdout and no Traceback, and every check it had would otherwise go uncounted.
+tally_to_end() {
+    local ended=0 line
+    while IFS= read -r line; do
+        [ "$line" = end ] && { ended=1; continue; }
+        tally <<<"$line"
+    done
+    [ "$ended" = 1 ] || bad "the script ran to its end" "it did not finish within its timeout"
+}
+
 # helper <want> <command...>: a Python helper of the test's own that prints a line a check ("PASS"/"FAIL" or "ok"/"bad"),
 # run to its end with every check it has. Its output and its exit come back as they were, except that a helper that
 # died (a signal, a timeout, a Traceback) or ran another number of checks than the <want> this file declares for it

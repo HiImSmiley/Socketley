@@ -34,7 +34,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" s topic create t --partitions 6 >/dev/null 2>&1
 
-tally < <(timeout 240 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys, threading, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import confluent_kafka as ck
@@ -103,6 +103,7 @@ with lock:
 check("every record read across both switches", uniq == set(sent), (len(uniq), len(sent)))
 dupes = len(seen) - len(uniq)
 check("and at most the in-flight few read twice (at least once, auto-commit 200 ms)", dupes <= 60, dupes)
+print("end")
 PY
 )
 out=$("$BIN" s groups 2>&1)

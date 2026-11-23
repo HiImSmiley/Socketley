@@ -102,7 +102,7 @@ for _ in $(seq 1 150); do grep -q 'r-after-restart' "$T/e" && break; sleep 0.1; 
 "$KAFKA_HOME/bin/kafka-configs.sh" --bootstrap-server "127.0.0.1:$P" --command-config "$T/admin.props" --alter --entity-type groups --entity-name raw \
     --add-config share.auto.offset.reset=earliest >/dev/null 2>&1
 TID=$("$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "127.0.0.1:$P" --describe --topic q1 2>/dev/null | awk '/TopicId:/ {print $4; exit}')
-tally < <(timeout 60 python3 - "$P" "$HERE" "$TID" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" "$TID" 2>&1 <<'PY'
 import base64, sys, time, uuid
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); tid = base64.urlsafe_b64decode(sys.argv[3] + "==")
 import lib_kafka as k
@@ -148,6 +148,7 @@ t0, p0, got0 = share_fetch(0)
 top, perr, got = share_fetch(1)
 check("a ShareFetch v1 asking for at most 5 records acquires at most 5 (of 50), each fetch", top == 0 and perr == 0 and 1 <= got <= 5 and got0 <= 5,
       (top, perr, got0, got))
+print("end")
 PY
 )
 

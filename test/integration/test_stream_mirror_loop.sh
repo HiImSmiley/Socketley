@@ -53,7 +53,7 @@ grep -q mirroring <<<"$out" && ok || bad "the branch mirrors hq's orders as hq.o
 out=$("$BIN" hq mirror add branch.orders --from branch:orders 2>&1)
 grep -q mirroring <<<"$out" && ok || bad "and hq the branch's own orders as branch.orders (active-active)" "$out"
 
-tally < <(timeout 90 python3 - "$PA" "$PB" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 90 python3 -u - "$PA" "$PB" "$HERE" 2>&1 <<'PY'
 import sys, time; sys.path.insert(0, sys.argv[3])
 import lib_kafka as k
 pa, pb = int(sys.argv[1]), int(sys.argv[2])
@@ -77,6 +77,7 @@ check("the mirror holds the source's records at the same offsets", got == src, (
 # A mirror is read-only until promoted.
 e = k.produce(k.Conn(pb), "hq.orders", 0, k.batch([(b"x", b"branch-write", [])]))[1]
 check("a produce to the mirror is refused", e == 44, e)
+print("end")
 PY
 )
 

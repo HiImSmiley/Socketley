@@ -89,7 +89,7 @@ PY
     wait_up || { "$BIN" start rec >/dev/null 2>&1; wait_up; } || bad "round $round: the stream comes back" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 
-tally < <(timeout 120 python3 - "$P" "$HERE" "$T" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
 import sys, glob
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -137,6 +137,7 @@ check("every batch in the log is one send's five records, whole", not halves, ha
 check("the offsets run from 0 without a gap", not gaps, gaps[:3])
 print("  %d acknowledged, %d in the log, %d there whole though never acknowledged" %
       (len(acked), len(have), len([kv for kv in have if kv not in acked])))
+print("end")
 PY
 )
 
@@ -170,7 +171,7 @@ sleep 0.5
 kill_worker && ok || bad "the worker is killed with its room on the disk" ""
 wait "$writer" 2>/dev/null
 wait_up || { "$BIN" start rec >/dev/null 2>&1; wait_up; } || bad "the stream comes back after the room's kill" "$(tail -3 "$SOCKETLEY_DLOG")"
-tally < <(timeout 120 python3 - "$P" "$HERE" "$T" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -196,6 +197,7 @@ while True:
 lost = [kv for kv in acked.items() if not have.get(kv[0], "").startswith(kv[1])]
 check("every record acknowledged before the kill is there, at its offset", acked and not lost, (len(acked), lost[:3]))
 check("the batch after the restart reads, right behind them", have.get(base) == "after" and base == max(have), (base, max(have) if have else None))
+print("end")
 PY
 )
 

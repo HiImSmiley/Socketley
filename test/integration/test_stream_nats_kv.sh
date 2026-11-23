@@ -41,7 +41,7 @@ for shards in 1 2; do
         --dir "$T/data$shards" -s >/dev/null 2>&1 && ok || bad "the stream of $shards shard(s) is made" "$(tail -3 "$SOCKETLEY_DLOG")"
     for q in "$PN" "$PW"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
     echo "  -- $shards shard(s)"
-    tally < <(timeout 120 python3 - "$PN" "$PK" "$PW" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$PN" "$PK" "$PW" 2>&1 <<'PY'
 import asyncio, sys, os
 import nats
 from nats.js.errors import KeyWrongLastSequenceError, KeyNotFoundError
@@ -155,6 +155,7 @@ async def main():
     check("a pedantic client's wildcard publish refused", b"Invalid Publish Subject" in got, got[:300])
 
 asyncio.run(main())
+print("end")
 PY
 )
 done

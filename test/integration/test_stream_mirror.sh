@@ -41,7 +41,7 @@ printf 'branch mechanism=SCRAM-SHA-512 user=hq password=mirror-pencil-long\n' > 
 up "$PS" "$PH"
 "$BIN" src topic create orders --partitions 3 >/dev/null 2>&1
 
-tally < <(timeout 60 python3 - "$PS" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$PS" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -55,6 +55,7 @@ for p in range(3):
     errs.append(k.produce(c, "orders", p, k.batch([(None, b"zipped %d" % j, []) for j in range(10)], codec=1))[1])
     errs.append(k.produce(c, "orders", p, k.batch([(None, b"lz4 %d" % j, []) for j in range(10)], codec=3))[1])
 check("the source takes plain, gzip and lz4 batches on three partitions", all(e == 0 for e in errs), errs)
+print("end")
 PY
 )
 "$BIN" hq mirror add orders --from branch >/dev/null 2>&1 && ok || bad "mirror add answers ok" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -101,12 +102,13 @@ PY
 fi
 
 # A produce to the mirror is refused.
-tally < <(timeout 30 python3 - "$PH" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 30 python3 -u - "$PH" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 _, e, _ = k.produce(k.Conn(port), "orders", 0, k.batch([(None, b"local", [])]))
 print(("ok " if e == 44 else "bad ") + "a produce to a mirror is POLICY_VIOLATION (44) -- %d" % e)
+print("end")
 PY
 )
 
@@ -118,7 +120,7 @@ for _ in $(seq 1 700); do "$BIN" hq topics 2>/dev/null | grep -q '^orders partit
 tally < <(same_bytes "after the source grew" 5)
 
 # A group's offsets: carried while the local group has no members.
-tally < <(timeout 30 python3 - "$PS" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 30 python3 -u - "$PS" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -126,6 +128,7 @@ e, node, host, cport = k.find_coordinator(k.Conn(port), "billing")
 c = k.Conn(cport)
 errs = [k.offset_commit(c, "billing", -1, "", "orders", p, 7 + p) for p in range(3)]
 print(("ok " if all(x == 0 for x in errs) else "bad ") + "a group commits at the source -- %r" % errs)
+print("end")
 PY
 )
 for _ in $(seq 1 700); do "$BIN" hq lag billing 2>/dev/null | grep -q '^billing orders/2 committed 9 ' && break; sleep 0.1; done

@@ -43,7 +43,7 @@ printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
     && ok || bad "the stream is made with --amqp" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PA " && break; sleep 0.1; done
 
-tally < <(timeout 120 python3 -W ignore::DeprecationWarning - "$PA" "$PK" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u -W ignore::DeprecationWarning - "$PA" "$PK" "$HERE" 2>&1 <<'PY'
 import sys, time, pika
 sys.path.insert(0, sys.argv[3])
 import lib_kafka as k
@@ -179,13 +179,14 @@ waited = time.monotonic() - t0
 got = [x[2] for b in k.read_batches(part[4]) for x in b[2]]
 check("a Kafka fetch waiting on the queue's topic is answered when a message is published to it",
       got[:1] == [b"woke"] and waited < 4, (got[:2], round(waited, 2)))
+print("end")
 PY
 )
 
 # A restart: the durable queue, its exchange, its binding and its message are there; the transient queue is not.
 "$BIN" stop mq >/dev/null 2>&1; "$BIN" start mq >/dev/null 2>&1
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PA " && break; sleep 0.1; done
-tally < <(timeout 60 python3 -W ignore::DeprecationWarning - "$PA" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u -W ignore::DeprecationWarning - "$PA" 2>&1 <<'PY'
 import sys, pika
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:600]), flush=True)
@@ -203,6 +204,7 @@ try:
 except pika.exceptions.ChannelClosedByBroker as e:
     check("a transient queue is gone after a restart", e.reply_code == 404, e)
 conn.close()
+print("end")
 PY
 )
 

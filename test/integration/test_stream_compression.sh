@@ -45,7 +45,7 @@ done
 "$BIN" s topic create lat --config compression.type=gzip --config message.timestamp.type=LogAppendTime >/dev/null 2>&1
 "$BIN" s topic create strict --config message.timestamp.before.max.ms=60000 >/dev/null 2>&1
 
-tally < <(timeout 120 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import struct, sys, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -120,6 +120,7 @@ try:
     p.close()
 except ImportError:
     print("SKIP: kafka-python's InvalidTimestampError -- python module kafka is not installed")
+print("end")
 PY
 )
 

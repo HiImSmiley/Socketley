@@ -37,7 +37,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create pipe --partitions 1 --config max.message.bytes=4194304 >/dev/null 2>&1 || bad "topic pipe is made" ""
 
-tally < <(timeout 180 python3 - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 180 python3 -u - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
 import os, struct, subprocess, sys, time
 P, BIN = int(sys.argv[1]), sys.argv[3]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -144,6 +144,7 @@ for _ in range(2):
     answers.append((corr, name, e))
 check("a produce answered after a frame that came in pieces behind it names its topic, in order",
       answers == [(900001, "pipe", 0), (900002, "pipe", 0)], answers)
+print("end")
 PY
 )
 

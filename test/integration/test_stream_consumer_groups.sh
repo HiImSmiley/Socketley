@@ -61,7 +61,7 @@ for t in ck-r ck-r2; do
 done
 
 # ─── the protocol by hand ───────────────────────────────────────────────────
-tally < <(timeout 120 python3 - "$P" "$HERE" "$M" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$M" 2>&1 <<'PY'
 import sys, time
 port, M = int(sys.argv[1]), sys.argv[3]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -196,6 +196,7 @@ time.sleep(0.5)
 er2, _, _, epr2, _, ar2 = k.consumer_heartbeat(cr, gr, "R", epr, owned=ar or [])
 check("a regex member is given nothing, then the three partitions of a matching topic made later",
       (er, flat(ar), er2, len(flat(ar2)), epr2 > epr) == (0, [], 0, 3, True), (er, ar, er2, ar2))
+print("end")
 PY
 )
 
@@ -207,7 +208,7 @@ grep -q '^hand0 Stable members=1 epoch=[0-9]* protocol=consumer' <<<"$lst" && ok
 
 # ─── confluent-kafka (librdkafka) with group.protocol=consumer ──────────────
 if python3 -c "import confluent_kafka" 2>/dev/null; then
-    tally < <(timeout 240 python3 - "$P" "$M" 2>&1 <<'PY'
+    tally_to_end < <(timeout 240 python3 -u - "$P" "$M" 2>&1 <<'PY'
 import sys, time, threading
 import confluent_kafka as ck
 from confluent_kafka.admin import AdminClient, NewTopic
@@ -306,6 +307,7 @@ x.close()
 gs = {g.group_id: g for g in a.list_consumer_groups().result(timeout=20).valid}
 check(" lists the groups as consumer groups",
       all(g in gs and str(gs[g].type).endswith("CONSUMER") for g in ("ckg", "ckc", "ckr")), {g: str(v.type) for g, v in gs.items()})
+print("end")
 PY
 )
 else
@@ -314,7 +316,7 @@ fi
 
 # ─── kafka-python: the admin side of a KIP-848 group ────────────────────────
 if python3 -c "import kafka" 2>/dev/null; then
-    tally < <(timeout 120 python3 - "$P" "$M" "$HERE" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$P" "$M" "$HERE" 2>&1 <<'PY'
 import sys, time
 port, M = int(sys.argv[1]), sys.argv[2]; sys.path.insert(0, sys.argv[3])
 import lib_kafka as k
@@ -347,6 +349,7 @@ got = {g: {tp.partition: om.offset for tp, om in o.items() if tp.topic == "kp-g"
 check("reads both groups' committed offsets (OffsetFetch v8 per coordinator)",
       commits == [0] * 4 and got == {"kpg": {p: 10 + p for p in range(4)}, "kpclassic": {0: 3}}, (commits, got))
 admin.close()
+print("end")
 PY
 )
 else

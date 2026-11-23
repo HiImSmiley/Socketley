@@ -52,7 +52,7 @@ leaders=$(for n in ra rb rc; do "$BIN" "$n" partitions 2>/dev/null | awk -F'\t' 
 [ "$leaders" = 3 ] && ok || bad "its partitions are led on all three nodes" "$leaders leaders"
 
 p0=$((PASS + FAIL))
-tally < <(timeout 330 python3 -u - "$CA,$CB,$CC" 2>&1 <<'PY'
+tally_to_end < <(timeout 330 python3 -u - "$CA,$CB,$CC" 2>&1 <<'PY'
 import sys, time
 from confluent_kafka import Producer, Consumer, TopicPartition
 bs = ",".join("127.0.0.1:" + p for p in sys.argv[1].split(","))
@@ -175,6 +175,7 @@ c.close()
 check("read_committed reads every committed record", committed and committed <= got, sorted(committed - got)[:12])
 check("and none of the aborted transaction", not (got & aborted), sorted(got & aborted))
 check("nor of the one aborted past its timeout", not (got & stale), sorted(got & stale))
+print("end")
 PY
 )
 # A script killed by its timeout prints nothing more: every check it did not reach is counted as failed.

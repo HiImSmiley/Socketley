@@ -74,7 +74,7 @@ grep -q '^gone ' <<<"$("$BIN" s topics)" && bad "and is no topic" "$("$BIN" s to
 
 # ─── the journal ───────────────────────────────────────────────────────────
 [ -f "$T/d/../d/meta/journal" ] || [ -n "$(find "$T" -path '*meta/journal' 2>/dev/null)" ] && ok || bad "the stream keeps meta/journal" "$(find "$T" -path '*meta*' | head)"
-tally < <(timeout 120 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -83,6 +83,7 @@ def check(name, cond, detail=""):
 c = k.Conn(port)
 errs = [e for i in range(200) for _, e, _ in k.create_topics(c, "j%d" % i, 1)]
 check("200 CreateTopics are each answered without error", errs == [0] * 200, [e for e in errs if e][:5])
+print("end")
 PY
 )
 "$BIN" s topic delete j7 >/dev/null 2>&1
@@ -106,7 +107,7 @@ n=$("$BIN" s topics 2>&1 | grep -c '^j[0-9]* ')
 P3=$((P + 20))
 "$BIN" create stream s3 -p "$P3" --shards 3 --anonymous --dir "$T/d3" -s >/dev/null 2>&1
 for q in "$P3" $((P3 + 1)) $((P3 + 2)) $((P3 + 3)); do wait_up "$q"; done
-tally < <(timeout 60 python3 - "$P3" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P3" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -122,6 +123,7 @@ for i in range(20):
         if t.get("m%d" % i, (3,))[0] != 0:
             missing.append((i, j, t))
 check("a topic answered as made is in the Metadata of each of the three shards at once", not missing, missing[:3])
+print("end")
 PY
 )
 

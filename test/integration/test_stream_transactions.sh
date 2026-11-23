@@ -187,7 +187,7 @@ pids=$("$BIN" stats s 2>/dev/null | awk -F: '/^pid:/ {print $2}' | tr ',' ' ')
 for p in $pids; do kill -9 "$p" 2>/dev/null; done
 for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$P " || break; sleep 0.1; done
 up "$P" || { "$BIN" start s >/dev/null 2>&1; up "$P"; }
-tally < <(timeout 120 python3 - "$P" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" 2>&1 <<'PY'
 import sys, time, uuid
 import confluent_kafka as ck
 B = "127.0.0.1:%s" % sys.argv[1]
@@ -207,6 +207,7 @@ c.close()
 check("after a kill -9 the open transaction is aborted by the next InitProducerId and read_committed reads past it",
       b"after-restart" in got and b"left-open" not in got, got[-4:])
 check("the committed records are all still there", sum(v.startswith(b"committed-") for v in got) == 10, len(got))
+print("end")
 PY
 )
 if [ -x "$KAFKA_HOME/bin/kafka-transactions.sh" ] && command -v java >/dev/null 2>&1; then

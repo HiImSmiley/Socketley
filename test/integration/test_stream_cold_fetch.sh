@@ -41,7 +41,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" cf topic create cold --partitions 1 --config max.message.bytes=4194304 >/dev/null 2>&1 || bad "topic cold is made" ""
 
-tally < <(timeout 240 python3 - "$P" "$HERE" "$DISK/d" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" "$DISK/d" "$BIN" 2>&1 <<'PY'
 import os, subprocess, sys, time
 P, D, BIN = int(sys.argv[1]), sys.argv[3], sys.argv[4]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -86,6 +86,7 @@ for _ in range(40):
         break
     time.sleep(0.25)
 check("and it came out of the disk through the ring, not by sendfile", got > 0, "%d bytes read through memory" % got)
+print("end")
 PY
 )
 

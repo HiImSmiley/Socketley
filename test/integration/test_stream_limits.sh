@@ -33,7 +33,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" lim topic create t --config max.message.bytes=2000 >/dev/null 2>&1 && ok || bad "the topic is made" ""
 
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys, socket, struct, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -60,6 +60,7 @@ for i in range(400):
     if i % 20 == 0:
         time.sleep(0.15)
 check("a produce past --max-bytes is refused with POLICY_VIOLATION", refused and refused[1] == 44, refused)
+print("end")
 PY
 )
 

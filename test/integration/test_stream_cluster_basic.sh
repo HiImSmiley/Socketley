@@ -29,14 +29,6 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
-tally_to_end() {  # tally, and a FAIL when the script did not print its last line "end" (its timeout killed it)
-    local ended=0 line
-    while IFS= read -r line; do
-        [ "$line" = end ] && { ended=1; continue; }
-        tally <<<"$line"
-    done
-    [ "$ended" = 1 ] || bad "the script ran to its end" "it did not finish within its timeout"
-}
 
 echo "=== Integration: a stream cluster of three nodes ==="
 python3 -c 'import confluent_kafka' 2>/dev/null || { echo "  SKIP: python module confluent_kafka is required"; exit 0; }

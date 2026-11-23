@@ -70,7 +70,7 @@ carol_produce() {
 KP=0; CK=0
 if python3 -c "import kafka" 2>/dev/null; then
     KP=1
-    tally < <(timeout 120 python3 - "$B" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$B" 2>&1 <<'PY'
 import sys, time
 from kafka.admin import (KafkaAdminClient, UserScramCredentialUpsertion, UserScramCredentialDeletion, ScramMechanism,
                          ACL, ACLFilter, ACLOperation, ACLPermissionType, ResourcePattern, ResourcePatternFilter,
@@ -108,6 +108,7 @@ got, err = a.describe_acls(ACLFilter(None, None, ACLOperation.WRITE, ACLPermissi
 check("a MATCH filter on topic orders finds the API's write rule and no file rule",
       [(x.principal, opname(x.operation)) for x in got] == [("User:carol", "WRITE")], got)
 a.close()
+print("end")
 PY
 )
 else
@@ -128,7 +129,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 
 if python3 -c "import confluent_kafka" 2>/dev/null; then
     CK=1
-    tally < <(timeout 120 python3 - "$B" "127.0.0.1:$PO" "$KP" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$B" "127.0.0.1:$PO" "$KP" 2>&1 <<'PY'
 import sys, time
 from confluent_kafka.admin import (AdminClient, AclBinding, AclBindingFilter, AclOperation, AclPermissionType,
                                    ResourceType, ResourcePatternType, ScramCredentialInfo, ScramMechanism,
@@ -188,6 +189,7 @@ try:
 except Exception as e:
     refused = "SECURITY_DISABLED" in str(e) or "disabled" in str(e).lower()
 check("on a stream without --acl, CreateAcls is SECURITY_DISABLED", refused)
+print("end")
 PY
 )
 else

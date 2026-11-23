@@ -45,7 +45,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 "$BIN" ev topic create orders --partitions 1 >/dev/null 2>&1
 "$BIN" ev topic create socketley.events --partitions 1 >/dev/null 2>&1 || bad "the operator makes socketley.events" ""
 
-tally < <(timeout 120 python3 - "$P" "$HERE" "$BIN" "$T/users" "$T/keys" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$BIN" "$T/users" "$T/keys" 2>&1 <<'PY'
 import hashlib, os, subprocess, sys, time
 P, BIN, USERS, KEYS = int(sys.argv[1]), sys.argv[3], sys.argv[4], sys.argv[5]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -125,6 +125,7 @@ c = k.Conn(P)
 e, _ = k.sign_in_plain(c, "svc", "servicekey0123456789")
 open(KEYS, "w").write("ops  operatorskey0123456789 admin\n")
 check("a key taken out of --keys ends the connection it signed in", e == 0 and ends(c))
+print("end")
 PY
 )
 

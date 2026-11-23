@@ -34,7 +34,7 @@ printf 'ops natsopskey0123456789abcd admin\n' > "$T/keys"; chmod 600 "$T/keys"
 for q in "$PK" "$PN"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 
 # ── errors that close (B.101), raw ──────────────────────────────────────────
-tally < <(timeout 60 python3 - "$PN" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$PN" 2>&1 <<'PY'
 import socket, sys, time
 port = int(sys.argv[1])
 def check(name, cond, detail=""):
@@ -69,6 +69,7 @@ check("a PUB past max_payload is told -ERR", b"-ERR" in got and b"Payload" in go
 check("and its connection is closed", closed, got[:120])
 _, got, closed = session([b'CONNECT {"user":"ops","pass":"natsopskey0123456789abcd","verbose":false}\r\n', b"PING\r\n"])
 check("a good sign-in stays open and answers PONG", b"PONG" in got and not closed, (got[:120], closed))
+print("end")
 PY
 )
 

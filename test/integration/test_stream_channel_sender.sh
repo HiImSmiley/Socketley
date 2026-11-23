@@ -40,7 +40,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$S " && break; sleep 0.1; done
 
 # A WebSocket message may hold the newline the stream's command prefix ends in, which a line may not.
-tally < <(timeout 60 python3 - "$S" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$S" 2>&1 <<'PY'
 import base64, os, socket, struct, sys, time
 S = int(sys.argv[1])
 def check(name, cond, detail=""):
@@ -70,6 +70,7 @@ frame += bytes(x ^ mask[i % 4] for i, x in enumerate(msg))
 c.sendall(frame)
 time.sleep(1.5)
 c.close()
+print("end")
 PY
 )
 "$BIN" ev topic show victim >/dev/null 2>&1 && ok \

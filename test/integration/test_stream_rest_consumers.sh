@@ -40,7 +40,7 @@ for q in "$P" "$W"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q "
 "$BIN" s topic create t --partitions 4 >/dev/null 2>&1
 for p in 0 1 2 3; do for i in 1 2 3; do "$BIN" s produce t --partition $p --key "k$p" "{\"p\":$p,\"i\":$i}" >/dev/null 2>&1; done; done
 
-tally < <(timeout 120 python3 - "$W" "$P" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$W" "$P" 2>&1 <<'PY'
 import base64, json, sys, time, requests
 W, P = int(sys.argv[1]), int(sys.argv[2])
 B = "http://127.0.0.1:%d" % W
@@ -103,6 +103,7 @@ r = requests.delete(base, auth=SHOP, headers=V2)
 check("DELETE the instance (204)", r.status_code == 204, (r.status_code, r.text))
 r = requests.get(base + "/records", auth=SHOP, headers={"Accept": "application/vnd.kafka.json.v2+json"})
 check("and it is gone (404, 40403)", r.status_code == 404 and r.json().get("error_code") == 40403, (r.status_code, r.text))
+print("end")
 PY
 )
 if [ -x "$KAFKA_HOME/bin/kafka-consumer-groups.sh" ] && command -v java >/dev/null 2>&1; then

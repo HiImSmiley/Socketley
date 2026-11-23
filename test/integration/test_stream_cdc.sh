@@ -135,7 +135,7 @@ if command -v kcat >/dev/null 2>&1; then
 else echo "  SKIP: kcat is not installed; the librdkafka command-line arm did not run"; fi
 for mod in kafka confluent_kafka; do
     python3 -c "import $mod" 2>/dev/null || { echo "  SKIP: python module $mod is not installed"; continue; }
-    tally < <(timeout 60 python3 - "$mod" "$B" 2>&1 <<'PY'
+    tally_to_end < <(timeout 60 python3 -u - "$mod" "$B" 2>&1 <<'PY'
 import json, sys, time
 mod, B = sys.argv[1], sys.argv[2]
 ops = []
@@ -156,6 +156,7 @@ else:
     c.close()
 print(("ok " if sorted(o or "-" for o in ops) == sorted(["r", "r", "c", "u", "d", "-"]) else "bad ")
       + mod + " reads the envelopes and the tombstone -- " + str(ops))
+print("end")
 PY
 )
 done

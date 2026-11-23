@@ -64,7 +64,7 @@ for q in "$P" $((P + 1)) $((P + 2)) $((P + 3)); do for _ in $(seq 1 100); do ss 
 for i in $(seq 0 5); do seq 1 100 | "$BIN" s produce orders --partition "$i" >/dev/null 2>&1; done
 
 # A group commits 40 of each partition's 100: a lag of 360 over six partitions led by three shards.
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -75,6 +75,7 @@ for g in ("g", "shop:eu/1"):
     c = k.Conn(cport)
     errs = [k.offset_commit(c, g, -1, "", "orders", p, 40) for p in range(6)]
     check("group %s commits 40 on each partition at its coordinator" % g, all(x == 0 for x in errs), errs)
+print("end")
 PY
 )
 lag=""

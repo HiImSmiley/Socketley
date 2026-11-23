@@ -54,7 +54,7 @@ show=$("$BIN" show wb 2>&1)
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("web")=='"$W"' and d.get("origins")=="https://shop.test"' "$show" \
     2>/dev/null && ok || bad "show keeps web and origins" "$show"
 
-tally < <(timeout 240 python3 - "$W" "$P" "$WS" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 240 python3 -u - "$W" "$P" "$WS" "$HERE" 2>&1 <<'PY'
 import base64, hashlib, hmac, json, sys, threading, time
 import requests
 W, P, WS = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); sys.path.insert(0, sys.argv[4])
@@ -220,6 +220,7 @@ if sseclient is None:
 else:
     st, evs4 = events(S + "/~sse/t?from=earliest", 1, headers={"Authorization": "Basic " + base64.b64encode(b"reader:pencil").decode()})
     check("reader follows it by SSE", st == 200 and [e[1]["value"] for e in evs4] == [1], (st, evs4))
+print("end")
 PY
 )
 
@@ -233,7 +234,7 @@ WH_SECRET="whsec_$(printf 'standard-secret-0123456789' | base64)"
 "$BIN" wb topic create shopify --partitions 1 --config inbox=hmac --config inbox.header=X-Shopify-Hmac-Sha256 --config inbox.encoding=base64 \
     --config inbox.secret=shopify-secret >/dev/null 2>&1 || bad "topic shopify is made" ""
 "$BIN" wb topic create plain --partitions 1 >/dev/null 2>&1
-tally < <(timeout 120 python3 - "$W" "$P" "$HERE" "$WH_SECRET" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$W" "$P" "$HERE" "$WH_SECRET" 2>&1 <<'PY'
 import base64, hashlib, hmac, json, sys, time
 import requests
 W, P, WH = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4]; sys.path.insert(0, sys.argv[3])
@@ -304,6 +305,7 @@ def cfg():
     return name, val, sens
 res = r.array(lambda: (r.i16(), r.string(), r.i8(), r.string(), r.array(cfg), r.tags())[4])
 check("DescribeConfigs names inbox.secret sensitive, without its value", res and res[0] == [("inbox.secret", None, 1)], res)
+print("end")
 PY
 )
 "$BIN" wb topic show gh 2>&1 | grep -q 'inbox.secret=(set)' && ok || bad "topic show says the secret is set, not what it is" "$("$BIN" wb topic show gh 2>&1)"

@@ -64,7 +64,7 @@ SINKPID=$!
 WH_SECRET="whsec_$(printf 'standard-secret-0123456789' | base64)"
 "$BIN" ev topic create hooks --partitions 1 --config inbox=standard --config "inbox.secret=$WH_SECRET" >/dev/null 2>&1 \
     || bad "the operator makes topic hooks with an inbox" ""
-tally < <(timeout 120 python3 - "$P" "$SINK" "$T/other-runtime.keys" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$SINK" "$T/other-runtime.keys" "$HERE" 2>&1 <<'PY'
 import sys, time
 P, SINK, KEYFILE = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]; sys.path.insert(0, sys.argv[4])
 def check(name, cond, detail=""):
@@ -127,6 +127,7 @@ try:
             check("confluent-kafka: IncrementalAlterConfigs %s of inbox.tolerance is refused" % name, e.args[0].code() == 44, e)
 except ImportError:
     print("  SKIP: python module confluent_kafka is not installed; the confluent-kafka arm did not run")
+print("end")
 PY
 )
 
@@ -145,7 +146,7 @@ kill "$SINKPID" 2>/dev/null; wait "$SINKPID" 2>/dev/null
 [ ! -s "$T/sink.out" ] && ok || bad "nothing reached the address a source named" "$(head -c 300 "$T/sink.out")"
 
 # A Standard Webhooks delivery sent twice is written once.
-tally < <(timeout 60 python3 - "$W" "$WH_SECRET" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$W" "$WH_SECRET" 2>&1 <<'PY'
 import base64, hashlib, hmac, json, sys, time, urllib.request
 W, WH = int(sys.argv[1]), sys.argv[2]
 def check(name, cond, detail=""):
@@ -162,6 +163,7 @@ def post():
 first, second = post(), post()
 check("a delivery is written", first.get("offset") == 0, first)
 check("the same delivery again is answered and not written", second == {"duplicate": True}, second)
+print("end")
 PY
 )
 n=$("$BIN" ev consume hooks --from earliest --count 5 2>/dev/null | grep -c .)

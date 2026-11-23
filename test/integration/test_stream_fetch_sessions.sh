@@ -37,7 +37,7 @@ daemon_start "$BIN"
 for q in "$P" "$P3" $((P3 + 3)); do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 "$BIN" s topic create t --partitions 2 >/dev/null 2>&1
 
-tally < <(timeout 120 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -120,6 +120,7 @@ err, _, _ = fetch(first, 1)
 check("the 1001st evicted the least recently used", err == 70, err)
 err, _, _ = fetch(ids[-1], 1)
 check("and the newest still answers", err == 0, err)
+print("end")
 PY
 )
 
@@ -128,7 +129,7 @@ if python3 -c 'import confluent_kafka' 2>/dev/null; then
     for rt in s s3; do
         port=$P; [ $rt = s3 ] && port=$P3
         "$BIN" $rt topic create grow --partitions 2 >/dev/null 2>&1
-        tally < <(timeout 120 python3 - "$port" "$BIN" "$rt" 2>&1 <<'PY'
+        tally_to_end < <(timeout 120 python3 -u - "$port" "$BIN" "$rt" 2>&1 <<'PY'
 import subprocess, sys, time
 import confluent_kafka as ck
 port, binp, rt = int(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -163,6 +164,7 @@ for phase in range(3):
 c.close()
 check("%s: librdkafka reads every record over its sessions while partitions grow 2 -> 6" % rt,
       set(got) == want and len(got) == len(want), (len(want), len(set(got)), len(got)))
+print("end")
 PY
 )
     done

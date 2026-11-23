@@ -38,7 +38,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create t --partitions 1 >/dev/null 2>&1 || bad "a topic is made" ""
 
-tally < <(timeout 120 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import struct, sys, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -177,6 +177,7 @@ check("an abort of nothing begun is taken and raises the epoch", err == 0 and ne
 epoch = nepoch
 err, _, _ = end_txn(pid, epoch, True)
 check("a commit of nothing begun is refused", err == INVALID_TXN_STATE, err)
+print("end")
 PY
 )
 

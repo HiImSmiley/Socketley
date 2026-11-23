@@ -52,7 +52,7 @@ EOF
 up() { for q in "$@"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done; }
 up "$P" "$N"
 
-tally < <(timeout 150 python3 - "$N" 2>&1 <<'PY'
+tally_to_end < <(timeout 150 python3 -u - "$N" 2>&1 <<'PY'
 import asyncio, sys
 import nats
 from nats.errors import NoRespondersError
@@ -247,6 +247,7 @@ async def main():
     await js.publish("orders.new", b"after")
     await nc.close(); await other.close()
 asyncio.run(main())
+print("end")
 PY
 )
 
@@ -285,7 +286,7 @@ sleep 1.5   # a consumer's place is saved each second when it changed
 
 # ─── a restart keeps the durable consumer's place ───
 "$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; up "$P" "$N"
-tally < <(timeout 60 python3 - "$N" "$(command -v kcat >/dev/null 2>&1 && echo 1 || echo 0)" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$N" "$(command -v kcat >/dev/null 2>&1 && echo 1 || echo 0)" 2>&1 <<'PY'
 import asyncio, sys
 import nats
 N, kafka = int(sys.argv[1]), sys.argv[2] == "1"
@@ -310,6 +311,7 @@ async def main():
     check("a purge leaves the stream empty", si.state.messages == 0, si.state)
     await nc.close()
 asyncio.run(main())
+print("end")
 PY
 )
 

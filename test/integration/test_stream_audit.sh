@@ -37,7 +37,7 @@ printf 'allow User:shop all topic:*\nallow User:shop all cluster\nallow User:cle
 for q in "$P" $((P + 1)) $((P + 2)) $((P + 3)); do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 "$BIN" s topic create cli-made --partitions 3 >/dev/null 2>&1
 
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -50,6 +50,7 @@ check("shop makes orders", r and r[0][1] == 0, r)
 clerk = k.Conn(port + 2); e = k.sign_in_scram(clerk, "clerk", "clerk-pencil-long", "SCRAM-SHA-512")
 r = k.create_topics(clerk, "sneaky", 1)
 check("clerk may not make a topic", r and r[0][1] != 0, r)
+print("end")
 PY
 )
 sleep 3

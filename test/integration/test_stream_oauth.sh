@@ -78,7 +78,7 @@ OTHER=$(tok other othersecret)
 [ -n "$SVC" ] && [ -n "$OTHER" ] && ok || bad "the idp gives both services a token" "[$SVC] [$OTHER]"
 
 # ─── the protocol by hand ───────────────────────────────────────────────────
-tally < <(timeout 60 python3 - "$P" "$HERE" "$SVC" "$OTHER" "$PI" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" "$SVC" "$OTHER" "$PI" "$BIN" 2>&1 <<'PY'
 import base64, hashlib, json, os, subprocess, sys, time, urllib.parse, urllib.request, urllib.error
 port, svc, other, pi, BIN = int(sys.argv[1]), sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]
 sys.path.insert(0, sys.argv[2])
@@ -179,6 +179,7 @@ check("and their token signs nobody in again", r[0] == 58, r)
 k.produce(c, "svc.orders", 0, k.batch([(None, b"o2", [])]))
 check("while the service's connection goes on", k.list_offsets(c, "svc.orders", 0, -1)[:2] == (0, 2),
       k.list_offsets(c, "svc.orders", 0, -1))
+print("end")
 PY
 )
 
@@ -219,7 +220,7 @@ fi
 
 # ─── confluent-kafka: oidc and its oauth_cb ─────────────────────────────────
 if python3 -c "import confluent_kafka" 2>/dev/null; then
-    tally < <(timeout 120 python3 - "$P" "$TOKEN_URL" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$P" "$TOKEN_URL" 2>&1 <<'PY'
 import sys, time, json, base64, urllib.request
 import confluent_kafka as ck
 port, url = int(sys.argv[1]), sys.argv[2]
@@ -264,6 +265,7 @@ p = ck.Producer(dict(bad, **{"bootstrap.servers": B, "error_cb": lambda e: errs.
 p.produce("svc.ck-oidc", value=b"x", on_delivery=lambda e, m: e and errs.append(str(e)))
 p.flush(10)
 check("with a wrong client secret delivers nothing", errs, errs)
+print("end")
 PY
 )
 else
@@ -272,7 +274,7 @@ fi
 
 # ─── kafka-python: its token provider ───────────────────────────────────────
 if python3 -c "import kafka" 2>/dev/null; then
-    tally < <(timeout 120 python3 - "$P" "$TOKEN_URL" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$P" "$TOKEN_URL" 2>&1 <<'PY'
 import sys, json, base64, urllib.request
 import kafka
 try:
@@ -298,6 +300,7 @@ c = kafka.KafkaConsumer("svc.kp", group_id="svc.kp-g", auto_offset_reset="earlie
 got = sorted(m.value for m in c)
 c.close()
 check("and consumes through a group", got == [b"v%d" % i for i in range(5)], got)
+print("end")
 PY
 )
 else

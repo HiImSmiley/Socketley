@@ -280,7 +280,7 @@ grep -q '^baseOffset: 0 lastOffset: 2 count: 3 .* isvalid: true$' <<<"$out" && g
 
 # Compressed batches: each codec taken and read back; a broken one, a count it does not hold, zstd before Produce v7.
 "$BIN" events topic create packed >/dev/null 2>&1
-tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys, struct
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -328,6 +328,7 @@ z = k.batch([(b"x", b"zstd before v7", [])], codec=4)
 if z is not None:
     _, e, _ = k.produce(c, "packed", 0, z, v=3)
     check("zstd in Produce v3 is UNSUPPORTED_COMPRESSION_TYPE", e == 76, e)
+print("end")
 PY
 )
 out=$("$BIN" events consume packed --partition 0 --from earliest --count 20 2>&1)
@@ -369,7 +370,7 @@ else
 fi
 for mod in kafka confluent_kafka; do
     if python3 -c "import $mod" 2>/dev/null; then
-        tally < <(timeout 120 python3 - "$P" "$mod" 2>&1 <<'PY'
+        tally_to_end < <(timeout 120 python3 -u - "$P" "$mod" 2>&1 <<'PY'
 import sys, time
 port, mod = int(sys.argv[1]), sys.argv[2]
 def check(name, cond, detail=""):
@@ -415,6 +416,7 @@ else:
     check("librdkafka's group consumer reads all thirty", sorted(got) == sorted(("c%d" % i).encode() for i in range(30)),
           len(got))
     c.close()
+print("end")
 PY
 )
     else

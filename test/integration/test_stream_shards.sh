@@ -36,7 +36,7 @@ for port in "$P" $((P + 1)) $((P + 2)); do
     ss -ltn 2>/dev/null | grep -q ":$port " && ok || bad "port $port is bound" "$(ss -ltn | grep ":$P")"
 done
 
-tally < <(timeout 90 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 90 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import sys, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -81,6 +81,7 @@ check("a join on the coordinator makes generation 1", e == 0 and gen == 1, (e, g
 other = k.Conn(port + 1 + (1 - node))
 e, *_ = k.join_group(other, "billing", "x")
 check("the other shard says NOT_COORDINATOR", e == 16, e)
+print("end")
 PY
 )
 

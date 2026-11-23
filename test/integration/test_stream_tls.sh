@@ -46,7 +46,7 @@ printf 'allow User:shop all topic:*\nallow User:shop all cluster\n' > "$T/acl"
     --dir "$T/data" -s >/dev/null 2>&1 && ok || bad "a stream with --tls and --ca is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 
-tally < <(timeout 60 python3 - "$P" "$HERE" "$T" 2>&1 <<'PY'
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
 import sys, ssl, socket
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); T = sys.argv[3]
 import lib_kafka as k
@@ -81,6 +81,7 @@ try:
 except Exception:
     got = b""
 check("a client speaking Kafka in the clear is answered no Kafka", not got.startswith(b"\x00\x00\x00"), got[:16])
+print("end")
 PY
 )
 

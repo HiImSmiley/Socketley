@@ -103,7 +103,7 @@ tally < <(wire "after a kill -9")
 # librdkafka with enable.idempotence across a restart: every record once, no fatal error.
 "$BIN" s topic create lib --config segment.bytes=65536 >/dev/null 2>&1
 if python3 -c 'import confluent_kafka' 2>/dev/null; then
-    tally < <(timeout 120 python3 - "$P" "$BIN" 2>&1 <<'PY'
+    tally_to_end < <(timeout 120 python3 -u - "$P" "$BIN" 2>&1 <<'PY'
 import subprocess, sys, threading, time
 import confluent_kafka as ck
 port, binp = int(sys.argv[1]), sys.argv[2]
@@ -137,6 +137,7 @@ while len(got) < 2000 and time.time() < deadline:
         got.append(m.value())
 c.close()
 check("a consumer reads each record once", sorted(got) == sorted(b"lib-%d" % i for i in range(2000)), (len(got), len(set(got))))
+print("end")
 PY
 )
 else

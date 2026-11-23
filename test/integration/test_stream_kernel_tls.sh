@@ -40,7 +40,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" kt topic create big >/dev/null 2>&1 && "$BIN" kt topic create small >/dev/null 2>&1 && ok || bad "the topics are made" ""
 
-tally < <(timeout 120 python3 - "$P" "$HERE" "$T/c.pem" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$T/c.pem" "$BIN" 2>&1 <<'PY'
 import sys, ssl, subprocess, hashlib
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); ca = sys.argv[3]; BIN = sys.argv[4]
 import lib_kafka as k
@@ -96,6 +96,7 @@ check("the segment's bytes went by sendfile under the kernel's key", moved > (1 
 err, part = k.fetch(s, "small", 0, 0)
 got = [r[2] for b in k.read_batches(part[4]) for r in b[2]]
 check("the connection goes on after the switch", got == [b"tiny"], got)
+print("end")
 PY
 )
 

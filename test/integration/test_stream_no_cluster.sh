@@ -58,7 +58,7 @@ python3 -c 'import json,sys; assert json.loads(sys.argv[1]).get("no_cluster") is
 
 stat_sum() { "$BIN" stats nc 2>/dev/null | awk -F: -v k="$1" '$1 ~ k"$" {s += $2} END {print s + 0}'; }
 
-tally < <(timeout 240 python3 - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
+tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
 import sys, time, threading, subprocess
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); BIN = sys.argv[3]
 import lib_kafka as k
@@ -187,6 +187,7 @@ except Exception as ex:
     ok_after, detail = False, repr(ex)
 check("after it, each partition reads the compacted file, the newest record of every key at its offset",
       ok_after, detail)
+print("end")
 PY
 )
 
@@ -240,7 +241,7 @@ for mod in kafka confluent_kafka; do
         continue
     fi
     c=$([ $mod = kafka ] && echo kp || echo ck)
-    tally < <(timeout 180 python3 - "$mod" "$c" "$P" 2>&1 <<'PY'
+    tally_to_end < <(timeout 180 python3 -u - "$mod" "$c" "$P" 2>&1 <<'PY'
 import sys, time, threading
 mod, c, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 B = "127.0.0.1:%d" % port
@@ -380,6 +381,7 @@ ids = [c + "r", c + "c"] + ["grp%d" % i for i in range(8)]
 d = described(ids)
 check(who + " describes groups of every shard in one request",
       sorted(d) == sorted(ids) and all(e == 0 and st and str(st).lower() not in ("dead", "unknown") for e, st in d.values()), d)
+print("end")
 PY
 )
 done

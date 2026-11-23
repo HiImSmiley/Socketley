@@ -33,7 +33,7 @@ daemon_start "$BIN"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create big --partitions 1 --config max.message.bytes=2097152 >/dev/null 2>&1 || bad "topic big is made" ""
 
-tally < <(timeout 300 python3 - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 300 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
 import os, struct, sys, time
 P = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -70,6 +70,7 @@ for _ in range(200):
     err, msg, mid, ep, _, a = k.consumer_heartbeat(c, "g-light", mid, ep)
 check("two hundred heartbeats of a member with a regex, the topics unchanged, take under a second",
       err == 0 and time.time() - start < 1.0, (err, time.time() - start))
+print("end")
 PY
 )
 
