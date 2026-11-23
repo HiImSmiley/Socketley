@@ -1912,6 +1912,8 @@ private:
                                               &worker_serve_mesh, this,
                                               "runtime " + peer,
                                               &worker_serve_route);
+        // What comes over it is served as the peer, not as whoever its frames name.
+        e.link->set_peer_runtime(peer);
         if (!e.link->attach(m_loop))
         {
             // Not fatal: an unattached link never carries and the requests

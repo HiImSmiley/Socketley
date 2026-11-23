@@ -102,6 +102,9 @@ public:
         }
     }
 
+    // A link to another runtime of the daemon, which its requests are served as.
+    void set_peer_runtime(std::string name) { m_peer_runtime = std::move(name); }
+
     shard_link(const shard_link&)            = delete;
     shard_link& operator=(const shard_link&) = delete;
 
@@ -693,8 +696,11 @@ private:
             }
 
             std::string reply;
-            // Served as who asked on the sibling's side, which its channel stamped.
-            const request_stamp stamp{std::string(q.from), q.relayed};
+            // Served as who asked on the sibling's side, which its channel stamped; over a link to another runtime as
+            // that runtime, whatever its frame says: the far end is known (the daemon introduced it), and its frame
+            // names whom it is serving at the time, nobody at all for a request its own script makes, which would be
+            // served as the daemon's (any verb, any topic) as the daemon's relay never serves it.
+            const request_stamp stamp{m_peer_runtime.empty() ? std::string(q.from) : m_peer_runtime, q.relayed};
             const request_channel::stamp_scope serving(stamp);
             const mesh_verdict v = m_server
                 ? m_server(m_ctx, this, q.ticket, q.target, q.payload, reply)
@@ -774,6 +780,8 @@ private:
     int          m_fd{-1};
     uint32_t     m_peer{0};
     std::string  m_label;
+    // The runtime at the far end of a link to another runtime (empty: a sibling shard of this one).
+    std::string  m_peer_runtime;
     uint64_t     m_serial{next_serial()};
 
     static uint64_t next_serial()

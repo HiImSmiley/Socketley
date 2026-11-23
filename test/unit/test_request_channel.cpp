@@ -671,6 +671,67 @@ TEST_CASE("a new link that ends before it is switched in sends what was kept the
     loop.shutdown_ring();
 }
 
+namespace {
+
+// Who the link said asks, at each request it handed over.
+mesh_verdict record_stamp(void* ctx, shard_link*, uint64_t, std::string_view, std::string_view, std::string& reply)
+{
+    static_cast<std::vector<request_stamp>*>(ctx)->push_back(request_channel::serving());
+    reply = "ok";
+    return mesh_verdict::served;
+}
+
+// A chan_req as a sibling's worker writes it, naming whom that worker is serving at the time.
+void send_chan_req(int fd, uint64_t ticket, std::string_view from)
+{
+    const std::string f = worker_proto::frame(worker_proto::frame_type::chan_req,
+                                              worker_proto::encode_chan_request(ticket, "s", "asked", from, false));
+    REQUIRE(::send(fd, f.data(), f.size(), 0) == static_cast<ssize_t>(f.size()));
+}
+
+}   // namespace
+
+TEST_CASE("a request over a link to another runtime is served as that runtime, whatever its frame names")
+{
+    event_loop loop;
+    REQUIRE(loop.init());
+    request_channel ch;
+    ch.attach(loop);
+
+    // A link to runtime c, as the daemon's introduction makes it, and one to a sibling shard.
+    int sv[2], sib[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sib) == 0);
+    std::vector<request_stamp> seen, seen_sib;
+    shard_link to_c(sv[0], 0, &ch, record_stamp, &seen, "runtime c");
+    to_c.set_peer_runtime("c");
+    shard_link to_shard(sib[0], 1, &ch, record_stamp, &seen_sib);
+    REQUIRE(to_c.attach(loop));
+    REQUIRE(to_shard.attach(loop));
+
+    // c's worker names whom it serves: nobody for its own script's request (the daemon's stamp), and s while it
+    // serves a request s made of it. Neither is who asks.
+    send_chan_req(sv[1], 1, "");
+    send_chan_req(sv[1], 2, "s");
+    // A sibling shard's worker names the runtime its request came from, which it is.
+    send_chan_req(sib[1], 3, "w");
+    pump(loop);
+    to_c.pump();
+    to_shard.pump();
+
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0].from == "c");
+    CHECK(seen[1].from == "c");
+    REQUIRE(seen_sib.size() == 1);
+    CHECK(seen_sib[0].from == "w");
+    CHECK(request_channel::serving().from.empty());
+
+    ::close(sv[1]);
+    ::close(sib[1]);
+    ch.detach();
+    loop.shutdown_ring();
+}
+
 // ─── the wire a socket-backed sink would use ────────────────────────────────
 //
 // Deliberately not the target's own client protocol.  The cache's text replies
