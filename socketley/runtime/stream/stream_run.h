@@ -863,6 +863,11 @@ private:
     bool leads_replicated_here() const;
     // Whether a replica of this node is in an in-sync set with another node's (a stop takes it out first).
     bool in_sync_sets_here() const;
+    // A node that stopped in a controlled shutdown, as the metadata keeps it ("stopped.<name>=1" among the broker
+    // settings) until the node is heard from again: every controller knows it, not only the one it told.
+    bool node_stopped(uint32_t number) const;
+    void mark_stopped(uint32_t number, bool stopped);
+    bool m_leave_committed{true};
     // The lease: until when this node may take writes for a partition with more replicas than its leader, renewed
     // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
     // stops writing before the controller hands its partitions to others.

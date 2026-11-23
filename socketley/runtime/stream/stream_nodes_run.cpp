@@ -39,6 +39,24 @@ constexpr const char* frate = "follower.replication.throttled.rate";
 constexpr const char* auto_mark = "node.move.throttle";
 }   // namespace
 
+bool stream_run::node_stopped(uint32_t number) const
+{
+    for (const auto& n : m_nodes.nodes)
+        if (n.number == number)
+        {
+            const auto it = m_topics.broker().find("stopped." + n.name);
+            return it != m_topics.broker().end() && it->second == "1";
+        }
+    return false;
+}
+
+void stream_run::mark_stopped(uint32_t number, bool stopped)
+{
+    for (const auto& n : m_nodes.nodes)
+        if (n.number == number)
+            m_topics.set_broker("stopped." + n.name, stopped ? "1" : "");
+}
+
 std::string stream_run::node_state(uint32_t number) const
 {
     for (const auto& n : m_nodes.nodes)

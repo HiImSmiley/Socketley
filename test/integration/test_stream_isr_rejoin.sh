@@ -76,6 +76,7 @@ for _ in $(seq 1 120); do [ "$(n_under ra rb)" -ge 6 ] && { gone=$(( ($(date +%s
 "$BIN" start rc >/dev/null 2>&1
 for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 
+
 # ── stream-h2's shape: a node that also leads, __consumer_offsets' 50 partitions in the set ──────────────────────────
 # A group's coordinator asked for makes __consumer_offsets; every partition of every topic counted from here on.
 timeout 60 python3 - "$CA" "$HERE" <<'PY' >/dev/null 2>&1
@@ -100,6 +101,26 @@ back=""
 for _ in $(seq 1 240); do [ -z "$(all_under ra rb rc)" ] && { back=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
 [ -n "$back" ] && [ "$back" -le 15000 ] && ok || bad "b, which led $nlead partitions, back in all 56 in-sync sets within 15 s" "${back:-not within 60} ms; $(all_under ra rb rc | wc -l) still under-replicated"
 echo "  (b rejoined in ${back:-?} ms)"
+
+# The node that leads the controller, stopped: its stop is in the metadata, so the next controller keeps its replicas
+# out of the in-sync sets too, and does not take them back from a leader that still counts its last fetch as recent
+# (seen by stream-h2: the stopped controller's fence lived in its memory alone).
+cn=$("$BIN" ra nodes 2>/dev/null | awk '$8=="controller" {print $1}' | head -1)
+others=$(for n in a b c; do [ "$n" != "$cn" ] && printf 'r%s ' "$n"; done)
+if [ -n "$cn" ]; then
+    for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
+    "$BIN" stop "r$cn" >/dev/null 2>&1
+    t0=$(date +%s%N); gone=""
+    for _ in $(seq 1 120); do [ "$(n_under $others)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
+    sleep 6
+    left=$(n_under $others)
+    [ -n "$gone" ] && [ "$gone" -le 5000 ] && [ "$left" -ge 6 ] && ok \
+        || bad "the controller's node, stopped, leaves all six in-sync sets at once and stays out" "${gone:-not within 30000} ms; $left of 6 6 s later"
+    "$BIN" start "r$cn" >/dev/null 2>&1
+    for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
+else
+    bad "a node leads the controller" "$("$BIN" ra nodes 2>&1 | head -5)"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

@@ -442,6 +442,13 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
         if (n != from || !m_cluster || !m_cluster->is_leader())
             return true;
         m_node_seen[from] = wall::now_ms_coarse();
+        // A node that stopped in a controlled shutdown and now says it lives: back, its stop let go.
+        if (node_stopped(from))
+        {
+            mark_stopped(from, false);
+            std::string why;
+            save_topics(why);
+        }
         m_cluster->send_to(from, 'b', node_frame::encode_beat_answer(sent, m_fenced.contains(from)));
         return true;
     }
@@ -469,11 +476,10 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
         for (const auto& c : m_nodes.nodes)
             if (c.number == from)
                 node = &c;
-        if (fence_node(from, node ? "node " + node->name : "node " + std::to_string(from)))
-        {
-            std::string why;
-            save_topics(why);
-        }
+        fence_node(from, node ? "node " + node->name : "node " + std::to_string(from));
+        mark_stopped(from, true);
+        std::string why;
+        save_topics(why);
         return true;
     }
     return false;
@@ -538,13 +544,19 @@ void stream_run::stop()
         m_leave_deadline_ms = wall::now_ms_coarse() + 5000;
         if (m_cluster->is_leader())
         {
-            if (fence_node(m_node_number, "this node"))
-            {
-                std::string why;
-                m_stopped = false;
-                save_topics(why);
-                m_stopped = true;
-            }
+            // This node is the controller's leader: its own fence and the stop go into the metadata, and it leaves
+            // only once they are committed, or the next controller would know nothing of either.
+            fence_node(m_node_number, "this node");
+            mark_stopped(m_node_number, true);
+            std::string why;
+            m_stopped = false;
+            save_topics(why);
+            m_stopped = true;
+            m_leave_committed = false;
+            when_meta_done([this, alive = m_alive](bool) {
+                if (*alive)
+                    m_leave_committed = true;
+            });
         }
         else if (const int32_t cb = m_cluster->controller_broker(); cb >= 0)
             m_cluster->send_to(node_of_broker(cb), 'S', node_frame::encode_stopping(m_node_number));
@@ -569,7 +581,8 @@ bool stream_run::drained()
 {
     if (m_leaving)
     {
-        if ((leads_replicated_here() || in_sync_sets_here()) && wall::now_ms_coarse() < m_leave_deadline_ms)
+        if ((leads_replicated_here() || in_sync_sets_here() || !m_leave_committed) &&
+            wall::now_ms_coarse() < m_leave_deadline_ms)
             return false;
         m_leaving = false;
         if (m_cluster)
@@ -4587,7 +4600,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             {
                 const auto now_in = isr_of(*t, part);
                 std::erase_if(isr, [&](int32_t b) {
-                    return m_fenced.contains(node_of_broker(b)) && std::find(now_in.begin(), now_in.end(), b) == now_in.end();
+                    return (m_fenced.contains(node_of_broker(b)) || node_stopped(node_of_broker(b))) &&
+                           std::find(now_in.begin(), now_in.end(), b) == now_in.end();
                 });
                 if (isr.empty() || isr == now_in)
                     return answer("ok");

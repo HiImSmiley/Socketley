@@ -444,6 +444,14 @@ void stream_run::watch_nodes(int64_t now_ms)
     {
         if (n.number == m_node_number)
             continue;
+        // Stopped in a controlled shutdown, as the metadata says, perhaps while another node led the controller: fenced
+        // here too, until it is heard from again.
+        if (node_stopped(n.number))
+        {
+            if (!m_fenced.contains(n.number))
+                changed = fence_node(n.number, "node " + n.name) || changed;
+            continue;
+        }
         auto [it, fresh] = m_node_seen.try_emplace(n.number, now_ms);
         if (fresh || now_ms - it->second <= session_timeout_ms)
         {
