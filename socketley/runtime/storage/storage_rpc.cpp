@@ -586,9 +586,10 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
                     answer(op::make_bucket, refusal_for(s));
                     return;
                 }
-                // The first runtime to make it, or to find it made, is its runtime (socketley:runtime), which
-                // storage_rpc's version 5 lets it reach without a principal.
-                if (!from.empty() && rpc_runtime_of(bucket).empty())
+                // The runtime that made it is its runtime (socketley:runtime), which storage_rpc's version 5 lets it
+                // reach without a principal. A bucket that was there already, a user's, is not claimed by asking to
+                // make it again.
+                if (!from.empty() && s == st::ok && rpc_runtime_of(bucket).empty())
                 {
                     tag_set tags;
                     s3_error err;
