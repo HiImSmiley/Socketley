@@ -91,6 +91,8 @@ struct partition
     int32_t leader_broker{-1};
     // Being let go for a move to another shard (no writes taken), and the bytes produced since shard 0 last asked.
     bool releasing{false};
+    // Whether refresh_roles has set its role once (a partition opened here starts led until then).
+    bool role_known{false};
     uint64_t bytes_in{0};
     // The replicated high watermark, the least end of the in-sync replicas, which consumers read up to; -1 for a
     // partition of one replica, which reads to its log's.
@@ -828,7 +830,25 @@ private:
         if (code != 0)
             ++m_api_errors[(static_cast<uint32_t>(static_cast<uint16_t>(api)) << 16) | static_cast<uint16_t>(code)];
     }
+    // The shard of this node that coordinates a group; in a cluster, the shard leading the group's partition of
+    // __consumer_offsets when this node leads it, else m_shards (no shard here: another node coordinates it).
     uint32_t coordinator_shard(std::string_view group) const;
+    // In a cluster (8.5): the coordinators follow the leaders of the internal topics' partitions, replicated like any
+    // other; a group's is partition fnv(group) % 50 of __consumer_offsets.
+    static constexpr int32_t offsets_partitions = 50;
+    int32_t offsets_partition_of(std::string_view group) const;
+    // The broker coordinating a key of an internal topic (`topic` __consumer_offsets or __transaction_state), -1 when
+    // the topic is not there yet.
+    int32_t coordinator_broker(std::string_view topic, std::string_view key) const;
+    // At the controller's leader: the internal topics made when the cluster has none (compacted, 50 partitions, as
+    // many replicas as min(3, nodes)).
+    void ensure_internal_topics();
+    // A partition of __consumer_offsets this shard came to lead: its groups' offsets read from it; one it stopped
+    // leading: its groups let go. Offsets a stream made a cluster had on a node are written into the partitions this
+    // node leads, once.
+    void took_offsets_partition(partition& p);
+    void left_offsets_partition(const partition& p);
+    std::map<std::string, std::string> m_legacy_offsets;
     // Up to `count` records from `from`: u32 n, u64 next, then each u64 offset, u64 timestamp, bytes key, bytes value,
     // and with `headers` a u32 count and each header's key and value after it.
     std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next,

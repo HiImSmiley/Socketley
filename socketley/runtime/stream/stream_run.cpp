@@ -1259,7 +1259,25 @@ std::string stream_run::advertised_host(const kconn& c) const
 
 uint32_t stream_run::coordinator_shard(std::string_view group) const
 {
+    if (m_clustered)
+    {
+        const int32_t b = coordinator_broker("__consumer_offsets", group);
+        return b >= 0 && led_on_this_node(b) ? shard_of_owner(b) : m_shards;
+    }
     return static_cast<uint32_t>(fnv(group) % m_shards);
+}
+
+int32_t stream_run::offsets_partition_of(std::string_view key) const
+{
+    return static_cast<int32_t>(fnv(key) % static_cast<uint64_t>(offsets_partitions));
+}
+
+int32_t stream_run::coordinator_broker(std::string_view topic, std::string_view key) const
+{
+    const topic_meta* t = m_topics.find(topic);
+    if (!t || t->owners.empty())
+        return -1;
+    return leader_broker(t->owners[fnv(key) % t->owners.size()]);
 }
 
 partition* stream_run::local(std::string_view topic, int32_t index)
@@ -2227,14 +2245,47 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
 
 bool stream_run::open_offsets(std::string& why)
 {
+    // In a cluster the offsets live in the replicated __consumer_offsets topic; a log this shard kept as one node is
+    // read for its offsets, which go into the topic where this node leads their partitions, and moved aside.
+    if (m_clustered)
+    {
+        const std::string legacy = m_data_dir + "/__consumer_offsets-" + std::to_string(m_shard);
+        if (::access((legacy + "/.shard-offsets").c_str(), F_OK) == 0)
+        {
+            seglog::options lo;
+            lo.retention_ms = -1;
+            seglog::log::recovered lrec;
+            if (auto old = seglog::log::open(m_ring, legacy, lo, lrec, why))
+            {
+                std::string opened;
+                old->replay([this, &opened](const char* p, const seglog::batch_view& b) {
+                    const char* bad = nullptr;
+                    seglog::for_each_record_opened(p, b, opened, [this](const seglog::record_view& r) {
+                        if (!r.key_null)
+                            m_legacy_offsets[std::string(r.key)] = r.value_null ? std::string() : std::string(r.value);
+                    }, bad);
+                });
+                old->close_clean();
+                m_ring.retire(std::move(old));
+            }
+            std::erase_if(m_legacy_offsets, [](const auto& kv) { return kv.second.empty(); });
+            if (::rename(legacy.c_str(), (legacy + ".single-node").c_str()) != 0)
+                LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + legacy + " could not be moved aside").c_str());
+        }
+        return true;
+    }
     seglog::options o;
     o.sync = m_defaults.sync == seglog::sync_policy::never ? seglog::sync_policy::never : seglog::sync_policy::always;
     o.retention_ms = -1;
     o.segment_bytes = 64u << 20;
     seglog::log::recovered rec;
-    m_offsets = seglog::log::open(m_ring, m_data_dir + "/__consumer_offsets-" + std::to_string(m_shard), o, rec, why);
+    const std::string dir = m_data_dir + "/__consumer_offsets-" + std::to_string(m_shard);
+    m_offsets = seglog::log::open(m_ring, dir, o, rec, why);
     if (!m_offsets)
         return false;
+    // Marked as one node's own log, so a stream made a cluster tells it from a partition of the topic.
+    if (::access((dir + "/.shard-offsets").c_str(), F_OK) != 0)
+        socketley::replace_file(dir + "/.shard-offsets", "", socketley::durability::data_and_dir, nullptr);
     std::string opened;
     m_offsets->replay([this, &opened](const char* p, const seglog::batch_view& b) {
         const char* bad = nullptr;
@@ -2258,6 +2309,68 @@ bool stream_run::open_offsets(std::string& why)
 
 void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done)
 {
+    if (m_clustered)
+    {
+        // Each group's records to its partition of __consumer_offsets, led here; done once every in-sync replica has
+        // them (as acks=all).
+        std::map<int32_t, std::vector<std::pair<std::string, std::string>>> by_part;
+        for (auto& rec : records)
+        {
+            std::string group, topic;
+            int32_t part = 0;
+            if (!parse_offset_key(rec.first, group, topic, part))
+                continue;
+            by_part[offsets_partition_of(group)].push_back(std::move(rec));
+        }
+        auto left = std::make_shared<size_t>(by_part.size());
+        auto all = std::make_shared<bool>(true);
+        auto finish = std::make_shared<std::function<void(bool)>>(std::move(done));
+        if (by_part.empty())
+            return (*finish)(true);
+        const auto one_done = [left, all, finish](bool ok) {
+            *all = *all && ok;
+            if (--*left == 0)
+                (*finish)(*all);
+        };
+        const int64_t now = wall::now_ms();
+        for (auto& [pi, recs] : by_part)
+        {
+            partition* p = local("__consumer_offsets", pi);
+            if (!p || !p->leader || !p->log || p->log->offline())
+            {
+                one_done(false);
+                continue;
+            }
+            seglog::batch_builder bb(now);
+            for (const auto& [key, value] : recs)
+                bb.add(now, key, false, value, value.empty());
+            seglog::log::appended a;
+            auto batch = std::make_shared<std::string>(bb.finish());
+            const topic_meta* ot = m_topics.find("__consumer_offsets");
+            if (!p->log->append(batch->data(), static_cast<uint32_t>(batch->size()),
+                                ot ? epoch_of(*ot, static_cast<size_t>(pi)) : 0, now, false, batch, a))
+            {
+                one_done(false);
+                continue;
+            }
+            const int64_t end = a.last + 1;
+            p->log->when_durable(end, [this, alive = m_alive, pi, end, one_done](bool ok) {
+                if (!*alive || !ok)
+                    return one_done(ok && *alive);
+                partition* q = local("__consumer_offsets", pi);
+                if (!q)
+                    return one_done(false);
+                advance_hw(*q);
+                if (q->hw >= 0 && q->hw < end)
+                {
+                    q->hw_waiters.push_back({end, [one_done](int16_t e) { one_done(e == 0); }, wall::now_ms() + 30000});
+                    return;
+                }
+                one_done(true);
+            });
+        }
+        return;
+    }
     if (!m_offsets || m_offsets->offline())
         return done(false);
     const int64_t now = wall::now_ms();
@@ -3744,7 +3857,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 return answer("error: the command is cut off");
             if (std::string why; !runtime_may(acl_op::del, acl_resource::group, group, why))
                 return answer(why);
-            if (const uint32_t at = coordinator_shard(group); at != m_shard)
+            if (const uint32_t at = coordinator_shard(group); at >= m_shards)
+                return answer("error: another node of the cluster coordinates group " + group + "; ask it there");
+            else if (at != m_shard)
             {
                 const uint64_t cookie = m_next_cookie++;
                 m_relays[cookie] = ticket;
@@ -4190,7 +4305,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                                  !runtime_may(acl_op::read, acl_resource::topic, topic, why))
                 return answer(why);
             // Committed at the shard that coordinates the group, as a Kafka client's OffsetCommit is.
-            if (const uint32_t at = coordinator_shard(group); at != m_shard)
+            if (const uint32_t at = coordinator_shard(group); at >= m_shards)
+                return answer("error: another node of the cluster coordinates group " + group + "; ask it there");
+            else if (at != m_shard)
             {
                 const uint64_t cookie = m_next_cookie++;
                 m_relays[cookie] = ticket;

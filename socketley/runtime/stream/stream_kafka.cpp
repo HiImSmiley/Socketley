@@ -1353,7 +1353,7 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             const auto cc = w.conn.lock();
             if (!tm || fp.partition < 0 || static_cast<size_t>(fp.partition) >= tm->owners.size())
                 pd.error_code = v >= 13 ? err::unknown_topic_id : err::unknown_topic_or_partition;
-            else if (!cc || !may(*cc, acl_op::read, acl_resource::topic, tm->name))
+            else if (!cc || (!cc->node_peer && !may(*cc, acl_op::read, acl_resource::topic, tm->name)))
                 pd.error_code = err::topic_authorization_failed;
             else if (!p && w.remote && w.remote->contains({ti, pi}))
             {
@@ -2156,6 +2156,8 @@ bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, in
         return bad_request(c);
     k::FindCoordinatorResponse resp;
     const std::string host = advertised_host(*c);
+    const auto brokers = m_clustered ? cluster_brokers(c.get()) : std::vector<broker_entry>{};
+    std::deque<std::string> keep_hosts;
     const auto one = [&](std::string_view key, int16_t& e, int32_t& node, std::string_view& h, int32_t& port,
                          std::string_view& msg, bool& msg_null) {
         msg_null = true;
@@ -2166,6 +2168,27 @@ bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, in
             msg_null = false;
             node = -1;
             port = -1;
+            return;
+        }
+        // In a cluster: the broker leading the key's partition of the internal topic, on whichever node.
+        if (m_clustered)
+        {
+            const int32_t b = coordinator_broker("__consumer_offsets", key);
+            node = -1;
+            port = -1;
+            for (const auto& be : brokers)
+                if (be.id == b)
+                {
+                    node = be.id;
+                    h = keep_hosts.emplace_back(be.host);
+                    port = be.port;
+                }
+            if (node < 0)
+            {
+                e = err::coordinator_not_available;
+                msg = "the cluster's coordinators are not placed yet";
+                msg_null = false;
+            }
             return;
         }
         const uint32_t s = coordinator_shard(key);

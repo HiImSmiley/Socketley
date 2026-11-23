@@ -656,6 +656,28 @@ void group_coordinator::apply_delete(const std::string& group_id, const std::str
         m_groups.erase(group_id);
 }
 
+void group_coordinator::forget(std::string_view id)
+{
+    auto it = m_groups.find(std::string(id));
+    if (it == m_groups.end())
+        return;
+    std::unique_ptr<group> g = std::move(it->second);
+    m_groups.erase(it);
+    for (auto& [mid, fn] : g->waiting_join)
+    {
+        join_reply r;
+        r.error = err::not_coordinator;
+        r.member_id = mid;
+        fn(r);
+    }
+    for (auto& [mid, fn] : g->waiting_sync)
+    {
+        sync_reply r;
+        r.error = err::not_coordinator;
+        fn(r);
+    }
+}
+
 int16_t group_coordinator::remove(std::string_view id, std::vector<std::pair<std::string, int32_t>>& offsets_out)
 {
     auto it = m_groups.find(std::string(id));

@@ -270,6 +270,9 @@ public:
     std::vector<std::tuple<std::string, std::string, int32_t>> expired_offsets(int64_t now_ms, int64_t retention_ms);
     // NONE, NON_EMPTY_GROUP or GROUP_ID_NOT_FOUND; the offsets it had, for the caller to tombstone.
     int16_t remove(std::string_view id, std::vector<std::pair<std::string, int32_t>>& offsets_out);
+    // A group let go whole, members and offsets, without telling anyone: its coordinator is another broker now.
+    // Joins and syncs still waiting are told NOT_COORDINATOR, so their members find the new one.
+    void forget(std::string_view id);
 
     uint64_t rebalances{0};
 

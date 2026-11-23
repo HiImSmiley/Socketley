@@ -45,9 +45,18 @@ void stream_run::refresh_roles()
             if (p && static_cast<size_t>(p->index) < t->owners.size())
             {
                 const int32_t lb = leader_broker(t->owners[static_cast<size_t>(p->index)]);
-                const bool was = p->leader;
+                const bool was = p->role_known && p->leader;
+                p->role_known = true;
                 p->leader = !p->releasing && lb == me;
                 p->leader_broker = lb;
+                // The coordinators follow the internal topics' leaders.
+                if (m_clustered && name == "__consumer_offsets" && p->log)
+                {
+                    if (p->leader && !was)
+                        took_offsets_partition(*p);
+                    else if (!p->leader && was)
+                        left_offsets_partition(*p);
+                }
                 if (p->leader && !was)
                 {
                     // A new leader takes the log's end as where its followers start being counted from.
@@ -376,6 +385,7 @@ void stream_run::watch_nodes(int64_t now_ms)
         m_node_seen.clear();
         return;
     }
+    ensure_internal_topics();
     bool changed = false;
     for (const auto& n : m_nodes.nodes)
     {
@@ -972,6 +982,90 @@ void stream_run::balance_shards(int64_t now_ms)
                               " could not move to an idler shard: " + why).c_str());
             });
         });
+}
+
+// ─── internal topics in a cluster ───────────────────────────────────────────
+
+void stream_run::ensure_internal_topics()
+{
+    if (!m_cluster || !m_cluster->is_leader() || m_topics.find("__consumer_offsets"))
+        return;
+    topic_meta t;
+    t.name = "__consumer_offsets";
+    t.id = topic_store::new_id();
+    t.internal = true;
+    t.configs = {{"cleanup.policy", "compact"}, {"segment.bytes", "104857600"}};
+    const int32_t rf = static_cast<int32_t>(std::min<size_t>(3, std::max<size_t>(1, m_nodes.nodes.size())));
+    auto load = broker_loads();
+    auto rload = replica_loads();
+    for (int32_t i = 0; i < offsets_partitions; ++i)
+    {
+        t.owners.push_back(least_loaded(load));
+        t.replicas.push_back(place_replicas(t.owners.back(), rf, rload));
+        t.isr.push_back(t.replicas.back());
+        t.epochs.push_back(0);
+    }
+    m_topics.put(std::move(t));
+    std::string why;
+    if (!save_topics(why))
+        LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": __consumer_offsets: " + why).c_str());
+}
+
+void stream_run::took_offsets_partition(partition& p)
+{
+    // What another coordinator held of these groups is read again from the partition, which has it all.
+    std::vector<std::string> stale;
+    for (const auto& [id, g] : m_groups.all())
+        if (offsets_partition_of(id) == p.index)
+            stale.push_back(id);
+    for (const auto& id : stale)
+        m_groups.forget(id);
+    std::string opened;
+    p.log->replay([this, &opened](const char* bp, const seglog::batch_view& b) {
+        const char* bad = nullptr;
+        seglog::for_each_record_opened(bp, b, opened, [this](const seglog::record_view& r) {
+            std::string group, topic;
+            int32_t part = 0;
+            if (r.key_null || !parse_offset_key(r.key, group, topic, part))
+                return;
+            if (r.value_null)
+                return m_groups.apply_delete(group, topic, part);
+            committed c;
+            if (parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
+                m_groups.apply_commit(group, topic, part, c);
+        }, bad);
+    });
+    // A node's offsets from before it was a cluster, for the groups of this partition.
+    std::vector<std::pair<std::string, std::string>> carried;
+    for (auto it = m_legacy_offsets.begin(); it != m_legacy_offsets.end();)
+    {
+        std::string group, topic;
+        int32_t part = 0;
+        if (parse_offset_key(it->first, group, topic, part) && offsets_partition_of(group) == p.index)
+        {
+            committed c;
+            if (parse_offset_value(it->second, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
+                m_groups.apply_commit(group, topic, part, c);
+            carried.emplace_back(it->first, it->second);
+            it = m_legacy_offsets.erase(it);
+        }
+        else
+            ++it;
+    }
+    if (!carried.empty())
+        persist_offsets(std::move(carried), [](bool) {});
+    LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": coordinating the groups of __consumer_offsets/" +
+              std::to_string(p.index)).c_str());
+}
+
+void stream_run::left_offsets_partition(const partition& p)
+{
+    std::vector<std::string> gone;
+    for (const auto& [id, g] : m_groups.all())
+        if (offsets_partition_of(id) == p.index)
+            gone.push_back(id);
+    for (const auto& id : gone)
+        m_groups.forget(id);
 }
 
 }   // namespace socketley::stream
