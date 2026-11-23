@@ -25,6 +25,14 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A validating resolver answers a signed wildcard's NODATA: a question for a type a
+  zone's wildcard does not have, of a name the wildcard stands for, was SERVFAIL
+  (bogus) with NSEC and NSEC3 alike, as RFC 4035's and RFC 5155's own examples were.
+
+- The mDNS responder's answer to a one-shot querier repeats its question whole: a
+  question whose name pointed into the query's header was copied as the pointer,
+  and the answer's question did not read.
+
 - A resolver that is removed takes its cache snapshot with it: one made again
   under the same name loaded what the removed one kept and answered from it.
 
