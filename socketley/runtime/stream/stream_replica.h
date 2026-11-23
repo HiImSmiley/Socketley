@@ -39,6 +39,8 @@ public:
     bool dead() const { return m_phase == phase::dead; }
     bool idle_for_ring() const;
     int32_t leader() const { return m_leader; }
+    // A fetch now, if none is out (a partition left out for its sync has synced).
+    void kick() { fetch(); }
     // Each of the run's ticks: a fetch whose answer has not come in 30 seconds ends the connection.
     void tick(int64_t now_ms);
 

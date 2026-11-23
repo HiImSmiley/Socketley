@@ -71,6 +71,10 @@ std::string stream_instance::config_refusal() const
         if (std::string why; !socketley::stream::load_nodes(m_nodes, cfg, why))
             return "stream: --nodes " + why + "\n";
         nodes = cfg.nodes.size();
+        // A follower fetches from the shard that leads, at its own port: one port for every shard has none.
+        if (m_no_cluster && get_shards() > 1)
+            return "stream: --nodes and --no-cluster do not go together with several shards: a cluster's followers "
+                   "fetch from each leading shard at its own port\n";
     }
     if (m_replicas > nodes)
         return "stream: --replicas " + std::to_string(m_replicas) + " needs as many nodes, and this stream has " +

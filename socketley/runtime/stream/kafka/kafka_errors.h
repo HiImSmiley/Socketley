@@ -21,6 +21,7 @@ inline constexpr int16_t not_coordinator = 16;
 inline constexpr int16_t invalid_topic_exception = 17;
 inline constexpr int16_t record_list_too_large = 18;
 inline constexpr int16_t not_enough_replicas = 19;
+inline constexpr int16_t not_enough_replicas_after_append = 20;
 inline constexpr int16_t invalid_required_acks = 21;
 inline constexpr int16_t illegal_generation = 22;
 inline constexpr int16_t inconsistent_group_protocol = 23;

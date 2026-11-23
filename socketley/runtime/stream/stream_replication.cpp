@@ -90,6 +90,11 @@ std::string stream_run::build_replica_fetch(int32_t leader, int32_t self_broker,
                 rate > 0 && replica_throttled(*t, p->index, self_broker, self_broker, "follower.replication.throttled.replicas");
             if (throttled && room < 1)
                 continue;
+            // Under --fsync always the end a follower reports is its durable one (8.5), so acks=all means on the
+            // disk of every in-sync replica: a partition whose last records are still syncing waits for them,
+            // and the fetch goes on without it.
+            if (p->log->opts().sync == seglog::sync_policy::always && p->log->end() > p->log->high_watermark())
+                continue;
             if (!ft)
             {
                 ft = &q.topics.emplace_back();
@@ -173,6 +178,17 @@ void stream_run::apply_replica_fetch(int32_t leader, std::string_view body, int1
                 at += b.size();
             }
             p->hw = std::min(pd.high_watermark, p->log->end());
+            // Where the leader's log starts now (DeleteRecords, retention): this one starts there too.
+            if (pd.log_start_offset > p->log->start())
+                p->log->delete_before(std::min(pd.log_start_offset, p->log->high_watermark()));
+            // Fetched again once what came is on the disk (it was left out of the fetches until then).
+            if (p->log->opts().sync == seglog::sync_policy::always && p->log->end() > p->log->high_watermark())
+                p->log->when_durable(p->log->end(), [this, alive = m_alive, leader](bool) {
+                    if (!*alive)
+                        return;
+                    if (auto f = m_fetchers.find(leader); f != m_fetchers.end() && !f->second->dead())
+                        f->second->kick();
+                });
         }
     }
 }
@@ -270,15 +286,15 @@ void stream_run::advance_hw(partition& p)
     if (hw <= p.hw)
         return;
     p.hw = hw;
-    std::vector<std::function<void(bool)>> due;
+    std::vector<std::function<void(int16_t)>> due;
     std::erase_if(p.hw_waiters, [&](auto& w) {
-        if (w.first > hw)
+        if (w.end > hw)
             return false;
-        due.push_back(std::move(w.second));
+        due.push_back(std::move(w.fn));
         return true;
     });
     for (auto& fn : due)
-        fn(true);
+        fn(err::none);
     wake_fetches(p);
 }
 
@@ -297,6 +313,22 @@ void stream_run::check_isr(int64_t now_ms)
         {
             if (!p || !p->log || !p->leader || static_cast<size_t>(p->index) >= t->owners.size())
                 continue;
+            // acks=all answers waiting past their timeout, or whose in-sync set fell under min.insync.replicas.
+            if (!p->hw_waiters.empty())
+            {
+                const bool short_isr =
+                    static_cast<int64_t>(isr_of(*t, static_cast<size_t>(p->index)).size()) < min_insync(*t);
+                std::vector<std::pair<std::function<void(int16_t)>, int16_t>> due;
+                std::erase_if(p->hw_waiters, [&](auto& w) {
+                    if (!short_isr && now_ms < w.deadline_ms)
+                        return false;
+                    due.emplace_back(std::move(w.fn), short_isr ? err::not_enough_replicas_after_append
+                                                                : err::request_timed_out);
+                    return true;
+                });
+                for (auto& [fn, e] : due)
+                    fn(e);
+            }
             const auto replicas = replicas_of(*t, static_cast<size_t>(p->index));
             if (replicas.size() <= 1)
                 continue;
@@ -407,8 +439,11 @@ bool stream_run::fence_node(uint32_t number, const std::string& name)
             if (replicas.size() <= 1)
                 continue;
             auto isr = isr_of(*t, i);
+            const auto before = isr;
             const bool led_there = node_of_broker(t->owners[i]) == number;
             std::erase_if(isr, [&](int32_t r) { return node_of_broker(r) == number; });
+            if (isr != before && !isr.empty())
+                update_elr(*t, i, before, isr);
             t->isr.resize(t->owners.size());
             t->replicas.resize(t->owners.size());
             t->epochs.resize(t->owners.size());
@@ -426,7 +461,21 @@ bool stream_run::fence_node(uint32_t number, const std::string& name)
             const auto u = t->configs.find("unclean.leader.election.enable");
             const bool unclean = u != t->configs.end() && u->second == "true";
             const auto alive = [&](int32_t r) { return !m_fenced.contains(node_of_broker(r)); };
-            const int32_t next = isr::elect(replicas, isr, alive, unclean);
+            int32_t next = isr::elect(replicas, isr, alive, false);
+            // No in-sync replica lives: an eligible one (KIP-966) leads cleanly, else unclean where allowed.
+            if (next < 0)
+            {
+                const auto elr = elr_of(*t, i);
+                next = isr::elect(elr, elr, alive, false);
+                if (next >= 0)
+                {
+                    isr = {next};
+                    t->elr.resize(t->owners.size());
+                    std::erase(t->elr[i], next);
+                }
+            }
+            if (next < 0 && unclean)
+                next = isr::elect(replicas, {}, alive, true);
             if (next < 0)
             {
                 LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + tname + "/" + std::to_string(i) +
@@ -800,7 +849,7 @@ void stream_run::pump_releases(int64_t now_ms)
             // acks=all answers still waiting are told no; the producer sends again to the new shard, which knows
             // its sequences from the log.
             for (auto& w : p->hw_waiters)
-                w.second(false);
+                w.fn(err::not_leader_or_follower);
             p->hw_waiters.clear();
             if (p->log)
             {

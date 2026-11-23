@@ -1184,11 +1184,14 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             const std::string topic = tm->name;
             const int32_t index = pq.index;
             const bool acks_all = q.acks == -1;
-            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi, acks_all, wait_end](bool ok) {
-                later([this, op, topic, index, ti, pi, ok, acks_all, wait_end] {
+            const int64_t deadline = now + std::max<int32_t>(q.timeout_ms, 1000);
+            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi, acks_all, wait_end, deadline](bool ok) {
+                later([this, op, topic, index, ti, pi, ok, acks_all, wait_end, deadline] {
                     // The rest of the answer once this partition's part is settled: here, or when the in-sync
                     // replicas have the records (acks=all in a cluster).
-                    const auto settle = [this, op](bool) {
+                    const auto settle = [this, op, ti, pi](int16_t e) {
+                        if (e)
+                            op->resp.responses[ti].partition_responses[pi].error_code = e;
                         if (--op->pending > 0)
                             return;
                         auto cc = op->conn.lock();
@@ -1208,7 +1211,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                         advance_hw(*p);
                         if (acks_all && p->hw >= 0 && p->hw < wait_end)
                         {
-                            p->hw_waiters.emplace_back(wait_end, settle);
+                            p->hw_waiters.push_back({wait_end, settle, deadline});
                             return;
                         }
                     }
@@ -1964,13 +1967,22 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
                 error = err::not_leader_or_follower;
             else
             {
-                hw = p->log->high_watermark();
+                hw = readable_end(*p);
                 start = p->log->start();
                 switch (p->log->read(a.offset, a.max_bytes, sp))
                 {
                     case seglog::read_status::out_of_range: error = err::offset_out_of_range; break;
                     case seglog::read_status::offline: error = err::kafka_storage_error; break;
                     case seglog::read_status::ok: break;
+                }
+                // A consumer of another shard reads up to the replicated watermark too.
+                if (!error && sp.len && p->hw >= 0)
+                {
+                    if (a.offset >= hw)
+                        sp.len = 0;
+                    else if (seglog::span lim; p->log->read(hw, 1, lim) == seglog::read_status::ok && lim.fd == sp.fd &&
+                                               lim.len && lim.pos >= sp.pos && lim.pos < sp.pos + sp.len)
+                        sp.len = static_cast<uint32_t>(lim.pos - sp.pos);
                 }
             }
             std::string path;
@@ -2057,20 +2069,21 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
                 pr.error_code = err::topic_authorization_failed;
                 continue;
             }
-            if (!p)
+            if (!p || !p->leader)
             {
                 pr.error_code = err::not_leader_or_follower;
                 continue;
             }
-            if (v >= 4 && pq.current_leader_epoch > 0)
+            const int32_t epoch = epoch_of(*tm, static_cast<size_t>(pq.partition_index));
+            if (v >= 4 && pq.current_leader_epoch >= 0 && pq.current_leader_epoch != epoch)
             {
-                pr.error_code = err::unknown_leader_epoch;
+                pr.error_code = pq.current_leader_epoch > epoch ? err::unknown_leader_epoch : err::fenced_leader_epoch;
                 continue;
             }
             seglog::log& log = *p->log;
-            pr.leader_epoch = 0;
+            pr.leader_epoch = epoch;
             if (pq.timestamp == -1)
-                pr.offset = log.high_watermark();
+                pr.offset = readable_end(*p);
             else if (pq.timestamp == -2)
                 pr.offset = log.start();
             else if (pq.timestamp == -3)
@@ -2082,7 +2095,7 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
             else if (pq.timestamp >= 0)
             {
                 const int64_t off = log.offset_for_time(pq.timestamp);
-                if (off < log.high_watermark())
+                if (off < readable_end(*p))
                 {
                     pr.offset = off;
                     pr.timestamp = pq.timestamp;
@@ -3318,7 +3331,7 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
                 pr.error_code = err::unknown_topic_or_partition;
             else if (!administers(*c, acl_op::del, acl_resource::topic, tm->name))
                 pr.error_code = err::topic_authorization_failed;
-            else if (!part)
+            else if (!part || !part->leader)
                 pr.error_code = err::not_leader_or_follower;
             else if (!part->log->delete_before(p.offset == -1 ? part->log->high_watermark() : p.offset))
                 pr.error_code = err::offset_out_of_range;
@@ -3794,11 +3807,15 @@ bool stream_run::describe_topic_partitions(const std::shared_ptr<kconn>& c, int1
             auto& p = e.partitions.emplace_back();
             p.partition_index = static_cast<int32_t>(i);
             p.leader_id = leader_broker(tm->owners[i]);
-            p.leader_epoch = 0;
-            p.replica_nodes = {p.leader_id};
-            p.isr_nodes = {p.leader_id};
-            p.eligible_leader_replicas_null = true;
-            p.last_known_elr_null = true;
+            p.leader_epoch = epoch_of(*tm, i);
+            for (const int32_t r : replicas_of(*tm, i))
+                p.replica_nodes.push_back(leader_broker(r));
+            for (const int32_t r : isr_of(*tm, i))
+                p.isr_nodes.push_back(leader_broker(r));
+            for (const int32_t r : elr_of(*tm, i))
+                p.eligible_leader_replicas.push_back(leader_broker(r));
+            p.eligible_leader_replicas_null = false;
+            p.last_known_elr_null = false;
         }
     };
     if (q.topics.empty())

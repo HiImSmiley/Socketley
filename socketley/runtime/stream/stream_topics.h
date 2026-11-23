@@ -62,6 +62,9 @@ struct topic_meta
     // runs `replicas` holds the target's followed by those it loses, and once every one it gains is in sync the
     // ones it loses leave (Kafka's adding and removing replicas). Empty where none runs.
     std::vector<std::vector<int32_t>> adding, removing;
+    // KIP-966's eligible leader replicas: those that left the in-sync set while it was under min.insync.replicas,
+    // which hold every record up to the watermark and may lead cleanly when no in-sync replica lives.
+    std::vector<std::vector<int32_t>> elr;
     // The settings given explicitly; the rest are the broker's.
     std::map<std::string, std::string> configs;
     bool internal{false};
@@ -102,6 +105,13 @@ inline void fill_cluster_lists(topic_meta& t)
             t.isr[i] = {t.owners[i]};
     }
 }
+inline std::vector<int32_t> elr_of(const topic_meta& t, size_t p)
+{
+    return p < t.elr.size() ? t.elr[p] : std::vector<int32_t>{};
+}
+// The eligible leader replicas after the in-sync set went from `before` to `after`: those back in sync leave it; those
+// that left while the set is under min.insync.replicas join it; a set at min.insync.replicas or more needs none.
+void update_elr(topic_meta& t, size_t p, const std::vector<int32_t>& before, const std::vector<int32_t>& after);
 inline bool reassigning(const topic_meta& t, size_t p) { return !adding_of(t, p).empty() || !removing_of(t, p).empty(); }
 // min.insync.replicas: the in-sync replicas acks=all needs, 1 unless the topic says more.
 inline int64_t min_insync(const topic_meta& t)

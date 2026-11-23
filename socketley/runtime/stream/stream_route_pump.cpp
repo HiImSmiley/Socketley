@@ -175,10 +175,10 @@ void stream_run::pump_routes(int64_t now_ms)
                 if (c.next < 0)
                 {
                     // A partition the rule has not read: from its end, or its start with from=earliest.
-                    c.next = m_routes[i].from_earliest ? p.log->start() : p.log->high_watermark();
+                    c.next = m_routes[i].from_earliest ? p.log->start() : readable_end(p);
                     m_routes_dirty = true;
                 }
-                if (c.busy || now_ms < c.retry_at_ms || c.next >= p.log->high_watermark())
+                if (c.busy || now_ms < c.retry_at_ms || c.next >= readable_end(p))
                     continue;
                 c.next = std::max(c.next, p.log->start());
                 route_record rec;
@@ -439,10 +439,10 @@ void stream_run::pump_transforms(int64_t now_ms)
             transform_cursor& cur = m_tx_cursors[{group, from, p.index}];
             if (cur.next < 0)
             {
-                cur.next = p.log->high_watermark();
+                cur.next = readable_end(p);
                 m_tx_dirty = true;
             }
-            if (cur.busy || cur.next >= p.log->high_watermark())
+            if (cur.busy || cur.next >= readable_end(p))
                 continue;
             cur.next = std::max(cur.next, p.log->start());
             route_record rec;

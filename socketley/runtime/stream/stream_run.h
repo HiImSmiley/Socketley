@@ -99,7 +99,16 @@ struct partition
     // acks=all answers waiting for the watermark to pass their records.
     std::map<int32_t, int64_t> follower_leo;
     std::map<int32_t, int64_t> follower_caught_ms;
-    std::vector<std::pair<int64_t, std::function<void(bool)>>> hw_waiters;
+    // Each waits for the watermark to pass `end`; told 0 then, or an error: REQUEST_TIMED_OUT past `deadline_ms`
+    // (the produce's timeout), NOT_ENOUGH_REPLICAS_AFTER_APPEND when the in-sync set fell under
+    // min.insync.replicas meanwhile, NOT_LEADER_OR_FOLLOWER when the partition left this shard.
+    struct hw_wait
+    {
+        int64_t end;
+        std::function<void(int16_t)> fn;
+        int64_t deadline_ms;
+    };
+    std::vector<hw_wait> hw_waiters;
     std::vector<std::weak_ptr<fetch_wait>> waiting;
 };
 
@@ -679,6 +688,11 @@ private:
     // stops writing before the controller hands its partitions to others.
     int64_t m_lease_until_ms{0};
     void renew_lease(int64_t until_ms);
+    // Where a reader other than a replica stops: the replicated watermark in a cluster, else the log's durable end.
+    static int64_t readable_end(const partition& p)
+    {
+        return p.hw >= 0 ? std::min(p.hw, p.log->high_watermark()) : p.log->high_watermark();
+    }
     // A partition handed from one shard of this node to another without a copy (its directory is the node's): the
     // shard leading it lets it go, closed clean, then the topics name the other, which opens it; at shard 0, `done`
     // once the topics say so.

@@ -22523,11 +22523,18 @@ names. A partition reaches its new member only after the one before said, in a
 heartbeat, that it gave it up. Every heartbeat is answered at once; a member
 holding its share is asked to beat every 5 seconds, one on its way to it every
 half second, and one silent for 45 seconds is out of the group, its partitions
-given to the others. A member commits with its epoch at OffsetCommit v9. A
-group is of one kind while it has members, and becomes the other, its offsets
-kept, once it has none; a classic member is refused a KIP-848 group with
-members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group with
-members (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member
+given to the others. A member commits with its epoch at OffsetCommit v9.
+A group moves between the two while it has members, as Kafka's
+.B group.consumer.migration.policy=bidirectional
+does: a KIP-848 member joining a stable classic group of consumers makes it a
+KIP-848 group, its classic members kept with their partitions; they go on with
+JoinGroup, SyncGroup and Heartbeat, the coordinator assigning them as the
+others (no member leads), and a heartbeat answered REBALANCE_IN_PROGRESS when
+they are to give partitions up or take new ones; when the last KIP-848 member
+leaves, the group is classic again and its members join anew. A classic
+member that does not speak the consumer protocol is refused a KIP-848 group
+with members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group
+that is rebalancing (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member
 comes back to UNKNOWN_MEMBER_ID and joins again, as a classic one does.
 .PP
 The broker's address in the metadata is the first name of
@@ -23123,8 +23130,9 @@ and
 .BR deleted ,
 .BI on_group( event ", " group )
 .BR rebalance ,
-.B empty
-and
+.BR empty ,
+.B migrated
+(from one protocol to the other) and
 .BR dead .
 They run as plain calls: a hook that waits on another runtime is not supported
 yet. Only the stream's own script, the daemon and a runtime its

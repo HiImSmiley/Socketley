@@ -463,6 +463,11 @@ bool topic_store::parse_line(std::string_view line, topic_meta& t)
             t.adding = lists(f[i].substr(3));
             continue;
         }
+        if (f[i].starts_with("@l="))
+        {
+            t.elr = lists(f[i].substr(3));
+            continue;
+        }
         if (f[i].starts_with("@x="))
         {
             t.removing = lists(f[i].substr(3));
@@ -480,6 +485,25 @@ bool topic_store::parse_line(std::string_view line, topic_meta& t)
         t.configs[unescape(f[i].substr(0, eq))] = unescape(f[i].substr(eq + 1));
     }
     return true;
+}
+
+void update_elr(topic_meta& t, size_t p, const std::vector<int32_t>& before, const std::vector<int32_t>& after)
+{
+    const auto has = [](const std::vector<int32_t>& v, int32_t b) { return std::find(v.begin(), v.end(), b) != v.end(); };
+    std::vector<int32_t> elr;
+    if (static_cast<int64_t>(after.size()) < min_insync(t))
+    {
+        for (const int32_t r : elr_of(t, p))
+            if (!has(after, r))
+                elr.push_back(r);
+        for (const int32_t r : before)
+            if (!has(after, r) && !has(elr, r))
+                elr.push_back(r);
+    }
+    if (elr.empty() && p >= t.elr.size())
+        return;
+    t.elr.resize(t.owners.size());
+    t.elr[p] = std::move(elr);
 }
 
 std::string topic_store::line_of(const topic_meta& t)
@@ -506,6 +530,8 @@ std::string topic_store::line_of(const topic_meta& t)
         lists("@a=", t.adding);
     if (std::any_of(t.removing.begin(), t.removing.end(), [](const auto& v) { return !v.empty(); }))
         lists("@x=", t.removing);
+    if (std::any_of(t.elr.begin(), t.elr.end(), [](const auto& v) { return !v.empty(); }))
+        lists("@l=", t.elr);
     if (!t.epochs.empty())
     {
         out += " @e=";

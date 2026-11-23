@@ -1383,7 +1383,7 @@ bool stream_run::open_partitions(std::string& why)
                     m_ring.retire(std::move(parts[i]->log));
                 }
                 for (auto& w : parts[i]->hw_waiters)
-                    w.second(false);
+                    w.fn(err::not_leader_or_follower);
                 parts[i].reset();
                 continue;
             }
@@ -2693,7 +2693,9 @@ std::string stream_run::consume_records(partition& part, int64_t from, uint32_t 
     std::string body, opened;
     n = 0;
     next = from;
-    while (n < count)
+    // A reader stops at the replicated watermark in a cluster: what only the leader has may yet be cut back.
+    const int64_t end = readable_end(*p);
+    while (n < count && next < end)
     {
         seglog::span s;
         if (p->log->read(next, 1u << 20, s) != seglog::read_status::ok || s.len == 0)
@@ -2707,7 +2709,7 @@ std::string stream_run::consume_records(partition& part, int64_t from, uint32_t 
         {
             seglog::batch_view b;
             const char* bad = nullptr;
-            if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
+            if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad) || b.base_offset >= end)
                 break;
             const char* bad_open = nullptr;
             seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
@@ -2754,7 +2756,7 @@ std::string stream_run::lag_lines(std::string_view only)
             {
                 const partition* p = local(t, pi);
                 out += id + "\t" + t + "\t" + std::to_string(pi) + "\t" + std::to_string(c.offset) + "\t" +
-                       std::to_string(p ? p->log->high_watermark() : -1) + "\n";
+                       std::to_string(p ? readable_end(*p) : -1) + "\n";
             }
     }
     return out;
@@ -2766,7 +2768,7 @@ std::string stream_run::end_lines() const
     for (const auto& [name, parts] : m_parts)
         for (const auto& p : parts)
             if (p && p->log)
-                out += name + "\t" + std::to_string(p->index) + "\t" + std::to_string(p->log->high_watermark()) + "\n";
+                out += name + "\t" + std::to_string(p->index) + "\t" + std::to_string(readable_end(*p)) + "\n";
     return out;
 }
 
@@ -2960,12 +2962,13 @@ void stream_run::export_records(const std::string& topic, const std::string& sto
     if (auto it = m_parts.find(topic); it != m_parts.end())
         for (auto& pp : it->second)
         {
-            if (!pp || !pp->log)
+            // A replica this node follows is exported by the node that leads it.
+            if (!pp || !pp->log || !pp->leader)
                 continue;
             partition& p = *pp;
             int64_t off = p.log->start();
             if (from == "latest")
-                off = p.log->high_watermark();
+                off = readable_end(p);
             else if (!from.empty() && from.front() == '@')
             {
                 int64_t ts = 0;
@@ -2975,9 +2978,9 @@ void stream_run::export_records(const std::string& topic, const std::string& sto
             else if (!from.empty() && from != "earliest")
             {
                 std::from_chars(from.data(), from.data() + from.size(), off);
-                off = std::clamp(off, p.log->start(), p.log->high_watermark());
+                off = std::clamp(off, p.log->start(), readable_end(p));
             }
-            const int64_t end = to >= 0 ? std::min(to, p.log->high_watermark()) : p.log->high_watermark();
+            const int64_t end = to >= 0 ? std::min(to, readable_end(p)) : readable_end(p);
             std::string body;
             int64_t first = off;
             while (off < end)
@@ -3820,7 +3823,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 for (const auto& [k, c] : m_route_cursors)
                     if (std::get<0>(k) == i && c.next >= 0)
                         if (const partition* p = local(std::get<1>(k), std::get<2>(k)))
-                            behind += static_cast<uint64_t>(std::max<int64_t>(0, p->log->high_watermark() - c.next));
+                            behind += static_cast<uint64_t>(std::max<int64_t>(0, readable_end(*p) - c.next));
                 const route_count& n = m_route_counts[i];
                 out += std::to_string(i + 1) + "\t" + m_routes[i].text + "\t" + std::to_string(n.delivered) + "\t" +
                        std::to_string(n.retried) + "\t" + std::to_string(n.dead) + "\t" + std::to_string(behind) +
@@ -4044,6 +4047,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             for (size_t i = 0; i < next.owners.size(); ++i)
                 if (next.replicas[i].empty())
                     next.replicas[i] = replicas_of(*t, i);
+            update_elr(next, part, isr_of(*t, part), isr);
             next.isr[part] = isr;
             // A reassignment whose added replicas are now all in sync is made whole in the same record.
             finish_reassignment(next, part);
@@ -4231,7 +4235,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(name, 255) || !r.u32(part))
                 return answer("error: the command is cut off");
             const partition* p = local(name, static_cast<int32_t>(part));
-            return answer(p ? std::to_string(p->log->high_watermark()) : "error: not led here");
+            return answer(p ? std::to_string(readable_end(*p)) : "error: not led here");
         }
         case verb::consume:
         {
@@ -4259,7 +4263,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
             int64_t off = p->log->start();
             if (from == "latest")
-                off = p->log->high_watermark();
+                off = readable_end(*p);
             else if (from != "earliest" && !from.empty())
             {
                 if (from.front() == '@')
@@ -4271,7 +4275,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 else
                 {
                     std::from_chars(from.data(), from.data() + from.size(), off);
-                    off = std::clamp(off, p->log->start(), p->log->high_watermark());
+                    off = std::clamp(off, p->log->start(), readable_end(*p));
                 }
             }
             uint32_t wait_ms = 0, hold_ms = 0, flags = 0;
@@ -4294,7 +4298,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string out = consume_records(*p, off, count, n, next, flags & 1);
             // A script's subscription waits at the end for what comes next, up to ten seconds, which the channel's
             // parked deadline of thirty is well past.
-            if (n == 0 && wait_ms > 0 && off >= p->log->high_watermark())
+            if (n == 0 && wait_ms > 0 && off >= readable_end(*p))
             {
                 m_consume_waits.push_back({ticket, name, static_cast<int32_t>(part), off, count,
                                            wall::now_ms_coarse() + std::min<uint32_t>(wait_ms, 10000), false});
@@ -4350,8 +4354,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 {
                     out += "  " + t + "/" + std::to_string(pi) + " committed " + std::to_string(c.offset);
                     if (partition* p = local(t, pi))
-                        out += " end " + std::to_string(p->log->high_watermark()) + " lag " +
-                               std::to_string(std::max<int64_t>(0, p->log->high_watermark() - c.offset));
+                        out += " end " + std::to_string(readable_end(*p)) + " lag " +
+                               std::to_string(std::max<int64_t>(0, readable_end(*p) - c.offset));
                     out += "\n";
                 }
             return answer(out);
