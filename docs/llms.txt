@@ -29,6 +29,7 @@ Every page below is plain Markdown. llms-full.txt is all of them in one file (la
 - [search runtime](llms/rt-search.txt): Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
 - [server runtime](llms/rt-server.txt): TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path
 - [storage runtime](llms/rt-storage.txt): S3 object storage over a directory, with versioning, replication, a web drive and git
+- [stream runtime](llms/rt-stream.txt): Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP
 - [sync runtime](llms/rt-sync.txt): One job that carries a directory to a storage, from it, or both ways
 - [tunnel runtime](llms/rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials
 - [web runtime](llms/rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in

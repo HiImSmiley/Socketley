@@ -39,7 +39,7 @@ Which way files are carried, in the same three words a server and a client take.
 
 ### `--credentials file`
 
-The file the job signs its requests with. Required, since a sync signs every request it makes. The file holds **access_key** and **secret_key** as *key = value* lines, plus **session_token** and **region** when they are needed. **#** begins a comment. A file that other users may read is refused, at create and at every read: **chmod 600** it.
+The file the job signs its requests with. Required, since a sync signs every request it makes. The file holds **access_key** and **secret_key** as *key = value* lines, plus **session_token** and **region** when they are needed; or the storage runtime's own **--credentials** form, a **[***user***]** line and *ACCESS_KEY***:***SECRET* lines, of which the first is used, so one file serves a storage and its clients (sync, mail's archive, a stream's tiered storage, a metrics archive). **#** begins a comment. A file that other users may read is refused, at create and at every read: **chmod 600** it.
 
 ### `--prefix key`
 

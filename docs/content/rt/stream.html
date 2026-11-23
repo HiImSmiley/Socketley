@@ -1,0 +1,21 @@
+<p class="lead">A <b>stream</b> runtime is a durable event log that speaks the Kafka protocol. Records sit in topics and partitions on disk for days or years, and any number of consumers read them, each at its own pace, with the Kafka clients and tools you already use.</p>
+<pre class="code">socketley mqtt-passwd /etc/socketley/stream.users shop
+socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
+socketley events topic create orders --partitions 6 --keep 1y
+echo '{"order":4711}' | kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT \
+    -X sasl.mechanism=SCRAM-SHA-256 -X sasl.username=shop -X sasl.password=... -t orders -k 4711 -P</pre>
+
+<h2>What it does</h2>
+<div class="feats">
+<div><b>Kafka clients unchanged</b><p>librdkafka, kcat, the Java client, franz-go, kafka-python and the tools built on them.</p></div>
+<div><b>Kafka's own files</b><p>A partition is segment files in Kafka's format, which <code>kafka-dump-log.sh</code> reads.</p></div>
+<div><b>Consumer and share groups</b><p>Classic and KIP-848 groups, and share groups (KIP-932) for queue-style consumers.</p></div>
+<div><b>Transactions</b><p>Exactly once with transactional producers and <code>read_committed</code> consumers.</p></div>
+<div><b>Cluster</b><p><code>--nodes</code> replicates partitions across nodes, with a Raft controller and nodes added or drained while it runs.</p></div>
+<div><b>Tiered storage</b><p><code>--storage</code> moves sealed segments to a bucket (KIP-405) and reads them back.</p></div>
+<div><b>NATS and AMQP</b><p><code>--nats</code> and <code>--amqp</code> serve the same log to NATS, JetStream and AMQP clients.</p></div>
+<div><b>HTTP</b><p><code>--web</code> serves Confluent's REST Proxy, server-sent events and a webhook inbox.</p></div>
+</div>
+
+<h2>Works with</h2>
+<p><code>--routes</code> hands a topic's records to a <a href="#/rt/cache">cache</a>, <a href="#/rt/db">db</a>, <a href="#/rt/mqtt">mqtt</a> broker, another stream or a webhook, and a topic can follow a db's changes. Tiered storage keeps its segments in a <a href="#/rt/storage">storage</a> bucket; Kafka clients' own metrics go to a <a href="#/rt/metrics">metrics</a> runtime.</p>

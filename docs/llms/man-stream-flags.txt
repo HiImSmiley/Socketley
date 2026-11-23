@@ -16,7 +16,7 @@ A partition is a directory of segment files in Kafka's own format (**<base>.log*
 
 A batch may be compressed with any codec Kafka has: **gzip**, **snappy** (a single block or snappy-java's framing), **lz4** (the LZ4 frame) or **zstd**, the last from Produce v7 as in Kafka. It is kept as the client sent it, and its records are opened when it is taken, so a batch that does not open, holds another count of records than it says, or would open past what the request may is refused with **CORRUPT_MESSAGE** and never written. A request's batches open to 256 times the bytes of records it sent together, at least 1 MiB and at most 64 MiB, so a few KiB cannot cost the shard's loop 64 MiB of decoding. The CLI's **consume**, **socketley.stream.read** and the cleaner of a compacted topic open it the same way; the cleaner writes what it keeps of one again uncompressed.
 
-Each shard is a broker of its own. With **--shards** *n* the stream listens on its port, which every shard answers, and each shard on **port+1+shard** as well (not under **--no-cluster**, below); the metadata names the shards as brokers 0 to n-1 and a client sends each partition to the shard that leads it, so no record crosses between shards. A container, NAT or firewall must pass every one of those ports, as for a cache in cluster mode. A topic's partitions are spread over the shards when it is made. Shard 0 keeps the topics in **<state>/stream/<name>/meta/topics**; a request that changes them (CreateTopics, DeleteTopics, CreatePartitions, AlterConfigs, IncrementalAlterConfigs) is passed on to it whichever shard a client asked, and the others read the file again when it is written. A consumer group is coordinated by one shard, chosen by the group's name, which keeps its committed offsets in a log of its own, **<dir>/__consumer_offsets-<shard>**, in the records Kafka keeps them in.
+Each shard is a broker of its own. With **--shards** *n* the stream listens on its port, which every shard answers, and each shard on **port+1+shard** as well (not under **--no-cluster**, below); the metadata names the shards as brokers 0 to n-1 and a client sends each partition to the shard that leads it, so no record crosses between shards. A container, NAT or firewall must pass every one of those ports, as for a cache in cluster mode. A topic's partitions are spread over the shards when it is made. Shard 0 keeps the topics in a journal, **<state>/stream/<name>/meta/journal**, a record for each topic made, changed or deleted, rewritten as a snapshot of them all once it holds many more records than topics; a request that changes them (CreateTopics, DeleteTopics, CreatePartitions, AlterConfigs, IncrementalAlterConfigs, and the CLI's) is passed on to it whichever shard a client asked, and answered once the journal has it on the disk, one **fdatasync**(2) on the ring for every change made since the last, never on the loop. Shard 0 then writes **meta/topics** without a sync, and the other shards read that file again. A deleted topic's partitions are renamed *topic***-***p***.***id***-delete** at once, as Kafka renames them, and removed off the loop; a start removes any a stop left behind. Each topic's partitions and the shard leading each are written to **<state>/stream/<name>/partitions**, **shards** *n* and a line **topic** *name shard shard ...* each, which a process of another runtime reads to pick the shard itself. A consumer group is coordinated by one shard, chosen by the group's name, which keeps its committed offsets in a log of its own, **<dir>/__consumer_offsets-<shard>**, in the records Kafka keeps them in.
 
 Client quotas are Kafka's: **producer_byte_rate** and **consumer_byte_rate** (bytes a second a produce brings and a fetch answers) and **request_percentage** (the share of one thread's second its requests take, 100 for all of it), set with AlterClientQuotas for a user, a client id, both, or their defaults, and taken in Kafka's order, the most specific first; a default applies to each user or client id on its own. Kafka's own tool sets one:
 
@@ -27,7 +27,11 @@ kafka-configs.sh --bootstrap-server localhost:9092 --alter \
 
 Shard 0 keeps them in **<state>/stream/<name>/meta/quotas**. Each shard is a broker and meters the connections it holds against the bound, a rate over the last eleven seconds; an answer over it carries the milliseconds the client is to wait in **throttle_time_ms**, at most eleven seconds, and the connection's next request is read only once they have passed (KIP-219). Under **--no-cluster** too, each shard meters its own connections. ip quotas, connection rates and **controller_mutation_rate** are refused as not served.
 
-A group speaks the classic protocol (JoinGroup and SyncGroup, the client's leader assigning) or KIP-848's, which librdkafka 2.4 and later speak with **group.protocol=consumer** and the Java client with **group.protocol=consumer**: the coordinator resolves each member's topics, a regex among them (RE2's syntax, matched against the whole name, never an internal topic, and again only when the regex or the set of topics changed; one whose program's size times the topics' names' bytes passes 100 million is refused INVALID_REGULAR_EXPRESSION), and assigns the partitions itself with **uniform** (the default: the members' counts differ by at most one, each partition kept by the member that had it as far as that allows) or **range** (each topic in ranges over its members, as the classic range assignor), as the client's **group.remote.assignor** names. A partition reaches its new member only after the one before said, in a heartbeat, that it gave it up. Every heartbeat is answered at once; a member holding its share is asked to beat every 5 seconds, one on its way to it every half second, and one silent for 45 seconds is out of the group, its partitions given to the others. A member commits with its epoch at OffsetCommit v9. A group is of one kind while it has members, and becomes the other, its offsets kept, once it has none; a classic member is refused a KIP-848 group with members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group with members (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member comes back to UNKNOWN_MEMBER_ID and joins again, as a classic one does.
+A group speaks the classic protocol (JoinGroup and SyncGroup, the client's leader assigning) or KIP-848's, which librdkafka 2.4 and later speak with **group.protocol=consumer** and the Java client with **group.protocol=consumer**: the coordinator resolves each member's topics, a regex among them (RE2's syntax, matched against the whole name, never an internal topic, and again only when the regex or the set of topics changed; one whose program's size times the topics' names' bytes passes 100 million is refused INVALID_REGULAR_EXPRESSION), and assigns the partitions itself with **uniform** (the default: the members' counts differ by at most one, each partition kept by the member that had it as far as that allows) or **range** (each topic in ranges over its members, as the classic range assignor), as the client's **group.remote.assignor** names. A partition reaches its new member only after the one before said, in a heartbeat, that it gave it up. Every heartbeat is answered at once; a member holding its share is asked to beat every 5 seconds, one on its way to it every half second, and one silent for 45 seconds is out of the group, its partitions given to the others. A member commits with its epoch at OffsetCommit v9. A group moves between the two while it has members, as Kafka's **group.consumer.migration.policy=bidirectional** does: a KIP-848 member joining a stable classic group of consumers makes it a KIP-848 group, its classic members kept with their partitions; they go on with JoinGroup, SyncGroup and Heartbeat, the coordinator assigning them as the others (no member leads), and a heartbeat answered REBALANCE_IN_PROGRESS when they are to give partitions up or take new ones; when the last KIP-848 member leaves, the group is classic again and its members join anew. A classic member that does not speak the consumer protocol is refused a KIP-848 group with members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group that is rebalancing (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member comes back to UNKNOWN_MEMBER_ID and joins again, as a classic one does.
+
+Transactions are Kafka's (**transactional.id**, exactly-once with **isolation.level=read_committed**): a transactional id's coordinator is the broker leading its partition of the internal topic **__transaction_state**, made on first use, its state written there in Kafka's form. When a producer adds a partition to its transaction, the coordinator gives that partition's leader the transaction before the producer hears back, and the commit or abort marker takes it away again, so a write that comes after its transaction ended is refused and no transaction hangs open (KIP-890's first part). Its second part is served at **transaction.version** 2, finalized from the start (**kafka-features.sh downgrade** lowers it): a 4.0 client ends each transaction with EndTxn v5, which raises the producer's epoch, so a write of the ended transaction that comes late is fenced at the partition itself, and adds partitions and groups without AddPartitionsToTxn: the partition's leader adds the partition at the coordinator when Produce v12 first writes there, and the group's coordinator adds the group on TxnOffsetCommit v5 (**stats** counts these as **txn_implicit_adds**). A producer id whose epochs run out goes on with the next one. A read_committed consumer reads up to the last stable offset, the first offset of the oldest transaction still open, and is told which transactions in what it gets were aborted. Offsets a transaction commits (**sendOffsetsToTransaction**) take effect with its commit. A transaction open longer than its **transaction.timeout.ms** (at most 15 minutes) is aborted and its producer fenced, within ten seconds after, as Kafka's coordinator looks for such transactions every ten seconds; an id unused for 7 days is forgotten. **kafka-transactions.sh** lists, describes and aborts them.
+
+Share groups (KIP-932, **group.type=share**, Java's **KafkaShareConsumer**) share partitions among their consumers as a queue: each record is handed to one member under a lock (**share.record.lock.duration.ms**, 30 s) and acknowledged (accept), released for another delivery, rejected, or its lock renewed. A record delivered **share.delivery.count.limit** times (5) without acknowledgement is archived, and copied to **errors.deadletterqueue.topic.name** when the group names one (KIP-1191; headers **__dlq.errors.topic**, **.partition**, **.offset**, **.group**). Each partition's leader keeps the group's place in it, written to the internal topic **__share_group_state**; a group's settings (**share.auto.offset.reset** latest or earliest, **share.isolation.level**) are set with **kafka-configs.sh --entity-type groups** and its start offsets read, set and deleted with **kafka-share-groups.sh**.
 
 The broker's address in the metadata is the first name of **--domain** when it is given, and otherwise the address the client reached it at, so loopback, a LAN and a container with the same ports published work without saying anything; behind NAT with other ports, **--domain** names the address clients reach.
 
@@ -66,11 +70,11 @@ orders     db://shop/orders/%k
 sensors.*  cache://live/stream/%t              from=earliest
 alerts     mqtt://broker/alerts/%k
 audit      stream://archive/audit
-orders     search://find/orders                from=earliest
+products   search://find/products
 chat       server://chat                       attempts=3
 ```
 
-A topic is a name, a prefix ending in *, or * for every topic but the broker's own; **%k**, **%t** and **%p** are the record's key, topic and partition. A webhook is sent a record a POST as JSON (its value and key as JSON, text or base64, its headers), signed as Standard Webhooks with **secret=**; a db rule writes the value when it is a JSON object, else the record; a search rule indexes it as one document, its key the id where the value has none, and counts it delivered only once the index holds it, a failed task sending it to the dead letters; a stream rule carries the key and headers. Each rule reads each partition the shard leads one record at a time, from its end, or its start with **from=earliest**, so a partition's order holds, and where it stands is kept in **<state>/stream/<name>/meta/routes-<shard>** over a restart: a record may come twice after a crash, never not at all. A record not taken is tried again after 0.25 s doubling to 8 s; after **attempts=** tries (10), or at once when the target refuses it for good, it goes to *topic***.dlq** (made on first use) with the headers **socketley-dlq-reason**, **socketley-origin**, **socketley-attempts** and **socketley-route**, and the rule goes on. A record that has passed eight stream or mqtt rules is a loop and goes to the dead letters too. A file that does not read stops the start; one changed while the runtime runs is read again within a second. **stats** counts **route_delivered**, **route_retried** and **route_dead_letters**.
+A topic is a name, a prefix ending in *, or * for every topic but the broker's own; **%k**, **%t** and **%p** are the record's key, topic and partition. A webhook is sent a record a POST as JSON (its value and key as JSON, text or base64, its headers), signed as Standard Webhooks with **secret=**; a db rule writes the value when it is a JSON object, else the record; a search rule indexes the value, a JSON object, as a document of the index whose id is the record's key, and a tombstone deletes that document; a stream rule carries the key and headers. Each rule reads each partition the shard leads one record at a time, from its end, or its start with **from=earliest**, so a partition's order holds, and where it stands is kept in **<state>/stream/<name>/meta/routes-<shard>** over a restart: a record may come twice after a crash, never not at all. A record not taken is tried again after 0.25 s doubling to 8 s; after **attempts=** tries (10), or at once when the target refuses it for good, it goes to *topic***.dlq** (made on first use) with the headers **socketley-dlq-reason**, **socketley-origin**, **socketley-attempts** and **socketley-route**, and the rule goes on. A record that has passed eight stream or mqtt rules is a loop and goes to the dead letters too. A file that does not read stops the start; one changed while the runtime runs is read again within a second. **stats** counts **route_delivered**, **route_retried** and **route_dead_letters**.
 
 ### `--origins list`
 
@@ -107,9 +111,9 @@ Any client that reaches the port produces, consumes and administers, without sig
 
 The bootstrap port, **9092** unless given; with **--shards** the shards' own ports follow it.
 
-### `--dir directory`
+### `--dir directory[,directory...]`
 
-Where the partitions' directories are kept, absolute; **<state>/stream/<name>/data** unless given. Under the systemd unit, a directory outside **/var/lib/socketley** needs **ReadWritePaths=** in a drop-in, which the start says when it cannot write it.
+Where the partitions' directories are kept, absolute; **<state>/stream/<name>/data** unless given. Several, comma-separated, are disks of their own (JBOD): a new partition goes to the one with the most free bytes, a partition is found on whichever holds it at the start, and **kafka-reassign-partitions.sh** with **log_dirs** (AlterReplicaLogDirs) moves one to another of them, copied off the loop while it is served, then swapped in; **kafka-log-dirs.sh --describe** lists each with its partitions. Under the systemd unit, a directory outside **/var/lib/socketley** needs **ReadWritePaths=** in a drop-in, which the start says when it cannot write it.
 
 ### `--keep duration`
 
@@ -125,7 +129,7 @@ How often **--fsync interval** syncs, **1s** unless given.
 
 ### `--group-delay duration`
 
-How long a consumer group that has no members yet waits for more to join before it hands out its first assignment, so a fleet of consumers started together is not rebalanced once for each: **3s** unless given, Kafka's **group.initial.rebalance.delay.ms**. **0s** assigns at once, for a group of one or a test.
+How long a consumer group that has no members yet waits for more to join before it hands out its first assignment, so a fleet of consumers started together is not rebalanced once for each: **3s** unless given, Kafka's **group.initial.rebalance.delay.ms**. **0s** assigns at once, for a group of one or a test. A group takes at most 1000 members (Kafka's has no bound, which lets a client spend the broker's memory); one more is answered GROUP_MAX_SIZE_REACHED. An admin raises or lowers it for the whole stream with **kafka-configs.sh --alter --entity-type brokers --entity-default** **--add-config group.max.size=**n (1 to 100000), in force at once and kept with the topics.
 
 ### `--partitions n`
 
@@ -145,19 +149,112 @@ The largest request a client may send, **100M** unless given; a client that has 
 
 ### `--max-bytes size`
 
-The most bytes the logs of a shard hold before a produce is refused with POLICY_VIOLATION.
+The most bytes the logs of a shard hold before a produce is refused with POLICY_VIOLATION. A produce is refused the same way while the filesystem under **--dir** has less than 256 MiB free, consumers still served.
+
+### `--storage target`
+
+The bucket sealed segments of topics with **remote.storage.enable=true** go to (Kafka's KIP-405 tiered storage), in the form of a sync's **--storage**: a storage runtime and a bucket (**files/stream**, reached over loopback), or a host and one (**https://s3.example/stream**). Each segment goes with its indexes, its producer snapshot, the leader epochs and the aborted transactions, as objects under *cluster-id***/***topic***-***id***/***partition***/**, with a **manifest.json** a partition naming them; past 64 MiB it goes by multipart upload. The disk keeps what **local.retention.ms** and **local.retention.bytes** say (-2, the default: the whole retention) and lets a segment go only once it is in the bucket; the topic's **retention.ms** and **retention.bytes** apply to the bucket and the disk together. A fetch below the disk's start is read back from the bucket in pieces of 4 MiB, kept on the disk under **tier-cache** and sent from there; ListOffsets answers earliest from the bucket, and v8's earliest-local and v9's latest-tiered. Compacted topics stay on the disk. The audit topic goes to the bucket under Object Lock (COMPLIANCE, for its retention). **socketley** *name* **tier status** says what each partition has in the bucket and how many segments wait; **tier restore** [*topic*] makes the topics the bucket's manifests name and the stream does not have, their partitions beginning where the bucket ends. **tier replica** *cluster* [*topic*] serves another cluster's tiered topics in the same bucket here, read-only (as Redpanda's read replicas): each is made with the origin's topic id and partitions and the setting **remote.readreplica=***cluster*, its records read from the bucket alone, its manifest read again every 10 seconds; a produce to it is refused. The origin's cluster id is the one **kafka-cluster.sh cluster-id** or DescribeCluster names.
+
+### `--nats port`
+
+NATS on this port, served by shard 0: the core protocol (PUB, HPUB, SUB with queue groups, UNSUB, MSG and HMSG with headers, request and reply, no responders) for clients signed in by **--users** (user and password) or **--keys** (a token, or the key's name and secret), or anyone with **--anonymous**; under **--tls** the client must shake hands first (nats.go's **TLSHandshakeFirst**). Subjects are judged by **--acl** as topics of the same name. JetStream's API answers on **$JS.API.>**: a JetStream stream is the topic **nats.***stream* of one partition, a message's sequence its offset plus one, its subject the record's key and its headers the record's headers, so a Kafka consumer reads what a NATS client published and the other way round. Streams take subjects, limits (max_msgs, max_bytes, max_age, max_msg_size, discard old or new), the retention limits, interest or workqueue, the duplicate window by **Nats-Msg-Id**, **Nats-Expected-Last-Sequence** and **Nats-Expected-Stream**, purge, message get and delete (a deleted message is skipped by NATS readers; a Kafka reader still sees it), and a mirror of a stream at another site (its domain a **--replicate** source). Consumers are push or pull, durable or not, with the deliver policies all, last, new, by start sequence or time, filters, ack none, all or explicit (+ACK, -NAK with a delay, +WPI, +NXT, +TERM), ack_wait, backoff, max_deliver, max_ack_pending and idle heartbeats; their state is kept beside the partition. JetStream's key-value buckets and object stores work as nats.go and nats.py make them: a stream keeps each subject's sequences when it limits messages per subject, takes rollups or is read directly, so **max_msgs_per_subject**, **Nats-Rollup** (sub, all), **Nats-Expected-Last-Subject-Sequence**, **discard_new_per_subject**, **deny_delete** and **deny_purge** hold, a message is got by sequence, as the newest of a subject or as the next of a subject (MSG.GET, and DIRECT.GET under **allow_direct**), a purge takes a subject filter and a number to keep, a consumer delivers the newest of each subject (last_per_subject) or headers alone (headers_only), and the stream's info counts its subjects. With **--web** a NATS client reaches the same front over a WebSocket at **/~nats** (nats.ws, nats.js in a browser), through the entrance's TLS; it signs in by its CONNECT as on **--nats**.
+
+### `--amqp port`
+
+AMQP 0-9-1 and AMQP 1.0 on this port, served by shard 0, signed in as on **--nats** (PLAIN or AMQPLAIN, ANONYMOUS under **--anonymous**). A queue is the topic **amqp.***vhost***.***queue* of one partition and the share group of the same name, each byte of the vhost and of the queue but letters, digits and - written as _ and two hex digits ('.' too in the vhost; the default vhost / is **_2f**); so Kafka clients read and write a queue, and a KIP-932 share consumer of that group takes from it beside AMQP's consumers. Exchanges (direct, fanout, topic, headers, exchange-to-exchange bindings, alternate-exchange, internal) and bindings are routing rules kept in **amqp-definitions**; durable ones last, the others go with the stop. A client gets publisher confirms once its message is on the disk of every queue it reached, mandatory returns, basic.qos prefetch per consumer and per channel, ack, nack and reject with requeue, recover, tx.select/commit/rollback, consumer cancel notify, exclusive and auto-delete queues, server-named queues, x-single-active-consumer, x-expires, direct reply-to (**amq.rabbitmq.reply-to**), and RabbitMQ's 30 minutes of consumer_timeout. Dead letters: **x-dead-letter-exchange**, **x-dead-letter-routing-key**, **x-message-ttl** and a message's expiration (expired at delivery and from the head), **x-max-length** and **x-max-length-bytes** with **x-overflow** drop-head, reject-publish or reject-publish-dlx, and **x-delivery-limit** (20 on a quorum queue), each dead-lettered message carrying x-death. **x-queue-type=stream** is read like a topic, each consumer from its **x-stream-offset** (first, last, next, an offset, a timestamp or an interval such as 1h), its messages carrying x-stream-offset; **x-max-age** and **x-max-length-bytes** are its retention. Priorities are not kept: a queue declared with **x-max-priority** delivers in order.
+
+A client that opens with AMQP 1.0's header (Qpid Proton, RabbitMQ's AMQP 1.0 clients, Azure's and .NET's) speaks to the same queues and exchanges: a link's address is **/queues/***q*, **/exchanges/***x*[*/***key**], the older **/queue/***q*, **/amq/queue/***q*, **/exchange/***x***/***key* and **/topic/***key*, or a bare name, a queue made on first use as Qpid's examples expect; a null target takes each message's **to**, a dynamic source is a queue of the connection's own, and the hostname **vhost:***name* picks the vhost. Credit, settled and unsettled links, accepted, released, rejected and modified hold as on 0-9-1's acks; a message keeps its AMQP 1.0 sections for a 1.0 receiver and gives 0-9-1 and Kafka its properties, application properties and body.
+
+### `--client-metrics runtime`
+
+Kafka clients' own metrics (KIP-714) into this metrics runtime, which takes them with **--receive**: **kafka-client-metrics.sh** sets what each client sends and how often (its **metrics**, **interval.ms** and **match** by client id, software, instance or address, regular expressions each), kept with the cluster's settings; a client is told its subscription (GetTelemetrySubscriptions) and pushes OTLP (PushTelemetry, at most 1 MiB, zstd, lz4, gzip, snappy or none), handed on with its client id, software, principal and the stream as labels. A push for a subscription that changed is answered UNKNOWN_SUBSCRIPTION_ID, and the client asks again.
+
+### `--scrub duration`
+
+Every sealed segment read back once each *duration* (at least 1h, such as **7d**), paced over it, and each batch's CRC checked, so a disk that rots under data nobody reads is found before a consumer needs it: a bad segment is logged, counted (**scrub_errors** beside **scrub_segments** and **scrub_bytes** in **stats**) and sent to **--notify-targets** as **stream.storage.corrupt**.
+
+Kafka's tools for the controller read it too: **kafka-metadata-quorum.sh describe** (DescribeQuorum: the leader, its term and high watermark, each voter and observer with its log end) and **kafka-features.sh describe|upgrade|downgrade** (UpdateFeatures: the levels ApiVersions finalizes, within what the stream serves; metadata.version stays the stream's own).
+
+### `--replicate name=host:port[,...]`
+
+Kafka-compatible clusters (Kafka, Redpanda, Confluent Cloud, MSK, another stream) whose topics this stream mirrors. A topic configured **mirror=***source***:***topic* (by **--topics**, **topic create --config** or **mirror add**) is a copy of that topic with the same offsets: the source's batches are appended byte for byte as a follower appends its leader's, so an offset means the same record on both sides; its partitions grow as the source's grow; the source's consumer groups' offsets are carried over every minute where the group has no members here, so a consumer moved here goes on where it was. A mirror is read-only (a produce gets POLICY_VIOLATION) until **mirror promote** makes it a topic of its own, as when the source's site is gone. A source at a public address needs TLS. **socketley** *name* **mirror list** shows each mirrored partition's end against the source's and the lag; **mirror add** *topic* **--from** *source*[:*topic*] makes a mirror with the source's partitions. Two sites may mirror each other (active-active, each mirror under a name of its own such as **branch.orders**): each mirror keeps **mirror.origin ,** the cluster id of the site its records were first written at, carried along a chain of mirrors, and **mirror add** refuses a source topic whose records came from this site, so none is copied back in a loop. **mirror promote** lets go of it with the **mirror** setting, the records written after it being this site's own.
+
+### `--replicate-key file`
+
+A line a source: *name* **mechanism=PLAIN**|**SCRAM-SHA-256**|**SCRAM-SHA-512** **user=***user* **password=***password* [**tls=true**] [*ca=*file*].*
+
+### `--credentials file`
+
+What signs the bucket's requests, the file a sync reads: access_key and secret_key, or a storage runtime's *ACCESS_KEY***:***SECRET* line. Required with **--storage**.
+
+### `--cache size`
+
+Disk for the pieces read back from the bucket, the least recently read going first; **1G** unless given, shared out over the shards.
+
+### `--replicas n`
+
+Copies of a topic made without saying how many; 1, and a stream of one node refuses more.
+
+### `--nodes file`
+
+Makes the stream a node of a cluster: partitions replicated across the nodes as Kafka's followers fetch them, a controller on Raft among the voters, and every node a broker clients can bootstrap from. The file, the same on every node but for **self**, names:
+
+- this node: **self** *name***;**
+- every node, this one included: **node** *name client***:***port node***:***port* with an optional **rack=***rack* (placement spreads a partition's replicas over racks) and **ca=***file* (the node link over TLS, checked against that CA, presenting **--cert** and **--key**); a node's number is its place in the file, so a node is added by a line after the last;
+- the controller's voters: **voters** *name***...,** one, three or five (without the line, the first five, three or one);
+- the key the nodes prove themselves to each other with: **key** *name secret***,** a secret of 16 characters or more, the same line in every file.
+
+   ```
+   self a
+   node a  10.0.0.1:9092  10.0.0.1:9192  rack=r1
+   node b  10.0.0.2:9092  10.0.0.2:9192  rack=r2
+   node c  10.0.0.3:9092  10.0.0.3:9192  rack=r3
+   voters a b c
+   key cluster CHANGE-ME-to-32-random-characters-or-more
+   ```
+
+   The client address is what Kafka clients are told to reach the node at; the node address is where the other nodes dial its link, a node at a public address needing **ca=**. **nodes reload** reads the file again (see **socketley stream nodes**).
+
+### `--topics file`
+
+Topics declared in a file, made and changed to match at start and within a second of each change, as a repository holds them:
+
+```
+topic orders      partitions=6 keep=1y
+topic customers   partitions=6 compact
+topic stripe      partitions=1 inbox=hmac header=Stripe-Signature fields=t,v1 secret=stripe-signing keep=30d
+topic old-stuff   delete
+```
+
+Any of Kafka's topic settings is *key*=*value*; besides them **partitions=**, **replicas=**, **keep=** *duration* or **forever** (**retention.ms**), the word **compact** (**cleanup.policy=compact**), and with **inbox=** its **header=**, **fields=**, **secret=**, **prefix=** and **encoding=**. Partitions only grow (fewer declared is a warning), settings are set and never taken away, and a topic goes only with the word **delete**. A file that does not read refuses the start, and later leaves the topics as they are, said in the log with its line.
+
+### `--notify-targets file`
+
+Who is told of the stream's own events, one *name url* a line as storage's and mail's **--notify-targets**: **stream.topic.created** and **stream.topic.deleted** (*topic*, *partitions*), **stream.topic.grown** (*partitions*, *before*), and **stream.storage.full** and **stream.storage.freed** (*shard*, and the bytes held and **--max-bytes**, or the disk's free bytes), each with **event ,** **stream** and **time** in milliseconds; delivered at least once from an outbox under the state directory.
+
+### `--dns runtime`
+
+Under **--tls** without **--cert**, the certificate of that dns runtime's entrance, as mail's **--dns**.
+
+### `--lua file`
+
+The stream's own script. **on_auth(***principal***,** *mechanism***,** *peer***)** has the last word on a sign-in its credentials allowed: false refuses it. **on_topic(***event***,** *topic***)** is told **created**, **altered** and **deleted**, **on_group(***event***,** *group***)** **rebalance**, **empty**, **migrated** (from one protocol to the other) and **dead**. They run as plain calls: a hook that waits on another runtime is not supported yet. Only the stream's own script, the daemon and a runtime its **--acl** allows make, change and delete its topics through **socketley.stream**; every other call of another runtime is judged as **Runtime:***name* under **--acl**, the name stamped by the daemon's channel, never taken from the request.
 
 ### `--tls, --cert file, --key file`
 
-Every port speaks TLS with that certificate (clients' **security.protocol=SSL** or **SASL_SSL**); PLAIN is then offered on every connection, since its password no longer crosses in the clear. A fetch of 64 KiB or more of the segment files hands the connection's send key to the kernel (TLS 1.3, where the kernel has a TLS layer), which from then on encrypts what is written to the socket, so the records go by **sendfile** as in the clear; a smaller fetch, or one where the kernel cannot, is encrypted here and goes through memory. **SOCKETLEY_KERNEL_TLS=0** keeps every connection's encryption here.
+Every port speaks TLS with that certificate (clients' **security.protocol=SSL** or **SASL_SSL**); PLAIN is then offered on every connection, since its password no longer crosses in the clear. A fetch of 64 KiB or more of the segment files hands the connection's send key to the kernel (TLS 1.3, where the kernel has a TLS layer), which from then on encrypts what is written to the socket, so the records go by **sendfile** as in the clear; a smaller fetch, or one where the kernel cannot, is encrypted here and goes through memory. A connection that agreed on TLS 1.2 has every record copied and encrypted here, never sent with **sendfile**. **SOCKETLEY_KERNEL_TLS=0** keeps every connection's encryption here.
 
 ### `--ca file`
 
 Clients present a certificate that CA signed, and its common name is who they are (**User:**CN**,** as Kafka's default principal mapping), signed in without SASL; a client with none does not complete the handshake. One of **--users**, **--ca** and **--anonymous** is required.
 
-### `--listen, --lua`
+### `--principal-rules rules`
 
-Refused: a Kafka client finds a broker by host and port, so a Unix path is none, and the stream runs no script of its own.
+How a client certificate's subject (RFC 2253, **CN=...,OU=...**) becomes its principal under **--ca**, as Kafka's **ssl.principal.mapping.rules**: rules separated by commas, the first that matches the whole subject naming it. **RULE:***pattern***/***replacement***/**[**L**|**U**] puts the pattern's groups in as **$1**...**$9**, lower or upper case after; **DEFAULT** is the whole subject. A subject no rule matches signs nobody in. Without it, the common name. For example **RULE:^CN=([^,]+),.*$/$1/L,DEFAULT**.
+
+### `--listen`
+
+Refused: a Kafka client finds a broker by host and port, so a Unix path is none.
 
 A record is restored after a crash up to the last batch that is whole: a start reads the segment written last batch by batch with its CRC-32C and cuts the file at the first that is torn, so nothing is ever appended behind a hole.
 
@@ -167,25 +264,55 @@ Its verbs, each also **socketley stream** *name* *verb***...**
 
 The topics, their partitions, bytes and retention.
 
-### `socketley stream topic create topic [--partitions n] [--keep duration|forever] [--compact] [--config key=value]...`
+### `socketley stream topic create topic [--partitions n] [--replicas 1] [--keep duration|forever] [--compact] [--config key=value]...`
 
 A topic, with any of Kafka's topic settings; **--keep** is **retention.ms** and **--compact** is **cleanup.policy=compact**.
 
-A topic written from a db's changes (CDC) names a db of this daemon with **source=db://***runtime***/***collection*, as every runtime names another: shard 0 asks it over the daemon's request channel, with no key, wherever the db runs and on whatever port, a quarter of a second after an answer with nothing new. A db elsewhere is named by **source** (its address, **http://** or **https://**), **source.collection** and **source.key** (an absolute file holding a key of the db's **--keys**, or its whole line), and followed by its **/_replicate** as a replica follows it, at a public address only. Each change of the collection is written as Debezium writes one: the key **{"id":...}**, the value **{"before":null,"after":...,"source":{...},"op":...,"ts_ms":...}** with **op** **r** for the snapshot a new topic begins with, **c** for a document's first version, **u** for a later one and **d** for a delete, which a tombstone follows so a compacted topic lets the key go. Where it stands is the db's change number, kept in **<state>/stream/<name>/meta/cdc-<topic>** over a restart; a db that no longer holds the changes after it sends its whole copy again, as a snapshot. The **source** settings, like the **inbox** ones, are the operator's: given here, never by a client, whose CreateTopics or AlterConfigs naming one is refused with POLICY_VIOLATION, and kept when its AlterConfigs replaces the others. **topic show** gives where it stands (**source state: following shop/orders**, or why not, such as **no runtime called shop is running**), and **stats** counts **cdc_topics** and **cdc_records**.
+A topic written from a db's changes (CDC) names a db of this daemon with **source=db://***runtime***/***collection*, as every runtime names another: shard 0 asks it over the daemon's request channel, with no key, wherever the db runs and on whatever port, a quarter of a second after an answer with nothing new. A db elsewhere is named by **source** (its address, **http://** or **https://**), **source.collection** and **source.key** (an absolute file holding a key of the db's **--keys**, or its whole line), and followed by its **/_replicate** as a replica follows it, at a public address only. Each change of the collection is written as Debezium writes one: the key **{"id":...}**, the value **{"before":...,"after":...,"source":{...},"op":...,"ts_ms":...}** (**before** the document's version before an update or a delete, which the db keeps for its feed's **before=1**, null for a snapshot or a first version) with **op** **r** for the snapshot a new topic begins with, **c** for a document's first version, **u** for a later one and **d** for a delete, which a tombstone follows so a compacted topic lets the key go. Where it stands is the db's change number, kept in **<state>/stream/<name>/meta/cdc-<topic>** over a restart; a db that no longer holds the changes after it sends its whole copy again, as a snapshot. The **source** settings, like the **inbox** ones, are the operator's: given here, never by a client, whose CreateTopics or AlterConfigs naming one is refused with POLICY_VIOLATION, and kept when its AlterConfigs replaces the others. **topic show** gives where it stands (**source state: following shop/orders**, or why not, such as **no runtime called shop is running**), and **stats** counts **cdc_topics** and **cdc_records**.
+
+A topic written from a storage bucket's objects names one with **source=storage://***runtime***/***bucket*[**/***prefix*]: shard 0 lists the prefix every five seconds after the last key it took, in key order, and reads each new object over the request channel. An object whose first line is JSON is NDJSON, a record a line: a line with **value** is read as **export** writes one (**{"key":...,"value":...,"headers":{...}}**), any other line is the value whole, keyed by the object's key. Any other object is one record, its key the object's. The last key taken is kept in **<state>/stream/<name>/meta/bucket-<topic>** over a restart; an object past 1 MiB is passed over and named in **topic show**'s **source state**, which also counts the objects and records taken. **stats** counts **bucket_source_topics**.
 
 ### `socketley stream topic show|delete topic`
 
-### `socketley stream produce topic [--key key] [--partition n] [--header key=value]... value`
+### `socketley stream topic alter topic [--partitions n] [--config key=value|key=]...`
 
-One record; a key picks its partition with murmur2, as the Java client's default partitioner does (librdkafka's default is consistent_random, which a client that mixes the two sets to murmur2_random).
+More partitions, and settings set, or taken away with an empty value.
 
-### `socketley stream consume topic [--partition n] [--from earliest|latest|offset|duration ago] [--count n] [--format raw|json]`
+### `socketley stream produce topic [--key key] [--partition n] [--header key=value]... [value]`
 
-Records from every partition in turn, or one, the values a line each, or each as a JSON object with its partition, offset, timestamp and key.
+One record; a key picks its partition with murmur2, as the Java client's default partitioner does (librdkafka's default is consistent_random, which a client that mixes the two sets to murmur2_random). Without a value, each line of stdin is a record, and with **--format json** each line an object with **key**, **value** and **headers**.
+
+### `socketley stream consume topic [--partition n] [--from position] [--to position] [--group group] [--count n] [--follow] [--format raw|json] [--print key,headers,offset,time]`
+
+Records from every partition in turn, or one, the values a line each, or each as a JSON object with its partition, offset, timestamp, key and headers. A position is **earliest**, **latest**, an offset, how long ago (**1h**), or a time: **2026-11-01**, **2026-11-01T03:00**, **03:00** (today, or yesterday when that is still ahead) or **-2h**. **--to** stops before it. **--group** starts at the group's committed offsets and commits what was printed, refused while Kafka clients are members of it. **--print** puts the partition and offset, the time, the key and the headers before each raw value, tab-separated. **--follow** goes on as records come, the CLI asking every tenth of a second; ^C ends it. Records go to stdout, errors to stderr.
+
+### `socketley stream tail topic`
+
+**consume --from latest --follow**
+
+### `socketley stream group delete group`
+
+A group without members and its committed offsets.
+
+### `socketley stream group reset group --topic topic --to position | --shift n | --by duration [--execute]`
+
+What each partition's committed offset would become, as **kafka-consumer-groups.sh --reset-offsets** shows it; with **--execute** committed, which a group with members refuses.
+
+### `socketley stream acl list`
+
+The rules of **--acl** and those CreateAcls gave, a line each as the file has them.
+
+### `socketley stream verify [topic]`
+
+Every sealed segment read and each batch's CRC checked, on each shard's cleaner thread; exit 1 naming each batch that fails.
+
+### `socketley stream passwd file user [--admin|--delete]`
+
+A **--users** line written without a daemon, the password from stdin or a terminal: the scrypt hash and the SCRAM-SHA-256 and -512 credentials of the same password, the line **socketley mqtt passwd** writes, which mqtt and mail read too.
 
 ### `socketley stream check`
 
-Every address the metadata gives clients (the bootstrap port and each shard's, at the first name of **--domain** or the bound address) dialled from here as a client would, and asked for its API versions; exit 1 when one is not reached or does not answer Kafka, the setup mistake behind most clients that connect once and then hang.
+Every address the metadata gives clients (the bootstrap port and each shard's, at the first name of **--domain** or the bound address) dialled from here as a client would, and asked for its API versions; exit 1 when one is not reached or does not answer Kafka, the setup mistake behind most clients that connect once and then hang. Under **--tls** it makes the handshake with the name it dials and says whether the certificate names it and whether this machine trusts its issuer; and it lists the SASL mechanisms each port offers.
 
 ### `socketley stream dump segment file [--records]`
 
@@ -200,6 +327,28 @@ A group's members and its committed offsets with their lag; for a KIP-848 group 
 ### `socketley stream lag [group]`
 
 Every group's committed offset of each partition, the partition's end and how far behind it is, the end asked of the shard that leads it.
+
+### `socketley stream partitions [--offline | --under-replicated]`
+
+Every partition this node keeps: its shard, start and end, bytes, whether a write error took it offline, whether the shard leads or follows it, its leader, replicas and in-sync replicas, and **reassigning** while its replicas move. **--under-replicated** names those whose leader has fewer in sync than replicas.
+
+### `socketley stream move topic/partition --to broker[,broker...]`
+
+A partition's replicas moved. To another shard of the same node it moves without a copy: the shard that led it closes it, and the other opens the same directory. To other nodes it is a reassignment: the new replicas fetch until they are in sync, then the old ones leave and the leader moves if it was one of them; **leader.replication.throttled.rate** and **follower.replication.throttled.rate** (set as broker settings by a Kafka client, as **kafka-reassign-partitions.sh --throttle** does) cap the bytes a second. Every five minutes shard 0 also moves a partition from a shard that carries half again the mean of the bytes produced, or that leads two more partitions than another (after **--shards** grew), to the idlest.
+
+### `socketley stream elect [topic[/partition]] [--unclean]`
+
+Leadership given back to each partition's preferred replica (the first of its replicas) where that one is in sync and its node lives; the controller does so by itself every five minutes. **--unclean** gives a partition whose leader's node is gone to any live replica, in sync or not, which may lose what only the old leader had.
+
+### `socketley stream nodes [promote|reload|drain|undrain|removenode|balance]`
+
+The cluster's nodes: addresses, rack, whether each votes for the controller, whether its link is up, which leads the controller, and whether it serves, drains or was removed. A node that stops first has the controller lead its partitions elsewhere and take its replicas out of every in-sync set (a controlled shutdown, at most five seconds). A node that starts leads nothing until it has caught up with the controller's metadata, whatever its own copy says, so one that was down while the cluster went on never writes on what it last knew; one whose lease from the controller lapsed (paused, or cut off) lets its partitions and its groups' and transactions' coordinators go until it has caught up again. A node listens for the others' links on every address of its machine at the port its line names, or under **--bind** on that address alone, as its Kafka port does. Two nodes have one voter: when it is gone, nothing elects a controller. **nodes promote** on the other makes it the controller's only voter, on the state it holds; first write **voters** *name* naming it into its nodes file. The node that was the voter, given the same file, joins as a learner when it starts again, its old controller state moved aside. Three nodes, all voters, take over without a command.
+
+A node is added by a line appended to every node's nodes file (after the last: a node's number is its place) and **nodes reload**, which has every node read its file again and dial the new ones; the new node starts with the same file. The controller's leader then makes it a learner, sends it the controller's state, and, when the file's **voters** line names it, makes it a voter once it has caught up; a node the line no longer names stops voting (a leader that stops hands the controller on first). Each is one change of the membership at a time, a second apart, so the controller keeps its quorum throughout.
+
+**nodes drain** *node* places nothing new on the node and moves its replicas to the other nodes, four partitions at a time: each new replica fetches until it is in sync, then the old one leaves (and the leadership, where it was the leader's). The moves run under the replication throttle, the rate **--throttle** *bytes/s* gives, or 100 MiB/s where no **leader.replication.throttled.rate** is set; a throttle a drain set is lifted when its moves are done. **nodes undrain** *node* makes it serve again. **nodes remove** *node***,** once it holds nothing and no longer votes, takes it out of the cluster: no link to it, no broker of it in the metadata, no member of the controller. Its line stays in the nodes file, so the nodes after it keep their numbers, and its process may be stopped.
+
+**nodes balance** asks every node for the bytes of the replicas it holds and what was written to them since the last balance, weighs each partition by its bytes and ten minutes of that rate, and moves replicas from the most loaded node to the least until they are within a tenth of the mean (and 64 MiB), at most 64 moves a plan, keeping their racks as spread, under the same throttle as a drain. **--dry-run** prints the plan and moves nothing.
 
 A script of any runtime reaches a stream through **socketley.stream**, each call waiting for its answer, or answering a callback passed last:
 
@@ -217,8 +366,14 @@ local id = socketley.stream.subscribe("events", "orders", { group = "mailer", fr
         return true  -- false: give them again in a second
     end)
 socketley.stream.unsubscribe(id)
+local rs = socketley.stream.produce_batch("events", "orders", { { key = "1", value = a }, { value = b } })
+local t = socketley.stream.topic("events", "orders")  -- t.partitions, t.config["retention.ms"]
+socketley.stream.create_topic("events", "audit", { partitions = 3, config = { ["retention.ms"] = "86400000" } })
+socketley.stream.delete_topic("events", "audit")
 ```
 
 A record is keyed into its partition as a Java producer would key it, and a read is answered by the shard that leads the partition, whichever the script asked.
 
 **subscribe** reads every partition of the topic from **from** (**latest** unless given, **earliest**, or a time in milliseconds), each read waiting at the partition's end for what comes next, and calls the function with up to **batch** records of one partition at a time. A function that returns **false** or raises is given the same records again a second later; anything else takes them. With **group**, what is taken is committed as that group's offset, and a later subscription of the group, in this runtime or after a restart, goes on from there. A group of a script is a name its positions are kept under, not a membership: two subscriptions of one group each read every partition, and a group a Kafka client has joined refuses a script's commit. **commit** and **lag** are the CLI's, the lag's ends asked of the shards that lead them. A subscription ends when the runtime stops or its script is reloaded, when the topic does not exist, and after ten failed reads in a row, each said in the log.
+
+A metrics runtime that scrapes the daemon alerts on a stream with rules over its figures; **examples/stream/stream.rules** holds a set: a group behind by more than five minutes of record time (**socketley_stream_group_lag_seconds**), one that has not moved for fifteen, a partition taken offline, free disk under two GiB, failed writes or syncs, failed sign-ins, and errors by API and code. A topic's **lag.alert.ms** says it from the stream itself: a group that falls further behind than that on the topic, in record time, calls the stream's **on_lag(***group***,** *topic***,** *partition***,** *lag***,** *lag_ms***)** and tells **--notify-targets** **stream.lag**, once until it is back under; a partition a write or sync took offline calls **on_partition(***"offline"***,** *topic***,** *partition***)** and tells **stream.partition**.

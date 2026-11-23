@@ -1,0 +1,131 @@
+# stream runtime
+
+Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP
+
+A **stream** runtime is a durable event log that speaks the Kafka protocol. Records sit in topics and partitions on disk for days or years, and any number of consumers read them, each at its own pace, with the Kafka clients and tools you already use.
+
+```
+socketley mqtt-passwd /etc/socketley/stream.users shop
+socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
+socketley events topic create orders --partitions 6 --keep 1y
+echo '{"order":4711}' | kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT \
+    -X sasl.mechanism=SCRAM-SHA-256 -X sasl.username=shop -X sasl.password=... -t orders -k 4711 -P
+```
+
+## What it does
+
+- **Kafka clients unchanged**: librdkafka, kcat, the Java client, franz-go, kafka-python and the tools built on them.
+- **Kafka's own files**: A partition is segment files in Kafka's format, which `kafka-dump-log.sh` reads.
+- **Consumer and share groups**: Classic and KIP-848 groups, and share groups (KIP-932) for queue-style consumers.
+- **Transactions**: Exactly once with transactional producers and `read_committed` consumers.
+- **Cluster**: `--nodes` replicates partitions across nodes, with a Raft controller and nodes added or drained while it runs.
+- **Tiered storage**: `--storage` moves sealed segments to a bucket (KIP-405) and reads them back.
+- **NATS and AMQP**: `--nats` and `--amqp` serve the same log to NATS, JetStream and AMQP clients.
+- **HTTP**: `--web` serves Confluent's REST Proxy, server-sent events and a webhook inbox.
+
+## Works with
+
+`--routes` hands a topic's records to a [cache](rt-cache.txt), [db](rt-db.txt), [mqtt](rt-mqtt.txt) broker, another stream or a webhook, and a topic can follow a db's changes. Tiered storage keeps its segments in a [storage](rt-storage.txt) bucket; Kafka clients' own metrics go to a [metrics](rt-metrics.txt) runtime.
+
+## Flags
+
+Every flag a stream runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**TLS**
+
+| flag | value | what it does |
+|---|---|---|
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
+| `--key` | path | Key: The PEM key of the certificate. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**Stream**
+
+| flag | value | what it does |
+|---|---|---|
+| `--users` | path | Users: The accounts SASL signs in: socketley mqtt-passwd lines, whose SCRAM fields SCRAM-SHA-256 and -512 check. |
+| `--anonymous` |  | Anonymous: Any client that reaches the port produces and consumes, without signing in. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in by OAUTHBEARER, a person's or a service's (client credentials). |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. |
+| `--web` | int | Web port: HTTP on 127.0.0.1 behind the entrance: Confluent's REST Proxy, /~sse/<topic> for browsers, /~in/<topic> for webhooks. |
+| `--origins` | list | Origins: Pages of other sites that may call --web from a browser, or *. |
+| `--keys` | path | Keys: Keys a client signs in with by SASL PLAIN, name and secret a line, plus admin for a key that may administer the stream. |
+| `--routes` | path | Routes: Where a topic's records go besides their consumers: <topic> <target> a line, cache, db, server, mqtt, stream or a webhook, with <topic>.dlq for what cannot be delivered. |
+| `--acl` | path | Access rules: Who may do what: allow/deny <principal> <operation> <resource> [host] a line, in Kafka's words; without it whoever signs in may do everything. |
+| `--dir` | path | Directory: Where the logs are kept; <state>/stream/<name>/data unless given. |
+| `--keep` | duration | Keep: How long a topic that says nothing keeps its records, or forever; 7d unless given. |
+| `--partitions` | int | Partitions: Partitions of a topic made without saying how many. |
+| `--cluster` |  | A broker per shard: Each shard a broker on a port of its own after -p (the default above one shard). |
+| `--no-cluster` |  | One broker: Every shard answers as one broker on -p, passing on what another shard leads. |
+| `--notify-targets` | path | Event targets: Who is told of the stream's own events (a topic made, grown or deleted, the logs full): webhooks and other runtimes, one `name url` per line. |
+| `--nodes` | path | Cluster nodes: The cluster this stream is a node of: self, node <name> <client host:port> <node host:port> [rack=] [ca=], voters and key lines. |
+| `--principal-rules` | text | Certificate principals: How a client certificate's subject becomes its principal, as Kafka's ssl.principal.mapping.rules: RULE:pattern/replacement/[L/U] and DEFAULT; its common name unless given. |
+| `--dns` | text | DNS runtime: The dns runtime whose entrance's certificate the Kafka ports present under --tls when no --cert is given. |
+| `--replicas` | int | Replicas: Copies of a topic made without saying how many; 1 on a stream of one node. |
+| `--topics` | path | Declared topics: A file of topics, `topic <name> [setting=value …]` a line, made and changed to match at start and whenever it changes; a topic goes only with the word delete. |
+| `--auto-create` |  | Auto-create topics: Make a topic the first time a client names it. |
+| `--max-bytes` | size | Quota: The most bytes the logs hold before a produce is refused. |
+| `--storage` | text | Tier bucket: Where sealed segments of topics with remote.storage.enable=true go: a storage runtime and a bucket, or a URL and one. |
+| `--credentials` | path | Tier credentials: The file the tier bucket's requests are signed with: access_key and secret_key, or a storage's ACCESS:SECRET line. |
+| `--scrub` | duration | Scrub: How long a pass over every sealed segment takes, each batch's CRC checked, so a disk that rots is found before a reader is; a failure is said in the log and as stream.storage.corrupt. |
+| `--client-metrics` | text | Client metrics: The metrics runtime (with --receive) Kafka clients' own metrics go to, as kafka-client-metrics.sh subscriptions ask for them (KIP-714). |
+| `--amqp` | int | AMQP port: AMQP 0-9-1 on this port: a queue is the topic amqp.<vhost>.<queue> and its share group, read by Kafka clients too. |
+| `--nats` | int | NATS port: NATS and JetStream on this port: a JetStream stream is the topic nats.<stream>, read by Kafka clients too. |
+| `--replicate` | text | Mirror sources: Kafka-compatible clusters topics with mirror=<source>:<topic> copy from, with the same offsets: name=host:port, comma-separated. |
+| `--replicate-key` | path | Mirror credentials: A line a source: <name> mechanism=PLAIN/SCRAM-SHA-256/SCRAM-SHA-512 user= password= [tls=true] [ca=]. |
+| `--cache` | size | Tier cache: Disk for pieces read back from the tier bucket; the least recently read go first. |
+| `--max-packet` | size | Max request: The largest request a client may send; 100M unless given. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: When an answered produce is on the disk: always before the answer, every --fsync-interval, or never. |
+| `--fsync-interval` | duration | Sync every: How often --fsync interval syncs to disk. |
+
+**Stream**
+
+| flag | value | what it does |
+|---|---|---|
+| `--group-delay` | duration | Group delay: How long a new consumer group waits for more members before its first assignment; 3s unless given. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-stream-flags.txt
