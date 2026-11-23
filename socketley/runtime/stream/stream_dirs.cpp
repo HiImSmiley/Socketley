@@ -403,7 +403,10 @@ bool stream_run::update_features(const std::shared_ptr<kconn>& c, int16_t v, int
         respond(c, 57, v, corr, resp);
         return true;
     }
-    bool changed = false;
+    // What the request sets, applied once every update is judged: from v2 on the response has no results of its own
+    // (only the top-level error), so there a request with any refusal sets nothing and says the refusal at the top, as
+    // Kafka's controller does; before v2 each update stands alone.
+    std::vector<std::pair<std::string, int16_t>> sets;
     for (const auto& f : q.feature_updates)
     {
         auto& fr = resp.results.emplace_back();
@@ -439,12 +442,21 @@ bool stream_run::update_features(const std::shared_ptr<kconn>& c, int16_t v, int
             fr.error_message_null = false;
         }
         else if (!q.validate_only)
-        {
-            m_topics.set_broker("feature." + std::string(f.feature), std::to_string(f.max_version_level));
-            changed = true;
-        }
+            sets.emplace_back(std::string(f.feature), f.max_version_level);
     }
-    if (changed)
+    if (v >= 2)
+        for (const auto& fr : resp.results)
+            if (fr.error_code != err::none)
+            {
+                resp.error_code = fr.error_code;
+                resp.error_message = fr.error_message;
+                resp.error_message_null = false;
+                sets.clear();
+                break;
+            }
+    for (const auto& [name, level] : sets)
+        m_topics.set_broker("feature." + name, std::to_string(level));
+    if (!sets.empty())
         topics_saved();
     respond(c, 57, v, corr, resp);
     return true;
