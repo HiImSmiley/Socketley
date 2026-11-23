@@ -367,7 +367,8 @@ inline constexpr uint32_t fsctl_validate_negotiate_info = 0x00140204, fsctl_pipe
                           fsctl_set_zero_data = 0x000980C8, fsctl_query_allocated_ranges = 0x000940CF,
                           fsctl_get_compression = 0x0009003C, fsctl_set_compression = 0x0009C040,
                           fsctl_file_level_trim = 0x00098208, fsctl_offload_read = 0x00094264,
-                          fsctl_offload_write = 0x00098268;
+                          fsctl_offload_write = 0x00098268, fsctl_duplicate_extents = 0x00098344,
+                          fsctl_duplicate_extents_ex = 0x000983E8;
 struct ioctl_req
 {
     uint32_t ctl_code{0};

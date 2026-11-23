@@ -5287,6 +5287,11 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
         do_copychunk(o, q, std::move(r));
         return;
     }
+    if (q.ctl_code == fsctl_duplicate_extents || q.ctl_code == fsctl_duplicate_extents_ex)
+    {
+        do_duplicate_extents(o, q, std::move(r));
+        return;
+    }
     if (do_file_control(o, q, r))
         return;
     // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no offloaded copy (ODX: a token's read and write),
@@ -5662,6 +5667,99 @@ void connection::zero_range(uint64_t vid, uint64_t off, uint64_t end, std::funct
 // MS-SMB2 3.3.5.15.6: a copy within the server, chunk by chunk, from the open a resume key names into this one, through
 // the file layer as a READ and a WRITE of them would go -- nothing crosses the wire but the request and its answer.
 // Past the bounds below the client is told them, in the answer of an INVALID_PARAMETER, and asks again within them.
+void connection::do_duplicate_extents(open* o, const ioctl_req& q, reply r)
+{
+    // _EX: StructureSize (4) first, then the same fields, then Flags.
+    const size_t at = q.ctl_code == fsctl_duplicate_extents_ex ? 8 : 0;
+    if (!o || o->pipe || o->directory || q.input.size() < at + 40)
+    {
+        r(o ? status::invalid_parameter : status::file_closed, {});
+        return;
+    }
+    if (!o->writable)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    // The source by its handle, an open of this connection.
+    const uint64_t src_vid = le64(q.input, at + 8);
+    open* src = open_of(src_vid);
+    if (!src || src->pipe || src->directory)
+    {
+        r(status::invalid_handle, {});
+        return;
+    }
+    if (src->resume_key.empty())
+    {
+        src->resume_key.resize(8);
+        for (int i = 0; i < 8; ++i)
+            src->resume_key[static_cast<size_t>(i)] = static_cast<char>(src->id.volatile_id >> (8 * i));
+        src->resume_key += random_bytes(16);
+    }
+    struct state
+    {
+        uint64_t from, to, left;
+        std::string key;
+        std::function<void()> next;
+    };
+    auto st = std::make_shared<state>(state{le64(q.input, at + 16), le64(q.input, at + 24), le64(q.input, at + 32),
+                                            src->resume_key, {}});
+    const uint64_t dst_vid = o->id.volatile_id;
+    const file_id dst_id = q.id;
+    const uint32_t ctl = q.ctl_code;
+    auto alive = m_alive;
+    st->next = [this, alive, weak = std::weak_ptr<state>(st), dst_vid, dst_id, ctl, r]()
+    {
+        auto s = weak.lock();
+        if (!*alive || !s)
+            return;
+        if (s->left == 0)
+        {
+            r(status::success, build_ioctl(ctl, dst_id, {}));
+            return;
+        }
+        // The next batch as SRV_COPYCHUNK_WRITE's chunks, a MiB each.
+        const uint64_t batch = std::min<uint64_t>(s->left, 16u << 20);
+        auto in = std::make_shared<std::string>(s->key);
+        uint32_t n = 0;
+        std::string chunks;
+        for (uint64_t done = 0; done < batch; ++n)
+        {
+            const uint32_t len = static_cast<uint32_t>(std::min<uint64_t>(batch - done, 1u << 20));
+            put64(chunks, s->from + done);
+            put64(chunks, s->to + done);
+            put32(chunks, len);
+            put32(chunks, 0);
+            done += len;
+        }
+        put32(*in, n);
+        put32(*in, 0);
+        *in += chunks;
+        ioctl_req cq;
+        cq.ctl_code = fsctl_srv_copychunk_write;
+        cq.id = dst_id;
+        cq.input = *in;
+        cq.max_output = 12;
+        open* dst = open_of(dst_vid);
+        do_copychunk(dst, cq, [this, alive, s, batch, in, r](uint32_t st2, answer_body body)
+        {
+            (void)body;
+            if (!*alive)
+                return;
+            if (st2 != status::success)
+            {
+                r(st2, {});
+                return;
+            }
+            s->from += batch;
+            s->to += batch;
+            s->left -= batch;
+            s->next();
+        });
+    };
+    st->next();
+}
+
 void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
 {
     constexpr uint32_t max_chunks = 256, max_chunk = 1u << 20, max_total = 16u << 20;

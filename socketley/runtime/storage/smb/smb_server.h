@@ -482,6 +482,9 @@ private:
     void do_set_info(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
     void do_copychunk(open* o, const ioctl_req& q, reply r);
+    // FSCTL_DUPLICATE_EXTENTS_TO_FILE(_EX): a range of another open's file into this one, made by the server as a
+    // COPYCHUNK's chunks are (a clone where the file system has one), 16 MiB at a time.
+    void do_duplicate_extents(open* o, const ioctl_req& q, reply r);
     // The file system controls of a file or folder (snapshots, sparse, zeroing, ranges, object ID, compression, trim);
     // false for a control it does not know.
     bool do_file_control(open* o, const ioctl_req& q, reply r);
