@@ -17,6 +17,7 @@
 #   * a workqueue stream keeping acked messages, a purge or delete that leaves them
 #   * a durable consumer starting over after a restart
 #   * JetStream records a Kafka client cannot read (key = subject), or a Kafka record no NATS consumer sees
+#   * a connection kept open after an -ERR that closes it (a wrong password, a PUB past max_payload, a stale client)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -303,6 +304,55 @@ sleep 1.5   # a consumer's place is saved each second when it changed
 
 # ─── a restart keeps the durable consumer's place ───
 "$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; up "$P" "$N"
+
+# ─── B.101: an -ERR that closes, closes ───
+# Raw NATS, so what the server does after the -ERR is seen: a wrong password, a PUB past max_payload (1 MiB), and a
+# client that answers no PING (one every 60 s, the third unanswered closes: about three minutes, so it runs in the
+# background beside the rest and is waited for at the end). Each is its -ERR line and then EOF.
+timeout 260 python3 -u - "$N" > "$T/closing.out" 2>&1 <<'PY' &
+import asyncio, sys, time
+N = int(sys.argv[1])
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:400]), flush=True)
+async def session(user, pw):
+    r, w = await asyncio.open_connection("127.0.0.1", N)
+    info = await asyncio.wait_for(r.readline(), 5)
+    w.write(b'CONNECT {"verbose":false,"pedantic":false,"user":"%s","pass":"%s"}\r\nPING\r\n' % (user.encode(), pw.encode()))
+    await w.drain()
+    return r, w, info
+async def until_eof(r, secs):
+    """Every line until EOF (or the time is up: then the last element is None)."""
+    lines, end = [], time.time() + secs
+    while True:
+        try:
+            line = await asyncio.wait_for(r.readline(), max(0.1, end - time.time()))
+        except asyncio.TimeoutError:
+            return lines + [None]
+        if not line:
+            return lines
+        lines.append(line.decode().strip())
+async def stale():
+    r, w, _ = await session("app", "app-pencil-long")
+    first = await asyncio.wait_for(r.readline(), 5)   # the PONG to our PING: signed in
+    lines = await until_eof(r, 230)
+    check("a client that answers no PING is told Stale Connection and let go (%d PINGs before)" % lines.count("PING"),
+          first.strip() == b"PONG" and lines[-1:] == ["-ERR 'Stale Connection'"] and 1 <= lines.count("PING") <= 3, (first, lines))
+async def quick():
+    r, w, _ = await session("app", "not-the-password")
+    lines = await until_eof(r, 15)
+    check("a wrong password is -ERR 'Authorization Violation' and then EOF", lines == ["-ERR 'Authorization Violation'"], lines)
+    r, w, _ = await session("app", "app-pencil-long")
+    pong = await asyncio.wait_for(r.readline(), 5)
+    w.write(b"PUB big %d\r\n" % (2 << 20) + b"x" * 1024); await w.drain()
+    lines = await until_eof(r, 15)
+    check("a PUB past max_payload is -ERR 'Maximum Payload Violation' and then EOF",
+          pong.strip() == b"PONG" and lines == ["-ERR 'Maximum Payload Violation'"], (pong, lines))
+async def main():
+    await asyncio.gather(stale(), quick())
+asyncio.run(main())
+print("end")
+PY
+closing=$!
 tally_to_end < <(timeout 60 python3 -u - "$N" "$(command -v kcat >/dev/null 2>&1 && echo 1 || echo 0)" 2>&1 <<'PY'
 import asyncio, sys
 import nats
@@ -331,6 +381,9 @@ asyncio.run(main())
 print("end")
 PY
 )
+
+wait "$closing"
+tally_to_end < "$T/closing.out"
 
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="
