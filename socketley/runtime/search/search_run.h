@@ -431,7 +431,8 @@ private:
     uint64_t m_replicated{0}, m_replica_resets{0};
     void start_replica();
     void stop_replica();
-    void replica_main(std::string url, std::string key_path);
+    // `secret` the key itself where it is not read from `key_path` (a cluster node copying its leader).
+    void replica_main(std::string url, std::string key_path, std::string secret = {});
     void take_replicated();
     void save_replica_seq();
     bool replica() const;
@@ -463,6 +464,19 @@ private:
         __kernel_timespec tick_ts{};
         bool tick_armed{false};
         uint64_t sent{0}, dropped{0}, received{0}, lost{0};
+        // Compaction: where the last snapshot stands.
+        socketley::raft::index_t snap_index{0};
+        uint64_t snapshots{0};
+        // A snapshot being installed: the indexes copied from the leader, the entries after it held until the copy
+        // is in and its tasks have run.
+        bool restoring{false}, restore_idle_wait{false};
+        uint64_t restore_uid{0};
+        std::vector<socketley::raft::entry> held_back;
+        uint64_t restores{0};
+        // The nodes file as last read, and what it asks the membership to be.
+        int64_t nodes_mtime{0};
+        std::vector<socketley::raft::node_id> wanted;
+        uint32_t ticks{0};
     };
     std::unique_ptr<cluster_state> m_cluster;
     uint32_t m_cluster_wal_token{0};
@@ -479,6 +493,14 @@ private:
     response cluster_receive(const request& r);
     void cluster_tick();
     bool cluster_propose(task& t);
+    bool m_cluster_local{false};
+    std::string keys_json() const;   // tasks enqueued for this node alone (a snapshot's copy), not proposed
+    void cluster_apply_entry(const socketley::raft::entry& e);
+    void cluster_restore(const socketley::raft::snapshot& snap);
+    void cluster_restored();
+    void cluster_compact();
+    void cluster_membership();
+    void cluster_keys_changed();
 
     // ---- the archive (search_tiers.cpp): each index's files copied to --archive once it is quiet; with --keep an old
     // day index is kept there alone and read back when a request names it; --scrub reads every segment file back ----

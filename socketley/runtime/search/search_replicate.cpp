@@ -231,8 +231,8 @@ std::optional<search_run::response> search_run::replica_refusal(const request& r
         return std::nullopt;
     const auto& p = r.parts;
     const std::string last = p.empty() ? std::string() : p.back();
-    // Each replica keeps its own keys.
-    if (!p.empty() && p[0] == "keys")
+    // Each replica keeps its own keys; a cluster's are the leader's.
+    if (replica() && !p.empty() && p[0] == "keys")
         return std::nullopt;
     if (m == "POST")
     {
@@ -315,11 +315,11 @@ void search_run::stop_replica()
     m_replica_inbox.clear();
 }
 
-void search_run::replica_main(std::string base, std::string key_path)
+void search_run::replica_main(std::string base, std::string key_path, std::string secret)
 {
-    std::string secret;
-    if (std::string text; read_whole_file(key_path, text))
-        secret = trim_line(text);
+    if (secret.empty())
+        if (std::string text; read_whole_file(key_path, text))
+            secret = trim_line(text);
     ::https_client::client cl;
     std::string err;
     if (secret.empty() || !cl.init(err))
@@ -415,8 +415,28 @@ void search_run::take_replicated()
         return;
     const json::json_policy policy{64, true, false, false};
     bool moved = false;
+    // A cluster node installing a snapshot: the copy's tasks are its own, never proposed, and the copy ends at
+    // `synced`, the log bringing what follows.
+    const bool restoring = m_cluster && m_cluster->restoring;
+    struct local_scope
+    {
+        bool& flag;
+        bool was;
+        ~local_scope() { flag = was; }
+    } scope{m_cluster_local, m_cluster_local};
+    if (restoring)
+        m_cluster_local = true;
     for (auto& e : evs)
     {
+        if (restoring && e.name == "synced")
+        {
+            m_cluster->restore_uid = e.id;
+            m_replica_stop = true;
+            cluster_restored();
+            break;
+        }
+        if (restoring && e.name == "task")
+            continue;
         jvalue v;
         if (e.name == "hello")
         {

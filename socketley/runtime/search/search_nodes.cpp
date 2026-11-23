@@ -6,6 +6,8 @@
 // cluster's: `self <name>`, `node <name> <url>` a node, `key <secret>`.
 #include "search_run.h"
 
+#include <sys/stat.h>
+
 #include <charconv>
 
 #include "../../shared/cluster/raft_codec.h"
@@ -16,6 +18,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/settings.h"
 #include "search_instance.h"
 #include "search_json.h"
 
@@ -60,20 +63,20 @@ std::vector<std::string_view> words(std::string_view line)
     return out;
 }
 
-}   // namespace
-
-bool search_run::setup_cluster(std::string& why)
+struct nodes_file
 {
-    const std::string file(m_owner.get_nodes_file());
-    if (file.empty())
-        return true;
-    if (m_nshards > 1 || replica())
-        return why = "--nodes is not served beside --shards or --replicate", false;
-    std::string text;
-    if (!read_whole_file(file, text))
-        return why = "--nodes " + file + " cannot be read", false;
-    auto c = std::make_unique<cluster_state>();
+    std::string self, key;
     std::map<std::string, std::string> nodes;
+    bool join{false};
+};
+
+// The nodes file: `self <name>`, `node <name> <url>` a node, `key <secret>`, and `join` on a node that joins a cluster
+// that runs (it starts with no vote until the leader adds it).
+bool parse_nodes(const std::string& path, nodes_file& out, std::string& why)
+{
+    std::string text;
+    if (!socketley::read_file(path, text))
+        return why = "--nodes " + path + " cannot be read", false;
     for (size_t at = 0; at < text.size();)
     {
         const size_t nl = std::min(text.find('\n', at), text.size());
@@ -85,20 +88,55 @@ bool search_run::setup_cluster(std::string& why)
         if (w.empty())
             continue;
         if (w[0] == "self" && w.size() == 2)
-            c->self = std::string(w[1]);
+            out.self = std::string(w[1]);
         else if (w[0] == "node" && w.size() >= 3)
-            nodes[std::string(w[1])] = std::string(w[2]);
+            out.nodes[std::string(w[1])] = std::string(w[2]);
         else if (w[0] == "key" && w.size() >= 2)
-            c->key = std::string(w.back());
+            out.key = std::string(w.back());
+        else if (w[0] == "join" && w.size() == 1)
+            out.join = true;
         else
-            return why = "--nodes " + file + ": `" + std::string(line) + "` is not `self <name>`, `node <name> <url>` or "
-                                                                       "`key <secret>`",
+            return why = "--nodes " + path + ": `" + std::string(line) + "` is not `self <name>`, `node <name> <url>`, "
+                                                                       "`key <secret>` or `join`",
                    false;
     }
-    if (c->self.empty() || !nodes.count(c->self) || c->key.size() < 16 || nodes.size() < 2)
-        return why = "--nodes " + file + " must name this node (self), it and the others (node, two or more) and a key "
+    if (out.self.empty() || !out.nodes.count(out.self) || out.key.size() < 16 || out.nodes.size() < 2)
+        return why = "--nodes " + path + " must name this node (self), it and the others (node, two or more) and a key "
                                          "of 16 characters or more",
                false;
+    return true;
+}
+
+int64_t mtime_of(const std::string& path)
+{
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1'000'000'000LL + st.st_mtim.tv_nsec : 0;
+}
+
+// Entries between two snapshots (SOCKETLEY_SEARCH_RAFT_COMPACT, 10000 unless set).
+socketley::raft::index_t compact_every()
+{
+    static const auto n = socketley::settings::number<int64_t>("SOCKETLEY_SEARCH_RAFT_COMPACT").value_or(10000);
+    return static_cast<socketley::raft::index_t>(std::max<int64_t>(n, 2));
+}
+
+}   // namespace
+
+bool search_run::setup_cluster(std::string& why)
+{
+    const std::string file(m_owner.get_nodes_file());
+    if (file.empty())
+        return true;
+    if (m_nshards > 1 || replica())
+        return why = "--nodes is not served beside --shards or --replicate", false;
+    nodes_file nf;
+    if (!parse_nodes(file, nf, why))
+        return false;
+    auto c = std::make_unique<cluster_state>();
+    c->self = nf.self;
+    c->key = nf.key;
+    const auto& nodes = nf.nodes;
+    c->nodes_mtime = mtime_of(file);
     c->id = id_of(c->self);
     std::vector<raft::node_id> voters;
     for (const auto& [name, url] : nodes)
@@ -118,7 +156,9 @@ bool search_run::setup_cluster(std::string& why)
         c->peers.push_back(std::move(p));
     }
     std::sort(voters.begin(), voters.end());
-    // The Raft log beside the indexes, made the first time with every node a voter.
+    c->wanted = voters;
+    // The Raft log beside the indexes, made the first time with every node a voter, or none where this node joins a
+    // cluster that runs and waits for its leader to add it.
     const std::string dir = m_dir + "/raft";
     ::mkdir(dir.c_str(), 0700);
     st::recovery rec;
@@ -127,7 +167,8 @@ bool search_run::setup_cluster(std::string& why)
     if (rec.segment.empty())
     {
         raft::persisted fresh;
-        fresh.snap.voters = voters;
+        if (!nf.join)
+            fresh.snap.voters = voters;
         if (!st::initialize(dir, fresh, why) || !st::recover(dir, rec, why))
             return false;
     }
@@ -198,6 +239,14 @@ void search_run::cluster_tick()
         return;
     m_cluster->node->tick();
     cluster_pump();
+    // Every five seconds: the nodes file read again, the log compacted, a finished copy's held entries run.
+    if (++m_cluster->ticks % 50 == 0)
+    {
+        cluster_membership();
+        cluster_compact();
+    }
+    if (m_cluster->restore_idle_wait)
+        cluster_restored();
     for (auto& p : m_cluster->peers)
         if (p.peer && !p.out.empty())
             p.peer->tick(std::chrono::steady_clock::now());
@@ -343,77 +392,21 @@ bool search_run::cluster_propose(task& t)
 void search_run::cluster_apply(const raft::ready& r)
 {
     cluster_state& c = *m_cluster;
+    if (r.restore)
+        cluster_restore(*r.restore);
     bool moved = false;
-    const json::json_policy policy{64, true, false, false};
     for (const raft::entry& e : r.committed)
     {
         if (e.index <= c.applied)
             continue;
-        c.applied = e.index;
+        // While a snapshot's copy comes in, what follows it waits.
+        if (c.restoring)
+        {
+            c.held_back.push_back(e);
+            continue;
+        }
+        cluster_apply_entry(e);
         moved = true;
-        if (e.type != raft::entry_type::normal || e.data.empty())
-            continue;
-        jvalue v;
-        if (!json::json_reader(e.data, policy).document(v))
-            continue;
-        const auto text = [&](const char* k) {
-            const jvalue* x = value_at(v, k);
-            return x && x->k == jvalue::kind::string ? std::optional<std::string>(x->s) : std::nullopt;
-        };
-        uint64_t uid = 0;
-        if (const jvalue* u = value_at(v, "uid"))
-            std::from_chars(u->s.data(), u->s.data() + u->s.size(), uid);
-        c.applied_uid = std::max(c.applied_uid, uid);
-        // What this node proposed at or before this entry and was not committed is lost: its leadership ended first.
-        for (auto it = c.held.begin(); it != c.held.end() && it->first <= e.index;)
-        {
-            const auto t = m_task_by_uid.find(it->second);
-            if (t != m_task_by_uid.end() && t->second->held && !(it->first == e.index && it->second == uid))
-            {
-                t->second->held = false;
-                ++c.lost;
-                finish(*t->second, {}, api_fail("internal", "The cluster's leader changed before the write was "
-                                                            "committed; send it again.").json());
-            }
-            it = c.held.erase(it);
-        }
-        const auto have = m_task_by_uid.find(uid);
-        if (have != m_task_by_uid.end() && have->second->raft_index == e.index)
-        {
-            // This node's own proposal, now on a majority: it runs.
-            have->second->held = false;
-            continue;
-        }
-        // Another node's task, or one this node holds under another entry: the log's is the task under that uid.
-        task t;
-        t.uid = uid;
-        t.type = text("type").value_or("");
-        t.index_uid = text("indexUid").value_or("");
-        t.primary_key = text("primaryKey");
-        t.body = text("body").value_or("");
-        if (const jvalue* n = value_at(v, "received"))
-            std::from_chars(n->s.data(), n->s.data() + n->s.size(), t.received);
-        if (const jvalue* d = value_at(v, "details"); d && d->k == jvalue::kind::object)
-            write_json(t.details, *d);
-        t.raft_index = e.index;
-        t.enqueued_ns = now_ns();
-        if (have != m_task_by_uid.end())
-        {
-            *have->second = std::move(t);
-            persist_task(*have->second);
-        }
-        else
-        {
-            auto owned = std::make_unique<task>(std::move(t));
-            task& ref = *owned;
-            // Kept ascending by uid, as the list is everywhere.
-            auto at = std::upper_bound(m_tasks.begin(), m_tasks.end(), ref.uid,
-                                       [](uint64_t u, const std::unique_ptr<task>& x) { return u < x->uid; });
-            m_task_by_uid[ref.uid] = &ref;
-            m_tasks.insert(at, std::move(owned));
-            persist_task(ref);
-        }
-        m_next_task = std::max(m_next_task, uid + 1);
     }
     if (!moved)
         return;
@@ -422,6 +415,246 @@ void search_run::cluster_apply(const raft::ready& r)
     const std::string text = std::to_string(c.applied) + " " + std::to_string(c.applied_uid) + "\n";
     m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
     schedule();
+}
+
+void search_run::cluster_apply_entry(const raft::entry& e)
+{
+    cluster_state& c = *m_cluster;
+    const json::json_policy policy{64, true, false, false};
+    c.applied = std::max(c.applied, e.index);
+    if (e.type != raft::entry_type::normal || e.data.empty())
+        return;
+    jvalue v;
+    if (!json::json_reader(e.data, policy).document(v))
+        return;
+    // The API keys, as the leader holds them after a change.
+    if (const jvalue* keys = value_at(v, "keys"); keys && keys->k == jvalue::kind::string)
+    {
+        const std::string path = m_dir + "/keys.json";
+        replace_file(path, keys->s, durability::data_and_dir);
+        load_api_keys();
+        return;
+    }
+    const auto text = [&](const char* k) {
+        const jvalue* x = value_at(v, k);
+        return x && x->k == jvalue::kind::string ? std::optional<std::string>(x->s) : std::nullopt;
+    };
+    uint64_t uid = 0;
+    if (const jvalue* u = value_at(v, "uid"))
+        std::from_chars(u->s.data(), u->s.data() + u->s.size(), uid);
+    // A task a snapshot's copy already holds is not run again.
+    const auto have = m_task_by_uid.find(uid);
+    if (uid <= c.applied_uid && !(have != m_task_by_uid.end() && have->second->raft_index == e.index))
+        return;
+    c.applied_uid = std::max(c.applied_uid, uid);
+    // What this node proposed at or before this entry and was not committed is lost: its leadership ended first.
+    for (auto it = c.held.begin(); it != c.held.end() && it->first <= e.index;)
+    {
+        const auto t = m_task_by_uid.find(it->second);
+        if (t != m_task_by_uid.end() && t->second->held && !(it->first == e.index && it->second == uid))
+        {
+            t->second->held = false;
+            ++c.lost;
+            finish(*t->second, {}, api_fail("internal", "The cluster's leader changed before the write was "
+                                                        "committed; send it again.").json());
+        }
+        it = c.held.erase(it);
+    }
+    if (have != m_task_by_uid.end() && have->second->raft_index == e.index)
+    {
+        // This node's own proposal, now on a majority: it runs.
+        have->second->held = false;
+        return;
+    }
+    // Another node's task, or one this node holds under another entry: the log's is the task under that uid.
+    task t;
+    t.uid = uid;
+    t.type = text("type").value_or("");
+    t.index_uid = text("indexUid").value_or("");
+    t.primary_key = text("primaryKey");
+    t.body = text("body").value_or("");
+    if (const jvalue* n = value_at(v, "received"))
+        std::from_chars(n->s.data(), n->s.data() + n->s.size(), t.received);
+    if (const jvalue* d = value_at(v, "details"); d && d->k == jvalue::kind::object)
+        write_json(t.details, *d);
+    t.raft_index = e.index;
+    t.enqueued_ns = now_ns();
+    if (have != m_task_by_uid.end())
+    {
+        *have->second = std::move(t);
+        persist_task(*have->second);
+    }
+    else
+    {
+        auto owned = std::make_unique<task>(std::move(t));
+        task& ref = *owned;
+        // Kept ascending by uid, as the list is everywhere.
+        auto at = std::upper_bound(m_tasks.begin(), m_tasks.end(), ref.uid,
+                                   [](uint64_t u, const std::unique_ptr<task>& x) { return u < x->uid; });
+        m_task_by_uid[ref.uid] = &ref;
+        m_tasks.insert(at, std::move(owned));
+        persist_task(ref);
+    }
+    m_next_task = std::max(m_next_task, uid + 1);
+}
+
+void search_run::cluster_compact()
+{
+    // The log kept short: a snapshot every so many entries names the last task in it and the keys; a node that needs
+    // what came before copies the indexes from its leader.
+    cluster_state& c = *m_cluster;
+    if (c.restoring || c.applied < c.snap_index + compact_every())
+        return;
+    std::string data = "{\"uid\":" + std::to_string(c.applied_uid) + ",\"keys\":" + jstr(keys_json()) + "}";
+    if (c.node->compact(c.applied, std::move(data)))
+    {
+        c.snap_index = c.applied;
+        ++c.snapshots;
+        cluster_pump();
+    }
+}
+
+void search_run::cluster_restore(const raft::snapshot& snap)
+{
+    // A snapshot from the leader: its keys taken, then every index copied from the leader over /~replicate, the
+    // entries after it held until the copy has run.
+    cluster_state& c = *m_cluster;
+    jvalue v;
+    if (json::json_reader(snap.data, json::json_policy{16, true, false, false}).document(v))
+        if (const jvalue* keys = value_at(v, "keys"); keys && keys->k == jvalue::kind::string)
+        {
+            replace_file(m_dir + "/keys.json", keys->s, durability::data_and_dir);
+            load_api_keys();
+        }
+    c.applied = std::max(c.applied, snap.index);
+    c.snap_index = snap.index;
+    const std::string leader = cluster_leader_url();
+    if (leader.empty() || c.restoring)
+        return;
+    c.restoring = true;
+    ++c.restores;
+    LOG_INFO(("search " + std::string(m_owner.get_name()) + ": installing a snapshot at " + std::to_string(snap.index) +
+              ", the indexes copied from " + leader).c_str());
+    stop_replica();
+    {
+        std::lock_guard lk(m_replica_mu);
+        m_replica_source.clear();
+    }
+    m_replica_seq = 0;
+    m_replica_stop = false;
+    m_replica = std::thread([this, leader, key = c.key] { replica_main(leader, {}, key); });
+}
+
+void search_run::cluster_restored()
+{
+    cluster_state& c = *m_cluster;
+    if (!c.restoring)
+        return;
+    // Once the copy's own tasks have run, the entries held run after it.
+    for (const auto& t : m_tasks)
+        if (t->status == "enqueued" || t->status == "processing")
+        {
+            c.restore_idle_wait = true;
+            return;
+        }
+    c.restore_idle_wait = false;
+    c.restoring = false;
+    c.applied_uid = std::max(c.applied_uid, c.restore_uid);
+    std::vector<raft::entry> held = std::move(c.held_back);
+    c.held_back.clear();
+    for (const raft::entry& e : held)
+        cluster_apply_entry(e);
+    LOG_INFO(("search " + std::string(m_owner.get_name()) + ": the snapshot is in; " + std::to_string(held.size()) +
+              " entries after it run").c_str());
+    schedule();
+}
+
+void search_run::cluster_membership()
+{
+    // The nodes file read again when it changed: its nodes the ones this node speaks with, and on the leader the
+    // members made what it names, one node added or removed at a time.
+    cluster_state& c = *m_cluster;
+    const std::string file(m_owner.get_nodes_file());
+    if (const int64_t mt = mtime_of(file); mt != c.nodes_mtime)
+    {
+        nodes_file nf;
+        std::string why;
+        if (!parse_nodes(file, nf, why) || nf.self != c.self)
+            LOG_WARN(("search " + std::string(m_owner.get_name()) + ": " + (why.empty() ? "--nodes names another self" : why) +
+                      "; the nodes read before are kept").c_str());
+        else
+        {
+            c.nodes_mtime = mt;
+            c.key = nf.key;
+            c.wanted.clear();
+            std::vector<cluster_peer> kept;
+            for (const auto& [name, url] : nf.nodes)
+            {
+                c.wanted.push_back(id_of(name));
+                if (name == c.self)
+                    continue;
+                auto old = std::find_if(c.peers.begin(), c.peers.end(), [&](const cluster_peer& p) { return p.name == name; });
+                if (old != c.peers.end() && old->url == url)
+                {
+                    kept.push_back(std::move(*old));
+                    continue;
+                }
+                cluster_peer p;
+                p.name = name;
+                p.url = url;
+                p.id = id_of(name);
+                socketley::http_target t;
+                std::string w2;
+                if (!socketley::parse_http_url(url, t, w2))
+                    continue;
+                p.peer = std::make_unique<socketley::http_peer>(m_loop, m_io, m_lane, t, std::string{},
+                                                                "search " + std::string(m_owner.get_name()) + ": node " + name);
+                kept.push_back(std::move(p));
+            }
+            for (auto& p : c.peers)
+                if (p.peer && std::none_of(kept.begin(), kept.end(), [&](const cluster_peer& k) { return k.name == p.name; }))
+                    p.peer->stop();
+            c.peers = std::move(kept);
+            std::sort(c.wanted.begin(), c.wanted.end());
+        }
+    }
+    if (c.node->current_role() != raft::role::leader)
+        return;
+    std::vector<raft::node_id> now = c.node->voters();
+    for (const raft::node_id id : c.node->learners())
+        now.push_back(id);
+    for (const raft::node_id id : c.wanted)
+        if (std::find(now.begin(), now.end(), id) == now.end())
+        {
+            c.node->propose_add(id);
+            cluster_pump();
+            return;
+        }
+    for (const raft::node_id id : now)
+        if (std::find(c.wanted.begin(), c.wanted.end(), id) == c.wanted.end())
+        {
+            if (id == c.id)
+            {
+                // The leader itself is to go: another leads first, which then removes it.
+                for (const raft::node_id other : c.node->voters())
+                    if (other != c.id && c.node->transfer_leadership(other))
+                        break;
+            }
+            else
+                c.node->propose_remove(id);
+            cluster_pump();
+            return;
+        }
+}
+
+void search_run::cluster_keys_changed()
+{
+    // The leader's keys as a log entry, which every node writes to its keys.json.
+    if (!m_cluster || cluster_follower() || m_cluster_local)
+        return;
+    std::string d = "{\"keys\":" + jstr(keys_json()) + "}";
+    m_cluster->node->propose(std::move(d));
+    cluster_pump();
 }
 
 }   // namespace socketley::search

@@ -851,6 +851,10 @@ std::string search_run::stats() const
         line("cluster_messages_received", "", m_cluster->received);
         line("cluster_messages_dropped", "", m_cluster->dropped);
         line("cluster_writes_lost", "", m_cluster->lost);
+        line("cluster_members", "", n.voters().size());
+        line("cluster_snapshots", "", m_cluster->snapshots);
+        line("cluster_restores", "", m_cluster->restores);
+        line("cluster_restoring", "", m_cluster->restoring ? 1 : 0);
     }
     if (m_bucket)
     {
@@ -1001,6 +1005,16 @@ std::string search_run::key_of(const api_key& k) const
 
 void search_run::save_keys()
 {
+    const std::string out = keys_json();
+    const std::string path = m_dir + "/keys.json";
+    m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+    // In a cluster the leader's change goes to every node through the log.
+    if (m_cluster)
+        cluster_keys_changed();
+}
+
+std::string search_run::keys_json() const
+{
     std::string out = "[";
     for (size_t i = 0; i < m_api_keys.size(); ++i)
     {
@@ -1019,8 +1033,7 @@ void search_run::save_keys()
                std::to_string(k.updated_ns) + "\"}";
     }
     out += "]";
-    const std::string path = m_dir + "/keys.json";
-    m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+    return out;
 }
 
 void search_run::save_meta()
@@ -1586,7 +1599,13 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         {
             who w;
             response no;
-            if (auto e = authenticate_key(r, "*", w); e || w.search_only || w.tenant || w.idp || w.anyone)
+            // Another node of the cluster copying the indexes to install a snapshot asks with the nodes' key.
+            std::string_view token = r.authorization;
+            if (token.rfind("Bearer ", 0) == 0)
+                token.remove_prefix(7);
+            const bool node = m_cluster && !token.empty() && socketley::crypto::secure_equal(m_cluster->key, token);
+            if (auto e = node ? std::nullopt : authenticate_key(r, "*", w);
+                !node && (e || w.search_only || w.tenant || w.idp || w.anyone))
             {
                 no.status = e ? e->status : 403;
                 no.body = (e ? *e : api_fail("invalid_api_key", "The provided API key is invalid.")).json();

@@ -402,7 +402,7 @@ search_run::response search_run::enqueue(task t, int status)
     m_tasks.push_back(std::move(owned));
     persist_task(ref);
     // In a cluster the leader's task waits for a majority to hold it; a node that does not lead takes no write.
-    if (m_cluster && !cluster_propose(ref))
+    if (m_cluster && !m_cluster_local && !cluster_propose(ref))
         finish(ref, {}, api_fail("internal", "This node does not lead the cluster; write to " +
                                                  (cluster_leader_url().empty() ? std::string("its leader") : cluster_leader_url()) + ".")
                             .json());
