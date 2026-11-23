@@ -108,6 +108,7 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
             std::string buf, out;
             block_delta::signer sig;
             std::string etag;
+            uint32_t strong{16};
         };
         uint32_t seed = 0;
         if (RAND_bytes(reinterpret_cast<unsigned char*>(&seed), sizeof seed) != 1 || seed == 0)
@@ -118,8 +119,9 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
         p->data_off = o.data_off;
         p->size = o.meta.size;
         p->etag = o.meta.etag();
-        p->out = delta::signature_head(p->size, l, seed);
-        p->out.reserve(p->out.size() + l.count * 20);
+        p->strong = static_cast<uint32_t>(block_delta::strong_length(p->size, l.block));
+        p->out = delta::signature_head(p->size, l, seed, p->strong);
+        p->out.reserve(p->out.size() + l.count * (4 + p->strong));
         p->buf.resize(piece);
         std::weak_ptr<bool> alive = m_store.alive_token();
         auto step = std::make_shared<std::function<void()>>();
@@ -137,7 +139,7 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
             }
             if (p->off >= p->size)
             {
-                p->sig.finish([p](const block_delta::block_sum& s) { delta::append_sum(p->out, s); });
+                p->sig.finish([p](const block_delta::block_sum& s) { delta::append_sum(p->out, s, p->strong); });
                 m_loop.close_fd(p->fd);
                 response resp;
                 resp.status = 200;
@@ -159,7 +161,7 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
                         return;
                     }
                     p->sig.add(std::string_view(p->buf.data(), static_cast<size_t>(r)),
-                               [p](const block_delta::block_sum& s) { delta::append_sum(p->out, s); });
+                               [p](const block_delta::block_sum& s) { delta::append_sum(p->out, s, p->strong); });
                     p->off += static_cast<uint64_t>(r);
                     (*step)();
                 }))

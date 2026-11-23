@@ -55,11 +55,10 @@ struct reader
 };
 
 constexpr std::string_view sig_magic = "SKDS", tok_magic = "SKDT";
-constexpr size_t strong_len = 16;
 
 }   // namespace
 
-std::string signature_head(uint64_t size, const block_delta::layout& l, uint32_t seed)
+std::string signature_head(uint64_t size, const block_delta::layout& l, uint32_t seed, uint32_t strong)
 {
     std::string o(sig_magic);
     put_u32(o, 1);
@@ -67,23 +66,24 @@ std::string signature_head(uint64_t size, const block_delta::layout& l, uint32_t
     put_u32(o, l.block);
     put_u32(o, l.remainder);
     put_u32(o, seed);
+    put_u32(o, strong);
     put_u64(o, l.count);
     return o;
 }
 
-void append_sum(std::string& out, const block_delta::block_sum& s)
+void append_sum(std::string& out, const block_delta::block_sum& s, uint32_t strong)
 {
     put_u32(out, s.weak);
-    std::string strong = s.strong;
-    strong.resize(strong_len, '\0');
-    out += strong;
+    std::string bytes = s.strong;
+    bytes.resize(strong, '\0');
+    out += bytes;
 }
 
 std::string encode_signature(const signature& s)
 {
-    std::string o = signature_head(s.size, s.layout, s.seed);
+    std::string o = signature_head(s.size, s.layout, s.seed, s.strong);
     for (const auto& b : s.sums)
-        append_sum(o, b);
+        append_sum(o, b, s.strong);
     return o;
 }
 
@@ -93,13 +93,14 @@ bool decode_signature(std::string_view in, signature& out)
     std::string_view magic;
     uint32_t version = 0;
     if (!r.raw(4, magic) || magic != sig_magic || !r.u32(version) || version != 1 || !r.u64(out.size) ||
-        !r.u32(out.layout.block) || !r.u32(out.layout.remainder) || !r.u32(out.seed) || !r.u64(out.layout.count))
+        !r.u32(out.layout.block) || !r.u32(out.layout.remainder) || !r.u32(out.seed) || !r.u32(out.strong) ||
+        out.strong < 2 || out.strong > 16 || !r.u64(out.layout.count))
         return false;
     // The layout must be the one its size has, so a block's place can be trusted.
     const block_delta::layout want = block_delta::layout_for(out.size);
     if (want.block != out.layout.block || want.count != out.layout.count || want.remainder != out.layout.remainder)
         return false;
-    if ((in.size() - r.at) != out.layout.count * (4 + strong_len))
+    if ((in.size() - r.at) != out.layout.count * (4 + out.strong))
         return false;
     out.sums.clear();
     out.sums.reserve(out.layout.count);
@@ -108,7 +109,7 @@ bool decode_signature(std::string_view in, signature& out)
         block_delta::block_sum b;
         std::string_view strong;
         r.u32(b.weak);
-        r.raw(strong_len, strong);
+        r.raw(out.strong, strong);
         b.strong = std::string(strong);
         out.sums.push_back(std::move(b));
     }

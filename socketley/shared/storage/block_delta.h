@@ -33,6 +33,10 @@ struct layout
     uint32_t length(uint64_t k) const { return k + 1 == count && remainder ? remainder : block; }
 };
 layout layout_for(uint64_t size);
+// How many bytes of each strong sum a signature of `size` bytes in blocks of `block` needs, as rsync chooses it
+// (generator.c sum_sizes_sqroot): 10 bits beyond what makes a false match of any block likely, less the weak sum's 32,
+// at least 2 and at most 16. A false match is caught by the whole file's MD5, after which the file goes whole.
+size_t strong_length(uint64_t size, uint32_t block);
 
 struct block_sum
 {

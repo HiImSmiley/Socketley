@@ -14,8 +14,8 @@
 //                                       commits it as one PUT does, or nothing where the MD5 differs (400 BadDigest).
 //
 // The sums and the layout are block_delta's (rsync's); this is only their framing, all integers little-endian:
-//   signature: "SKDS" u32 version 1, u64 size, u32 block, u32 remainder, u32 seed, u64 count, then count times
-//              u32 weak and 16 bytes strong.
+//   signature: "SKDS" u32 version 1, u64 size, u32 block, u32 remainder, u32 seed, u32 strong (bytes of each strong
+//              sum kept, block_delta::strong_length), u64 count, then count times u32 weak and `strong` bytes.
 //   tokens:    "SKDT", then records -- 'L' u32 n and n literal bytes; 'B' u64 first and u32 run, the old object's
 //              blocks first .. first + run - 1 -- ended by 'E'.
 #include <cstdint>
@@ -41,13 +41,14 @@ struct signature
     uint64_t size{0};
     block_delta::layout layout;
     uint32_t seed{0};
+    uint32_t strong{16};
     std::vector<block_delta::block_sum> sums;
 };
 std::string encode_signature(const signature& s);
 bool decode_signature(std::string_view in, signature& out);
 // The head of a signature, its sums appended after it one by one as a signer gives them.
-std::string signature_head(uint64_t size, const block_delta::layout& l, uint32_t seed);
-void append_sum(std::string& out, const block_delta::block_sum& s);
+std::string signature_head(uint64_t size, const block_delta::layout& l, uint32_t seed, uint32_t strong);
+void append_sum(std::string& out, const block_delta::block_sum& s, uint32_t strong);
 
 // Tokens written as a matcher says them; runs of consecutive blocks are one record.
 class token_writer

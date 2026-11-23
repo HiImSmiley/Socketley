@@ -65,6 +65,17 @@ layout layout_for(uint64_t size)
     return l;
 }
 
+size_t strong_length(uint64_t size, uint32_t block)
+{
+    int bits = 10;
+    for (uint64_t l = size; l >>= 1;)
+        bits += 2;
+    for (uint32_t c = block; (c >>= 1) && bits;)
+        --bits;
+    const int bytes = (bits + 1 - 32 + 7) / 8;
+    return static_cast<size_t>(std::clamp(bytes, 2, 16));
+}
+
 void signer::add(std::string_view bytes, const std::function<void(const block_sum&)>& each)
 {
     const size_t bl = m_layout.block;

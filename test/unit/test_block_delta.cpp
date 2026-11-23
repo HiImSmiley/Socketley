@@ -159,6 +159,20 @@ TEST_CASE("?x-socketley-delta's framing: a signature round-trips, runs of blocks
     CHECK_FALSE(d::decode_signature(wrong, back));
     CHECK_FALSE(d::decode_signature(std::string_view(bytes).substr(0, bytes.size() - 1), back));
 
+    // Strong sums cut to the length the signature names, as rsync's s2length: 3 bytes for 256 MiB in 16 KiB blocks.
+    CHECK(strong_length(256ull << 20, layout_for(256ull << 20).block) == 3);
+    CHECK(strong_length(1000, 700) == 2);
+    CHECK(strong_length(1ull << 40, layout_for(1ull << 40).block) <= 16);
+    d::signature cut = sig;
+    cut.strong = 3;
+    const std::string short_bytes = d::encode_signature(cut);
+    CHECK(short_bytes.size() == bytes.size() - sig.sums.size() * 13);
+    REQUIRE(d::decode_signature(short_bytes, back));
+    CHECK(back.strong == 3);
+    CHECK(back.sums[3].strong == sig.sums[3].strong.substr(0, 3));
+    const outcome o = roundtrip(old_copy, old_copy.substr(0, 2000) + "x" + old_copy.substr(2000), 512);
+    CHECK(o.rebuilt.size() == old_copy.size() + 1);
+
     d::token_writer w;
     w.literal("ab");
     w.block(2);
