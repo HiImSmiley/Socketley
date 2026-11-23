@@ -525,8 +525,8 @@ bool resolve_role::start(std::string& why)
         m_policy_path = (std::filesystem::path(m_lists_image).parent_path() / "policy").string();
     load_policy();
     follow_mesh();
-    // What it trusts: the root's keys as RFC 5011 last saw them, the NTAs, --trust-anchor's; the root's keys asked
-    // within the minute, so a key state is begun or brought up to date without waiting for a client.
+    // What it trusts: the root's keys as RFC 5011 last saw them, the NTAs, --trust-anchor's; the root's keys asked at
+    // the first tick by shard 0, which keeps their state: a client's first question may well be another shard's.
     load_5011();
     load_ntas();
     apply_trust();
@@ -535,7 +535,7 @@ bool resolve_role::start(std::string& why)
         load_root();
         m_root_next_ms = m_root_zone ? 0 : 1;
     }
-    m_root_refresh_ms = now_ms() + 60 * 1000;
+    m_root_refresh_ms = now_ms() + 1000;
     if (m_lists_leader)
         load_lists();
     else

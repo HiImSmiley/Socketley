@@ -17339,7 +17339,7 @@ new KSK the root signs with is trusted 30 days after it was first seen, one
 that revokes itself (its REVOKE bit and its own signature) is no longer, and one
 gone is kept as missing until it comes back; shard 0 keeps their state in
 .IR state\-dir /dns/ name .resolver/anchors
-and asks for the root's keys again within half their TTL, so a rollover is
+and asks for the root's keys at start and again within half their TTL, so a rollover is
 followed by a resolver no client asks through; with them it asks for
 .BI _ta\- tag
 (RFC 8145), so the root's operators see which keys resolvers trust. A validated

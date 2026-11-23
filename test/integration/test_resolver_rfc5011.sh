@@ -4,7 +4,7 @@
 #
 # ─── WHAT THIS HOLDS DOWN ───────────────────────────────────────────────────
 #
-#   start     the anchor's key valid, the root's answers validated (AD)
+#   start     the anchor's key valid within seconds of the start, before any question; the root's answers validated (AD)
 #   publish   a new KSK is held down (addpend, "trusted in N s"), then valid once the hold-down has passed, and not before
 #   revoke    the old KSK revoked by its own signature; answers still validated, now by the new key
 #   restart   the state read back from <resolver>/anchors
@@ -63,8 +63,10 @@ until_state() { local tag=$1 want=$2 secs=$3 i; for i in $(seq 1 $((secs * 2)));
 ad() { dig +tries=1 +time=5 +dnssec @127.0.0.1 . SOA 2>/dev/null | grep -c 'flags:.* ad'; }
 
 # ── start ───────────────────────────────────────────────────────────────────
+# Learnt by shard 0 at start, before any question: with two shards a client's first one may be the other shard's.
+if until_state "$K1" valid 10; then ok "KSK $K1, the anchor's, valid before any question"; else
+    bad "KSK $K1 valid before any question" "$(anchors)"; fi
 expect "the root's SOA validated" "$(ad)" "1"
-if until_state "$K1" valid 10; then ok "KSK $K1, the anchor's, valid"; else bad "KSK $K1 valid" "$(anchors)"; fi
 
 # ── publish ─────────────────────────────────────────────────────────────────
 echo 2 > "$T/phase"
