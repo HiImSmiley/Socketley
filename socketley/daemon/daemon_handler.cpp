@@ -5309,6 +5309,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 return 1;
             }
         }
+        // The bucket's runtime asked first: each shard's puts would otherwise wait out its deadline on nobody.
+        if (!running_of(conn, storage, runtime_storage))
+            return 1;
         uint64_t objects = 0, records = 0;
         for (size_t s = 0; s < shards; ++s)
         {
