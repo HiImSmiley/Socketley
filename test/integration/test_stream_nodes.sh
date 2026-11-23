@@ -44,7 +44,7 @@ write_files() { for n in a b c d; do { echo "self $n"; lines "$1" "$2"; } > "$T/
 write_files 3 "a b c"
 for n in a b c; do
     eval port=\$C$(echo $n | tr a-z A-Z)
-    "$BIN" create stream "n$n" -p "$port" --nodes "$T/$n.nodes" --replicas 3 --anonymous --dir "$T/$n" -s >/dev/null 2>&1 \
+    "$BIN" create stream "n$n" -p "$port" --nodes "$T/$n.nodes" --shards 1 --replicas 3 --anonymous --dir "$T/$n" -s >/dev/null 2>&1 \
         || bad "node $n is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 wait_for() {   # <seconds> <what> <command...>: until the command succeeds
@@ -63,12 +63,24 @@ c = k.Conn(int(sys.argv[1]))
 brokers, topics = k.metadata(c, ["t"], 1)
 port_of = {b[0]: b[2] for b in brokers}
 n = 0
-for p, _, leader in topics["t"][1]:
-    lc = k.Conn(port_of[leader])
+errs = {}
+# As a client does: a partition whose leader has not taken it yet (NOT_LEADER_OR_FOLLOWER, 6) is asked again a
+# moment later, its leader read again from the metadata, for up to ten seconds.
+deadline = time.time() + 10
+for p in range(6):
     for i in range(int(sys.argv[3])):
-        e = k.produce(lc, "t", p, k.batch([(b"k", b"%d-%d" % (p, i), [])]))[1]
+        while True:
+            brokers, topics = k.metadata(c, ["t"], 1)
+            port_of = {b[0]: b[2] for b in brokers}
+            leader = {q: l for q, _, l in topics["t"][1]}[p]
+            e = k.produce(k.Conn(port_of[leader]), "t", p, k.batch([(b"k", b"%d-%d" % (p, i), [])]))[1]
+            if e != 6 or time.time() > deadline:
+                break
+            time.sleep(0.2)
         n += e == 0
-print(n)
+        if e:
+            errs.setdefault(p, set()).add(e)
+print(n, " ".join("p%d:%s" % (p, ",".join(map(str, sorted(es)))) for p, es in sorted(errs.items())))
 PY
 }
 count_all() {
@@ -86,11 +98,12 @@ print(n)
 PY
 }
 sleep 2
-[ "$(produce 20)" = 120 ] && ok || bad "120 records written with acks=all" ""
+got=$(produce 20 2>&1 | tail -3)
+[ "${got%% *}" = 120 ] && ok || bad "120 records written with acks=all" "$got"
 
 # ── a fourth node ───────────────────────────────────────────────────────────
 write_files 4 "a b c"
-"$BIN" create stream nd -p "$CD" --nodes "$T/d.nodes" --replicas 3 --anonymous --dir "$T/d" -s >/dev/null 2>&1 \
+"$BIN" create stream nd -p "$CD" --nodes "$T/d.nodes" --shards 1 --replicas 3 --anonymous --dir "$T/d" -s >/dev/null 2>&1 \
     || bad "node d is made with the new file" ""
 out=$("$BIN" na nodes reload 2>&1)
 grep -q '^a ok' <<<"$out" && grep -q '^b ok' <<<"$out" && grep -q '^c ok' <<<"$out" && ok \

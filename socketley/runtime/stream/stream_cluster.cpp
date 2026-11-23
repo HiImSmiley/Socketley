@@ -452,6 +452,7 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             {
                 auto fn = std::move(it->second);
                 m_asked.erase(it);
+                m_asked_until.erase(cookie);
                 fn(!answer.empty(), answer);
             }
             return true;
@@ -519,6 +520,23 @@ void stream_cluster::tick(int64_t now_ms)
     for (const auto& n : m_nodes.nodes)
         if (n.number != m_self->number && !m_run.node_removed(n.number))
             dial(n);
+    // Questions no answer came back to within their time, given up.
+    for (auto it = m_asked_until.begin(); it != m_asked_until.end();)
+    {
+        if (it->second > now_ms)
+        {
+            ++it;
+            continue;
+        }
+        const uint64_t cookie = it->first;
+        it = m_asked_until.erase(it);
+        if (auto a = m_asked.find(cookie); a != m_asked.end())
+        {
+            auto fn = std::move(a->second);
+            m_asked.erase(a);
+            fn(false, "error: the node asked did not answer within 30 s");
+        }
+    }
     if (now_ms - m_last_reconcile_ms >= 1000)
     {
         m_last_reconcile_ms = now_ms;
@@ -711,20 +729,27 @@ void stream_cluster::ask_controller_verb(std::string payload, std::function<void
     if (!l)
         return done(false, "error: no node leads the cluster's controller now; ask again");
     const uint64_t cookie = m_next_cookie++;
-    m_asked[cookie] = std::move(done);
+    asked(cookie, std::move(done));
     socketley::bytes::writer w;
     w.u64(cookie);
     w.bytes(payload);
     send(*l, 'V', w.take());
 }
 
+void stream_cluster::asked(uint64_t cookie, std::function<void(bool, std::string_view)> done)
+{
+    m_asked[cookie] = std::move(done);
+    m_asked_until[cookie] = socketley::wall::now_ms_coarse() + 30000;
+}
+
 void stream_cluster::ask_node_verb(uint32_t node, std::string payload, std::function<void(bool, std::string_view)> done)
 {
+    // Asked over a link that is up, or not at all: one still dialling may never come up to answer.
     link* l = to_node(node);
-    if (!l)
-        return done(false, "error: no link to node " + std::to_string(node));
+    if (!l || l->state != link::phase::ready)
+        return done(false, "error: no link up to node " + std::to_string(node));
     const uint64_t cookie = m_next_cookie++;
-    m_asked[cookie] = std::move(done);
+    asked(cookie, std::move(done));
     socketley::bytes::writer w;
     w.u64(cookie);
     w.bytes(payload);
@@ -747,7 +772,7 @@ void stream_cluster::ask_controller(const kconn& from, std::string frame, std::f
     if (!l)
         return done(false, {});
     const uint64_t cookie = m_next_cookie++;
-    m_asked[cookie] = std::move(done);
+    asked(cookie, std::move(done));
     socketley::bytes::writer w;
     w.u64(cookie);
     w.bytes(from.principal);

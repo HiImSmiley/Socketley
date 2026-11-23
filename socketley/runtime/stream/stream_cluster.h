@@ -171,6 +171,9 @@ private:
     uint64_t m_next_cookie{1};
     std::map<uint64_t, std::function<void(bool)>> m_forwarded;
     std::map<uint64_t, std::function<void(bool, std::string_view)>> m_asked;
+    // When each of them is given up as unanswered: a link that died with a question on it answers none.
+    std::map<uint64_t, int64_t> m_asked_until;
+    void asked(uint64_t cookie, std::function<void(bool, std::string_view)> done);
 };
 
 }   // namespace socketley::stream

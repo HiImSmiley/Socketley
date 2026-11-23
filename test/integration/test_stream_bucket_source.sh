@@ -38,7 +38,7 @@ daemon_start "$BIN"
 
 KEY=AKIASTREAMBUCKETSRC0
 SEC=streambucketsourcesecretstream00
-printf 'access_key = %s\nsecret_key = %s\n' "$KEY" "$SEC" > "$T/creds"
+printf '[src]\n%s:%s\n' "$KEY" "$SEC" > "$T/creds"
 chmod 600 "$T/creds"
 "$BIN" create storage files -p "$PS" --dir "$T/s" --credentials "$T/creds" -s >/dev/null 2>&1 || bad "a storage runtime is made" ""
 "$BIN" create stream ev -p "$P" --anonymous --dir "$T/d" -s >/dev/null 2>&1 || bad "a stream is made" ""
