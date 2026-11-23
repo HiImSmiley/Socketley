@@ -250,6 +250,9 @@ bool storage_run::dav_route(const std::shared_ptr<conn>& c)
     v->prefix    = r->prefix;
     v->read_only = r->read_only;
     v->grants    = grants;
+    v->veto      = r->veto;
+    v->denied_ext = r->extensions_denied;
+    v->worm_ms   = r->worm_ms;
     c->share_grants = grants;
     c->share_bucket = r->bucket;
     c->share_prefix = r->prefix;
@@ -759,6 +762,11 @@ void storage_run::dav_put(const std::shared_ptr<conn>& c, std::string bucket, st
 void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key,
                                  bool remove, std::function<void(const std::shared_ptr<conn>&)> then)
 {
+    // A share's veto, extensions_denied and worm hold a WebDAV change as they hold a drive's, through the same open.
+    const dav_view* v = c->dav_share.get();
+    const bool guarded = v && v->guards() && v->bucket == bucket;
+    if (guarded && !m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
     if (!m_fs_backing || key.empty() || key.back() == '/')
     {
         then(c);
@@ -769,14 +777,23 @@ void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::stri
     fs::share sh;
     sh.name = bucket;
     sh.bucket = bucket;
+    if (guarded)
+    {
+        sh.name = v->name;
+        sh.prefix = v->prefix;
+        sh.veto = v->veto;
+        sh.denied_ext = v->denied_ext;
+        sh.worm_ms = v->worm_ms;
+    }
     fs::who w;
     w.protocol = "webdav";
+    w.user = c->user ? c->user->id : std::string();
     fs::open_ask ask;
     ask.uses = remove ? fs::use_delete : fs::use_write;
     ask.shares = fs::use_all;
     ask.overwrite = !remove;
     std::weak_ptr<conn> weak = c;
-    m_fs_backing->open(w, sh, key, ask, [this, weak, was, then = std::move(then)](fs::fs_err e,
+    m_fs_backing->open(w, sh, key, ask, [this, weak, was, guarded, then = std::move(then)](fs::fs_err e,
                                                                                 std::shared_ptr<fs::handle> h,
                                                                                 fs::open_got)
     {
@@ -793,6 +810,14 @@ void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::stri
             // The body is not read, so the connection cannot be reused.
             cc->req.keep_alive = false;
             app_reply(cc, 423, "A network drive's client has the file open and does not share it.\n");
+            return;
+        }
+        if (guarded && (e == fs::fs_err::access || e == fs::fs_err::not_found))
+        {
+            cc->req.keep_alive = false;
+            app_reply(cc, e == fs::fs_err::access ? 403 : 404,
+                      e == fs::fs_err::access ? "The share does not let this file be changed (worm or a denied ending).\n"
+                                              : "The share hides that name.\n");
             return;
         }
         then(cc);

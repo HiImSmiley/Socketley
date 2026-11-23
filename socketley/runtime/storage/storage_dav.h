@@ -2,6 +2,7 @@
 // What the WebDAV drive's files share: how a path under /~dav/ names a bucket and a key, and back.
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <string_view>
 
 namespace socketley::storage
@@ -17,6 +18,10 @@ struct dav_view
     bool        read_only{false};
     // What it grants the request's user (fs::grant_*).
     uint8_t     grants{0};
+    // The share file's veto, extensions_denied and worm, which a WebDAV change is held to as a drive's is.
+    std::vector<std::string> veto, denied_ext;
+    int64_t     worm_ms{0};
+    bool guards() const { return !veto.empty() || !denied_ext.empty() || worm_ms > 0; }
 };
 
 // Whether two share names are one, as SMB compares them: the same in any case of ASCII.
