@@ -2,7 +2,8 @@
 // byte-range locks and its WebDAV locks for every node of the cluster, asked over the cluster's signed link; a node
 // that is not the home grants no lease on such a bucket, and decides alone (and says so) while the home does not
 // answer. The home sends every change of its WebDAV locks to the other nodes, and each asks for them all again every
-// 20 seconds, so a node's own table -- which its WebDAV writes and its drive opens check at once -- holds the home's.
+// 20 seconds, so a node's own table -- which its WebDAV writes and its drive opens check at once -- holds the home's;
+// a WebDAV LOCK, refresh or UNLOCK the home does not answer is refused (503, Retry-After), not decided alone.
 #include "storage_run.h"
 
 #include "cluster.h"
@@ -505,9 +506,13 @@ bool storage_run::lock_home_dav(const std::string& body, const std::function<voi
         if (!ok || answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last) ||
             (answer.size() > 1 && !fs::decode_lock(std::string_view(answer).substr(1), e)))
         {
-            // Decided here while the home is away; the home's table replaces it once the home answers a resync.
             lock_home_unreached(name, ok ? "an answer it could not read" : "no answer");
-            lock_op_here(body, cb);
+            // A lock the home cannot say yes to is no lock: refused (503, try again), as one held here alone would
+            // vanish once the home answers. The drop of a removed path's locks is this node's table's own.
+            if (kind == 'X')
+                lock_op_here(body, cb);
+            else
+                cb(fs::fs_err::busy, {});
             return;
         }
         const auto s = static_cast<fs::fs_err>(answer[0]);

@@ -16069,9 +16069,13 @@ and said in the log. The bucket's WebDAV locks are the home's too: a LOCK,
 refresh or UNLOCK on another node is decided there, the home sends every change
 of them to the other nodes and each asks for them again every 20 seconds, so a
 WebDAV lock taken on one node refuses an SMB, SFTP or NFS write and a PUT without
-its token on another (a lock taken while the home did not answer is that node's
-alone, and gone once the home answers). Two shares of one bucket may not name
-two homes. Opens for reading stay on each node.
+its token on another. A LOCK, refresh or UNLOCK the home does not answer is
+refused with
+.B 503
+and
+.BR "Retry-After: 10" ,
+rather than held by one node alone and lost once the home answers. Two shares
+of one bucket may not name two homes. Opens for reading stay on each node.
 .TP
 .B audit
 .BR off ,

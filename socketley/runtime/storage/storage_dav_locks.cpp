@@ -1420,6 +1420,16 @@ void storage_run::dav_locks_gone(const std::string& bucket, const std::string& p
     lock_op("X" + w.take(), [then = std::move(then)](fs::fs_err, fs::lock_entry) { then(); });
 }
 
+void storage_run::dav_try_again(const std::shared_ptr<conn>& c, std::string why)
+{
+    response resp;
+    resp.status = 503;
+    resp.headers.emplace_back("Retry-After", "10");
+    resp.headers.emplace_back("Content-Type", "text/plain; charset=utf-8");
+    resp.body = std::move(why);
+    send_response(c, std::move(resp));
+}
+
 std::string storage_run::dav_lockdiscovery(const std::string& bucket, const std::string& path, const dav_view* v)
 {
     std::string x = "<D:lockdiscovery>";
@@ -1467,6 +1477,8 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
         if (s == fs::fs_err::lock_conflict)
             app_reply(cc, 423, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/>"
                       "</D:error>", "application/xml; charset=utf-8");
+        else if (s == fs::fs_err::busy)
+            dav_try_again(cc, "Not locked: the node that keeps this bucket's locks does not answer; try again.\n");
         else
             app_reply(cc, fs::http_status(s), std::string("Not locked: ") + fs::name_of(s) + ".\n");
     };
@@ -1625,6 +1637,8 @@ void storage_run::dav_unlock(const std::shared_ptr<conn>& c, std::string bucket,
         else if (s == fs::fs_err::conflict)
             app_reply(cc, 409, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-matches-request-uri/>"
                       "</D:error>", "application/xml; charset=utf-8");
+        else if (s == fs::fs_err::busy)
+            dav_try_again(cc, "Not unlocked: the node that keeps this bucket's locks does not answer; try again.\n");
         else
             app_reply(cc, fs::http_status(s), std::string("Not unlocked: ") + fs::name_of(s) + ".\n");
     });

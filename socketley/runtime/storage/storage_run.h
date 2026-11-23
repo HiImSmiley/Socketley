@@ -1247,6 +1247,8 @@ public:
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
     // The same in this node's own table, whatever node keeps the bucket's locks.
     void lock_op_here(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
+    // 503 with Retry-After: a lock request the bucket's lock home did not answer.
+    void dav_try_again(const std::shared_ptr<conn>& c, std::string why);
     // An open's share modes, byte-range locks and lease, decided in shard 0's table: H admits one, G gives one up, N
     // follows a rename, Z drops every open of a shard that started again, B locks or unlocks ranges, k takes a
     // break's acknowledgment, Y breaks the leases a write or a removal makes stale; I asks whether an address may try

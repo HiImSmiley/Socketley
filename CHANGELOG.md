@@ -929,7 +929,8 @@ Three more come with the fleet:
   and their byte-range locks for every node, so an office at two sites sees a file the other site has open as in
   use; while the home does not answer each node decides alone (`cluster_lock_home_unreached` in `stats`). The
   bucket's WebDAV locks are kept at the home as well and sent to every node, so a WebDAV lock on one node refuses
-  an SMB or SFTP write and an untokened PUT on another, and the other way round.
+  an SMB or SFTP write and an untokened PUT on another, and the other way round. A WebDAV LOCK, refresh or UNLOCK
+  the home does not answer is refused (503 with Retry-After), not held by one node alone.
 - rsync's own protocol over a storage runtime's `--sftp` port: `rsync -a` to and from the drive with no rsync on
   its machine, a file's time kept as its `x-amz-meta-mtime`, both directions matched against the other side's
   blocks a piece at a time at any size, `-z` (zlibx), `--delete` that keeps what the client's filter rules shield,

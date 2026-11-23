@@ -13,6 +13,7 @@
 #   * an unlock not told every node: the write after it still refused
 #   * a node that missed the home's locks (started later) not asking for them: a PUT there let through
 #   * a home that is gone stalling or refusing every open of its buckets on the other node
+#   * a WebDAV lock taken while the home is gone held by one node alone, to vanish once the home answers
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -138,6 +139,12 @@ check "and the other node takes a PUT again" "$(took "$(dav_put "$B" w)")" taken
 
 "$BIN" stop lha >/dev/null 2>&1
 check "the home stopped: the other node decides a write open itself" "$(smb_write "$SB_")" ok
+# A WebDAV lock the home cannot say yes to is refused, to be asked again, and not held by this node alone.
+lock_answer=$(dav "$ANN" -s -D - -o /dev/null -X LOCK -H 'Timeout: Second-600' -H 'Content-Type: application/xml' \
+    --data "$LOCKINFO" "$B/~dav/docs/a.txt" | tr -d '\r')
+check "and refuses a WebDAV lock, to be asked again" "$(echo "$lock_answer" | head -1 | cut -d' ' -f2)" 503
+check "saying when" "$(echo "$lock_answer" | grep -ci '^retry-after: ')" 1
+check "and holds no lock it would lose" "$(took "$(dav_put "$B" free)")" taken
 gone() { [ "$("$BIN" stats lhb | sed -n 's/^cluster_lock_home_unreached: *//p' | awk '{s+=$1} END {print s+0}')" -ge 1 ]; }
 wait_for gone
 check "and counts the home unreached" "$(gone && echo counted)" counted
