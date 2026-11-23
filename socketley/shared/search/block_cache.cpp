@@ -124,6 +124,11 @@ cache_budget::~cache_budget()
         t_recent = {};
 }
 
+bool cache_deferring_now()
+{
+    return t_deferring;
+}
+
 cache_deferring::cache_deferring() : m_outer(!t_deferring)
 {
     if (!m_outer)

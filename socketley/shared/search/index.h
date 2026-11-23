@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -121,7 +122,26 @@ struct view
         bitmap exists, nulls, empties;
     };
     field_values values_of(std::string_view field, bool with_children = true) const;
+    // values_of() made once a field and kept while the view lives, as a view never changes: the filters, facets, sorts
+    // and distinct of every search read it from here.  A pass that defers its reads gets an answer that is not kept.
+    std::shared_ptr<const field_values> values_ref(std::string_view field, bool with_children = true) const;
     size_t memory() const;
+
+    // What values_ref() made; a copy of the view, which is then changed into the next one, starts with none.
+    struct values_memo
+    {
+        values_memo() = default;
+        values_memo(const values_memo&) {}
+        values_memo& operator=(const values_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            return *this;
+        }
+        std::mutex mu;
+        std::map<std::pair<std::string, bool>, std::shared_ptr<const field_values>> made;
+    };
+    mutable values_memo values_kept;
 };
 
 // One change to an index.

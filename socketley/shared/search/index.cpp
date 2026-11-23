@@ -380,7 +380,21 @@ std::map<std::string, uint64_t> view::field_distribution() const
 
 view::field_values view::values_of(std::string_view field, bool with_children) const
 {
-    field_values out;
+    return *values_ref(field, with_children);
+}
+
+std::shared_ptr<const view::field_values> view::values_ref(std::string_view field, bool with_children) const
+{
+    const bool keep = !cache_deferring_now();
+    std::pair<std::string, bool> key{std::string(field), with_children};
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        if (const auto it = values_kept.made.find(key); it != values_kept.made.end())
+            return it->second;
+    }
+    auto made = std::make_shared<field_values>();
+    field_values& out = *made;
     std::map<std::string, std::pair<std::string, bitmap>> strings;
     std::map<double, bitmap> numbers;
     for (size_t i = 0; i < segs.size(); ++i)
@@ -429,7 +443,12 @@ view::field_values view::values_of(std::string_view field, bool with_children) c
         out.numbers.push_back(v);
         out.number_docs.push_back(std::move(d));
     }
-    return out;
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        values_kept.made.emplace(std::move(key), made);
+    }
+    return made;
 }
 
 namespace
@@ -511,7 +530,8 @@ bitmap view::filtered(const filter_node& f, bool contains_enabled) const
         }
         default: break;
     }
-    const field_values v = values_of(f.field);
+    const auto held = values_ref(f.field);
+    const field_values& v = *held;
     const auto equal = [&](std::string_view value) {
         bitmap out;
         const std::string norm = facet_norm(value);

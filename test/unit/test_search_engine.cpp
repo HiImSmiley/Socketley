@@ -1024,3 +1024,31 @@ TEST_CASE("words and phrases answer as the hash-map nodes did: the same document
     CHECK(matched > 10000);
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
+
+TEST_CASE("a view's field values are made once and kept with it: the next view sees the next writes, the first stays")
+{
+    auto s = std::make_shared<index_settings>();
+    s->filterable = {{"color"}, {"n"}};
+    auto ix = memory_index(s);
+    add(*ix, {R"({"id":"1","color":"Red","n":1})", R"({"id":"2","color":"blue","n":2})"});
+    const auto v1 = ix->current();
+    const auto a = v1->values_ref("color");
+    CHECK(a->strings == v{"blue", "red"});
+    CHECK(v1->values_ref("color") == a);   // the same answer, not made again
+    CHECK(v1->values_of("color").strings == a->strings);
+    add(*ix, {R"({"id":"3","color":"green","n":3})"});
+    remove(*ix, "1");
+    const auto v2 = ix->current();
+    CHECK(v2->values_ref("color")->strings == v{"blue", "green"});
+    CHECK(v2->values_ref("n")->numbers == std::vector<double>{2, 3});
+    CHECK(v1->values_ref("color")->strings == v{"blue", "red"});   // the first view is as it was
+    // A copy of a view, which a writer turns into the next one, keeps nothing of what the first made.
+    view c = *v1;
+    CHECK(c.values_kept.made.empty());
+    // Filters read them: equality and ranges answer for each view.
+    filter_node f;
+    filter_error err;
+    REQUIRE(parse_filter("color = green OR n >= 2", f, err));
+    CHECK(v2->filtered(f).size() == 2);
+    CHECK(v1->filtered(f).size() == 1);
+}

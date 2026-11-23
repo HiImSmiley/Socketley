@@ -67,6 +67,8 @@ private:
 // True where the thread defers reads: `read` (which reads what `key` names into the cache) is kept for the pool, once
 // a key, and the caller gives back nothing.
 bool cache_defer(const std::string& key, std::function<void()> read);
+// Whether this thread is in a pass that defers its reads (what it makes from parts may be missing some).
+bool cache_deferring_now();
 
 // The bound in bytes (documents and segment parts together), what is held now, and since the start: entries found,
 // entries read, bytes read.

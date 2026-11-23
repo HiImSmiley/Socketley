@@ -2063,7 +2063,8 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         auto& keys = m_sort_keys[r];
         if (keys.empty() && !sp.geo)
         {
-            const auto vals = m_v.values_of(sp.field, false);
+            const auto vals_held = m_v.values_ref(sp.field, false);
+            const auto& vals = *vals_held;
             // A document's number (its least or greatest), else its string, else nothing.
             for (size_t i = 0; i < vals.numbers.size(); ++i)
                 vals.number_docs[i].each([&](uint32_t o) {
@@ -2880,7 +2881,8 @@ void searcher::facets(search_result& out)
     for (const auto& name : names)
     {
         const bitmap& cand = facet_candidates_of(out, name);
-        const auto vals = m_v.values_of(name, false);
+        const auto vals_held = m_v.values_ref(name, false);
+        const auto& vals = *vals_held;
         std::vector<std::pair<std::string, uint64_t>> nums, strs;
         double lo = 0, hi = 0;
         bool have = false;
@@ -2943,7 +2945,8 @@ void count_facets(const std::vector<std::pair<const view*, const search_result*>
         {
             const bitmap* cand = &facet_candidates_of(*res, name);
             cand_size += cand->size();
-            const auto vals = v->values_of(name, false);
+            const auto vals_held = v->values_ref(name, false);
+            const auto& vals = *vals_held;
             for (size_t i = 0; i < vals.numbers.size(); ++i)
                 if (const uint64_t c = vals.number_docs[i].and_size(*cand))
                     numbers[vals.numbers[i]] += c;
@@ -3147,7 +3150,8 @@ bool searcher::run(search_result& out, search_error& err)
     if (distinct)
     {
         auto& map = m_distinct_values["d"];
-        const auto vals = m_v.values_of(*distinct, false);
+        const auto vals_held = m_v.values_ref(*distinct, false);
+        const auto& vals = *vals_held;
         for (size_t i = 0; i < vals.strings.size(); ++i)
             vals.string_docs[i].each([&](uint32_t o) {
                 map[o].push_back("s" + vals.strings[i]);
@@ -3368,7 +3372,8 @@ int compare_parts(const hit& a, const hit& b)
 
 bitmap acl_visible(const view& v, const std::vector<std::string>& tokens, bool open)
 {
-    const auto vals = v.values_of("_acl", false);
+    const auto vals_held = v.values_ref("_acl", false);
+    const auto& vals = *vals_held;
     bitmap seen;
     for (const std::string& t : tokens)
     {
@@ -3536,7 +3541,8 @@ std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& 
                                                                     size_t limit)
 {
     const auto& s = *v.settings;
-    const auto vals = v.values_of(facet, false);
+    const auto vals_held = v.values_ref(facet, false);
+    const auto& vals = *vals_held;
     const std::string q = query.empty() ? std::string() : v.cutter->normalize(query);
     uint32_t max = 0;
     if (s.typo_enabled && !q.empty())
@@ -3645,7 +3651,8 @@ std::vector<std::pair<std::string, uint64_t>> facet_hierarchy(const std::vector<
     for (uint32_t k = 0; k < n; ++k)
     {
         const bitmap cand = bitmap::from_sorted(mine[k]);
-        const auto vals = parts[k]->values_of(facet, false);
+        const auto vals_held = parts[k]->values_ref(facet, false);
+        const auto& vals = *vals_held;
         for (size_t i = 0; i < vals.strings.size(); ++i)
         {
             const bitmap hit = vals.string_docs[i] & cand;
