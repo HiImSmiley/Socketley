@@ -285,6 +285,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `source=stream://<stream>/<topic>` in a `--schema` line makes an index follow a topic, each record a document, where
   each partition stands kept once it is indexed; a stream's `--routes` takes `search://<runtime>/<index>`, a record
   delivered once its document is indexed.
+  An index's segments on disk are read in pages through one cache bounded by `--cache` (format v3: a TOC with a
+  CRC32C per part): the postings, positions, field lengths, facets, geo points and substring postings stay on disk
+  until a search needs them, so a mail index of 200,000 messages no longer holds its postings in memory.
   `--nodes file` (a storage cluster's form) makes search runtimes one cluster: every write task goes through a Raft
   log and runs on each node once a majority holds it, so a task that succeeded outlives the leader; followers answer
   searches and send writes to the leader with 307.

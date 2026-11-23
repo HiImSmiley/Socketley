@@ -23009,6 +23009,19 @@ applied with the first in one segment. Dumps are written as the directory
 layout of a version 6 dump under
 .BR <dir>/dumps .
 .PP
+A segment on disk keeps little in memory: its words, its keys and the place of
+each of its parts. The postings, their positions and each document's field
+lengths are read in pages of 4096 values, each with its CRC32C, and a facet
+field, the geo points, the trigram and the run postings each as a part read
+whole when a search first needs it; the documents in 16\ KiB blocks. All of them
+go through one cache whose bound is
+.BR \-\-cache ,
+the coldest let go first. A search of an index with segments on disk runs on
+one of the search threads
+.RB ( SOCKETLEY_SEARCH_THREADS ,
+2 unless set), so a cold read never holds up the other clients. Segments
+written by an older version are read whole and rewritten by the next merge.
+.PP
 The keys of
 .B \-\-keys
 are the master key: an admin key may do everything,

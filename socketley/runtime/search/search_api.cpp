@@ -2445,8 +2445,17 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
     search_result res;
     std::string body;
     const int64_t t0 = now_ns();
-    // A large index's search runs on the query pool, so the loop goes on with other clients meanwhile.
-    if (const api_index* big = find_index(uid); m_query_pool && m_serving && big && big->documents() >= 100000)
+    // A search of an index with segments on disk runs on the query pool, which reads their pages (8.3.6), as does a
+    // large one's; the loop goes on with other clients meanwhile.
+    const auto on_disk = [](const api_index& ix) {
+        for (const auto& v : ix.views())
+            for (const auto& sg : v->segs)
+                if (sg->file)
+                    return true;
+        return false;
+    };
+    if (const api_index* big = find_index(uid);
+        m_query_pool && m_serving && big && (big->documents() >= 100000 || on_disk(*big)))
     {
         auto job = std::make_shared<search_job>();
         if (!prepare_search(q, w, uid, false, *job, err))
