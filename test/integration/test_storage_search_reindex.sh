@@ -37,7 +37,9 @@ done
 # Every shard's count: stat_of reads the first shard's alone.
 unready() { "$BIN" stats st 2>/dev/null | awk -F: '$1=="search_unready" {n += $2} END {print n+0}'; }
 ui() { curl -s "$U/~ui/search?q=$1" | jq_py 'print(len(d["results"]), d.get("more"), sorted(x["key"] for x in d["results"])[:5])'; }
-for _ in $(seq 1 100); do [ "$(unready)" = 0 ] && break; sleep 0.1; done
+# Until every library is ready and the writes before have reached the index: search_unready reaches stats a moment
+# late and counts no write still on the pool, so on a slow machine 0 came before the last names did.
+for _ in $(seq 1 300); do [ "$(unready)" = 0 ] && [ "$(ui report-29 | cut -d' ' -f1)" = 22 ] && break; sleep 0.1; done
 before=$(ui report-29); before_wide=$(ui report-2)
 same "the indexes hold the libraries before" "$(unready) $(ui report-29 | cut -d' ' -f1)" "0 22"
 out=$("$BIN" search-reindex st 2>&1)
