@@ -1809,8 +1809,35 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
     const node& nd = m_nodes[node_index];
     if (!bulk(node_index))
         return nullptr;
-    // A table of least positions alone (a prefix at the query's start) is the same whatever documents it is for.
     const uint32_t qpos = m_q.terms[nd.first].pos;
+    // The positions table proximity made of this node and level for the same documents holds the very pairs the walk
+    // below would find (each derivation's first word, or its range): read from it, not walked a second time.
+    if (const auto t = m_pos_tables.find(((static_cast<uint64_t>(node_index) << 3) | (uint64_t{level} << 1)) | scope_key());
+        t != m_pos_tables.end())
+    {
+        const uint64_t key = ((static_cast<uint64_t>(node_index) << 2) | level) | scope_key();
+        auto [it, made] = m_reach.try_emplace(key);
+        term_reach& r = it->second;
+        if (!made)
+            return &r;
+        const size_t count = m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1;
+        r.weight.make(count);
+        r.distance.make(count);
+        for (const auto& [doc, pos] : t->second)
+        {
+            const uint32_t w = m_f.weight[pos_fid(pos)] + 1;
+            uint32_t& kept_w = r.weight[doc];
+            if (!kept_w || w < kept_w)
+                kept_w = w;
+            const uint32_t b = bucketed(pos_at(pos));
+            const uint32_t dist = (b > qpos ? b - qpos : qpos - b) + 1;
+            uint32_t& kept_d = r.distance[doc];
+            if (!kept_d || dist < kept_d)
+                kept_d = dist;
+        }
+        return &r;
+    }
+    // A table of least positions alone (a prefix at the query's start) is the same whatever documents it is for.
     bool scoped = false;
     for (const deriv& d : nd.derivs)
         scoped |= std::min<uint8_t>(d.typos, 2) == level && !(d.range && qpos == 0);
