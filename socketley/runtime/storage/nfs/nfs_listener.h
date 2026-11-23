@@ -10,6 +10,7 @@
 // handed to shard 0 at its probe, before the handshake that could not be handed. The opens, locks and bytes are the
 // store's, shared with SMB and WebDAV as ever.
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -50,6 +51,7 @@ public:
     void accepted(const std::shared_ptr<http::server_conn>& c) override;
     void closing(const std::shared_ptr<http::server_conn>& c) override;
     bool exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
+    bool written(const std::shared_ptr<http::server_conn>& c) override;
 
 private:
     struct conn : http::server_conn
@@ -59,7 +61,28 @@ private:
         bool serving{false};
         // Its shard is decided (by its first call, or as one handed over).
         bool routed{false};
+        // What goes out after what conn_server holds, in order: bytes, or a file's run sent by sendfile.
+        struct piece
+        {
+            std::string mem;
+            int fd{-1};
+            uint64_t from{0}, len{0};
+        };
+        std::deque<piece> pieces;
+        bool pumping{false};
+        int sock_flags{-1};
+        ~conn()
+        {
+            for (piece& p : pieces)
+                if (p.fd >= 0)
+                    ::close(p.fd);
+        }
     };
+    // The pieces sent as far as the socket takes them: true while some wait (for the socket's room or its out).
+    bool pump(const std::shared_ptr<http::server_conn>& sc);
+    void pump_later(const std::shared_ptr<http::server_conn>& sc);
+    struct io_pump;
+    std::unique_ptr<io_pump> m_io;
     // The shard the first record names, or this one; false while the record is not whole.
     bool shard_of(std::string_view in, uint32_t& to) const;
     bool route(const std::shared_ptr<http::server_conn>& sc);

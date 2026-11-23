@@ -66,6 +66,8 @@ public:
         uint32_t    seq{0};
         bool        replied{false};
         std::string reply;
+        // The reply went from a file and was not kept: a retry is told so (RETRY_UNCACHED_REP).
+        bool        uncached{false};
     };
     struct session
     {
@@ -164,6 +166,10 @@ public:
     size_t queued() const { return m_queue.size() + (m_running ? 1 : 0); }
     // Told when a record is answered and none runs, so a listener that stopped reading reads again.
     void set_idle(std::function<void()> fn) { m_idle = std::move(fn); }
+    // Where a reply that carries a file's bytes goes as they lie on disk: its framed head, the file's runs and its
+    // tail; absent (or answering false) where the connection cannot send from a file, and READ answers from memory.
+    using send_file_fn = std::function<bool(std::string head, std::vector<fs::file_piece> pieces, std::string tail)>;
+    void set_send_file(send_file_fn fn) { m_send_file = std::move(fn); }
     // RPC-over-TLS (RFC 9289): `upgrade` answers the probe (a NULL call under AUTH_TLS) with STARTTLS and turns the
     // connection to TLS, false where it cannot (the probe is then answered as any NULL, which says no TLS);
     // `principal` the verified client certificate's name once the handshake is done, empty for none.
@@ -328,6 +334,10 @@ private:
     std::deque<std::string> m_queue;
     bool m_running{false};
     std::function<void()> m_idle;
+    send_file_fn m_send_file;
+    // A READ that ends its COMPOUND answered from the file: false where it cannot be, and READ reads into memory.
+    bool read_from_file(const std::shared_ptr<compound>& c, std::vector<fs::file_piece>& pieces, uint64_t size_left,
+                        uint64_t off);
     std::function<bool(uint32_t)> m_upgrade;
     std::function<std::string()> m_principal_of;
     uint32_t m_cb_xid{1};

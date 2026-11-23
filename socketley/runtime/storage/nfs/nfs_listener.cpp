@@ -2,15 +2,28 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include "nfs4_proto.h"
 #include "../conn_handover.h"
 #include "../../../shared/crypto/tls_context.h"
+#include "../../../shared/loop/file_io.h"
+#include "../../../shared/net/file_send.h"
 #include "../../../shared/net/oncrpc.h"
+#include "../../../shared/runtime/runtime_instance.h"
 #include "../../../shared/util/wall_clock.h"
 
 namespace socketley::storage::nfs
 {
+
+// The waits for a socket's room under an owner of their own, as the mailbox's are.
+struct listener::io_pump final : io_handler
+{
+    explicit io_pump(event_loop& l) : io(l, this) {}
+    void on_cqe(struct io_uring_cqe* cqe) override { io.on_cqe(cqe); }
+    socketley::file_io io;
+};
 
 namespace
 {
@@ -47,7 +60,101 @@ listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, n
         m_server.use_kernel_tls(64u << 10);
 }
 
-listener::~listener() = default;
+listener::~listener()
+{
+    // A wait still owed names the pump, which is kept for the process's life then, as the DoH mailbox keeps its own.
+    if (m_io)
+    {
+        m_loop.deregister_owner(m_io.get());
+        if (m_io->io.inflight() > 0)
+        {
+            static auto* const kept = new std::vector<std::unique_ptr<io_pump>>();
+            kept->push_back(std::move(m_io));
+        }
+    }
+}
+
+bool listener::pump(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    while (!c->pieces.empty() && !c->dead)
+    {
+        conn::piece& p = c->pieces.front();
+        if (p.fd < 0 && p.len == 0)
+        {
+            // Bytes: after what conn_server holds, which written() is told of once they went.
+            c->out.append(p.mem);
+            c->pieces.pop_front();
+            m_server.flush(sc);
+            return true;
+        }
+        if (p.fd < 0)
+        {
+            // A run of zeros (a hole) goes as bytes.
+            c->out.append(static_cast<size_t>(p.len), '\0');
+            c->pieces.pop_front();
+            m_server.flush(sc);
+            return true;
+        }
+        // The file's own bytes, in the clear or once the kernel holds a TLS connection's key.
+        if (c->ssl && !http::conn_server::kernel_sends(*c))
+        {
+            m_server.close_conn(sc);
+            return true;
+        }
+        uint64_t sent = 0;
+        const auto r = file_send::send(c->fd, c->sock_flags, p.fd, p.from, p.len, sent);
+        runtime_instance::stat_add(m_rt.m_stat_bytes_out, sent);
+        if (r == file_send::burst::failed)
+        {
+            m_server.close_conn(sc);
+            return true;
+        }
+        if (r == file_send::burst::more)
+        {
+            pump_later(sc);
+            return true;
+        }
+        ::close(p.fd);
+        c->pieces.pop_front();
+    }
+    return false;
+}
+
+void listener::pump_later(const std::shared_ptr<http::server_conn>& sc)
+{
+    if (!m_io)
+        m_io = std::make_unique<io_pump>(m_loop);
+    std::weak_ptr<http::server_conn> weak = sc;
+    if (!m_io->io.poll(sc->fd, POLLOUT, [this, weak](int64_t res)
+        {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (res < 0 || (res & (POLLERR | POLLHUP)) != 0)
+            {
+                m_server.close_conn(cc);
+                return;
+            }
+            written(cc);
+        }))
+        m_server.close_conn(sc);
+}
+
+bool listener::written(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    if (!c->pumping)
+        return false;
+    if (pump(sc))
+        return true;
+    c->pumping = false;
+    // Reading goes on unless the records taken are still many.
+    c->waiting = c->nfs && c->nfs->queued() >= max_queued;
+    if (!c->waiting)
+        m_server.resume(sc);
+    return true;
+}
 
 bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
                                std::string& why)
@@ -176,10 +283,40 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         auto cc = weak.lock();
         if (!cc || cc->dead)
             return;
+        auto* k = static_cast<conn*>(cc.get());
+        // Behind a file's run still going out, a reply waits its turn.
+        if (!k->pieces.empty())
+        {
+            k->pieces.push_back({oncrpc::frame(body), -1, 0, 0});
+            return;
+        }
         cc->queue_out(oncrpc::frame(body));
         // A reply the store gave on a later turn goes out as it is made.
-        if (!static_cast<conn*>(cc.get())->serving)
+        if (!k->serving)
             m_server.flush(cc);
+    });
+    // A READ's bytes from their file, by sendfile, on a connection in the clear (or under kernel TLS).
+    c->nfs->set_send_file([this, weak](std::string head, std::vector<fs::file_piece> pieces, std::string tail)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead || (cc->ssl && !http::conn_server::kernel_sends(*cc)))
+            return false;
+        auto* k = static_cast<conn*>(cc.get());
+        k->pieces.push_back({std::move(head), -1, 0, 0});
+        for (fs::file_piece& p : pieces)
+            k->pieces.push_back({{}, std::exchange(p.fd, -1), p.from, p.len});
+        if (!tail.empty())
+            k->pieces.push_back({std::move(tail), -1, 0, 0});
+        if (!k->pumping)
+        {
+            k->pumping = true;
+            // What conn_server holds goes first; written() takes up the pieces once it went.
+            if (cc->unsent() == 0)
+                written(cc);
+            else if (!k->serving)
+                m_server.flush(cc);
+        }
+        return true;
     });
     if (m_tls)
         c->nfs->set_tls([this, weak](uint32_t xid)

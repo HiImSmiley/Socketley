@@ -15,6 +15,7 @@
 #include "../../../shared/crypto/mac.h"
 #include "../../../shared/net/oncrpc.h"
 #include "../../../shared/storage/fs_names.h"
+#include "../../../shared/net/file_send.h"
 #include "../../../shared/util/hex.h"
 #include "../../../shared/util/wall_clock.h"
 
@@ -1072,6 +1073,11 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
         done(c, op_sequence, delay);
         return;
     }
+    if (seq == sl.seq && sl.replied && sl.uncached)
+    {
+        done(c, op_sequence, retry_uncached_rep);
+        return;
+    }
     if (seq == sl.seq && sl.replied)
     {
         m_send(c->gss ? gss_reply(*c, sl.reply) : oncrpc::accepted(c->xid, oncrpc::accept_success, sl.reply));
@@ -1089,6 +1095,7 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     }
     sl.seq = seq;
     sl.replied = false;
+    sl.uncached = false;
     c->sequenced = true;
     c->session = id;
     c->slot = slotid;
@@ -2078,8 +2085,50 @@ void connection::do_read(const std::shared_ptr<compound>& c)
         return;
     }
     state_table::open_state* s = state_of(sid);
-    auto buf = std::make_shared<std::string>(len, '\0');
     auto alive = m_alive;
+    // A large READ that ends its COMPOUND, of an open whose bytes are a plain file's and not being written, goes from
+    // the file by sendfile: its bytes never pass through memory here.
+    if (m_send_file && c->ops_left == 0 && !c->cache_this && len >= (64u << 10) && s && s->handle &&
+        !(s->staging && !s->staging->settled()))
+    {
+        const std::shared_ptr<fs::handle> h = s->handle;
+        h->file_pieces(off, len, [this, alive, c, off, len, h](fs::fs_err e, std::vector<fs::file_piece> p)
+        {
+            if (!*alive)
+            {
+                for (const fs::file_piece& x : p)
+                    if (x.fd >= 0)
+                        ::close(x.fd);
+                return;
+            }
+            uint64_t got = 0;
+            for (const fs::file_piece& x : p)
+                got += x.len;
+            if (e == fs::fs_err::ok && read_from_file(c, p, got < len ? 0 : 1, off))
+                return;
+            for (const fs::file_piece& x : p)
+                if (x.fd >= 0)
+                    ::close(x.fd);
+            // Into memory, as any READ.
+            auto buf = std::make_shared<std::string>(len, '\0');
+            h->read_into(off, len, buf->data(), [this, alive, c, buf, len](fs::fs_err re, uint32_t n)
+            {
+                if (!*alive)
+                    return;
+                if (re != fs::fs_err::ok)
+                {
+                    done(c, op_read, status_of(re));
+                    return;
+                }
+                xdr::writer w;
+                w.boolean(n < len);
+                w.opaque(std::string_view(*buf).substr(0, n));
+                done(c, op_read, ok, w.out());
+            });
+        });
+        return;
+    }
+    auto buf = std::make_shared<std::string>(len, '\0');
     const auto give = [this, alive, c, buf, len](fs::fs_err e, uint32_t got, bool eof)
     {
         if (!*alive)
@@ -2109,6 +2158,52 @@ void connection::do_read(const std::shared_ptr<compound>& c)
     {
         give(e, got, false);
     });
+}
+
+bool connection::read_from_file(const std::shared_ptr<compound>& c, std::vector<fs::file_piece>& pieces,
+                                uint64_t more, uint64_t)
+{
+    uint64_t n = 0;
+    for (const fs::file_piece& p : pieces)
+        n += p.len;
+    // A file out of the page cache would hold the loop on the disk under sendfile: such a READ reads through the ring.
+    for (const fs::file_piece& p : pieces)
+        if (p.fd >= 0 && file_send::cold(p.fd, p.from, p.len))
+            return false;
+    // The COMPOUND's reply up to READ's data, whose length it says; then the bytes; then their padding.
+    xdr::writer res;
+    res.u32(op_read);
+    res.u32(ok);
+    res.boolean(more == 0);   // eof: fewer bytes than asked
+    res.u32(static_cast<uint32_t>(n));
+    xdr::writer body;
+    body.u32(ok);
+    body.opaque(c->tag);
+    body.u32(c->ops_done + 1);
+    body.raw(c->out.out());
+    body.raw(res.out());
+    std::string rpc = oncrpc::accepted(c->xid, oncrpc::accept_success, body.out());
+    const std::string tail((4 - n % 4) % 4, '\0');
+    std::string head;
+    bytes::append_be32(head, 0x80000000u | static_cast<uint32_t>(rpc.size() + n + tail.size()));
+    head += rpc;
+    if (!m_send_file(std::move(head), std::move(pieces), tail))
+        return false;
+    // The slot keeps no copy of bytes that went from a file: a retry of it is told so.
+    if (c->sequenced)
+        if (const auto s = m_st.sessions.find(c->session); s != m_st.sessions.end() && c->slot < s->second.slots.size())
+        {
+            state_table::slot& sl = s->second.slots[c->slot];
+            sl.replied = true;
+            sl.uncached = true;
+            sl.reply.clear();
+        }
+    c->answered = true;
+    m_running = false;
+    next_record();
+    if (!m_running && m_idle)
+        m_idle();
+    return true;
 }
 
 void connection::do_write(const std::shared_ptr<compound>& c)

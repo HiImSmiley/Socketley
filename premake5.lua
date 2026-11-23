@@ -2020,6 +2020,7 @@ project "fuzz_nfs4"
     files {
         "test/fuzz/fuzz_nfs4.cpp",
         "socketley/runtime/storage/nfs/nfs4_server.cpp",
+        "socketley/shared/net/file_send.cpp",
         "socketley/shared/net/oncrpc.cpp",
         "socketley/shared/storage/fs_names.cpp",
         "socketley/shared/storage/fs_handles.cpp",
@@ -5060,7 +5061,7 @@ project "test_nfs4_server"
         "test/unit"
     }
 
-    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp", "socketley/shared/crypto/krb5_gss.cpp", "socketley/shared/crypto/krb5_crypto.cpp" }
+    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/file_send.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp", "socketley/shared/crypto/krb5_gss.cpp", "socketley/shared/crypto/krb5_crypto.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"

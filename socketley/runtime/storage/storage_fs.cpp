@@ -2542,31 +2542,50 @@ public:
         });
     }
 
+    void file_pieces(uint64_t off, uint64_t len,
+                     std::function<void(fs::fs_err, std::vector<fs::file_piece>)> cb) override
+    {
+        copy_view_of(off, len, [cb](fs::fs_err e, std::shared_ptr<copy_view> v)
+        {
+            std::vector<fs::file_piece> out;
+            if (e == fs::fs_err::ok && v)
+                for (copy_view::piece& p : v->pieces)
+                    out.push_back({std::exchange(p.fd, -1), p.from, p.len});
+            if (v)
+                v->close_all();
+            cb(e, std::move(out));
+        }, true);
+    }
+
     // [off, off + len) of the file as this open reads it, for a copy in the kernel: the same choice of file read_into
-    // makes. fs_err::not_supported where the bytes are not one plain file's, or not all there.
-    void copy_view_of(uint64_t off, uint64_t len, std::function<void(fs::fs_err, std::shared_ptr<copy_view>)> cb)
+    // makes. fs_err::not_supported where the bytes are not one plain file's, or not all there; with `clamp` the range
+    // is cut to the file's size first, and what lies past it is none.
+    void copy_view_of(uint64_t off, uint64_t len, std::function<void(fs::fs_err, std::shared_ptr<copy_view>)> cb,
+                      bool clamp = false)
     {
         if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(m_bucket, m_key));
             live && !live->settled())
         {
+            if (clamp)
+                len = off < live->size() ? std::min(len, live->size() - off) : 0;
             auto v = std::make_shared<copy_view>();
-            if (!live->copy_pieces(off, len, *v))
+            if (len && !live->copy_pieces(off, len, *v))
                 v.reset();
             cb(v ? fs::fs_err::ok : fs::fs_err::not_supported, std::move(v));
             return;
         }
         auto alive = m_alive;
-        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb](st r, const object_meta& m)
+        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb, clamp](st r, const object_meta& m)
         {
             if (!*alive)
                 return;
             const bool there = r == st::ok && !is_delete_marker(m);
             if (!there || ((m_fd >= 0 || m_borrowed) && same_version(m, m_meta)))
             {
-                pinned_view(off, len, cb);
+                pinned_view(off, len, cb, clamp);
                 return;
             }
-            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb](open_result o)
+            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb, clamp](open_result o)
             {
                 if (!*alive)
                 {
@@ -2575,7 +2594,7 @@ public:
                     return;
                 }
                 pin(std::move(o));
-                pinned_view(off, len, cb);
+                pinned_view(off, len, cb, clamp);
             });
         });
     }
@@ -2740,9 +2759,20 @@ private:
     }
 
     // The pinned file's bytes for a copy, with the digests of its parts kept beside the object, read once per version.
-    void pinned_view(uint64_t off, uint64_t len, const std::function<void(fs::fs_err, std::shared_ptr<copy_view>)>& cb)
+    void pinned_view(uint64_t off, uint64_t len, const std::function<void(fs::fs_err, std::shared_ptr<copy_view>)>& cb,
+                     bool clamp = false)
     {
         auto v = std::make_shared<copy_view>();
+        if (clamp)
+        {
+            const uint64_t size = m_fd < 0 && m_borrowed ? m_borrowed->size() : m_meta.size;
+            len = off < size ? std::min(len, size - off) : 0;
+            if (len == 0)
+            {
+                cb(fs::fs_err::ok, std::move(v));
+                return;
+            }
+        }
         if (m_fd < 0 && m_borrowed)
         {
             if (!m_borrowed->copy_pieces(off, len, *v))

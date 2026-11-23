@@ -424,7 +424,8 @@ want fuzz_krb5 && build fuzz_krb5 "$ROOT/test/fuzz/fuzz_krb5.cpp" "$ROOT/socketl
     "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" "$ROOT/socketley/shared/crypto/krb5_kdc.cpp" \
     "$ROOT/socketley/shared/crypto/krb5_acceptor.cpp" "$ROOT/socketley/shared/util/der.cpp" -lcrypto
 want fuzz_nfs4 && build fuzz_nfs4 "$ROOT/test/fuzz/fuzz_nfs4.cpp" -I"$ROOT/test/unit" \
-    "$ROOT/socketley/runtime/storage/nfs/nfs4_server.cpp" "$ROOT/socketley/shared/net/oncrpc.cpp" \
+    "$ROOT/socketley/runtime/storage/nfs/nfs4_server.cpp" "$ROOT/socketley/shared/net/file_send.cpp" \
+    "$ROOT/socketley/shared/net/oncrpc.cpp" \
     "$ROOT/socketley/shared/storage/fs_names.cpp" "$ROOT/socketley/shared/storage/fs_handles.cpp" \
     "$ROOT/socketley/shared/crypto/ntlm.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
     "$ROOT/socketley/shared/crypto/krb5_gss.cpp" "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" -lcrypto

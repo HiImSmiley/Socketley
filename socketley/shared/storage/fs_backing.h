@@ -204,6 +204,15 @@ struct entry
 
 class handle;
 
+// A run of a file's bytes the kernel can send from (sendfile), or zeros (fd -1): its own descriptor, which the taker
+// closes, where in that descriptor's file the run begins, and its length.
+struct file_piece
+{
+    int      fd{-1};
+    uint64_t from{0};
+    uint64_t len{0};
+};
+
 // A file being written at any offset until it is committed as an object.
 class staging
 {
@@ -279,6 +288,14 @@ public:
     }
     // The open now names `key`, a rename it made, which its share modes and locks follow.
     virtual void renamed(std::string key) = 0;
+    // [off, off + len) of the bytes this open reads, clamped to the file's size, as runs of plain files: what a protocol
+    // sends with sendfile. fs_err::not_supported where they are in no plain file (sealed, packed, in a tier), which the
+    // caller reads into memory then.
+    virtual void file_pieces(uint64_t off, uint64_t len, std::function<void(fs_err, std::vector<file_piece>)> cb)
+    {
+        (void)off, (void)len;
+        cb(fs_err::not_supported, {});
+    }
     // The size another open's writes on this shard have given the file, committed or not, when one is writing it.
     virtual bool staged_size(uint64_t& size) const = 0;
     // Byte-range locks: every range of `ranges` locked or none (lock_conflict), or with `unlock` each given up in
