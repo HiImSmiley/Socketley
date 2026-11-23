@@ -3638,7 +3638,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // The related requests of its compound name it, the ones that waited for it as well.
             w->last_id = o.id;
             const uint64_t vid = o.id.volatile_id;
-            const bool made_now = o.fresh;
+            // A file made is committed at once, empty, so a stat by its name finds it; one overwritten is emptied for
+            // every open of it (its staging) but keeps its old version until its close, so a versioned bucket gets
+            // one version a save and S3 never reads it empty.
+            const bool made_now = o.fresh && action == action_created;
+            const bool emptied_now = o.fresh && !made_now && !dir;
             if (o.handle)
             {
                 o.handle->on_break([this, alive, vid](const fs::lease_break& b)
@@ -3668,13 +3672,30 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     m_store.set_xattr(who, share, key, name, value, [](fs::fs_err) {});
             };
             keep_open(std::move(o));
+            if (emptied_now)
+            {
+                staged(vid, [this, alive, vid, a, answer, set_eas](uint32_t st)
+                {
+                    if (!*alive)
+                        return;
+                    if (st != status::success)
+                    {
+                        drop_open(vid);
+                        answer(st, {});
+                        return;
+                    }
+                    answer(status::success, build_create(a));
+                    set_eas();
+                });
+                return;
+            }
             if (!made_now)
             {
                 answer(status::success, build_create(a));
                 set_eas();
                 return;
             }
-            // A file made or emptied is so at once, as on Windows: a stat by its name before the close finds it.
+            // A file made is so at once, as on Windows: a stat by its name before the close finds it.
             commit(vid, [this, alive, vid, a, answer, set_eas](uint32_t st)
             {
                 if (!*alive)

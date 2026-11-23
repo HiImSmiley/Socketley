@@ -1656,3 +1656,23 @@ TEST_CASE("a session ID carries its shard in its top byte, random bits beside it
     CHECK(z != 0);
     CHECK(a != ~uint64_t{0});
 }
+
+TEST_CASE("a file overwritten keeps its old version until its close; a file made is there, empty, at once")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id id;
+    REQUIRE(c.create("readme.txt", disp_overwrite_if, opt_non_directory, id) == status::success);
+    // Not emptied in the store: S3 and a versioned bucket see one change, the close's.
+    CHECK(c.store.objects["readme.txt"] == "hello from the store");
+    CHECK(c.write(id, 0, "new") == status::success);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.store.objects["readme.txt"] == "new");
+    // A file made is in the store at its CREATE, empty.
+    REQUIRE(c.create("fresh.txt", disp_overwrite_if, opt_non_directory, id) == status::success);
+    CHECK(c.store.objects.count("fresh.txt") == 1);
+    CHECK(c.store.objects["fresh.txt"].empty());
+    REQUIRE(c.close(id) == status::success);
+}
