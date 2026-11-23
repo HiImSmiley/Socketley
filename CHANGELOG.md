@@ -115,7 +115,9 @@ file holding one keeps the lines read before it, as any refused file does.
   `zlib@openssh.com` and `check-file`, and the Nextcloud clients (status.php, OCS,
   Login Flow v2, `remote.php/dav`, chunked uploads). `stats` counts SMB's
   compressed frames (`share_smb_compressed_in`, `_out`) and bound channels
-  (`share_smb_channels_bound`).
+  (`share_smb_channels_bound`). SMB application instances (APP_INSTANCE_ID and
+  _VERSION) close the open a failed-over client's old node held; persistent opens
+  keep their byte-range locks through a worker restart.
 - idp: a KDC proxy (MS-KKDCP) at `POST /KdcProxy`.
 
 Three more come with the fleet:

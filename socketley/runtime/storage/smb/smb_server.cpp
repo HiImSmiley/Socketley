@@ -764,6 +764,68 @@ connection* connection::holder_of(uint64_t sid) const
     return s != it->second->m_sessions.end() && s->second.valid && !s->second.guest ? it->second : nullptr;
 }
 
+bool connection::close_app_instance(const open& app, const std::string& share, const std::string& key)
+{
+    const auto same = [&](const open& o, const std::string& guid)
+    {
+        return !o.app_id.empty() && o.app_id == app.app_id && o.key == key && o.persist_share == share && guid != app.client_guid;
+    };
+    // MS-SMB2 3.3.5.9.15: an open of a version not older than the one asking stays, and the CREATE fails.
+    const auto stays = [&app](const open& o)
+    {
+        return app.app_versioned && o.app_versioned && (o.app_high > app.app_high || (o.app_high == app.app_high && o.app_low >= app.app_low));
+    };
+    if (m_cfg.durable)
+        for (const auto& [id, e] : m_cfg.durable->parked)
+            if (const auto* o = static_cast<const open*>(e.open.get()); o && same(*o, o->client_guid) && stays(*o))
+                return false;
+    std::vector<connection*> others;
+    if (m_cfg.sessions)
+        for (const auto& [sid, c] : m_cfg.sessions->by_id)
+            if (c != this && std::find(others.begin(), others.end(), c) == others.end())
+                others.push_back(c);
+    for (connection* c : others)
+        for (const auto& [vid, o] : c->m_opens)
+            if (same(o, std::string(reinterpret_cast<const char*>(c->m_offer.client_guid.data()), 16)) && stays(o))
+                return false;
+    // Parked ones let go of as their time running out would; live ones closed by the server.
+    if (m_cfg.durable)
+        for (auto it = m_cfg.durable->parked.begin(); it != m_cfg.durable->parked.end();)
+        {
+            const auto* o = static_cast<const open*>(it->second.open.get());
+            if (o && same(*o, o->client_guid))
+            {
+                auto release = std::move(it->second.release);
+                it = m_cfg.durable->parked.erase(it);
+                if (release)
+                    release();
+            }
+            else
+                ++it;
+        }
+    for (connection* c : others)
+    {
+        std::vector<uint64_t> gone;
+        for (const auto& [vid, o] : c->m_opens)
+            if (same(o, std::string(reinterpret_cast<const char*>(c->m_offer.client_guid.data()), 16)))
+                gone.push_back(vid);
+        for (const uint64_t vid : gone)
+            c->close_by_server(vid);
+    }
+    return true;
+}
+
+void connection::close_by_server(uint64_t vid)
+{
+    const auto it = m_opens.find(vid);
+    if (it == m_opens.end())
+        return;
+    end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
+    end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::file_closed);
+    let_go(it->second);
+    drop_open(vid);
+}
+
 void connection::persist(const open& o)
 {
     if (!o.persistent || !m_cfg.durable)
@@ -3533,6 +3595,29 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 ask.lease.want = cached_of_oplock(q.oplock);
                 ask.lease.level_only = true;
             }
+            // An application instance (MS-SMB2 3.3.5.9.13, .15): the open another client made of this file under the
+            // same AppInstanceId is closed first, or this CREATE refused where that one's version is not older.
+            open app;
+            app.client_guid.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+            if (m_dialect >= dialect_300 && !dir)
+                for (const create_context& c : q.contexts)
+                {
+                    if (c.name == std::string_view("\x45\xBC\xA6\x6A\xEF\xA7\xF7\x4A\x90\x08\xFA\x46\x2E\x14\x4D\x74", 16) &&
+                        c.data.size() >= 20 && c.data.substr(4, 16).find_first_not_of('\0') != std::string_view::npos)
+                        app.app_id.assign(c.data.substr(4, 16));
+                    else if (c.name == std::string_view("\xB9\x82\xD0\xB7\x3B\x56\x07\x4F\xA0\x7B\x52\x4A\x81\x16\xA0\x10", 16) &&
+                             c.data.size() >= 24 && m_dialect >= dialect_311)
+                    {
+                        app.app_versioned = true;
+                        app.app_high = le64(c.data, 8);
+                        app.app_low = c.data.size() >= 24 ? le64(c.data, 16) : 0;
+                    }
+                }
+            if (!app.app_id.empty() && !close_app_instance(app, share.name, key))
+            {
+                r(status::file_forced_closed, {});
+                return;
+            }
             // A folder's lease (directory leasing, 3.0 and up) is a v2 lease of reads and handles; the open table grants
             // no write caching on one. An oplock of a folder there is none of.
             leased = leased && (!dir || (asked.v2 && m_dialect >= dialect_300));
@@ -3540,7 +3625,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             auto attempt = std::make_shared<std::function<void(uint64_t)>>();
             std::weak_ptr<std::function<void(uint64_t)>> again = attempt;
             *attempt = [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, r, n2, fresh2, dir, held,
-                        ask, asked, leased, oplock, again](uint64_t aid)
+                        ask, asked, leased, oplock, again, app](uint64_t aid)
             {
             const auto answer = [this, aid, r](uint32_t st, std::string body)
             {
@@ -3551,7 +3636,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             };
             m_store.open(who, share, held, ask,
                          [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, answer, r, n2, fresh2,
-                          dir, asked, leased, oplock, aid, ask, keep = again.lock()](fs::fs_err e,
+                          dir, asked, leased, oplock, aid, ask, app, keep = again.lock()](fs::fs_err e,
                                                                               std::shared_ptr<fs::handle> hd,
                                                                               fs::open_got got)
             {
@@ -3628,6 +3713,13 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     break;
                 }
             o.cached = got.lease_state;
+            o.client_guid = app.client_guid;
+            o.persist_user = who.user;
+            o.persist_share = share.name;
+            o.app_id = app.app_id;
+            o.app_versioned = app.app_versioned;
+            o.app_high = app.app_high;
+            o.app_low = app.app_low;
             // An id that is the same for the key at every open, which a client takes for its inode number.
             if (!o.n.file_id)
                 o.n.file_id = stable_id(share.bucket, o.key);
@@ -3675,11 +3767,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             if (o.durable)
                 a.contexts.emplace_back(durable_ctx_name, durable_ctx);
             if (o.persistent)
-            {
-                o.persist_user = who.user;
-                o.persist_share = share.name;
                 persist(o);
-            }
             // AlSi: the room a new file asked for is what it is said to take until it is written (no space is held:
             // a file's bytes go to a staging file that grows as they come).
             for (const create_context& c : q.contexts)

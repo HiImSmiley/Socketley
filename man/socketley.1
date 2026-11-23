@@ -15971,9 +15971,14 @@ continuously available over SMB 3 (CONTINUOUS_AVAILABILITY): a client's opens
 of it are persistent, kept through a restart of the worker (an update) in
 .IR <dir>/.fs/handles.<shard> ,
 their writes committed as the old worker ends, and taken back by the client when
-it connects again, for the time it asked (two minutes without it). What a worker
-that crashes had not committed is lost, as on any file server without
-write-through.
+it connects again, for the time it asked (two minutes without it), with their
+share modes, leases and byte-range locks. What a worker that crashes had not
+committed is lost, as on any file server without write-through. On any share, an
+open made under an application instance (SMB2_CREATE_APP_INSTANCE_ID, what a
+failover cluster's node sends) closes the open another client made of the same
+file under the same instance, as Windows does when a clustered application
+moves; one of an older _VERSION is refused (STATUS_FILE_FORCED_CLOSED). Only the
+opens of the shard the client is served by are seen.
 .TP
 .B case
 .B insensitive

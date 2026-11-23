@@ -352,6 +352,13 @@ private:
         // holds, which that line keeps for the next worker too (MS-SMB2 3.3.5.9.12: a CA handle keeps its locks).
         std::string persist_user, persist_share;
         std::vector<fs::range_req> held;
+        // The client that made it (its ClientGuid) and the application instance it was made under
+        // (SMB2_CREATE_APP_INSTANCE_ID and _VERSION), which a later open of the same instance from another client
+        // closes it by (MS-SMB2 3.3.5.9.13).
+        std::string client_guid;
+        std::string app_id;
+        bool        app_versioned{false};
+        uint64_t    app_high{0}, app_low{0};
         // A named stream of the file (`name:stream`, share_P76 8.2.5): its bytes held here whole, written to the
         // stream area at a FLUSH or the CLOSE when changed.
         std::string stream;
@@ -703,6 +710,11 @@ private:
     void finish_binding();
     // A persistent open's line in the durable table, written again as it is now (its locks included).
     void persist(const open& o);
+    // The opens of this shard of `key` in `share` under the application instance `app` that other clients made: closed,
+    // parked ones too; false where one of them has a version this one's does not pass (FILE_FORCED_CLOSED).
+    bool close_app_instance(const open& app, const std::string& share, const std::string& key);
+    // An open closed by the server, as at the end of its connection: its writes made, its waits ended.
+    void close_by_server(uint64_t vid);
     // What a LOCK that was granted or an unlock that was done leaves a persistent open holding.
     void track_locks(open& o, const std::vector<fs::range_req>& ranges, bool unlock);
     std::map<uint64_t, waiting> m_pending;
