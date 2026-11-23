@@ -1786,6 +1786,18 @@ void stream_run::write_partition_map()
         LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the partition map: " + why).c_str());
 }
 
+void stream_run::notify_topic(std::string_view event, std::string_view topic, size_t partitions, std::string_view more)
+{
+    // The broker's own topics (the audit, the daemon's events, __*) are made and dropped by it, not by anyone told.
+    if (topic_is_daemons(topic))
+        return;
+    std::string f = "\"topic\":";
+    socketley::json::quote_into(f, topic);
+    f += ",\"partitions\":" + std::to_string(partitions);
+    f += more;
+    notify(event, f);
+}
+
 void stream_run::notify(std::string_view event, std::string_view fields)
 {
     if (!m_notify)
@@ -2157,10 +2169,7 @@ void stream_run::grow_topic(topic_meta& t, int32_t count)
     }
     if (t.owners.size() != was)
     {
-        std::string f = "\"topic\":";
-        socketley::json::quote_into(f, t.name);
-        f += ",\"partitions\":" + std::to_string(t.owners.size()) + ",\"before\":" + std::to_string(was);
-        notify("stream.topic.grown", f);
+        notify_topic("stream.topic.grown", t.name, t.owners.size(), ",\"before\":" + std::to_string(was));
         tell_script(true, "altered", t.name);
     }
 }
@@ -2380,10 +2389,7 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
     if (!open_partitions(why))
         LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
     tell_siblings();
-    std::string f = "\"topic\":";
-    socketley::json::quote_into(f, name);
-    f += ",\"partitions\":" + std::to_string(partitions);
-    notify("stream.topic.created", f);
+    notify_topic("stream.topic.created", name, static_cast<size_t>(partitions));
     tell_script(true, "created", name);
     return err::none;
 }
@@ -2426,10 +2432,7 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
     if (!save_topics(why))
         return err::unknown_server_error;
     tell_siblings();
-    std::string f = "\"topic\":";
-    socketley::json::quote_into(f, gone);
-    f += ",\"partitions\":" + std::to_string(n);
-    notify("stream.topic.deleted", f);
+    notify_topic("stream.topic.deleted", gone, static_cast<size_t>(n));
     tell_script(true, "deleted", gone);
     return err::none;
 }

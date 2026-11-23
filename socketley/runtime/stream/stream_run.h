@@ -685,6 +685,8 @@ private:
     // (shared/ipc/stream_partition_map.h); written by whichever shard changed the topics, and by shard 0 at start.
     void write_partition_map();
     // One of the stream's own events to every --notify-targets target: `event` and the JSON fields after it.
+    // A topic's event (created, grown, deleted) to --notify-targets, the broker's own topics left out.
+    void notify_topic(std::string_view event, std::string_view topic, size_t partitions, std::string_view more = {});
     void notify(std::string_view event, std::string_view fields);
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
