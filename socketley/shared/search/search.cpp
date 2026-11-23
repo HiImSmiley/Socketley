@@ -1094,6 +1094,17 @@ private:
     // Per node and typo level of a term of many words, what attributeRank and wordPosition read of each document.
     std::unordered_map<uint64_t, term_reach> m_reach;
     const term_reach* reach_of(size_t node_index, uint8_t level);
+    // The documents a bulk table is made over: the words bucket of the document being ranked (set by rank_of), or
+    // every candidate. Ranking stops once a page is full, mostly inside the first bucket, while the candidates of a
+    // relaxed query hold every document of its first words alone.
+    int m_scope_bucket{-1};
+    const bitmap& scope() const
+    {
+        return m_scope_bucket >= 0 && static_cast<size_t>(m_scope_bucket) < m_bucket_docs.size()
+                   ? m_bucket_docs[static_cast<size_t>(m_scope_bucket)]
+                   : m_universe;
+    }
+    uint64_t scope_key() const { return static_cast<uint64_t>(m_scope_bucket + 1) << 40; }
     // Whether a node is ranked in bulk, by one pass over every entry of its words, rather than by a search per
     // document per word: a range has no word of its own to search for; otherwise whichever costs less, a search
     // costing some eight entries' worth.
@@ -1667,7 +1678,12 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
     const node& nd = m_nodes[node_index];
     if (!bulk(node_index))
         return nullptr;
-    const uint64_t key = (static_cast<uint64_t>(node_index) << 2) | level;
+    // A table of least positions alone (a prefix at the query's start) is the same whatever documents it is for.
+    const uint32_t qpos = m_q.terms[nd.first].pos;
+    bool scoped = false;
+    for (const deriv& d : nd.derivs)
+        scoped |= std::min<uint8_t>(d.typos, 2) == level && !(d.range && qpos == 0);
+    const uint64_t key = ((static_cast<uint64_t>(node_index) << 2) | level) | (scoped ? scope_key() : 0);
     auto [it, made] = m_reach.try_emplace(key);
     term_reach& r = it->second;
     if (!made)
@@ -1675,7 +1691,6 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
     const size_t count = m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1;
     r.weight.make(count);
     r.distance.make(count);
-    const uint32_t qpos = m_q.terms[nd.first].pos;
     for (const deriv& d : nd.derivs)
     {
         if (std::min<uint8_t>(d.typos, 2) != level)
@@ -1699,9 +1714,9 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
         if (d.range && qpos == 0)
             m_words.each_range_least_position(d.words[0], take);
         else if (d.range)
-            m_words.each_range_position_in(d.words[0], m_universe, take);
+            m_words.each_range_position_in(d.words[0], scope(), take);
         else
-            m_words.each_position_in(d.words[k], m_universe, take);
+            m_words.each_position_in(d.words[k], scope(), take);
     }
     return &r;
 }
@@ -1742,7 +1757,8 @@ void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_w
     };
     if (bulk(static_cast<size_t>(&n - m_nodes.data())))
     {
-        const uint64_t key = (static_cast<uint64_t>(&n - m_nodes.data()) << 3) | (uint64_t{level} << 1) | (last_word ? 1u : 0u);
+        const uint64_t key = ((static_cast<uint64_t>(&n - m_nodes.data()) << 3) | (uint64_t{level} << 1) | (last_word ? 1u : 0u)) |
+                             scope_key();
         auto [it, made] = m_pos_tables.try_emplace(key);
         auto& t = it->second;
         if (made)
@@ -1751,10 +1767,10 @@ void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_w
                 if (std::min<uint8_t>(d.typos, 2) != level)
                     continue;
                 else if (d.range)   // the candidates' positions alone: no other document is ranked
-                    m_words.each_range_position_in(d.words[0], m_universe,
+                    m_words.each_range_position_in(d.words[0], scope(),
                                                    [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
                 else
-                    m_words.each_position_in(word_of(d), m_universe,
+                    m_words.each_position_in(word_of(d), scope(),
                                              [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
             group_by_doc(t);
         }
@@ -1776,6 +1792,7 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
     if (detail)
         p.key = rule;
     doc_match& m = match_of(o);
+    m_scope_bucket = m.words_bucket;
     static const std::vector<bool> none;
     const std::vector<bool>& active = m_active.empty() ? none : m_active[static_cast<size_t>(std::max(0, m.words_bucket))];
     if (kind == rule_kind::words)
@@ -2417,6 +2434,8 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
     const bool one_term = m_nodes.size() == 1 && m_q.terms.size() == 1 && m_bucket_docs.size() == 1 &&
                           (kind == rule_kind::attribute_rank || kind == rule_kind::word_position);
     const term_reach* one_reach[4] = {};
+    if (one_term)
+        m_scope_bucket = 0;   // the one bucket, as match_of() gives every document ranked here
     if (one_term)
         for (uint8_t l = 0; l < 3; ++l)
             if (!m_nodes[0].level[l].empty())
