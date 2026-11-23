@@ -48,7 +48,8 @@ lab_up "$T" || { echo "  FATAL: the lab did not come up"; exit 2; }
 # ── file ────────────────────────────────────────────────────────────────────
 "$BIN" create dns tf -p 53 --bind 127.0.0.1 --recursion local --dnstap "$T/tap.fstrm" --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
-dig +tries=1 +time=5 @127.0.0.1 www.example.lab A +short >/dev/null 2>&1
+# From a port of the test's choosing, so the frames' client port can be compared.
+dig +tries=1 +time=5 -b 127.0.0.1#45353 @127.0.0.1 www.example.lab A +short >/dev/null 2>&1
 dig +tries=1 +time=5 +tcp @127.0.0.1 mail.example.lab A +short >/dev/null 2>&1
 sleep 1
 "$BIN" stop tf >/dev/null 2>&1
@@ -56,7 +57,8 @@ sleep 0.5
 out=$(python3 "$HERE/lib_dnstap.py" read "$T/tap.fstrm" 2>&1)
 expect "START names dnstap's content type" "$(head -1 <<<"$out")" "content-type protobuf:dnstap.Dnstap"
 expect "and STOP ends it" "$(tail -1 <<<"$out")" "stop"
-has "a CLIENT_QUERY over UDP from the client" "$out" "5 1 1 127.0.0.1:"
+has "a CLIENT_QUERY over UDP from the client, its address and port" "$out" "5 1 1 127.0.0.1:45353 "
+has "its CLIENT_RESPONSE to the same address and port" "$out" "6 1 1 127.0.0.1:45353 "
 has "for the question's name" "$(grep '^5 1 1 ' <<<"$out")" "www.example.lab. 1 0 tf"
 has "its CLIENT_RESPONSE, with the question and the answer" "$(grep '^6 1 1 ' <<<"$out")" "www.example.lab. 1 1 tf"
 has "the TCP one as TCP" "$(grep '^6 1 2 ' <<<"$out")" "mail.example.lab."
