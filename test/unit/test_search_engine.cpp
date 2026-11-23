@@ -1152,3 +1152,19 @@ TEST_CASE("a whole merge leaves one segment and no deleted document's bytes, and
     CHECK(ids(*copy->current(), q("qzxerasable")).empty());
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
+
+TEST_CASE("a view's typo words are walked once and kept with it: asked again the same, a later view finds later words")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","t":"strawberry fields"})", R"({"id":"2","t":"strawbery jam"})"});
+    const auto v1 = ix->current();
+    CHECK(ids(*v1, q("strawberri")) == v{"1", "2"});
+    CHECK(v1->typos_kept.made.size() >= 1);
+    CHECK(ids(*v1, q("strawberri")) == v{"1", "2"});   // the kept walk answers as the first did
+    add(*ix, {R"({"id":"3","t":"strawberrie tart"})"});
+    const auto v2 = ix->current();
+    CHECK(v2->typos_kept.made.empty());
+    const auto got = ids(*v2, q("strawberri"));
+    CHECK(std::find(got.begin(), got.end(), "3") != got.end());
+    CHECK(ids(*v1, q("strawberri")) == v{"1", "2"});   // the first view still its own words
+}

@@ -142,6 +142,24 @@ struct view
         std::map<std::pair<std::string, bool>, std::shared_ptr<const field_values>> made;
     };
     mutable values_memo values_kept;
+
+    // The words within so many typos of a query word (or of a start of them), as the typo walk over every segment
+    // found them for this view: (word, distance) in byte order, the words the view's segments hold.  Kept for at most
+    // 4,096 query words, then begun again; a copy of the view starts with none, as values_kept does.
+    struct typo_memo
+    {
+        typo_memo() = default;
+        typo_memo(const typo_memo&) {}
+        typo_memo& operator=(const typo_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            return *this;
+        }
+        std::mutex mu;
+        std::unordered_map<std::string, std::shared_ptr<const std::vector<std::pair<const std::string*, uint32_t>>>> made;
+    };
+    mutable typo_memo typos_kept;
 };
 
 // One change to an index.

@@ -720,18 +720,36 @@ namespace
 template <typename F>
 void typo_walk(word_docs& words, const std::string& q, uint32_t max, bool prefix, F&& fn)
 {
-    const std::vector<uint32_t> a = cps_of(q);
-    std::vector<std::pair<const std::string*, uint32_t>> found;
-    for (const auto& seg : words.view_of().segs)
-        typo_walk_segment(*seg, a, max, prefix, found);
-    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) { return *x.first < *y.first; });
-    for (size_t k = 0; k < found.size(); ++k)
+    // Made once a view for a query word: as a person types, every search asks again for the starts typed before.
+    const view& v = words.view_of();
+    std::string key = q;
+    key += '\0';
+    key += static_cast<char>('0' + max);
+    key += prefix ? 'p' : 'w';
+    std::shared_ptr<const std::vector<std::pair<const std::string*, uint32_t>>> kept;
     {
-        if (k > 0 && *found[k].first == *found[k - 1].first)
-            continue;
-        if (!fn(*found[k].first, found[k].second))
-            return;
+        std::lock_guard lock(v.typos_kept.mu);
+        if (const auto it = v.typos_kept.made.find(key); it != v.typos_kept.made.end())
+            kept = it->second;
     }
+    if (!kept)
+    {
+        const std::vector<uint32_t> a = cps_of(q);
+        auto found = std::make_shared<std::vector<std::pair<const std::string*, uint32_t>>>();
+        for (const auto& seg : v.segs)
+            typo_walk_segment(*seg, a, max, prefix, *found);
+        std::sort(found->begin(), found->end(), [](const auto& x, const auto& y) { return *x.first < *y.first; });
+        found->erase(std::unique(found->begin(), found->end(), [](const auto& x, const auto& y) { return *x.first == *y.first; }),
+                     found->end());
+        kept = found;
+        std::lock_guard lock(v.typos_kept.mu);
+        if (v.typos_kept.made.size() >= 4096)
+            v.typos_kept.made.clear();
+        v.typos_kept.made.emplace(std::move(key), kept);
+    }
+    for (const auto& [w, d] : *kept)
+        if (!fn(*w, d))
+            return;
 }
 
 // One way a query term is found: a word (or a phrase's words) and what it costs.
