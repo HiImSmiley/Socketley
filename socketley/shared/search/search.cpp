@@ -2687,6 +2687,22 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         stack.pop_back();
         return;
     }
+    // The words rule over every candidate: its groups are the words buckets, disjoint and best first, so they are
+    // taken in turn until the page is full -- not every candidate ranked a document at a time (a query of "the" and
+    // rarer words had some 800,000 to rank, while the page came from its first bucket alone).
+    if (kind == rule_kind::words && !legacy && !m_bucket_docs.empty() && docs.size() == m_universe.size())
+    {
+        for (size_t b = 0; b < m_bucket_docs.size() && !m_stop && m_out.size() < m_need; ++b)
+        {
+            if (m_bucket_docs[b].empty())
+                continue;
+            std::vector<ordinal> group = m_bucket_docs[b].to_vector();
+            stack.push_back(rank_of(r, kind, group.front(), true));
+            bucket_sort(group, rule + 1, stack);
+            stack.pop_back();
+        }
+        return;
+    }
     struct lite
     {
         ordinal o;
