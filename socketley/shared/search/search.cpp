@@ -191,6 +191,30 @@ bool numeric_word(std::string_view w)
 
 // Every segment's documents of a word, through the fields a search reads; the normal set leaves out what typos may
 // not reach.
+// The documents a ranking table is made for: the set, how many, and the same as one bit a document, so that testing
+// each entry of a word against it is a load, not a search of the set's container (a fifth of W5 at 1 M).
+struct scope_set
+{
+    const bitmap* set{nullptr};
+    uint64_t n{0};
+    std::vector<uint64_t> bits;
+    explicit scope_set(const bitmap& b) : set(&b), n(b.size())
+    {
+        if (b.empty())
+            return;
+        bits.assign(static_cast<size_t>(b.max() >> 6) + 1, 0);
+        b.each([this](uint32_t o) {
+            bits[o >> 6] |= uint64_t{1} << (o & 63);
+            return true;
+        });
+    }
+    bool contains(uint32_t o) const
+    {
+        const size_t w = o >> 6;
+        return w < bits.size() && ((bits[w] >> (o & 63)) & 1);
+    }
+};
+
 class word_docs
 {
 public:
@@ -408,28 +432,26 @@ public:
     // The same, of the entries whose document `only` holds alone: an entry of another is passed over before any of
     // its positions is read, and a word's positions are read entry by entry, not whole.
     template <typename F>
-    void each_range_position_in(const std::string& prefix, const bitmap& only, F&& fn)
+    void each_range_position_in(const std::string& prefix, const scope_set& only, F&& fn)
     {
         const auto ranges = prefix_range(prefix);
-        const uint64_t only_n = only.size();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
             for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
-                each_entry_in(i, at, only, only_n, fn);
+                each_entry_in(i, at, only, fn);
     }
     template <typename F>
-    void each_position_in(const std::string& w, const bitmap& only, F&& fn)
+    void each_position_in(const std::string& w, const scope_set& only, F&& fn)
     {
-        const uint64_t only_n = only.size();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
             const segment& s = *m_v.segs[i];
             const size_t at = s.first_word_at_or_after(w);
             if (at < s.words.size() && s.words[at] == w)
-                each_entry_in(i, at, only, only_n, fn);
+                each_entry_in(i, at, only, fn);
         }
     }
     template <typename F>
-    void each_entry_in(size_t i, size_t at, const bitmap& only, uint64_t only_n, F&& fn)
+    void each_entry_in(size_t i, size_t at, const scope_set& only, F&& fn)
     {
         const segment& s = *m_v.segs[i];
         const bitmap& gone = *m_v.deleted[i];
@@ -444,12 +466,12 @@ public:
         };
         // Far fewer documents asked about than the word has (a common word, a page's words bucket): each looked up
         // in its entries, which are ascending, rather than every entry tested against them.
-        if (n > 256 && only_n * 32 < n)
+        if (n > 256 && only.n * 32 < n)
         {
             const size_t end = from + n;
             const uint32_t first = s.post_doc.at(from), last = s.post_doc.at(end - 1);
             size_t cur = from;
-            only.each([&](uint32_t o) {
+            only.set->each([&](uint32_t o) {
                 if (o < first)
                     return true;
                 if (o > last)
@@ -1201,11 +1223,16 @@ private:
     // every candidate. Ranking stops once a page is full, mostly inside the first bucket, while the candidates of a
     // relaxed query hold every document of its first words alone.
     int m_scope_bucket{-1};
-    const bitmap& scope() const
+    std::vector<std::unique_ptr<scope_set>> m_scopes;   // by bucket + 1, the candidates first; made when first asked
+    const scope_set& scope()
     {
-        return m_scope_bucket >= 0 && static_cast<size_t>(m_scope_bucket) < m_bucket_docs.size()
-                   ? m_bucket_docs[static_cast<size_t>(m_scope_bucket)]
-                   : m_universe;
+        const bool bucket = m_scope_bucket >= 0 && static_cast<size_t>(m_scope_bucket) < m_bucket_docs.size();
+        const size_t at = bucket ? static_cast<size_t>(m_scope_bucket) + 1 : 0;
+        if (m_scopes.size() <= at)
+            m_scopes.resize(at + 1);
+        if (!m_scopes[at])
+            m_scopes[at] = std::make_unique<scope_set>(bucket ? m_bucket_docs[at - 1] : m_universe);
+        return *m_scopes[at];
     }
     uint64_t scope_key() const { return static_cast<uint64_t>(m_scope_bucket + 1) << 40; }
     // Whether a node is ranked in bulk, by one pass over every entry of its words, rather than by a search per
