@@ -1,4 +1,5 @@
 #include "query.h"
+#include "block_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -683,6 +684,7 @@ void query_fields(const query_node& q, std::vector<std::string>& out)
 
 scored_docs run_query(const view& v, const query_node& q, const field_stats& stats)
 {
+    const cache_budget budget(cache_budget::query());
     runner r{v, stats};
     double constant = 0;
     scored_docs out = r.run(q, constant);

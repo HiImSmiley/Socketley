@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "../../socketley/shared/json/json_doc.h"
+#include "../../socketley/shared/search/block_cache.h"
 #include "../../socketley/shared/search/bm25.h"
 #include "../../socketley/shared/search/cjk_dict.h"
 #include "../../socketley/shared/search/dates.h"
@@ -325,4 +326,53 @@ TEST_CASE("a segment file's checksum is checked, a flipped byte found")
     CHECK_FALSE(segment::check_file(bad));
     CHECK_FALSE(segment::check_file("SKLSEG01"));
     CHECK_FALSE(segment::check_file("XXXXXXXX" + body + f.substr(f.size() - 4)));
+}
+
+TEST_CASE("a search's cache budget: what it reads past it is used and not kept, nested scopes share the outer one")
+{
+    set_doc_cache_bytes(64u << 20);
+    const uint64_t file = cache_file_id();
+    const auto entry = [] { return std::make_shared<const std::string>(10000, 'x'); };
+    const uint64_t passed0 = doc_cache_counts().passed;
+    {
+        const cache_budget budget(100000);
+        for (uint32_t n = 0; n < 50; ++n)
+        {
+            const auto got = cache_put(cache_key(file, 7, n), entry(), 10000);
+            CHECK(got != nullptr);
+        }
+        // The last few it did not keep are still at hand to the same reader.
+        CHECK(cache_get(cache_key(file, 7, 49)) != nullptr);
+        CHECK(cache_get(cache_key(file, 7, 46)) != nullptr);
+    }
+    CHECK(doc_cache_counts().passed - passed0 == 40);
+    size_t kept = 0;
+    for (uint32_t n = 0; n < 50; ++n)
+        kept += cache_get(cache_key(file, 7, n)) != nullptr;
+    CHECK(kept == 10);
+    CHECK(cache_get(cache_key(file, 7, 49)) == nullptr);
+    {
+        const cache_budget outer(100000);
+        {
+            const cache_budget inner(1u << 20);
+            for (uint32_t n = 100; n < 106; ++n)
+                cache_put(cache_key(file, 7, n), entry(), 10000);
+        }
+        // The inner one had what the outer one had left, and took 60,000 of it.
+        size_t more = 0;
+        for (uint32_t n = 200; n < 210; ++n)
+            more += cache_put(cache_key(file, 7, n), entry(), 10000) != nullptr;
+        CHECK(more == 10);
+    }
+    kept = 0;
+    for (uint32_t n = 100; n < 210; ++n)
+        kept += cache_get(cache_key(file, 7, n)) != nullptr;
+    CHECK(kept == 10);
+    {
+        // A merge keeps nothing at all.
+        const cache_budget none(0);
+        cache_put(cache_key(file, 7, 300), entry(), 10000);
+    }
+    CHECK(cache_get(cache_key(file, 7, 300)) == nullptr);
+    cache_drop_file(file);
 }

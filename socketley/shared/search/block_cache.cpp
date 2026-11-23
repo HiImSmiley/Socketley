@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -30,7 +32,7 @@ struct the_cache
     // Each file's keys, so a file closed lets its entries go; a key evicted meanwhile is simply not found.
     std::unordered_map<uint64_t, std::unordered_set<std::string>> by_file;
     size_t held{0};
-    uint64_t hits{0}, misses{0}, read_bytes{0};
+    uint64_t hits{0}, misses{0}, read_bytes{0}, passed{0};
     size_t bound{static_cast<size_t>(settings::number<int64_t>("SOCKETLEY_SEARCH_DOC_CACHE").value_or(64) << 20)};
 };
 
@@ -38,6 +40,22 @@ the_cache& cache()
 {
     static the_cache c;
     return c;
+}
+
+// The budget of the scope a thread is in, if any.
+thread_local bool t_budget_on = false;
+thread_local size_t t_budget_left = 0;
+// The last entries a scope read and did not keep, so a reader going through a file in order (a merge, a document a
+// time from its block) does not read the same block again; let go with the outermost scope.
+thread_local std::array<std::pair<std::string, std::shared_ptr<const void>>, 4> t_recent;
+thread_local size_t t_recent_next = 0;
+
+std::shared_ptr<const void> recent(const std::string& key)
+{
+    for (const auto& [k, v] : t_recent)
+        if (v && k == key)
+            return v;
+    return nullptr;
 }
 
 uint64_t file_of(const std::string& key)
@@ -71,6 +89,9 @@ std::string cache_key(uint64_t file, uint32_t kind, uint32_t n)
 
 std::shared_ptr<const void> cache_get(const std::string& key)
 {
+    if (t_budget_on)
+        if (auto v = recent(key))
+            return v;
     the_cache& c = cache();
     std::lock_guard lock(c.mu);
     if (auto* v = c.entries.touch(key))
@@ -82,9 +103,45 @@ std::shared_ptr<const void> cache_get(const std::string& key)
     return nullptr;
 }
 
+cache_budget::cache_budget(size_t bytes)
+    : m_start(t_budget_on ? std::min(bytes, t_budget_left) : bytes), m_prev_left(t_budget_left), m_prev_on(t_budget_on)
+{
+    t_budget_on = true;
+    t_budget_left = m_start;
+}
+
+cache_budget::~cache_budget()
+{
+    const size_t used = m_start - t_budget_left;
+    t_budget_on = m_prev_on;
+    t_budget_left = m_prev_on ? m_prev_left - std::min(used, m_prev_left) : m_prev_left;
+    if (!m_prev_on)
+        t_recent = {};
+}
+
+size_t cache_budget::query()
+{
+    static const size_t mib = static_cast<size_t>(settings::number<int64_t>("SOCKETLEY_SEARCH_QUERY_CACHE").value_or(64));
+    return mib << 20;
+}
+
 std::shared_ptr<const void> cache_put(const std::string& key, std::shared_ptr<const void> obj, size_t bytes)
 {
     the_cache& c = cache();
+    if (t_budget_on && bytes > t_budget_left)
+    {
+        // Past the scope's budget: used by the reader, not kept, unless another reader kept it meanwhile.
+        {
+            std::lock_guard lock(c.mu);
+            ++c.passed;
+            if (auto* v = c.entries.find(key))
+                return v->obj;
+        }
+        t_recent[t_recent_next++ % t_recent.size()] = {key, obj};
+        return obj;
+    }
+    if (t_budget_on)
+        t_budget_left -= bytes;
     std::lock_guard lock(c.mu);
     auto [v, made] = c.entries.use(std::string(key));
     if (!made)
@@ -150,7 +207,7 @@ size_t doc_cache_held()
 doc_cache_figures doc_cache_counts()
 {
     std::lock_guard lock(cache().mu);
-    return {cache().hits, cache().misses, cache().read_bytes};
+    return {cache().hits, cache().misses, cache().read_bytes, cache().passed};
 }
 
 bool read_at(int fd, uint64_t at, size_t len, std::string& out)

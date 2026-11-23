@@ -1,4 +1,5 @@
 #include "index.h"
+#include "block_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -1235,6 +1236,8 @@ bool index::store_manifest(const std::string& text, std::string& why) const
 
 std::optional<built_batch> index::plan_merge(bool write_manifest) const
 {
+    // A merge reads its segments whole once: none of it is kept in the cache searches read through.
+    const cache_budget keep_none(0);
     const view& v = *m_view;
     if (v.segs.size() <= m_opts.max_segments)
         return std::nullopt;
@@ -1353,6 +1356,8 @@ size_t index::ram_bytes() const
 
 std::optional<built_batch> index::flush(uint64_t journal_from) const
 {
+    // A merge reads its segments whole once: none of it is kept in the cache searches read through.
+    const cache_budget keep_none(0);
     const view& v = *m_view;
     if (m_ram_ids.empty() || m_opts.dir.empty())
         return std::nullopt;

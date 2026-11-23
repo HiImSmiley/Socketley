@@ -917,6 +917,7 @@ std::string search_run::stats() const
     line("cache_misses", "", cache.misses);
     line("cache_bytes", "", doc_cache_held());
     line("fetch_bytes", "", cache.read_bytes);
+    line("cache_passed", "", cache.passed);
     m_fig.search_time.put(out, "search_latency");
     m_fig.task_time.put(out, "task_latency");
     return out;

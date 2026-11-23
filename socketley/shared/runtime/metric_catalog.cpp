@@ -739,6 +739,8 @@ constexpr field search_fields[] = {
     counter("cache_misses", "socketley_search_cache_misses_total", "Document blocks read from their file."),
     gauge("cache_bytes", "socketley_search_cache_bytes", "Bytes of document blocks the block cache holds.", merge::max),
     counter("fetch_bytes", "socketley_search_fetch_bytes_total", "Bytes of document blocks read from disk."),
+    counter("cache_passed", "socketley_search_cache_passed_total",
+            "Pages a search or a merge read past its budget, used and not kept in the cache."),
     histogram("search_latency", "socketley_search_request_seconds", "The time each search, multi-search or facet search took."),
     histogram("task_latency", "socketley_search_task_seconds", "The time each task took, from its start to its end."),
 };

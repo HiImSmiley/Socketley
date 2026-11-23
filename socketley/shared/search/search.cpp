@@ -1,4 +1,5 @@
 #include "search.h"
+#include "block_cache.h"
 #include "stem.h"
 
 #include <algorithm>
@@ -3210,6 +3211,7 @@ bool searcher::run(search_result& out, search_error& err)
 bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
                 const std::string& index_uid)
 {
+    const cache_budget budget(cache_budget::query());
     out = search_result{};
     searcher s(v, r, index_uid);
     return s.run(out, err);
@@ -3340,6 +3342,8 @@ int compare_merge_values(const std::vector<merge_value>& av, double ascore, cons
 bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
                 search_error& err, const std::string& index_uid)
 {
+    // One budget over every partition the search reads.
+    const cache_budget budget(cache_budget::query());
     if (parts.size() == 1)
         return run_search(*parts[0], r, out, err, index_uid);
     out = search_result{};

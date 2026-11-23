@@ -277,6 +277,8 @@ inline constexpr setting table[] = {
      "MiB of search documents opened from disk a process keeps, every search index of the process sharing them"},
     {"SOCKETLEY_SEARCH_THREADS", kind::number, audience::tuning, 0, 64, "2",
      "threads a search runtime's shard runs the searches of indexes on disk or large on, off its loop; 0 runs every one on it"},
+    {"SOCKETLEY_SEARCH_QUERY_CACHE", kind::number, audience::tuning, 0, 1 << 20, "64",
+     "MiB one search may add to the cache of search pages; what it reads past that is used and not kept"},
     {"SOCKETLEY_SEARCH_RAFT_COMPACT", kind::number, audience::tuning, 2, no_max, "10000",
      "entries a search cluster's Raft log keeps before a node compacts it to a snapshot"},
     {"SOCKETLEY_MAIL_SEARCH_INDEX", kind::number, audience::test, 0, 1, "1",
