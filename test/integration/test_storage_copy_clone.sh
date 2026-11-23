@@ -90,5 +90,6 @@ s3 "$ANN" -o /dev/null -X PUT --data '<BucketQuota><MaxBytes>314572800</MaxBytes
 code=$(s3 "$ANN" -o "$T/q.out" -w '%{http_code}' -X PUT -H 'x-amz-copy-source: /fotos/src.bin' "$U/fotos/over.bin")
 check "a copy over the bucket's quota is refused" "$code" 403
 check "and is not there" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/over.bin")" 404
-check "a WebDAV COPY over it is 507" "$(dav "$ANN" -o /dev/null -w '%{http_code}' -X COPY -H "Destination: $U/~dav/fotos/over2.bin" "$U/~dav/fotos/src.bin")" 507
+check "a WebDAV COPY over it is 507 Insufficient Storage" "$(dav "$ANN" -o /dev/null -w '%{http_code}' -X COPY -H "Destination: $U/~dav/fotos/over2.bin" "$U/~dav/fotos/src.bin")" 507
+check "and a WebDAV PUT" "$(dav "$ANN" -o /dev/null -w '%{http_code}' -T "$T/src.bin" "$U/~dav/fotos/over3.bin")" 507
 drive_done

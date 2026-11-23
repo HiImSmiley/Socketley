@@ -235,6 +235,14 @@ std::string dead_xml(const std::vector<dead_prop>& props)
     return x;
 }
 
+// A write S3 refused for a quota (403 QuotaExceeded) is WebDAV's 507 Insufficient Storage (RFC 4918 9.7.1), which a
+// client tells its user as a full disk rather than as access denied.
+void dav_quota_status(response& resp)
+{
+    if (resp.status == 403 && resp.body.find("<Code>QuotaExceeded</Code>") != std::string::npos)
+        resp.status = 507;
+}
+
 }   // namespace
 
 std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v)
@@ -978,6 +986,7 @@ void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket
             resp.body.clear();
             std::erase_if(resp.headers, [](const auto& h) { return h.first == "Content-Type"; });
         }
+        dav_quota_status(resp);
         send_response(cc, std::move(resp));
     };
     app_forward(c, "PUT", std::move(bucket), std::move(key));
@@ -2210,6 +2219,7 @@ void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, s
         {
             if (resp.status != 200)
             {
+                dav_quota_status(resp);
                 send_response(c2, std::move(resp));
                 return;
             }
