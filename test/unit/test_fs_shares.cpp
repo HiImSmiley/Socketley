@@ -108,8 +108,9 @@ TEST_CASE("lock_home names one node, and a bucket's shares name at most one")
     CHECK(refusal("[okay]\nlock_home = node1\n") == "taken");
     CHECK(refusal("[okay]\nlock_home = two words\n").starts_with("line 2: lock_home names one node of the cluster file"));
     CHECK(refusal("[a]\nbucket = docs\nlock_home = n1\n[b]\nbucket = docs\nlock_home = n1\n") == "taken");
+    // Refused at the second share's lock_home, as every refusal names its line (fuzz_shares_file checks it).
     CHECK(refusal("[a]\nbucket = docs\nlock_home = n1\n[b]\nbucket = docs\nlock_home = n2\n").starts_with(
-        "the shares a and b of bucket docs name two lock homes"));
+        "line 6: the shares a and b of bucket docs name two lock homes"));
 }
 
 TEST_CASE("from names this machine and private networks only, SMB being served to no one on the internet")

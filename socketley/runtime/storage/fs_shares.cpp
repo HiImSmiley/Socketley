@@ -133,6 +133,8 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     // A share without `bucket` is the bucket of its name, which must then be one S3 can name: checked at its end.
     size_t cur_line = 0;
     bool cur_bucket = false;
+    // The line each share named its lock_home on (0: none), by its place in out.shares, for the refusal below.
+    std::vector<size_t> lock_line;
     const auto ended = [&]() -> bool
     {
         if (!cur)
@@ -479,6 +481,8 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     std::string_view::npos)
                 return fail("lock_home names one node of the cluster file: letters, digits, '-', '_' and '.'");
             cur->lock_home = std::string(value);
+            lock_line.resize(out.shares.size(), 0);
+            lock_line[out.shares.size() - 1] = line_no;
         }
         else if (key == "squash")
         {
@@ -491,16 +495,21 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     }
     if (!ended())
         return false;
-    // A bucket's locks are kept at one node, whichever of its shares says so.
-    for (const share_rule& a : out.shares)
-        for (const share_rule& b : out.shares)
-            if (&a != &b && a.bucket == b.bucket && !a.lock_home.empty() && !b.lock_home.empty() &&
-                a.lock_home != b.lock_home)
+    // A bucket's locks are kept at one node, whichever of its shares says so: the second share that names another is
+    // refused at its lock_home's line, as every refusal names one.
+    lock_line.resize(out.shares.size(), 0);
+    for (size_t j = 0; j < out.shares.size(); ++j)
+        for (size_t i = 0; i < j; ++i)
+        {
+            const share_rule& a = out.shares[i];
+            const share_rule& b = out.shares[j];
+            if (a.bucket == b.bucket && !a.lock_home.empty() && !b.lock_home.empty() && a.lock_home != b.lock_home)
             {
-                why = "the shares " + a.name + " and " + b.name + " of bucket " + a.bucket +
-                      " name two lock homes; a bucket's locks are kept at one node";
+                why = "line " + std::to_string(lock_line[j]) + ": the shares " + a.name + " and " + b.name +
+                      " of bucket " + a.bucket + " name two lock homes; a bucket's locks are kept at one node";
                 return false;
             }
+        }
     return true;
 }
 
