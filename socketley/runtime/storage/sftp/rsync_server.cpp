@@ -1467,8 +1467,9 @@ void rsync_server::delete_extras(size_t dir, std::function<void()> next)
             if (*alive)
                 (*remove_all)(k + 1);
         };
-        // A folder with rules to keep anything in it is gone through; with none, removed whole.
-        if (folder && !m_rules.empty())
+        // A folder is gone through and removed once empty, as the drive removes a folder alone (and a rule may keep
+        // something in it).
+        if (folder)
         {
             prune(t.share, key + name + "/", prefix + name, [this, alive, t, key, name, on](bool empty)
             {
@@ -1483,7 +1484,7 @@ void rsync_server::delete_extras(size_t dir, std::function<void()> next)
             });
             return;
         }
-        m_store.remove(m_who, t.share, key + name + (folder ? "/" : ""), folder, on);
+        m_store.remove(m_who, t.share, key + name, false, on);
     };
     *page = [this, alive, t, key, prefix, p, named, page, remove_all]()
     {
