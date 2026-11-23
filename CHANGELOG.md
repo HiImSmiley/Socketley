@@ -308,7 +308,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   saved cursor, a reset's leftovers deleted); `embedder=ollama:<model>` gives it an embedder.
 - **idp people search**: `GET /users?q=` finds accounts as a name is typed (prefix from the first character, typos),
   an admin seeing e-mail and hidden accounts; "Show me in people search" on the account page; Lua
-  `socketley.idp.find_users(idp, text)`.
+  `socketley.idp.find_users(idp, text)`.  The storage share dialog and the webmail's recipients ask it as a name is
+  typed, and a mesh's `member find <text>` lists the accounts to add a member for (`member add --user` must name one).
 - **metrics**: LogQL `|=` and `|~` read only the lines whose trigrams can match, from postings per day file. `| json` and `| logfmt`
   make a line's fields labels, with label filters (`| status >= 500`) and groupings over them.
 - **storage**: search hits say where they matched (marked in the page), and `?versions` searches older versions.

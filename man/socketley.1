@@ -20219,6 +20219,10 @@ a message's headers, and a print view;
 sending that can be undone within seconds or put off until a set time, as
 plain text or formatted;
 .IP \(bu 2
+recipients offered as they are typed: the addresses written to before, and
+the idp's people (its people search, without hidden or disabled accounts),
+each at its user name under the first domain;
+.IP \(bu 2
 a sender chosen from the user's addresses, with the address a message was sent
 to used for its reply;
 .IP \(bu 2
@@ -24334,7 +24338,17 @@ says otherwise.
 .BI "socketley " mesh " member add " name " [\-\-hub " node "] [\-\-public\-key " key "] [\-\-format conf|qr] [\-\-link] [\-\-keepalive " seconds "] [\-\-tags " tags "] [\-\-user " name "]"
 A static member and its configuration, as above; the first hub unless
 .B \-\-hub
-names one.
+names one. With
+.BR \-\-idp ,
+.B \-\-user
+must name an account of that idp that is not disabled; one it does not know
+is refused with the accounts nearest to it.
+.TP
+.BI "socketley " mesh " member find " text
+The idp's accounts whose user name or name starts with or is near
+.I text
+(its people search), each with its name and whether it is disabled, to find
+whom to add a member for.
 .TP
 .BI "socketley " mesh " member list|remove " name
 .PP
