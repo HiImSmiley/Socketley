@@ -984,9 +984,9 @@ void web_front::v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, s
                 if (!local)
                     continue;
                 int64_t off = from == "earliest" ? local->log->start()
-                            : from == "latest"   ? readable_end(*local)
+                            : from == "latest"   ? stream_run::readable_end(*local)
                                                  : std::clamp<int64_t>(std::strtoll(from.c_str(), nullptr, 10),
-                                                                       local->log->start(), readable_end(*local));
+                                                                       local->log->start(), stream_run::readable_end(*local));
                 if (at < 0)
                     rc.pos[tp] = off;
                 uint32_t got = 0;
@@ -1209,11 +1209,11 @@ void web_front::pump_sse(const std::shared_ptr<wconn>& c)
                 continue;
             int64_t off = local->log->start();
             if (at == -2)
-                off = readable_end(*local);
+                off = stream_run::readable_end(*local);
             else if (at <= -3)
                 off = local->log->offset_for_time(-3 - at);
             else if (at >= 0)
-                off = std::clamp(at, local->log->start(), readable_end(*local));
+                off = std::clamp(at, local->log->start(), stream_run::readable_end(*local));
             uint32_t got = 0;
             int64_t next = off;
             const std::string reply = m_run.consume_records(*local, off, 500, got, next);
