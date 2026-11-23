@@ -438,9 +438,11 @@ void stream_run::pump_transforms(int64_t now_ms)
                 continue;
             partition& p = *pp;
             transform_cursor& cur = m_tx_cursors[{group, from, p.index}];
+            // A transform new to a partition begins at its start, as a Kafka Streams application does (earliest):
+            // a topic made and written before the first pass would otherwise lose those records to it.
             if (cur.next < 0)
             {
-                cur.next = readable_end(p);
+                cur.next = p.log->start();
                 m_tx_dirty = true;
             }
             if (cur.busy || cur.next >= readable_end(p))
@@ -489,8 +491,10 @@ void stream_run::pump_transforms(int64_t now_ms)
                         return;
                     std::string topic = to, key, value, headers;
                     bool key_null = true, value_null = false;
+                    // topic= routes the output; the source's own name (the record given back as it came) means `to`,
+                    // since a transform writing into the topic it reads would read its own output for ever.
                     lua_getfield(L, idx, "topic");
-                    if (lua_type(L, -1) == LUA_TSTRING)
+                    if (lua_type(L, -1) == LUA_TSTRING && std::string_view(lua_tostring(L, -1)) != from)
                         topic = lua_tostring(L, -1);
                     lua_pop(L, 1);
                     lua_getfield(L, idx, "key");
