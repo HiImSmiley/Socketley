@@ -242,7 +242,7 @@ bool amqp_front::start(uint16_t port, std::string& why)
 void amqp_front::stop()
 {
     if (m_defs_dirty)
-        save_definitions();
+        save_definitions(true);
     for (auto& [k, q] : m_queues)
         save_state(*q);
     m_server.stop();
@@ -1534,7 +1534,7 @@ void amqp_front::delete_queue(const std::string& key, bool tell_consumers)
 
 // ─── definitions ────────────────────────────────────────────────────────────
 
-void amqp_front::save_definitions()
+void amqp_front::save_definitions(bool now)
 {
     m_defs_dirty = false;
     std::string o = "amqp-definitions 1\n";
@@ -1562,8 +1562,16 @@ void amqp_front::save_definitions()
             o += "b " + b64(b.vhost) + " " + b64(b.source) + " " + b64(b.dest) + " " + (b.to_queue ? "q" : "e") + " " +
                  b64(b.key) + " " + b64(encode_table(b.args)) + "\n";
     }
-    // Written off the loop, one write after another in the order they were asked.
+    // Written off the loop, one write after another in the order they were asked; at the stop at once, before the
+    // process goes.
     const std::string path = m_run.m_state_dir + "/amqp-definitions";
+    if (now)
+    {
+        std::string why;
+        if (!socketley::replace_file(path, o, socketley::durability::data, &why))
+            LOG_ERROR(("stream: " + path + ": " + why).c_str());
+        return;
+    }
     m_run.m_cleaner.submit(0, [path, o] {
         std::string why;
         if (!socketley::replace_file(path, o, socketley::durability::data, &why))

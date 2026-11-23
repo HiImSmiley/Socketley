@@ -233,7 +233,7 @@ private:
     void queue_delete(const std::shared_ptr<aconn>& c, achannel& ch, amqp::reader& r);
     bool make_queue_topic(queue& q, std::string& why);
     void delete_queue(const std::string& key, bool tell_consumers);
-    void save_definitions();
+    void save_definitions(bool now = false);
     void load_definitions();
     std::string exchange_key(std::string_view vhost, std::string_view name) const;
     void route_into(const std::string& vhost, const std::string& exchange, const std::string& rk,
