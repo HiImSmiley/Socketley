@@ -175,6 +175,12 @@ public:
     // With `ecs` (an EDNS Client Subnet option's data, RFC 7871: family, source prefix, scope 0, the address cut to
     // it), the zone's servers are told the client's network, and the answer, being that network's, is kept by no
     // cache.
+    // RFC 8198 at a client's question the cache did not hold: what a secure zone's validated denials or wildcard
+    // already prove written into the cache from them now, as resolving it would have written it, for the caller to
+    // answer from there with the rest of its batch; false when they do not prove it, or nothing validates or caches.
+    // No question is put under way.
+    bool cache_synthesized(std::string_view qname, uint16_t qtype, int64_t now_ms);
+
     void resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via = nullptr,
                  std::string_view ecs = {});
 
@@ -261,6 +267,8 @@ private:
     void ns_found(uint64_t parent, const std::string& ns_name, const resolution& r, int64_t now_ms);
     uint64_t spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms,
                    const server* via = nullptr, std::string_view ecs = {});
+    // A denial cache's records as the records an answer is written from.
+    static std::vector<rr> rrs_of(std::vector<denial_cache::record>& in);
     bool from_cache(job& j, int64_t now_ms);
     bool is_ancestor(uint64_t maybe, uint64_t of) const;
     // Whether `name` was answered without a referral when asked minimised, so no zone is cut there.
@@ -281,6 +289,9 @@ private:
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;
     denial_cache m_denial;
+    // Where finish() writes an answer's sections before keeping them: one buffer of a message's size, made at the first
+    // answer, not 64 KB of stack each time that stack-clash probes page by page.
+    std::unique_ptr<uint8_t[]> m_write_buf;
     // What each server was learnt to be, past the question that learnt it.
     infra m_infra;
     // The zone each ticket to an authority holds a slot of, the slots taken a zone, and the jobs waiting for one.

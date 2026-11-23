@@ -6,7 +6,7 @@
 #   NSEC       example.lab, signed by the lab's own dns runtime: forty names under its wildcard *.many after one, twenty
 #              names it does not have after one, and five types www has not after one, each a question of its own,
 #              cost a handful of upstream questions in all and are answered secure (AD): the wildcard's address,
-#              NXDOMAIN, NODATA
+#              NXDOMAIN, NODATA; a wildcard's new name answered as a cache hit, from what its proof wrote there
 #   NSEC3      the same of n3.lab, signed with NSEC3 by lib_nsec3_zone.py, whose own log counts what it is asked
 #   TTL        a synthesised negative answer's records live no longer than the SOA's minimum, 5 s here, though the
 #              SOA itself has a TTL of 300 and n3.lab's NSEC3 records say 300
@@ -104,6 +104,11 @@ u0=$(st upstream_queries)
 expect "forty more names under it: each the wildcard's address with AD" \
     "$(burst '198.18.2.1' 40 'x%d.many.example.lab' A)" 40
 at_most "and a handful of upstream questions for all forty" "$(( $(st upstream_queries) - u0 ))" 4
+# Answered where the cache's hits are: written into the cache from the denial records and read back with the batch,
+# not through a question under way and a reply of its own.
+h0=$(st cache_hits)
+expect "ten more names under it: the wildcard's address with AD" "$(burst '198.18.2.1' 10 'y%d.many.example.lab' A)" 10
+at_least "each answered as a cache hit, from the records written for it" "$(( $(st cache_hits) - h0 ))" 10
 q nope0.example.lab A >/dev/null
 u0=$(st upstream_queries)
 expect "twenty names example.lab does not have: NXDOMAIN with AD" "$(burst 'status: NXDOMAIN' 20 'nope%d.example.lab' A)" 20

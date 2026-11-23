@@ -206,15 +206,8 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     if (!internal && !via && m_o.validate)
         if (denial_cache::answer a; m_denial.synthesize(ref.qname, qtype, static_cast<uint32_t>(now_ms / 1000), a))
         {
-            const auto to_rr = [](std::vector<denial_cache::record>& in) {
-                std::vector<rr> out;
-                out.reserve(in.size());
-                for (denial_cache::record& x : in)
-                    out.push_back(rr{std::move(x.owner), x.type, x.ttl, std::move(x.rdata), {}});
-                return out;
-            };
             ++m_c.synthesized;
-            finish(ref, a.rcode, to_rr(a.an), to_rr(a.ns), ede::none, {}, true, now_ms, security::secure);
+            finish(ref, a.rcode, rrs_of(a.an), rrs_of(a.ns), ede::none, {}, true, now_ms, security::secure);
             return id;
         }
     // A full pool answers a client's question now rather than queueing it, so the caller gives what it kept, stale, or
@@ -227,6 +220,32 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     }
     start(ref, now_ms);
     return id;
+}
+
+auto resolver::rrs_of(std::vector<denial_cache::record>& in) -> std::vector<rr>
+{
+    std::vector<rr> out;
+    out.reserve(in.size());
+    for (denial_cache::record& x : in)
+        out.push_back(rr{std::move(x.owner), x.type, x.ttl, std::move(x.rdata), {}});
+    return out;
+}
+
+bool resolver::cache_synthesized(std::string_view qname, uint16_t qtype, int64_t now_ms)
+{
+    if (!m_o.validate || !m_cache)
+        return false;
+    denial_cache::answer a;
+    if (!m_denial.synthesize(qname, qtype, static_cast<uint32_t>(now_ms / 1000), a))
+        return false;
+    // A job of no id, key or waiter: finish() keeps the answer as it keeps any, and has nobody to tell.
+    job j;
+    j.qname = std::string(qname);
+    j.qtype = qtype;
+    j.target = j.qname;
+    ++m_c.synthesized;
+    finish(j, a.rcode, rrs_of(a.an), rrs_of(a.ns), ede::none, {}, true, now_ms, security::secure);
+    return true;
 }
 
 bool resolver::from_cache(job& j, int64_t now_ms)
@@ -1141,10 +1160,12 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     r.ad = sec == security::secure;
     const auto is_dnssec = [](uint16_t t) { return t == type::RRSIG || t == type::NSEC || t == type::NSEC3; };
     // The sections written after a question for the name asked at offset 12, with the DNSSEC records or without.
+    if (!m_write_buf)
+        m_write_buf = std::make_unique_for_overwrite<uint8_t[]>(answer_cap);
     const auto write = [&](bool dnssec, std::string& out, std::vector<uint16_t>& ttl_at, uint16_t& an, uint16_t& ns,
                            uint32_t& ttl) {
-        uint8_t buf[answer_cap];
-        writer w(buf, sizeof buf);
+        uint8_t* const buf = m_write_buf.get();
+        writer w(buf, answer_cap);
         w.put16(0);
         w.put16(0x8180);
         w.put16(1);

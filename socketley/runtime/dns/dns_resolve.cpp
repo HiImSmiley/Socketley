@@ -2359,6 +2359,11 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     // answered from the cache only when it has an AAAA of its own.
     const bool own_answer = group_forward() || !client_subnet(q.name(), peer).empty();
     size_t got = own_answer ? 0 : from_cache(q, query, out, cap, tcp, false);
+    // RFC 8198 for a name not asked before: what a secure zone's validated denials or wildcard already prove is
+    // written into the cache from them and read back as a hit, answered with the batch, rather than through a
+    // question under way, its waiter and a reply sent by itself (a signed wildcard's every new name went that way).
+    if (!got && !own_answer && m_resolver && m_resolver->cache_synthesized(q.name(), q.qtype, now_ms()))
+        got = from_cache(q, query, out, cap, tcp, false);
     if (got && dns64_wanted(q) && (out[3] & 0x0F) == rcode::NOERROR && !has_aaaa(out, got))
         got = 0;
     if (got)
