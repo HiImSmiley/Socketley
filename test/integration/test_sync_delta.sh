@@ -39,7 +39,7 @@ SEC=syncsecretdeltasyncsecretdelta00
 "$BIN" create storage box -p "$P" --dir "$T/stg" --access-key "$KEY" --secret-key "$SEC" -s >/dev/null 2>&1
 for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$P/" && break; sleep 0.1; done
 S() { curl -s --user "$KEY:$SEC" --aws-sigv4 'aws:amz:us-east-1:s3' "$@"; }
-S -o /dev/null -X PUT "http://127.0.0.1:$P/vm"
+S -o /dev/null -X PUT "http://127.0.0.1:$P/vms"
 S -o /dev/null -X PUT "http://127.0.0.1:$P/plain"
 cat > "$T/creds" <<EOF
 access_key = $KEY
@@ -85,7 +85,7 @@ for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PX/" && break; 
 
 head -c $((48 << 20)) /dev/urandom > "$T/src/disk.img"
 cp "$T/src/disk.img" "$T/src2/disk.img"
-"$BIN" create sync up --dir "$T/src" --storage "box/vm" --credentials "$T/creds" --mode out --every 2s -s >/dev/null 2>&1
+"$BIN" create sync up --dir "$T/src" --storage "box/vms" --credentials "$T/creds" --mode out --every 2s -s >/dev/null 2>&1
 "$BIN" create sync other --dir "$T/src2" --storage "http://127.0.0.1:$PX/plain" --credentials "$T/creds" --mode out \
     --every 2s -s >/dev/null 2>&1
 until_st 60 up carried 1 || bad "the first copy is carried" "$(st up last_error)"
@@ -99,7 +99,7 @@ until_st 60 up carried 2 || bad "the changed file is carried" "$(st up last_erro
 expect "as its difference from the storage's copy" "$(st up delta_carried)" 1
 lit=$(st up delta_literal_bytes)
 expect "sending the change and not the file (under 2 MiB of 48)" "$([ "${lit:-999999999}" -lt $((2 << 20)) ] && echo yes || echo "no: $lit")" yes
-expect "and the storage's object is the file byte for byte" "$(remote_sha "$P" vm/disk.img)" "$(sha "$T/src/disk.img")"
+expect "and the storage's object is the file byte for byte" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
 
 # Changed again near its end and grown: still a difference, still the file.
 printf 'tail of the image' >> "$T/src/disk.img"
@@ -107,7 +107,7 @@ printf 'XXXX' | dd of="$T/src/disk.img" bs=1 seek=$((40 << 20)) conv=notrunc 2>/
 touch -d '2024-05-06 08:09:10' "$T/src/disk.img"
 until_st 60 up carried 3 || bad "changed again, carried" "$(st up last_error)"
 expect "again as a difference" "$(st up delta_carried)" 2
-expect "and the object is the file" "$(remote_sha "$P" vm/disk.img)" "$(sha "$T/src/disk.img")"
+expect "and the object is the file" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
 
 # The target that knows no ?x-socketley-delta: the file whole, as before.
 head -c $((1 << 20)) /dev/urandom | dd of="$T/src2/disk.img" bs=1M seek=20 conv=notrunc 2>/dev/null
