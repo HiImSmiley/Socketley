@@ -937,6 +937,8 @@ search_run::response search_run::route(request& r)
             out += std::string(out.size() > 1 ? "," : "") + "\"" + f + "\":" + (m_features[f] ? "true" : "false");
         return ok(out + "}");
     }
+    if (p[0] == "chats")
+        return r_chats(r, w);
     if (p[0] == "webhooks")
     {
         if (auto e = auth(m == "GET" ? "webhooks.get" : m == "POST" ? "webhooks.create" : m == "PATCH" ? "webhooks.update" : "webhooks.delete"))
@@ -1215,10 +1217,10 @@ search_run::response search_run::route(request& r)
             action = "documents.get";
         else if (p.size() == 4 && (p[3] == "delete-batch" || p[3] == "delete"))
             action = "documents.delete";
-        if (auto e = auth(action))
-            return fail(*e);
         else if (p.size() == 4 && p[3] == "edit")
             action = "documents.*";
+        if (auto e = auth(action))
+            return fail(*e);
         if (auto e = may_index(w, uid, false))
             return fail(*e);
         if (!index_uid_valid(uid))
@@ -1934,8 +1936,6 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         t.details = "{\"providedIds\":0,\"deletedDocuments\":null,\"originalFilter\":" + jstr(text) + "}";
         return enqueue(std::move(t));
     }
-    out.status = 405;
-    out.extra = "Allow: GET, POST, PUT, DELETE\r\n";
     if (m == "POST" && p.size() == 4 && p[3] == "edit")
     {
         // Each document the filter leaves run through a function (search_edit.h), in a task of its own.
@@ -1992,6 +1992,8 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                     ",\"function\":" + jstr(fn->s) + "}";
         return enqueue(std::move(t));
     }
+    out.status = 405;
+    out.extra = "Allow: GET, POST, PUT, DELETE\r\n";
     return out;
 }
 
@@ -3146,17 +3148,24 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
     {
         if (!ix)
             return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
+        jvalue s;
+        json::json_reader(shown_settings(ix->settings_json), json::json_policy{64, true, false, false}).document(s);
+        // A setting the index's kept settings predate stands at its default.
+        for (auto& [name, value] : default_settings().members)
+            if (!value_at(s, name))
+                s.members.emplace_back(name, std::move(value));
         if (key.empty())
         {
-            out.body = shown_settings(ix->settings_json);
+            // The chat setting is shown with its experimental feature on, as Meilisearch shows it.
+            if (!m_features["chatCompletions"])
+                std::erase_if(s.members, [](const auto& x) { return x.first == "chat"; });
+            write_json(out.body, s);
             // With its flag on, the experimental foreign keys stand after the sortable attributes, as Meilisearch puts them.
             if (m_features["foreignKeys"])
                 if (const size_t at = out.body.find(",\"rankingRules\":"); at != std::string::npos)
                     out.body.insert(at, ",\"foreignKeys\":" + ix->foreign_keys);
             return out;
         }
-        jvalue s;
-        json::json_reader(shown_settings(ix->settings_json), json::json_policy{64, true, false, false}).document(s);
         write_json(out.body, *value_at(s, key));
         return out;
     }
@@ -3183,6 +3192,11 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
         if (!good)
             return fail(api_fail("malformed_payload", "The json payload provided is malformed. `expected value`."));
     }
+    if (m == "PATCH" && !m_features["chatCompletions"] &&
+        (key == "chat" || (key.empty() && patch.k == jvalue::kind::object && value_at(patch, "chat"))))
+        return fail(api_fail("feature_not_enabled", "setting `chat` in the index settings requires enabling the `chat "
+                                                    "completions` experimental feature. See "
+                                                    "https://github.com/orgs/meilisearch/discussions/835"));
     if (key.empty() && patch.k == jvalue::kind::object)
         for (auto it = patch.members.begin(); it != patch.members.end(); ++it)
             if (it->first == "foreignKeys")

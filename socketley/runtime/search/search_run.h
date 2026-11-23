@@ -228,6 +228,8 @@ private:
     response r_tasks(request& r, who& w);
     response r_batches(request& r, who& w);
     response r_keys(request& r, who& w);
+    // The chat workspaces (search_chats.cpp).
+    response r_chats(request& r, who& w);
     response r_stats(request& r, who& w, const std::string* uid);
     response enqueue(task t, int status = 202);
     std::string index_json(const api_index& ix) const;
@@ -841,6 +843,8 @@ private:
     std::map<std::string, bool> m_features;
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
+    // The chat workspaces' settings by uid, the apiKey as given (search_chats.cpp).
+    std::map<std::string, json::jvalue> m_chats;
 
     // The figures of stats beside the instance's: requests by operation, by API and by status, searches that found
     // nothing by index, merges, the time of searches and of tasks, and each index's bytes on disk as last walked.

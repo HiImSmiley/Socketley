@@ -67,18 +67,6 @@ std::string shown_bytes(uint64_t b)
     return std::to_string(b) + " B";
 }
 
-// A secret as Meilisearch shows it in a task: its first characters by its length, then X's.
-std::string hidden_secret(const std::string& s)
-{
-    if (s.size() < 10)
-        return "XXX...";
-    if (s.size() < 20)
-        return s.substr(0, 2) + "XXXX...";
-    if (s.size() < 30)
-        return s.substr(0, 3) + "XXXXX...";
-    return s.substr(0, 5) + "XXXXXX...";
-}
-
 // Whether an index uid pattern is one Meilisearch takes: an index uid, with a '*' at its end allowed.
 bool pattern_valid(std::string_view p)
 {

@@ -1485,7 +1485,7 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     if (!c->keep_alive)
         o += "Connection: close\r\n";
     o += "\r\n";
-    o += r.body;
+    o += body;
 }
 
 void search_run::count_request(const request& r, std::string_view api, int status, int64_t started_ns)
@@ -1521,7 +1521,7 @@ std::string_view search_run::api_of(const request& r, bool typesense_key)
     static constexpr std::string_view meili[] = {"indexes",   "multi-search", "keys",         "tasks",
                                                   "batches",   "health",       "version",      "stats",
                                                   "dumps",     "snapshots",    "swap-indexes", "experimental-features",
-                                                  "metrics",   "webhooks"};
+                                                  "metrics",   "webhooks",     "chats"};
     for (const std::string_view m : meili)
         if (first == m)
             return "meilisearch";

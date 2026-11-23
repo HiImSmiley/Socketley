@@ -118,7 +118,7 @@ api_error api_fail(std::string code, std::string message)
     else if (c == "invalid_api_key")
         e.status = 403;
     else if (c == "api_key_not_found" || c == "batch_not_found" || c == "document_not_found" ||
-             c == "index_not_found" || c == "task_not_found" || c == "webhook_not_found")
+             c == "index_not_found" || c == "task_not_found" || c == "webhook_not_found" || c == "chat_not_found")
         e.status = 404;
     else if (c == "api_key_already_exists" || c == "index_already_exists")
         e.status = 409;
@@ -128,6 +128,8 @@ api_error api_fail(std::string code, std::string message)
         e.status = 415;
     else if (c == "internal" || c == "index_creation_failed")
         e.status = 500;
+    else if (c == "unimplemented_non_streaming_chat_completions")
+        e.status = 501;
     return e;
 }
 
@@ -299,13 +301,14 @@ const std::vector<std::pair<std::string, std::string>>& setting_names()
         {"pagination", "pagination"},                      {"embedders", "embedders"},
         {"searchCutoffMs", "search-cutoff-ms"},            {"localizedAttributes", "localized-attributes"},
         {"facetSearch", "facet-search"},                   {"prefixSearch", "prefix-search"},
+        {"chat", "chat"},
     };
     return names;
 }
 
 bool setting_takes_patch(std::string_view key)
 {
-    return key == "typoTolerance" || key == "faceting" || key == "pagination" || key == "embedders";
+    return key == "typoTolerance" || key == "faceting" || key == "pagination" || key == "embedders" || key == "chat";
 }
 
 jvalue default_settings()
@@ -347,6 +350,14 @@ jvalue default_settings()
     s.members.emplace_back("localizedAttributes", jvalue{});
     s.members.emplace_back("facetSearch", boolean(true));
     s.members.emplace_back("prefixSearch", str("indexingTime"));
+    // What a chat workspace's search of the index is told of it (the chatCompletions feature); kept, never run here.
+    jvalue chat = obj();
+    chat.members.emplace_back("description", str(""));
+    chat.members.emplace_back("documentTemplate", str("{% for field in fields %}{% if field.is_searchable and field.value != "
+                                                     "nil %}{{ field.name }}: {{ field.value }}\n{% endif %}{% endfor %}"));
+    chat.members.emplace_back("documentTemplateMaxBytes", num("400"));
+    chat.members.emplace_back("searchParameters", obj());
+    s.members.emplace_back("chat", chat);
     return s;
 }
 
@@ -355,6 +366,8 @@ namespace
 
 std::string code_of(std::string_view key)
 {
+    if (key == "chat")
+        return "invalid_settings_index_chat";
     std::string out = "invalid_settings_";
     for (const char c : key)
         if (c >= 'A' && c <= 'Z')
@@ -714,6 +727,16 @@ bool merge_object(const std::string& key, jvalue& cur, const jvalue& v, std::str
             }
             for (const auto& [n2, v2] : value.members)
             {
+                static constexpr std::string_view chat_params[] = {"hybrid", "limit", "sort", "distinct", "matchingStrategy",
+                                                                   "attributesToSearchOn", "rankingScoreThreshold"};
+                if (name == "searchParameters" &&
+                    std::find(std::begin(chat_params), std::end(chat_params), n2) == std::end(chat_params))
+                {
+                    err = api_fail(code, "Unknown field `" + n2 + "` inside `.searchParameters`: expected one of `hybrid`, "
+                                         "`limit`, `sort`, `distinct`, `matchingStrategy`, `attributesToSearchOn`, "
+                                         "`rankingScoreThreshold`");
+                    return false;
+                }
                 if (name == "sortFacetValuesBy" && v2.k == jvalue::kind::string && v2.s != "alpha" && v2.s != "count" &&
                     v2.s != "sampledCount")
                 {
@@ -759,6 +782,11 @@ bool merge_object(const std::string& key, jvalue& cur, const jvalue& v, std::str
             err = api_fail(code, type_error("." + name, "a boolean", value));
             return false;
         }
+        else if (dv->k == jvalue::kind::string && value.k != jvalue::kind::string)
+        {
+            err = api_fail(code, type_error("." + name, "a string", value));
+            return false;
+        }
         else if (dv->k == jvalue::kind::array)
         {
             std::vector<std::string> list;
@@ -774,6 +802,11 @@ bool merge_object(const std::string& key, jvalue& cur, const jvalue& v, std::str
 
 bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key, api_error& err)
 {
+    // Settings kept before a setting was known lack it: it stands at its default.
+    if (settings.k == jvalue::kind::object)
+        for (auto& [name, value] : default_settings().members)
+            if (!field_of(settings, name))
+                settings.members.emplace_back(name, std::move(value));
     if (!key.empty())
     {
         jvalue* cur = field_of(settings, key);
@@ -1603,6 +1636,17 @@ void remove_tree(const std::string& path)
 }
 
 // Settings as answers and dumps show them: an embedder's apiKey redacted, the rest as kept.
+std::string hidden_secret(const std::string& s)
+{
+    if (s.size() < 10)
+        return "XXX...";
+    if (s.size() < 20)
+        return s.substr(0, 2) + "XXXX...";
+    if (s.size() < 30)
+        return s.substr(0, 3) + "XXXXX...";
+    return s.substr(0, 5) + "XXXXXX...";
+}
+
 std::string shown_settings(const std::string& kept)
 {
     if (kept.find("\"apiKey\"") == std::string::npos)
