@@ -215,6 +215,8 @@ public:
         bool        writable{false}, lease_v2{false}, leased{false}, oplock{false};
         uint32_t    access{0}, share_access{0}, cached{0}, durable_ms{0};
         std::vector<fs::range_req> locks;
+        // The wall-clock time (ms) its client must be back by, set when it is parked; 0 while its client holds it.
+        uint64_t    deadline_ms{0};
     };
     // What a sign-in may hold before it is done (audit R12-H1): sessions begun and not finished on a connection, the
     // client's NTLM NEGOTIATE and SPNEGO mechanism list kept for the MIC, and the time to finish it or to negotiate.

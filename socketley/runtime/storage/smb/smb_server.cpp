@@ -74,8 +74,8 @@ uint64_t persistent_id()
 
 // A persistent open as the durable table's file keeps it, tab-separated: its persistent id, the user, the CreateGuid,
 // the share, the key, writable, the access and share access, the lease (its key in the table, the client's key, v2,
-// what it caches), whether an oplock, its timeout, and its byte-range locks (offset:length:x|s, comma-separated; a line
-// written before them has 15 fields and none); hex where bytes.
+// what it caches), whether an oplock, its timeout, its byte-range locks (offset:length:x|s, comma-separated) and,
+// once parked, the time its client must be back by; a line written before them has 15 or 16 fields; hex where bytes.
 std::string persistent_line(const connection::open_record& r)
 {
     const auto hx = [](std::string_view b) { return hex_encode(b); };
@@ -86,7 +86,8 @@ std::string persistent_line(const connection::open_record& r)
            hx(r.key) + "\t" + (r.writable ? "1" : "0") + "\t" + std::to_string(r.access) + "\t" +
            std::to_string(r.share_access) + "\t" + hx(r.fs_lease_key) + "\t" + hx(r.lease_key) + "\t" +
            (r.lease_v2 ? "1" : "0") + "\t" + std::to_string(r.cached) + "\t" + (r.leased ? "1" : "0") +
-           (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\t" + locks + "\n";
+           (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\t" + locks + "\t" +
+           std::to_string(r.deadline_ms) + "\n";
 }
 
 bool parse_persistent_line(std::string_view line, connection::open_record& r)
@@ -103,7 +104,7 @@ bool parse_persistent_line(std::string_view line, connection::open_record& r)
         return std::from_chars(s.data(), s.data() + s.size(), out).ec == std::errc{};
     };
     r.locks.clear();
-    if (f.size() == 16 && !f[15].empty())
+    if (f.size() >= 16 && !f[15].empty())
         for (size_t at = 0; at <= f[15].size();)
         {
             const size_t comma = std::min(f[15].find(',', at), f[15].size());
@@ -118,12 +119,30 @@ bool parse_persistent_line(std::string_view line, connection::open_record& r)
             l.exclusive = one.substr(c2 + 1) == "x";
             r.locks.push_back(l);
         }
-    return (f.size() == 15 || f.size() == 16) && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
+    // A line of the builds before the deadline was kept has 15 or 16 fields: its open counts its time from the restart.
+    r.deadline_ms = 0;
+    if (f.size() == 17 && !num(f[16], r.deadline_ms))
+        return false;
+    const bool fields = f.size() >= 15 && f.size() <= 17;
+    return fields && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
            hex_decode(f[3], r.share) && hex_decode(f[4], r.key) && num(f[6], r.access) && num(f[7], r.share_access) &&
            hex_decode(f[8], r.fs_lease_key) && hex_decode(f[9], r.lease_key) && num(f[11], r.cached) &&
            num(f[14], r.durable_ms) && (r.writable = f[5] == "1", r.lease_v2 = f[10] == "1", r.leased = f[12] == "1",
                                         r.oplock = f[13] == "1", true) &&
            !r.key.empty() && r.lease_key.size() <= 16;
+}
+
+// The persistent open's line in `table` with the time its client must be back by (0: its client holds it again).
+void set_deadline(durable_table& table, uint64_t id, uint64_t deadline_ms)
+{
+    const auto it = table.persistent.find(id);
+    connection::open_record rec;
+    if (it == table.persistent.end() || it->second.empty() ||
+        !parse_persistent_line(std::string_view(it->second).substr(0, it->second.size() - 1), rec))
+        return;
+    rec.deadline_ms = deadline_ms;
+    it->second = persistent_line(rec);
+    table.persistent_dirty = true;
 }
 
 // A symbolic link's target as node::link keeps it, out of a reparse buffer a client set (MS-FSCC 2.1.2): a Windows
@@ -1575,6 +1594,9 @@ void connection::closing()
             e.user = who_of(o).user;
             e.create_guid = o.create_guid;
             e.expires_ms = now + o.durable_ms;
+            // Its line says until when, so a worker started after this one ends lets it go at the same time.
+            if (o.persistent)
+                set_deadline(*m_cfg.durable, o.id.persistent, e.expires_ms);
             const fs::share share = *sh;
             const fs::who who = who_of(o);
             // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them.
@@ -2187,10 +2209,16 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
         who.protocol = "smb";
         const std::vector<fs::share> shares = store.shares(who);
         const auto sh = std::find_if(shares.begin(), shares.end(), [&rec](const fs::share& x) { return x.name == rec.share; });
+        // One whose client was to be back before now is gone (left out of the file written next); one whose client
+        // held it when the last worker ended waits its timeout from now.
+        if (rec.deadline_ms && rec.deadline_ms <= now_ms)
+            continue;
         if (sh == shares.end() || !sh->persistent || table->parked.size() >= durable_table::max_parked)
             continue;
+        if (!rec.deadline_ms)
+            rec.deadline_ms = now_ms + rec.durable_ms;
         // Kept in the file while it waits, and opened again as it was: its share modes, its lease.
-        table->persistent[rec.id] = std::string(line) + "\n";
+        table->persistent[rec.id] = persistent_line(rec);
         const fs::share share = *sh;
         fs::open_ask ask;
         ask.uses = fs::uses_of_access(rec.access, rec.writable);
@@ -2259,7 +2287,7 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
                 durable_table::entry pe;
                 pe.user = rec.user;
                 pe.create_guid = rec.create_guid;
-                pe.expires_ms = now_ms + rec.durable_ms;
+                pe.expires_ms = rec.deadline_ms;
                 pe.open = o;
                 pe.release = [sp, o, share, who, forget]()
                 {
@@ -2305,6 +2333,8 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     auto parked = std::static_pointer_cast<open>(it->second.open);
     m_cfg.durable->parked.erase(it);
     open o = std::move(*parked);
+    if (o.persistent)
+        set_deadline(*m_cfg.durable, o.id.persistent, 0);
     o.session = sid;
     o.tree = tid;
     o.id.volatile_id = m_next_open++;
