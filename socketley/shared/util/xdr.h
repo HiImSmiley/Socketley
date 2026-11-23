@@ -41,7 +41,13 @@ public:
     void raw(std::string_view v) { m_out.append(v); }
 
     std::string& out() { return m_out; }
-    std::string take() { return std::move(m_out); }
+    // Swapped out rather than moved: GCC 13's LTO reads the move of a short-string writer as an overflow.
+    std::string take()
+    {
+        std::string out;
+        out.swap(m_out);
+        return out;
+    }
     size_t size() const { return m_out.size(); }
 
 private:
