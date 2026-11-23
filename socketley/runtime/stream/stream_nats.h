@@ -40,6 +40,8 @@ struct nconn : socketley::http::server_conn
     };
     std::map<std::string, sub> subs;   // sid → subscription
     int64_t last_ping_ms{0}, pings_out{0};
+    // Told an error it does not outlive (-ERR with close): let go once that line is written.
+    bool closing{false};
 };
 
 class nats_front : public socketley::http::conn_hooks
@@ -59,7 +61,11 @@ public:
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
-    bool keeps_open(const socketley::http::server_conn&) const override { return true; }
+    // Open while the client is, until an error closes it (err with close).
+    bool keeps_open(const socketley::http::server_conn& c) const override
+    {
+        return !static_cast<const nconn&>(c).closing;
+    }
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     uint64_t messages_in{0}, messages_out{0}, js_stored{0}, js_acks{0};

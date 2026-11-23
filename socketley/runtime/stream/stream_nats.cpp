@@ -302,7 +302,10 @@ void nats_front::err(const std::shared_ptr<nconn>& c, std::string_view why, bool
 {
     c->queue_out("-ERR '" + std::string(why) + "'\r\n");
     if (close)
+    {
         c->keep_alive = false;
+        c->closing = true;
+    }
 }
 
 void nats_front::ok(const std::shared_ptr<nconn>& c)
