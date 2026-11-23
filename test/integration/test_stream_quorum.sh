@@ -9,6 +9,7 @@
 #   * a voter count other than the nodes file's three, or observers where there are none
 #   * a voter's log end missing from --replication, or the leader's behind a follower's
 #   * an answer only the controller's own node gives
+#   * a node port open on every address of the machine although the runtime was bound to one (--bind)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -45,10 +46,15 @@ for n in a b c; do
       echo "voters a b c"; echo "key cluster quorumtestsecretquorumtestsecret01"; } > "$T/$n.nodes"
     chmod 600 "$T/$n.nodes"
 done
-"$BIN" create stream qa -p "$CA" --nodes "$T/a.nodes" --shards 1 --keys "$T/keys" --dir "$T/a" -s >/dev/null 2>&1 || bad "node a" ""
+"$BIN" create stream qa -p "$CA" --bind 127.0.0.1 --nodes "$T/a.nodes" --shards 1 --keys "$T/keys" --dir "$T/a" -s >/dev/null 2>&1 || bad "node a" ""
 "$BIN" create stream qb -p "$CB" --nodes "$T/b.nodes" --shards 1 --keys "$T/keys" --dir "$T/b" -s >/dev/null 2>&1 || bad "node b" ""
 "$BIN" create stream qc -p "$CC" --nodes "$T/c.nodes" --shards 1 --keys "$T/keys" --dir "$T/c" -s >/dev/null 2>&1 || bad "node c" ""
 for _ in $(seq 1 120); do "$BIN" qa nodes 2>/dev/null | grep -q controller && break; sleep 0.25; done
+# Node a is bound to 127.0.0.1: its node port listens there alone, as its Kafka port does; b's on every address.
+la=$(ss -Hltn "sport = :$NA" 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')
+[ "$la" = "127.0.0.1:$NA " ] && ok || bad "under --bind the node port listens on that address alone" "$la"
+lb=$(ss -Hltn "sport = :$NB" 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')
+grep -qE '(0\.0\.0\.0|\*|\[::\]):'"$NB" <<<"$lb" && ok || bad "and without it on every address" "$lb"
 
 st=$("$KAFKA_HOME/bin/kafka-metadata-quorum.sh" --bootstrap-server "127.0.0.1:$CB" --command-config "$T/client.properties" describe --status 2>&1)
 leader=$(sed -n 's/^LeaderId: *//p' <<<"$st")

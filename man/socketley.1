@@ -23784,6 +23784,10 @@ not, which may lose what only the old leader had.
 The cluster's nodes: addresses, rack, whether each votes for the controller,
 whether its link is up, which leads the controller, and whether it serves,
 drains or was removed.
+A node listens for the others' links on every address of its machine at the
+port its line names, or under
+.B \-\-bind
+on that address alone, as its Kafka port does.
 Two nodes have one voter: when it is gone, nothing elects a controller.
 .B nodes promote
 on the other makes it the controller's only voter, on the state it holds; first

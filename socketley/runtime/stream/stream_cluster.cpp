@@ -7,6 +7,8 @@
 
 #include <stdio.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -74,7 +76,7 @@ bool stream_cluster::start(const std::string& dir, std::string& why)
         m_addr[n.number] = eps.front().addr;
         m_addr_len[n.number] = eps.front().len;
     }
-    // The node port, on every address of this machine.
+    // The node port, on every address of this machine (the file's address is where the others dial, maybe through NAT).
     auto self_eps = resolve_all(m_self->node_host, std::to_string(m_self->node_port).c_str(), AF_UNSPEC);
     const int family = !self_eps.empty() ? self_eps.front().addr.ss_family : AF_INET;
     m_listen_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -95,6 +97,37 @@ bool stream_cluster::start(const std::string& dir, std::string& why)
         a->sin_addr.s_addr = htonl(INADDR_ANY);
         a->sin_port = htons(m_self->node_port);
         any_len = sizeof(sockaddr_in);
+    }
+    // Under --bind on that address alone, as the Kafka port is: a stream bound to one interface opens no other.
+    if (const std::string b(m_run.m_owner.get_bind_address()); !b.empty())
+    {
+        sockaddr_in a4{};
+        sockaddr_in6 a6{};
+        int fam = 0;
+        if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) == 1)
+        {
+            fam = AF_INET;
+            a4.sin_family = AF_INET;
+            a4.sin_port = htons(m_self->node_port);
+            std::memcpy(&any, &a4, sizeof a4);
+            any_len = sizeof a4;
+        }
+        else if (::inet_pton(AF_INET6, b.c_str(), &a6.sin6_addr) == 1)
+        {
+            fam = AF_INET6;
+            a6.sin6_family = AF_INET6;
+            a6.sin6_port = htons(m_self->node_port);
+            std::memcpy(&any, &a6, sizeof a6);
+            any_len = sizeof a6;
+        }
+        if (!fam)
+            return why = "--bind " + b + " is no IP address", false;
+        if (fam != family)
+        {
+            if (m_listen_fd >= 0)
+                ::close(m_listen_fd);
+            m_listen_fd = ::socket(fam, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        }
     }
     int on = 1;
     if (m_listen_fd < 0 || ::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0 ||
