@@ -195,6 +195,8 @@ private:
     std::optional<api_error> authenticate(const request& r, const std::string& action, who& w);
     std::optional<api_error> authenticate_key(const request& r, const std::string& action, who& w);
     std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
+    // The `_acl` tokens an asker that is not the master key holds.
+    static std::vector<std::string> acl_tokens_of(const who& w);
     bool reload_keys(std::string& why);
     std::string master_key() const;
     std::string key_of(const api_key& k) const;

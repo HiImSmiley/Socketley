@@ -2941,20 +2941,7 @@ bool searcher::run(search_result& out, search_error& err)
         m_universe &= *m_r.allowed;
     // The asker's tokens against each document's `_acl`, before anything is counted.
     if (m_r.acl_tokens)
-    {
-        const auto vals = m_v.values_of("_acl", false);
-        bitmap seen;
-        for (const std::string& t : *m_r.acl_tokens)
-        {
-            const std::string want = facet_norm(t);
-            const auto it = std::lower_bound(vals.strings.begin(), vals.strings.end(), want);
-            if (it != vals.strings.end() && *it == want)
-                seen |= vals.string_docs[static_cast<size_t>(it - vals.strings.begin())];
-        }
-        if (m_r.acl_open)
-            seen |= m_v.live - vals.exists;
-        m_universe &= seen;
-    }
+        m_universe &= acl_visible(m_v, *m_r.acl_tokens, m_r.acl_open);
     for (const qterm& t : m_q.negatives)
     {
         if (t.words.size() == 1)
@@ -3272,6 +3259,22 @@ int compare_parts(const hit& a, const hit& b)
     if (a.score != b.score)
         return a.score > b.score ? 1 : -1;
     return 0;
+}
+
+bitmap acl_visible(const view& v, const std::vector<std::string>& tokens, bool open)
+{
+    const auto vals = v.values_of("_acl", false);
+    bitmap seen;
+    for (const std::string& t : tokens)
+    {
+        const std::string want = facet_norm(t);
+        const auto it = std::lower_bound(vals.strings.begin(), vals.strings.end(), want);
+        if (it != vals.strings.end() && *it == want)
+            seen |= vals.string_docs[static_cast<size_t>(it - vals.strings.begin())];
+    }
+    if (open)
+        seen |= v.live - vals.exists;
+    return seen;
 }
 
 int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,

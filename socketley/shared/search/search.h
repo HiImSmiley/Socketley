@@ -130,6 +130,8 @@ struct merge_value
 };
 std::vector<merge_value> merge_values(const hit& h, double weight);
 // Positive where the first goes before the second, 0 for a tie; the scores are the hits' weighted global scores.
+// The documents of `v` an asker holding `tokens` may see: those whose `_acl` holds one, and with `open` those with none.
+bitmap acl_visible(const view& v, const std::vector<std::string>& tokens, bool open = true);
 // Two hits of partitions of one index by their rules in order, a sort among them included; 1 where `a` goes first.
 int compare_parts(const hit& a, const hit& b);
 int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,

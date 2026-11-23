@@ -105,6 +105,15 @@ struct across
                 all |= lift(v[k]->filtered(f, contains), k);
         return all;
     }
+    // The documents an asker holding `tokens` may see, over every partition.
+    bitmap visible(const std::vector<std::string>& tokens) const
+    {
+        bitmap all;
+        for (uint32_t k = 0; k < v.size(); ++k)
+            if (v[k])
+                all |= lift(acl_visible(*v[k], tokens), k);
+        return all;
+    }
     doc_text doc(uint32_t g) const
     {
         const uint32_t k = g % n;
@@ -208,6 +217,19 @@ std::string with_vectors(std::string json, bool retrieve)
 }
 
 }   // namespace
+
+std::vector<std::string> search_run::acl_tokens_of(const who& w)
+{
+    std::vector<std::string> tokens{"anyone"};
+    if (w.key)
+        tokens.push_back("k:" + (w.key->name.empty() ? w.key->uid : w.key->name));
+    if (w.idp)
+    {
+        tokens.push_back("signed-in");
+        tokens.push_back("u:" + w.account.sub);
+    }
+    return tokens;
+}
 
 std::string search_run::index_json(const api_index& ix) const
 {
@@ -1686,7 +1708,8 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                 return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
             const auto v = ix->view_of_key(p[3]);
             const auto o = v->find_key(p[3]);
-            if (!o)
+            // A document whose `_acl` the asker holds no token of is not there for it, as a search does not find it.
+            if (!o || (!w.master && !acl_visible(*v, acl_tokens_of(w)).contains(*o)))
                 return fail(api_fail("document_not_found", "Document `" + p[3] + "` not found."));
             std::vector<std::string> fields{"*"};
             if (const jvalue* f = value_at(q, "fields"))
@@ -1810,6 +1833,8 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                 }
             }
         }
+        if (!w.master)
+            docs &= all.visible(acl_tokens_of(w));
         // The order: by the sort fields, numbers before strings before none, then as added.
         std::vector<ordinal> order = docs.to_vector();
         if (const jvalue* srt = value_at(params, "sort"); srt && srt->k == jvalue::kind::array && !srt->items.empty())
@@ -2073,14 +2098,7 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     std::vector<std::string>& tokens = job.tokens;
     if (!w.master)
     {
-        tokens.push_back("anyone");
-        if (w.key)
-            tokens.push_back("k:" + (w.key->name.empty() ? w.key->uid : w.key->name));
-        if (w.idp)
-        {
-            tokens.push_back("signed-in");
-            tokens.push_back("u:" + w.account.sub);
-        }
+        tokens = acl_tokens_of(w);
         req.acl_tokens = &tokens;
     }
     // An idp token's search is held to the index's tenantFilter, which may_index() found set.
