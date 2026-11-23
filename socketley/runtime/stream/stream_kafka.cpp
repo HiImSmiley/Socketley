@@ -5152,6 +5152,9 @@ bool stream_run::elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32
     if (!q.decode(r, v))
         return bad_request(c);
     k::ElectLeadersResponse resp;
+    // The answer goes once the elections are committed: its names are kept here, not viewed in the topics (replaced
+    // when the records are applied) or in the request (gone by then).
+    std::deque<std::string> keep;
     const bool allowed = administers(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster");
     const int8_t type = v >= 1 ? q.election_type : 0;
     bool changed = false;
@@ -5173,7 +5176,7 @@ bool stream_run::elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32
                 if (!tr)
                 {
                     tr = &resp.replica_election_results.emplace_back();
-                    tr->topic = tm->name;
+                    tr->topic = keep.emplace_back(tm->name);
                 }
                 tr->partition_result.push_back({static_cast<int32_t>(i), e, {}, true});
             }
@@ -5183,7 +5186,7 @@ bool stream_run::elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32
         for (const auto& t : q.topic_partitions)
         {
             auto& tr = resp.replica_election_results.emplace_back();
-            tr.topic = t.topic;
+            tr.topic = keep.emplace_back(t.topic);
             topic_meta* tm = m_topics.find_mut(t.topic);
             for (const int32_t p : t.partitions)
             {
@@ -5199,7 +5202,7 @@ bool stream_run::elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
     if (changed)
         topics_saved();
-    return answer_after_meta(c, 43, v, corr, std::move(resp), {});
+    return answer_after_meta(c, 43, v, corr, std::move(resp), std::move(keep));
 }
 
 bool stream_run::alter_reassignments(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
