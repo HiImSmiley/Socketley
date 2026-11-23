@@ -6,6 +6,8 @@
 #include <cstring>
 
 #include "../../shared/http/session_verifier.h"
+#include "../../shared/ipc/call_markers.h"
+#include "../../shared/json/json_doc.h"
 #include "../../shared/crypto/enrollment.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/crypto/key_file.h"
@@ -916,10 +918,99 @@ void control_run::call(uint64_t ticket, std::string_view verb_and_args)
         args.push_back(rest.substr(0, nl));
         rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
     }
+    if (call_people(ticket, args))
+        return;
     bool ok = true;
     const std::string text = verb(args, ok);
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().complete_deferred(ticket, request_status::ok, (ok ? "0\n" : "1\n") + text);
+}
+
+bool control_run::call_people(uint64_t ticket, const std::vector<std::string_view>& args)
+{
+    if (args.size() < 3 || args[0] != "member" || (args[1] != "find" && args[1] != "add"))
+        return false;
+    std::string user;
+    for (size_t i = 3; args[1] == "add" && i + 1 < args.size(); ++i)
+        if (args[i] == "--user")
+            user = user_of(args[i + 1]);
+    if (args[1] == "add" && user.empty())
+        return false;
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return false;
+    const auto done = [mgr, ticket](bool ok, const std::string& text) {
+        mgr->requests().complete_deferred(ticket, request_status::ok, (ok ? "0\n" : "1\n") + text);
+    };
+    if (m_owner.get_idp().empty())
+    {
+        // Without an idp a --user is a name as it is, and there is no one to find.
+        if (args[1] == "add")
+            return false;
+        done(false, "member find asks the idp of --idp, and this mesh has none\n");
+        return true;
+    }
+    std::string q = args[1] == "find" ? std::string(args[2]) : user;
+    std::replace(q.begin(), q.end(), '\n', ' ');
+    if (!m_asker)
+        m_asker = std::make_unique<socketley::runtime_asker>(mgr->requests(), std::string(m_owner.get_name()));
+    std::vector<std::string> owned(args.begin(), args.end());
+    const std::string idp(m_owner.get_idp());
+    const bool asked = m_asker->ask(
+        idp, std::string(socketley::idp::command_marker) + "find-users\n" + q + "\n10",
+        [this, owned = std::move(owned), user, idp, done](request_status st, std::string_view reply) {
+            socketley::json::jvalue d;
+            if (st != request_status::ok || reply.starts_with("error") || !socketley::json::json_reader(reply).document(d))
+            {
+                done(false, "the idp " + idp + " did not answer\n");
+                return;
+            }
+            struct person
+            {
+                std::string username, name;
+                bool disabled{false}, hidden{false};
+            };
+            std::vector<person> found;
+            if (const auto* list = socketley::json::member(d, "users"); list && list->k == socketley::json::jvalue::kind::array)
+                for (const auto& u : list->items)
+                {
+                    const auto* dis = socketley::json::member(u, "disabled");
+                    const auto* hid = socketley::json::member(u, "hidden");
+                    found.push_back({std::string(socketley::json::string_of(u, "username")),
+                                     std::string(socketley::json::string_of(u, "name")), dis && dis->b, hid && hid->b});
+                }
+            if (owned[1] == "find")
+            {
+                // The operator sees every account, a disabled one said so (a hidden one only hides from users).
+                std::string out = "USER\tNAME\tSTATE\n";
+                for (const person& p : found)
+                    out += p.username + "\t" + (p.name.empty() ? "-" : p.name) + "\t" + (p.disabled ? "disabled" : "-") + "\n";
+                done(true, out);
+                return;
+            }
+            const auto it = std::find_if(found.begin(), found.end(), [&](const person& p) { return p.username == user; });
+            if (it != found.end() && it->disabled)
+            {
+                done(false, "the account " + user + " of the idp " + idp + " is disabled\n");
+                return;
+            }
+            if (it == found.end())
+            {
+                std::string near;
+                for (size_t i = 0; i < found.size() && i < 5; ++i)
+                    near += (near.empty() ? "" : ", ") + found[i].username;
+                done(false, "the idp " + idp + " has no account " + user +
+                                (near.empty() ? std::string() : "; near it: " + near) + "\n");
+                return;
+            }
+            std::vector<std::string_view> again(owned.begin(), owned.end());
+            bool ok = true;
+            const std::string text = verb(again, ok);
+            done(ok, text);
+        });
+    if (!asked)
+        done(false, "the idp " + idp + " cannot be asked\n");
+    return true;
 }
 
 std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
@@ -1252,7 +1343,7 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         return {};
     }
     return refuse("member takes add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] "
-                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>], list, or remove <name>");
+                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>], find <text>, list, or remove <name>");
 }
 
 }   // namespace socketley::mesh

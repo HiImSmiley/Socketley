@@ -82,6 +82,12 @@ public:
         {
             done(404, "{\"error\":\"no filters here\"}");
         }
+        // The idp's people whose name or user name starts with or is near `q`, for the webmail's address field: a
+        // status and {"people": [{"name", "email"}]}.
+        virtual void people(const std::string& /*user*/, std::string /*q*/, std::function<void(int, std::string)> done)
+        {
+            done(404, "{\"error\":\"no people search here\"}");
+        }
         // An advertisement's recipient unsubscribed by the token its link carries, false where the token is none.
         virtual bool unsubscribe(const std::string& /*token*/) { return false; }
         // The address a signed-in user sends as.

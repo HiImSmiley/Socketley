@@ -13,6 +13,7 @@
 #include "mesh_run.h"
 #include "../../shared/crypto/noise_primitives.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
 
@@ -55,6 +56,9 @@ public:
     size_t conn_count() const override;
     std::string stats() const override;
     void call(uint64_t ticket, std::string_view verb_and_args) override;
+    // `member find <text>` and `member add ... --user <name>` with --idp: the idp's people search asked first, the
+    // verb answered from what it found; false where the call is not one of them.
+    bool call_people(uint64_t ticket, const std::vector<std::string_view>& args);
 
     void message(link& l, kind k, std::string& body) override;
     void datagram(link& l, uint32_t flow, std::string_view bytes) override;
@@ -110,6 +114,8 @@ private:
     noise::keypair m_key;
     std::unique_ptr<control_front> m_front;
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
+    // Questions to the idp's people search (`member find`, `member add --user`), made at the first.
+    std::unique_ptr<socketley::runtime_asker> m_asker;
     // Each node's link by its id, and the endpoints it last reported.
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_links;
     std::unordered_map<uint32_t, std::vector<std::string>> m_endpoints;

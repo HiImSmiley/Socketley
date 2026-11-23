@@ -486,6 +486,17 @@ void jmap_session::handle(request rq)
             });
             return;
         }
+        // The people the idp finds as an address is typed.
+        if (p == "/~mail/people" && r.method == "GET" && m_cfg.web)
+        {
+            m_hooks.people(m_user, query_param(r.query, "q"), [this, alive = m_alive, after](int status, std::string body) {
+                if (!*alive)
+                    return;
+                respond(status, "application/json", body);
+                after();
+            });
+            return;
+        }
         // The signed-in user's profile for an iPhone, an iPad or a Mac.
         if (p == "/~mail/mobileconfig" && r.method == "GET" && m_cfg.web)
         {

@@ -487,6 +487,27 @@ function remember(list) {
   paintAddrs(arr);
 }
 function paintAddrs(arr) { const d = $('#addrs'); d.textContent = ''; for (const v of arr || JSON.parse(store.get('skl-mail-addrs', '[]'))) d.append(el('option', { value: v })); }
+// The idp's people whose name starts with or is near what is typed after the last comma, offered beside the
+// addresses written to before, each with what stands before it so a second recipient keeps the first.
+let peopleOff = false, peopleTimer = 0, peopleSeq = 0;
+function askPeople(input) {
+  if (peopleOff) return;
+  clearTimeout(peopleTimer);
+  peopleTimer = setTimeout(async () => {
+    const v = input.value, cut = v.lastIndexOf(',') + 1, q = v.slice(cut).trim();
+    if (!q || q.includes('<')) return;
+    const seq = ++peopleSeq;
+    let r;
+    try { r = await fetch('/~mail/people?q=' + encodeURIComponent(q), { credentials: 'same-origin', headers: { 'X-Socketley-UI': '1' } }); }
+    catch (e) { return; }
+    if (r.status === 404) { peopleOff = true; return; }
+    if (!r.ok || seq !== peopleSeq) return;
+    const head = cut ? v.slice(0, cut) + ' ' : '';
+    const found = ((await r.json()).people || []).filter(p => p.email && p.email !== me.address)
+      .map(p => head + (p.name ? p.name + ' <' + p.email + '>' : p.email));
+    paintAddrs([...new Set([...found, ...JSON.parse(store.get('skl-mail-addrs', '[]')).map(a => head + a)])]);
+  }, 120);
+}
 function linkify(text) {
   const frag = document.createDocumentFragment();
   for (const line of text.split('\n')) {
@@ -1179,7 +1200,7 @@ async function editDraft(id) {
 }
 function compose(o = {}) {
   if (cmp) { if (!closeCompose()) return; }
-  const field = (lab, val, more) => { const i = el('input', { value: val || '', spellcheck: 'false', autocomplete: 'off', list: lab === 'Subject' ? null : 'addrs' }); return [i, el('div', { class: 'fl' }, el('label', { text: say(lab) }), i, more || null)]; };
+  const field = (lab, val, more) => { const i = el('input', { value: val || '', spellcheck: 'false', autocomplete: 'off', list: lab === 'Subject' ? null : 'addrs' }); if (lab !== 'Subject') i.addEventListener('input', () => askPeople(i)); return [i, el('div', { class: 'fl' }, el('label', { text: say(lab) }), i, more || null)]; };
   const [to, toRow] = field('To', o.to, el('button', { class: 'lnk', type: 'button', text: 'Cc Bcc', onclick: () => { ccRow.hidden = false; bccRow.hidden = false; toRow.querySelector('.lnk').remove(); cc.focus(); } }));
   const [cc, ccRow] = field('Cc', o.cc), [bcc, bccRow] = field('Bcc', o.bcc), [subj, subjRow] = field('Subject', o.subject);
   ccRow.hidden = !o.cc && !o.bcc; bccRow.hidden = !o.cc && !o.bcc;

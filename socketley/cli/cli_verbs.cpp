@@ -126,7 +126,7 @@ constexpr verb verbs[] = {
      "key create [--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>"},
     {"mesh", "member", "mesh", shape::name_verb_rest, {},
      "member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] "
-     "[--tags <tags>] [--user <name>] | list | remove <name>"},
+     "[--tags <tags>] [--user <name>] | find <text> | list | remove <name>"},
     {"mesh", "peers", "mesh", shape::name_verb_rest, {}, "peers"},
     {"server", "send", "send", shape::name_rest, {}, "send <message>"},
     {"client", "send", "send", shape::name_rest, {}, "send <message>"},

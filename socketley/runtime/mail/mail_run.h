@@ -40,6 +40,7 @@
 #include "../../shared/crypto/password_file.h"
 #include "../../shared/http/notifier.h"
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
@@ -100,6 +101,7 @@ public:
     spool& queue() { return m_spool; }
     // The webmail's filter rules, the Sieve script "webmail" (jmap_session::hooks::filters), off the loop.
     void web_filters(const std::string& user, std::optional<std::string> script, std::function<void(int, std::string)> done);
+    void web_people(std::string q, std::function<void(int, std::string)> done);
     // What a mail client is told of how to reach the mailbox of `email` (jmap_session::hooks::client_setup).
     std::string client_setup(std::string_view kind, const std::string& email) const;
     // A message of `user`'s, at `key`, learned by the spam filter as spam or not, on whichever shard it was moved.
@@ -311,6 +313,10 @@ private:
         {
             run->web_filters(user, std::move(script), std::move(done));
         }
+        void people(const std::string& /*user*/, std::string q, std::function<void(int, std::string)> done) override
+        {
+            run->web_people(std::move(q), std::move(done));
+        }
         void push(const std::string& url, const std::string& p256dh, const std::string& auth, std::string body) override
         {
             run->push_send(url, p256dh, auth, std::move(body));
@@ -415,6 +421,8 @@ private:
     spool m_spool;
     std::unique_ptr<dnsbl> m_dnsbl;
     std::unique_ptr<sieve_store> m_sieve;
+    // Questions to the idp's people search, made at the first.
+    std::unique_ptr<socketley::runtime_asker> m_asker;
     std::unique_ptr<tls_context> m_tls;
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
     std::unique_ptr<delivery> m_delivery;
