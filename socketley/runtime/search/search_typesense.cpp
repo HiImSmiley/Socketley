@@ -18,6 +18,7 @@
 #include "search_json.h"
 
 namespace socketley::search
+#include "ts_filter.h"
 {
 
 namespace
@@ -84,133 +85,6 @@ std::map<std::string, std::string> params_of(std::string_view query)
         out[url_decode(pair.substr(0, eq))] = eq == std::string_view::npos ? std::string() : url_decode(pair.substr(eq + 1));
     }
     return out;
-}
-
-// filter_by as Typesense writes it into Meilisearch's filter: `f:v`, `f:=v`, `f:!=v`, `f:>v`, `f:[a,b]`, `f:[1..5]`,
-// `f:!=[a,b]`, && and || and parentheses; a value in backticks as written.
-bool ts_filter(std::string_view in, std::string& out, std::string& why)
-{
-    size_t i = 0;
-    const auto ws = [&] {
-        while (i < in.size() && in[i] == ' ')
-            ++i;
-    };
-    const auto value = [&](std::string& v) {
-        ws();
-        v.clear();
-        if (i < in.size() && in[i] == '`')
-        {
-            const size_t e = in.find('`', i + 1);
-            if (e == std::string_view::npos)
-                return false;
-            v.assign(in.substr(i + 1, e - i - 1));
-            i = e + 1;
-            return true;
-        }
-        while (i < in.size() && in[i] != ',' && in[i] != ']' && in[i] != ')' && in[i] != ' ' &&
-               !(in[i] == '&' && i + 1 < in.size() && in[i + 1] == '&') && !(in[i] == '|' && i + 1 < in.size() && in[i + 1] == '|'))
-            v += in[i++];
-        return !v.empty();
-    };
-    const auto lit = [](const std::string& v) {
-        // Numbers as they are; the rest quoted for Meilisearch's filter.
-        double d = 0;
-        const auto r = std::from_chars(v.data(), v.data() + v.size(), d);
-        if (r.ec == std::errc{} && r.ptr == v.data() + v.size())
-            return v;
-        std::string o = "\"";
-        for (const char c : v)
-        {
-            if (c == '"' || c == '\\')
-                o += '\\';
-            o += c;
-        }
-        return o + "\"";
-    };
-    while (i < in.size())
-    {
-        ws();
-        if (i >= in.size())
-            break;
-        if (in[i] == '(' || in[i] == ')')
-        {
-            out += in[i++];
-            continue;
-        }
-        if (in.substr(i, 2) == "&&")
-        {
-            out += " AND ";
-            i += 2;
-            continue;
-        }
-        if (in.substr(i, 2) == "||")
-        {
-            out += " OR ";
-            i += 2;
-            continue;
-        }
-        const size_t colon = in.find(':', i);
-        if (colon == std::string_view::npos)
-            return why = "Could not parse the filter query.", false;
-        std::string field(in.substr(i, colon - i));
-        while (!field.empty() && field.back() == ' ')
-            field.pop_back();
-        i = colon + 1;
-        ws();
-        std::string op = "=";
-        bool negate = false;
-        if (in.substr(i, 2) == "!=")
-        {
-            negate = true;
-            i += 2;
-        }
-        else if (in.substr(i, 2) == ">=" || in.substr(i, 2) == "<=")
-        {
-            op = std::string(in.substr(i, 2));
-            i += 2;
-        }
-        else if (in[i] == '>' || in[i] == '<' || in[i] == '=')
-        {
-            if (in[i] != '=')
-                op = std::string(1, in[i]);
-            ++i;
-        }
-        ws();
-        if (i < in.size() && in[i] == '[')
-        {
-            ++i;
-            std::vector<std::string> vals;
-            std::string lo_hi;
-            while (i < in.size() && in[i] != ']')
-            {
-                std::string v;
-                if (!value(v))
-                    return why = "Could not parse the filter query.", false;
-                vals.push_back(v);
-                ws();
-                if (i < in.size() && in[i] == ',')
-                    ++i;
-            }
-            ++i;
-            // [a..b] is a range.
-            if (vals.size() == 1 && vals[0].find("..") != std::string::npos)
-            {
-                const size_t dd = vals[0].find("..");
-                out += (negate ? "NOT " : "") + field + " " + lit(vals[0].substr(0, dd)) + " TO " + lit(vals[0].substr(dd + 2));
-                continue;
-            }
-            out += field + (negate ? " NOT IN [" : " IN [");
-            for (size_t k = 0; k < vals.size(); ++k)
-                out += (k ? ", " : "") + lit(vals[k]);
-            out += "]";
-            continue;
-        }
-        std::string v;
-        if (!value(v))
-            return why = "Could not parse the filter query.", false;
-        out += field + " " + (negate ? std::string("!=") : op) + " " + lit(v);
-    }
-    return true;
 }
 
 // The <mark>ed words of a snippet.
@@ -1203,8 +1077,11 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     for (const auto& [k, v] : embedded.members)
     {
         const std::string val = text_of(v);
-        if (k == "filter_by" && sp.count("filter_by") && !sp["filter_by"].empty())
-            sp["filter_by"] = "(" + sp["filter_by"] + ") && (" + val + ")";
+        if (k == "filter_by")
+        {
+            if (!val.empty())
+                filters.push_back(val);
+        }
         else
             sp[k] = val;
     }
@@ -1219,7 +1096,6 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     std::string text = sp.count("q") ? sp["q"] : std::string();
     if (text == "*")
         text.clear();
-    std::string filter = sp.count("filter_by") ? sp["filter_by"] : std::string();
     // Curation: the overrides whose rule the query meets pin and hide documents, filter, or take the matched words out.
     std::vector<std::pair<std::string, size_t>> pinned;
     std::vector<std::string> hidden;
@@ -1252,8 +1128,8 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
                 for (const jvalue& x : exc->items)
                     if (const jvalue* idv = ts_at(x, "id"))
                         hidden.push_back(text_of(*idv));
-            if (const jvalue* f = ts_at(d, "filter_by"))
-                filter = filter.empty() ? text_of(*f) : "(" + filter + ") && (" + text_of(*f) + ")";
+            if (const jvalue* f = ts_at(d, "filter_by"); f && !text_of(*f).empty())
+                filters.push_back(text_of(*f));
             if (const jvalue* rm = ts_at(d, "remove_matched_tokens"); rm && rm->k == jvalue::kind::boolean && rm->b)
             {
                 const size_t at = lower_q.find(lower_r);
@@ -1294,10 +1170,15 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
         mq.members.emplace_back("highlightPostTag", str("</mark>"));
     }
     std::string meili_filter, why;
-    if (!filter.empty() && !ts_filter(filter, meili_filter, why))
+    for (const std::string& f : filters)
     {
-        status = 400;
-        return q(why);
+        std::string one;
+        if (!ts_filter(f, one, why))
+        {
+            status = 400;
+            return q(why);
+        }
+        meili_filter += (meili_filter.empty() ? "(" : " AND (") + one + ")";
     }
     for (const std::string& h : hidden)
         meili_filter += (meili_filter.empty() ? "" : " AND ") + std::string("id != \"") + es_key(h) + "\"";
@@ -1452,6 +1333,11 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
         if (group_by.empty() && hits.size() > per_page)
             hits.resize(per_page);
     }
+    // Each filter_by apart -- the query's, a scoped key's, an override's -- each read whole and then joined, so no
+    // one of them can close another's parenthesis.
+    std::vector<std::string> filters;
+    if (const auto f = sp.find("filter_by"); f != sp.end() && !f->second.empty())
+        filters.push_back(f->second);
     uint64_t found = 0;
     for (const char* k : {"totalHits", "estimatedTotalHits"})
         if (const jvalue* x = ts_at(mr, k))
