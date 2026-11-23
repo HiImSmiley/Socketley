@@ -5245,12 +5245,68 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
         gone();
         return;
     }
-    // A folder goes empty and alone: its marker, once nothing lies under it.
+    // A folder with `tree`: what lies under it removed first, each as its own removal is judged (a file in use or
+    // a share's worm keeps it, and the folder then stays, not_empty), then the folder as a folder alone.
     if (tree)
     {
-        cb(fs::fs_err::not_supported);
+        struct pass
+        {
+            std::vector<std::pair<std::string, bool>> items;
+            std::string cursor;
+            bool kept{false};
+        };
+        auto p = std::make_shared<pass>();
+        std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+        auto each = std::make_shared<std::function<void(size_t)>>();
+        std::weak_ptr<std::function<void(size_t)>> w_each = each;
+        auto page = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> w_page = page;
+        *each = [this, alive, w, s, key, p, w_each, cb](size_t k)
+        {
+            auto each = w_each.lock();
+            if (!each || alive.expired() || !*alive.lock())
+                return;
+            if (k == p->items.size())
+            {
+                if (p->kept)
+                {
+                    cb(fs::fs_err::not_empty);
+                    return;
+                }
+                remove(w, s, key, false, cb);
+                return;
+            }
+            const auto& [name, folder] = p->items[k];
+            remove(w, s, key + name + (folder ? "/" : ""), folder, [p, each, k](fs::fs_err e)
+            {
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+                    p->kept = true;
+                (*each)(k + 1);
+            });
+        };
+        *page = [this, alive, w, s, key, p, w_page, each]()
+        {
+            auto page = w_page.lock();
+            if (!page || alive.expired() || !*alive.lock())
+                return;
+            list(w, s, key, p->cursor, 1000, [p, page, each](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
+            {
+                if (e == fs::fs_err::ok)
+                    for (fs::entry& x : got)
+                        p->items.emplace_back(std::move(x.name), x.n.directory);
+                if (e == fs::fs_err::ok && !nx.empty())
+                {
+                    p->cursor = std::move(nx);
+                    (*page)();
+                    return;
+                }
+                (*each)(0);
+            });
+        };
+        (*page)();
         return;
     }
+    // A folder goes empty and alone: its marker, once nothing lies under it.
     list_query q;
     q.prefix   = key;
     q.max_keys = 2;

@@ -636,8 +636,9 @@ public:
     virtual void stage(const who& w, const share& s, std::string key, bool keep,
                        std::function<void(fs_err, std::shared_ptr<staging>)> cb) = 0;
     virtual void make_folder(const who& w, const share& s, std::string key, std::function<void(fs_err)> cb) = 0;
-    // A file's key, or a folder's and everything under it with `tree` (a folder with anything under it and no
-    // `tree` is not_empty).
+    // A file's key, or a folder's and everything under it with `tree`, each removal of what is under it judged as its
+    // own (one refused keeps the folder, not_empty); a folder with anything under it and no `tree` is not_empty, as
+    // POSIX rmdir has it. WebDAV DELETE of a collection is recursive in storage_dav (dav_tree), not through this.
     virtual void remove(const who& w, const share& s, std::string key, bool tree, std::function<void(fs_err)> cb) = 0;
     // A file's or a folder's rename; a folder's is refused while a file under it is open (fs_err::access).
     virtual void move(const who& w, const share& s, std::string from, std::string to, bool replace,
