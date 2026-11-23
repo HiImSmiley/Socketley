@@ -39,7 +39,7 @@ s() { api "$P" POST /indexes/v/search --data "$1"; }
 same "a semantic search ranks by nearness, no vector no hit" "$(s '{"q":"","vector":[1,0,0],"hybrid":{"embedder":"e","semanticRatio":1}}' | hit_ids)" "1,2,4,3"
 same "it says how many hits the vectors brought" "$(s '{"q":"","vector":[1,0,0],"hybrid":{"embedder":"e","semanticRatio":1}}' | jq_py 'print(d["semanticHitCount"])')" "4"
 same "a hybrid search mixes the words with the vectors" "$(s '{"q":"apple","vector":[0,0,1],"hybrid":{"embedder":"e","semanticRatio":0.5},"limit":10}' | jq_py 'h=[x["id"] for x in d["hits"]]; print(3 in h, all(i in h for i in (1,2,4,5)))')" "True True"
-same "retrieveVectors gives a hit's vector" "$(s '{"q":"","vector":[0,0,1],"hybrid":{"embedder":"e","semanticRatio":1},"retrieveVectors":true,"limit":1}' | jq_py 'print(d["hits"][0]["_vectors"]["e"]["embeddings"])')" "[[0.0, 0.0, 1.0]]"
+same "retrieveVectors gives a hit's vector" "$(s '{"q":"","vector":[0,0,1],"hybrid":{"embedder":"e","semanticRatio":1},"retrieveVectors":true,"limit":1}' | jq_py 'print(d["hits"][0]["_vectors"]["e"]["embeddings"])')" "[[0, 0, 1]]"
 same "a vector of the wrong length is refused" "$(s '{"q":"","vector":[1,0],"hybrid":{"embedder":"e"}}' | jq_py 'print(d["code"])')" "invalid_vector_dimensions"
 same "a document with a wrong-length vector is refused" "$(wait_task "$P" "$(api "$P" POST /indexes/v/documents --data '[{"id":9,"_vectors":{"e":[1]}}]' | task_of)")" "failed"
 

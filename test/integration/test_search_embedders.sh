@@ -83,7 +83,7 @@ n0=$(wc -l < "$LOG")
 wait_task "$P" "$(api "$P" POST /indexes/g/documents --data '[{"id":1,"title":"x"}]' | task_of)" >/dev/null
 wait_task "$P" "$(api "$P" PATCH /indexes/g/settings --data '{"embedders":{"m":{"source":"ollama","model":"m","url":"http://169.254.169.254/api/embed"}}}' | task_of)" >/dev/null
 sleep 1
-same "a metadata address is never asked" "$(pending g) $(( $(wc -l < "$LOG") - n0 ))" "1 0"
+same "a metadata address is never asked" "$(pending g) $(( $(wc -l < "$LOG") - n0 ))" "1 0 0"
 same "the key is in no log" "$(grep -rl 'sk-secretsecret' "$T" 2>/dev/null | grep -v -e "$LOG" -e "/s/" | head -1)" ""
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

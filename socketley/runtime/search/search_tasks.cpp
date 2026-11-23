@@ -665,6 +665,34 @@ void search_run::run_batch(std::vector<task*> batch)
                 pk_hint = t->primary_key;
             }
             const bool may_acl = t->body.substr(0, t->body.find('\n')).find(" acl") != std::string::npos;
+            // A vector of another length than its embedder's fails the task, as Meilisearch fails it.
+            if (const api_index* at = find_index(uid); at && at->current() && at->current()->settings)
+                for (const auto& d : docs)
+                    for (const embedder_role& e : at->current()->settings->roles.embedders)
+                    {
+                        const jvalue* all = value_at(d, "_vectors");
+                        const jvalue* mine = e.dims && e.field.empty() && all ? value_at(*all, e.name) : nullptr;
+                        if (mine && mine->k == jvalue::kind::object)
+                            mine = value_at(*mine, "embeddings");
+                        if (!mine || mine->k != jvalue::kind::array || mine->items.empty())
+                            continue;
+                        size_t found = 0;
+                        if (mine->items.front().k == jvalue::kind::array)
+                        {
+                            for (const jvalue& one : mine->items)
+                                if (one.items.size() != e.dims)
+                                    found = one.items.size();
+                        }
+                        else if (mine->items.size() != e.dims)
+                            found = mine->items.size();
+                        if (found)
+                        {
+                            fail_all({t}, api_fail("invalid_vector_dimensions",
+                                                   "Index `" + uid + "`: Invalid vector dimensions: expected: `" +
+                                                       std::to_string(e.dims) + "`, found: `" + std::to_string(found) + "`."));
+                            return;
+                        }
+                    }
             for (auto& d : docs)
             {
                 // `_acl` from a writer without the master key is dropped, the index's default standing for it.

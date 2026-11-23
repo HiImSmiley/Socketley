@@ -159,18 +159,46 @@ std::string with_vectors(std::string json, bool retrieve)
             json.insert(json.size() - 1, std::string(json.size() > 2 ? "," : "") + "\"_vectors\":{}");
         return json;
     }
-    if (retrieve && json.find("\"x-socketley-tag\"") == std::string::npos)
-        return json;
     jvalue d;
     if (!json::json_reader(json, json::json_policy{128, true, false, false}).document(d))
         return json;
     if (retrieve)
     {
-        // The tag a computed vector carries is the index's own, not shown.
+        // Each embedder's as Meilisearch shows it, {"embeddings": [[...]], "regenerate": bool}, whatever form the
+        // document gave; the tag a computed vector carries is the index's own, not shown.
+        const auto nested = [](jvalue& v) {
+            if (v.k == jvalue::kind::array && !v.items.empty() && v.items[0].k != jvalue::kind::array)
+            {
+                jvalue outer;
+                outer.k = jvalue::kind::array;
+                outer.items.push_back(std::move(v));
+                v = std::move(outer);
+            }
+        };
         for (auto& [name, all] : d.members)
             if (name == "_vectors")
                 for (auto& [e, x] : all.members)
+                {
+                    if (x.k == jvalue::kind::array)
+                    {
+                        jvalue emb = std::move(x);
+                        nested(emb);
+                        jvalue regen;
+                        regen.k = jvalue::kind::boolean;
+                        regen.b = false;
+                        x = jvalue{};
+                        x.k = jvalue::kind::object;
+                        x.members.emplace_back("embeddings", std::move(emb));
+                        x.members.emplace_back("regenerate", std::move(regen));
+                        continue;
+                    }
+                    if (x.k != jvalue::kind::object)
+                        continue;
                     std::erase_if(x.members, [](const auto& m) { return m.first == "x-socketley-tag"; });
+                    for (auto& [k, v] : x.members)
+                        if (k == "embeddings")
+                            nested(v);
+                }
     }
     else
         std::erase_if(d.members, [](const auto& m) { return m.first == "_vectors"; });
