@@ -432,27 +432,30 @@ public:
         const segment& s = *m_v.segs[i];
         const bitmap& gone = *m_v.deleted[i];
         const size_t from = s.word_post[at], n = s.word_post[at + 1] - from;
-        const u32_view docs = s.post_doc.range(from, from + n);
         u32_view bounds;
-        for (size_t e = 0; e < docs.size(); ++e)
-        {
-            const ordinal o = docs[e];
-            if (!only.contains(o) || (!gone.empty() && gone.contains(o)))
-                continue;
+        bool bad = false;
+        size_t e = 0;
+        // The word's documents read in place, page by page, not copied.
+        s.post_doc.each(from, from + n, [&](uint32_t o) {
+            const size_t k = e++;
+            if (bad || !only.contains(o) || (!gone.empty() && gone.contains(o)))
+                return;
             if (bounds.empty())
             {
                 bounds = s.post_pos.range(from, from + n + 1);
                 if (bounds.size() != n + 1)
+                {
+                    bad = true;
                     return;
+                }
             }
-            const u32_view ps = s.positions.range(bounds[e], bounds[e + 1]);
-            for (const uint32_t p : ps)
+            for (const uint32_t p : s.positions.range(bounds[k], bounds[k + 1]))
             {
                 const uint16_t fid = pos_fid(p);
                 if (fid < m_f.searchable.size() && m_f.searchable[fid])
                     fn(o, p);
             }
-        }
+        });
     }
 
     // Every (document, place) of `w` through the fields a search reads, sorted; made once a search.
