@@ -12,6 +12,7 @@
 #   * a calendar entry that is no calendar taken
 #   * a calendar-query whose component filter gives tasks for events, a multiget that drops a missing entry
 #   * a sync-collection that misses a deletion, takes a token it never gave, or forgets its tokens on a restart
+#   * an entry another client of the bucket put or removed, past the mail runtime, missing from a sync
 #   * a calendar made twice, a colour not kept, a removed calendar still there
 #   * another user's calendars reachable, the entries showing as mail folders
 set -uo pipefail
@@ -195,8 +196,21 @@ got=$(curl -s -u alice:alicepassword1 -X REPORT -H 'Content-Type: application/xm
     --data "<?xml version=\"1.0\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token>$tok</d:sync-token><d:prop><d:getetag/></d:prop></d:sync-collection>")
 case "$got" in *"<d:sync-token>$tok</d:sync-token>"*) case "$got" in *"<d:response>"*) bad "a restart keeps the tokens" "$got" ;; *) ok "a restart keeps the tokens, nothing changed since" ;; esac ;;
     *) bad "a restart keeps the tokens" "${tok:-no token} / $got" ;; esac
-grep -c '' "$(find "$HOME" -path '*mail/m.dav/alice/calendars-personal.log' | head -1)" >/dev/null 2>&1 \
-    && ok "the journal is under the runtime's state" || bad "the journal" "$(find "$HOME" -name '*.log' -path '*dav*')"
+# A change another client of the bucket makes, through S3 and not the mail runtime, is in the next sync, a removal too.
+sync_from() {
+    curl -s -u alice:alicepassword1 -X REPORT -H 'Content-Type: application/xml' "http://127.0.0.1:$J/dav/alice/calendars/personal/" \
+        --data "<?xml version=\"1.0\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token>$1</d:sync-token><d:prop><d:getetag/></d:prop></d:sync-collection>"
+}
+printf 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s3\r\nSUMMARY:Von S3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' |
+    curl -s -o /dev/null -X PUT --data-binary @- "http://127.0.0.1:$PS/mail/.dav/alice/calendars/personal/s3.ics"
+got=$(sync_from "$tok")
+tok2=$(echo "$got" | sed -n 's|.*<d:sync-token>\([^<]*\)</d:sync-token>.*|\1|p')
+case "$got" in *"personal/s3.ics</d:href><d:propstat>"*) ok "an entry another client put in the bucket is in the next sync" ;;
+    *) bad "an entry another client put in the bucket is in the next sync" "$got" ;; esac
+curl -s -o /dev/null -X DELETE "http://127.0.0.1:$PS/mail/.dav/alice/calendars/personal/s3.ics"
+got=$(sync_from "$tok2")
+case "$got" in *"personal/s3.ics</d:href><d:status>HTTP/1.1 404"*) ok "and its removal there in the one after" ;;
+    *) bad "and its removal there in the one after" "${tok2:-no token} / $got" ;; esac
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

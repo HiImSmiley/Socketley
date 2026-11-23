@@ -170,9 +170,10 @@ TEST_CASE("every reply decodes to what was encoded for its op, and a refusal to 
             case op::changes_since:
             {
                 REQUIRE(back.objects.size() == 2);
-                // A listing carries no user metadata.
+                // A listing carries no user metadata; a change its metadata, which says whether the key is gone.
                 object_info want = r.objects[0];
-                want.metadata.clear();
+                if (kind == op::list)
+                    want.metadata.clear();
                 CHECK(same(back.objects[0], want));
                 CHECK(back.prefixes == r.prefixes);
                 CHECK(back.truncated);
