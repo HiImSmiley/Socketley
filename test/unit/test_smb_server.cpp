@@ -9,6 +9,7 @@
 
 #include "fs_memory_backing.h"
 #include "runtime/storage/smb/smb_server.h"
+#include "runtime/storage/smb/smb_ifinfo.h"
 #include "shared/crypto/mac.h"
 #include "shared/crypto/ntlm.h"
 #include "shared/crypto/spnego.h"
@@ -1596,4 +1597,35 @@ TEST_CASE("server-side copy: a resume key names the source, COPYCHUNK_WRITE copi
     for (const file_id& f : {s, d})
         CHECK(a.close(f) == status::success);
     CHECK(a.store.objects["dst.bin"].substr(0, 10) == "0123456789");
+}
+
+TEST_CASE("NETWORK_INTERFACE_INFO names the bound address, loopback too, and every other one for a listener on all")
+{
+    using socketley::storage::smb::network_interface_info;
+    // An entry is 152 bytes: Next, IfIndex, Capability, Reserved, LinkSpeed (24), then a 128-byte SOCKADDR_STORAGE.
+    const auto ipv4_at = [](const std::string& list, size_t i)
+    {
+        const std::string_view e = std::string_view(list).substr(i * 152 + 24, 8);
+        return std::to_string(static_cast<uint8_t>(e[4])) + "." + std::to_string(static_cast<uint8_t>(e[5])) + "." +
+               std::to_string(static_cast<uint8_t>(e[6])) + "." + std::to_string(static_cast<uint8_t>(e[7]));
+    };
+    // Named, as --smb 127.0.0.1:445 names it: that address alone, though it is loopback's.
+    const std::string lo = network_interface_info("127.0.0.1");
+    REQUIRE(lo.size() == 152);
+    CHECK(lo[24] == 2);
+    CHECK(ipv4_at(lo, 0) == "127.0.0.1");
+    CHECK(std::string_view(lo).substr(0, 4) == std::string_view("\0\0\0\0", 4));
+    // On all addresses (0.0.0.0, the default): every address but loopback's, each entry but the last pointing on.
+    for (const char* any : {"0.0.0.0", "", "::"})
+    {
+        const std::string all = network_interface_info(any);
+        CHECK(all.size() % 152 == 0);
+        for (size_t i = 0; i < all.size() / 152; ++i)
+        {
+            CHECK(static_cast<uint8_t>(all[i * 152]) == (i + 1 < all.size() / 152 ? 152 : 0));
+            if (all[i * 152 + 24] == 2)
+                CHECK(ipv4_at(all, i).rfind("127.", 0) != 0);
+        }
+    }
+    CHECK(network_interface_info("203.0.113.77").empty());
 }

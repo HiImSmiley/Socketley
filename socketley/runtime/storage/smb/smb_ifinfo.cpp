@@ -67,10 +67,12 @@ std::string network_interface_info(const std::string& bound)
     ifaddrs* all = nullptr;
     if (::getifaddrs(&all) != 0)
         return {};
+    // Every address for a listener on all of them; a named one alone, loopback too, since the operator chose it.
+    const bool any = bound.empty() || bound == "0.0.0.0" || bound == "::";
     std::vector<std::string> entries;
     for (const ifaddrs* a = all; a; a = a->ifa_next)
     {
-        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK))
+        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || (any && (a->ifa_flags & IFF_LOOPBACK)))
             continue;
         const int family = a->ifa_addr->sa_family;
         if (family != AF_INET && family != AF_INET6)
@@ -95,7 +97,7 @@ std::string network_interface_info(const std::string& bound)
             sockaddr_storage[0] = 0x17;
             std::memcpy(sockaddr_storage.data() + 8, &in6->sin6_addr, 16);
         }
-        if (!bound.empty() && bound != text)
+        if (!any && bound != text)
             continue;
         std::string e;
         put32(e, 0);   // Next, set below

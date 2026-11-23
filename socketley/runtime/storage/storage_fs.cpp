@@ -5842,6 +5842,9 @@ std::string storage_run::drive_stats()
         line("share_smb_login_ok_kerberos", c->logins_kerberos_ok);
         line("share_smb_login_fail_kerberos", c->logins_kerberos_fail);
         line("share_breaks_open", c->breaks);
+        line("share_smb_compressed_in", c->compressed_in);
+        line("share_smb_compressed_out", c->compressed_out);
+        line("share_smb_channels_bound", c->channels_bound);
     }
     line("share_commits_ok", m_c.drive_commits_ok);
     line("share_commits_conflict", m_c.drive_commits_conflict);

@@ -89,8 +89,8 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - over SFTP (`--sftp`) there is no shell, terminal, X11, agent or port forwarding:
   a shell asked for is told so on stderr and ended; neither `ssh-rsa` over SHA-1
   nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
-  failed sign-ins end the connection. `protocols` names smb, nfs, sftp and webdav;
-  `ftp` is refused as not served yet.
+  failed sign-ins end the connection. `protocols` names smb, nfs, sftp, ftp and
+  webdav.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -106,13 +106,16 @@ file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
 - Network drives: FTP and FTPS (`--ftp`, `--ftps`, `ftp_ports`), SMB 3.1.1
-  compression (LZ77, LZ77+Huffman, LZNT1, Pattern_V1), persistent handles on
+  compression (LZ77, LZ77+Huffman, LZNT1, Pattern_V1), SMB multichannel (the
+  interfaces, session binding, a lost channel leaving the session), persistent handles on
   `persistent = on` shares, DFS referrals across a storage cluster's nodes, NFS over
   Kerberos (RPCSEC_GSS krb5, krb5i, krb5p), an Active Directory's keytab
   (`keytab =`), share snapshots (`snapshot`, `snapshots`), DNS-SD in the storage's
   zone, macOS AppleDouble files over WebDAV kept as the file's streams, SFTP's
   `zlib@openssh.com` and `check-file`, and the Nextcloud clients (status.php, OCS,
-  Login Flow v2, `remote.php/dav`, chunked uploads).
+  Login Flow v2, `remote.php/dav`, chunked uploads). `stats` counts SMB's
+  compressed frames (`share_smb_compressed_in`, `_out`) and bound channels
+  (`share_smb_channels_bound`).
 - idp: a KDC proxy (MS-KKDCP) at `POST /KdcProxy`.
 
 Three more come with the fleet:

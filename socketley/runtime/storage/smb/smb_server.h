@@ -57,6 +57,8 @@ struct smb_counters
     uint64_t logins_ntlm_ok{0}, logins_ntlm_fail{0}, logins_guest_ok{0}, logins_guest_fail{0};
     uint64_t logins_kerberos_ok{0}, logins_kerberos_fail{0};
     uint64_t breaks{0};
+    // COMPRESSION_TRANSFORM_HEADER frames opened and sent; connections that became a channel of a session.
+    uint64_t compressed_in{0}, compressed_out{0}, channels_bound{0};
 };
 
 // Opens kept while their client is away (durable handles, MS-SMB2 3.3.5.9.6/7/10/12), by persistent id: who may take
@@ -454,6 +456,8 @@ private:
         uint64_t    sid{0};
         // Compressed after it is signed and before it is sealed, when it pays (MS-SMB2 3.1.4.4).
         compress_choice compress{};
+        // Whether run() sent it compressed (only what shrinks is).
+        bool compressed{false};
         void run();
         std::string done();
     };

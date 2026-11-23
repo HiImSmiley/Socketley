@@ -732,6 +732,8 @@ void connection::finish_binding()
     const uint32_t id = primary->add_channel(m_send, m_push, m_idle, m_bind_sid, std::move(m_bind_key), m_seq_low,
                                              m_seq_high, m_seq_used);
     m_sessions.erase(it);
+    if (m_cfg.counters)
+        ++m_cfg.counters->channels_bound;
     if (m_on_bound)
         m_on_bound(primary->shared_from_this(), id);
 }
@@ -893,6 +895,8 @@ void connection::proceed(const std::shared_ptr<work>& w, bool opened)
         }
         w->buf = std::move(opened);
         w->frame = *w->buf;
+        if (m_cfg.counters)
+            ++m_cfg.counters->compressed_in;
     }
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
@@ -1205,7 +1209,7 @@ void connection::crypt_job::run()
         ::socketley::storage::smb::sign(dialect, signing, key, m.data() + start, m.size() - start);
     // The new message keeps the room the old one had before it.
     if (compress.algorithm)
-        compress_message(m, start, start, compress, read_data_offset);
+        compressed = compress_message(m, start, start, compress, read_data_offset);
     if (seal && seal_in_place(cipher, key, nonce, sid, m.data() + start - transform_size, m.data() + start,
                               m.size() - start))
         start -= transform_size;
@@ -1244,6 +1248,8 @@ void connection::finish(const std::shared_ptr<work>& w)
             {
                 if (!*alive)
                     return;
+                if (job->compressed && m_cfg.counters)
+                    ++m_cfg.counters->compressed_out;
                 w->offloaded = std::make_shared<std::string>(job->done());
                 finish(w);
             });

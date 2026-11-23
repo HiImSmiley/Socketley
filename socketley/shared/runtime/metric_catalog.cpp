@@ -127,6 +127,8 @@ constexpr family storage_share_logins{"socketley_storage_share_logins_total", ki
                                       "Network drive sign-ins, by protocol, method and result."};
 constexpr family storage_share_breaks{"socketley_storage_share_lease_breaks_total", kind::counter,
                                       "Leases and oplocks network drives called back, by cause."};
+constexpr family storage_share_compressed{"socketley_storage_share_smb_compressed_frames_total", kind::counter,
+                                          "SMB 3.1.1 frames sent or taken compressed, by direction."};
 constexpr family storage_share_commits{"socketley_storage_share_commits_total", kind::counter,
                                        "Files network drives committed as objects, by result."};
 constexpr family storage_share_moves{"socketley_storage_share_moves_total", kind::counter,
@@ -234,6 +236,10 @@ constexpr field storage_fields[] = {
     field{"share_smb_login_fail_", storage_share_logins, "method", {}, merge::sum, true, false, {}, false, "protocol", "smb",
           "result", "fail"},
     field{"share_breaks_", storage_share_breaks, "cause", {}, merge::sum, true},
+    member("share_smb_compressed_in", storage_share_compressed, "direction", "in"),
+    member("share_smb_compressed_out", storage_share_compressed, "direction", "out"),
+    counter("share_smb_channels_bound", "socketley_storage_share_smb_channels_bound_total",
+            "SMB connections bound to a session as a further channel (multichannel)."),
     field{"share_commits_", storage_share_commits, "result", {}, merge::sum, true},
     field{"share_moves_", storage_share_moves, "kind", {}, merge::sum, true},
     field{"av_", storage_av, "result", {}, merge::sum, true},
