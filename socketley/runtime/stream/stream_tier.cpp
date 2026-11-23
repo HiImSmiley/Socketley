@@ -142,14 +142,19 @@ void tier::watch(const topic_meta& t, partition& p, bool leads)
     {
         s.topic = t.name;
         s.topic_id = topic_store::id_text(t.id);
+        if (auto c = t.configs.find("remote.storage.cluster"); c != t.configs.end())
+            s.cluster = c->second;
         s.index = p.index;
         if (auto rr = t.configs.find("remote.readreplica"); rr != t.configs.end())
+        {
             s.cluster = rr->second;
+            s.replica = true;
+        }
         // Nothing goes from the disk until the bucket's manifest says what it holds.
         p.log->set_retain_limit(p.log->start());
     }
     // A read replica uploads nothing and lets nothing in the bucket go: the origin cluster does both.
-    if (!s.cluster.empty())
+    if (s.replica)
         leads = false;
     const bool now_leads = leads && !s.leads;
     s.leads = leads;
@@ -443,7 +448,7 @@ void tier::tick(int64_t now_ms)
             continue;
         }
         // A follower's view of what the bucket holds, so it lets go only of that.
-        if (!s.leads && now_ms - s.last_reload_ms >= (s.cluster.empty() ? manifest_reload_ms : replica_reload_ms))
+        if (!s.leads && now_ms - s.last_reload_ms >= (s.replica ? replica_reload_ms : manifest_reload_ms))
         {
             s.loaded = true;
             s.last_reload_ms = now_ms;
@@ -461,7 +466,7 @@ void tier::tick(int64_t now_ms)
                                   // A read replica's empty log moves on to where the origin's bucket now ends, and
                                   // its readers are woken for what came.
                                   part_state& st = it->second;
-                                  if (!st.cluster.empty() && !st.m.segments.empty())
+                                  if (st.replica && !st.m.segments.empty())
                                       if (partition* q = m_run.local(st.topic, st.index);
                                           q && q->log && q->log->end() <= st.m.segments.back().last)
                                       {
@@ -699,7 +704,12 @@ void tier::find_manifests(const std::string& topic, std::function<void(bool, std
         return done(false, "the tier's storage cannot be reached");
     struct walk
     {
-        std::map<std::string, std::pair<std::string, int32_t>> found;   // topic → (id, partitions)
+        struct topic_found
+        {
+            std::string id, cluster;
+            int32_t partitions{0};
+        };
+        std::map<std::string, topic_found> found;
         std::function<void(bool, std::string)> done;
     };
     auto w = std::make_shared<walk>();
@@ -731,7 +741,7 @@ void tier::find_manifests(const std::string& topic, std::function<void(bool, std
                     continue;
                 if (!cluster.empty() && key.substr(0, a) != cluster)
                     continue;
-                const std::string tid = key.substr(a + 1, b - a - 1);
+                const std::string from = key.substr(0, a), tid = key.substr(a + 1, b - a - 1);
                 const size_t dash = tid.rfind('-');
                 if (dash == std::string::npos || dash + 1 >= tid.size())
                     continue;
@@ -742,15 +752,16 @@ void tier::find_manifests(const std::string& topic, std::function<void(bool, std
                 if (!topic.empty() && name != topic)
                     continue;
                 auto& f = w->found[name];
-                f.first = id;
-                f.second = std::max(f.second, p + 1);
+                f.id = id;
+                f.cluster = from;
+                f.partitions = std::max(f.partitions, p + 1);
             }
             if (const size_t i = r.body.find("<NextContinuationToken>"); i != std::string::npos)
                 if (const size_t j = r.body.find("</NextContinuationToken>", i); j != std::string::npos)
                     return (*page)(r.body.substr(i + 23, j - i - 23));
             std::string out;
             for (const auto& [name, f] : w->found)
-                out += name + " " + f.first + " " + std::to_string(f.second) + "\n";
+                out += name + " " + f.id + " " + std::to_string(f.partitions) + " " + f.cluster + "\n";
             w->done(true, out);
         });
     };
@@ -829,14 +840,17 @@ void stream_run::tier_verb(uint64_t ticket, std::string_view payload)
             const size_t nl = std::min(lines.find('\n', at), lines.size());
             const std::string line = lines.substr(at, nl - at);
             at = nl + 1;
-            const size_t a = line.find(' '), b = line.find(' ', a + 1);
-            if (a == std::string::npos || b == std::string::npos)
+            // "<topic> <id> <partitions> <cluster id it is kept under>"
+            const size_t a = line.find(' '), b = line.find(' ', a + 1), d = line.find(' ', b + 1);
+            if (a == std::string::npos || b == std::string::npos || d == std::string::npos)
                 continue;
-            const std::string name = line.substr(0, a), id = line.substr(a + 1, b - a - 1);
+            const std::string name = line.substr(0, a), id = line.substr(a + 1, b - a - 1), cluster = line.substr(d + 1);
             int32_t parts = 0;
-            std::from_chars(line.data() + b + 1, line.data() + line.size(), parts);
+            std::from_chars(line.data() + b + 1, line.data() + d, parts);
             std::string raw;
-            if (m_topics.find(name) || parts < 1 || parts > 10000 || !socketley::hex_decode(id, raw) || raw.size() != 16)
+            // A name from the bucket is a topic name only when a client could have made it, never the broker's own.
+            if (m_topics.find(name) || !topic_store::name_refusal(name).empty() || topic_is_daemons(name) || parts < 1 ||
+                parts > 10000 || !socketley::hex_decode(id, raw) || raw.size() != 16)
                 continue;
             topic_meta t;
             t.name = name;
@@ -844,6 +858,8 @@ void stream_run::tier_verb(uint64_t ticket, std::string_view payload)
             t.configs["remote.storage.enable"] = "true";
             if (!replica_of.empty())
                 t.configs["remote.readreplica"] = replica_of;
+            else if (!cluster.empty() && cluster != m_cluster_id)
+                t.configs["remote.storage.cluster"] = cluster;
             auto load = broker_loads();
             auto rload = replica_loads();
             const int32_t rf = static_cast<int32_t>(std::min<size_t>(m_owner.get_replicas(), std::max<size_t>(1, m_nodes.nodes.size())));

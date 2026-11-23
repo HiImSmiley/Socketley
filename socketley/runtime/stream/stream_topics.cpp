@@ -54,6 +54,9 @@ const std::vector<config_key>& topic_config_keys()
         {"remote.readreplica", "", config_key::text},
         // The AMQP queue the topic is (P4): <vhost>/<queue>, kept by --amqp.
         {"amqp", "", config_key::text},
+        // Tiered storage: the cluster id under which the bucket holds this topic's segments, when another stream wrote
+        // them (`tier restore` on a new machine); empty for this stream's own.
+        {"remote.storage.cluster", "", config_key::text},
     };
     return keys;
 }

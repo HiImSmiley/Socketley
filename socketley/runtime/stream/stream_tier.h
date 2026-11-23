@@ -85,9 +85,12 @@ private:
     struct part_state
     {
         std::string topic, topic_id;
-        // A read replica (P4): the cluster whose objects it reads, and none of its own uploaded or let go.
+        // The cluster id its objects are kept under when not this stream's: a read replica's origin (P4), or the
+        // cluster a restore found them under (remote.storage.cluster).
         std::string cluster;
         int32_t index{0};
+        // A read replica: none of its objects uploaded or let go by this stream, its manifest reloaded often.
+        bool replica{false};
         bool leads{false}, loaded{false}, loading{false}, uploading{false};
         tier_manifest m;
         std::deque<std::pair<int64_t, int64_t>> queue;   // sealed segments to upload, [base, end)
