@@ -513,8 +513,9 @@ void stream_run::stop()
         m_notify->stop();
     // Answers still waiting for a sync are let go: their connections close with the run.
     m_meta.close();
-    // Controlled shutdown: the controller asked to lead this node's partitions elsewhere before its link goes.
-    if (m_cluster && m_cluster->links_up() > 0 && leads_replicated_here())
+    // Controlled shutdown: the controller asked to lead this node's partitions elsewhere and to take its replicas out
+    // of the in-sync sets before its link goes, a node that only follows as well as one that leads.
+    if (m_cluster && m_cluster->links_up() > 0 && (leads_replicated_here() || in_sync_sets_here()))
     {
         m_leaving = true;
         m_leave_deadline_ms = wall::now_ms_coarse() + 5000;
@@ -551,7 +552,7 @@ bool stream_run::drained()
 {
     if (m_leaving)
     {
-        if (leads_replicated_here() && wall::now_ms_coarse() < m_leave_deadline_ms)
+        if ((leads_replicated_here() || in_sync_sets_here()) && wall::now_ms_coarse() < m_leave_deadline_ms)
             return false;
         m_leaving = false;
         if (m_cluster)

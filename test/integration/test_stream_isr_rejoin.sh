@@ -43,6 +43,8 @@ for _ in $(seq 1 120); do "$BIN" ra nodes 2>/dev/null | grep -q controller && br
 "$BIN" ra topic create idle --partitions 6 >/dev/null 2>&1 || bad "an idle topic of six partitions" ""
 # Under-replicated partitions as their leaders see them, on the nodes that are up.
 under() { local n out=""; for n in "$@"; do out+=$("$BIN" "$n" partitions --under-replicated 2>/dev/null | grep -v '^TOPIC' | grep '^idle'); done; printf '%s' "$out"; }
+# How many, summed over those nodes.
+n_under() { local n c=0; for n in "$@"; do c=$((c + $("$BIN" "$n" partitions --under-replicated 2>/dev/null | grep -c '^idle'))); done; echo $c; }
 for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 [ -z "$(under ra rb rc)" ] && ok || bad "the topic comes fully in sync" "$(under ra rb rc)"
 
@@ -50,11 +52,11 @@ for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 # within seconds, not after the replica lag time (30 s) -- and stay out while c hands over and still fetches.
 "$BIN" stop rc >/dev/null 2>&1
 t0=$(date +%s%N); gone=""
-for _ in $(seq 1 120); do [ "$(under ra rb | wc -l)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
-[ -n "$gone" ] && ok || bad "with c gone its replicas leave the in-sync sets" "$(under ra rb | wc -l) of 6 under-replicated after 30 s"
+for _ in $(seq 1 120); do [ "$(n_under ra rb)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
+[ -n "$gone" ] && ok || bad "with c gone its replicas leave the in-sync sets" "$(n_under ra rb) of 6 under-replicated after 30 s"
 [ -n "$gone" ] && [ "$gone" -le 5000 ] && ok || bad "a stopped node leaves all six in-sync sets at once, not by the lag time" "${gone:-not within 30000} ms"
 sleep 6
-[ "$(under ra rb | wc -l)" -ge 6 ] && ok || bad "and is not taken back while it hands over" "$(under ra rb | wc -l) of 6 under-replicated 6 s later"
+[ "$(n_under ra rb)" -ge 6 ] && ok || bad "and is not taken back while it hands over" "$(n_under ra rb) of 6 under-replicated 6 s later"
 
 "$BIN" start rc >/dev/null 2>&1
 t0=$(date +%s%N)
@@ -62,6 +64,17 @@ back=""
 for _ in $(seq 1 240); do [ -z "$(under ra rb rc)" ] && { back=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
 [ -n "$back" ] && [ "$back" -le 15000 ] && ok || bad "c back in every in-sync set within 15 s" "${back:-not within 60} ms; $(under ra rb rc | head -3)"
 echo "  (rejoined in ${back:-?} ms)"
+
+# c, back, leads nothing now (its partitions were led elsewhere when it stopped): stopped again it leaves the in-sync
+# sets at once all the same, as Kafka's controlled shutdown takes out a broker that only follows.
+nl_c=$("$BIN" rc partitions 2>/dev/null | awk -F'\t' '$1=="idle" && $8=="leader"' | wc -l)
+"$BIN" stop rc >/dev/null 2>&1
+t0=$(date +%s%N); gone=""
+for _ in $(seq 1 120); do [ "$(n_under ra rb)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
+[ "$nl_c" = 0 ] && [ -n "$gone" ] && [ "$gone" -le 5000 ] && ok \
+    || bad "a node that only follows, stopped, leaves the six in-sync sets at once too" "it led $nl_c; ${gone:-not within 30000} ms"
+"$BIN" start rc >/dev/null 2>&1
+for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 
 # ── stream-h2's shape: a node that also leads, __consumer_offsets' 50 partitions in the set ──────────────────────────
 # A group's coordinator asked for makes __consumer_offsets; every partition of every topic counted from here on.

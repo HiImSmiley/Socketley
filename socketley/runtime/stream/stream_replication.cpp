@@ -3,6 +3,8 @@
 // leaders from what was in sync.
 #include "stream_run.h"
 
+#include <algorithm>
+
 #include "stream_cluster.h"
 #include "stream_isr.h"
 #include "stream_instance.h"
@@ -533,6 +535,20 @@ bool stream_run::fence_node(uint32_t number, const std::string& name)
         }
     }
     return changed;
+}
+
+bool stream_run::in_sync_sets_here() const
+{
+    // A replica of this node in an in-sync set beside another node's: one a controlled shutdown takes it out of.
+    for (const auto& [name, t] : m_topics.all())
+        for (size_t i = 0; i < t.owners.size(); ++i)
+        {
+            const auto isr = isr_of(t, i);
+            if (isr.size() > 1 && std::any_of(isr.begin(), isr.end(), [&](int32_t r) { return led_on_this_node(r); }) &&
+                std::any_of(isr.begin(), isr.end(), [&](int32_t r) { return !led_on_this_node(r); }))
+                return true;
+        }
+    return false;
 }
 
 bool stream_run::leads_replicated_here() const

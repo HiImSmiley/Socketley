@@ -835,6 +835,8 @@ private:
     bool m_leaving{false};
     int64_t m_leave_deadline_ms{0};
     bool leads_replicated_here() const;
+    // Whether a replica of this node is in an in-sync set with another node's (a stop takes it out first).
+    bool in_sync_sets_here() const;
     // The lease: until when this node may take writes for a partition with more replicas than its leader, renewed
     // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
     // stops writing before the controller hands its partitions to others.
