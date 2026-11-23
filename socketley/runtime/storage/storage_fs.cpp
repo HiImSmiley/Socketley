@@ -5650,6 +5650,7 @@ bool storage_run::fs_start(std::string& err)
     m_smb_counters = std::make_shared<smb::smb_counters>();
     cfg.counters = m_smb_counters;
     cfg.durable = std::make_shared<smb::durable_table>();
+    cfg.sid_names = std::make_shared<smb::rpc::sid_names>();
     // A node of a cluster is one of the DFS targets of its shares: by its first --domain, else its NetBIOS name.
     if (!m_cluster_hosts.empty())
     {

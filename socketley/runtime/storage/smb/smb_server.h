@@ -121,6 +121,10 @@ struct server_config
     std::shared_ptr<smb_counters> counters;
     // Durable opens kept while their client reconnects; none keeps none.
     std::shared_ptr<durable_table> durable;
+    // The names of the SIDs the shard's descriptors gave, which \lsarpc tells whichever connection asks (a client's
+    // lookup comes on another connection than the descriptor did, as rpcclient's and a second Explorer window's do);
+    // none: each connection keeps its own.
+    std::shared_ptr<rpc::sid_names> sid_names;
     // A node of a storage cluster: the hosts of every node, this one first (in a referral by the name the client asked
     // it by), which each share is a DFS root of (MS-DFSC), so a client goes on at another node when one is gone; empty
     // for no DFS.
@@ -738,8 +742,9 @@ private:
     uint64_t             m_next_session{1};
     uint32_t             m_next_tree{1};
     uint64_t             m_next_open{1};
-    // The names of the SIDs this connection's descriptors gave, which \lsarpc tells a Security tab.
-    std::shared_ptr<rpc::sid_names> m_sid_names{std::make_shared<rpc::sid_names>()};
+    // The names of the SIDs descriptors gave, which \lsarpc tells a Security tab: the shard's (server_config::sid_names),
+    // or this connection's own.
+    std::shared_ptr<rpc::sid_names> m_sid_names;
     // Each oplock is a lease of its own in the table, named by this connection and a count.
     uint64_t             m_next_oplock{1};
     std::string          m_oplock_prefix;

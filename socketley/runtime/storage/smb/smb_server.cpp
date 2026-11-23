@@ -373,7 +373,8 @@ bool same_name(std::string_view a, std::string_view b)
 
 connection::connection(const server_config& cfg, fs::backing& store, std::string peer, send_fn send,
                        std::function<uint64_t()> now)
-    : m_cfg(cfg), m_store(store), m_peer(std::move(peer)), m_send(std::move(send)), m_now(std::move(now))
+    : m_cfg(cfg), m_store(store), m_peer(std::move(peer)), m_send(std::move(send)), m_now(std::move(now)),
+      m_sid_names(cfg.sid_names ? cfg.sid_names : std::make_shared<rpc::sid_names>())
 {
     m_born_ms = m_now() / 10000;
     m_lock_watch = std::make_shared<std::function<void()>>([this]() { retry_locks(); });
