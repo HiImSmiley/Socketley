@@ -16,6 +16,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -205,7 +206,11 @@ int cli_stream_check(int argc, char** argv)
                 return done();
             }
             X509* cert = SSL_get1_peer_certificate(ssl);
-            const bool named = cert && X509_check_host(cert, host.data(), host.size(), 0, nullptr) == 1;
+            // An address is checked against the certificate's IP names, a name against its DNS names.
+            in6_addr probe_ip{};
+            const bool is_ip = ::inet_pton(AF_INET, host.c_str(), &probe_ip) == 1 || ::inet_pton(AF_INET6, host.c_str(), &probe_ip) == 1;
+            const bool named = cert && (is_ip ? X509_check_ip_asc(cert, host.c_str(), 0) == 1
+                                              : X509_check_host(cert, host.data(), host.size(), 0, nullptr) == 1);
             const long verify = SSL_get_verify_result(ssl);
             std::cout << what << " at " << host << ":" << p << ": TLS "
                       << SSL_get_version(ssl) << ", the certificate " << (named ? "names " : "does not name ") << host
@@ -243,8 +248,9 @@ int cli_stream_check(int argc, char** argv)
             // The rest of the ApiVersions answer read off, then SaslHandshake v1 asking for nothing it takes, whose
             // answer lists the mechanisms this port signs in with.
             const uint32_t len = (uint32_t(head[0]) << 24) | (uint32_t(head[1]) << 16) | (uint32_t(head[2]) << 8) | head[3];
-            std::string rest(len - 4, '\0');
-            answered = len >= 4 && len < (1u << 20) && recv_all(reinterpret_cast<unsigned char*>(rest.data()), rest.size());
+            answered = len >= 4 && len < (1u << 20);
+            std::string rest(answered ? len - 4 : 0, '\0');
+            answered = answered && recv_all(reinterpret_cast<unsigned char*>(rest.data()), rest.size());
             const unsigned char sasl[] = {0, 0, 0, 17, 0, 17, 0, 1, 0, 0, 0, 8, 0, 5, 'c', 'h', 'e', 'c', 'k', 0, 0};
             unsigned char sh[8] = {};
             std::string mechs;
