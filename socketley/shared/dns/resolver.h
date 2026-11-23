@@ -87,7 +87,12 @@ struct resolver_options
     int64_t max_ms{10000};
     int64_t attempt_ms{800};
     // Questions out to one zone's servers at once (not to a forwarder); a question past them waits for one to end.
+    // A zone starts with max_per_zone and is given one more for each answer, up to max_per_zone_answering, and half as
+    // many again for each question that timed out, never fewer than max_per_zone: a zone whose servers answer is not
+    // held to 32 a round trip (3,200 names a second at 10 ms), and one that does not -- a dead zone, a victim of random
+    // names -- is.
     int max_per_zone{32};
+    int max_per_zone_answering{1024};
     // Questions under way past which a client's next one is not started but answered SERVFAIL, EDE 14 (not ready),
     // at once: each holds sockets for a second or two, so a flood of names at a slow zone would hold a socket each.
     // 0 for no bound.
@@ -181,6 +186,9 @@ public:
     // No question is put under way.
     bool cache_synthesized(std::string_view qname, uint16_t qtype, int64_t now_ms);
 
+    // How many questions `zone` (lower case wire form) may have out now: max_per_zone and what its answers earned.
+    int room_of(std::string_view zone) const;
+
     void resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via = nullptr,
                  std::string_view ecs = {});
 
@@ -259,6 +267,10 @@ private:
     void fail(job& j, uint16_t ede, std::string_view why, int64_t now_ms);
     // A ticket's end: forgotten, its zone's slot given back, and the question waiting longest for one woken.
     void release(uint64_t ticket);
+    // The zone of `ticket`'s question answered (one more of room) or timed out (half of it), and a waiter woken.
+    void zone_answered(uint64_t ticket);
+    void zone_timed_out(uint64_t ticket);
+    void wake_one(const std::string& zone);
     void attempt_failed(job& j, int64_t now_ms);
     bool closest_delegation(job& j, uint32_t now_s);
     void remember_delegation(std::string_view zone, const std::vector<rr>& ns, const std::vector<rr>& glue,
@@ -296,6 +308,8 @@ private:
     infra m_infra;
     // The zone each ticket to an authority holds a slot of, the slots taken a zone, and the jobs waiting for one.
     std::unordered_map<uint64_t, std::string> m_slot_of;
+    // A zone's room past max_per_zone, while it has questions out (max_per_zone above); forgotten once it has none.
+    std::unordered_map<std::string, int, string_hash, string_equal> m_zone_room;
     std::unordered_map<std::string, int, string_hash, string_equal> m_slots;
     std::unordered_map<std::string, std::deque<uint64_t>, string_hash, string_equal> m_slot_wait;
     std::vector<uint64_t> m_slot_woken;

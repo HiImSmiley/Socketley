@@ -663,7 +663,7 @@ TEST_CASE("resolver: without --dot-probe nothing is probed and every question go
         CHECK(s.kind == upstream_kind::plain);
 }
 
-TEST_CASE("resolver: at most max_per_zone questions out to one zone at once; the rest wait for a slot, others go on")
+TEST_CASE("resolver: max_per_zone questions out to a zone that has not answered; the rest wait, others go on, answers earn room")
 {
     lab l;
     resolver r(l.n, &l.c, l.o);
@@ -694,11 +694,15 @@ TEST_CASE("resolver: at most max_per_zone questions out to one zone at once; the
     bool other = false;
     r.resolve(w, type::A, [&](const resolution&) { other = true; }, 1000);
     CHECK(out_to("10.0.0.4") == 1);
-    // Answered one at a time: each answer hands its slot to a waiting question, never more than 32 out.
-    int most = 0;
+    // Answered one at a time: each answer hands its slot to a waiting question and earns the zone one more, so the
+    // eight that waited go out within the first few answers rather than one an answer.
+    std::string zone;
+    REQUIRE(name_from_text("example.lab.", std::string_view("\0", 1), zone));
+    int most = 0, room = 0;
     while (!l.n.queue.empty())
     {
         most = std::max(most, out_to("10.0.0.3"));
+        room = std::max(room, r.room_of(zone));
         net::pending p = l.n.queue.front();
         l.n.queue.pop_front();
         if (l.n.cancelled.count(p.ticket))
@@ -706,8 +710,44 @@ TEST_CASE("resolver: at most max_per_zone questions out to one zone at once; the
         const std::string a = l.n.servers[text_of(p.to)](p.query, p.tcp);
         r.answer(p.ticket, reinterpret_cast<const uint8_t*>(a.data()), a.size(), 1000);
     }
-    CHECK(most == 32);
+    CHECK(most > 32);
+    CHECK(most <= 40);
+    CHECK(room > 32);
     CHECK(answered == 40);
     CHECK(other);
     CHECK(r.busy() == 0);
+    // Nothing out to it any more: what it earned is forgotten.
+    CHECK(r.room_of(zone) == 32);
+}
+
+TEST_CASE("resolver: a zone's room earned by answers is halved by a question that timed out, never below max_per_zone")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    CHECK(l.ask(r, "www.example.lab.", type::A).rcode == rcode::NOERROR);
+    l.n.asked.clear();
+    std::string zone;
+    REQUIRE(name_from_text("example.lab.", std::string_view("\0", 1), zone));
+    for (int i = 0; i < 60; ++i)
+    {
+        std::string w;
+        REQUIRE(name_from_text("t" + std::to_string(i) + ".example.lab.", std::string_view("\0", 1), w));
+        r.resolve(w, type::A, [](const resolution&) {}, 1000);
+    }
+    // Twenty answered: the zone earns twenty more than it started with.
+    for (int k = 0; k < 20 && !l.n.queue.empty();)
+    {
+        net::pending p = l.n.queue.front();
+        l.n.queue.pop_front();
+        if (l.n.cancelled.count(p.ticket))
+            continue;
+        const std::string a = l.n.servers[text_of(p.to)](p.query, p.tcp);
+        r.answer(p.ticket, reinterpret_cast<const uint8_t*>(a.data()), a.size(), 1000);
+        ++k;
+    }
+    CHECK(r.room_of(zone) == 52);
+    // The rest unanswered past their wait: the first timeout halves it to 26, which is held at 32.
+    l.n.queue.clear();
+    r.tick(1000 + 900);
+    CHECK(r.room_of(zone) == 32);
 }

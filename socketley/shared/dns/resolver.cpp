@@ -568,7 +568,7 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
 {
     // A zone with max_per_zone questions out already: this one waits for one of them to end (release()), under its
     // own deadline, so a flood of names under one zone holds that many sockets and no more.
-    if (!j.recursive && m_o.max_per_zone > 0 && m_slots[j.zone] >= m_o.max_per_zone)
+    if (!j.recursive && m_o.max_per_zone > 0 && m_slots[j.zone] >= room_of(j.zone))
     {
         if (!j.slot_waiting)
         {
@@ -744,12 +744,45 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     return true;
 }
 
+int resolver::room_of(std::string_view zone) const
+{
+    const auto it = m_zone_room.find(zone);
+    return it == m_zone_room.end() ? m_o.max_per_zone : it->second;
+}
+
+void resolver::zone_answered(uint64_t ticket)
+{
+    const auto it = m_slot_of.find(ticket);
+    if (it == m_slot_of.end() || m_o.max_per_zone <= 0)
+        return;
+    const int room = room_of(it->second);
+    if (room >= std::max(m_o.max_per_zone, m_o.max_per_zone_answering))
+        return;
+    m_zone_room.insert_or_assign(it->second, room + 1);
+    // The room it was given goes to a question waiting for the zone, beside the slot this answer frees.
+    wake_one(it->second);
+}
+
+void resolver::zone_timed_out(uint64_t ticket)
+{
+    const auto it = m_slot_of.find(ticket);
+    if (it == m_slot_of.end())
+        return;
+    if (const auto r = m_zone_room.find(it->second); r != m_zone_room.end())
+    {
+        r->second = std::max(m_o.max_per_zone, r->second / 2);
+        if (r->second <= m_o.max_per_zone)
+            m_zone_room.erase(r);
+    }
+}
+
 void resolver::answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms)
 {
     const auto it = m_by_ticket.find(ticket);
     if (it == m_by_ticket.end())
         return;
     const uint64_t id = it->second;
+    zone_answered(ticket);
     release(ticket);
     job* j = find(id);
     if (!j || j->ticket != ticket)
@@ -797,7 +830,16 @@ void resolver::release(uint64_t ticket)
     const std::string zone = std::move(it->second);
     m_slot_of.erase(it);
     if (const auto s = m_slots.find(zone); s != m_slots.end() && --s->second <= 0)
+    {
         m_slots.erase(s);
+        // Nothing out to it now: what it earned is earned again if it is asked again.
+        m_zone_room.erase(zone);
+    }
+    wake_one(zone);
+}
+
+void resolver::wake_one(const std::string& zone)
+{
     // The question that waited longest for this zone goes next; one finished meanwhile is passed over.
     const auto w = m_slot_wait.find(zone);
     if (w == m_slot_wait.end())
@@ -1309,6 +1351,7 @@ void resolver::tick(int64_t now_ms)
         ++m_c.timeouts;
         if (j->ticket)
         {
+            zone_timed_out(j->ticket);
             m_infra.timeout(j->servers[j->srv].addrs[j->addr].addr, now_ms);
             if (j->sent_dot)
             {
