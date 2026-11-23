@@ -187,6 +187,24 @@ TEST_CASE("RFC 8009 A: string-to-key, key derivation, encryption and checksums")
     CHECK_FALSE(verify_checksum(k256, 2, p21 + "x", hex("45EE791567EEFCA37F4AC1E0222DE80D43C3BFA06699672A")));
 }
 
+TEST_CASE("KerberosTime: written and read back, a time that never was refused")
+{
+    int64_t t = 0;
+    REQUIRE(parse_kerberos_time("19700101000000Z", t));
+    CHECK(t == 0);
+    REQUIRE(parse_kerberos_time("20370913024805Z", t));
+    CHECK(kerberos_time(t) == "20370913024805Z");
+    REQUIRE(parse_kerberos_time("20280229235959Z", t));
+    CHECK(kerberos_time(t) == "20280229235959Z");
+    for (const char* bad : {"10280229235959Z", "19691231235959Z", "20270229000000Z", "20260431000000Z", "20261301000000Z",
+                            "20260100000000Z", "20260101240000Z", "20260101006000Z", "20260101000060Z", "2026010100000Z",
+                            "20260101000000z", "2026010100000aZ", "20260101000000Z0"})
+    {
+        CAPTURE(bad);
+        CHECK_FALSE(parse_kerberos_time(bad, t));
+    }
+}
+
 TEST_CASE("every type: encrypt and decrypt from 0 to 100 bytes, a changed byte refused")
 {
     for (const int32_t e : {etype_aes128_sha1, etype_aes256_sha1, etype_aes128_sha256, etype_aes256_sha384})

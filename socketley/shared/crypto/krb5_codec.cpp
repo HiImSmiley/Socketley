@@ -355,8 +355,12 @@ bool parse_kerberos_time(std::string_view s, int64_t& secs)
     g.tm_hour = num(8, 2);
     g.tm_min = num(10, 2);
     g.tm_sec = num(12, 2);
-    if (g.tm_mon < 0 || g.tm_mon > 11 || g.tm_mday < 1 || g.tm_mday > 31 || g.tm_hour > 23 || g.tm_min > 59 ||
-        g.tm_sec > 60)
+    // A time of 1970 or later that was (no 31st of April, no leap second): what kerberos_time writes again.
+    static constexpr int month_days[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const int year = g.tm_year + 1900;
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (year < 1970 || g.tm_mon < 0 || g.tm_mon > 11 || g.tm_mday < 1 || g.tm_mday > month_days[g.tm_mon] ||
+        (g.tm_mon == 1 && g.tm_mday == 29 && !leap) || g.tm_hour > 23 || g.tm_min > 59 || g.tm_sec > 59)
         return false;
     secs = static_cast<int64_t>(timegm(&g));
     return true;
