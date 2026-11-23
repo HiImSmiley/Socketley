@@ -518,17 +518,19 @@ TEST_CASE("a paged array reads every range across its pages from the file, and a
     for (const size_t i : {size_t{0}, pv - 1, pv, 2 * pv + 17, values.size() - 1})
         CHECK(a.at(i) == values[i]);
 
-    // A byte of the second page flipped: that page reads as nothing, the others as they were.
+    // A byte of the second page changed so it still decodes -- the bit above the sign of a varint's last byte -- and
+    // only its CRC tells: that page reads as nothing, the others as they were.
     std::string bad = bytes;
-    size_t second = 0;
     {
         u32_array probe;
         REQUIRE(probe.load(bytes, values.size(), index));
         CHECK(probe.all() == values);
-        // The second page starts where the index's second place says; any byte past the first page's end will do.
-        second = bytes.size() / 3;
     }
-    bad[second] = static_cast<char>(bad[second] ^ 0x5a);
+    size_t second = bytes.size() / 3;
+    while (second < bytes.size() && (static_cast<unsigned char>(bytes[second]) & 0x80) != 0)
+        ++second;
+    REQUIRE(second < bytes.size());
+    bad[second] = static_cast<char>(bad[second] ^ 0x02);
     const u32_array b = from("paged_bad", bad);
     const u32_view first = b.range(0, 100);
     CHECK(first.size() == 100);

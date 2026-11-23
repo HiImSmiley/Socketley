@@ -217,3 +217,36 @@ TEST_CASE("bytes that are not UTF-8 are read as U+FFFD and never past the end")
         CHECK(p.start + p.len <= bad.size());
     CHECK(text::chars("aé東") == 3);
 }
+
+TEST_CASE("casefold folds as a substring search compares: sharp s, the Kelvin sign, fullwidth, marks, bad bytes kept")
+{
+    using socketley::search::text::casefold;
+    // ASCII is its own lower case, and a search that has no byte past ASCII stays on that fast path.
+    CHECK(casefold("Hello World 42") == "hello world 42");
+    CHECK(casefold("") == "");
+    // ß and ẞ fold to ss, so Grüße and GRÜSSE meet.
+    CHECK(casefold("Grüße") == casefold("GRÜSSE"));
+    CHECK(casefold("Stra\xc3\x9f" "e") == "strasse");
+    CHECK(casefold("\xe1\xba\x9e") == "ss");
+    // The Kelvin sign is k, fullwidth letters their ASCII.
+    CHECK(casefold("\xe2\x84\xaa") == "k");
+    CHECK(casefold("\xef\xbc\xa1\xef\xbc\xa2\xef\xbc\xa3") == "abc");
+    // A precomposed letter folds as its decomposed form does.
+    CHECK(casefold("Caf\xc3\xa9") == casefold("Cafe\xcc\x81"));
+    CHECK(casefold("\xc3\x89T\xc3\x89") == casefold("\xc3\xa9t\xc3\xa9"));
+    // A byte that begins no UTF-8 is kept as it is, and the text around it folded.
+    const std::string bad = casefold("A\xff" "B\xc3");
+    CHECK(bad.find('\xff') != std::string::npos);
+    CHECK(bad.find('a') != std::string::npos);
+    CHECK(bad.find('b') != std::string::npos);
+    // A fold is a fold: folding again changes nothing.
+    std::mt19937 rng(3);
+    const std::vector<std::string> pieces{"a", "Z", "\xc3\x9f", "\xe1\xba\x9e", "\xe2\x84\xaa", "\xc3\x89", "e\xcc\x81", "\xff", " "};
+    for (int i = 0; i < 2000; ++i)
+    {
+        std::string t;
+        for (int k = 0; k < 8; ++k)
+            t += pieces[rng() % pieces.size()];
+        CHECK(casefold(casefold(t)) == casefold(t));
+    }
+}

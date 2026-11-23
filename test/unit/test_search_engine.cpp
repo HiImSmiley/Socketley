@@ -322,10 +322,15 @@ TEST_CASE("documents kept in a file beside the segment read back whole through a
     longer.block_at.back() += 1;
     CHECK(!doc_file::open(path, longer, why));
     {
+        // The block's last byte, a literal LZ4 copies as it is: the block still decodes, only its CRC tells.
+        REQUIRE(t.block_at.size() > 4);
         FILE* f = std::fopen(path.c_str(), "r+b");
         REQUIRE(f);
-        std::fseek(f, static_cast<long>(t.block_at[3] + 2), SEEK_SET);
-        std::fputc('!', f);
+        const long at = static_cast<long>(t.block_at[4] - 1);
+        std::fseek(f, at, SEEK_SET);
+        const int was = std::fgetc(f);
+        std::fseek(f, at, SEEK_SET);
+        std::fputc(was ^ 0x01, f);
         std::fclose(f);
     }
     auto bad = doc_file::open(path, t, why);
