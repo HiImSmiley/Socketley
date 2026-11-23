@@ -1336,7 +1336,13 @@ void connection::do_lookup(const std::shared_ptr<compound>& c, bool parent)
     }
     if (!c->cur.directory)
     {
-        done(c, opnum, notdir);
+        // A symbolic link is named apart from other files (RFC 8881 18.14.3, 18.15.3): NFS4ERR_SYMLINK.
+        auto alive = m_alive;
+        m_store.stat(who_for(c->cur.share), c->cur.share, c->cur.key, [this, alive, c, opnum](fs::node n)
+        {
+            if (*alive)
+                done(c, opnum, n.err == fs::fs_err::ok && !n.link.empty() ? symlink : notdir);
+        });
         return;
     }
     if (!parent && (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos))
@@ -2743,6 +2749,12 @@ void connection::do_rename(const std::shared_ptr<compound>& c)
         done(c, op_rename, notdir);
         return;
     }
+    // A name of no bytes is an invalid argument, not one that is not there (RFC 8881 18.26.3).
+    if (from.empty() || to.empty())
+    {
+        done(c, op_rename, inval);
+        return;
+    }
     if (c->saved.share.name != c->cur.share.name)
     {
         done(c, op_rename, xdev);
@@ -2758,7 +2770,19 @@ void connection::do_rename(const std::shared_ptr<compound>& c)
     const fs::share share = c->cur.share;
     const fs::who who = who_for(share);
     auto alive = m_alive;
-    m_store.stat(who, share, fk, [this, alive, c, share, who, fk, tk](fs::node n)
+    const auto answer = [this, c](bool changed)
+    {
+        // change_info of both folders: not atomic; a rename onto itself changes neither (before == after).
+        xdr::writer w;
+        for (int i = 0; i < 2; ++i)
+        {
+            w.boolean(false);
+            w.u64(0);
+            w.u64(changed ? 1 : 0);
+        }
+        done(c, op_rename, ok, w.out());
+    };
+    m_store.stat(who, share, fk, [this, alive, c, share, who, fk, tk, answer](fs::node n)
     {
         if (!*alive)
             return;
@@ -2767,24 +2791,71 @@ void connection::do_rename(const std::shared_ptr<compound>& c)
             done(c, op_rename, status_of(n.err));
             return;
         }
-        const std::string src = n.directory ? fk + "/" : fk, dst = n.directory ? tk + "/" : tk;
-        m_store.move(who, share, src, dst, true, [this, alive, c](fs::fs_err e)
+        // The same name in the same folder: nothing to do, the source being there (RFC 8881 18.26.3).
+        if (fk == tk)
+        {
+            answer(false);
+            return;
+        }
+        const bool dir = n.directory;
+        const std::string src = dir ? fk + "/" : fk, dst = dir ? tk + "/" : tk;
+        const auto move = [this, alive, c, who, share, src, dst, answer]()
+        {
+            m_store.move(who, share, src, dst, true, [this, alive, c, answer](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok)
+                {
+                    done(c, op_rename, status_of(e));
+                    return;
+                }
+                answer(true);
+            });
+        };
+        // What the target is decides (RFC 8881 18.26.3): none, or a file onto a file, is moved over; a file onto a
+        // folder or a folder onto a file is EXIST; a folder onto an empty folder replaces it, onto one with anything
+        // in it is EXIST.
+        m_store.stat(who, share, tk, [this, alive, c, who, share, tk, dir, move](fs::node t)
         {
             if (!*alive)
                 return;
-            if (e != fs::fs_err::ok)
+            if (t.err == fs::fs_err::not_found)
             {
-                done(c, op_rename, status_of(e));
+                move();
                 return;
             }
-            xdr::writer w;
-            for (int i = 0; i < 2; ++i)
+            if (t.err != fs::fs_err::ok)
             {
-                w.boolean(false);
-                w.u64(0);
-                w.u64(1);
+                done(c, op_rename, status_of(t.err));
+                return;
             }
-            done(c, op_rename, ok, w.out());
+            if (t.directory != dir)
+            {
+                done(c, op_rename, exist);
+                return;
+            }
+            if (!dir)
+            {
+                move();
+                return;
+            }
+            m_store.remove(who, share, tk + "/", false, [this, alive, c, move](fs::fs_err re)
+            {
+                if (!*alive)
+                    return;
+                if (re == fs::fs_err::not_empty)
+                {
+                    done(c, op_rename, exist);
+                    return;
+                }
+                if (re != fs::fs_err::ok)
+                {
+                    done(c, op_rename, status_of(re));
+                    return;
+                }
+                move();
+            });
         });
     });
 }

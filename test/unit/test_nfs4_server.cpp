@@ -1449,3 +1449,51 @@ TEST_CASE("NOT_ONLY_OP, DESTROY_CLIENTID, SECINFO and RECLAIM_COMPLETE as RFC 88
         CHECK(reclaim(false) == complete_already);
     }
 }
+
+TEST_CASE("RENAME as RFC 8881 18.26.3 has it: an empty name INVAL, onto itself nothing changed, a file onto a folder "
+          "or a folder onto a file EXIST, a folder onto an empty folder replacing it (pynfs RNM6/7/12-14/17-19)")
+{
+    client a;
+    a.open_session();
+    a.store.objects["empty/"] = "";
+    a.store.objects["full/"] = "";
+    a.store.objects["full/x.txt"] = "x";
+    // RENAME `from` to `to`, both in the share's folder: its status and, when OK, whether its change_info moved.
+    const auto rename = [&a](const std::string& from, const std::string& to, bool* changed = nullptr)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(a.in_share(n));
+        w.u32(op_savefh);
+        w.u32(op_rename);
+        w.opaque(from);
+        w.opaque(to);
+        result r = a.run(w.out(), n + 2);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_lookup, ok));
+        REQUIRE(r.next(op_savefh, ok));
+        CHECK(r.r->u32() == op_rename);
+        const uint32_t st = r.r->u32();
+        if (st == ok && changed)
+        {
+            r.r->boolean();
+            const uint64_t before = r.r->u64(), after = r.r->u64();
+            *changed = before != after;
+        }
+        return st;
+    };
+    CHECK(rename("", "b.txt") == inval);
+    CHECK(rename("a.txt", "") == inval);
+    bool changed = true;
+    CHECK(rename("a.txt", "a.txt", &changed) == ok);
+    CHECK_FALSE(changed);
+    CHECK(rename("a.txt", "dir") == exist);
+    CHECK(rename("dir", "a.txt") == exist);
+    CHECK(rename("dir", "full") == exist);
+    CHECK(rename("dir", "empty", &changed) == ok);
+    CHECK(changed);
+    CHECK(a.store.objects.contains("empty/"));
+    CHECK_FALSE(a.store.objects.contains("dir/"));
+    CHECK(a.store.objects["a.txt"] == "alpha");
+}
