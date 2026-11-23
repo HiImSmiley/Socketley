@@ -485,3 +485,60 @@ TEST_CASE("a paged array's lower bound is std::lower_bound's, within a page and 
     CHECK(checks == 3000);
     ::unlink(path.c_str());
 }
+
+TEST_CASE("a paged array reads every range across its pages from the file, and a damaged page as nothing")
+{
+    // Three pages and a part: ascending runs, a jump down, and the largest value.
+    std::vector<uint32_t> values;
+    std::mt19937 rng(7);
+    for (size_t i = 0; i < 3 * u32_array::page_values + 1234; ++i)
+        values.push_back(i % 997 == 0 ? 0xffffffffu : i % 5000 == 1 ? 3 : static_cast<uint32_t>(i * 3 + rng() % 3));
+    std::string bytes, index;
+    u32_array::write_pages(values, bytes, index);
+    const auto from = [&](const std::string& name, const std::string& on_disk) {
+        std::string why;
+        auto file = seg_file::open(temp_file(name, on_disk), why);
+        REQUIRE(file);
+        u32_array a;
+        REQUIRE(a.page_from(file, 0, 0, values.size(), index));
+        return a;
+    };
+    const u32_array a = from("paged_good", bytes);
+    CHECK(a.paged());
+    CHECK(a.size() == values.size());
+    CHECK(a.all() == values);
+    const size_t pv = u32_array::page_values;
+    for (const auto& [lo, hi] : std::vector<std::pair<size_t, size_t>>{
+             {0, 1}, {0, pv}, {pv - 1, pv + 1}, {pv, 2 * pv}, {10, 3 * pv + 5}, {3 * pv, values.size()}, {7, 7}})
+    {
+        const u32_view v = a.range(lo, hi);
+        REQUIRE(v.size() == hi - lo);
+        CHECK(std::equal(v.begin(), v.end(), values.begin() + static_cast<ptrdiff_t>(lo)));
+    }
+    for (const size_t i : {size_t{0}, pv - 1, pv, 2 * pv + 17, values.size() - 1})
+        CHECK(a.at(i) == values[i]);
+
+    // A byte of the second page flipped: that page reads as nothing, the others as they were.
+    std::string bad = bytes;
+    size_t second = 0;
+    {
+        u32_array probe;
+        REQUIRE(probe.load(bytes, values.size(), index));
+        CHECK(probe.all() == values);
+        // The second page starts where the index's second place says; any byte past the first page's end will do.
+        second = bytes.size() / 3;
+    }
+    bad[second] = static_cast<char>(bad[second] ^ 0x5a);
+    const u32_array b = from("paged_bad", bad);
+    const u32_view first = b.range(0, 100);
+    CHECK(first.size() == 100);
+    CHECK(std::equal(first.begin(), first.end(), values.begin()));
+    size_t empty_pages = 0;
+    for (size_t p = 0; p * pv < values.size(); ++p)
+        empty_pages += b.range(p * pv, std::min(values.size(), (p + 1) * pv)).empty();
+    CHECK(empty_pages == 1);
+    u32_array whole;
+    CHECK_FALSE(whole.load(bad, values.size(), index));
+    ::unlink(("/tmp/socketley_search_structures_" + std::to_string(::getpid()) + "_paged_good").c_str());
+    ::unlink(("/tmp/socketley_search_structures_" + std::to_string(::getpid()) + "_paged_bad").c_str());
+}

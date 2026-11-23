@@ -36,7 +36,7 @@ std::string cp8(uint32_t cp)
 
 TEST_CASE("NFC and NFD give what NormalizationTest says, and each other's forms back")
 {
-    CHECK(std::string(u::version()) == "15.0.0");
+    CHECK(std::string(u::version()) == "17.0.0");
     size_t n = 0;
     for (const vector3& v : vectors)
     {

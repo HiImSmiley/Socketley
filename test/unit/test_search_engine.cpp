@@ -628,6 +628,32 @@ TEST_CASE("run postings find exactly the documents whose fields hold a string of
                 INFO(needle, " round ", round, only_u ? " in u" : " in t and u");
                 CHECK(unsure.empty());
                 CHECK(got == want);
+                // Without a separator in it, the parts' way finds what the runs' way finds.
+                bitmap unsure_parts;
+                CHECK(vw.with_run_parts(needle, fields, unsure_parts) == vw.with_runs(needle, fields, unsure));
+            }
+            // With separators between its run bytes, the parts' stretches find a superset: never one too few.
+            const std::string spaced = text(2 + rng() % 5, pieces.size());
+            std::set<std::string> want_spaced;
+            for (const auto& [id, tu] : live)
+                if ((!only_u && low(tu.first).find(low(spaced)) != std::string::npos) ||
+                    low(tu.second).find(low(spaced)) != std::string::npos)
+                    want_spaced.insert(id);
+            for (const search_index* x : {ix.get(), reader.get()})
+            {
+                if (!x)
+                    continue;
+                const view& vw = *x->current();
+                bitmap unsure;
+                const std::vector<std::string> fields = only_u ? std::vector<std::string>{"u"}
+                                                               : std::vector<std::string>{"t", "u"};
+                bitmap found = vw.with_run_parts(spaced, fields, unsure);
+                found |= unsure;
+                std::set<std::string> got;
+                for (const ordinal d : found.to_vector())
+                    got.insert(value_at(parse(std::string(vw.doc(d))), "id")->s);
+                INFO("spaced ", spaced, " round ", round);
+                CHECK(std::includes(got.begin(), got.end(), want_spaced.begin(), want_spaced.end()));
             }
         }
     }
