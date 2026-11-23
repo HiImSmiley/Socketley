@@ -1683,3 +1683,46 @@ TEST_CASE("the ranked hits of words with a common word: each in its words bucket
     CHECK(ranked > 50000);
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
+
+TEST_CASE("a prefix over more than 65,536 documents ranks each by its own positions, past ordinal 65,535 too")
+{
+    // A prefix's words' positions in every candidate are a table grouped by document, 16 bits of the ordinal at a
+    // time, then looked up by document.  "zeta" next to a "pre" word in one document past 65,535, two apart in one
+    // near the start, nine apart in every other: near before far, whatever the ordinal.  The near pair stands last in
+    // its field, so only proximity puts it first: by the words' places alone it would come last.
+    auto ix = memory_index();
+    std::vector<std::string> docs;
+    for (int i = 0; i < 70000; ++i)
+    {
+        const char* t = i == 69000 ? "one two three four five six seven eight zeta prefb"
+                        : i == 100 ? "zeta one prefa"
+                                   : "zeta one two three four five six seven eight prefa";
+        docs.push_back(R"({"id":"d)" + std::to_string(i) + R"(","t":")" + t + R"("})");
+    }
+    add(*ix, docs);
+    const auto got = ids(*ix->current(), q("zeta pre"));
+    REQUIRE(got.size() >= 3);
+    CHECK(v(got.begin(), got.begin() + 3) == v{"d69000", "d100", "d0"});
+}
+
+TEST_CASE("a phrase is found in one field, never across the end of one field and the start of the next")
+{
+    // "new" at the last place a field holds (65,535), "york" first in the next field: their places differ by one as
+    // a phrase's words do, in two fields.  The documents holding both are few against the words' entries, so they
+    // are read a document at a time.
+    auto ix = memory_index();
+    std::string full;
+    for (int i = 0; i < 65535; ++i)
+        full += "f ";
+    full += "new";
+    std::vector<std::string> docs = {R"({"id":"1","a":")" + full + R"(","b":"york"})", R"({"id":"2","a":"new york"})"};
+    for (int i = 0; i < 20; ++i)
+    {
+        docs.push_back(R"({"id":"n)" + std::to_string(i) + R"(","a":"new"})");
+        docs.push_back(R"({"id":"y)" + std::to_string(i) + R"(","b":"york"})");
+    }
+    add(*ix, docs);
+    CHECK(ids(*ix->current(), q("\"new york\"")) == v{"2"});
+    // The last place is kept: the phrase that ends there is found.
+    CHECK(ids(*ix->current(), q("\"f new\"")) == v{"1"});
+}

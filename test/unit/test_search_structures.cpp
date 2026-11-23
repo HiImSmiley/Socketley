@@ -631,3 +631,37 @@ TEST_CASE("the block cache across its stripes: held to its bound, a hit entry ke
     CHECK(left == 0);
     set_doc_cache_bytes(64u << 20);
 }
+
+TEST_CASE("two parts of one file each read their own pages, though their pages have the same numbers")
+{
+    // Two arrays one after the other in one file, as a segment's parts are, page p of the one and page p of the
+    // other read in turn: a thread keeps the pages it read last by file, part and page.
+    std::vector<uint32_t> low, high;
+    for (size_t i = 0; i < 2 * u32_array::page_values + 77; ++i)
+    {
+        low.push_back(static_cast<uint32_t>(i * 2));
+        high.push_back(static_cast<uint32_t>(1000000 + i * 3));
+    }
+    std::string bytes, low_index, high_bytes, high_index;
+    u32_array::write_pages(low, bytes, low_index);
+    const uint64_t high_base = bytes.size();
+    u32_array::write_pages(high, high_bytes, high_index);
+    bytes += high_bytes;
+    const std::string path = temp_file("two_parts", bytes);
+    std::string why;
+    auto file = seg_file::open(path, why);
+    REQUIRE(file);
+    u32_array a, b;
+    REQUIRE(a.page_from(file, 0, 0, low.size(), low_index));
+    REQUIRE(b.page_from(file, 1, high_base, high.size(), high_index));
+    const size_t pv = u32_array::page_values;
+    for (int round = 0; round < 2; ++round)
+        for (const size_t i : {size_t{0}, size_t{5}, pv, pv + 9, 2 * pv + 3, low.size() - 1})
+        {
+            CHECK(a.at(i) == low[i]);
+            CHECK(b.at(i) == high[i]);
+        }
+    CHECK(a.all() == low);
+    CHECK(b.all() == high);
+    ::unlink(path.c_str());
+}
