@@ -70,10 +70,12 @@ int ds_matches(std::string_view owner, std::string_view dnskey, std::string_view
 // Whether `now` lies in a signature's window, in RFC 1982's serial arithmetic, an hour of either clock's error allowed.
 bool within_window(uint32_t inception, uint32_t expiration, uint32_t now, uint32_t skew = 3600);
 
-// How many signatures may still be checked for the client question being answered.
+// How many signatures may still be checked for the client question being answered, and how many SHA-1 rounds of
+// NSEC3 hashing (a name costs its iterations and one) it may still take.
 struct validation_budget
 {
     int left{16};
+    int hashes{1500};
 };
 
 // An RRset in canonical form: owner and the names inside each rdata lower case (expand_rdata gives them so).
@@ -112,6 +114,10 @@ bool nsec_covers(std::string_view owner, std::string_view next, std::string_view
 // NSEC3 (RFC 5155 5): the hash of `name` iterated `iterations` times with `salt`, raw; and the base32hex form a
 // record's owner gives it in.
 std::string nsec3_hash(std::string_view name, std::string_view salt, uint16_t iterations);
+// The same charged to a question's budget (CVE-2023-50868): empty, and nothing hashed, once it would overspend it.
+std::string nsec3_hash(std::string_view name, std::string_view salt, uint16_t iterations, validation_budget& budget);
+// The raw hash an NSEC3 owner's first label spells; empty when it spells none.
+std::string nsec3_owner_hash(std::string_view owner);
 std::string base32hex_encode(std::string_view raw);
 bool base32hex_decode(std::string_view text, std::string& raw);
 // Whether the span from `owner_hash` to `next_hash` covers `hash` (raw), the last span wrapping.
@@ -131,5 +137,46 @@ bool parse_nsec3(std::string_view rdata, nsec3_fields& out);
 
 // The most NSEC3 iterations a validator accepts before it calls a zone insecure (RFC 9276 3.2).
 inline constexpr uint16_t max_nsec3_iterations = 50;
+
+// An NSEC3 record of a proof: its owner's raw hash and its rdata.
+struct nsec3_record
+{
+    std::string owner_hash;
+    std::string_view rdata;
+};
+
+struct nsec3_denial
+{
+    bool proven{false};
+    bool opt_out{false};    // the span over the next closer name is opt-out: an unsigned delegation may be there
+    bool too_many{false};   // a record of more than max_nsec3_iterations
+    bool spent{false};      // the question's hashing budget ran out before a proof was found
+};
+
+// Whether signed NSEC3 records prove that `name` (wire, lower case) has no `qtype` (nodata) or is not there (RFC 5155
+// 8.5-8.7), or, for an answer a wildcard of `wildcard_labels` labels expanded (-1: none), that the next closer name is
+// not there (8.8).
+nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata, int wildcard_labels,
+                        const std::vector<nsec3_record>& records, validation_budget& budget);
+
+// An NSEC or NSEC3 record of a parent's signed answer, as it came.
+struct proof_record
+{
+    uint16_t type{0};
+    std::string_view owner, rdata;
+};
+
+struct no_ds_proof
+{
+    bool matched{false};    // a record is the zone's own
+    bool cut{false};        // and says it is a delegation (NS without SOA)
+    bool opt_out{false};    // an opt-out span may hide an unsigned delegation
+    bool too_many{false};   // a record of more than max_nsec3_iterations, not hashed for
+    bool spent{false};      // the budget ran out before a record of the zone's own was found
+};
+
+// What a parent's signed answer of no DS says of `zone` (wire, lower case): whether it is an unsigned delegation or a
+// name inside the parent (RFC 4035 5.2, RFC 5155 8.6).
+no_ds_proof prove_no_ds(std::string_view zone, const std::vector<proof_record>& records, validation_budget& budget);
 
 }   // namespace socketley::dns

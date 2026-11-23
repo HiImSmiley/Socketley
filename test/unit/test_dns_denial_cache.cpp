@@ -159,8 +159,8 @@ TEST_CASE("denial_cache: nothing past the records' time, nothing of a zone it wa
 namespace
 {
 
-// The zone n3. of NSEC3 (SHA-1, no salt, no extra iterations): its apex, www and the empty many above *.many.
-denial_cache nsec3_zone(uint8_t flags)
+// The zone n3. of NSEC3 (SHA-1, no salt, `iterations` extra): its apex, www and the empty many above *.many.
+denial_cache nsec3_zone(uint8_t flags, uint16_t iterations = 0)
 {
     const std::string zone = wire("n3");
     struct name
@@ -174,7 +174,7 @@ denial_cache nsec3_zone(uint8_t flags)
                          {wire("many.n3"), {}, {}},
                          {wire("*.many.n3"), {t::A, t::RRSIG}, {}}};
     for (auto& n : ns)
-        n.hash = socketley::dns::nsec3_hash(n.wire, {}, 0);
+        n.hash = socketley::dns::nsec3_hash(n.wire, {}, iterations);
     std::sort(ns.begin(), ns.end(), [](const name& a, const name& b) { return a.hash < b.hash; });
     std::vector<denial_cache::rrset> sets{set(zone, t::SOA, 300, soa_rdata(7))};
     for (size_t i = 0; i < ns.size(); ++i)
@@ -183,7 +183,9 @@ denial_cache nsec3_zone(uint8_t flags)
         std::string rd;
         rd += '\x01';
         rd += static_cast<char>(flags);
-        rd += std::string("\0\0\0", 3);   // iterations 0, salt length 0
+        rd += static_cast<char>(iterations >> 8);
+        rd += static_cast<char>(iterations);
+        rd += '\0';   // salt length 0
         rd += static_cast<char>(next.size());
         rd += next;
         rd += socketley::dns::type_bitmap(ns[i].types);
@@ -223,4 +225,24 @@ TEST_CASE("denial_cache: an opt-out span answers nothing")
     denial_cache::answer a;
     CHECK_FALSE(d.synthesize(wire("nope.n3"), t::A, 1000, a));
     CHECK_FALSE(d.synthesize(wire("q.many.n3"), t::A, 1000, a));
+}
+
+TEST_CASE("denial_cache: NSEC3 hashing within a question's budget -- a name of many labels under a zone of many "
+          "iterations is asked upstream, not hashed for (CVE-2023-50868)")
+{
+    denial_cache d = nsec3_zone(0, socketley::dns::max_nsec3_iterations);
+    denial_cache::answer a;
+    // Three labels above the encloser: five hashes of 51 rounds each.
+    REQUIRE(d.synthesize(wire("nope.n3"), t::A, 1000, a));
+    CHECK(a.rcode == socketley::dns::rcode::NXDOMAIN);
+    // Forty labels: forty encloser candidates of 51 rounds each, past the 1,500 a question has.
+    std::string deep;
+    for (int i = 0; i < 39; ++i)
+        deep += "a.";
+    deep += "n3";
+    CHECK_FALSE(d.synthesize(wire(deep), t::A, 1000, a));
+    // The same depth with no extra iterations costs a round a name, and is answered.
+    denial_cache plain = nsec3_zone(0);
+    REQUIRE(plain.synthesize(wire(deep), t::A, 1000, a));
+    CHECK(a.rcode == socketley::dns::rcode::NXDOMAIN);
 }

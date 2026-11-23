@@ -2734,6 +2734,37 @@ def _rr(owner, t, data, ttl=300):
     return owner + struct.pack("!HHIH", t, 1, ttl, len(data)) + data
 
 
+# ─── fuzz_dns_validator ────────────────────────────────────────────────────
+# NSEC3 proofs (flags bit 1): a name, NSEC3 records and their owners' hashes, walked (bit 2) from the name's ancestors;
+# of 0 and of 50 extra iterations, a name of two labels and one of forty (past the question's hashing budget at 50),
+# NODATA, a wildcard's expansion, a parent's NSEC answer, and one record past the bound of iterations.
+def _nsec3_rd(flags, iterations, salt, nxt, bitmap=bytes([0, 1, 0x40])):
+    return bytes([1, flags]) + struct.pack("!H", iterations) + bytes([len(salt)]) + salt + bytes([len(nxt)]) + nxt + bitmap
+
+
+def _dnsval_nsec3(flags, name, rds, qtype=1):
+    out = bytes([flags]) + _dns_name(name) + bytes([len(rds), 0, 0, 0])
+    for rd in rds:
+        out += struct.pack("!H", len(rd)) + rd
+    return out + struct.pack("!H", qtype)
+
+
+def dnsval_seeds():
+    chain = lambda it, salt=b"": [_nsec3_rd(0, it, salt, bytes([i]) * 20) for i in (0x40, 0x80, 0xc0)]
+    deep = ".".join(["a"] * 39) + ".n3"
+    return {
+        "nsec3_nx_0": _dnsval_nsec3(2 | 4, "nope.n3", chain(0)),
+        "nsec3_nx_50": _dnsval_nsec3(2 | 4, "nope.n3", chain(50, b"\xaa\xbb")),
+        "nsec3_deep_50": _dnsval_nsec3(2 | 4, deep, chain(50)),
+        "nsec3_deep_0": _dnsval_nsec3(2 | 4, deep, chain(0)),
+        "nsec3_nodata": _dnsval_nsec3(2 | 4 | 16, "www.n3", chain(0), 16),
+        "nsec3_wildcard": _dnsval_nsec3(2 | 4 | 8 | 32, "x.y.many.n3", chain(10)),
+        "nsec3_salts": _dnsval_nsec3(2, "child.n3", [_nsec3_rd(0, 50, bytes([i]), b"\xff" * 20) for i in range(8)]),
+        "nsec3_huge": _dnsval_nsec3(2 | 4, "child.n3", [_nsec3_rd(0, 65535, b"", b"\xff" * 20)] + chain(0)),
+        "nsec3_parent_nsec": _dnsval_nsec3(2 | 64, "child.n3", [_dns_name("z.n3") + bytes([0, 1, 0x40])] + chain(0)),
+    }
+
+
 def dnsresolver_seeds():
     q = b"\xc0\x0c"
     com = _dns_name("com")
@@ -4072,6 +4103,7 @@ def main(argv):
                         ("bucketpolicy", bucketpolicy_seeds()),
                         ("dns", dns_seeds()),
                         ("dnsresolver", dnsresolver_seeds()),
+                        ("dnsval", dnsval_seeds()),
                         ("doq", doq_seeds()),
                         ("quic", quic_seeds()),
                         ("mqtt", mqtt_seeds()),

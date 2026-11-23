@@ -30,16 +30,6 @@ std::string question_key(std::string_view qname, uint16_t qtype)
     return k;
 }
 
-// The last `labels` labels of `name`, as a suffix of it.
-std::string_view last_labels(std::string_view name, int labels)
-{
-    const int all = label_count(name);
-    std::string_view s = name;
-    for (int i = 0; i < all - labels; ++i)
-        s = parent(s);
-    return s;
-}
-
 server on_port(const endpoint& e, uint16_t port)
 {
     server s;

@@ -146,15 +146,6 @@ std::string digest(const EVP_MD* md, std::string_view a, std::string_view b = {}
     return std::string(reinterpret_cast<char*>(out), n);
 }
 
-// The last `labels` labels of `name`.
-std::string_view last_labels(std::string_view name, int labels)
-{
-    std::string_view s = name;
-    for (int i = label_count(name); i > labels; --i)
-        s = parent(s);
-    return s;
-}
-
 constexpr char b32hex[] = "0123456789abcdefghijklmnopqrstuv";
 
 }   // namespace
@@ -433,6 +424,18 @@ std::string nsec3_hash(std::string_view name, std::string_view salt, uint16_t it
     return h;
 }
 
+std::string nsec3_hash(std::string_view name, std::string_view salt, uint16_t iterations, validation_budget& budget)
+{
+    const int cost = int{iterations} + 1;
+    if (budget.hashes < cost)
+    {
+        budget.hashes = 0;
+        return {};
+    }
+    budget.hashes -= cost;
+    return nsec3_hash(name, salt, iterations);
+}
+
 std::string base32hex_encode(std::string_view raw)
 {
     std::string out;
@@ -505,6 +508,116 @@ bool parse_nsec3(std::string_view rd, nsec3_fields& out)
     out.next = rd.substr(6 + salt_len, hash_len);
     out.bitmap = rd.substr(6 + salt_len + hash_len);
     return true;
+}
+
+std::string nsec3_owner_hash(std::string_view owner)
+{
+    if (owner.empty() || owner[0] == 0)
+        return {};
+    std::string raw;
+    return base32hex_decode(owner.substr(1, static_cast<uint8_t>(owner[0])), raw) ? raw : std::string();
+}
+
+nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata, int wildcard_labels,
+                        const std::vector<nsec3_record>& records, validation_budget& budget)
+{
+    nsec3_denial d;
+    std::vector<std::pair<std::string_view, nsec3_fields>> n3;
+    for (const nsec3_record& r : records)
+    {
+        nsec3_fields f;
+        if (!parse_nsec3(r.rdata, f))
+            continue;
+        d.too_many = d.too_many || f.iterations > max_nsec3_iterations;
+        n3.emplace_back(r.owner_hash, f);
+    }
+    if (n3.empty() || d.too_many)
+        return d;
+    // Every name hashed with the first record's parameters, each hash charged to the question.
+    const nsec3_fields& f0 = n3.front().second;
+    const auto hash = [&](std::string_view n) {
+        std::string h = nsec3_hash(n, f0.salt, f0.iterations, budget);
+        d.spent = d.spent || h.empty();
+        return h;
+    };
+    const auto matches = [&](std::string_view n) -> const nsec3_fields* {
+        if (const std::string h = hash(n); !h.empty())
+            for (const auto& [oh, f] : n3)
+                if (oh == h)
+                    return &f;
+        return nullptr;
+    };
+    const auto covers = [&](std::string_view n) -> const nsec3_fields* {
+        if (const std::string h = hash(n); !h.empty())
+            for (const auto& [oh, f] : n3)
+                if (!oh.empty() && nsec3_covers(oh, f.next, h))
+                    return &f;
+        return nullptr;
+    };
+    const int labels = label_count(name);
+    if (!positive && nodata)
+        if (const nsec3_fields* f = matches(name))
+            d.proven = !bitmap_has(f->bitmap, qtype) && !bitmap_has(f->bitmap, type::CNAME);
+    // A wildcard's expansion: the closest encloser is what the RRSIG's labels say, and only the next closer name below
+    // it need be covered (RFC 5155 7.2.6, 8.8); no record of the encloser comes with it.
+    if (!d.proven && positive && wildcard_labels >= 0 && wildcard_labels < labels)
+        d.proven = covers(last_labels(name, wildcard_labels + 1)) != nullptr;
+    if (!d.proven && !positive)
+        for (int l = labels - 1; l >= 0 && !d.proven && !d.spent; --l)
+        {
+            const std::string_view encloser = last_labels(name, l);
+            if (!matches(encloser))
+                continue;
+            const nsec3_fields* nc = covers(last_labels(name, l + 1));
+            if (!nc)
+                break;
+            d.opt_out = nc->opt_out();
+            const std::string wild = std::string("\x01*", 2) + std::string(encloser);
+            d.proven = covers(wild) != nullptr || (nodata && d.opt_out);
+        }
+    d.spent = d.spent && !d.proven;
+    return d;
+}
+
+no_ds_proof prove_no_ds(std::string_view zone, const std::vector<proof_record>& records, validation_budget& budget)
+{
+    no_ds_proof p;
+    // The zone's hash under the parameters last hashed with, so records alike cost one hash between them.
+    std::string salt, hash;
+    int iterations = -1;
+    for (const proof_record& r : records)
+        if (r.type == type::NSEC && r.owner == zone)
+        {
+            size_t i = 0;
+            while (i < r.rdata.size() && r.rdata[i])
+                i += 1 + static_cast<uint8_t>(r.rdata[i]);
+            const std::string_view bm = i + 1 <= r.rdata.size() ? r.rdata.substr(i + 1) : std::string_view();
+            p.matched = true;
+            p.cut = bitmap_has(bm, type::NS) && !bitmap_has(bm, type::SOA);
+        }
+        else if (nsec3_fields f; r.type == type::NSEC3 && parse_nsec3(r.rdata, f))
+        {
+            // A record of more iterations than any is hashed for says the zone is insecure (RFC 9276 3.2).
+            if (f.iterations > max_nsec3_iterations)
+            {
+                p.too_many = true;
+                continue;
+            }
+            p.opt_out = p.opt_out || f.opt_out();
+            if (iterations != f.iterations || salt != f.salt)
+            {
+                iterations = f.iterations;
+                salt = f.salt;
+                hash = nsec3_hash(zone, f.salt, f.iterations, budget);
+                p.spent = p.spent || hash.empty();
+            }
+            if (!hash.empty() && nsec3_owner_hash(r.owner) == hash)
+            {
+                p.matched = true;
+                p.cut = bitmap_has(f.bitmap, type::NS) && !bitmap_has(f.bitmap, type::SOA);
+            }
+        }
+    return p;
 }
 
 }   // namespace socketley::dns

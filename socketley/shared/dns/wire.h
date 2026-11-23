@@ -123,6 +123,15 @@ inline std::string_view parent(std::string_view name)
     return name.substr(1 + static_cast<uint8_t>(name[0]));
 }
 
+// The last `labels` labels of `name`.
+inline std::string_view last_labels(std::string_view name, int labels)
+{
+    std::string_view s = name;
+    for (int i = label_count(name); i > labels; --i)
+        s = parent(s);
+    return s;
+}
+
 // Whether `name` is `zone` or below it, label for label.
 inline bool is_subdomain(std::string_view name, std::string_view zone)
 {

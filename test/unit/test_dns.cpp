@@ -19,6 +19,7 @@
 
 #include "runtime/dns/dns_answer.h"
 #include "runtime/dns/dns_sign.h"
+#include "shared/dns/canonical.h"
 #include "shared/dns/message.h"
 #include "shared/dns/validator.h"
 #include "shared/dns/wire.h"
@@ -1322,4 +1323,140 @@ TEST_CASE("validator: NSEC spans, NSEC3 hashes of RFC 5155's example and their s
     CHECK(f.next == std::string_view("\xab\xcd", 2));
     CHECK(bitmap_has(f.bitmap, type::A));
     CHECK_FALSE(parse_nsec3(rd.substr(0, 10), f));
+}
+
+namespace
+{
+
+// NSEC3 data: SHA-1, `flags`, `iterations`, `salt`, the next owner's hash and the types.
+std::string nsec3_rdata(uint8_t flags, uint16_t iterations, const std::string& salt, const std::string& next,
+                        std::vector<uint16_t> types)
+{
+    std::string rd;
+    rd += '\x01';
+    rd += static_cast<char>(flags);
+    rd += static_cast<char>(iterations >> 8);
+    rd += static_cast<char>(iterations);
+    rd += static_cast<char>(salt.size());
+    rd += salt;
+    rd += static_cast<char>(next.size());
+    rd += next;
+    return rd + type_bitmap(std::move(types));
+}
+
+// The NSEC3 chain of the zone n3. (no salt, `iterations` extra): its apex, www and the empty name many; `keep` holds
+// the rdata the records view.
+std::vector<nsec3_record> n3_chain(uint16_t iterations, std::vector<std::string>& keep)
+{
+    std::vector<std::pair<std::string, std::vector<uint16_t>>> names;
+    for (const char* n : {"n3.", "www.n3.", "many.n3."})
+        names.emplace_back(nsec3_hash(wire(n), {}, iterations), std::vector<uint16_t>{});
+    names[0].second = {type::NS, type::SOA, type::RRSIG, type::DNSKEY, type::NSEC3PARAM};
+    names[1].second = {type::A, type::RRSIG};
+    std::sort(names.begin(), names.end());
+    keep.clear();
+    for (size_t i = 0; i < names.size(); ++i)
+        keep.push_back(nsec3_rdata(0, iterations, {}, names[(i + 1) % names.size()].first, names[i].second));
+    std::vector<nsec3_record> out;
+    for (size_t i = 0; i < names.size(); ++i)
+        out.push_back(nsec3_record{names[i].first, keep[i]});
+    return out;
+}
+
+std::string deep_name(int labels)
+{
+    std::string text;
+    for (int i = 1; i < labels; ++i)
+        text += "a.";
+    return wire((text + "n3.").c_str());
+}
+
+}   // namespace
+
+TEST_CASE("validator: NSEC3 proofs hash within a question's budget (CVE-2023-50868)")
+{
+    std::vector<std::string> keep;
+    const auto chain = n3_chain(max_nsec3_iterations, keep);
+    const int per_name = max_nsec3_iterations + 1;
+
+    // NXDOMAIN under the apex: the encloser's hash, the next closer's and the wildcard's.
+    validation_budget b;
+    nsec3_denial d = nsec3_deny(wire("nope.n3."), type::A, false, false, -1, chain, b);
+    CHECK(d.proven);
+    CHECK_FALSE(d.spent);
+    CHECK(b.hashes == validation_budget{}.hashes - 3 * per_name);
+    // NODATA: the name's own record.
+    b = {};
+    d = nsec3_deny(wire("www.n3."), type::TXT, false, true, -1, chain, b);
+    CHECK(d.proven);
+
+    // Forty labels: every candidate encloser hashed until the question's budget is gone, then no proof and no more.
+    b = {};
+    d = nsec3_deny(deep_name(40), type::A, false, false, -1, chain, b);
+    CHECK_FALSE(d.proven);
+    CHECK(d.spent);
+    CHECK(b.hashes == 0);
+    // The budget is the question's: a second proof after it is spent hashes nothing.
+    d = nsec3_deny(wire("nope.n3."), type::A, false, false, -1, chain, b);
+    CHECK(d.spent);
+    CHECK(b.hashes == 0);
+    // The same depth with no extra iterations costs a round a name, and is proven.
+    b = {};
+    const auto plain = n3_chain(0, keep);
+    CHECK(nsec3_deny(deep_name(40), type::A, false, false, -1, plain, b).proven);
+
+    // More iterations than RFC 9276's bound: insecure, and nothing hashed.
+    std::vector<std::string> keep2;
+    auto many = n3_chain(max_nsec3_iterations, keep2);
+    keep2[0] = nsec3_rdata(0, max_nsec3_iterations + 1, {}, std::string(20, 'x'), {type::A});
+    many[0].rdata = keep2[0];
+    b = {};
+    d = nsec3_deny(wire("nope.n3."), type::A, false, false, -1, many, b);
+    CHECK(d.too_many);
+    CHECK_FALSE(d.proven);
+    CHECK(b.hashes == validation_budget{}.hashes);
+}
+
+TEST_CASE("validator: a parent's no-DS proof -- the cut found, records of 65,535 iterations not hashed, the rest within "
+          "the budget")
+{
+    const std::string zone = wire("child.n3.");
+    const std::string h = nsec3_hash(zone, "s", max_nsec3_iterations);
+    const std::string label = base32hex_encode(h);
+    const std::string owner = std::string(1, static_cast<char>(label.size())) + label + wire("n3.");
+    const std::string cut = nsec3_rdata(0, max_nsec3_iterations, "s", std::string(20, '\xff'), {type::NS});
+    const std::string huge = nsec3_rdata(0, 65535, "t", std::string(20, '\xff'), {type::NS});
+
+    validation_budget b;
+    no_ds_proof p = prove_no_ds(zone, {proof_record{type::NSEC3, owner, cut}}, b);
+    CHECK(p.matched);
+    CHECK(p.cut);
+    CHECK(b.hashes == validation_budget{}.hashes - (max_nsec3_iterations + 1));
+
+    // A record past the bound is not hashed for at all: the zone insecure, the budget untouched.
+    b = {};
+    p = prove_no_ds(zone, {proof_record{type::NSEC3, owner, huge}}, b);
+    CHECK(p.too_many);
+    CHECK_FALSE(p.matched);
+    CHECK(b.hashes == validation_budget{}.hashes);
+
+    // Records alike hash the zone once between them; a hundred salts stop at the budget.
+    std::vector<std::string> salts;
+    std::vector<proof_record> alike, salted;
+    for (int i = 0; i < 100; ++i)
+    {
+        alike.push_back(proof_record{type::NSEC3, owner, cut});
+        salts.push_back(nsec3_rdata(0, max_nsec3_iterations, "salt" + std::to_string(i), std::string(20, '\xff'),
+                                    {type::NS}));
+    }
+    for (const std::string& rd : salts)
+        salted.push_back(proof_record{type::NSEC3, owner, rd});
+    b = {};
+    CHECK(prove_no_ds(zone, alike, b).cut);
+    CHECK(b.hashes == validation_budget{}.hashes - (max_nsec3_iterations + 1));
+    b = {};
+    p = prove_no_ds(zone, salted, b);
+    CHECK_FALSE(p.matched);
+    CHECK(p.spent);
+    CHECK(b.hashes == 0);
 }

@@ -25,24 +25,6 @@ bool split_nsec(std::string_view rd, std::string_view& next, std::string_view& b
     return true;
 }
 
-// The NSEC3 hash an owner's first label spells, raw; empty when it spells none.
-std::string hash_of_owner(std::string_view owner)
-{
-    if (owner.empty() || owner[0] == 0)
-        return {};
-    std::string raw;
-    return base32hex_decode(owner.substr(1, static_cast<uint8_t>(owner[0])), raw) ? raw : std::string();
-}
-
-// The last `labels` labels of `name`.
-std::string_view last_labels(std::string_view name, int labels)
-{
-    std::string_view s = name;
-    for (int i = label_count(name); i > labels; --i)
-        s = parent(s);
-    return s;
-}
-
 // A name a type bitmap says is a delegation (NS without SOA) or a DNAME, below which this zone's records prove
 // nothing.
 bool cut_or_dname(std::string_view bitmap)
@@ -89,7 +71,7 @@ void denial_cache::learn(std::string_view zone, const std::vector<rrset>& sets, 
         else if (s.type == type::NSEC3 && s.rdata.size() == 1)
         {
             nsec3_fields f;
-            const std::string h = hash_of_owner(s.owner);
+            const std::string h = nsec3_owner_hash(s.owner);
             if (h.empty() || !parse_nsec3(s.rdata.front(), f) || f.algorithm != 1 || f.iterations > max_nsec3_iterations)
                 continue;
             // One parameter set a zone at a time: a new one is a new chain, and the old is let go.
@@ -263,15 +245,21 @@ bool denial_cache::from_nsec3(zone_data& z, std::string_view zone, std::string_v
     const auto left = [&](const entry& e) { return e.expires > now_s ? e.expires - now_s : 0u; };
     const uint32_t soa_left = left(z.soa);
     const auto neg_ttl = [&](const entry& e) { return std::min({left(e), soa_left, z.soa_minimum}); };
-    const auto hash = [&](std::string_view n) { return nsec3_hash(n, z.salt, z.iterations); };
+    // Each hash charged to the question, as the validator's are: a name of many labels under a zone of many
+    // iterations is asked upstream, where the same budget ends it, rather than hashed on.
+    validation_budget budget;
+    const auto hash = [&](std::string_view n) { return nsec3_hash(n, z.salt, z.iterations, budget); };
     const auto fields = [](const entry& e, nsec3_fields& f) { return parse_nsec3(e.rdata.front(), f); };
     const auto match = [&](std::string_view n) -> const entry* {
-        const auto it = z.nsec3.find(hash(n));
+        const std::string h = hash(n);
+        const auto it = h.empty() ? z.nsec3.end() : z.nsec3.find(h);
         return it != z.nsec3.end() && left(it->second) ? &it->second : nullptr;
     };
     // The record whose span covers the hash of `n`, the last one wrapping round to the first.
     const auto cover = [&](std::string_view n) -> const entry* {
         const std::string h = hash(n);
+        if (h.empty())
+            return nullptr;
         auto it = z.nsec3.upper_bound(h);
         it = it == z.nsec3.begin() ? std::prev(z.nsec3.end()) : std::prev(it);
         nsec3_fields f;
@@ -309,6 +297,8 @@ bool denial_cache::from_nsec3(zone_data& z, std::string_view zone, std::string_v
             return true;
         }
         const entry* cm = match(ce);
+        if (!cm && budget.hashes == 0)
+            return false;
         if (!cm)
             continue;
         if (!soa_left)

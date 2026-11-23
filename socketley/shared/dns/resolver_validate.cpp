@@ -58,24 +58,6 @@ std::string hex_to_bytes(std::string_view hex)
     return out;
 }
 
-// The NSEC3 hash an owner's first label spells, raw; empty when it spells none.
-std::string owner_hash(std::string_view owner)
-{
-    if (owner.empty() || owner[0] == 0)
-        return {};
-    std::string raw;
-    return base32hex_decode(owner.substr(1, static_cast<uint8_t>(owner[0])), raw) ? raw : std::string();
-}
-
-// The last `labels` labels of `name`.
-std::string_view tail(std::string_view name, int labels)
-{
-    std::string_view s = name;
-    for (int i = label_count(name); i > labels; --i)
-        s = parent(s);
-    return s;
-}
-
 }   // namespace
 
 std::vector<std::string> root_anchors()
@@ -225,38 +207,26 @@ void resolver::trust_step(const std::string& zone, uint8_t stage, uint8_t rc, co
             }
             // No DS, proven: a cut without one is an unsigned delegation; a name that is no cut is part of the zone
             // above it, and is trusted as that zone is.
-            bool matched = false, cut = false, opt_out = false;
             std::string signer;
+            std::vector<proof_record> proof;
             for (const rr& r : authority)
             {
                 if (r.type == type::RRSIG && signer.empty())
                     signer = signer_holding({r.rdata}, zone, true);
-                if (r.type == type::NSEC && r.owner == zone)
-                {
-                    const size_t end = r.rdata.size();
-                    size_t i = 0;
-                    while (i < end && r.rdata[i])
-                        i += 1 + static_cast<uint8_t>(r.rdata[i]);
-                    const std::string_view bm = i + 1 <= end ? std::string_view(r.rdata).substr(i + 1) : std::string_view();
-                    matched = true;
-                    cut = bitmap_has(bm, type::NS) && !bitmap_has(bm, type::SOA);
-                }
-                else if (r.type == type::NSEC3)
-                {
-                    nsec3_fields f;
-                    if (!parse_nsec3(r.rdata, f))
-                        continue;
-                    opt_out = opt_out || f.opt_out();
-                    if (owner_hash(r.owner) == nsec3_hash(zone, f.salt, f.iterations))
-                    {
-                        matched = true;
-                        cut = bitmap_has(f.bitmap, type::NS) && !bitmap_has(f.bitmap, type::SOA);
-                    }
-                }
+                if (r.type == type::NSEC || r.type == type::NSEC3)
+                    proof.push_back(proof_record{r.type, r.owner, r.rdata});
             }
+            validation_budget hashes;
+            no_ds_proof p = prove_no_ds(zone, proof, hashes);
             if (rc == rcode::NXDOMAIN)
-                cut = false;
-            if ((matched && cut) || (!matched && opt_out))
+                p.cut = false;
+            if (!p.matched && p.spent)
+            {
+                // Never a longer computation: the zone's trust is not known, and nothing under it answered.
+                t.state = security::bogus;
+                t.ede = ede::other;
+            }
+            else if ((p.matched && p.cut) || (!p.matched && (p.opt_out || p.too_many)))
                 t.state = security::insecure;
             else if (!signer.empty() && signer != zone)
             {
@@ -382,6 +352,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
 
     security overall = security::secure;
     uint16_t why = ede::none;
+    std::string_view why_text = "the answer does not validate";
     const auto worse = [&](security s, uint16_t e) {
         if (s == security::bogus && overall != security::bogus)
         {
@@ -480,7 +451,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
                 const std::string_view name = j.target;
                 // NSEC: the name's own record without the type (NODATA), or a span over it and over the wildcard
                 // at its closest encloser (NXDOMAIN).
-                bool proven = false, nsec3_seen = false, too_many = false, opt_out = false;
+                bool proven = false, too_many = false, opt_out = false, spent = false;
                 std::string_view covering_owner, covering_next;
                 for (const proof_set& p : ps)
                 {
@@ -510,11 +481,11 @@ void resolver::evaluate(job& j, int64_t now_ms)
                     int ce = 0;
                     for (int l = label_count(name) - 1; l >= 0 && ce == 0; --l)
                     {
-                        const std::string_view a = tail(name, l);
+                        const std::string_view a = last_labels(name, l);
                         if (is_subdomain(covering_owner, a) || is_subdomain(covering_next, a))
                             ce = l;
                     }
-                    const std::string wild = std::string("\x01*", 2) + std::string(tail(name, ce));
+                    const std::string wild = std::string("\x01*", 2) + std::string(last_labels(name, ce));
                     bool wild_covered = false;
                     for (const proof_set& p : ps)
                         if (p.type == type::NSEC)
@@ -533,63 +504,25 @@ void resolver::evaluate(job& j, int64_t now_ms)
                 // name's and over the wildcard's (NXDOMAIN).
                 if (!proven)
                 {
-                    std::vector<std::pair<std::string, nsec3_fields>> n3;
+                    std::vector<nsec3_record> n3;
                     for (const proof_set& p : ps)
                         if (p.type == type::NSEC3)
                             for (const std::string& rd : p.rdata)
-                            {
-                                nsec3_fields f;
-                                if (!parse_nsec3(rd, f))
-                                    continue;
-                                nsec3_seen = true;
-                                too_many = too_many || f.iterations > max_nsec3_iterations;
-                                n3.emplace_back(owner_hash(p.owner), f);
-                            }
-                    if (nsec3_seen && !too_many)
-                    {
-                        const auto& f0 = n3.front().second;
-                        const auto matches = [&](std::string_view n) -> const nsec3_fields* {
-                            const std::string h = nsec3_hash(n, f0.salt, f0.iterations);
-                            for (const auto& [oh, f] : n3)
-                                if (oh == h)
-                                    return &f;
-                            return nullptr;
-                        };
-                        const auto covers = [&](std::string_view n) -> const nsec3_fields* {
-                            const std::string h = nsec3_hash(n, f0.salt, f0.iterations);
-                            for (const auto& [oh, f] : n3)
-                                if (nsec3_covers(oh, f.next, h))
-                                    return &f;
-                            return nullptr;
-                        };
-                        if (!positive && j.final_rc == rcode::NOERROR)
-                        {
-                            if (const nsec3_fields* f = matches(name))
-                                proven = !bitmap_has(f->bitmap, j.qtype) && !bitmap_has(f->bitmap, type::CNAME);
-                        }
-                        // A wildcard's expansion: the closest encloser is what the RRSIG's labels say, and only the
-                        // next closer name below it need be covered (RFC 5155 7.2.6, 8.8); no record of the
-                        // encloser comes with it.
-                        if (!proven && positive && expanded && expanded_labels < label_count(name))
-                            proven = covers(tail(name, expanded_labels + 1)) != nullptr;
-                        if (!proven && !positive)
-                        {
-                            for (int l = label_count(name) - 1; l >= 0 && !proven; --l)
-                            {
-                                const std::string_view encloser = tail(name, l);
-                                if (!matches(encloser))
-                                    continue;
-                                const nsec3_fields* nc = covers(tail(name, l + 1));
-                                if (!nc)
-                                    break;
-                                opt_out = nc->opt_out();
-                                const std::string wild = std::string("\x01*", 2) + std::string(encloser);
-                                proven = covers(wild) != nullptr || (j.final_rc == rcode::NOERROR && opt_out);
-                            }
-                        }
-                    }
+                                n3.push_back(nsec3_record{nsec3_owner_hash(p.owner), rd});
+                    const nsec3_denial d = nsec3_deny(name, j.qtype, positive, j.final_rc == rcode::NOERROR,
+                                                      expanded ? int{expanded_labels} : -1, n3, j.b->checks);
+                    proven = d.proven;
+                    opt_out = d.opt_out;
+                    too_many = d.too_many;
+                    spent = d.spent;
                 }
-                if (too_many)
+                if (spent)
+                {
+                    if (overall != security::bogus)
+                        why_text = "the answer's NSEC3 proof takes more hashing than a question may";
+                    worse(security::bogus, ede::other);
+                }
+                else if (too_many)
                     worse(security::insecure, ede::unsupported_nsec3_iterations);
                 else if (opt_out && proven && !positive)
                     worse(security::insecure, ede::none);
@@ -616,7 +549,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
                             if (r.owner == expanded->owner && r.type == expanded->type)
                                 ttl = std::min(ttl, r.ttl);
                         const std::string owner =
-                            std::string("\x01*", 2) + std::string(tail(expanded->owner, expanded_labels));
+                            std::string("\x01*", 2) + std::string(last_labels(expanded->owner, expanded_labels));
                         m_denial.learn_wildcard(t->signer, denial_cache::rrset{owner, expanded->type, ttl,
                                                                                expanded->rdata, expanded->sigs},
                                                 now_c);
@@ -628,7 +561,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
     j.settling = false;
     if (overall == security::bogus)
     {
-        finish(j, rcode::SERVFAIL, {}, {}, why == ede::none ? ede::bogus : why, "the answer does not validate", false,
+        finish(j, rcode::SERVFAIL, {}, {}, why == ede::none ? ede::bogus : why, why_text, false,
                now_ms, security::bogus);
         return;
     }
