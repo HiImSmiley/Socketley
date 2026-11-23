@@ -600,29 +600,31 @@ public:
         return it->second;
     }
 
-    // A word's positions in a document, through the fields a search reads.
+    // A word's positions in a document, through the fields a search reads.  The document's segment is the newest whose
+    // span holds it, has the word with it among its entries and has not deleted it: the word's entries are searched
+    // for it there, without the segment's ordinals searched first, and its bounds read from the page lent.
     void positions(const std::string& w, ordinal o, std::vector<uint32_t>& out)
     {
-        size_t s = 0, l = 0;
-        if (!m_v.locate(o, s, l))
-            return;
-        const segment& seg = *m_v.segs[s];
-        const int64_t found = word_at(w)[s];
-        if (found < 0)
-            return;
-        const size_t at = static_cast<size_t>(found);
-        const size_t end = seg.word_post[at + 1];
-        const size_t entry = seg.post_doc.lower_bound(seg.word_post[at], end, o);
-        if (entry == end || seg.post_doc.at(entry) != o)
-            return;
-        const u32_view b = seg.post_pos.range(entry, entry + 2);
-        if (b.size() != 2)
-            return;
-        for (const uint32_t p : seg.positions.range(b[0], b[1]))
+        const auto& at_of = word_at(w);
+        for (size_t s = m_v.segs.size(); s-- > 0;)
         {
-            const uint16_t fid = pos_fid(p);
-            if (fid < m_f.searchable.size() && m_f.searchable[fid])
-                out.push_back(p);
+            const segment& seg = *m_v.segs[s];
+            const auto& ords = seg.ordinals;
+            if (ords.empty() || o < ords.front() || o > ords.back() || at_of[s] < 0)
+                continue;
+            const size_t at = static_cast<size_t>(at_of[s]);
+            const size_t end = seg.word_post[at + 1];
+            const size_t entry = seg.post_doc.lower_bound(seg.word_post[at], end, o);
+            if (entry == end || seg.post_doc.at(entry) != o || m_v.deleted[s]->contains(o))
+                continue;
+            const uint32_t a = seg.post_pos.at(entry), b = seg.post_pos.at(entry + 1);
+            if (a < b)
+                seg.positions.each(a, b, [&](uint32_t p) {
+                    const uint16_t fid = pos_fid(p);
+                    if (fid < m_f.searchable.size() && m_f.searchable[fid])
+                        out.push_back(p);
+                });
+            return;
         }
     }
 
