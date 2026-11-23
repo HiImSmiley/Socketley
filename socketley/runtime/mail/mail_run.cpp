@@ -946,7 +946,7 @@ bool mail_run::start(std::string& why)
         m_sieve = std::make_unique<sieve_store>(mail_sieve_dir(m_owner.get_name()));
     // Calendars and contacts beside the mail, on the ports JMAP and the webmail answer on.
     if (m_mailboxes && m_mailboxes->enabled())
-        m_dav = std::make_unique<dav_store>(*m_mailboxes, mail_dav_dir(m_owner.get_name()), m_alive);
+        m_dav = std::make_unique<dav_store>(*m_mailboxes, m_alive);
     else if (m_owner.get_sieve_port())
     {
         why = "--sieve keeps the filters of mailboxes, which need --idp and --storage";

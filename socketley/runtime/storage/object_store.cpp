@@ -1267,6 +1267,48 @@ void object_store::count_change(bucket& b, std::string_view key)
             ++b.folder_changes[std::string(key.substr(0, at + 1))];
 }
 
+void object_store::note_change(const bucket& b, const std::string& key)
+{
+    const auto it = b.objects.find(key);
+    m_changes.push_back({++m_change_seq, b.name, key, it == b.objects.end() || is_delete_marker(it->second)});
+    if (m_changes.size() > changes_kept)
+    {
+        m_changes_lost = m_changes.front().seq;
+        m_changes.pop_front();
+    }
+}
+
+bool object_store::changes_after(std::string_view bucket_name, std::string_view prefix, uint64_t after, size_t max,
+                                 std::vector<change_event>& out, bool& more) const
+{
+    out.clear();
+    more = false;
+    if (after < m_changes_lost || after > m_change_seq)
+        return false;
+    // The ring is in order: the first change past `after` is found by its number.
+    const auto from = std::lower_bound(m_changes.begin(), m_changes.end(), after + 1,
+                                       [](const change_event& e, uint64_t s) { return e.seq < s; });
+    for (auto it = from; it != m_changes.end(); ++it)
+        if (it->bucket == bucket_name && std::string_view(it->key).substr(0, prefix.size()) == prefix)
+        {
+            if (out.size() == max)
+            {
+                more = true;
+                break;
+            }
+            out.push_back(*it);
+        }
+    return true;
+}
+
+uint64_t object_store::changes_mark(std::string_view bucket_name, std::string_view prefix) const
+{
+    for (auto it = m_changes.rbegin(); it != m_changes.rend(); ++it)
+        if (it->bucket == bucket_name && std::string_view(it->key).substr(0, prefix.size()) == prefix)
+            return it->seq;
+    return m_changes_lost;
+}
+
 uint64_t object_store::folder_change_count(std::string_view bucket_name, std::string_view folder)
 {
     bucket* b = find_bucket(bucket_name);
@@ -1307,6 +1349,7 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
     ++m_totals.puts;
     if (m_key_listener)
         m_key_listener(b.name, key);
+    note_change(b, key);
 }
 
 void object_store::invalidate_siblings(const std::string& bucket_name, const std::string& key,
@@ -1326,7 +1369,10 @@ void object_store::apply_delete(bucket& b, const std::string& key)
     count_change(b, key);
     auto it = b.objects.find(key);
     if (it == b.objects.end())
+    {
+        note_change(b, key);
         return;
+    }
     b.bytes -= it->second.size;
     m_totals.bytes -= it->second.size;
     --m_totals.objects;
@@ -1346,6 +1392,7 @@ void object_store::apply_delete(bucket& b, const std::string& key)
                 if (fit->second.empty())
                     b.folded.erase(fit);
             }
+    note_change(b, key);
 }
 
 std::string object_store::fold_key(std::string_view key)

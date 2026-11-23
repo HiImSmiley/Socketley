@@ -109,7 +109,7 @@ struct item
 {
     target t;
     std::vector<std::pair<std::string, std::string>> props;
-    uint64_t token{0};
+    std::string token;
     std::string etag;
     uint64_t size{0};
     int64_t mtime_ms{0};
@@ -302,10 +302,15 @@ struct op : std::enable_shared_from_this<op>
             item it;
             it.t = t;
             it.props = std::move(props);
-            it.token = self->store.token(self->user, t.kind, t.coll);
             it.failed = !ok;
             it.missing = !ok || (!found && t.coll != dav_store::default_of(t.kind));
-            then(std::move(it));
+            if (it.missing)
+                return then(std::move(it));
+            self->store.token(self->user, t.kind, t.coll, [then, it = std::move(it)](bool good, std::string token) mutable {
+                it.token = std::move(token);
+                it.failed = it.failed || !good;
+                then(std::move(it));
+            });
         });
     }
 
@@ -400,7 +405,7 @@ struct op : std::enable_shared_from_this<op>
                        "</d:report></d:supported-report><d:supported-report><d:report><d:sync-collection/></d:report>"
                        "</d:supported-report>";
             if (name == "sync-token" && t.lv == level::collection)
-                return std::string(sync_prefix) + std::to_string(it.token);
+                return std::string(sync_prefix) + it.token;
             if (t.lv == level::entry)
             {
                 if (name == "getetag")
@@ -415,7 +420,7 @@ struct op : std::enable_shared_from_this<op>
             return std::nullopt;
         }
         if (ns == ns_cs && name == "getctag" && t.lv == level::collection)
-            return std::to_string(it.token);
+            return xml::escape(it.token);
         if (ns == ns_cal)
         {
             if (name == "calendar-home-set" && t.lv == level::principal)
@@ -888,48 +893,62 @@ struct op : std::enable_shared_from_this<op>
     {
         const xml::node* tok = doc.child("sync-token", ns_dav);
         const std::string given = tok ? tok->text : std::string();
-        uint64_t since = 0;
-        bool initial = given.find_first_not_of(" \t\r\n") == std::string::npos;
+        std::string since;
+        const bool initial = given.find_first_not_of(" \t\r\n") == std::string::npos;
         if (!initial)
         {
-            if (!given.starts_with(sync_prefix) || given.size() == sync_prefix.size() ||
-                given.find_first_not_of("0123456789", sync_prefix.size()) != std::string::npos)
+            since = given.substr(std::min(given.size(), sync_prefix.size()));
+            if (!given.starts_with(sync_prefix) || since.empty() ||
+                (since != dav_store::empty_token && since.find_first_not_of("0123456789.-") != std::string::npos))
                 return reply(precondition(403, ns_dav, "valid-sync-token"));
-            since = std::strtoull(given.c_str() + sync_prefix.size(), nullptr, 10);
         }
-        std::vector<std::pair<std::string, bool>> changed;
-        const uint64_t now = store.token(user, here.kind, here.coll);
-        if (!initial && !store.changes_since(user, here.kind, here.coll, since, changed))
-            return reply(precondition(403, ns_dav, "valid-sync-token"));
         auto self = shared_from_this();
-        store.entries(user, here.kind, here.coll,
-                      [self, asked, initial, changed = std::move(changed), now](bool ok, std::vector<dav_store::entry> all) {
-                          if (!ok)
-                              return self->reply(error_reply(503, "the storage cannot be reached now"));
-                          std::string body;
-                          const auto one = [&](const dav_store::entry& e) {
-                              item it;
-                              it.t = {level::entry, self->here.kind, self->here.coll, e.name};
-                              it.etag = e.etag;
-                              it.size = e.size;
-                              it.mtime_ms = e.mtime_ms;
-                              body += self->render(it, asked.get());
-                          };
-                          if (initial)
-                              for (const auto& e : all)
-                                  one(e);
-                          else
-                              for (const auto& [name, gone] : changed)
-                              {
-                                  const auto it = std::find_if(all.begin(), all.end(), [&](const auto& e) { return e.name == name; });
-                                  if (gone || it == all.end())
-                                      body += gone_response(self->path_of({level::entry, self->here.kind, self->here.coll, name}));
-                                  else
-                                      one(*it);
-                              }
-                          const std::string tail = "<d:sync-token>" + std::string(sync_prefix) + std::to_string(now) + "</d:sync-token>";
-                          self->reply({207, "application/xml; charset=utf-8", multistatus(body, tail), {}});
-                      });
+        // The entries as they are, and those of `changed` alone where a token was given; `next` the token after them.
+        const auto answer = [self, asked, initial](std::vector<std::pair<std::string, bool>> changed, std::string next) {
+            self->store.entries(self->user, self->here.kind, self->here.coll,
+                                [self, asked, initial, changed = std::move(changed), next](bool ok, std::vector<dav_store::entry> all) {
+                                    if (!ok)
+                                        return self->reply(error_reply(503, "the storage cannot be reached now"));
+                                    std::string body;
+                                    const auto one = [&](const dav_store::entry& e) {
+                                        item it;
+                                        it.t = {level::entry, self->here.kind, self->here.coll, e.name};
+                                        it.etag = e.etag;
+                                        it.size = e.size;
+                                        it.mtime_ms = e.mtime_ms;
+                                        body += self->render(it, asked.get());
+                                    };
+                                    if (initial)
+                                        for (const auto& e : all)
+                                            one(e);
+                                    else
+                                        for (const auto& [name, gone] : changed)
+                                        {
+                                            const auto it = std::find_if(all.begin(), all.end(), [&](const auto& e) { return e.name == name; });
+                                            if (gone || it == all.end())
+                                                body += gone_response(self->path_of({level::entry, self->here.kind, self->here.coll, name}));
+                                            else
+                                                one(*it);
+                                        }
+                                    const std::string tail = "<d:sync-token>" + std::string(sync_prefix) + next + "</d:sync-token>";
+                                    self->reply({207, "application/xml; charset=utf-8", multistatus(body, tail), {}});
+                                });
+        };
+        // The token is taken before the entries are listed, so what changes meanwhile comes with the next sync.
+        if (initial)
+            return store.token(user, here.kind, here.coll, [self, answer](bool ok, std::string token) {
+                if (!ok)
+                    return self->reply(error_reply(503, "the storage cannot be reached now"));
+                answer({}, std::move(token));
+            });
+        store.changes_since(user, here.kind, here.coll, since,
+                            [self, answer](bool ok, bool expired, std::vector<std::pair<std::string, bool>> changed, std::string next) {
+                                if (!ok)
+                                    return self->reply(error_reply(503, "the storage cannot be reached now"));
+                                if (expired)
+                                    return self->reply(precondition(403, ns_dav, "valid-sync-token"));
+                                answer(std::move(changed), std::move(next));
+                            });
     }
 
     // ─── GET, PUT, DELETE ───────────────────────────────────────────────────

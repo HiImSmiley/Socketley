@@ -1031,6 +1031,13 @@ public:
     // empty for none.
     static constexpr std::string_view rpc_runtime_tag = "socketley:runtime";
     std::string rpc_runtime_of(std::string_view bucket) const;
+    // changes_since (share_P76 8.2.7): every shard's changes of `bucket` under `prefix` after `token` (empty: none, only
+    // where things stand), each with whether it is gone, and the token to ask from next; ExpiredToken where a shard
+    // no longer keeps all of them or started again since.
+    void changes_everywhere(const std::string& bucket, const std::string& prefix, const std::string& token,
+                            std::function<void(const storage_rpc::reply&)> say);
+    // One shard's part of that, from a message changes_everywhere makes.
+    std::string changes_part(std::string_view body);
     void serve_rpc_drive(storage_rpc::request rq, std::string from,
                          std::function<void(storage_rpc::op, const storage_rpc::reply&)> answer);
     void stop_rpc();

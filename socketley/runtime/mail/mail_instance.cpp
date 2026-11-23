@@ -37,11 +37,6 @@ std::string mail_sieve_dir(std::string_view runtime_name)
     return (socketley_paths::resolve().state_dir / "mail" / (std::string(runtime_name) + ".sieve")).string();
 }
 
-std::string mail_dav_dir(std::string_view runtime_name)
-{
-    return (socketley_paths::resolve().state_dir / "mail" / (std::string(runtime_name) + ".dav")).string();
-}
-
 std::string mail_redacted_relay(std::string_view url)
 {
     // scheme://user:password@host:port, the password between the first colon after "//" and the last "@".

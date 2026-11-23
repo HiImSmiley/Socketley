@@ -1133,6 +1133,26 @@ public:
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
     uint64_t started_ms() const { return m_started_ms; }
 
+    // A change of a key this shard keeps, numbered in the order this shard made them since it started (share_P76
+    // 8.2.7): whether the key is gone after it (removed, or a delete marker its latest).
+    struct change_event
+    {
+        uint64_t    seq{0};
+        std::string bucket;
+        std::string key;
+        bool        removed{false};
+    };
+    // The last changes this shard keeps; one asked about before the oldest is answered "list again".
+    static constexpr size_t changes_kept = 65536;
+    // The changes of `bucket` under `prefix` numbered after `after`, oldest first, at most `max` (`more` where there
+    // are others); false where this shard no longer keeps all of them (`after` before what it keeps, or from a number
+    // it never gave).
+    bool changes_after(std::string_view bucket, std::string_view prefix, uint64_t after, size_t max,
+                       std::vector<change_event>& out, bool& more) const;
+    // The number to ask changes_after from for what comes next under `prefix`: its newest change kept, or the number
+    // before the oldest kept where it has none.
+    uint64_t changes_mark(std::string_view bucket, std::string_view prefix) const;
+
     // ─── The stream area (object_store_streams.cpp) ─────────────────────────
     // A file's named streams, by its id (file_id_of) and the stream's name: written whole (no_such_key, too_large past
     // stream_max_bytes, storage_full), read whole, removed, listed; on the thread for blocking calls.
@@ -1468,6 +1488,12 @@ private:
     uint64_t     m_started_ms{0};
     // Every folder above `key` counts one change more.
     void count_change(bucket& b, std::string_view key);
+    // The change of `key` kept in the ring, gone or not as the bucket holds it now.
+    void note_change(const bucket& b, const std::string& key);
+    std::deque<change_event> m_changes;
+    uint64_t m_change_seq{0};
+    // The number of the newest change let go of, which changes_after cannot answer from.
+    uint64_t m_changes_lost{0};
     // One step of the stream area on the blocking thread (or in line without one), answered on the loop.
     void stream_job(std::string_view bucket, std::function<st(int bucket_dir)> work, std::function<void(st)> cb);
     std::function<bool(std::string_view)> m_drop_guard;

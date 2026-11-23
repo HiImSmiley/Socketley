@@ -33,8 +33,9 @@ inline constexpr uint8_t version = 5;
 //
 // Version 5 (share_P76 5.2) adds what the file layer does, each judged as the S3 requests it stands for: move renames
 // `key` to `to` without copying a byte, move_prefix every key under the folder `key` (ending in '/') to the folder
-// `to` in one call, changes_since lists what under `prefix` changed after `since` (ms since 1970) as list
-// does, versions lists the versions of `key` (each object's metadata version_id, latest and marker), restore makes
+// `to` in one call, changes_since lists what under `prefix` changed after the token in `start_after` (empty: nothing,
+// only where things stand) as list does, a key gone with metadata removed=1, its next token in `next` and `truncated`
+// while there are more (ExpiredToken where the storage no longer keeps them all), versions lists the versions of `key` (each object's metadata version_id, latest and marker), restore makes
 // version `version_id` of `key` its latest again, sessions lists the network drives' sessions (key the session id,
 // metadata user, address, protocol, security, opens, since, device), and disconnect ends those `key` names (a session
 // id, a user or an address; the count in info.size).
@@ -97,11 +98,10 @@ struct request
     // put's and del's preconditions, an ETag in quotes or *, asked under the key's lane so they cannot be raced.
     std::string if_match;
     std::string if_none_match;
-    // Version 5: the asker's idp access token, a move's new name, restore's version, changes_since's time.
+    // Version 5: the asker's idp access token, a move's new name, restore's version.
     std::string principal;
     std::string to;
     std::string version_id;
-    uint64_t    since{0};
 };
 
 inline std::string encode(const request& r)
@@ -132,7 +132,6 @@ inline std::string encode(const request& r)
     w.bytes(r.principal);
     w.bytes(r.to);
     w.bytes(r.version_id);
-    w.u64(r.since);
     return w.take();
 }
 
@@ -159,7 +158,7 @@ inline bool decode(std::string_view in, request& r)
            rd.bytes(r.start_after, max_field) && rd.u32(r.max_keys) && rd.u64(r.size) &&
            rd.bytes(r.stream, max_field) && rd.flag(r.last) && rd.u32(r.length) &&
            rd.bytes(r.if_match, max_field) && rd.bytes(r.if_none_match, max_field) &&
-           rd.bytes(r.principal, 8192) && rd.bytes(r.to, max_field) && rd.bytes(r.version_id, 64) && rd.u64(r.since);
+           rd.bytes(r.principal, 8192) && rd.bytes(r.to, max_field) && rd.bytes(r.version_id, 64);
 }
 
 struct object_info
@@ -282,8 +281,9 @@ inline std::string encode(const reply& r, op kind)
         case op::list:
         case op::changes_since:
             w.u32(static_cast<uint32_t>(r.objects.size()));
+            // A change says in its metadata whether the key is gone.
             for (const auto& o : r.objects)
-                encode_info(w, o, false);
+                encode_info(w, o, kind == op::changes_since);
             w.u32(static_cast<uint32_t>(r.prefixes.size()));
             for (const auto& p : r.prefixes)
                 w.bytes(p);

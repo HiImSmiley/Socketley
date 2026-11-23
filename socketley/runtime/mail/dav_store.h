@@ -1,8 +1,8 @@
 #pragma once
 // The calendars and address books of a mail runtime's users (CalDAV, CardDAV): each entry an object of the storage
 // runtime's bucket at .dav/<user>/<kind>/<collection>/<name>, apart from every user's mail folders, a collection's
-// name and colour beside its entries in .props, and what changed in each collection a line of a journal under the
-// runtime's state, whose length is the collection's sync token (RFC 6578).
+// name and colour beside its entries in .props, and what changed in each collection asked of the storage, whose
+// changes_since token is the collection's sync token (RFC 6578).
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -19,10 +19,7 @@ class mailboxes;
 class dav_store
 {
 public:
-    dav_store(mailboxes& boxes, std::string journal_dir, std::shared_ptr<bool> alive)
-        : m_boxes(boxes), m_dir(std::move(journal_dir)), m_alive(std::move(alive))
-    {
-    }
+    dav_store(mailboxes& boxes, std::shared_ptr<bool> alive) : m_boxes(boxes), m_alive(std::move(alive)) {}
 
     // The collection every user has of each kind, which exists before anything is put into it.
     static std::string_view default_of(std::string_view kind) { return kind == "calendars" ? "personal" : "default"; }
@@ -30,10 +27,6 @@ public:
     static bool collection_ok(std::string_view name);
     // An entry's name: what a client picks, a UID and .ics or .vcf mostly; no '/', no leading dot, at most 255.
     static bool entry_ok(std::string_view name);
-    // A user's name as the one folder of the journal directory it names: bytes outside [A-Za-z0-9._@+-] and a
-    // leading dot written %XX, so "..", "." or a name with a slash in it (a provider's preferred_username) stays a
-    // folder of its own below the directory.
-    static std::string journal_user(std::string_view user);
 
     struct entry
     {
@@ -69,28 +62,30 @@ public:
     void set_props(const std::string& user, const std::string& kind, const std::string& coll,
                    const std::vector<std::pair<std::string, std::string>>& props, std::function<void(bool)> done);
 
-    // The sync token: how many changes the journal holds, those let go of counted.
-    uint64_t token(const std::string& user, const std::string& kind, const std::string& coll) const;
-    // The entries changed since `since`, each name once and whether it is gone; false where the journal no longer
-    // reaches back to `since`, or never reached it.
-    bool changes_since(const std::string& user, const std::string& kind, const std::string& coll, uint64_t since,
-                       std::vector<std::pair<std::string, bool>>& out) const;
+    // A collection's sync token (RFC 6578): where its changes stand at the storage (share_P76 8.2.7, changes_since),
+    // whoever made them; empty_token for a bucket not made yet.
+    static constexpr std::string_view empty_token = "empty";
+    void token(const std::string& user, const std::string& kind, const std::string& coll,
+               std::function<void(bool ok, std::string token)> done);
+    // The entries changed after the token `since`, each name once and whether it is gone, and the token after them;
+    // `expired` where the storage no longer keeps them all or they are too many, which a client lists again.
+    using changes_done = std::function<void(bool ok, bool expired, std::vector<std::pair<std::string, bool>> changed,
+                                            std::string next)>;
+    void changes_since(const std::string& user, const std::string& kind, const std::string& coll, std::string since,
+                       changes_done done);
 
 private:
     std::string key_of(const std::string& user, const std::string& kind, const std::string& coll,
                        const std::string& name) const;
-    std::string journal_of(const std::string& user, const std::string& kind, const std::string& coll) const;
-    void note(const std::string& user, const std::string& kind, const std::string& coll, const std::string& name,
-              bool gone);
-    // The journal read: its base, what came before its first line, and its lines.
-    void read_journal(const std::string& path, uint64_t& base, std::vector<std::pair<std::string, bool>>& lines) const;
+    static constexpr size_t max_change_pages = 20;
+    void changes_page(std::string prefix, std::string since,
+                      std::shared_ptr<std::vector<std::pair<std::string, bool>>> got, size_t pages, changes_done done);
     void remove_each(const std::string& user, const std::string& kind, const std::string& coll,
                      std::shared_ptr<std::vector<std::string>> names, size_t i, bool all_ok, std::function<void(bool)> done);
     void list_page(std::string prefix, std::string after, std::shared_ptr<std::vector<entry>> got,
                    std::shared_ptr<std::vector<std::string>> prefixes, bool folders, std::function<void(bool)> done);
 
     mailboxes& m_boxes;
-    std::string m_dir;
     std::shared_ptr<bool> m_alive;
 };
 

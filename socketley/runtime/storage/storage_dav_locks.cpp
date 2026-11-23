@@ -216,6 +216,10 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
     const int64_t now = static_cast<int64_t>(m_store.now_ms());
     switch (kind)
     {
+        // A changes_since: this shard's changes of a folder after a token's number for it (share_P76 8.2.7).
+        case 'e':
+            reply(true, changes_part(body.substr(1)));
+            return;
         // From shard 0: a lock it made or refreshed, and a token it gave up.
         case 'A':
         {

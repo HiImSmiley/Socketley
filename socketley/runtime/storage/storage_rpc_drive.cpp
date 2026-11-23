@@ -4,6 +4,8 @@
 // a bucket of its own.
 #include "storage_run.h"
 
+#include <charconv>
+
 #include "s3_tagging.h"
 #include "storage_fs.h"
 #include "storage_instance.h"
@@ -75,6 +77,167 @@ std::string storage_run::rpc_runtime_of(std::string_view bucket) const
         if (k == rpc_runtime_tag)
             return v;
     return {};
+}
+
+// A changes_since token: each shard's start and the number of its last change answered, in shard order, as
+// "<start>.<number>" joined by '-'.
+namespace
+{
+
+bool parse_changes_token(std::string_view token, std::vector<std::pair<uint64_t, uint64_t>>& out)
+{
+    out.clear();
+    while (!token.empty())
+    {
+        const size_t dash = token.find('-');
+        const std::string_view one = token.substr(0, dash);
+        const size_t dot = one.find('.');
+        uint64_t start = 0, seq = 0;
+        if (dot == std::string_view::npos ||
+            std::from_chars(one.data(), one.data() + dot, start).ptr != one.data() + dot ||
+            std::from_chars(one.data() + dot + 1, one.data() + one.size(), seq).ptr != one.data() + one.size())
+            return false;
+        out.emplace_back(start, seq);
+        token = dash == std::string_view::npos ? std::string_view{} : token.substr(dash + 1);
+    }
+    return true;
+}
+
+}   // namespace
+
+std::string storage_run::changes_part(std::string_view body)
+{
+    bytes::reader r(body);
+    std::string bucket, prefix;
+    bool mark = false;
+    uint32_t n = 0, max = 0;
+    bytes::writer w;
+    if (!r.bytes(bucket, 255) || !r.bytes(prefix, 1024) || !r.flag(mark) || !r.u32(n) || n > 64)
+    {
+        w.u8(2);
+        return w.take();
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> token(n);
+    for (auto& [start, seq] : token)
+        if (!r.u64(start) || !r.u64(seq))
+        {
+            w.u8(2);
+            return w.take();
+        }
+    if (!r.u32(max))
+        max = 0;
+    const uint32_t me = m_store.shard();
+    const uint64_t started = m_store.started_ms();
+    if (mark)
+    {
+        w.u8(0);
+        w.u64(started);
+        w.u64(m_store.changes_mark(bucket, prefix));
+        w.flag(false);
+        w.u32(0);
+        return w.take();
+    }
+    std::vector<object_store::change_event> got;
+    bool more = false;
+    // A token of another start of this shard, or past what it keeps, is answered "list again".
+    if (me >= token.size() || token[me].first != started ||
+        !m_store.changes_after(bucket, prefix, token[me].second, std::min<uint32_t>(max, storage_rpc::max_list), got,
+                               more))
+    {
+        w.u8(1);
+        return w.take();
+    }
+    w.u8(0);
+    w.u64(started);
+    w.u64(got.empty() ? token[me].second : got.back().seq);
+    w.flag(more);
+    w.u32(static_cast<uint32_t>(got.size()));
+    for (const auto& e : got)
+    {
+        w.bytes(e.key);
+        w.flag(e.removed);
+    }
+    return w.take();
+}
+
+void storage_run::changes_everywhere(const std::string& bucket, const std::string& prefix, const std::string& token,
+                                     std::function<void(const storage_rpc::reply&)> say)
+{
+    const uint32_t shards = std::max<uint32_t>(1, m_store.shards());
+    std::vector<std::pair<uint64_t, uint64_t>> parsed;
+    if (!token.empty() && (!parse_changes_token(token, parsed) || parsed.size() != shards))
+    {
+        say(refused("ExpiredToken", "the token is no changes_since token of this storage; list the folder again"));
+        return;
+    }
+    bytes::writer bw;
+    bw.bytes(bucket);
+    bw.bytes(prefix);
+    bw.flag(token.empty());
+    bw.u32(static_cast<uint32_t>(parsed.size()));
+    for (const auto& [start, seq] : parsed)
+    {
+        bw.u64(start);
+        bw.u64(seq);
+    }
+    // Each shard's share of a page.
+    bw.u32(std::max<uint32_t>(1, storage_rpc::max_list / shards));
+    std::string body = bw.take();
+    struct gathered
+    {
+        std::vector<std::string> parts;
+        size_t left{0};
+    };
+    auto g = std::make_shared<gathered>();
+    g->parts.resize(shards);
+    const auto finish = [g, say]()
+    {
+        storage_rpc::reply out;
+        std::string next;
+        for (const std::string& part : g->parts)
+        {
+            bytes::reader r(part);
+            uint8_t status = 2;
+            uint64_t start = 0, seq = 0;
+            bool more = false;
+            uint32_t n = 0;
+            if (!r.u8(status) || status != 0 || !r.u64(start) || !r.u64(seq) || !r.flag(more) || !r.u32(n))
+            {
+                say(status == 1 ? refused("ExpiredToken", "the changes since then are no longer all kept; list the "
+                                                          "folder again")
+                                : refused("ServiceUnavailable", "a shard of the storage did not answer"));
+                return;
+            }
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                storage_rpc::object_info o;
+                bool removed = false;
+                if (!r.bytes(o.key, 1024) || !r.flag(removed))
+                {
+                    say(refused("ServiceUnavailable", "a shard of the storage answered what is no change"));
+                    return;
+                }
+                if (removed)
+                    o.metadata.emplace_back("removed", "1");
+                out.objects.push_back(std::move(o));
+            }
+            out.truncated = out.truncated || more;
+            next += (next.empty() ? "" : "-") + std::to_string(start) + "." + std::to_string(seq);
+        }
+        out.next = std::move(next);
+        say(out);
+    };
+    g->parts[m_store.shard()] = changes_part(body);
+    if (shards <= 1)
+    {
+        finish();
+        return;
+    }
+    m_node.fs_each("e" + body, [g](uint32_t peer, bool ok, std::string_view reply)
+    {
+        if (peer < g->parts.size())
+            g->parts[peer] = ok ? std::string(reply) : std::string();
+    }, finish);
 }
 
 void storage_run::serve_rpc_drive(storage_rpc::request rq, std::string from,
@@ -159,28 +322,7 @@ void storage_run::serve_rpc_drive(storage_rpc::request rq, std::string from,
                 say(refused_for(fs::fs_err::access));
                 return;
             }
-            list_query lq;
-            lq.prefix      = rq.prefix;
-            lq.start_after = rq.start_after;
-            lq.max_keys    = std::clamp<size_t>(rq.max_keys, 1, storage_rpc::max_list);
-            const int64_t since = static_cast<int64_t>(rq.since);
-            m_node.list(rq.bucket, lq, [say, since](st r, list_page page)
-            {
-                if (r != st::ok)
-                {
-                    say(refused("InternalError", status_name(r)));
-                    return;
-                }
-                storage_rpc::reply out;
-                out.truncated = page.truncated;
-                for (const auto& o : page.objects)
-                    if (o.meta.mtime_ms > since)
-                        out.objects.push_back(rpc_info_of(o.meta, o.key));
-                // The page's end, past which the next page is asked, whatever of it changed.
-                if (page.truncated && !page.objects.empty())
-                    out.next = page.objects.back().key;
-                say(out);
-            });
+            changes_everywhere(rq.bucket, rq.prefix, rq.start_after, say);
             return;
         }
         case op::versions:

@@ -1,13 +1,9 @@
 #include "dav_store.h"
 
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <filesystem>
 
 #include "mail_mailbox.h"
-#include "../../shared/persist/read_file.h"
 #include "../../shared/storage/storage_rpc.h"
 
 namespace socketley::mail
@@ -55,35 +51,6 @@ std::string dav_store::key_of(const std::string& user, const std::string& kind, 
                               const std::string& name) const
 {
     return ".dav/" + user + "/" + kind + "/" + coll + "/" + name;
-}
-
-std::string dav_store::journal_user(std::string_view user)
-{
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(user.size());
-    for (size_t i = 0; i < user.size(); ++i)
-    {
-        const auto u = static_cast<unsigned char>(user[i]);
-        const bool plain = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' ||
-                           u == '@' || u == '+' || u == '-' || (u == '.' && i > 0);
-        if (plain)
-            out += static_cast<char>(u);
-        else
-        {
-            out += '%';
-            out += hex[u >> 4];
-            out += hex[u & 15];
-        }
-    }
-    return out;
-}
-
-// The user's name is escaped into the one folder it names, since the identity provider takes ".." for a name and a
-// journal path built from it raw was the directory above, where the user appended lines to a file of its choosing.
-std::string dav_store::journal_of(const std::string& user, const std::string& kind, const std::string& coll) const
-{
-    return m_dir + "/" + journal_user(user) + "/" + kind + "-" + coll + ".log";
 }
 
 void dav_store::list_page(std::string prefix, std::string after, std::shared_ptr<std::vector<entry>> got,
@@ -217,8 +184,6 @@ void dav_store::put(const std::string& user, const std::string& kind, const std:
                             return done(503, {});
                         if (!r.ok)
                             return done(r.code == "PreconditionFailed" || r.code == "NoSuchKey" ? 412 : 503, {});
-                        if (!name.starts_with("."))
-                            note(user, kind, coll, name, false);
                         done(0, r.info.etag.empty() ? std::string("0") : bare(r.info.etag));
                     });
     });
@@ -242,8 +207,6 @@ void dav_store::remove(const std::string& user, const std::string& kind, const s
                         return done(503);
                     if (!r.ok)
                         return done(r.code == "PreconditionFailed" ? 412 : 503);
-                    if (!name.starts_with("."))
-                        note(user, kind, coll, name, true);
                     done(0);
                 });
 }
@@ -320,67 +283,78 @@ void dav_store::set_props(const std::string& user, const std::string& kind, cons
         [done](int status, std::string) { done(status == 0); });
 }
 
-void dav_store::note(const std::string& user, const std::string& kind, const std::string& coll, const std::string& name,
-                     bool gone)
+void dav_store::token(const std::string& user, const std::string& kind, const std::string& coll,
+                      std::function<void(bool, std::string)> done)
 {
-    const std::string path = journal_of(user, kind, coll);
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    // One write of one line with O_APPEND, so two shards noting at once each add a whole line.
-    const std::string line = std::string(gone ? "-" : "+") + "\t" + name + "\n";
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return;
-    if (::write(fd, line.data(), line.size()) < 0) {}
-    ::close(fd);
+    rpc::request rq;
+    rq.kind = rpc::op::changes_since;
+    rq.bucket = m_boxes.bucket();
+    rq.prefix = key_of(user, kind, coll, {});
+    m_boxes.ask(m_boxes.storage(), rpc::encode(rq), [done, alive = m_alive](request_status st, std::string_view bytes) {
+        if (!*alive)
+            return;
+        rpc::reply r;
+        if (st != request_status::ok || !rpc::decode(bytes, rpc::op::changes_since, r))
+            return done(false, {});
+        // A bucket not made yet holds nothing, which a later token tells apart from what it then holds.
+        if (!r.ok)
+            return r.code == "NoSuchBucket" ? done(true, std::string(empty_token)) : done(false, {});
+        done(true, r.next);
+    });
 }
 
-void dav_store::read_journal(const std::string& path, uint64_t& base, std::vector<std::pair<std::string, bool>>& lines) const
+void dav_store::changes_since(const std::string& user, const std::string& kind, const std::string& coll,
+                              std::string since, changes_done done)
 {
-    base = 0;
-    lines.clear();
-    std::string text;
-    if (!socketley::read_file(path, text))
-        return;
-    for (std::string_view rest = text; !rest.empty();)
-    {
-        const size_t nl = rest.find('\n');
-        // A line still being written by another shard is not one yet.
-        if (nl == std::string_view::npos)
-            break;
-        const std::string_view line = rest.substr(0, nl);
-        rest = rest.substr(nl + 1);
-        if (line.size() > 2 && (line[0] == '+' || line[0] == '-') && line[1] == '\t')
-            lines.emplace_back(std::string(line.substr(2)), line[0] == '-');
-    }
+    auto got = std::make_shared<std::vector<std::pair<std::string, bool>>>();
+    changes_page(key_of(user, kind, coll, {}), std::move(since), got, 0, std::move(done));
 }
 
-uint64_t dav_store::token(const std::string& user, const std::string& kind, const std::string& coll) const
+void dav_store::changes_page(std::string prefix, std::string since,
+                             std::shared_ptr<std::vector<std::pair<std::string, bool>>> got, size_t pages,
+                             changes_done done)
 {
-    uint64_t base = 0;
-    std::vector<std::pair<std::string, bool>> lines;
-    read_journal(journal_of(user, kind, coll), base, lines);
-    return base + lines.size();
-}
-
-bool dav_store::changes_since(const std::string& user, const std::string& kind, const std::string& coll,
-                              uint64_t since, std::vector<std::pair<std::string, bool>>& out) const
-{
-    out.clear();
-    uint64_t base = 0;
-    std::vector<std::pair<std::string, bool>> lines;
-    read_journal(journal_of(user, kind, coll), base, lines);
-    if (since < base || since > base + lines.size())
-        return false;
-    for (size_t i = static_cast<size_t>(since - base); i < lines.size(); ++i)
-    {
-        auto it = std::find_if(out.begin(), out.end(), [&](const auto& c) { return c.first == lines[i].first; });
-        if (it == out.end())
-            out.push_back(lines[i]);
-        else
-            it->second = lines[i].second;
-    }
-    return true;
+    rpc::request rq;
+    rq.kind = rpc::op::changes_since;
+    rq.bucket = m_boxes.bucket();
+    rq.prefix = prefix;
+    rq.start_after = since == empty_token ? std::string() : since;
+    const bool was_empty = since == empty_token;
+    m_boxes.ask(m_boxes.storage(), rpc::encode(rq),
+                [this, prefix, got, pages, done, was_empty, alive = m_alive](request_status st, std::string_view bytes) {
+                    if (!*alive)
+                        return;
+                    rpc::reply r;
+                    if (st != request_status::ok || !rpc::decode(bytes, rpc::op::changes_since, r))
+                        return done(false, false, {}, {});
+                    if (!r.ok && r.code == "NoSuchBucket" && was_empty)
+                        return done(true, false, {}, std::string(empty_token));
+                    if (!r.ok)
+                        return done(r.code == "ExpiredToken", r.code == "ExpiredToken", {}, {});
+                    // A token from before the bucket was made is answered with where things stand: listed again.
+                    if (was_empty)
+                        return done(true, true, {}, {});
+                    for (const auto& o : r.objects)
+                    {
+                        std::string name = o.key.substr(prefix.size());
+                        if (name.empty() || name.front() == '.' || name.find('/') != std::string::npos)
+                            continue;
+                        bool removed = false;
+                        for (const auto& [k, v] : o.metadata)
+                            removed = removed || (k == "removed" && v == "1");
+                        auto it = std::find_if(got->begin(), got->end(), [&](const auto& c) { return c.first == name; });
+                        if (it == got->end())
+                            got->emplace_back(std::move(name), removed);
+                        else
+                            it->second = removed;
+                    }
+                    // So many changes the client is better off listing the collection again.
+                    if (r.truncated && (pages + 1 >= max_change_pages || got->size() >= max_entries))
+                        return done(true, true, {}, {});
+                    if (r.truncated)
+                        return changes_page(prefix, r.next, got, pages + 1, done);
+                    done(true, false, std::move(*got), r.next);
+                });
 }
 
 }   // namespace socketley::mail
