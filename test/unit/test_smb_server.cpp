@@ -178,7 +178,9 @@ struct client
 
     // A sign-in as smbclient makes it, or as Windows does (`windows`): Kerberos offered first, a mechListMIC sent,
     // and `bad_mic` a wrong one.
-    uint32_t sign_in(const std::string& user, const std::string& password, bool windows = false, bool bad_mic = false)
+    // With `reauth`, a re-authentication of the session signed in: its keys stay, and the answer is signed with them.
+    uint32_t sign_in(const std::string& user, const std::string& password, bool windows = false, bool bad_mic = false,
+                     bool reauth = false)
     {
         namespace d = socketley::der;
         // NEGOTIATE inside a NegTokenInit.
@@ -271,7 +273,8 @@ struct client
         server_mic.clear();
         if (h.status == status::success)
         {
-            keys = derive_keys(dialect, session_key, preauth, 0);
+            if (!reauth)
+                keys = derive_keys(dialect, session_key, preauth, 0);
             CHECK(signature_holds(dialect, signing, keys.signing, sent[0].substr(4)));
             socketley::spnego::client_token last;
             REQUIRE(socketley::spnego::parse_client(sent[0].substr(4 + 64 + 8), last));
@@ -2204,4 +2207,24 @@ TEST_CASE("CREATE judges the access asked before the attributes; a folder is nev
     c.send(cmd::set_info, b + info, h);
     CHECK(h.status == status::invalid_parameter);
     REQUIRE(c.close(id) == status::success);
+}
+
+TEST_CASE("re-authentication keeps the session and its opens; one that fails ends it (smbtorture smb2.session.reauth)")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f) == status::success);
+    const uint64_t first = c.session;
+    // The same user again, on the same session: the same id, the open still read through, the old keys still sign.
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more", false, false, true) == status::success);
+    CHECK(c.session == first);
+    std::string got;
+    CHECK(c.read(f, 0, 5, got) == status::success);
+    CHECK(got == "hello");
+    // A wrong password: LOGON_FAILURE, and the session is no more.
+    CHECK(c.sign_in("ann", "not-the-secret-of-twenty-chars-x", false, false, true) == status::logon_failure);
+    CHECK(c.read(f, 0, 5, got) == status::user_session_deleted);
 }

@@ -417,6 +417,11 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB: re-authentication on a session works. A client signing in again on its
+  session (as Windows does when its Kerberos ticket is renewed) keeps the
+  session, its keys and its open files; a re-authentication that fails ends
+  the session. Before, it was refused with ACCESS_DENIED.
+
 - SMB, SFTP: a file's last write time can now be set and is kept: Explorer and
   robocopy copies, `scp -p`, `rsync -t` and `sftp put -p` keep the source's
   time. It is the file's write time until its bytes are written again. S3's

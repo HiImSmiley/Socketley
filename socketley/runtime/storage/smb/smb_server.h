@@ -640,8 +640,18 @@ private:
     // A session ended as a reconnect ends the one it names (MS-SMB2 3.3.5.5.3): its waits answered, its durable
     // opens parked for the new one to reclaim, the rest let go of.
     void end_session(uint64_t sid);
-    // The PreviousSessionId of the SESSION_SETUP being taken, which the session it makes keeps.
+    // The PreviousSessionId of the SESSION_SETUP being taken, which the session it makes keeps, and the session id
+    // its header names (a re-authentication's).
     uint64_t m_setup_previous{0};
+    uint64_t m_setup_session{0};
+    // Re-authentication (MS-SMB2 3.3.5.5.3): a SESSION_SETUP on a valid session signs in again under its id, the
+    // session kept aside meanwhile with its keys; it comes back when the same user has signed in, and is ended when
+    // the sign-in fails. True when the setup being taken is one, the session set aside.
+    bool begin_reauth();
+    std::unordered_map<uint64_t, session> m_reauth_saved;
+    // The signing key of a session a failed re-authentication ended, for the one answer that says so.
+    void farewell(uint64_t sid, const std::string& key);
+    std::unordered_map<uint64_t, std::string> m_farewell_keys;
     // What let_go does, with the share and the user given: an open whose connection is gone (a durable one
     // whose time ran out) is let go of so too.
     static void release(fs::backing& store, open& o, const fs::share& share, const fs::who& who);

@@ -1287,6 +1287,19 @@ std::string connection::framed_joined(work& wk)
                 s->second.preauth = preauth_next(s->second.preauth, m);
             if (s != m_sessions.end() && s->second.valid && !s->second.guest && !w->sealed)
                 sign(m_dialect, m_signing, signing_key(w->channel, h.session_id), m);
+            // A re-authentication's legs are signed with the key of the session it is of, and so is the answer that
+            // ends one that failed (MS-SMB2 3.3.4.1.1: a client of a signed session takes nothing else).
+            else if (!w->sealed)
+            {
+                if (const auto rs = m_reauth_saved.find(h.session_id);
+                    rs != m_reauth_saved.end() && !rs->second.keys.signing.empty())
+                    sign(m_dialect, m_signing, rs->second.keys.signing, m);
+                else if (const auto fk = m_farewell_keys.find(h.session_id); fk != m_farewell_keys.end())
+                {
+                    sign(m_dialect, m_signing, fk->second, m);
+                    m_farewell_keys.erase(fk);
+                }
+            }
         }
         if (parsed && h.command == static_cast<uint16_t>(cmd::negotiate) && m_dialect == dialect_311 && !m_preauth.empty())
             m_preauth = preauth_next(m_preauth, m);
@@ -1709,8 +1722,38 @@ void connection::park_or_let_go(open& o, uint64_t now)
     let_go(o);
 }
 
+void connection::farewell(uint64_t sid, const std::string& key)
+{
+    if (key.empty())
+        return;
+    // One for each answer that ends a session, taken by it; a few at most, as sign-ins end one at a time.
+    if (m_farewell_keys.size() >= 16)
+        m_farewell_keys.clear();
+    m_farewell_keys[sid] = key;
+}
+
+bool connection::begin_reauth()
+{
+    const uint64_t sid = m_setup_session;
+    if (!sid)
+        return false;
+    // One begun before and not finished: begun again over its sign-in.
+    if (m_reauth_saved.contains(sid))
+    {
+        m_sessions.erase(sid);
+        return true;
+    }
+    const auto it = m_sessions.find(sid);
+    if (it == m_sessions.end() || !it->second.valid || it->second.guest || it->second.binding)
+        return false;
+    m_reauth_saved.emplace(sid, std::move(it->second));
+    m_sessions.erase(it);
+    return true;
+}
+
 void connection::end_session(uint64_t sid)
 {
+    m_reauth_saved.erase(sid);
     end_waiting([sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
     end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
     const uint64_t now = m_now() / 10000 - 11644473600000ull;
@@ -2048,6 +2091,7 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     }
     // The session a reconnect names, for the one this sign-in makes (it is ended once that one is signed in).
     m_setup_previous = (q.flags & setup_binding) ? 0 : q.previous_session;
+    m_setup_session = (q.flags & setup_binding) ? 0 : h.session_id;
     m_bind_next = 0;
     // Binding (multichannel, MS-SMB2 3.3.5.5.2): a session of another connection of this client, on SMB 3, joined
     // by this connection once it signs in again; the request signed with the session's key.
@@ -2179,6 +2223,8 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         s.mic_due = wrapped && !tok.mechs.empty() && tok.mechs.front() != spnego::oid_ntlmssp;
         ntlm::target t{m_cfg.netbios_domain, m_cfg.netbios_name, m_cfg.dns_name, m_cfg.dns_name};
         s.ntlm_challenge = ntlm::make_challenge(flags, s.server_challenge, t, m_now());
+        if (!s.binding && begin_reauth())
+            s.id = m_setup_session;
         s.who.address  = m_peer;
         s.who.protocol = "smb";
         s.previous = s.binding ? 0 : m_setup_previous;
@@ -2305,6 +2351,8 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
     s.preauth = m_preauth;
     if (m_dialect == dialect_311)
         s.preauth = preauth_next(s.preauth, msg);
+    if (!s.binding && begin_reauth())
+        s.id = m_setup_session;
     s.who.address  = m_peer;
     s.who.protocol = "smb";
     s.kerberos = true;
@@ -2684,6 +2732,15 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
                                                           : m_cfg.counters->logins_ntlm_fail);
         if (it != m_sessions.end())
             m_sessions.erase(it);
+        // A re-authentication that fails ends the session it was of (smbtorture smb2.session.reauth6); its answer is
+        // signed with the session's key all the same.
+        if (const auto saved = m_reauth_saved.find(sid); saved != m_reauth_saved.end())
+        {
+            farewell(sid, saved->second.keys.signing);
+            m_sessions.emplace(sid, std::move(saved->second));
+            m_reauth_saved.erase(saved);
+            end_session(sid);
+        }
         r(status::logon_failure, {});
         return;
     }
@@ -2704,6 +2761,33 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
         return;
     }
     session& s = it->second;
+    // A re-authentication: the same user has signed in again, so the session it was of comes back as it was -- its
+    // keys, its sealing, its opens -- and the answer is signed with them; another user's ends it.
+    if (const auto saved = m_reauth_saved.find(sid); saved != m_reauth_saved.end())
+    {
+        session old = std::move(saved->second);
+        m_reauth_saved.erase(saved);
+        const bool same = !s.guest && old.who.user == s.who.user && old.who.account == s.who.account;
+        std::string mic;
+        if (same && wrapped && !s.mech_types.empty() && (s.mic_due || client_mic))
+            mic = ntlm::sign(key, ntlm_flags, true, 0, s.mech_types);
+        const std::string token = !s.answer_token.empty()
+                                      ? spnego::server_resp(spnego::neg_state::accept_completed, s.answer_mech,
+                                                            s.answer_token)
+                                  : wrapped ? spnego::server_resp(spnego::neg_state::accept_completed, {}, {}, mic)
+                                            : std::string();
+        m_sessions.erase(it);
+        m_sessions.emplace(sid, std::move(old));
+        if (!same)
+        {
+            farewell(sid, m_sessions.at(sid).keys.signing);
+            end_session(sid);
+            r(status::access_denied, {});
+            return;
+        }
+        r(status::success, build_session_setup(m_sessions.at(sid).encrypt ? session_encrypt : 0, token));
+        return;
+    }
     s.key = std::move(key);
     s.valid = true;
     s.who.guest = s.guest;
@@ -4368,7 +4452,23 @@ void connection::tick()
     for (const uint64_t vid : due)
         commit(vid, [](uint32_t) {});
     // A sign-in not finished in its time is given up, and a connection that has not negotiated in it is ended.
-    std::erase_if(m_sessions, [now](const auto& p) { return !p.second.valid && now >= p.second.began_ms + signin_ms; });
+    // A sign-in not finished in its time is dropped; a re-authentication's gives back the session it was of.
+    for (auto it = m_sessions.begin(); it != m_sessions.end();)
+    {
+        if (it->second.valid || now < it->second.began_ms + signin_ms)
+        {
+            ++it;
+            continue;
+        }
+        const uint64_t sid = it->first;
+        it = m_sessions.erase(it);
+        if (const auto saved = m_reauth_saved.find(sid); saved != m_reauth_saved.end())
+        {
+            m_sessions.emplace(sid, std::move(saved->second));
+            m_reauth_saved.erase(saved);
+            it = m_sessions.begin();
+        }
+    }
     if (!m_negotiated && now >= m_born_ms + signin_ms)
     {
         deliver({});
