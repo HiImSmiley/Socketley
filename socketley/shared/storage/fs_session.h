@@ -15,6 +15,9 @@ struct who
     std::string address;
     // "smb", "webdav", "nfs", "sftp", "ftp".
     std::string protocol;
+    // The directory lease (its full key in the open table) of the folder this open is in, as SMB's ParentLeaseKey
+    // names it: a change the open makes of a child leaves that one lease of its own client unbroken (MS-SMB2 3.3.4.7).
+    std::string parent_lease;
     // Signed in by an idp's drive password: the account's id, the device's sid a revocation names and when.
     std::string account;
     std::string sid;

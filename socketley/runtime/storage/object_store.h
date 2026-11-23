@@ -408,6 +408,8 @@ struct change_origin
     std::string stamp{};
     // A drive's commit of a file its client wrote, whose writes told shard 0 of the leases they break as they came.
     bool        drive{false};
+    // The directory lease the change's own client holds on the key's folder, which the change does not break.
+    std::string parent_lease{};
 };
 
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.

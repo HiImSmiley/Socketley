@@ -595,7 +595,7 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
     return out;
 }
 
-std::vector<lease_break> handle_table::child_changed(std::string_view folder, int64_t now_ms)
+std::vector<lease_break> handle_table::child_changed(std::string_view folder, int64_t now_ms, std::string_view spared)
 {
     std::vector<lease_break> out;
     const auto ls = m_leases.find(std::string(folder));
@@ -603,7 +603,8 @@ std::vector<lease_break> handle_table::child_changed(std::string_view folder, in
         return out;
     for (lease& l : ls->second)
     {
-        if (l.level_only || !(l.state & cache_read))
+        // The changer's own directory lease (its ParentLeaseKey) sees what it did itself.
+        if (l.level_only || !(l.state & cache_read) || (!spared.empty() && l.key == spared))
             continue;
         if (l.breaking)
         {

@@ -616,9 +616,10 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         // A child of a folder changed: its directory leases' read caching broken.
         case 'p':
         {
-            if (!r.bytes(bucket, 2048))
+            std::string spared;
+            if (!r.bytes(bucket, 2048) || !r.bytes(spared, 64))
                 break;
-            std::vector<fs::lease_break> breaks = m_handles.child_changed(bucket, now);
+            std::vector<fs::lease_break> breaks = m_handles.child_changed(bucket, now, spared);
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
             if (!any)
@@ -1150,7 +1151,7 @@ void storage_run::break_delivered(const fs::lease_break& b)
 }
 
 
-void storage_run::fs_folder_touched(const std::string& bucket, const std::string& key)
+void storage_run::fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared)
 {
     // The folder the key is named in: up to its last '/', the bucket's root for a top-level one.
     std::string_view k(key);
@@ -1160,11 +1161,12 @@ void storage_run::fs_folder_touched(const std::string& bucket, const std::string
     const std::string folder = bucket + '\0' + std::string(slash == std::string_view::npos ? std::string_view{} : k.substr(0, slash + 1));
     const auto it = m_key_state.find(folder);
     if (it == m_key_state.end() ||
-        std::none_of(it->second.leases.begin(), it->second.leases.end(),
-                     [](const fs::lease_entry& l) { return !l.level_only && (l.state & fs::cache_read); }))
+        std::none_of(it->second.leases.begin(), it->second.leases.end(), [&spared](const fs::lease_entry& l)
+                     { return !l.level_only && (l.state & fs::cache_read) && l.key != spared; }))
         return;
     bytes::writer w;
     w.bytes(folder);
+    w.bytes(spared);
     handle_op("p" + w.take(), [](fs::fs_err) {});
 }
 

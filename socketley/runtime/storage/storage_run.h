@@ -596,6 +596,8 @@ struct conn
     // The request whose WebDAV change has been through the drives' open table (dav_drive_gate) and goes on.
     std::string drive_gated;
     std::string share_bucket, share_prefix;
+    // A drive's request: the directory lease of its own client its changes leave unbroken (fs::who::parent_lease).
+    std::string parent_lease;
     // The share a WebDAV request's path named, whose folder it is in and whose names its answers give.
     std::shared_ptr<const dav_view> dav_share;
     // A missing key is answered AccessDenied, for a requester a policy lets read and not list, as S3 does.
@@ -1110,7 +1112,7 @@ public:
         // directory leases see any change of a name in it, a drive's too.
         if (!n.who.drive)
             fs_touched(n.bucket, n.key);
-        fs_folder_touched(n.bucket, n.key);
+        fs_folder_touched(n.bucket, n.key, n.who.parent_lease);
         fs_changed(n);
     }
     void staged(uint64_t ticket, std::function<void()> then) override;
@@ -1223,7 +1225,8 @@ public:
     // A change to an object of a bucket (an S3 or WebDAV write or removal, a drive's rename or removal) that ends the
     // caches of the drive's clients; a drive's own commit of a key is none.
     void fs_touched(const std::string& bucket, const std::string& key);
-    void fs_folder_touched(const std::string& bucket, const std::string& key);
+    // A child of a folder changed: its directory leases broken, but for `spared`, the changer's own (ParentLeaseKey).
+    void fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared = {});
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.

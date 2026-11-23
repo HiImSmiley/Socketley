@@ -1968,13 +1968,28 @@ private:
         }, [self]() {});
     }
 
-    // Who a commit of this staging is the change of: a drive's, which the key's owner tells shard 0 nothing of.
-    static change_origin drive_origin()
+    // Who a commit of this staging is the change of: a drive's, which the key's owner tells shard 0 nothing of, with
+    // the directory lease its writers' client holds on the folder (none once two clients wrote it).
+    change_origin drive_origin() const
     {
         change_origin o;
         o.drive = true;
+        o.parent_lease = m_parent_lease;
         return o;
     }
+
+public:
+    // Another opener of the staging: its parent lease kept while every opener names the same one.
+    void opened_by(const std::string& parent_lease, bool first)
+    {
+        if (first)
+            m_parent_lease = parent_lease;
+        else if (m_parent_lease != parent_lease)
+            m_parent_lease.clear();
+    }
+
+private:
+    std::string m_parent_lease;
 
     // A commit in place answered: as the streamed one is, then whatever waited for it.
     void end_in_place(const std::function<void(fs::fs_err)>& cb, fs::fs_err e)
@@ -2914,6 +2929,7 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& 
                                     : 0;
     c->share_bucket = s.bucket;
     c->share_prefix = s.prefix;
+    c->parent_lease = w.parent_lease;
     return c;
 }
 
@@ -4628,8 +4644,9 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
     }
     // Every open of a key on this shard writes one staging, so each reads what the others wrote before it is
     // committed, as opens of one file on a disk do; one that empties the file empties it for all of them.
-    const auto shared = [this, s, key, keep, cb](const std::shared_ptr<fs::staging>& live)
+    const auto shared = [this, s, key, keep, cb, parent = w.parent_lease](const std::shared_ptr<fs::staging>& live)
     {
+        static_cast<storage_staging&>(*live).opened_by(parent, false);
         if (keep)
         {
             cb(fs::fs_err::ok, live);
@@ -4643,7 +4660,8 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         return;
     }
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.m_store.open_tmp(s.bucket, [this, alive, c, w, s, key, keep, cb, shared, writer = w.user](int fd, std::string name)
+    m_run.m_store.open_tmp(s.bucket, [this, alive, c, w, s, key, keep, cb, shared, writer = w.user,
+                                      parent = w.parent_lease](int fd, std::string name)
     {
         if (fd < 0)
         {
@@ -4672,6 +4690,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         stg->set_writer(writer);
         stg->set_share(w, s);
         stg->set_versions(s.versions_ms);
+        stg->opened_by(parent, true);
         // One made meanwhile by another open is the one, and this one goes unused.
         const auto made = [this, s, key, stg, cb, shared]()
         {

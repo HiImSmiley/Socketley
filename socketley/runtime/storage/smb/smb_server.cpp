@@ -402,7 +402,14 @@ const fs::share* connection::share_of(const open& o)
 fs::who connection::who_of(const open& o)
 {
     const auto s = m_sessions.find(o.session);
-    return s == m_sessions.end() ? fs::who{} : s->second.who;
+    fs::who w = s == m_sessions.end() ? fs::who{} : s->second.who;
+    // A v2 lease's ParentLeaseKey (SMB2_LEASE_FLAG_PARENT_LEASE_KEY_SET) names the client's lease of the folder.
+    if (o.leased && o.lease.v2 && (o.lease.flags & lease_flag_parent_key))
+    {
+        w.parent_lease.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+        w.parent_lease.append(reinterpret_cast<const char*>(o.lease.parent.data()), 16);
+    }
+    return w;
 }
 
 connection::open* connection::find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id,
@@ -2940,8 +2947,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 ask.lease.want = cached_of_oplock(q.oplock);
                 ask.lease.level_only = true;
             }
-            // No directory leasing is offered, so a directory's lease is answered as no oplock.
-            leased = leased && !dir;
+            // A folder's lease (directory leasing, 3.0 and up) is a v2 lease of reads and handles; the open table grants
+            // no write caching on one. An oplock of a folder there is none of.
+            leased = leased && (!dir || (asked.v2 && m_dialect >= dialect_300));
             // Asked again, under the async id it went to, each time a lease it waits on changes.
             auto attempt = std::make_shared<std::function<void(uint64_t)>>();
             std::weak_ptr<std::function<void(uint64_t)>> again = attempt;
@@ -3076,7 +3084,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 a.oplock = oplock_lease;
                 lease_ctx l = asked;
                 l.state = got.lease_state;
-                l.flags = got.breaking ? 2 : 0;
+                l.flags = (got.breaking ? 2 : 0) | (asked.v2 ? asked.flags & lease_flag_parent_key : 0);
                 l.epoch = got.epoch;
                 a.contexts.emplace_back("RqLs", build_lease_ctx(l));
             }

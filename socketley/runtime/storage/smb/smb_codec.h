@@ -422,6 +422,8 @@ std::string build_notify_info(const std::vector<std::pair<uint32_t, std::string>
 // ─── Oplocks and leases ─────────────────────────────────────────────────────
 inline constexpr uint8_t oplock_none = 0, oplock_level2 = 1, oplock_exclusive = 8, oplock_batch = 9, oplock_lease = 0xFF;
 inline constexpr uint32_t lease_break_ack_required = 1;
+// RqLs flags (MS-SMB2 2.2.13.2.10): a break under way, and a ParentLeaseKey given.
+inline constexpr uint32_t lease_flag_breaking = 2, lease_flag_parent_key = 4;
 // The create context RqLs: a lease asked for (v1, 32 bytes; v2, 52 bytes with a parent key and an epoch).
 struct lease_ctx
 {
