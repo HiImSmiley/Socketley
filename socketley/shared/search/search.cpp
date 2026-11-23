@@ -474,11 +474,10 @@ public:
         if (found < 0)
             return;
         const size_t at = static_cast<size_t>(found);
-        const u32_view docs = seg.post_doc.range(seg.word_post[at], seg.word_post[at + 1]);
-        const auto it = std::lower_bound(docs.begin(), docs.end(), o);
-        if (it == docs.end() || *it != o)
+        const size_t end = seg.word_post[at + 1];
+        const size_t entry = seg.post_doc.lower_bound(seg.word_post[at], end, o);
+        if (entry == end || seg.post_doc.at(entry) != o)
             return;
-        const size_t entry = seg.word_post[at] + static_cast<size_t>(it - docs.begin());
         const u32_view b = seg.post_pos.range(entry, entry + 2);
         if (b.size() != 2)
             return;

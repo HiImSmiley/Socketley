@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 
 #include "block_cache.h"
@@ -221,6 +222,40 @@ u32_view u32_array::range(size_t a, size_t b) const
         out.insert(out.end(), pg->begin() + static_cast<std::ptrdiff_t>(from), pg->begin() + static_cast<std::ptrdiff_t>(to));
     }
     return u32_view(std::move(out));
+}
+
+size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
+{
+    if (!m_file)
+    {
+        if (a >= b || b > mem.size())
+            return b;
+        return static_cast<size_t>(std::lower_bound(mem.begin() + static_cast<std::ptrdiff_t>(a),
+                                                    mem.begin() + static_cast<std::ptrdiff_t>(b), v) - mem.begin());
+    }
+    if (a >= b || b > m_count)
+        return b;
+    // The last page whose first value is below `v` holds the answer, or ends where it begins.
+    size_t lo = a / page_values, hi = (b - 1) / page_values;
+    while (lo < hi)
+    {
+        const size_t mid = lo + (hi - lo + 1) / 2;
+        auto pg = page(mid);
+        if (!pg || pg->empty())
+            return b;
+        if ((*pg)[0] < v)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    auto pg = page(lo);
+    if (!pg)
+        return b;
+    const size_t base = lo * page_values;
+    const size_t from = std::max(a, base) - base, to = std::min(b, base + pg->size()) - base;
+    const auto it = std::lower_bound(pg->begin() + static_cast<std::ptrdiff_t>(from),
+                                     pg->begin() + static_cast<std::ptrdiff_t>(to), v);
+    return base + static_cast<size_t>(it - pg->begin());
 }
 
 uint32_t u32_array::at(size_t i) const

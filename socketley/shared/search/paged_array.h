@@ -63,6 +63,9 @@ public:
     // Values [a, b); an empty view where a page cannot be read or does not match its CRC.
     u32_view range(size_t a, size_t b) const;
     uint32_t at(size_t i) const;
+    // The first i in [a, b) whose value is not below `v`, the values ascending there, `b` where none is; reads the
+    // pages a binary search over them needs and copies none (a range wider than a page would be copied whole).
+    size_t lower_bound(size_t a, size_t b, uint32_t v) const;
     // Every value, read whole (for a merge or a rewrite).
     std::vector<uint32_t> all() const;
     // Into memory again, its file let go.

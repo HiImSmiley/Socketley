@@ -435,3 +435,53 @@ TEST_CASE("a pass that defers its reads gets nothing from a file and records the
     file.reset();
     ::unlink(path.c_str());
 }
+
+TEST_CASE("a paged array's lower bound is std::lower_bound's, within a page and across pages, read from the file")
+{
+    // Ascending with repeats and gaps, five pages and a part of one.
+    std::mt19937 rng(72);
+    std::vector<uint32_t> values;
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4 * u32_array::page_values + 1234; ++i)
+        values.push_back(v += rng() % 3);
+    std::string bytes, index;
+    u32_array::write_pages(values, bytes, index);
+    const std::string path = temp_file("lower_bound", bytes);
+    std::string why;
+    auto file = seg_file::open(path, why);
+    REQUIRE(file);
+    u32_array paged;
+    REQUIRE(paged.page_from(file, 0, 0, values.size(), index));
+    REQUIRE(paged.paged());
+    u32_array held;
+    held.mem = values;
+    size_t checks = 0;
+    for (int round = 0; round < 3000; ++round)
+    {
+        size_t a = rng() % values.size(), b = rng() % (values.size() + 1);
+        if (a > b)
+            std::swap(a, b);
+        const uint32_t probe = round % 7 == 0 ? values.back() + 5 : static_cast<uint32_t>(rng() % (values.back() + 3));
+        const size_t want = a >= b ? b : static_cast<size_t>(
+            std::lower_bound(values.begin() + static_cast<std::ptrdiff_t>(a),
+                             values.begin() + static_cast<std::ptrdiff_t>(b), probe) - values.begin());
+        CHECK(paged.lower_bound(a, b, probe) == want);
+        CHECK(held.lower_bound(a, b, probe) == want);
+        ++checks;
+    }
+    // Every page boundary, probed at the value it starts with and one below it.
+    for (size_t p = 1; p * u32_array::page_values < values.size(); ++p)
+    {
+        const size_t at = p * u32_array::page_values;
+        for (const uint32_t probe : {values[at], values[at] - 1, values[at - 1]})
+        {
+            const size_t want = static_cast<size_t>(std::lower_bound(values.begin(), values.end(), probe) - values.begin());
+            CHECK(paged.lower_bound(0, values.size(), probe) == want);
+            CHECK(paged.lower_bound(at - 3, values.size(), probe) == std::max(want, at - 3));
+        }
+    }
+    CHECK(paged.lower_bound(10, 10, 0) == 10);
+    CHECK(paged.lower_bound(0, values.size() + 1, 0) == values.size() + 1);
+    CHECK(checks == 3000);
+    ::unlink(path.c_str());
+}
