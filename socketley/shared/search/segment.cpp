@@ -888,9 +888,35 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         rank[order[i]] = i;
     for (auto& o : b.occ)
         o.word = rank[o.word];
-    std::sort(b.occ.begin(), b.occ.end(), [](const builder::occurrence& x, const builder::occurrence& y) {
-        return std::tie(x.word, x.o, x.pos) < std::tie(y.word, y.o, y.pos);
-    });
+    // By word in place, a bucket per word (American flag sort: no second array of every occurrence), then each word's
+    // occurrences by document and position, which they mostly are already, as each document's are appended in order.
+    {
+        std::vector<size_t> next(order.size() + 1, 0);
+        for (const auto& o : b.occ)
+            ++next[o.word + 1];
+        for (size_t w = 1; w < next.size(); ++w)
+            next[w] += next[w - 1];
+        std::vector<size_t> end(next.begin() + 1, next.end());
+        for (size_t w = 0; w < order.size(); ++w)
+            while (next[w] < end[w])
+            {
+                builder::occurrence x = b.occ[next[w]];
+                while (x.word != w)
+                    std::swap(x, b.occ[next[x.word]++]);
+                b.occ[next[w]++] = x;
+            }
+        const auto by_doc = [](const builder::occurrence& x, const builder::occurrence& y) {
+            return std::tie(x.o, x.pos) < std::tie(y.o, y.pos);
+        };
+        size_t from = 0;
+        for (size_t w = 0; w < order.size(); ++w)
+        {
+            const auto a = b.occ.begin() + static_cast<std::ptrdiff_t>(from), z = b.occ.begin() + static_cast<std::ptrdiff_t>(end[w]);
+            if (!std::is_sorted(a, z, by_doc))
+                std::sort(a, z, by_doc);
+            from = end[w];
+        }
+    }
     seg->words.reserve(order.size());
     for (const uint32_t i : order)
         seg->words.push_back(std::move(b.word_names[i]));
