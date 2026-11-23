@@ -46,24 +46,50 @@ TEST_CASE("taking requests moves nothing: the rest stays where it was read")
     CHECK(b.empty());
 }
 
-TEST_CASE("an append that fits keeps the taken front, one that would grow gives it back first")
+TEST_CASE("an append that fits keeps the taken front, one that would grow gives it back first when it is the larger part")
 {
     in_buffer b;
     b.reserve(64);
     const size_t cap = b.capacity();
-    b.append(std::string(40, 'a'));
-    b.consume(30);
+    b.append(std::string(cap - 8, 'a'));
+    b.consume(cap - 12);
     const char* rest = b.data();
-    b.append(std::string(cap - 40, 'b'));
+    b.append(std::string(8, 'b'));
     CHECK(b.data() == rest);
     CHECK(b.capacity() == cap);
-    // One more byte would grow the allocation, so the ten left are moved down first and it still fits.
+    // One more byte would grow the allocation; the part taken (cap - 12) is larger than what is left (12), so the
+    // twelve are moved down and it still fits.
     b.append("c", 1);
     CHECK(b.capacity() == cap);
-    CHECK(b.size() == 10 + (cap - 40) + 1);
-    CHECK(b.view(0, 10) == std::string(10, 'a'));
-    CHECK(b.view(10, cap - 40) == std::string(cap - 40, 'b'));
-    CHECK(b.view(cap - 30) == "c");
+    CHECK(b.size() == 4 + 8 + 1);
+    CHECK(b.view(0, 4) == std::string(4, 'a'));
+    CHECK(b.view(4, 8) == std::string(8, 'b'));
+    CHECK(b.view(12) == "c");
+}
+
+TEST_CASE("an append past the capacity with most of the buffer not yet taken grows it and moves nothing down")
+{
+    // Pipelined requests waiting behind the one being served: moving them all down at every read past the capacity
+    // was most of the stream's user time; now that happens only once the part taken is the larger.
+    in_buffer b;
+    b.reserve(64);
+    const size_t cap = b.capacity();
+    b.append(std::string(cap, 'a'));
+    b.consume(10);
+    b.append(std::string(20, 'b'));
+    CHECK(b.capacity() > cap);
+    CHECK(b.size() == cap - 10 + 20);
+    CHECK(b.view(0, cap - 10) == std::string(cap - 10, 'a'));
+    CHECK(b.view(cap - 10) == std::string(20, 'b'));
+    // Taking on until the part taken is the larger: the next append that would grow moves what is left down instead.
+    const size_t cap2 = b.capacity();
+    b.append(std::string(cap2 - b.size() - 10, 'c'));
+    b.consume(cap - 10 + 20);
+    b.append(std::string(11, 'd'));
+    CHECK(b.capacity() == cap2);
+    CHECK(b.size() == cap2 - cap - 20 + 11);
+    CHECK(b.view(0, cap2 - cap - 20) == std::string(cap2 - cap - 20, 'c'));
+    CHECK(b.view(cap2 - cap - 20) == std::string(11, 'd'));
 }
 
 TEST_CASE("a buffer read to its end starts again at the front")

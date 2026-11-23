@@ -1,6 +1,7 @@
 #pragma once
 // What a connection has read and not yet parsed, taken off the front by moving an offset and moved down only when an
-// append would otherwise grow the allocation, so pipelined requests are parsed where they lie and not shifted once each.
+// append would otherwise grow the allocation and the part taken is the larger half, so pipelined requests are parsed
+// where they lie and not shifted once each.
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -105,11 +106,15 @@ public:
     }
 
 private:
-    // The taken front given back when an append would otherwise grow the allocation: what moves is what is left,
-    // which is at most one unfinished request when every whole one was taken.
+    // The taken front given back when an append would otherwise grow the allocation, and only when the part taken
+    // is at least as large as what is left: moving what is left costs its size, so each byte moved is paid for by one
+    // taken, and the string grows (doubling) instead while most of it is not yet taken. Before, every append past
+    // the capacity moved all that was left: with pipelined requests waiting behind the one being served (a producer's
+    // batches) that was most of the buffer at every read, about half of the stream's user time on W1 and W2
+    // (std::string::erase under conn_server::on_cqe).
     void make_room(size_t n)
     {
-        if (m_off != 0 && m_buf.size() + n > m_buf.capacity())
+        if (m_off != 0 && m_buf.size() + n > m_buf.capacity() && m_off >= m_buf.size() - m_off)
             compact();
     }
     void compact()
