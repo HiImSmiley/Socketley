@@ -770,6 +770,9 @@ public:
     // cluster_stream_max); in storage_cluster.cpp.
     void stream_put(std::string_view bucket, uint64_t fid, std::string name, std::string data, bool remove,
                     std::function<void(st)> cb);
+    // The share file's `recycle`: each bucket's lifecycle rules socketley-recycle-<share> made to match it, the ones
+    // of shares gone or without it taken away; in storage_protect.cpp.
+    void recycle_apply(const share_set& shares);
     // A share's `worm`: the version just committed through `s` held unchangeable by a COMPLIANCE retention.
     void worm_hold(const fs::share& s, std::string key, const object_meta& m);
     // Whether the version `m` cannot be changed through a share with `worm` now; audited as refused when it cannot.

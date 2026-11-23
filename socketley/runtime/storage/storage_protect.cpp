@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <map>
 #include <ctime>
 
+#include "lifecycle.h"
 #include "sse.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/util/logging.h"
@@ -282,6 +284,67 @@ void storage_run::av_verdict(const av_job& j, const virus_verdict& v)
         m_store.stat_object(j.bucket, j.key, tag);
     else
         m_store.stat_version(j.bucket, j.key, j.version_id, tag);
+}
+
+// ─── recycle ────────────────────────────────────────────────────────────────
+
+void storage_run::recycle_apply(const share_set& shares)
+{
+    static constexpr std::string_view rule_prefix = "socketley-recycle-";
+    // Every bucket a share names, and each that holds a rule of ours from before, is looked at.
+    std::map<std::string, std::vector<const share_rule*>> by_bucket;
+    for (const share_rule& r : shares.shares)
+        by_bucket[r.bucket];
+    for (const share_rule& r : shares.shares)
+        if (r.recycle_days)
+            by_bucket[r.bucket].push_back(&r);
+    for (const bucket_info& b : m_store.buckets())
+        if (const auto lc = m_store.lifecycle(b.name))
+            for (const lifecycle_rule& x : lc->rules)
+                if (x.id.starts_with(rule_prefix))
+                    by_bucket[b.name];
+    for (const auto& [bucket, wanted] : by_bucket)
+    {
+        if (!m_store.has_bucket(bucket))
+            continue;
+        if (!wanted.empty() && m_store.bucket_versioning(bucket) == versioning::off)
+        {
+            LOG_WARN(("storage: --shares: recycle on a share of " + bucket +
+                      ", a bucket that keeps no versions, keeps nothing; turn its versioning on").c_str());
+            continue;
+        }
+        lifecycle_config next;
+        bool ours_before = false;
+        if (const auto lc = m_store.lifecycle(bucket))
+            for (const lifecycle_rule& x : lc->rules)
+            {
+                if (x.id.starts_with(rule_prefix))
+                    ours_before = true;
+                else
+                    next.rules.push_back(x);
+            }
+        for (const share_rule* r : wanted)
+        {
+            lifecycle_rule x;
+            x.id = std::string(rule_prefix) + r->name;
+            x.enabled = true;
+            x.prefix = r->prefix;
+            x.filter_prefix = true;
+            x.noncurrent_days = r->recycle_days;
+            // The delete marker a removal left goes too, once nothing is behind it.
+            x.delete_marker = 1;
+            next.rules.push_back(std::move(x));
+        }
+        const std::string xml = next.rules.empty() ? std::string() : lifecycle_xml(next);
+        const auto now = m_store.lifecycle(bucket);
+        if ((!now && xml.empty()) || (now && lifecycle_xml(*now) == xml) || (!ours_before && wanted.empty()))
+            continue;
+        m_node.set_doc(bucket_doc::lifecycle, bucket, xml, [bucket](st s)
+        {
+            if (s != st::ok)
+                LOG_WARN(("storage: --shares: the recycle rules of " + bucket + " could not be set").c_str());
+        });
+    }
 }
 
 // ─── worm ───────────────────────────────────────────────────────────────────

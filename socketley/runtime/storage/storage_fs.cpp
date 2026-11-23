@@ -2897,8 +2897,16 @@ const share_set* storage_run::current_shares()
     {
         m_shares_looked = now;
         std::string why;
-        if (!m_shares.refresh([](share_set& s, std::string_view text, std::string& w) { return parse_shares(text, s, w); }, why))
+        bool read = false;
+        if (!m_shares.refresh([&read](share_set& s, std::string_view text, std::string& w)
+                              {
+                                  read = parse_shares(text, s, w);
+                                  return read;
+                              }, why))
             LOG_WARN(("storage: --shares: " + why + "; the shares read before stay").c_str());
+        // The lifecycle rules `recycle` keeps, made by the first shard as the file it read says.
+        if (read && m_store.shard() == 0)
+            recycle_apply(m_shares.value());
     }
     return &m_shares.value();
 }

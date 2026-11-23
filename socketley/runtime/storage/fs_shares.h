@@ -71,6 +71,9 @@ struct share_rule
     bool hide_dot{false};
     uint64_t max_file{0};
     bool home{false};
+    // `recycle = 30d`: in a bucket that keeps versions, what was removed through the share, and the versions a save
+    // replaced, are removed for good this many days after, by a lifecycle rule of the bucket the runtime keeps (0: none).
+    uint32_t recycle_days{0};
 };
 
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.

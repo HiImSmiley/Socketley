@@ -81,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "recycle", "quota", "lock_home", "ftp_ports", "keytab"};
+    "bind_user", "mesh_login", "encrypt", "quota", "lock_home", "ftp_ports", "keytab"};
 
 // A size: a number and K, M, G or T (powers of 1024); 0 for none.
 uint64_t size_of(std::string_view value)
@@ -389,6 +389,20 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         {
             if (!on_off(value, key == "hide_dot" ? cur->hide_dot : cur->home))
                 return fail(key + " is on or off, not " + std::string(value));
+        }
+        else if (key == "recycle")
+        {
+            // Days: a number and d, 1 to 36500; off for none.
+            uint32_t n = 0;
+            size_t i = 0;
+            while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 100000)
+                n = n * 10 + static_cast<uint32_t>(value[i++] - '0');
+            if (value == "off")
+                cur->recycle_days = 0;
+            else if (i == 0 || value.substr(i) != "d" || n == 0 || n > 36500)
+                return fail("recycle is how many days what was removed is kept, such as 30d, or off, not " + std::string(value));
+            else
+                cur->recycle_days = n;
         }
         else if (key == "max_file")
         {
