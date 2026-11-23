@@ -861,6 +861,10 @@ Three more come with the fleet:
   true while one holds a session that is neither signed out nor expired.
 - **`socketley.search.live`**: a script of any runtime sets live fields as `PATCH x-socketley-live` does, one
   document's field or a batch, so a server or game script says `online` as a client connects and goes.
+- **SFTP and SCP on `--sftp`** for the network drives' shares, as OpenSSH's sftp, scp (old
+  and new), rclone and sshfs drive them: keys from the credentials file, the idp's SSH
+  certificates under its revocation list, passwords, device passwords and a code; host keys
+  made in `<dir>/.ssh` and a host certificate from the idp; strict key exchange, ML-KEM.
 - **What protects a storage's files**: `--clamav` streams every object written (S3,
   WebDAV, a drive) to clamd once its write is answered; what clamd finds is tagged
   `socketley-av=<name>` and read by admins alone (403, STATUS_VIRUS_INFECTED,
