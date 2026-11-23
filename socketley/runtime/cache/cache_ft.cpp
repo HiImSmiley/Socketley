@@ -636,7 +636,18 @@ struct qparser
             if (at < s.size() && s[at] == '[')
             {
                 ++at;
-                const std::string lo = word(), hi = word();
+                // A bound may open with `(`, which leaves the value itself out, as Redis reads `[(2 7]`.
+                const auto bound_word = [&] {
+                    ws();
+                    std::string b;
+                    if (at < s.size() && s[at] == '(')
+                    {
+                        b = "(";
+                        ++at;
+                    }
+                    return b + word();
+                };
+                const std::string lo = bound_word(), hi = bound_word();
                 ws();
                 if (at < s.size() && s[at] == ']')
                     ++at;
@@ -1132,28 +1143,8 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
             return true;
         const std::string key = key_out(k->s);
         const auto gv = m_store.hget(key, gf ? gf->name : group);
-        // A TAG field's document is in the group of each of its tags, as Redis groups them.
-        std::vector<std::string> keys_of_doc;
-        if (gv && gf && gf->k == field::kind::tag)
-        {
-            size_t at = 0;
-            while (at <= gv->size())
-            {
-                const size_t e = std::min(gv->find(gf->separator, at), gv->size());
-                std::string t(gv->substr(at, e - at));
-                while (!t.empty() && t.front() == ' ')
-                    t.erase(0, 1);
-                while (!t.empty() && t.back() == ' ')
-                    t.pop_back();
-                if (!t.empty())
-                    keys_of_doc.push_back(gf->case_sensitive ? t : lower(t));
-                if (e >= gv->size())
-                    break;
-                at = e + 1;
-            }
-        }
-        else
-            keys_of_doc.push_back(gv ? std::string(*gv) : std::string());
+        // The group is the field's value as the hash holds it, a TAG field's whole too, as Redis 8 groups it.
+        std::vector<std::string> keys_of_doc{gv ? std::string(*gv) : std::string()};
         for (const std::string& gk : keys_of_doc)
         {
             acc& a = groups[gk];
