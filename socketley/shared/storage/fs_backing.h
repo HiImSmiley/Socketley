@@ -83,8 +83,8 @@ struct share
     // `veto`: globs of names (any part of a path) that are not shown and cannot be made; `extensions_denied`: the
     // endings, lower case, a file may not be written with; `hide_dot`: a name beginning with '.' is shown hidden;
     // `max_file`: the largest file, 0 for the store's own bound.
-    std::vector<std::string> veto;
-    std::vector<std::string> denied_ext;
+    std::vector<std::string> veto{};
+    std::vector<std::string> denied_ext{};
     bool        hide_dot{false};
     uint64_t    max_file{0};
     // `quota`: the share's size, which its files together may not pass (0: none of its own).

@@ -19,7 +19,7 @@ struct dav_view
     // What it grants the request's user (fs::grant_*).
     uint8_t     grants{0};
     // The share file's veto, extensions_denied and worm, which a WebDAV change is held to as a drive's is.
-    std::vector<std::string> veto, denied_ext;
+    std::vector<std::string> veto{}, denied_ext{};
     int64_t     worm_ms{0};
     bool guards() const { return !veto.empty() || !denied_ext.empty() || worm_ms > 0; }
 };
