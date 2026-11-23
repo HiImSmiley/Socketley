@@ -851,32 +851,50 @@ void rsync_server::generate(size_t i)
             next();
             return;
         }
-        const std::string to = e.link;
-        m_store.stage(m_who, t.share, t.key, false, [this, alive, t, to, itemize, next](fs::fs_err err, std::shared_ptr<fs::staging> st)
+        const std::string want = (e.link.starts_with("/") ? "abs:" : "rel:") + e.link;
+        const auto set_link = [this, alive, t, want, itemize, next](bool made)
         {
-            if (!*alive)
-                return;
-            if (err != fs::fs_err::ok || !st)
-            {
-                next();
-                return;
-            }
-            st->commit([this, alive, t, to, st, itemize, next](fs::fs_err ce)
+            m_store.set_link(m_who, t.share, t.key, want, [alive, made, itemize, next](fs::fs_err)
             {
                 if (!*alive)
                     return;
-                if (ce != fs::fs_err::ok)
+                itemize(static_cast<uint16_t>(it_local_change | it_report_change | (made ? it_is_new : 0)));
+                next();
+            });
+        };
+        // A link that is there already is pointed again where it differs; a new one is made empty first.
+        m_store.stat(m_who, t.share, t.key, [this, alive, t, want, set_link, next](fs::node n)
+        {
+            if (!*alive)
+                return;
+            if (n.err == fs::fs_err::ok && !n.directory)
+            {
+                if (n.link == want)
+                    next();
+                else
+                    set_link(false);
+                return;
+            }
+            m_store.stage(m_who, t.share, t.key, false, [alive, set_link, next](fs::fs_err err, std::shared_ptr<fs::staging> st)
+            {
+                if (!*alive)
+                    return;
+                if (err != fs::fs_err::ok || !st)
                 {
                     next();
                     return;
                 }
-                m_store.set_link(m_who, t.share, t.key, (to.starts_with("/") ? "abs:" : "rel:") + to,
-                                 [alive, itemize, next](fs::fs_err)
+                // The staging let go of before the link is set, so the store does not take that for another's change.
+                auto hold = std::make_shared<std::shared_ptr<fs::staging>>(std::move(st));
+                (*hold)->commit([alive, hold, set_link, next](fs::fs_err ce)
                 {
+                    hold->reset();
                     if (!*alive)
                         return;
-                    itemize(it_local_change | it_is_new | it_report_change);
-                    next();
+                    if (ce != fs::fs_err::ok)
+                        next();
+                    else
+                        set_link(true);
                 });
             });
         });
@@ -1167,8 +1185,11 @@ void rsync_server::file_done(bool sum_ok)
     m_busy = true;
     auto alive = m_alive;
     const size_t i = m_file;
-    sg->commit([this, alive, sg, i](fs::fs_err e)
+    // The staging let go of once committed, before its time and mode are set, so those are no other client's change.
+    auto hold = std::make_shared<std::shared_ptr<fs::staging>>(std::move(sg));
+    (*hold)->commit([this, alive, hold, i](fs::fs_err e)
     {
+        hold->reset();
         if (!*alive)
             return;
         target t;
