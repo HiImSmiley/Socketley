@@ -229,6 +229,21 @@ std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
     return read;
 }
 
+// The page lent by this thread's near slot, which holds it until another page takes the slot: for a caller that is
+// done with it before it reads another page.  No count of the page's owners is taken, which on a page every query
+// thread reads at once is a cache line the cores hand round.
+const std::vector<uint32_t>* u32_array::page_lent(size_t p) const
+{
+    near_page& near = near_slot(m_file->id, m_part, p);
+    if (near.values && near.file == m_file->id && near.part == m_part && near.page == p)
+        return near.values.get();
+    const auto held = page(p);
+    if (!held)
+        return nullptr;
+    // page() put it in the slot; one it could not (none) is held by the caller's copy alone, so it is not lent.
+    return near.values == held ? near.values.get() : nullptr;
+}
+
 u32_view u32_array::range(size_t a, size_t b) const
 {
     if (!m_file)
@@ -274,7 +289,7 @@ size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
     while (lo < hi)
     {
         const size_t mid = lo + (hi - lo + 1) / 2;
-        auto pg = page(mid);
+        const auto* pg = page_lent(mid);
         if (!pg || pg->empty())
             return b;
         if ((*pg)[0] < v)
@@ -282,7 +297,7 @@ size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
         else
             hi = mid - 1;
     }
-    auto pg = page(lo);
+    const auto* pg = page_lent(lo);
     if (!pg)
         return b;
     const size_t base = lo * page_values;
@@ -296,7 +311,7 @@ uint32_t u32_array::at(size_t i) const
 {
     if (!m_file)
         return mem[i];
-    auto pg = i < m_count ? page(i / page_values) : nullptr;
+    const auto* pg = i < m_count ? page_lent(i / page_values) : nullptr;
     return pg ? (*pg)[i % page_values] : 0;
 }
 

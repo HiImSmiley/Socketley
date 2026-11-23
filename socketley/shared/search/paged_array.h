@@ -113,6 +113,7 @@ public:
 
 private:
     std::shared_ptr<const std::vector<uint32_t>> page(size_t p) const;
+    const std::vector<uint32_t>* page_lent(size_t p) const;   // see paged_array.cpp
     std::shared_ptr<const seg_file> m_file;
     uint32_t m_part{0};
     uint64_t m_base{0};
