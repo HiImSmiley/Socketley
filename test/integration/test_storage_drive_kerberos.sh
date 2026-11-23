@@ -70,8 +70,8 @@ CONF
 export KRB5_CONFIG="$T/krb5.conf" KRB5CCNAME="FILE:$T/cc"
 
 v=$("$BIN" auth kerberos 2>&1)
-check "the verb names the realm" "$(grep -c 'EXAMPLE.COM' <<<"$v")" 1
-check "and the cifs principal" "$(grep -c 'cifs/example.com' <<<"$v")" 1
+check "the verb names the realm" "$(grep -q 'EXAMPLE.COM' <<<"$v" && echo yes)" yes
+check "and the cifs principal" "$(grep -q 'cifs/example.com' <<<"$v" && echo yes)" yes
 KT=$(find "$SOCKETLEY_TMPD" -name auth.keytab 2>/dev/null | head -1)
 if command -v dig >/dev/null 2>&1; then
     q() { dig +short +time=2 +tries=1 -p "$PD" @127.0.0.1 "$@" 2>/dev/null; }

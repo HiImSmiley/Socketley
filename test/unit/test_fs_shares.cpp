@@ -258,3 +258,50 @@ TEST_CASE("veto, extensions_denied, hide_dot, max_file, home, recycle and quota"
     CHECK_FALSE(socketley::fs::ext_denied(sh, "ablage/exe"));
     CHECK_FALSE(socketley::fs::ext_denied(sh, "ablage/folder.exe/"));
 }
+
+TEST_CASE("the drives' own settings at their bounds: commit_after, versions, time_machine, tls_user, squash")
+{
+    const auto one = [](const std::string& setting, socketley::storage::share_rule& out)
+    {
+        share_set s;
+        std::string why;
+        const bool ok = parse_shares("[nfs]\nbucket = bkt\n" + setting + "\n", s, why);
+        if (ok)
+            out = s.shares.front();
+        return ok ? std::string("taken") : why;
+    };
+    socketley::storage::share_rule r;
+    // commit_after: 100 ms to an hour.
+    CHECK(one("commit_after = 99ms", r) != "taken");
+    REQUIRE(one("commit_after = 100ms", r) == "taken");
+    CHECK(r.commit_after_ms == 100);
+    REQUIRE(one("commit_after = 1h", r) == "taken");
+    CHECK(r.commit_after_ms == 3600 * 1000);
+    CHECK(one("commit_after = 2h", r) != "taken");
+    REQUIRE(one("commit_after = 10s", r) == "taken");
+    CHECK(r.commit_after_ms == 10000);
+    // versions: a duration or 0; off is not served.
+    REQUIRE(one("versions = 0", r) == "taken");
+    CHECK(r.versions_ms == 0);
+    REQUIRE(one("versions = 30s", r) == "taken");
+    CHECK(r.versions_ms == 30000);
+    REQUIRE(one("versions = 10m", r) == "taken");
+    CHECK(r.versions_ms == 600000);
+    // time_machine: a size of 1G or more.
+    CHECK(one("time_machine = 999M", r) != "taken");
+    REQUIRE(one("time_machine = 1G", r) == "taken");
+    CHECK(r.time_machine_bytes == (1ull << 30));
+    REQUIRE(one("time_machine = 2T", r) == "taken");
+    CHECK(r.time_machine_bytes == (2ull << 40));
+    CHECK(one("time_machine = lots", r) != "taken");
+    // tls_user: name:user pairs, * for any certificate; squash needs from.
+    REQUIRE(one("protocols = nfs\ntls_user = node1.lab:AKIAK8S, *:AKIAOTHER", r) == "taken");
+    CHECK(socketley::storage::tls_user_of(r, "node1.lab") == "AKIAK8S");
+    CHECK(socketley::storage::tls_user_of(r, "node2.lab") == "AKIAOTHER");
+    REQUIRE(one("protocols = nfs\ntls_user = node1.lab:AKIAK8S", r) == "taken");
+    CHECK(socketley::storage::tls_user_of(r, "node3.lab") == "node3.lab");
+    CHECK(one("squash = AKIA1", r).find("squash without from") != std::string::npos);
+    REQUIRE(one("protocols = nfs\nfrom = 10.0.0.0/8\nsquash = AKIA1", r) == "taken");
+    CHECK(r.squash == "AKIA1");
+    CHECK(one("squash = two words", r) != "taken");
+}

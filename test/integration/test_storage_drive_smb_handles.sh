@@ -92,6 +92,7 @@ o1.close(); o2.close()
 print("posix_gone=" + code("d.txt"))
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 v() { sed -n "s/^$1=//p" <<<"$out" | head -1; }
 check "a disposition set" "$(v set_disposition)" 0
 check "a third open, on another connection, is DELETE_PENDING" "$(v third_open)" c0000056
@@ -124,7 +125,7 @@ def ctx(name, data):
 d = Drive(P, KA, SA, "fotos")
 guid = uuid.uuid4().bytes
 dh = SMB2CreateDurableHandleRequestV2(); dh["timeout"] = 60000; dh["create_guid"] = guid
-lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7
+lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16
 o, got = d.open("e.txt", access=READ | WRITE, contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh),
                                                        ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, lease)],
                 oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
@@ -135,7 +136,7 @@ d.drop()
 def reconnect(user, secret, g):
     d2 = Drive(P, user, secret, "fotos")
     rc = SMB2CreateDurableHandleReconnectV2(); rc["file_id"] = fid; rc["create_guid"] = g
-    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = lease["lease_key"].get_value(); l2["lease_state"] = 7
+    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = lease["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16
     try:
         o2, _ = d2.open("e.txt", access=READ | WRITE, contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2, rc),
                                                               ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, l2)],
@@ -188,7 +189,7 @@ def by_id(fid8):
 print("by_id=" + by_id(fileid))
 print("by_unknown_id=" + by_id(b"\x01\x02\x03\x04\x05\x06\x07\x08"))
 # A folder's lease: R and H, never W.
-l3 = SMB2CreateRequestLeaseV2(); l3["lease_key"] = uuid.uuid4().bytes; l3["lease_state"] = 7
+l3 = SMB2CreateRequestLeaseV2(); l3["lease_key"] = uuid.uuid4().bytes; l3["lease_state"] = 7; l3["parent_lease_key"] = b"\0" * 16
 from smbprotocol.create_contexts import SMB2CreateResponseLeaseV2
 o, got = d3.open("album", access=READ, options=CreateOptions.FILE_DIRECTORY_FILE,
                  contexts=[ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, l3)], oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
@@ -200,6 +201,7 @@ for c in got or []:
 print("dir_lease=%d" % state)
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 check "a durable v2 open is granted" "$(v durable_granted)" 1
 check "and not given back to another user" "$(v other_user)" c0000034
 check "nor for another CreateGuid" "$(v other_guid)" c0000034
@@ -270,6 +272,7 @@ print("at_5s=" + s3(U + "/fotos/quiet.txt").decode())
 o.close()
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 check "a WebDAV PUT over a file SMB holds without sharing writes is 423" "$(v dav_put_unshared)" 423
 check "and a DELETE" "$(v dav_delete_unshared)" 423
 check "with writes shared it is taken" "$(v dav_put_shared)" 201

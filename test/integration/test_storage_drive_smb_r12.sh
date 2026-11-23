@@ -77,7 +77,7 @@ for tag, dialect, ciphers, signing, seal in cases:
         frames = []
         send = c.transport.send
         def record(b, send=send):
-            frames.append(bytes(b))
+            frames.append(b if isinstance(b, (bytes, bytearray)) else b.pack())
             return send(b)
         c.transport.send = record
         name = "replay-%s.txt" % tag
@@ -100,6 +100,7 @@ for tag, dialect, ciphers, signing, seal in cases:
         print("%s=error %s" % (tag, type(e).__name__ + ": " + str(e)[:120]))
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 for tag in cmac302 gmac311 hmac311 ccm302 ccm128 gcm128 ccm256 gcm256; do
     want="signed made 200 gone 404 replay 404"
     case $tag in ccm*|gcm*) want="sealed made 200 gone 404 replay 404" ;; esac
@@ -116,7 +117,7 @@ from smbprotocol.create_contexts import CreateContextName, SMB2CreateContextRequ
 from smbprotocol.open import RequestedOplockLevel
 P, KA, SA = (os.environ[k] for k in ("PS", "KA", "SA"))
 holder = Drive(P, KA, SA, "fotos")
-lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7
+lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16
 ctx = SMB2CreateContextRequest(); ctx["buffer_name"] = CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2; ctx["buffer_data"] = lease
 held, _ = holder.open("held.txt", access=READ | WRITE, contexts=[ctx], oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
 # The holder's connection reads its break and never answers it (smbprotocol does not acknowledge on its own).
@@ -141,6 +142,7 @@ print("waited_status=%x" % w[1])
 print("others_worst_ms=%d" % int(worst * 1000))
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 check "the open of a file whose lease holder never answers its break waits out the break" \
     "$(awk -v s="$(v waited)" 'BEGIN {print (s >= 30 && s <= 40) ? "yes" : "no (" s " s)"}')" yes
 check "and is then taken" "$(v waited_status)" 0
@@ -182,6 +184,7 @@ print("locks=%d" % locked)
 print("locks_refused=%x" % lrefused)
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 check "a session's opens stop at 16,384" "$(v opens)" 16384
 check "the next is INSUFFICIENT_RESOURCES" "$(v opens_refused)" c000009a
 check "a file's locks stop at 4,096" "$(v locks)" 4096
@@ -210,6 +213,7 @@ except SMBResponseException as e:
 print("streams=" + result)
 PY
 )
+grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
 check "the fifth stream of 60 MiB a connection holds is INSUFFICIENT_RESOURCES" "$(v streams)" 5:c000009a
 
 # ── S7: a rename judged by the share's rights ──

@@ -80,8 +80,10 @@ TEST_CASE("an answer's buffer, once sent and replaced by the next one, is kept f
     std::string second(1u << 20, 'y');
     c.queue_out(std::move(first));
     c.queue_out(std::move(second));
-    // `out` holds the first; once it is sent, the second replaces it and the first's storage is kept.
+    // `out` holds the first; once it is sent (flush empties it, its storage kept), the second replaces it and the
+    // first's storage is kept for the next answer.
     const char* sent = c.out.data();
+    c.out.clear();
     c.take_queued();
     REQUIRE(c.out.size() == (1u << 20));
     std::string next;
@@ -107,6 +109,12 @@ TEST_CASE("spare buffers keep 64 KiB to 8 MiB + 64 KiB, at most 32 of them and 3
     CHECK(kept(64u << 10));
     CHECK(kept(8u << 20));
     CHECK_FALSE(kept(9u << 20));
+    // What other tests left kept is taken first, so the pool is empty.
+    for (int i = 0; i < 64; ++i)
+    {
+        std::string t;
+        spare::take(t, 64u << 10);
+    }
     // 33 buffers of 1 MiB given back: 32 are kept.
     for (int i = 0; i < 33; ++i)
     {

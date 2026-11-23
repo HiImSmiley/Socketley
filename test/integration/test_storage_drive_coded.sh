@@ -30,7 +30,7 @@ daemon_start "$BIN"
 KEY="$SOCKETLEY_TMPD/sse.key"
 head -c 32 /dev/urandom > "$KEY"
 chmod 600 "$KEY"
-drive_start smbcoded --sse-key-file "$KEY" --compress soon
+drive_start smbcoded --sse-key-file "$KEY" --compress 1s
 for b in sealed plain; do s3 "$ANN" -o /dev/null -X PUT "$U/$b"; done
 s3 "$ANN" -o /dev/null -X PUT --data '<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>' "$U/sealed?encryption"
 head -c $((3 << 20)) /dev/urandom > "$T/big.bin"
@@ -84,7 +84,7 @@ s3 "$ANN" -o /dev/null -X PUT -H 'x-amz-server-side-encryption-customer-algorith
     --data-binary 'only with my key' "$U/plain/ssec.txt"
 check "an SSE-C object is refused to the drive" "$(smb "$ANN" plain SMB3 "get ssec.txt $T/c.got" | grep -c NT_STATUS_ACCESS_DENIED)" 1
 
-# Compressed where it lies (--compress soon): read and changed through the drive.
+# Compressed where it lies (--compress 1s): read and changed through the drive.
 head -c $((2 << 20)) /dev/zero | tr '\0' 'z' > "$T/z.bin"
 s3 "$ANN" -o /dev/null -X PUT -T "$T/z.bin" "$U/plain/z.bin"
 for _ in $(seq 1 120); do

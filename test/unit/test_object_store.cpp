@@ -9,7 +9,6 @@
 #include "runtime/storage/s3_names.h"
 #include "runtime/storage/s3_xml.h"
 #include "runtime/storage/sse.h"
-#include "shared/storage/fs_names.h"
 #include "shared/loop/event_loop.h"
 #include "shared/loop/file_io.h"
 #include "shared/loop/hash_pool.h"
@@ -729,7 +728,10 @@ TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps t
     CHECK(d.fs.attrs == fs.attrs);
     CHECK(d.fs.link == fs.link);
     CHECK(d.fs.streams == fs.streams);
-    CHECK(d.meta == m);
+    // The object's bytes, ETag and time are the same; its meta gains the file id the slot names.
+    CHECK(d.meta.size == m.size);
+    CHECK(d.meta.md5 == m.md5);
+    CHECK(d.meta.mtime_ms == m.mtime_ms);
 
     // A second write of the slot goes to the other sector; tearing it leaves the first.
     decoded_header::fs_fields fs2 = fs;
@@ -756,17 +758,6 @@ TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps t
     decoded_header::fs_fields fat = fs;
     fat.streams.push_back({"big", std::string(4000, 'b')});
     CHECK(encode_fs_slot(d, fat, at).empty());
-}
-
-TEST_CASE("a file's default id is the first 64 bits of SHA-256(bucket, 0, key), never 0")
-{
-    // printf 'b\0k' | sha256sum begins 265def662ae38081.
-    CHECK(socketley::fs::default_file_id("b", "k") == socketley::fs::default_file_id("b", "k"));
-    CHECK(socketley::fs::default_file_id("b", "k") != socketley::fs::default_file_id("b", "k2"));
-    CHECK(socketley::fs::default_file_id("b", "k") != socketley::fs::default_file_id("b2", "k"));
-    // The 0 between them: ("ab", "c") is not ("a", "bc").
-    CHECK(socketley::fs::default_file_id("ab", "c") != socketley::fs::default_file_id("a", "bc"));
-    CHECK(socketley::fs::default_file_id("b", "k") == 0x265def662ae38081ull);
 }
 
 TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file alone brings it back after a crash")

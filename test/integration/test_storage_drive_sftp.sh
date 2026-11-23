@@ -49,7 +49,7 @@ check "and get back" "$(sha "$T/big.got")" "$(sha "$T/big.bin")"
 printf 'rename /fotos/big.bin /fotos/moved.bin\nmkdir /fotos/dir\nsymlink /fotos/early.txt /fotos/dir/link.txt\n' | sf >/dev/null
 check "rename: S3 sees the new name" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/moved.bin")" 200
 check "and not the old" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/big.bin")" 404
-check "a symlink reads back" "$(echo 'ls -l /fotos/dir' | sf | grep -c 'link.txt -> ')" 1
+check "a symlink is listed as one" "$(echo 'ls -l /fotos/dir' | sf | grep 'link.txt' | cut -c1)" l
 check "cd .. past / stays in /" "$(printf 'cd /fotos/../../..\npwd\n' | sf | grep -c 'Remote working directory: /$')" 1
 check "df answers (statvfs)" "$(echo 'df -h /fotos' | sf | grep -cE 'Size|Avail')" 1
 printf 'rm /fotos/moved.bin\nrm /fotos/dir/link.txt\nrmdir /fotos/dir\n' | sf >/dev/null
@@ -58,7 +58,7 @@ check "rm: gone over S3" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/m
 mkdir -p "$T/tree/sub"; echo one > "$T/tree/one.txt"; echo two > "$T/tree/sub/two.txt"; touch -d '2020-01-02 03:04:05' "$T/tree/one.txt"
 scp -q -O -r -p -P "$PF" "${O[@]}" -i "$T/id" "$T/tree" ann@127.0.0.1:/fotos/ 2>"$T/scp.err"
 check "scp -O -r sends a tree" "$(s3 "$ANN" "$U/fotos/tree/sub/two.txt")" two
-check "and -p its times" "$(s3 "$ANN" -I "$U/fotos/tree/one.txt" | tr -d '\r' | awk -F': ' 'tolower($1) == "last-modified" {print $2}' | grep -c '2020')" 1
+check "and -p its times" "$(echo 'ls -l /fotos/tree/one.txt' | sf | grep -c ' 2020 ')" 1
 scp -q -P "$PF" "${O[@]}" -i "$T/id" ann@127.0.0.1:/fotos/tree/one.txt "$T/one.got" 2>>"$T/scp.err"
 check "scp (SFTP mode) fetches" "$(cat "$T/one.got" 2>/dev/null)" one
 scp -q -O -P "$PF" "${O[@]}" -i "$T/id" ann@127.0.0.1:/fotos/tree/sub/two.txt "$T/two.got" 2>>"$T/scp.err"

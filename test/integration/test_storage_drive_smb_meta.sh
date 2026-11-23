@@ -72,12 +72,12 @@ smb "$ANN" fotos SMB3 'rename b.txt a.txt' >/dev/null
 
 # ── the Security Descriptor and \lsarpc ──
 if command -v smbcacls >/dev/null 2>&1; then
-    acl=$(smbcacls "//127.0.0.1/fotos" a.txt -p "$PS" -U "$KA%$SA" 2>&1)
+    acl=$(smbcacls "//127.0.0.1/fotos" a.txt --option="smb ports=$PS" -U "$KA%$SA" 2>&1)
     check "the descriptor names an owner" "$(grep -c '^OWNER:' <<<"$acl")" 1
     check "and Administrators with full control" "$(grep -cE 'ACL:(BUILTIN\\Administrators|S-1-5-32-544):ALLOWED/(0x0|OI\|CI)?/FULL' <<<"$acl")" 1
     check "the share file's reader may read" "$(grep -E "ben" <<<"$acl" | grep -cE '/(READ|R)$|0x001200a9')" 1
     check "and its writer may change" "$(grep -E "cid" <<<"$acl" | grep -cE '/(CHANGE|C)$|0x001301bf')" 1
-    owner=$(smbcacls "//127.0.0.1/fotos" a.txt -p "$PS" -U "$KA%$SA" --numeric 2>&1 | awk -F: '/^OWNER:/ {print $2}')
+    owner=$(smbcacls "//127.0.0.1/fotos" a.txt --option="smb ports=$PS" -U "$KA%$SA" --numeric 2>&1 | awk -F: '/^OWNER:/ {print $2}')
     if command -v rpcclient >/dev/null 2>&1; then
         ls=$(rpcclient "127.0.0.1" -p "$PS" -U "$KA%$SA" -c "lookupsids $owner S-1-5-32-544 S-1-5-21-1-2-3-4242" 2>&1)
         check "lookupsids names the owner the descriptor gave" "$(grep "^$owner " <<<"$ls" | grep -vc unknown)" 1

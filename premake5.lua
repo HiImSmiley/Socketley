@@ -4959,6 +4959,8 @@ project "test_storage_fs_names"
     }
 
     files { "test/unit/test_storage_fs_names.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/util/unicode.cpp" }
+    -- default_file_id is SHA-256's.
+    links(tls_libs())
 
     filter "configurations:Debug"
         defines { "DEBUG" }

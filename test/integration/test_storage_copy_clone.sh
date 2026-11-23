@@ -43,7 +43,7 @@ s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 head -c $((96 << 20)) /dev/urandom > "$T/src.bin"
 s3 "$ANN" -o /dev/null -X PUT -T "$T/src.bin" "$U/fotos/src.bin"
 etag() { s3 "$ANN" -I "$U/fotos/$1" | tr -d '\r"' | awk -F': ' 'tolower($1) == "etag" {print $2}'; }
-stat_of() { "$BIN" cpclone stats 2>/dev/null | awk -v k="$1" '$1 == k {print $2}'; }
+stat_of() { "$BIN" cpclone stats 2>/dev/null | awk -F: -v k="$1" '$1 == k {s += $2} END {print s + 0}'; }
 clones0=$(stat_of share_moves_clone); clones0=${clones0:-0}
 
 # A shard answering while the copy runs: a GET every 20 ms beside it, none slower than 1 s.

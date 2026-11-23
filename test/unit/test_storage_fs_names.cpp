@@ -221,3 +221,14 @@ TEST_CASE("a Windows path naming a stream: the file and the stream apart, $DATA 
     CHECK(windows_path("a.txt:" + std::string(255, 's'), out, stream) == fs_err::ok);
     CHECK(windows_path("a.txt:\xff", out, stream) == fs_err::name_invalid);
 }
+
+TEST_CASE("a file's default id is the first 64 bits of SHA-256(bucket, 0, key), never 0")
+{
+    // printf 'b\0k' | sha256sum begins 265def662ae38081.
+    CHECK(default_file_id("b", "k") == default_file_id("b", "k"));
+    CHECK(default_file_id("b", "k") != default_file_id("b", "k2"));
+    CHECK(default_file_id("b", "k") != default_file_id("b2", "k"));
+    // The 0 between them: ("ab", "c") is not ("a", "bc").
+    CHECK(default_file_id("ab", "c") != default_file_id("a", "bc"));
+    CHECK(default_file_id("b", "k") == 0x265def662ae38081ull);
+}
