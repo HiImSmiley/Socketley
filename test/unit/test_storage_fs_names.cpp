@@ -141,3 +141,78 @@ TEST_CASE("a Windows path's streams and SFM characters, and a key's name as a Wi
         CHECK(out == n);
     }
 }
+
+TEST_CASE("@GMT tokens: written and read back, impossible ones refused, taken out of a path anywhere")
+{
+    CHECK(gmt_token(0) == "@GMT-1970.01.01-00.00.00");
+    CHECK(gmt_token(1'795'000'000'999) == "@GMT-2026.11.18-11.06.40");
+    int64_t ms = 0;
+    REQUIRE(parse_gmt_token("@GMT-2028.02.29-23.59.59", ms));
+    CHECK(gmt_token(ms) == "@GMT-2028.02.29-23.59.59");
+    REQUIRE(parse_gmt_token("@GMT-1970.01.01-00.00.00", ms));
+    CHECK(ms == 0);
+    for (int64_t t : {int64_t{0}, int64_t{951'782'400'000}, int64_t{1'795'000'000'000}, int64_t{4'102'444'799'000}})
+    {
+        REQUIRE(parse_gmt_token(gmt_token(t), ms));
+        CHECK(ms == t);
+    }
+    // Not a day there was, not the shape, not UTC's digits.
+    for (const char* bad : {"@GMT-2027.02.29-00.00.00", "@GMT-2026.02.31-00.00.00", "@GMT-2026.04.31-00.00.00",
+                            "@GMT-2026.13.01-00.00.00", "@GMT-2026.00.10-00.00.00", "@GMT-2026.01.00-00.00.00",
+                            "@GMT-2026.01.01-24.00.00", "@GMT-2026.01.01-00.60.00", "@GMT-2026.01.01-00.00.60",
+                            "@GMT-1969.12.31-23.59.59", "@GMT-2026.1.01-00.00.00", "@gmt-2026.01.01-00.00.00",
+                            "@GMT-2026.01.01-00.00.00Z", "@GMT-2026-01-01-00.00.00", "@GMT-2026.01.01 00.00.00",
+                            "@GMT-２026.01.01-00.00.00", ""})
+    {
+        CAPTURE(bad);
+        CHECK_FALSE(parse_gmt_token(bad, ms));
+    }
+    const std::string tok = "@GMT-2026.11.22-10.00.00";
+    std::string p = tok + "\\dir\\a.txt";
+    REQUIRE(strip_gmt_token(p, '\\', ms));
+    CHECK(p == "dir\\a.txt");
+    CHECK(gmt_token(ms) == tok);
+    p = "dir\\" + tok + "\\a.txt";
+    REQUIRE(strip_gmt_token(p, '\\', ms));
+    CHECK(p == "dir\\a.txt");
+    p = "dir\\" + tok;
+    REQUIRE(strip_gmt_token(p, '\\', ms));
+    CHECK(p == "dir");
+    p = tok;
+    REQUIRE(strip_gmt_token(p, '\\', ms));
+    CHECK(p.empty());
+    p = "dir/" + tok + "/a";
+    REQUIRE(strip_gmt_token(p, '/', ms));
+    CHECK(p == "dir/a");
+    p = "dir\\x" + tok + "\\a.txt";
+    CHECK_FALSE(strip_gmt_token(p, '\\', ms));
+    CHECK(p == "dir\\x" + tok + "\\a.txt");
+    p = "dir\\a.txt";
+    CHECK_FALSE(strip_gmt_token(p, '\\', ms));
+}
+
+TEST_CASE("a Windows path naming a stream: the file and the stream apart, $DATA alone")
+{
+    std::string out, stream;
+    CHECK(windows_path("dir\\a.txt:geheim", out, stream) == fs_err::ok);
+    CHECK(out == "dir/a.txt");
+    CHECK(stream == "geheim");
+    CHECK(windows_path("a.zip:Zone.Identifier:$DATA", out, stream) == fs_err::ok);
+    CHECK(out == "a.zip");
+    CHECK(stream == "Zone.Identifier");
+    CHECK(windows_path("a.txt:s:$data", out, stream) == fs_err::ok);
+    CHECK(stream == "s");
+    CHECK(windows_path("a.txt::$DATA", out, stream) == fs_err::ok);
+    CHECK(out == "a.txt");
+    CHECK(stream.empty());
+    CHECK(windows_path("a.txt", out, stream) == fs_err::ok);
+    CHECK(stream.empty());
+    // Another stream type, an unnamed file, a stream in a folder's name, a '\' or NUL in the stream's name.
+    CHECK(windows_path("a.txt:s:$FOO", out, stream) == fs_err::name_invalid);
+    CHECK(windows_path(":s", out, stream) == fs_err::name_invalid);
+    CHECK(windows_path("a:b\\c", out, stream) == fs_err::name_invalid);
+    CHECK(windows_path(std::string("a.txt:s\0x", 9), out, stream) == fs_err::name_invalid);
+    CHECK(windows_path("a.txt:" + std::string(256, 's'), out, stream) == fs_err::name_invalid);
+    CHECK(windows_path("a.txt:" + std::string(255, 's'), out, stream) == fs_err::ok);
+    CHECK(windows_path("a.txt:\xff", out, stream) == fs_err::name_invalid);
+}

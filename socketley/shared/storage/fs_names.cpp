@@ -290,7 +290,12 @@ bool parse_gmt_token(std::string_view s, int64_t& ms)
         return v;
     };
     const unsigned y = num(5, 4), mo = num(10, 2), d = num(13, 2), h = num(16, 2), mi = num(19, 2), se = num(22, 2);
-    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59)
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59)
+        return false;
+    // A day the month has: the 31st of April or the 29th of February in a common year names no time.
+    static constexpr unsigned month_days[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    if (d > month_days[mo - 1] || (mo == 2 && d == 29 && !leap))
         return false;
     ms = ((days_of_civil(y, mo, d) * 24 + h) * 60 + mi) * 60000 + static_cast<int64_t>(se) * 1000;
     return true;
