@@ -6238,14 +6238,26 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 r(status::success, build_ioctl(q.ctl_code, q.id, out));
             };
             // A file's handle: the times of its own versions (Previous Versions of one file); a folder's: the share's.
+            // The share's named snapshots since the file's first version are moments of the file too.
             if (!o->directory)
-                m_store.versions(who_of(*o), *sh, o->key, [answer](fs::fs_err e, std::vector<fs::version_entry> vs) mutable
+                m_store.versions(who_of(*o), *sh, o->key,
+                                 [answer, named = m_store.named_snapshots(*sh)](fs::fs_err e, std::vector<fs::version_entry> vs) mutable
                 {
                     std::vector<int64_t> times;
+                    int64_t first = INT64_MAX;
                     for (const fs::version_entry& v : vs)
-                        if (!v.deleted && times.size() < 128 &&
-                            (times.empty() || times.back() != fs::gmt_second_of(v.mtime_ms)))
+                        if (!v.deleted)
+                        {
                             times.push_back(fs::gmt_second_of(v.mtime_ms));
+                            first = std::min(first, v.mtime_ms);
+                        }
+                    for (const int64_t at : named)
+                        if (at >= first)
+                            times.push_back(at);
+                    std::sort(times.begin(), times.end(), std::greater<>());
+                    times.erase(std::unique(times.begin(), times.end()), times.end());
+                    if (times.size() > 128)
+                        times.resize(128);
                     answer(e, std::move(times));
                 });
             else

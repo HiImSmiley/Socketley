@@ -442,6 +442,12 @@ public:
         (void)w, (void)s, (void)max;
         cb(fs_err::not_supported, {});
     }
+    // The moments of the share's named snapshots (`socketley <storage> snapshot`), newest first; none by default.
+    virtual std::vector<int64_t> named_snapshots(const share& s)
+    {
+        (void)s;
+        return {};
+    }
     // The version `key` had at `at_ms` (the newest made at or before it): not_found where there was none or a delete
     // marker; with its node as a stat gives it.
     virtual void version_at(const who& w, const share& s, std::string key, int64_t at_ms,

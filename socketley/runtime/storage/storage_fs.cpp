@@ -3676,9 +3676,8 @@ void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max
         return true;
     };
     // A snapshot of the share is a moment too, which its name stands for in the store (fs_snapshots.h).
-    for (const share_snapshot& sn : m_run.current_snapshots())
-        if (sn.bucket == s.bucket && sn.prefix == s.prefix)
-            times->push_back(sn.at_ms / 1000 * 1000);
+    for (const int64_t at : named_snapshots(s))
+        times->push_back(at);
     wk->done = [times, max, cb](st r)
     {
         std::vector<int64_t>& t = *times;
@@ -3695,6 +3694,16 @@ void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max
         cb(err_of(r), std::move(t));
     };
     walk_versions(m_run, wk);
+}
+
+std::vector<int64_t> storage_backing::named_snapshots(const fs::share& s)
+{
+    std::vector<int64_t> out;
+    for (const share_snapshot& sn : m_run.current_snapshots())
+        if (sn.bucket == s.bucket && sn.prefix == s.prefix)
+            out.push_back(sn.at_ms / 1000 * 1000);
+    std::sort(out.begin(), out.end(), std::greater<>());
+    return out;
 }
 
 void storage_backing::version_at(const fs::who& w, const fs::share& s, std::string key, int64_t at_ms,

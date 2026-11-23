@@ -75,6 +75,7 @@ public:
                   std::function<void(fs::fs_err, std::vector<fs::version_entry>)> cb) override;
     void snapshots(const fs::who& w, const fs::share& s, size_t max,
                    std::function<void(fs::fs_err, std::vector<int64_t>)> cb) override;
+    std::vector<int64_t> named_snapshots(const fs::share& s) override;
     void version_at(const fs::who& w, const fs::share& s, std::string key, int64_t at_ms,
                     std::function<void(fs::fs_err, fs::version_entry, fs::node)> cb) override;
     void read_version(const fs::who& w, const fs::share& s, std::string key, std::string version_id, uint64_t off,
