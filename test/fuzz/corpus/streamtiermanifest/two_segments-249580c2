@@ -1,1 +1,0 @@
-{"version":1,"topic":"clicks","topic_id":"AAAAAAAAAAAAAAAAAAAAAA","partition":2,"segments":[{"base":0,"last":99,"epoch":0,"size":4096,"max_ts":1700000000000,"name":"00000000000000000000-abc"},{"base":100,"last":250,"epoch":1,"size":8192,"max_ts":1700000001000,"name":"00000000000000000100-def"}]}
