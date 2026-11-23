@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# Two sites mirroring each other (active-active): each mirror is a copy of the other site's topic with the same
+# offsets, read-only until promoted, and keeps mirror.origin, the cluster id its records were first written at, so a
+# site never mirrors its own records back in a loop.
+#
+# What each part would catch:
+#   * a mirror whose records sit at other offsets than the source's, or miss some
+#   * a produce to a mirror taken before `mirror promote`, or refused after it
+#   * a site that mirrors back a mirror of its own records (the loop), or one refused for another site's
+#   * mirror.origin not kept, or kept after promote (the promoted topic's records are its own from then on)
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(readlink -f "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); }
+bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+. "$HERE/lib_verdicts.sh"
+. "$HERE/lib_stream.sh"
+
+echo "=== Integration: two sites mirroring each other, without a loop ==="
+command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
+daemon_isolate streammirrorloop
+T=$SOCKETLEY_TMPD
+PA=$((SL_PORT_BASE + 1806))
+PB=$((SL_PORT_BASE + 1807))
+trap 'daemon_stop' EXIT
+daemon_start "$BIN"
+"$BIN" create stream hq -p "$PA" --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB" -s >/dev/null 2>&1 \
+    || bad "the head office's stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create stream branch -p "$PB" --anonymous --dir "$T/b" --replicate "hq=127.0.0.1:$PA" -s >/dev/null 2>&1 \
+    || bad "the branch's stream is made" ""
+for q in "$PA" "$PB"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
+"$BIN" hq topic create orders --partitions 2 >/dev/null 2>&1 || bad "hq makes orders" ""
+"$BIN" branch topic create orders --partitions 1 >/dev/null 2>&1 || bad "the branch makes orders of its own" ""
+
+# Records at the head office, then the branch mirrors them.
+timeout 60 python3 - "$PA" "$HERE" <<'PY' >/dev/null 2>&1
+import sys; sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(int(sys.argv[1]))
+for p in (0, 1):
+    for i in range(3):
+        k.produce(c, "orders", p, k.batch([(b"k%d" % i, b"hq-%d-%d" % (p, i), [])]))
+PY
+out=$("$BIN" branch mirror add hq.orders --from hq:orders 2>&1)
+grep -q mirroring <<<"$out" && ok || bad "the branch mirrors hq's orders as hq.orders" "$out"
+out=$("$BIN" hq mirror add branch.orders --from branch:orders 2>&1)
+grep -q mirroring <<<"$out" && ok || bad "and hq the branch's own orders as branch.orders (active-active)" "$out"
+
+tally < <(timeout 90 python3 - "$PA" "$PB" "$HERE" 2>&1 <<'PY'
+import sys, time; sys.path.insert(0, sys.argv[3])
+import lib_kafka as k
+pa, pb = int(sys.argv[1]), int(sys.argv[2])
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:600]))
+def records(port, topic, p):
+    try:
+        _, part = k.fetch(k.Conn(port), topic, p, 0)
+        return [(x[0], x[2]) for b in k.read_batches(part[4]) for x in b[2]]
+    except Exception as e:
+        return []
+deadline = time.time() + 40
+src = {p: records(pa, "orders", p) for p in (0, 1)}
+got = {}
+while time.time() < deadline:
+    got = {p: records(pb, "hq.orders", p) for p in (0, 1)}
+    if all(len(got[p]) >= len(src[p]) for p in (0, 1)):
+        break
+    time.sleep(0.5)
+check("the mirror holds the source's records at the same offsets", got == src, (src, got))
+# A mirror is read-only until promoted.
+e = k.produce(k.Conn(pb), "hq.orders", 0, k.batch([(b"x", b"branch-write", [])]))[1]
+check("a produce to the mirror is refused", e == 44, e)
+PY
+)
+
+# The loop: hq mirroring back the branch's mirror of hq's own records.
+out=$("$BIN" hq mirror add loop --from branch:hq.orders 2>&1); rc=$?
+[ $rc -ne 0 ] && grep -q 'mirroring it back would copy them in a loop' <<<"$out" && ok \
+    || bad "a mirror of this site's own records is refused" "rc $rc: $out"
+show=$("$BIN" branch topic show hq.orders 2>&1)
+grep -q 'mirror.origin=' <<<"$show" && ok || bad "the mirror keeps where its records began" "$show"
+
+out=$("$BIN" branch mirror promote hq.orders 2>&1)
+grep -q 'a topic of its own' <<<"$out" && ok || bad "a mirror is promoted" "$out"
+show=$("$BIN" branch topic show hq.orders 2>&1)
+! grep -q 'mirror' <<<"$show" && ok || bad "a promoted topic is no mirror and has no origin" "$show"
+e=$(timeout 30 python3 - "$PB" "$HERE" 2>&1 <<'PY'
+import sys; sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+print(k.produce(k.Conn(int(sys.argv[1])), "hq.orders", 0, k.batch([(b"x", b"branch-write", [])]))[1])
+PY
+)
+[ "$e" = 0 ] && ok || bad "and takes produces" "$e"
+
+echo
+echo "=== Results: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]
