@@ -172,6 +172,29 @@ struct view
     };
     mutable typo_memo typos_kept;
 
+    // A query word's best split into two words side by side, as derive() chose it for this view and these fields: the
+    // two words (none where no split stands) and the documents that hold them so.  A person typing asks again for
+    // every word typed before.  Kept for at most 4,096 words, then begun again; a copy of the view starts with none.
+    struct split_memo
+    {
+        split_memo() = default;
+        split_memo(const split_memo&) {}
+        split_memo& operator=(const split_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            return *this;
+        }
+        std::mutex mu;
+        struct split
+        {
+            std::vector<std::string> words;
+            std::shared_ptr<const bitmap> docs;   // the documents holding them side by side; null for none
+        };
+        std::unordered_map<std::string, split> made;
+    };
+    mutable split_memo splits_kept;
+
     // A word's documents as a search reads them (the fields it searches, typos' reach), made once and kept: the common
     // words of every search would otherwise be read from all their entries again.  At most 64 MiB of bitmaps, then
     // begun again; a copy of the view starts with none.

@@ -310,6 +310,46 @@ public:
         return *slot.first;
     }
 
+    // The documents of every word of a prefix range (not the prefix itself) through the fields a search reads, made
+    // once and kept by the view as a word's are: each keystroke of a person typing asks for the start it ends with.
+    const bitmap& range_docs(const std::string& prefix)
+    {
+        auto& slot = m_range[prefix];
+        if (slot)
+            return *slot;
+        std::string key = prefix;
+        key += '\0';
+        key += 'r';
+        key += m_mask;
+        {
+            std::lock_guard lock(m_v.docs_kept.mu);
+            if (const auto it = m_v.docs_kept.made.find(key); it != m_v.docs_kept.made.end())
+            {
+                slot = it->second;
+                return *slot;
+            }
+        }
+        std::vector<ordinal> hit;
+        each_range_doc(prefix, [&hit](ordinal o) { hit.push_back(o); });
+        std::sort(hit.begin(), hit.end());
+        hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
+        auto made = std::make_shared<const bitmap>(bitmap::from_sorted(hit));
+        slot = made;
+        if (!cache_deferring_now())
+        {
+            std::lock_guard lock(m_v.docs_kept.mu);
+            const size_t bytes = made->memory() + key.size() + 64;
+            if (m_v.docs_kept.bytes + bytes > (size_t{64} << 20))
+            {
+                m_v.docs_kept.made.clear();
+                m_v.docs_kept.bytes = 0;
+            }
+            if (m_v.docs_kept.made.emplace(std::move(key), made).second)
+                m_v.docs_kept.bytes += bytes;
+        }
+        return *slot;
+    }
+
     // Per segment, the words that start with `prefix` and are not it: [first, end) in its dictionary.
     std::vector<std::pair<size_t, size_t>> prefix_range(const std::string& prefix) const
     {
@@ -679,12 +719,15 @@ public:
     }
 
     const view& view_of() const { return m_v; }
+    // The fields a search reads and typos' reach, as the key part of what the view keeps for it.
+    const std::string& mask() const { return m_mask; }
 
 private:
     const view& m_v;
     const field_rules& m_f;
     bool m_typo_off_numbers;
     std::unordered_map<std::string, std::pair<std::shared_ptr<const bitmap>, bool>> m_all, m_normal;
+    std::unordered_map<std::string, std::shared_ptr<const bitmap>> m_range;
     // The search's fields and typo reach per fid, a part of the key a word's documents are kept under.
     std::string m_mask;
     std::unordered_map<std::string, std::vector<int64_t>> m_word_at;
@@ -903,6 +946,7 @@ struct deriv
     bool range{false};                // every word the typed prefix (words[0]) starts but itself, as one
     bool normal_only{false};          // reached by typos: not in the fields typos stay out of
     std::string typed;                // what the prefix was, for highlighting
+    std::shared_ptr<const bitmap> docs;   // a phrase's documents where they were already made (a split's)
 };
 
 struct node
@@ -1445,8 +1489,10 @@ void searcher::build_nodes()
         return bitmap::from_sorted(keep);
     };
     const auto fill = [&](node& n) {
-        // A term of many words gathers each level's documents in a bit per ordinal, not a union per word.
-        if (n.heavy())
+        // A term of many words gathers each level's documents in a bit per ordinal, not a union per word; one of a
+        // few (a short prefix's range, the word itself, a split) joins their kept bitmaps, with no bit per ordinal
+        // of the index cleared and read back each search.
+        if (n.derivs.size() >= 16)
         {
             const size_t count = m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1;
             std::vector<uint64_t> bits[3];
@@ -1456,12 +1502,22 @@ void searcher::build_nodes()
                 if (b.empty())
                     b.assign((count + 63) / 64, 0);
                 if (d.range)
-                    m_words.each_range_doc(d.words[0], [&b](ordinal o) { b[o >> 6] |= uint64_t{1} << (o & 63); });
-                else if (d.words.size() > 1)
-                    phrase_docs(d.words).each([&b](uint32_t o) {
+                    m_words.range_docs(d.words[0]).each([&b](uint32_t o) {
                         b[o >> 6] |= uint64_t{1} << (o & 63);
                         return true;
                     });
+                else if (d.words.size() > 1)
+                {
+                    const auto set = [&b](uint32_t o) {
+                        b[o >> 6] |= uint64_t{1} << (o & 63);
+                        return true;
+                    };
+                    // Apart, not by ?:, which would copy the kept bitmap.
+                    if (d.docs)
+                        d.docs->each(set);
+                    else
+                        phrase_docs(d.words).each(set);
+                }
                 else
                     m_words.each_doc(d.words[0], d.normal_only, [&b](ordinal o) { b[o >> 6] |= uint64_t{1} << (o & 63); });
             }
@@ -1478,8 +1534,16 @@ void searcher::build_nodes()
         else
             for (const deriv& d : n.derivs)
             {
-                const bitmap b = d.words.size() > 1 ? phrase_docs(d.words) : m_words.docs(d.words[0], d.normal_only);
-                n.level[std::min<uint8_t>(d.typos, 2)] |= b;
+                // Two branches, not ?:, which would copy the memoized bitmap of every derivation.
+                bitmap& level = n.level[std::min<uint8_t>(d.typos, 2)];
+                if (d.range)
+                    level |= m_words.range_docs(d.words[0]);
+                else if (d.docs)
+                    level |= *d.docs;
+                else if (d.words.size() > 1)
+                    level |= phrase_docs(d.words);
+                else
+                    level |= m_words.docs(d.words[0], d.normal_only);
             }
         n.level[1] -= n.level[0];
         n.level[2] -= n.level[0] | n.level[1];
@@ -1544,31 +1608,80 @@ void searcher::build_nodes()
                 return ones < 150 || twos < (max_typo == 2 ? 50u : 0u);
             });
         }
-        // The best split into two words standing side by side, one typo.
+        // The best split into two words standing side by side, one typo: of the splits whose two halves are words,
+        // the one most documents hold side by side, the first of them where several hold as many.  A split's
+        // documents with both halves bound how many hold them side by side, so the splits are tried from the
+        // highest bound down, and those that cannot reach the best found (or tie it before it) are never placed.
+        // The view keeps the choice, as a person typing asks again for every word before.
         const std::vector<uint32_t> cps = cps_of(w);
         if (cps.size() >= 2)
         {
             size_t best_n = 0;
             std::vector<std::string> best;
-            size_t byte = 0;
-            for (size_t k = 1; k < cps.size(); ++k)
+            std::shared_ptr<const bitmap> best_docs;
+            std::string key = w;
+            key += '\0';
+            key += m_words.mask();
+            bool kept = false;
             {
-                byte += cps[k - 1] < 0x80 ? 1 : cps[k - 1] < 0x800 ? 2 : cps[k - 1] < 0x10000 ? 3 : 4;
-                const std::string l = w.substr(0, byte), r = w.substr(byte);
-                if (m_words.docs(l, false).empty() || m_words.docs(r, false).empty())
-                    continue;
-                const size_t found = phrase_docs({l, r}).size();
-                if (found > best_n)
+                std::lock_guard lock(m_v.splits_kept.mu);
+                if (const auto it = m_v.splits_kept.made.find(key); it != m_v.splits_kept.made.end())
                 {
-                    best_n = found;
-                    best = {l, r};
+                    best = it->second.words;
+                    best_docs = it->second.docs;
+                    best_n = best_docs ? best_docs->size() : 0;
+                    kept = true;
                 }
+            }
+            if (!kept)
+            {
+                struct split
+                {
+                    size_t bound, at, byte;
+                };
+                std::vector<split> splits;
+                size_t byte = 0;
+                for (size_t k = 1; k < cps.size(); ++k)
+                {
+                    byte += cps[k - 1] < 0x80 ? 1 : cps[k - 1] < 0x800 ? 2 : cps[k - 1] < 0x10000 ? 3 : 4;
+                    const bitmap& l = m_words.docs(w.substr(0, byte), false);
+                    if (l.empty())
+                        continue;
+                    const bitmap& r = m_words.docs(w.substr(byte), false);
+                    if (r.empty())
+                        continue;
+                    if (const size_t both = l.and_size(r))
+                        splits.push_back({both, k, byte});
+                }
+                std::sort(splits.begin(), splits.end(),
+                          [](const split& x, const split& y) { return x.bound != y.bound ? x.bound > y.bound : x.at < y.at; });
+                size_t best_at = 0;
+                for (const split& c : splits)
+                {
+                    if (c.bound < best_n || (c.bound == best_n && c.at > best_at))
+                        break;
+                    std::vector<std::string> lr = {w.substr(0, c.byte), w.substr(c.byte)};
+                    bitmap docs = phrase_docs(lr);
+                    const size_t found = docs.size();
+                    if (found > best_n || (found == best_n && found && c.at < best_at))
+                    {
+                        best_n = found;
+                        best_at = c.at;
+                        best = std::move(lr);
+                        best_docs = std::make_shared<const bitmap>(std::move(docs));
+                    }
+                }
+                std::lock_guard lock(m_v.splits_kept.mu);
+                if (m_v.splits_kept.made.size() >= 4096)
+                    m_v.splits_kept.made.clear();
+                m_v.splits_kept.made.emplace(std::move(key), view::split_memo::split{best, best_docs});
             }
             if (best_n)
             {
                 deriv d;
                 d.words = best;
                 d.typos = 1;
+                d.docs = best_docs;
                 n.derivs.push_back(std::move(d));
             }
         }
