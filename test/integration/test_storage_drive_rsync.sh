@@ -39,7 +39,7 @@ printf '[ann]\n%s:%s\nssh_key = %s\n' "$KA" "$SA" "$(cat "$T/key.pub")" > "$T/cr
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 SSH="ssh -p $PF -i $T/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR"
-for _ in $(seq 1 30); do rsync -e "$SSH" /dev/null ann@127.0.0.1:fotos/.probe >/dev/null 2>&1 && break; sleep 0.3; done
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PF") 2>/dev/null && break; sleep 0.2; done
 rs() { timeout 120 rsync -e "$SSH" "$@" 2>&1; }
 moved() { echo "$1" | sed -n 's/^Number of regular files transferred: //p'; }
 keys() { s3 "$ANN" "$U/fotos?list-type=2&prefix=$1" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | tr '\n' ' '; }
@@ -51,6 +51,9 @@ echo "deep" > "$T/src/sub/deep/c.txt"
 ln -s a.txt "$T/src/link"
 touch -d '2020-01-02 03:04:05' "$T/src/a.txt"
 
+mkdir -p "$T/empty"
+rs -a "$T/empty/" ann@127.0.0.1:fotos/empty/ >/dev/null
+check "an empty folder pushed: rsync ends well" "$?" 0
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "a tree pushed: rsync ends well" "$?" 0
 check "its three files sent" "$(moved "$out")" 3

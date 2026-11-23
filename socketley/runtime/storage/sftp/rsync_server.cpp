@@ -325,9 +325,12 @@ void rsync_server::data(std::string_view bytes)
 void rsync_server::eof()
 {
     m_eof = true;
-    // A client that went away after the last goodbye has nothing more to say.
-    if (m_stage == stage::goodbye && !m_busy)
-        finish(m_failed ? 23 : 0);
+    if (m_busy)
+        return;
+    // A client that closed its side has nothing more to say: done where it may end (an empty list, the goodbye),
+    // cut short anywhere else.
+    const bool may_end = m_stage == stage::goodbye || (m_stage == stage::files && m_in.empty() && !m_in_file);
+    finish(m_failed ? 23 : may_end ? 0 : 12);
 }
 
 void rsync_server::drained()
