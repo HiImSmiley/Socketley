@@ -298,7 +298,8 @@ want fuzz_body_coding && build fuzz_body_coding "$ROOT/test/fuzz/fuzz_body_codin
     "$ROOT/socketley/shared/util/gzip.cpp" "$ROOT/socketley/shared/util/inflate.cpp" \
     "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_decompress && build fuzz_decompress "$ROOT/test/fuzz/fuzz_decompress.cpp" \
-    "$ROOT/socketley/shared/persist/segment_log_codec.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_codec.cpp" "$ROOT/socketley/shared/persist/segment_log_batch.cpp" \
+    "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
     "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/lz4.cpp" \
     "$ROOT/socketley/shared/util/snappy.cpp" "$ROOT/socketley/shared/util/zstd.cpp"
