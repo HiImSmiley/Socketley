@@ -250,13 +250,20 @@ void stream_run::pump_fetchers(int64_t now_ms)
             ++it;
         }
     }
-    if (m_node_client_addr.empty())
-        for (const auto& n : m_nodes.nodes)
-        {
-            auto eps = resolve_all(n.client_host, std::to_string(n.client_port).c_str(), AF_UNSPEC);
-            if (!eps.empty())
-                m_node_client_addr[n.number] = {eps.front().addr, eps.front().len};
-        }
+    // Each node's client address, resolved once it is known: at the start, and for a node `nodes reload` added or
+    // one whose name did not resolve, again at most every ten seconds.
+    for (const auto& n : m_nodes.nodes)
+    {
+        if (m_node_client_addr.contains(n.number))
+            continue;
+        int64_t& tried = m_node_addr_tried_ms[n.number];
+        if (tried && now_ms - tried < 10000)
+            continue;
+        tried = now_ms;
+        auto eps = resolve_all(n.client_host, std::to_string(n.client_port).c_str(), AF_UNSPEC);
+        if (!eps.empty())
+            m_node_client_addr[n.number] = {eps.front().addr, eps.front().len};
+    }
     const cluster_node* me = m_nodes.self_node();
     for (const int32_t leader : leaders)
     {

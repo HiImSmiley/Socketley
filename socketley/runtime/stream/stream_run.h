@@ -764,6 +764,7 @@ private:
     std::map<int32_t, std::unique_ptr<replica_fetcher>> m_fetchers;
     std::vector<std::unique_ptr<replica_fetcher>> m_dead_fetchers;
     std::map<uint32_t, std::pair<sockaddr_storage, socklen_t>> m_node_client_addr;
+    std::map<uint32_t, int64_t> m_node_addr_tried_ms;
     tls_context m_node_client_tls;
     bool m_node_client_tls_on{false};
     int64_t m_last_isr_check_ms{0}, m_last_heartbeat_ms{0};

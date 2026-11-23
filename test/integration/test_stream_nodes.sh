@@ -139,6 +139,10 @@ out=$("$BIN" na partitions 2>&1)
 ! awk -F'\t' '$1=="u" {print $10}' <<<"$out" | tr ',' '\n' | grep -qx 2000 && ok \
     || bad "a topic made while c drains has no replica on it" "$out"
 [ "$(count_all)" = 120 ] && ok || bad "every record is there after the moves" "$(count_all)"
+# The replicas now on d are fetched by the nodes that follow them, d's address learnt at the reload: nothing stays
+# under-replicated.
+full() { for n in na nb nd; do [ -z "$("$BIN" $n partitions --under-replicated 2>/dev/null | grep -v '^TOPIC')" ] || return 1; done; }
+wait_for 60 "every partition fully in sync after the moves (d followed by the others)" full
 out=$("$BIN" na nodes remove c 2>&1)
 grep -q 'no longer one of the cluster' <<<"$out" && ok || bad "a drained c is removed" "$out"
 "$BIN" na nodes 2>/dev/null | awk -F'\t' '$1=="c" {print $NF}' | grep -qx removed && ok \
