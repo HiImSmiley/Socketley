@@ -185,9 +185,12 @@ const std::vector<fs::share>& connection::my_shares()
     const int64_t now = socketley::wall::now_ms_coarse();
     if (!m_shares_at || now - m_shares_at >= 1000)
     {
+        if (m_principal.empty() && m_principal_of)
+            m_principal = m_principal_of();
         fs::who w;
         w.address = m_peer;
         w.protocol = "nfs";
+        w.principal = m_principal;
         m_shares = m_store.shares(w);
         m_shares_at = now;
     }
@@ -200,6 +203,7 @@ fs::who connection::who_for(const fs::share& s) const
     w.user = s.squash;
     w.address = m_peer;
     w.protocol = "nfs";
+    w.principal = m_principal;
     return w;
 }
 
@@ -299,7 +303,10 @@ void connection::next_record()
         }
         if (call.proc == proc_null)
         {
-            // The RPC-over-TLS probe (RFC 9289) is told no TLS is had here (yet): it is answered as any NULL.
+            // The RPC-over-TLS probe (RFC 9289): STARTTLS and the handshake where the runtime has TLS; else answered
+            // as any NULL, which tells the client there is none.
+            if (call.cred_flavor == oncrpc::auth_tls && m_upgrade && m_upgrade(call.xid))
+                continue;
             m_send(oncrpc::accepted(call.xid, oncrpc::accept_success));
             continue;
         }

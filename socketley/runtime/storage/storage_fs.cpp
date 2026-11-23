@@ -2903,18 +2903,26 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     for (const share_rule& r : file->shares)
     {
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
-        // who may list the bucket. Over NFS only a share with `from` and `squash`, its client the squash user.
+        // who may list the bucket. Over NFS a client with a verified certificate is the user its name maps to
+        // (tls_user); one without, only from `from` and as the `squash` user.
         if (!(r.protocols & (nfs ? share_nfs : share_smb)) ||
             (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
-        if (nfs && (r.from.empty() || r.squash.empty()))
-            continue;
+        std::string nfs_user;
+        if (nfs)
+        {
+            nfs_user = !w.principal.empty() ? tls_user_of(r, w.principal)
+                       : !r.from.empty()    ? r.squash
+                                            : std::string();
+            if (nfs_user.empty())
+                continue;
+        }
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
         std::shared_ptr<conn> as_squash;
         if (nfs)
         {
             fs::who sw = w;
-            sw.user = r.squash;
+            sw.user = nfs_user;
             as_squash = judge(sw);
             if (as_squash->anonymous || !as_squash->user)
                 continue;
@@ -2938,7 +2946,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.versions_ms = r.versions_ms;
         s.commit_after_ms = r.commit_after_ms;
         s.time_machine_bytes = r.time_machine_bytes;
-        s.squash     = r.squash;
+        s.squash     = nfs ? nfs_user : r.squash;
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
@@ -4839,7 +4847,8 @@ bool storage_run::nfs_start(std::string& err)
                                                       std::string(m_owner.get_name()) + '\0' + m_store.options().dir))
                            .substr(0, 32);
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
-    m_nfs = std::make_shared<nfs::listener>(m_loop, m_owner, *m_fs_backing, std::move(cfg), max_conns);
+    // With --tls, RPC-over-TLS (RFC 9289) on the same port; with --ca, clients by their certificates.
+    m_nfs = std::make_shared<nfs::listener>(m_loop, m_owner, *m_fs_backing, std::move(cfg), max_conns, m_tls.get());
     m_nfs->set_on_accept([this] { arm_sweep(); });
     const uint16_t port = m_owner.nfs_port();
     const std::string host = m_owner.nfs_host();
@@ -5170,6 +5179,8 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 }
                 if (!r.squash.empty())
                     add("squash=" + r.squash);
+                if (!r.tls_user.empty())
+                    add("tls_user=" + std::to_string(r.tls_user.size()) + " names");
                 if (!r.from.empty())
                     add("from=" + std::to_string(r.from.size()) + " blocks");
                 row({r.name, r.bucket, r.prefix.empty() ? "/" : r.prefix, set.empty() ? "-" : set});

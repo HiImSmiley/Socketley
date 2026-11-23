@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../../shared/net/ip_block.h"
@@ -44,14 +45,20 @@ struct share_rule
     // policy let them do and short of what they deny (share_P76 6.3.10); `group:<name>` the members of an IAM group,
     // `*` every signed-in user.
     std::vector<std::string> read, write, admin;
-    // The protocols it is offered over (share_protocol bits): every one served unless `protocols` names fewer. NFS
-    // only to a share with `from` and `squash` (share_P76 5.4): AUTH_SYS proves nothing, so the address is the proof
-    // and the share says who its clients are.
+    // The protocols it is offered over (share_protocol bits): every one served unless `protocols` names fewer. Over
+    // NFS (share_P76 5.4, 6.3.7) to a client whose TLS certificate the runtime's --ca verified, as the user its name
+    // maps to; or, AUTH_SYS proving nothing, to an address `from` names as the `squash` user.
     uint8_t protocols{0xFF};
-    // `squash = <user>`: the user (an access key of the credentials) every NFS client of the share is, whatever uid
-    // it claims; the uid is shown back only as the owner of what it sees.
+    // `squash = <user>`: the user (an access key of the credentials) every NFS client from `from` without a
+    // certificate is, whatever uid it claims; the uid is shown back only as the owner of what it sees.
     std::string squash;
+    // `tls_user = <name>:<user>, ...`: the user an NFS client whose certificate has that name (its subject's CN) is,
+    // `*` for any name; a name no pair has is the user of that name.
+    std::vector<std::pair<std::string, std::string>> tls_user;
 };
+
+// The user an NFS client with the verified certificate name `cn` is on the share `r`.
+std::string tls_user_of(const share_rule& r, std::string_view cn);
 
 inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4;
 

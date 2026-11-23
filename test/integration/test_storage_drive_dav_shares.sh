@@ -32,10 +32,10 @@ trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 F="$SOCKETLEY_TMPD/shares"
 
-printf '[fotos]\nprotocols = webdav, nfs\n' > "$F"
+printf '[fotos]\nprotocols = webdav, sftp\n' > "$F"
 out=$("$BIN" create storage testshares -p $((SL_PORT_BASE + 1951)) --dir "$SOCKETLEY_TMPD/t" --anonymous --shares "$F" --test 2>&1)
 check "create --test refuses a share file that is wrong, naming the line" \
-    "$(echo "$out" | grep -c 'line 2: nfs is not served by this socketley yet')" 1
+    "$(echo "$out" | grep -c 'line 2: sftp is not served by this socketley yet')" 1
 
 cat > "$F" <<'SHARES'
 [team]

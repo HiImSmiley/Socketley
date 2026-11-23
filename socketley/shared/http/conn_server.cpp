@@ -800,6 +800,45 @@ void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
     arm_read(c);
 }
 
+bool conn_server::start_tls(const std::shared_ptr<server_conn>& c, const tls_context& ctx, std::string_view plain)
+{
+    if (c->dead || c->ssl || c->fd < 0 || c->wr_pending || c->pl_pending || c->in_held || c->unsent() != 0)
+        return false;
+    SSL* ssl = ctx.create_ssl_server();
+    if (!ssl)
+        return false;
+    size_t off = 0;
+    while (off < plain.size())
+    {
+        const ssize_t n = ::send(c->fd, plain.data() + off, plain.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+        {
+            tls_context::free_ssl(ssl);
+            // Half an answer on the wire leaves the client nothing to read the rest by.
+            if (off != 0)
+                close_conn(c);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    runtime_instance::stat_add(m_rt.m_stat_bytes_out, plain.size());
+    c->ssl = ssl;
+    c->handshaken = false;
+    if (m_ktls && !tls_context::allow_kernel_tls(ssl, c->fd))
+        m_ktls = false;
+    // A client that sent its ClientHello behind its request: those bytes are the handshake's.
+    if (!c->in.empty())
+    {
+        const std::string rest(c->in.view());
+        c->in.clear();
+        if (!tls_in(c, rest.data(), rest.size()))
+            close_conn(c);
+    }
+    return true;
+}
+
 bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, size_t n)
 {
     if (tls_context::bio_write_in(c->ssl, p, static_cast<int>(n)) < 0)

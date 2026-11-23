@@ -150,7 +150,7 @@ TEST_CASE("the example share file is one the runtime takes")
     CHECK(s.shares[5].guest);
 }
 
-TEST_CASE("protocols names smb and webdav, both without it, and refuses what this socketley does not serve")
+TEST_CASE("protocols names smb, nfs and webdav, all without it, and refuses what this socketley does not serve")
 {
     share_set s;
     std::string why;
@@ -161,8 +161,10 @@ TEST_CASE("protocols names smb and webdav, both without it, and refuses what thi
     CHECK((s.shares[0].protocols & share_webdav));
     CHECK(s.shares[1].protocols == share_smb);
     CHECK(s.shares[2].protocols == (share_smb | share_webdav));
-    CHECK(refusal("[a]\nprotocols = smb, nfs\n") == "line 2: nfs is not served by this socketley yet; protocols names smb and webdav");
-    CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb and webdav, not gopher");
+    REQUIRE(parse_shares("[ddd]\nprotocols = nfs, smb\n", s, why));
+    CHECK(s.shares[0].protocols == (socketley::storage::share_nfs | share_smb));
+    CHECK(refusal("[a]\nprotocols = smb, sftp\n") == "line 2: sftp is not served by this socketley yet; protocols names smb, nfs and webdav");
+    CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb, nfs and webdav, not gopher");
 }
 
 TEST_CASE("group:<name> grants the members of an IAM group, and nobody else")

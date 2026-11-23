@@ -19,7 +19,9 @@ namespace socketley::storage::nfs
 class listener : public http::conn_hooks, public io_handler
 {
 public:
-    listener(event_loop& loop, runtime_instance& rt, fs::backing& store, nfs_config cfg, size_t max_conns);
+    // `tls` (the runtime's --tls context, which outlives the listener; null for none) is what RPC-over-TLS speaks.
+    listener(event_loop& loop, runtime_instance& rt, fs::backing& store, nfs_config cfg, size_t max_conns,
+             const tls_context* tls);
     ~listener() override;
 
     // The port on `host` (every address of both families with none); false with `why` when it cannot be had.
@@ -55,6 +57,7 @@ private:
     fs::backing&      m_store;
     nfs_config        m_cfg;
     state_table       m_state;
+    const tls_context* m_tls;
     std::function<void()> m_on_accept;
     http::conn_server m_server;
 };

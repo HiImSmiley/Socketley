@@ -82,7 +82,7 @@ bool block_is_private(const ip_block& b)
 // not.
 constexpr std::string_view not_yet[] = {
     "bind_user", "mesh_login", "encrypt", "recycle", "worm", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
-    "audit", "av", "tls_user", "lock_home", "ftp_ports", "keytab"};
+    "audit", "av", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
 
@@ -281,6 +281,25 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     return fail("from names addresses on the internet, which SMB is not served to; name this machine "
                                 "or private networks");
         }
+        else if (key == "tls_user")
+        {
+            cur->tls_user.clear();
+            size_t pos = 0;
+            while (pos <= value.size())
+            {
+                const size_t comma = value.find(',', pos);
+                const std::string_view one = trim(value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos));
+                const size_t colon = one.find(':');
+                if (colon == std::string_view::npos || colon == 0 || colon + 1 == one.size() ||
+                    one.find_first_of(" \t") != std::string_view::npos)
+                    return fail("tls_user is a list of name:user pairs, a certificate's name and the user it is, such "
+                                "as node1.lab:k8s-volumes or *:backup");
+                cur->tls_user.emplace_back(std::string(one.substr(0, colon)), std::string(one.substr(colon + 1)));
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
         else if (key == "squash")
         {
             if (value.empty() || value.size() > 128 || value.find_first_of(" \t,") != std::string_view::npos)
@@ -292,15 +311,27 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     }
     if (!ended())
         return false;
-    // A share that names nfs is one an NFS client can reach: it says from where, and as whom.
+    // squash names who AUTH_SYS clients are, and only from the addresses `from` names: without them it would be
+    // anyone's.
     for (const share_rule& r : out.shares)
-        if (r.protocols != 0xFF && (r.protocols & share_nfs) && (r.from.empty() || r.squash.empty()))
+        if (!r.squash.empty() && r.from.empty())
         {
-            why = "the share " + r.name + " names nfs in protocols, which needs from = <addresses> and squash = <user>: "
-                  "NFS's AUTH_SYS proves nothing, so the address is the proof and squash who its clients are";
+            why = "the share " + r.name + " has squash without from: NFS's AUTH_SYS proves nothing, so squash needs "
+                  "from = <addresses> to say whose it is (a client with a certificate needs neither)";
             return false;
         }
     return true;
+}
+
+std::string tls_user_of(const share_rule& r, std::string_view cn)
+{
+    for (const auto& [name, user] : r.tls_user)
+        if (name == cn)
+            return user;
+    for (const auto& [name, user] : r.tls_user)
+        if (name == "*")
+            return user;
+    return std::string(cn);
 }
 
 bool address_is_private(const sockaddr* sa)

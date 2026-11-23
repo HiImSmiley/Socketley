@@ -104,6 +104,14 @@ public:
     size_t queued() const { return m_queue.size() + (m_running ? 1 : 0); }
     // Told when a record is answered and none runs, so a listener that stopped reading reads again.
     void set_idle(std::function<void()> fn) { m_idle = std::move(fn); }
+    // RPC-over-TLS (RFC 9289): `upgrade` answers the probe (a NULL call under AUTH_TLS) with STARTTLS and turns the
+    // connection to TLS, false where it cannot (the probe is then answered as any NULL, which says no TLS);
+    // `principal` the verified client certificate's name once the handshake is done, empty for none.
+    void set_tls(std::function<bool(uint32_t xid)> upgrade, std::function<std::string()> principal)
+    {
+        m_upgrade = std::move(upgrade);
+        m_principal_of = std::move(principal);
+    }
 
 private:
     struct fh
@@ -230,6 +238,10 @@ private:
     std::deque<std::string> m_queue;
     bool m_running{false};
     std::function<void()> m_idle;
+    std::function<bool(uint32_t)> m_upgrade;
+    std::function<std::string()> m_principal_of;
+    // The client certificate's name, asked once the connection speaks TLS.
+    std::string m_principal;
     std::vector<fs::share> m_shares;
     int64_t m_shares_at{0};
     // The minor version of the COMPOUND running, which the attributes offered follow.

@@ -284,6 +284,11 @@ public:
     }
     // A connection whose answer waited takes up its requests again.
     void resume(const std::shared_ptr<server_conn>& c);
+    // The connection, plaintext until now, speaks TLS with `ctx` from here on (RPC-over-TLS's STARTTLS, RFC 9289):
+    // `plain`, the last plaintext answer, written to the socket first and whole, and what the client sent after its
+    // request taken as the handshake's. False, nothing changed, while an answer is still to go out, `in` is held, or the
+    // socket would not take `plain` at once (a part taken ends the connection).
+    bool start_tls(const std::shared_ptr<server_conn>& c, const tls_context& ctx, std::string_view plain);
     // `in` stays where it is, byte for byte, until release_in(): a runtime that writes a request to disk straight from
     // it holds it, and the bytes a pipelining client sends meanwhile wait beside it.
     static void hold_in(server_conn& c) { c.in_held = true; }

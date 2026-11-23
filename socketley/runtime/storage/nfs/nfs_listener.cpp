@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include "../../../shared/crypto/tls_context.h"
 #include "../../../shared/net/oncrpc.h"
 #include "../../../shared/util/wall_clock.h"
 
@@ -32,10 +33,15 @@ std::string peer_text(const sockaddr_storage& ss)
 
 }   // namespace
 
-listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, nfs_config cfg, size_t max_conns)
-    : m_loop(loop), m_rt(rt), m_store(store), m_cfg(std::move(cfg)), m_server(loop, this, rt, *this, max_conns)
+listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, nfs_config cfg, size_t max_conns,
+                   const tls_context* tls)
+    : m_loop(loop), m_rt(rt), m_store(store), m_cfg(std::move(cfg)), m_tls(tls),
+      m_server(loop, this, rt, *this, max_conns)
 {
     m_state.boot = static_cast<uint32_t>(socketley::wall::now_sec());
+    // A READ's MiB is sealed by the kernel once the connection speaks TLS.
+    if (m_tls)
+        m_server.use_kernel_tls(64u << 10);
 }
 
 listener::~listener() = default;
@@ -88,6 +94,17 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         if (!static_cast<conn*>(cc.get())->serving)
             m_server.flush(cc);
     });
+    if (m_tls)
+        c->nfs->set_tls([this, weak](uint32_t xid)
+        {
+            auto cc = weak.lock();
+            return cc && !cc->dead && m_server.start_tls(cc, *m_tls, oncrpc::frame(oncrpc::tls_probe_reply(xid)));
+        },
+        [weak]() -> std::string
+        {
+            auto cc = weak.lock();
+            return cc && cc->ssl && cc->handshaken ? tls_context::peer_principal(cc->ssl) : std::string();
+        });
     c->nfs->set_idle([this, weak]()
     {
         auto cc = weak.lock();

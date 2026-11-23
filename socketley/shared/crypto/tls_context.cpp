@@ -776,6 +776,20 @@ int acme_alpn_select(SSL* ssl, const unsigned char** out, unsigned char* outlen,
         *outlen = sizeof acme_tls_alpn - 1;
         return SSL_TLSEXT_ERR_OK;
     }
+    // RPC-over-TLS (RFC 9289 4.1) negotiates "sunrpc", which no HTTP or DNS client lists, on any context that is asked.
+    for (unsigned int p = 0; p < inlen;)
+    {
+        const unsigned int n = in[p];
+        if (n == 0 || p + 1 + n > inlen)
+            break;
+        if (n == 6 && std::memcmp(in + p + 1, "sunrpc", 6) == 0)
+        {
+            *out = in + p + 1;
+            *outlen = 6;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        p += 1 + n;
+    }
     if (!arg)
         return SSL_TLSEXT_ERR_NOACK;
     // 1: HTTP/2; 2: DNS over TLS ("dot", RFC 7858 and the ALPN registry).
