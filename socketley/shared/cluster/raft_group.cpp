@@ -111,6 +111,42 @@ proposal raft_group::propose(std::string data)
     return p;
 }
 
+proposal raft_group::propose_add(node_id id)
+{
+    if (!m_node || m_stopped)
+        return {propose_status::not_leader, 0, 0, no_node};
+    proposal p = m_node->propose_add(id);
+    pump();
+    return p;
+}
+
+proposal raft_group::propose_add_learner(node_id id)
+{
+    if (!m_node || m_stopped)
+        return {propose_status::not_leader, 0, 0, no_node};
+    proposal p = m_node->propose_add_learner(id);
+    pump();
+    return p;
+}
+
+proposal raft_group::propose_remove(node_id id)
+{
+    if (!m_node || m_stopped)
+        return {propose_status::not_leader, 0, 0, no_node};
+    proposal p = m_node->propose_remove(id);
+    pump();
+    return p;
+}
+
+bool raft_group::transfer_leadership(node_id to)
+{
+    if (!m_node || m_stopped)
+        return false;
+    const bool ok = m_node->transfer_leadership(to);
+    pump();
+    return ok;
+}
+
 void raft_group::pump()
 {
     // One ready at a time, as the WAL takes one: what comes while one is written waits for its end.

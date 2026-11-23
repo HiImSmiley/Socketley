@@ -46,6 +46,11 @@ public:
     void tick();
     void step(const message& m);
     proposal propose(std::string data);
+    // One single-server change of the membership, and a leadership handed on, each pumped as a proposal is.
+    proposal propose_add(node_id id);
+    proposal propose_add_learner(node_id id);
+    proposal propose_remove(node_id id);
+    bool transfer_leadership(node_id to);
     node& core() { return *m_node; }
     const node& core() const { return *m_node; }
     bool is_open() const { return static_cast<bool>(m_node); }
