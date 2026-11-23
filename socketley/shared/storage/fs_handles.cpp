@@ -496,10 +496,11 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         return fs_err::sharing;
     got = {};
     std::string held;
-    // A lease of another file of no state is still a lease; a directory has none, as no directory leasing is offered.
-    if (!ask.lease.key.empty() && !ask.directory)
+    // A lease of another file of no state is still a lease. A directory's is a lease alone (no oplock), of reads and
+    // handles: what is written in it is its files'.
+    if (!ask.lease.key.empty() && (!ask.directory || !ask.lease.level_only))
     {
-        const uint32_t no_h = m_grant_handles ? 0 : cache_handle;
+        const uint32_t no_h = (m_grant_handles ? 0 : cache_handle) | (ask.directory ? cache_write : 0);
         uint32_t g = grantable(ask.lease.want & ~no_h);
         if (others)
             g = grantable(g & ~cache_write);
@@ -590,6 +591,26 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
         }
         if (l.state != 0)
             break_to(l, 0, now_ms, out);
+    }
+    return out;
+}
+
+std::vector<lease_break> handle_table::child_changed(std::string_view folder, int64_t now_ms)
+{
+    std::vector<lease_break> out;
+    const auto ls = m_leases.find(std::string(folder));
+    if (ls == m_leases.end())
+        return out;
+    for (lease& l : ls->second)
+    {
+        if (l.level_only || !(l.state & cache_read))
+            continue;
+        if (l.breaking)
+        {
+            l.breaking_to &= cache_handle;
+            continue;
+        }
+        break_to(l, l.state & cache_handle, now_ms, out);
     }
     return out;
 }

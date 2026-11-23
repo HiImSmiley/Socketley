@@ -142,6 +142,10 @@ public:
     // another protocol): every other lease and a level II oplock, its own too, is broken to none, nothing waiting
     // for an acknowledgment.
     std::vector<lease_break> written(std::string_view key, std::string_view mine, int64_t now_ms);
+    // A name under the folder `folder` (its key, ending in '/' or the bucket's root) made, removed, renamed or
+    // written: every directory lease of it that caches reads is broken to what it holds of handles (MS-SMB2 3.3.4.7,
+    // directory leasing).
+    std::vector<lease_break> child_changed(std::string_view folder, int64_t now_ms);
     // The breaks no client acknowledged within break_wait_ms, taken as given; the keys they were of.
     std::vector<std::string> expire(int64_t now_ms);
     // A folder `prefix` (its key with the slash) is to be renamed: fs_err::access while any file under it is open,

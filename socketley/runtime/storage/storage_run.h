@@ -1035,9 +1035,11 @@ public:
     uint64_t stage(const change_note& n) override;
     void touched(const change_note& n) override
     {
-        // A drive's own commit ends no client's lease: its writer's breaks went with each WRITE.
+        // A drive's own commit ends no client's lease: its writer's breaks went with each WRITE. Its folder's
+        // directory leases see any change of a name in it, a drive's too.
         if (!n.who.drive)
             fs_touched(n.bucket, n.key);
+        fs_folder_touched(n.bucket, n.key);
         fs_changed(n);
     }
     void staged(uint64_t ticket, std::function<void()> then) override;
@@ -1146,6 +1148,7 @@ public:
     // A change to an object of a bucket (an S3 or WebDAV write or removal, a drive's rename or removal) that ends the
     // caches of the drive's clients; a drive's own commit of a key is none.
     void fs_touched(const std::string& bucket, const std::string& key);
+    void fs_folder_touched(const std::string& bucket, const std::string& key);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.

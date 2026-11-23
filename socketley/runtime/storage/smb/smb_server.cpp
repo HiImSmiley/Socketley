@@ -1508,7 +1508,7 @@ void connection::do_negotiate(std::string_view msg, reply r)
     a.dialect       = d;
     a.security_mode = m_security_mode;
     a.server_guid   = m_cfg.guid;
-    a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0);
+    a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0) | (d >= dialect_300 ? cap_directory_leasing : 0);
     a.system_time   = m_now();
     a.security_blob = offered_mechs();
     if (d >= dialect_300 && m_cfg.encrypt && (d == dialect_311 || (q.capabilities & cap_encryption)))
