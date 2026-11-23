@@ -10,7 +10,7 @@
 #   * retrieveVectors not giving a hit's vector back
 #   * a vector of the wrong length taken
 #   * /similar answering the document asked about among its hits, or not taking offset and filter
-#   * the vectors or the graph lost when the runtime starts again
+#   * the vectors or the graph lost when the runtime starts again, from the journal or from a segment's .v file
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -52,5 +52,14 @@ same "/similar of a document that is not" "$(api "$P" POST /indexes/v/similar --
 "$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; wait_health "$P"
 same "the vectors are kept over a restart" "$(s '{"q":"","vector":[1,0,0],"hybrid":{"embedder":"e","semanticRatio":1},"limit":2}' | hit_ids)" "1,2"
 
+# Left alone for 30 s the index writes its RAM segment out, the graph to seg-N.v; a restart then reads it from there.
+for _ in $(seq 1 90); do
+    [ -n "$(find "$T/s" -name 'seg-*.v' 2>/dev/null)" ] && break
+    sleep 1
+done
+same "an index left alone writes its graph to a file" "$([ -n "$(find "$T/s" -name 'seg-*.v')" ] && echo yes)" "yes"
+"$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; wait_health "$P"
+same "and a restart reads it back from there" "$(s '{"q":"","vector":[1,0,0],"hybrid":{"embedder":"e","semanticRatio":1},"limit":2}' | hit_ids)" "1,2"
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 16 ] || exit 1

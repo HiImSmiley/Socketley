@@ -1037,6 +1037,14 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
                 uint64_t n = 0;
                 if (const jvalue* d = value_at(*spec, "dims"); d && is_uint(*d, n))
                     r.dims = static_cast<uint32_t>(n);
+                // index_options.type as Elasticsearch names it: int8 (its default) and int4 walk over int8 codes,
+                // bbq over sign bits, plain hnsw over the f32.
+                const jvalue* io = value_at(*spec, "index_options");
+                const jvalue* it = io && io->k == jvalue::kind::object ? value_at(*io, "type") : nullptr;
+                if (it && it->k == jvalue::kind::string)
+                    r.quant = it->s == "hnsw" || it->s == "flat" ? vec_quant::none
+                              : it->s.rfind("bbq", 0) == 0     ? vec_quant::binary
+                                                               : vec_quant::int8;
                 t.roles.embedders.push_back(std::move(r));
             }
             else if (kind == "geo_point" && t.roles.geo_field.empty())
@@ -1062,6 +1070,8 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
             embedder_role r;
             r.name = name;
             r.dims = c.dimensions;
+            r.quant = c.quant;
+            r.half = c.half;
             if (c.computes())
             {
                 r.fingerprint = c.fingerprint();

@@ -7,6 +7,7 @@
 #include "decompound.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <unordered_set>
 #include <charconv>
 #include <cmath>
@@ -1012,7 +1013,10 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                             v.push_back(std::strtof(x.s.c_str(), nullptr));
                     // Dimensions not stated are the first vector's.
                     if (!g && !v.empty() && (!e.dims || v.size() == e.dims))
+                    {
                         g = std::make_shared<hnsw>(v.size(), vec_metric::cosine);
+                        g->set_form(e.quant, e.half);
+                    }
                     if (g && v.size() == g->dim())
                         g->add(d.o, v);
                 };
@@ -1023,7 +1027,10 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                     take(*mine);
             }
             if (g && g->size())
+            {
+                g->quantize();
                 seg->vectors.push_back({e.name, std::move(g)});
+            }
         }
     return seg;
 }
@@ -1296,13 +1303,23 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
             if (const hnsw* src = parts[p]->vectors_of(name))
             {
                 if (!g)
+                {
                     g = std::make_shared<hnsw>(src->dim(), src->metric());
+                    g->set_form(src->quant(), src->half());
+                }
                 for (size_t n = 0; n < src->size(); ++n)
                     if (!deleted[p].contains(src->id_at(n)))
-                        g->add(src->id_at(n), src->vector_at(n));
+                    {
+                        const vec_view x = src->vector_at(n);
+                        if (x.size() == src->dim())
+                            g->add(src->id_at(n), x);
+                    }
             }
         if (g && g->size())
+        {
+            g->quantize();
             seg->vectors.push_back({name, std::move(g)});
+        }
     }
     return seg;
 }
@@ -1448,7 +1465,7 @@ void segment::write_vectors(std::string& out) const
     bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
 }
 
-bool segment::read_vectors(std::string_view in, segment& out)
+bool segment::read_vectors(std::string_view in, segment& out, std::shared_ptr<const seg_file> file)
 {
     if (in.size() < 12 || in.substr(0, 8) != "SKLVEC01")
         return false;
@@ -1465,7 +1482,8 @@ bool segment::read_vectors(std::string_view in, segment& out)
         std::string name = std::string(r.s());
         const std::string_view bytes = r.s();
         auto g = std::make_shared<hnsw>();
-        if (!r.ok || !g->read(bytes))
+        // Each graph's pages cached under a kind of its own within the file.
+        if (!r.ok || !g->read(bytes, file, static_cast<uint64_t>(bytes.data() - in.data()), static_cast<uint32_t>(1 + i)))
             return false;
         out.vectors.push_back({std::move(name), std::move(g)});
     }
@@ -2233,6 +2251,23 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
     std::sort(seg->lazy_facets.begin(), seg->lazy_facets.end());
     seg->file = std::move(file);
     return seg;
+}
+
+bool segment::open_vectors(const std::string& path, std::string& why)
+{
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+        return errno == ENOENT || (why = path + " cannot be read: " + std::strerror(errno), false);
+    auto file = seg_file::open(path, why);
+    if (!file)
+        return false;
+    std::string bytes;
+    segment got;
+    if (::fstat(file->fd, &st) != 0 || !read_at(file->fd, 0, static_cast<size_t>(st.st_size), bytes) ||
+        !read_vectors(bytes, got, file))
+        return why = path + " is damaged", false;
+    vectors = std::move(got.vectors);
+    return true;
 }
 
 bool segment::page_out(const std::string& path, std::string& why)

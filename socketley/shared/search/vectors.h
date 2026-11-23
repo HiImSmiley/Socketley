@@ -17,6 +17,15 @@ enum class vec_metric : uint8_t
     l2,
 };
 
+// What a graph walks over in memory: the f32 vectors, their int8 codes or their sign bits (the f32 then read from the
+// file through the block cache, for the nearest the walk found).
+enum class vec_quant : uint8_t
+{
+    none,
+    int8,
+    binary,
+};
+
 float dot(std::span<const float> a, std::span<const float> b);
 float l2_squared(std::span<const float> a, std::span<const float> b);
 void normalize(std::span<float> v);
@@ -37,6 +46,14 @@ struct int8_codes
     float decode(size_t vec, size_t d) const;
     // The dot product of a query (f32) with stored vector `vec`, from its codes.
     float dot_with(std::span<const float> q, size_t vec) const;
+    // A query made ready once for many dot products: q·x = base + sum(scaled[k] * code[k]).
+    struct prepared
+    {
+        std::vector<float> scaled;
+        float base{0};
+    };
+    prepared prepare(std::span<const float> q) const;
+    float dot_with(const prepared& p, size_t vec) const;
 };
 
 // Sign bits, a word per 64 dimensions; their Hamming distance a first estimate.

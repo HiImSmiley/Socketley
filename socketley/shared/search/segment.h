@@ -89,10 +89,13 @@ struct embedder_role
     // A document field the vectors stand in (an Elasticsearch dense_vector), `_vectors.<name>` where empty; such a
     // field is no words nor facets.
     std::string field;
+    // What the graph walks over in memory, and f16 instead of f32 in the file.
+    vec_quant quant{vec_quant::int8};
+    bool half{false};
     bool operator==(const embedder_role& o) const
     {
         return name == o.name && dims == o.dims && fingerprint == o.fingerprint && searchable == o.searchable &&
-               field == o.field;
+               field == o.field && quant == o.quant && half == o.half;
     }
 };
 
@@ -138,7 +141,11 @@ struct segment
         return nullptr;
     }
     void write_vectors(std::string& out) const;
-    static bool read_vectors(std::string_view in, segment& out);
+    // `file`, where given, is the file `in` was read from whole: a graph that walks over codes then reads its f32
+    // vectors from there.
+    static bool read_vectors(std::string_view in, segment& out, std::shared_ptr<const seg_file> file = {});
+    // The graphs of `path` (the segment's `.v` file), paged from it; true with none where there is no such file.
+    bool open_vectors(const std::string& path, std::string& why);
     std::vector<ordinal> ordinals;
     std::vector<std::string> keys;    // primary key text
     std::vector<std::string> docs;    // compact JSON, where the segment holds them in memory

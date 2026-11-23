@@ -964,6 +964,7 @@ search_unit "test_search_text"
 search_unit "test_search_engine"
 search_unit "test_search_analysis"
 search_unit "test_search_structures"
+search_unit "test_search_vectors"
 
 -- ─── Test: flag value parsers ───
 --

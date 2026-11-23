@@ -146,6 +146,27 @@ float int8_codes::dot_with(std::span<const float> q, size_t vec) const
     return s;
 }
 
+int8_codes::prepared int8_codes::prepare(std::span<const float> q) const
+{
+    prepared p;
+    p.scaled.assign(dim, 0.0f);
+    for (size_t k = 0; k < dim && k < q.size(); ++k)
+    {
+        p.scaled[k] = q[k] * step[k];
+        p.base += q[k] * (lo[k] + 127.0f * step[k]);
+    }
+    return p;
+}
+
+float int8_codes::dot_with(const prepared& p, size_t vec) const
+{
+    const int8_t* c = codes.data() + vec * dim;
+    float s = 0;
+    for (size_t k = 0; k < dim; ++k)
+        s += p.scaled[k] * static_cast<float>(c[k]);
+    return p.base + s;
+}
+
 std::vector<uint64_t> binary_code(std::span<const float> v)
 {
     std::vector<uint64_t> out((v.size() + 63) / 64, 0);

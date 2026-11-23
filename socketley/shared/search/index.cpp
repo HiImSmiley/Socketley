@@ -611,15 +611,16 @@ std::string seg_name(uint64_t id)
     return "seg-" + std::to_string(id);
 }
 
-// A segment's vectors written beside it, where it has any; true where there are none.
-bool write_vectors_file(const std::string& dir, uint64_t id, const segment& seg, bool sync, std::string& why)
+// A segment's vectors written beside it, where it has any, and read from there from now on; true where there are none.
+bool write_vectors_file(const std::string& dir, uint64_t id, segment& seg, bool sync, std::string& why)
 {
     if (seg.vectors.empty() || dir.empty())
         return true;
     std::string bytes;
     seg.write_vectors(bytes);
-    return replace_file(dir + "/" + seg_name(id) + ".v", bytes, sync ? durability::data_and_dir : durability::none,
-                        &why);
+    const std::string path = dir + "/" + seg_name(id) + ".v";
+    return replace_file(path, bytes, sync ? durability::data_and_dir : durability::none, &why) &&
+           seg.open_vectors(path, why);
 }
 
 std::string lower_ascii(std::string s)
@@ -787,7 +788,8 @@ bool index::load(std::string& why)
         // Its postings and field lengths stay in the file, read in pages through the block cache (8.3.4).
         std::string docs_why, open_why;
         auto seg = segment::open_file(m_opts.dir + "/" + seg_name(id), open_why);
-        if (!seg || (!seg->doc_index.empty() && !attach_docs(*seg, id, docs_why)))
+        if (!seg || (!seg->doc_index.empty() && !attach_docs(*seg, id, docs_why)) ||
+            !seg->open_vectors(m_opts.dir + "/" + seg_name(id) + ".v", open_why))
         {
             why = "segment " + std::to_string(id) + " of " + m_opts.dir + " is damaged";
             return false;

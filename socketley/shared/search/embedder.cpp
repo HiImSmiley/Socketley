@@ -1273,7 +1273,8 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
         return false;
     }
     // The fields each source takes, as Meilisearch lists them.
-    std::vector<std::string_view> allowed{"source", "dimensions", "distribution", "binaryQuantized"};
+    std::vector<std::string_view> allowed{"source", "dimensions", "distribution", "binaryQuantized",
+                                          "x-socketley-quantization", "x-socketley-diskFormat"};
     if (out.computes())
         for (const std::string_view f : {"documentTemplate", "documentTemplateMaxBytes", "apiKey", "url"})
             allowed.push_back(f);
@@ -1334,6 +1335,26 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
     {
         why = at + ".binaryQuantized`: expected a boolean";
         return false;
+    }
+    else if (b && b->k == jvalue::kind::boolean && b->b)
+        out.quant = vec_quant::binary;
+    if (const jvalue* q = value_at(v, "x-socketley-quantization"); q && q->k != jvalue::kind::null)
+    {
+        if (q->k != jvalue::kind::string || (q->s != "int8" && q->s != "binary" && q->s != "none"))
+        {
+            why = at + ".x-socketley-quantization`: expected one of `int8`, `binary`, `none`";
+            return false;
+        }
+        out.quant = q->s == "binary" ? vec_quant::binary : q->s == "none" ? vec_quant::none : vec_quant::int8;
+    }
+    if (const jvalue* f = value_at(v, "x-socketley-diskFormat"); f && f->k != jvalue::kind::null)
+    {
+        if (f->k != jvalue::kind::string || (f->s != "f32" && f->s != "f16"))
+        {
+            why = at + ".x-socketley-diskFormat`: expected `f32` or `f16`";
+            return false;
+        }
+        out.half = f->s == "f16";
     }
     if (const jvalue* d = value_at(v, "distribution"); d && d->k != jvalue::kind::null)
     {

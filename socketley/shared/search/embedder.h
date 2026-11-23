@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "vectors.h"
+
 #include "../json/json_doc.h"
 
 namespace socketley::search
@@ -69,6 +71,10 @@ struct embedder_config
     jvalue request, response;   // rest
     std::vector<std::pair<std::string, std::string>> headers;
     std::shared_ptr<const doc_template> tmpl;
+    // What a segment's graph walks over (`binaryQuantized`, or `x-socketley-quantization`: int8, binary, none), and
+    // f16 in the file (`x-socketley-diskFormat`: f16).
+    vec_quant quant{vec_quant::int8};
+    bool half{false};
 
     bool computes() const { return source != embed_source::user_provided; }
     // What decides the vectors (source, model, template and its bound, dimensions asked for, a rest request's and
