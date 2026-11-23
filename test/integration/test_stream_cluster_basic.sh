@@ -176,6 +176,7 @@ c.close()
 check("every acknowledged record is readable from the nodes left", got == {b"r%d" % i for i in range(3000)}, len(got))
 PY
 )
+echo "  (after the loss: $("$BIN" "$alive" nodes 2>&1 | tr '\n' ';'))"
 for _ in $(seq 1 100); do [ "$(grep -c 'controller term [0-9]*: this node leads it' "$SOCKETLEY_DLOG")" -ge 2 ] && break; sleep 0.1; done
 [ "$(grep -c 'controller term [0-9]*: this node leads it' "$SOCKETLEY_DLOG")" -ge 2 ] && ok || bad "another node leads the controller" "$(grep -i 'controller term' "$SOCKETLEY_DLOG" | tail -3)"
 
