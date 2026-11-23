@@ -304,8 +304,8 @@ struct part_got
 struct fetch_session
 {
     int32_t id{0};
-    // The epoch the next incremental fetch must carry.
-    int32_t epoch{1};
+    // The epoch the next incremental fetch must carry, once the full answer that opened the session advanced it to 1.
+    int32_t epoch{0};
     int64_t last_used_ms{0};
     struct entry
     {
