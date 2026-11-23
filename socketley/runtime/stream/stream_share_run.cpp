@@ -26,6 +26,10 @@ constexpr const char* share_topic_name = "__share_group_state";
 constexpr int16_t invalid_record_state = 121;
 constexpr int16_t share_session_not_found = 122;
 constexpr int16_t invalid_share_session_epoch = 123;
+constexpr int16_t share_session_limit_reached = 133;
+// Share sessions a shard keeps, as fetch sessions (Kafka's share.max.share.sessions is per broker): each is a client's
+// to open with any member id, so a bound.
+constexpr size_t max_share_sessions = 1000;
 // group.share.session.timeout.ms and group.share.heartbeat.interval.ms as Kafka has them.
 constexpr int64_t share_member_timeout_ms = 45000;
 constexpr int32_t share_heartbeat_ms = 5000;
@@ -344,11 +348,30 @@ bool stream_run::share_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t 
     if (const socketley::stream::group* other = m_groups.find(group); other && !group_coordinator::memberless(*other))
         return refuse(err::inconsistent_group_protocol, "Group " + group + " is a consumer group.");
     const int64_t now = wall::now_ms();
-    auto& g = m_share_groups[group];
+    // A group is made by a member joining (epoch 0); asked of by anything else, one there is none of is no group.
+    auto git = m_share_groups.find(group);
+    if (git == m_share_groups.end())
+    {
+        if (q.member_epoch != 0)
+            return refuse(q.member_epoch == -1 ? err::none : err::unknown_member_id,
+                          q.member_epoch == -1 ? "" : "Member " + id + " is not a member of group " + group + ".");
+        git = m_share_groups.emplace(group, share_group{}).first;
+    }
+    auto& g = git->second;
     bool changed = false;
     if (q.member_epoch == -1)
     {
         g.members.erase(id);
+        if (g.members.empty())
+        {
+            // The last member gone: the group, its layout and epoch, with it (its share-partitions' state stays).
+            m_share_groups.erase(git);
+            resp.member_id = keep.emplace_back(id);
+            resp.member_id_null = false;
+            resp.member_epoch = -1;
+            respond(c, 76, v, corr, resp);
+            return true;
+        }
         reassign_share(group, g);
         resp.member_id = keep.emplace_back(id);
         resp.member_id_null = false;
@@ -363,6 +386,13 @@ bool stream_run::share_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t 
             return refuse(err::invalid_request, "SubscribedTopicNames must be set in first request.");
         if (it == g.members.end())
         {
+            // As many members as a consumer group takes (group.max.size).
+            if (g.members.size() >= group_max_size())
+            {
+                if (g.members.empty())
+                    m_share_groups.erase(git);
+                return refuse(err::group_max_size_reached, "The group has reached its maximum size.");
+            }
             it = g.members.emplace(id, share_member{}).first;
             changed = true;
         }
@@ -542,7 +572,15 @@ bool stream_run::share_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t
     const auto skey = std::make_pair(group, member);
     auto sit = m_share_sessions.find(skey);
     if (q->share_session_epoch == 0)
+    {
+        if (sit == m_share_sessions.end() && m_share_sessions.size() >= max_share_sessions)
+        {
+            resp->error_code = share_session_limit_reached;
+            respond(c, 78, v, corr, *resp);
+            return true;
+        }
         sit = m_share_sessions.insert_or_assign(skey, share_session{}).first;
+    }
     else if (sit == m_share_sessions.end())
     {
         resp->error_code = share_session_not_found;
@@ -1066,9 +1104,11 @@ void stream_run::share_tick(int64_t now_ms)
     {
         const size_t before = g.members.size();
         std::erase_if(g.members, [&](const auto& kv) { return now_ms - kv.second.last_heard_ms > share_member_timeout_ms; });
-        if (g.members.size() != before)
+        if (g.members.size() != before && !g.members.empty())
             reassign_share(group, g);
     }
+    // A group whose last member went is let go (its share-partitions' state stays in __share_group_state).
+    std::erase_if(m_share_groups, [](const auto& kv) { return kv.second.members.empty(); });
     // Sessions idle long are closed; their records were let go by the locks meanwhile.
     std::erase_if(m_share_sessions, [&](const auto& kv) { return now_ms - kv.second.last_ms > share_session_idle_ms; });
     // Locks that ran out: the records available again, or archived and copied to the dead letters.
