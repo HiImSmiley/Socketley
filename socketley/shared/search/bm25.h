@@ -29,7 +29,7 @@ struct bm25_stats
 
 struct bm25_term
 {
-    postings_cursor* cursor{nullptr};
+    bm25_cursor* cursor{nullptr};
     uint64_t df{0};       // documents holding it, over the whole index
     double weight{1.0};   // a boost
 };

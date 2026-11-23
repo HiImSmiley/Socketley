@@ -83,7 +83,7 @@ std::vector<std::pair<uint32_t, double>> bm25_top(std::vector<bm25_term>& terms,
 {
     struct live
     {
-        postings_cursor* c;
+        bm25_cursor* c;
         double idf;
         double weight;
         double ub;   // over the whole list

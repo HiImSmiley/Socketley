@@ -85,6 +85,9 @@ struct scored_docs
 {
     bitmap docs;
     std::unordered_map<ordinal, double> score;
+    // How many documents matched where `docs` holds only the best of them (a search asked for its top alone); 0 when
+    // `docs` holds them all.
+    uint64_t matched{0};
 };
 
 // The view's statistics BM25 reads, per field: documents holding it and their words; the documents of the whole
@@ -102,6 +105,10 @@ void query_fields(const query_node& q, std::vector<std::string>& out);
 // The documents of `v` (live ones) `q` matches, scored; with `scores` false the words nodes find their documents and
 // score none (a count, a page of no hits), which the boolean nodes over them then take as constants.
 scored_docs run_query(const view& v, const query_node& q, const field_stats& stats, bool scores = true);
+// The same, where the caller wants only the `top` best-scored: a query of words in one field may then be answered by
+// block-max WAND over each segment, `docs` holding no more than `top` of them and `matched` how many there are; any
+// other query is answered whole.  The scores are the same either way.
+scored_docs run_query_top(const view& v, const query_node& q, const field_stats& stats, size_t top);
 
 // A word's index words within `fuzziness` edits (a transposition one) whose first `prefix_length` code points are the
 // word's, at most `max` of them, the nearest first, each weighted by how near it is.

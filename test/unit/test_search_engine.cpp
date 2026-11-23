@@ -1221,3 +1221,105 @@ TEST_CASE("facets counted a candidate at a time from a field's column equal the 
         CHECK(got_tag == by_tag);
     }
 }
+
+TEST_CASE("a top-k search by block-max WAND gives the best documents a whole search gives, with their scores and "
+          "how many matched, and a word in two fields is searched whole")
+{
+    std::mt19937 rng(11);
+    const std::vector<std::string> vocab = {"alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota",
+                                            "kappa", "lam", "mu", "nu", "xi", "omi", "pi"};
+    auto text = [&](size_t n) {
+        std::string t;
+        for (size_t i = 0; i < n; ++i)
+            t += (i ? " " : "") + vocab[rng() % (i % 4 == 0 ? 4 : vocab.size())];
+        return t;
+    };
+    char tmpl[] = "/tmp/skl-search-top-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    size_t topped = 0;
+    for (const bool disk : {false, true})
+        for (const bool two_fields : {false, true})
+        {
+            std::string why;
+            search_index::options o;
+            if (disk)
+            {
+                o.dir = std::string(tmpl) + (two_fields ? "/two" : "/one");
+                o.sync = false;
+                o.max_segments = 3;
+            }
+            auto ix = search_index::create(o, std::string("id"), why);
+            REQUIRE(ix);
+            int id = 0;
+            for (int batch = 0; batch < 6; ++batch)
+            {
+                std::vector<std::string> docs;
+                for (int i = 0; i < 400; ++i, ++id)
+                    docs.push_back("{\"id\":\"" + std::to_string(id) + "\",\"a\":\"" + text(1 + rng() % 40) + "\"" +
+                                   (two_fields ? ",\"b\":\"" + text(1 + rng() % 5) + "\"" : std::string()) + "}");
+                add(*ix, docs);
+                if (auto m = ix->plan_merge())
+                {
+                    REQUIRE(m->ok);
+                    ix->publish_merge(*m);
+                }
+                ix->collect();
+            }
+            if (disk)
+            {
+                ix.reset();
+                ix = search_index::open(o, why);
+                REQUIRE_MESSAGE(ix, why);
+            }
+            const auto vw = ix->current();
+            const field_stats stats = collect_field_stats(*vw, {"a"});
+            for (int round = 0; round < 200; ++round)
+            {
+                query_node qn;
+                qn.k = query_node::kind::words;
+                qn.fields = {{"a", round % 2 ? 1.0 : 2.0}};
+                qn.boost = round % 5 == 1 ? 1.5 : 1.0;
+                const size_t nt = 1 + rng() % 4;
+                for (size_t t = 0; t < nt; ++t)
+                {
+                    query_node::term term;
+                    term.words.push_back({vocab[rng() % vocab.size()], round % 3 ? 1.0 : 0.7});
+                    qn.terms.push_back(std::move(term));
+                }
+                const size_t k = 1 + rng() % 20;
+                CAPTURE(disk);
+                CAPTURE(two_fields);
+                CAPTURE(round);
+                const scored_docs whole = run_query(*vw, qn, stats);
+                std::vector<std::pair<double, ordinal>> want;
+                for (const auto& [d, s] : whole.score)
+                    want.push_back({s, d});
+                std::sort(want.begin(), want.end(),
+                          [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                const scored_docs got = run_query_top(*vw, qn, stats, k);
+                if (two_fields)
+                {
+                    // "a" and "b" share their words, so no segment holds one in "a" alone: the whole answer.
+                    CHECK(got.matched == 0);
+                    CHECK(got.docs.size() == whole.docs.size());
+                    continue;
+                }
+                ++topped;
+                REQUIRE(got.matched == whole.docs.size());
+                REQUIRE(got.docs.size() == std::min(k, want.size()));
+                // The same best k; a tie at the k-th place may be broken by another document of the same score.
+                for (size_t i = 0; i < got.docs.size(); ++i)
+                {
+                    const auto it = got.score.find(want[i].second);
+                    if (it == got.score.end())
+                    {
+                        CHECK(want[i].first == doctest::Approx(want[got.docs.size() - 1].first).epsilon(1e-12));
+                        continue;
+                    }
+                    CHECK(it->second == doctest::Approx(want[i].first).epsilon(1e-12));
+                }
+            }
+        }
+    CHECK(topped == 400);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}

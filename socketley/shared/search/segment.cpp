@@ -1076,6 +1076,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                 seg->vectors.push_back({e.name, std::move(g)});
             }
         }
+    seg->make_term_stats();
     return seg;
 }
 
@@ -1365,7 +1366,86 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
             seg->vectors.push_back({name, std::move(g)});
         }
     }
+    seg->make_term_stats();
     return seg;
+}
+
+void segment::make_term_stats()
+{
+    std::vector<uint32_t> bmax, fdf, fdf_at;
+    fdf_at.reserve(words.size() + 1);
+    std::vector<std::pair<uint16_t, uint32_t>> per_field;
+    for (size_t w = 0; w + 1 < word_post.size(); ++w)
+    {
+        fdf_at.push_back(static_cast<uint32_t>(fdf.size()));
+        per_field.clear();
+        const size_t from = word_post[w], to = word_post[w + 1];
+        for (size_t b = from; b < to; b += stat_block)
+        {
+            uint32_t most = 0;
+            for (size_t e = b; e < to && e < b + stat_block; ++e)
+            {
+                const uint32_t p0 = post_pos.at(e), p1 = post_pos.at(e + 1);
+                most = std::max(most, p1 - p0);
+                // The entry's fields, each once: positions are ascending, so a field's run together.
+                int last = -1;
+                for (uint32_t p = p0; p < p1; ++p)
+                {
+                    const int fid = static_cast<int>(pos_fid(positions.at(p)));
+                    if (fid == last)
+                        continue;
+                    last = fid;
+                    const auto it = std::find_if(per_field.begin(), per_field.end(),
+                                                 [&](const auto& x) { return x.first == fid; });
+                    if (it == per_field.end())
+                        per_field.push_back({static_cast<uint16_t>(fid), 1});
+                    else
+                        ++it->second;
+                }
+            }
+            bmax.push_back(most);
+        }
+        std::sort(per_field.begin(), per_field.end());
+        for (const auto& [fid, n] : per_field)
+        {
+            fdf.push_back(fid);
+            fdf.push_back(n);
+        }
+    }
+    fdf_at.push_back(static_cast<uint32_t>(fdf.size()));
+    post_bmax.mem = std::move(bmax);
+    word_fdf.mem = std::move(fdf);
+    word_fdf_at.mem = std::move(fdf_at);
+    index_term_stats();
+}
+
+bool segment::index_term_stats()
+{
+    bmax_at.clear();
+    if (word_fdf_at.size() != words.size() + 1 || word_post.size() != words.size() + 1)
+    {
+        post_bmax = u32_array{};
+        word_fdf = u32_array{};
+        word_fdf_at = u32_array{};
+        return false;
+    }
+    bmax_at.reserve(words.size() + 1);
+    uint32_t n = 0;
+    for (size_t w = 0; w < words.size(); ++w)
+    {
+        bmax_at.push_back(n);
+        n += static_cast<uint32_t>((word_post[w + 1] - word_post[w] + stat_block - 1) / stat_block);
+    }
+    bmax_at.push_back(n);
+    if (post_bmax.size() != n || word_fdf_at.at(words.size()) != word_fdf.size())
+    {
+        bmax_at.clear();
+        post_bmax = u32_array{};
+        word_fdf = u32_array{};
+        word_fdf_at = u32_array{};
+        return false;
+    }
+    return true;
 }
 
 // ---- the file form ----
@@ -1697,6 +1777,8 @@ namespace
 
 // The paged parts of a v3 segment, in their order.
 constexpr const char* paged_names[5] = {"post_doc", "post_pos", "positions", "doc_fields", "field_words"};
+// The top-k statistics, parts a segment written before them lacks.
+constexpr const char* stat_names[3] = {"post_bmax", "word_fdf", "word_fdf_at"};
 
 }   // namespace
 
@@ -1733,6 +1815,18 @@ void segment::write(std::string& out) const
         u32_array::write_pages(values, pages, index);
         add(paged_names[i], pages, values.size());
         add(std::string(paged_names[i]) + ".idx", index, values.size());
+    }
+    if (has_term_stats())
+    {
+        const u32_array* stats[3] = {&post_bmax, &word_fdf, &word_fdf_at};
+        for (int i = 0; i < 3; ++i)
+        {
+            const std::vector<uint32_t> values = stats[i]->all();
+            std::string pages, index;
+            u32_array::write_pages(values, pages, index);
+            add(stat_names[i], pages, values.size());
+            add(std::string(stat_names[i]) + ".idx", index, values.size());
+        }
     }
     std::vector<uint16_t> fids;
     for (const auto& [id, f] : facets)
@@ -2012,6 +2106,21 @@ bool segment::read(std::string_view in, segment& out)
             if (!x || !arrays[i]->load(bytes_of(*p), counts[i], bytes_of(*x)))
                 return false;
         }
+        {
+            u32_array* stats[3] = {&out.post_bmax, &out.word_fdf, &out.word_fdf_at};
+            bool all = true;
+            for (int i = 0; i < 3 && all; ++i)
+            {
+                const toc_entry* p = find_part(toc, stat_names[i]);
+                const toc_entry* x = find_part(toc, std::string(stat_names[i]) + ".idx");
+                all = p && x && stats[i]->load(bytes_of(*p), p->count, bytes_of(*x));
+            }
+            if (all)
+                out.index_term_stats();
+            else
+                for (u32_array* a : stats)
+                    *a = u32_array{};
+        }
         for (const auto& e : toc)
         {
             bool ok = true;
@@ -2271,6 +2380,24 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
     }
     if (!seg->check_arrays())
         return why = path + ": its postings do not agree with its words", nullptr;
+    {
+        // The top-k statistics, paged as the postings are; a file without them, or with ones that do not fit, is
+        // searched without them.
+        u32_array* stats[3] = {&seg->post_bmax, &seg->word_fdf, &seg->word_fdf_at};
+        bool all = true;
+        for (int i = 0; i < 3 && all; ++i)
+        {
+            std::string index;
+            const toc_entry* p = find_part(toc, stat_names[i]);
+            const toc_entry* x = p ? part(std::string(stat_names[i]) + ".idx", index) : nullptr;
+            all = x && stats[i]->page_from(file, static_cast<uint32_t>(6 + i), p->at, p->count, index);
+        }
+        if (all)
+            seg->index_term_stats();
+        else
+            for (u32_array* a : stats)
+                *a = u32_array{};
+    }
     for (const toc_entry& e : toc)
     {
         uint32_t kind = 0;
@@ -2326,6 +2453,10 @@ bool segment::page_out(const std::string& path, std::string& why)
     positions = std::move(opened->positions);
     doc_fields = std::move(opened->doc_fields);
     field_words = std::move(opened->field_words);
+    post_bmax = std::move(opened->post_bmax);
+    word_fdf = std::move(opened->word_fdf);
+    word_fdf_at = std::move(opened->word_fdf_at);
+    bmax_at = std::move(opened->bmax_at);
     lazy = std::move(opened->lazy);
     lazy_facets = std::move(opened->lazy_facets);
     gs = gram_set{};
@@ -2437,7 +2568,8 @@ std::shared_ptr<const segment> segment::materialized() const
     }
     // Its own prefix summaries: the cache is per segment and holds no paged bytes.
     copy->prefixes = std::make_shared<prefix_cache>();
-    for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions, &copy->doc_fields, &copy->field_words})
+    for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions, &copy->doc_fields, &copy->field_words,
+                         &copy->post_bmax, &copy->word_fdf, &copy->word_fdf_at})
         a->unpage();
     copy->file.reset();
     return copy;

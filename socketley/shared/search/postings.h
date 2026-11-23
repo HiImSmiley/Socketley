@@ -27,7 +27,22 @@ private:
     bool m_any{false};
 };
 
-class postings_cursor
+// What a top-k search (bm25_top) walks: a term's documents ascending, each one's frequency, and bounds of it per block
+// and over the whole list.
+class bm25_cursor
+{
+public:
+    static constexpr uint32_t end = UINT32_MAX;
+    virtual ~bm25_cursor() = default;
+    virtual uint32_t doc() const = 0;
+    virtual uint32_t next() = 0;
+    virtual uint32_t advance(uint32_t target) = 0;
+    virtual uint32_t freq() const = 0;
+    virtual uint32_t block_max() const = 0;
+    virtual uint32_t max_freq() const = 0;
+};
+
+class postings_cursor : public bm25_cursor
 {
 public:
     static constexpr uint32_t end = UINT32_MAX;
@@ -35,16 +50,16 @@ public:
     bool open(std::string_view bytes);
     uint32_t size() const { return m_count; }
     // The current document, `end` past the last; next() and advance() return the one they reach.
-    uint32_t doc() const { return m_doc; }
-    uint32_t next();
+    uint32_t doc() const override { return m_doc; }
+    uint32_t next() override;
     // The first document at or after `target`, the skip table jumping whole blocks.
-    uint32_t advance(uint32_t target);
-    uint32_t freq() const;
+    uint32_t advance(uint32_t target) override;
+    uint32_t freq() const override;
     // The current document's positions.
     std::vector<uint32_t> positions() const;
     // The largest frequency of the block the current document is in, and of the whole list.
-    uint32_t block_max() const;
-    uint32_t max_freq() const;
+    uint32_t block_max() const override;
+    uint32_t max_freq() const override;
 
 private:
     bool load(uint32_t b);

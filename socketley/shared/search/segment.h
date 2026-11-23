@@ -191,6 +191,19 @@ struct segment
         const uint32_t* pos_end(size_t k) const { return pos.data() + (bounds[k + 1] - base()); }
     };
     posting posting_of(size_t word) const;
+    // What a top-k search (block-max WAND) reads ahead of the postings: per word, for each block of 128 entries the
+    // most positions one of them has; and per word its documents per field as (fid, documents) pairs, in fid order.
+    // A segment written before them has none, and a search scores every document of it instead.
+    static constexpr size_t stat_block = 128;
+    u32_array post_bmax;     // per word, a value per block
+    u32_array word_fdf;      // fid, documents, fid, documents, ...
+    u32_array word_fdf_at;   // per word its first value in word_fdf; one more at the end
+    std::vector<uint32_t> bmax_at;   // resident: per word its first block in post_bmax; one more at the end
+    bool has_term_stats() const { return !bmax_at.empty() && word_fdf_at.size() == words.size() + 1; }
+    // The three made from the postings in memory, as a segment is built or merged.
+    void make_term_stats();
+    // bmax_at from word_post; false (and every one let go) where the stats do not fit the words.
+    bool index_term_stats();
     // Local document `l`'s (fid << 16 | count) pairs.
     u32_view fields_of(size_t l) const;
     // The file the paged parts are read from; null for a segment held in memory.

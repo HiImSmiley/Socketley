@@ -938,6 +938,168 @@ void query_fields(const query_node& q, std::vector<std::string>& out)
             query_fields(k, out);
 }
 
+namespace
+{
+
+// A word's entries in one segment as bm25_top walks them, where the segment holds the word in one field alone: each
+// entry's frequency its count of positions, the block bounds from the segment's post_bmax.
+class segment_cursor final : public bm25_cursor
+{
+public:
+    segment_cursor(const segment& s, size_t w)
+        : m_s(s), m_w(w), m_from(s.word_post[w]), m_n(s.word_post[w + 1] - s.word_post[w]),
+          m_docs(s.post_doc.range(m_from, m_from + m_n)), m_bounds(s.post_pos.range(m_from, m_from + m_n + 1)),
+          m_bmax(s.post_bmax.range(s.bmax_at[w], s.bmax_at[w + 1]))
+    {
+        for (const uint32_t b : m_bmax)
+            m_max = std::max(m_max, b);
+        m_ok = m_docs.size() == m_n && m_bounds.size() == m_n + 1 && m_bmax.size() == s.bmax_at[w + 1] - s.bmax_at[w];
+    }
+    bool ok() const { return m_ok; }
+    uint32_t doc() const override { return m_e < m_n ? m_docs[m_e] : end; }
+    uint32_t next() override
+    {
+        ++m_e;
+        return doc();
+    }
+    uint32_t advance(uint32_t target) override
+    {
+        if (m_e >= m_n || m_docs[m_e] >= target)
+            return doc();
+        m_e = static_cast<size_t>(std::lower_bound(m_docs.begin() + m_e, m_docs.end(), target) - m_docs.begin());
+        return doc();
+    }
+    uint32_t freq() const override { return m_bounds[m_e + 1] - m_bounds[m_e]; }
+    uint32_t block_max() const override { return m_bmax[m_e / segment::stat_block]; }
+    uint32_t max_freq() const override { return m_max; }
+    size_t size() const { return m_n; }
+    const u32_view& docs() const { return m_docs; }
+
+private:
+    const segment& m_s;
+    size_t m_w, m_from, m_n, m_e{0};
+    u32_view m_docs, m_bounds, m_bmax;
+    uint32_t m_max{0};
+    bool m_ok{false};
+};
+
+// The documents `fid` of segment `s` holds `w` in, where it holds the word in that field alone; SIZE_MAX where it
+// holds it in another field too, or keeps no statistics.
+size_t only_in(const segment& s, size_t w, uint16_t fid)
+{
+    if (!s.has_term_stats())
+        return SIZE_MAX;
+    const uint32_t a = s.word_fdf_at.at(w), b = s.word_fdf_at.at(w + 1);
+    if (b != a + 2 || s.word_fdf.at(a) != fid)
+        return SIZE_MAX;
+    return s.word_fdf.at(a + 1) == s.word_post[w + 1] - s.word_post[w] ? s.word_fdf.at(a + 1) : SIZE_MAX;
+}
+
+}   // namespace
+
+scored_docs run_query_top(const view& v, const query_node& q, const field_stats& stats, size_t top)
+{
+    // Words in one field, any of them enough, each its one word; every segment with its statistics and nothing
+    // deleted, each holding the words in that field alone -- else the whole answer, which scores the same.
+    bool simple = top > 0 && q.k == query_node::kind::words && q.fields.size() == 1 && q.need <= 1 && !q.terms.empty();
+    for (const auto& t : q.terms)
+        simple = simple && t.words.size() == 1 && t.words[0].second > 0;
+    const int fid = simple ? v.fields->find(q.fields[0].first) : -1;
+    simple = simple && fid >= 0;
+    for (size_t si = 0; simple && si < v.segs.size(); ++si)
+        simple = v.segs[si]->has_term_stats() && v.deleted[si]->empty();
+    struct where
+    {
+        size_t seg, word;
+    };
+    std::vector<std::vector<where>> found(q.terms.size());
+    std::vector<uint64_t> df(q.terms.size(), 0);
+    for (size_t j = 0; simple && j < q.terms.size(); ++j)
+        for (size_t si = 0; simple && si < v.segs.size(); ++si)
+        {
+            const segment& s = *v.segs[si];
+            const std::string& word = q.terms[j].words[0].first;
+            const size_t w = s.first_word_at_or_after(word);
+            if (w >= s.words.size() || s.words[w] != word)
+                continue;
+            const size_t n = only_in(s, w, static_cast<uint16_t>(fid));
+            simple = n != SIZE_MAX;
+            df[j] += n;
+            found[j].push_back({si, w});
+        }
+    if (!simple)
+        return run_query(v, q, stats);
+    const cache_budget budget(cache_budget::query());
+    bm25_stats bs;
+    bs.docs = std::max<uint64_t>(stats.docs, 1);
+    const std::string& field = q.fields[0].first;
+    if (const auto it = stats.fields.find(field); it != stats.fields.end() && it->second.first)
+        bs.avg_len = std::max(1.0, static_cast<double>(it->second.second) / static_cast<double>(it->second.first));
+    // Each segment's best `top`, then the best of them; and every document a word is in, counted once per segment.
+    std::vector<std::pair<uint32_t, double>> best;
+    uint64_t matched = 0;
+    for (size_t si = 0; si < v.segs.size(); ++si)
+    {
+        const segment& s = *v.segs[si];
+        std::vector<std::unique_ptr<segment_cursor>> cursors;
+        std::vector<bm25_term> terms;
+        for (size_t j = 0; j < q.terms.size(); ++j)
+            for (const where& at : found[j])
+                if (at.seg == si)
+                {
+                    cursors.push_back(std::make_unique<segment_cursor>(s, at.word));
+                    if (!cursors.back()->ok())
+                        return run_query(v, q, stats);
+                    terms.push_back({cursors.back().get(), df[j], q.fields[0].second * q.terms[j].words[0].second});
+                }
+        if (terms.empty())
+            continue;
+        {
+            // The union of the words' documents, each list ascending.
+            std::vector<size_t> at(cursors.size(), 0);
+            for (;;)
+            {
+                uint32_t m = UINT32_MAX;
+                for (size_t i = 0; i < cursors.size(); ++i)
+                    if (at[i] < cursors[i]->size())
+                        m = std::min(m, cursors[i]->docs()[at[i]]);
+                if (m == UINT32_MAX)
+                    break;
+                ++matched;
+                for (size_t i = 0; i < cursors.size(); ++i)
+                    if (at[i] < cursors[i]->size() && cursors[i]->docs()[at[i]] == m)
+                        ++at[i];
+            }
+        }
+        const auto lens = field_lengths(v.segs[si], static_cast<uint16_t>(fid));
+        const auto len_of = [&](uint32_t o) -> uint32_t {
+            const int64_t l = s.local(o);
+            if (l < 0)
+                return 1;
+            if (lens)
+                return std::max<uint32_t>(1, (*lens)[static_cast<size_t>(l)]);
+            return std::max(1u, field_len(s, static_cast<size_t>(l), static_cast<uint16_t>(fid)));
+        };
+        for (const auto& hit : bm25_top(terms, len_of, bs, top))
+            best.push_back(hit);
+    }
+    std::sort(best.begin(), best.end(),
+              [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    if (best.size() > top)
+        best.resize(top);
+    scored_docs out;
+    std::vector<ordinal> docs;
+    for (const auto& [o, sc] : best)
+    {
+        out.score.emplace(o, sc * q.boost);
+        docs.push_back(o);
+    }
+    std::sort(docs.begin(), docs.end());
+    out.docs = bitmap::from_sorted(docs);
+    out.matched = matched;
+    return out;
+}
+
 scored_docs run_query(const view& v, const query_node& q, const field_stats& stats, bool scores)
 {
     const cache_budget budget(cache_budget::query());

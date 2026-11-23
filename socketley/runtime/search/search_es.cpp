@@ -963,6 +963,25 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
     // No hit, no score bound, no aggregation and no scroll (a _count, a size of 0): the documents alone, scored by none.
     const bool scores = !(es_at(body, "size") && std::atol(text_of(*es_at(body, "size")).c_str()) == 0 &&
                           !es_at(body, "min_score") && !aggs && !out.keep_all);
+    // Where only the best by score are shown and nothing else reads every match, each view is asked for its
+    // from + size best alone (block-max WAND), and how many matched beside them.
+    size_t want_top = 0;
+    uint64_t beyond = 0;
+    {
+        const auto number = [&](const char* name, size_t fallback) -> std::optional<size_t> {
+            const std::string text = es_at(body, name) ? text_of(*es_at(body, name)) : params.count(name) ? params.at(name) : "";
+            if (text.empty())
+                return fallback;
+            if (text.find_first_not_of("0123456789") != std::string::npos || text.size() > 6)
+                return std::nullopt;
+            return static_cast<size_t>(std::atol(text.c_str()));
+        };
+        const auto from = number("from", 0), size = number("size", 10);
+        const bool by_score = sorts.size() == 1 && sorts[0].field == "_score" && sorts[0].desc;
+        if (from && size && *size > 0 && *from + *size <= 10000 && by_score && !aggs && !post && !out.keep_all &&
+            !es_at(body, "collapse") && !es_at(body, "search_after") && !es_at(body, "min_score") && !es_at(body, "rescore"))
+            want_top = *from + *size;
+    }
     for (const es_target& t : targets)
     {
         const std::vector<std::shared_ptr<const view>>& views = t.views;
@@ -992,7 +1011,10 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
         {
             const auto& v = views[vi];
             c.v = v.get();
-            scored_docs hits = run_query(*v, per_view[vi], stats, scores);
+            scored_docs hits = want_top && !t.tokens ? run_query_top(*v, per_view[vi], stats, want_top)
+                                                     : run_query(*v, per_view[vi], stats, scores);
+            if (hits.matched > hits.docs.size())
+                beyond += hits.matched - hits.docs.size();
             // An asker that is not the master key finds, counts and aggregates only what its `_acl` tokens open.
             const bitmap seen = t.tokens ? acl_visible(*v, *t.tokens) : v->live;
             if (t.tokens)
@@ -1142,7 +1164,7 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
             return true;
         });
     }
-    out.total = out.hits.size();
+    out.total = out.hits.size() + beyond;
     const size_t from = es_at(body, "from") ? static_cast<size_t>(std::atol(text_of(*es_at(body, "from")).c_str()))
                         : params.count("from") ? static_cast<size_t>(std::atol(params.at("from").c_str()))
                                                : 0;
