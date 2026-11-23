@@ -186,10 +186,10 @@ inline bool parse_when(std::string_view s, int64_t now_ms, int64_t& out)
     if (s.size() >= 10 && s[4] == '-' && s[7] == '-')
     {
         bool midnight = false;
-        // A date and a time without seconds, as people write it, read with them.
+        // A date and a time without seconds, as people write it, read with them, a zone after it or not.
         std::string full(s);
-        if (full.size() == 16 && full[10] == 'T')
-            full += ":00";
+        if (full.size() >= 16 && full[10] == 'T' && full[13] == ':' && (full.size() == 16 || full[16] != ':'))
+            full.insert(16, ":00");
         return parse_iso8601(full, out, midnight);
     }
     // Milliseconds since the epoch, as Kafka's tools take a timestamp.

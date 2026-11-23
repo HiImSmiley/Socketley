@@ -8,6 +8,7 @@
 #include "shared/util/settings.h"
 #include "shared/util/proc_stat.h"
 #include "shared/util/byte_codec.h"
+#include "shared/util/civil_time.h"
 #include "shared/net/ip_block.h"
 #include "shared/net/rate_bucket.h"
 #include "shared/runtime/stats_text.h"
@@ -569,4 +570,42 @@ TEST_CASE("service_keys: a --keys file's lines, name secret [admin], and the lin
     CHECK(k[0].secret == "0123456789#bcdef");
     CHECK(socketley::parse_service_keys("", 16, k, why));
     CHECK(k.empty());
+}
+
+TEST_CASE("parse_when: each form a person types for a time, and the refusals")
+{
+    using socketley::civil::parse_when;
+    using socketley::civil::days_from_civil;
+    // 2026-11-23T00:01:00Z
+    const int64_t now = days_from_civil(2026, 11, 23) * 86400000 + 60000;
+    const int64_t day = days_from_civil(2026, 11, 23) * 86400000;
+    int64_t t = 0;
+    REQUIRE(parse_when("2026-11-01", now, t));
+    CHECK(t == days_from_civil(2026, 11, 1) * 86400000);
+    REQUIRE(parse_when("2026-11-01T03:00", now, t));
+    CHECK(t == days_from_civil(2026, 11, 1) * 86400000 + 3 * 3600000);
+    REQUIRE(parse_when("2026-11-01T03:00Z", now, t));
+    CHECK(t == days_from_civil(2026, 11, 1) * 86400000 + 3 * 3600000);
+    REQUIRE(parse_when("2026-11-01T03:00+01:00", now, t));
+    CHECK(t == days_from_civil(2026, 11, 1) * 86400000 + 2 * 3600000);
+    REQUIRE(parse_when("2026-11-01T03:00:15-02:30", now, t));
+    CHECK(t == days_from_civil(2026, 11, 1) * 86400000 + 5 * 3600000 + 30 * 60000 + 15000);
+    REQUIRE(parse_when("2028-02-29T12:00Z", now, t));
+    CHECK(t == days_from_civil(2028, 2, 29) * 86400000 + 12 * 3600000);
+    // A time of today, or yesterday's when today's is still ahead.
+    REQUIRE(parse_when("00:00", now, t));
+    CHECK(t == day);
+    REQUIRE(parse_when("23:59", now, t));
+    CHECK(t == day - 60000);
+    REQUIRE(parse_when("00:00:30", now, t));
+    CHECK(t == day + 30000);
+    REQUIRE(parse_when("-1h", now, t));
+    CHECK(t == now - 3600000);
+    REQUIRE(parse_when("90s ago", now, t));
+    CHECK(t == now - 90000);
+    REQUIRE(parse_when("1795408982635", now, t));
+    CHECK(t == 1795408982635);
+    for (const char* bad : {"", "garbage", "2026-13-01", "2026-11-01T25:00", "24:00", "12:60", "-", "1 h ago",
+                            "2026-11-01T03:00+1", "2026-11-01T03:00Q"})
+        CHECK_MESSAGE(!parse_when(bad, now, t), bad);
 }
