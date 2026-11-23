@@ -60,7 +60,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   beside its 16 signatures; past them the answer is SERVFAIL with EDE 0, and a
   record of more than 50 iterations makes its zone insecure without being hashed.
 - **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
-  DoT connection is: an HTTP/2 session that asked nothing was held for ever.
+  DoT connection is: a connection to the resolver's DoH port that asked nothing,
+  or never finished its TLS handshake, was held for ever.
 - **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
   requests and byte-range locks had no limit. Now a session holds 16,384 opens and
   1,024 trees, a connection 64 sessions and 1,024 waiting requests, a LOCK 64 ranges

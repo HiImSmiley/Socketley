@@ -25,6 +25,7 @@
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/thread_buffer.h"
+#include "../../shared/util/wall_clock.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -534,10 +535,12 @@ bool doh_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 
 void doh_server::tick(int64_t now_sec)
 {
-    m_http.sweep(now_sec, idle_secs);
+    // On the wall clock a connection's last move is stamped by, not the runtime's steady one `now_sec` is of.
+    const int64_t wall_now = socketley::wall::now_sec_coarse();
+    m_http.sweep(wall_now, idle_secs);
     // The connections of DoH's clients are quiet for --idle-timeout, as DoT's; the entrance's pooled ones on loopback for
     // the listener's own time.
-    m_https.sweep(now_sec, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : idle_secs);
+    m_https.sweep(wall_now, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : idle_secs);
     // A certificate the entrance's ACME has still to write is looked for again, and the entrances connected meanwhile
     // are told once it is there; until then they answer DoH's connections themselves.
     if (m_tls_wanted && !m_tls && now_sec >= m_tls_retry)

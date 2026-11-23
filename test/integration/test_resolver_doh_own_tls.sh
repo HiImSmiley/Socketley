@@ -12,7 +12,8 @@
 #             without --domain, NODATA
 #   profile   `profile <device>` gives a link that serves a .mobileconfig once (plistlib reads it), 404 after;
 #             --dot names the device's DoT name; a token of the wrong shape is 404
-#   idle      an HTTP/2 session left quiet is closed after --idle-timeout, as a DoT connection is, not held for ever
+#   idle      an HTTP/2 session left quiet is closed after --idle-timeout, as a DoT connection is, not held for ever;
+#             so is a connection that never sends its TLS hello
 #
 # Everything is asked of the lab of lib_lab_dns.sh: nothing goes to the internet.
 set -uo pipefail
@@ -178,6 +179,17 @@ expect "the quiet session spoke HTTP/2" "$alpn" "h2"
 if [ "${took:-99}" -ge 2 ] 2>/dev/null && [ "$took" -le 8 ]; then
     ok "a quiet HTTP/2 session is closed after --idle-timeout 2s (${took} s)"; else
     bad "a quiet HTTP/2 session is closed after --idle-timeout 2s" "closed after ${took:-?} s (20 = never)"; fi
+
+# A connection that never says hello: the seconds until it is closed.
+took=$(python3 -c 'import socket,time
+s=socket.create_connection(("127.0.0.1",8446),5); s.settimeout(20); at=time.time()
+try:
+    while s.recv(4096): pass
+except (socket.timeout,OSError): pass
+print(int(time.time()-at))' 2>&1)
+if [ "${took:-99}" -ge 2 ] 2>/dev/null && [ "$took" -le 8 ]; then
+    ok "a connection that never says hello is closed after --idle-timeout 2s (${took} s)"; else
+    bad "a connection that never says hello is closed after --idle-timeout 2s" "closed after ${took:-?} s (20 = never)"; fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]
