@@ -290,7 +290,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   until a search needs them, so a mail index of 200,000 messages no longer holds its postings in memory.
   `--nodes file` (a storage cluster's form) makes search runtimes one cluster: every write task goes through a Raft
   log and runs on each node once a majority holds it, so a task that succeeded outlives the leader; followers answer
-  searches and send writes to the leader with 307.
+  searches and send writes to the leader with 307.  The log is compacted to snapshots (a node behind one copies the
+  indexes from the leader), nodes are added and removed by editing the nodes file (`join` on a new node), and API
+  keys are the leader's on every node.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with

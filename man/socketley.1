@@ -23753,8 +23753,22 @@ to send the key on), or 503 while no node leads. The
 .B \-\-schema
 lines are made by whichever node leads. API keys made through
 .B /keys
-stay on their node; give every node the same
+are the leader's, sent to every node through the log (a follower answers a
+.B /keys
+write 307 too); give every node the same
 .BR \-\-keys .
+.IP
+The log is compacted to a snapshot every
+.B SOCKETLEY_SEARCH_RAFT_COMPACT
+entries (10000); a node behind it, one joining among them, copies every index
+from the leader over
+.B /~replicate
+with the nodes' key, then runs the entries after the copy. Nodes are added and
+removed by the file: the leader makes the members what the file names, one
+node at a time. A node that joins a cluster that runs has the line
+.B join
+in its own file, and every node's file names it; a node taken out of the files
+leaves, the leader handing over first where it is the one leaving.
 Not served beside
 .B \-\-shards
 or
