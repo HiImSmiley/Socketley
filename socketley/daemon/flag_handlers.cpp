@@ -2930,6 +2930,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_nodes(pa.args[++i]);
             return 0;
+        // KIP-714: the metrics runtime clients' own metrics go to.
+        case fnv1a("--client-metrics"):
+            if (next.empty() || !socketley::valid_runtime_name(next))
+            {
+                flag_out() << "--client-metrics requires the name of a metrics runtime (with --receive)\n";
+                return 1;
+            }
+            sm->set_client_metrics(pa.args[++i]);
+            return 0;
         // NATS and JetStream on this port.
         case fnv1a("--nats"):
         {

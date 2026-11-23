@@ -306,6 +306,8 @@ public:
     }
 
     size_t left() const { return m_in.size() - m_off; }
+    // What is not read yet.
+    std::string_view rest() const { return m_in.substr(m_off); }
 
 private:
     std::string_view m_in;

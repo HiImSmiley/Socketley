@@ -48,6 +48,9 @@ public:
     // the pages of other sites that may call it from a browser (--origins).
     void set_web_port(uint16_t p) { m_web = p; }
     uint16_t get_web_port() const { return m_web; }
+    // KIP-714: the metrics runtime Kafka clients' own metrics go to; none, and no client is asked for any.
+    void set_client_metrics(std::string_view s) { m_client_metrics = std::string(s); }
+    std::string_view get_client_metrics() const { return m_client_metrics; }
     // NATS (P3): the core protocol and JetStream on this port, on shard 0; 0 for none.
     void set_nats_port(uint16_t p) { m_nats = p; }
     uint16_t get_nats_port() const { return m_nats; }
@@ -167,6 +170,7 @@ private:
     std::string m_tier_storage, m_tier_credentials;
     std::string m_replicate, m_replicate_key;
     uint16_t m_nats{0};
+    std::string m_client_metrics;
     uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};

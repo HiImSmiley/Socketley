@@ -1,4 +1,5 @@
 #include "metrics_run.h"
+#include "metrics_otlp.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
 
@@ -369,6 +370,55 @@ bool metrics_run::receive(std::string_view body, std::string& why)
     // Samples of a window long past are cut at the store's next look, which a sender of old ones should not wait for.
     m_store_due = std::min(m_store_due, wall::now_ms_coarse() + 1000);
     return true;
+}
+
+void metrics_run::otlp(uint64_t ticket, std::string_view payload)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    const auto done = [&](std::string_view answer) { mgr->requests().complete_deferred(ticket, request_status::ok, answer); };
+    if (!m_owner.get_receive())
+        return done("error: the metrics runtime takes OTLP only with --receive");
+    socketley::bytes::reader r(payload);
+    uint32_t n = 0;
+    if (!r.u32(n) || n > 64)
+        return done("error: the labels do not read");
+    otlp_labels extra;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        std::string k, v;
+        if (!r.bytes(k, 256) || !r.bytes(v, 1024))
+            return done("error: the labels do not read");
+        extra.emplace_back(std::move(k), std::move(v));
+    }
+    uint64_t appended = 0, refused = 0;
+    label_set ls;
+    std::string why;
+    const bool ok = decode_otlp_metrics(r.rest(), extra,
+                                        [&](const std::string& name, const otlp_labels& labels, int64_t ts, double v) {
+                                            ls.clear();
+                                            ls.push_back({"__name__", name});
+                                            for (const auto& [k, val] : labels)
+                                                if (!val.empty() && k != "__name__")
+                                                    ls.push_back({k, val});
+                                            std::sort(ls.begin(), ls.end(),
+                                                      [](const label& a, const label& b) { return a.name < b.name; });
+                                            ls.erase(std::unique(ls.begin(), ls.end(),
+                                                                 [](const label& a, const label& b) { return a.name == b.name; }),
+                                                     ls.end());
+                                            const uint32_t id = m_store.get_or_create(ls);
+                                            if (id == no_series)
+                                            {
+                                                ++refused;
+                                                return;
+                                            }
+                                            (m_store.append(id, ts ? ts : wall::now_ms(), v) ? appended : refused) += 1;
+                                        },
+                                        why);
+    m_c.received += appended;
+    m_c.received_refused += refused;
+    done(ok ? "ok" : "error: " + why);
 }
 
 std::string metrics_run::alert_json(const alert_event& e) const

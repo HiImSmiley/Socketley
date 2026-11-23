@@ -138,6 +138,7 @@ constexpr config_key config_keys[] = {
     { "replicas",           "--replicas",           key_kind::scalar  },
     { "principal_rules",    "--principal-rules",    key_kind::text    },
     { "nats",               "--nats",               key_kind::scalar  },
+    { "client_metrics",     "--client-metrics",     key_kind::text    },
     { "mpu_expire",         "--mpu-expire",         key_kind::scalar  },
     { "scrub",              "--scrub",              key_kind::scalar  },
     { "compress",           "--compress",           key_kind::scalar  },

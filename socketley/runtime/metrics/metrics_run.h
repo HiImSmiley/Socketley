@@ -75,6 +75,8 @@ public:
     // The daemon's `metrics` command: `text|json`, a newline, the API path, a newline and its form; answered under
     // `ticket` as the HTTP status, a newline and the body.
     void call(uint64_t ticket, std::string_view payload);
+    // Another runtime's OTLP metrics (a stream's Kafka clients, KIP-714), taken under --receive.
+    void otlp(uint64_t ticket, std::string_view payload);
 
     // One API request answered, as JSON in Prometheus's envelope or, for the CLI, as lines to read.
     void api(std::string_view path, const api_params& p, api_reply& out, bool text);

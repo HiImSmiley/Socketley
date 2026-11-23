@@ -188,6 +188,9 @@ struct kconn : socketley::http::server_conn
     std::deque<piece> pieces;
     int sock_flags{-1};
     std::string client_id;
+    // ApiVersions v3's client software (KIP-511), and its KIP-714 instance id once one is given.
+    std::string software_name, software_version;
+    socketley::kafka::uuid telemetry_id{};
     // The address it reached this shard at, which the metadata names when --domain does not.
     std::string local_host;
     // Accepted on this shard's own broker port rather than the bootstrap port.
@@ -922,6 +925,19 @@ private:
                             const socketley::kafka::InitProducerIdRequest& q);
     // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
     void txn_verb(uint64_t ticket, std::string_view payload);
+    // ─── client telemetry (P3, KIP-714) ───
+    bool get_telemetry_subscriptions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool push_telemetry(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool list_config_resources(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // The subscriptions a client matches: their metric prefixes, the shortest interval, and an id for the set.
+    struct telemetry_plan
+    {
+        std::vector<std::string> metrics;
+        int32_t interval_ms{300000};
+        int32_t id{0};
+    };
+    telemetry_plan telemetry_for(const kconn& c) const;
+    uint64_t m_telemetry_pushes{0}, m_telemetry_bytes{0};
     // ─── NATS (P3) ───
     std::unique_ptr<nats_front> m_nats;
     // ─── mirrors (P3) ───

@@ -477,6 +477,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_replicate(cfg.stream_replicate);
     if (asked("nats", cfg.stream_nats != 0))
         sm.set_nats_port(cfg.stream_nats);
+    if (asked("client_metrics", !cfg.stream_client_metrics.empty()))
+        sm.set_client_metrics(cfg.stream_client_metrics);
     if (asked("replicate_key", !cfg.stream_replicate_key.empty()))
         sm.set_replicate_key(cfg.stream_replicate_key);
     if (asked("no_cluster", cfg.no_cluster))

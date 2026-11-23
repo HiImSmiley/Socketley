@@ -95,7 +95,7 @@ constexpr std::string_view reserved_keys[] = {
     "prefixes", "key_expiry", "device_approval", "interface", "mtu", "tags", "hub",
     // The stream's.
     "users", "acl", "dir", "keep", "fsync", "fsync_interval", "max_bytes", "max_packet", "web", "routes", "anonymous", "keys", "idp", "idp_audience", "origins", "group_delay", "dns",
-    "tier_cache", "nats",
+    "tier_cache", "nats", "client_metrics",
 };
 
 bool is_reserved(std::string_view key)

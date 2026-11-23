@@ -1,4 +1,5 @@
 #include "metrics_instance.h"
+#include "metrics_otlp.h"
 
 #include "metrics_query.h"
 #include "metrics_run.h"
@@ -154,6 +155,12 @@ std::string metrics_instance::stats_lines() const
 
 bool metrics_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    // OTLP from another runtime (a stream's clients, KIP-714).
+    if (m_run && payload.starts_with(socketley::metrics::otlp_marker))
+    {
+        m_run->otlp(ticket, payload.substr(socketley::metrics::otlp_marker.size()));
+        return true;
+    }
     // Only what the daemon's `metrics` command sends; any other runtime's request is no call this runtime takes.
     if (!m_run || !payload.starts_with(socketley::metrics::call_marker))
         return false;

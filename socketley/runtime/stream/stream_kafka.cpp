@@ -85,6 +85,9 @@ constexpr api_range served[] = {
     {44, 0, 1},   // IncrementalAlterConfigs
     {65, 0, 0},   // DescribeTransactions
     {66, 0, 2},   // ListTransactions
+    {71, 0, 0},   // GetTelemetrySubscriptions (KIP-714)
+    {72, 0, 0},   // PushTelemetry
+    {74, 0, 1},   // ListConfigResources (ListClientMetricsResources)
     {76, 1, 1},   // ShareGroupHeartbeat (KIP-932)
     {77, 1, 1},   // ShareGroupDescribe
     {78, 1, 2},   // ShareFetch
@@ -313,6 +316,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 27: return write_txn_markers(c, v, corr, r);
         case 28: return txn_offset_commit(c, v, corr, r);
         case 65: return describe_transactions(c, v, corr, r);
+        case 71: return get_telemetry_subscriptions(c, v, corr, r);
+        case 72: return push_telemetry(c, v, corr, r);
+        case 74: return list_config_resources(c, v, corr, r);
         case 76: return share_group_heartbeat(c, v, corr, r);
         case 77: return share_group_describe(c, v, corr, r);
         case 78: return share_fetch(c, v, corr, r);
@@ -732,6 +738,11 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
     k::ApiVersionsResponse resp;
     if (!q.decode(r, v))
         resp.error_code = err::invalid_request;
+    else if (v >= 3)
+    {
+        c->software_name = std::string(q.client_software_name.substr(0, 128));
+        c->software_version = std::string(q.client_software_version.substr(0, 128));
+    }
     for (const auto& s : served)
         resp.api_keys.push_back({s.key, s.min, s.max});
     // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these): the metadata
@@ -3648,6 +3659,37 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 cr.documentation_null = true;
             }
         }
+        else if (res.resource_type == 16)
+        {
+            // A client metrics subscription, as set.
+            if (!administers(*c, acl_op::describe_configs, acl_resource::cluster, "kafka-cluster"))
+            {
+                rr.error_code = err::cluster_authorization_failed;
+                continue;
+            }
+            const std::string base = "client_metrics." + std::string(res.resource_name) + ".";
+            if (!m_topics.broker().contains(base + "metrics"))
+            {
+                rr.error_code = err::invalid_request;
+                rr.error_message = keep.emplace_back("no client metrics subscription named " + std::string(res.resource_name));
+                rr.error_message_null = false;
+                continue;
+            }
+            for (const char* key : {"metrics", "interval.ms", "match"})
+            {
+                if (!wanted(key))
+                    continue;
+                const auto it = m_topics.broker().find(base + key);
+                auto& cr = rr.configs.emplace_back();
+                cr.name = key;
+                const std::string val = it == m_topics.broker().end() ? (std::string(key) == "interval.ms" ? "300000" : "")
+                                        : it->second == "-" ? std::string() : it->second;
+                cr.value = keep.emplace_back(val);
+                cr.config_source = it == m_topics.broker().end() ? 5 : 9;   // DEFAULT_CONFIG, CLIENT_METRICS_CONFIG
+                cr.config_type = std::string(key) == "interval.ms" ? 3 : 7;
+                cr.documentation_null = true;
+            }
+        }
         else if (res.resource_type == 32)
         {
             // A group's settings, as set or as the broker has them.
@@ -3862,6 +3904,68 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         results.push_back(res);
     };
+    // A client metrics subscription (resource type CLIENT_METRICS, KIP-714): metrics (prefixes, or * for all),
+    // interval.ms, match (client_id=…, client_software_name=… regexes).
+    const auto client_metrics_apply = [&](std::string_view name, bool validate_only,
+                                          const std::vector<std::tuple<std::string, std::string, int8_t>>& ops) {
+        one res{16, name, err::none, {}};
+        std::string why;
+        if (!administers(*c, acl_op::alter_configs, acl_resource::cluster, "kafka-cluster"))
+            res.error = err::cluster_authorization_failed;
+        else if (name.empty() || name.find_first_of(" .=") != std::string_view::npos)
+            why = "a subscription's name is a word without spaces, dots or '='";
+        else
+            for (const auto& [key, value, op] : ops)
+            {
+                if (op == 1)
+                    continue;
+                if (op != 0)
+                    why = "APPEND and SUBTRACT are not taken here; SET the whole list";
+                else if (key == "interval.ms")
+                {
+                    int64_t n = 0;
+                    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+                    if (ec != std::errc() || ptr != value.data() + value.size() || n < 100 || n > 3600000)
+                        why = "interval.ms is 100 to 3600000";
+                }
+                else if (key == "match")
+                {
+                    for (size_t at = 0; at < value.size() && why.empty();)
+                    {
+                        const size_t comma = std::min(value.find(',', at), value.size());
+                        const std::string_view m = std::string_view(value).substr(at, comma - at);
+                        const size_t eq = m.find('=');
+                        const std::string_view sel = m.substr(0, eq);
+                        if (eq == std::string_view::npos ||
+                            (sel != "client_id" && sel != "client_software_name" && sel != "client_software_version" &&
+                             sel != "client_instance_id" && sel != "client_source_address"))
+                            why = "match is a comma list of client_id=, client_software_name=, client_software_version=, "
+                                  "client_instance_id= or client_source_address= regexes";
+                        at = comma + 1;
+                    }
+                }
+                else if (key != "metrics")
+                    why = "no client metrics setting named " + key;
+                if (!why.empty())
+                    break;
+            }
+        if (res.error == err::none && !why.empty())
+        {
+            res.error = err::invalid_config;
+            res.message = keep.emplace_back(why);
+        }
+        else if (res.error == err::none && !validate_only)
+        {
+            for (const auto& [key, value, op] : ops)
+                m_topics.set_broker("client_metrics." + std::string(name) + "." + key, op == 0 ? value : std::string());
+            // A subscription with no setting left is gone; one made with none gets an empty metrics list.
+            if (!m_topics.broker().contains("client_metrics." + std::string(name) + ".metrics") &&
+                std::any_of(ops.begin(), ops.end(), [](const auto& o) { return std::get<2>(o) == 0; }))
+                m_topics.set_broker("client_metrics." + std::string(name) + ".metrics", "-");
+            changed = true;
+        }
+        results.push_back(res);
+    };
     const auto check = [](const std::string& key, const std::string& value, std::string& why) {
         const config_key* ck = find_config_key(key);
         if (!ck)
@@ -3886,13 +3990,16 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
                                      cf.config_operation);
                 broker_apply(res.resource_name, q.validate_only, ops);
             }
-            else if (res.resource_type == 32)
+            else if (res.resource_type == 32 || res.resource_type == 16)
             {
                 std::vector<std::tuple<std::string, std::string, int8_t>> ops;
                 for (const auto& cf : res.configs)
                     ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),
                                      cf.config_operation);
-                group_apply(res.resource_name, q.validate_only, ops);
+                if (res.resource_type == 32)
+                    group_apply(res.resource_name, q.validate_only, ops);
+                else
+                    client_metrics_apply(res.resource_name, q.validate_only, ops);
             }
             else
             apply(res.resource_type, res.resource_name, q.validate_only,
