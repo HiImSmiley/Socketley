@@ -97,7 +97,18 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     bool cur_bucket = false;
     const auto ended = [&]() -> bool
     {
-        if (!cur || cur_bucket || valid_bucket_name(cur->bucket))
+        if (!cur)
+            return true;
+        // squash names who AUTH_SYS clients are, and only from the addresses `from` names: without them it would be
+        // anyone's.
+        if (!cur->squash.empty() && cur->from.empty())
+        {
+            why = "line " + std::to_string(cur_line) + ": the share " + cur->name +
+                  " has squash without from: NFS's AUTH_SYS proves nothing, so squash needs from = <addresses> to say "
+                  "whose it is (a client with a certificate needs neither)";
+            return false;
+        }
+        if (cur_bucket || valid_bucket_name(cur->bucket))
             return true;
         why = "line " + std::to_string(cur_line) + ": the share " + cur->name +
               " names no bucket, and its name is none (3 to 63 of a-z, 0-9, . and -): give it bucket = ...";
@@ -311,18 +322,7 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         else
             return fail(key + " is no share setting");
     }
-    if (!ended())
-        return false;
-    // squash names who AUTH_SYS clients are, and only from the addresses `from` names: without them it would be
-    // anyone's.
-    for (const share_rule& r : out.shares)
-        if (!r.squash.empty() && r.from.empty())
-        {
-            why = "the share " + r.name + " has squash without from: NFS's AUTH_SYS proves nothing, so squash needs "
-                  "from = <addresses> to say whose it is (a client with a certificate needs neither)";
-            return false;
-        }
-    return true;
+    return ended();
 }
 
 std::string tls_user_of(const share_rule& r, std::string_view cn)

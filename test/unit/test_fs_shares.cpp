@@ -92,6 +92,10 @@ TEST_CASE("every refusal names its line")
     CHECK(refusal("[ok\n") == "line 1: a share begins with [name]");
     CHECK(refusal("[a/b]\n").starts_with("line 1: \"a/b\" is no share name"));
     CHECK(refusal("[IPC$]\n").starts_with("line 1: \"IPC$\" is no share name"));
+    // A share's own whole: squash without from names the share's line, the last share's too.
+    CHECK(refusal("[okay]\nsquash = AKIA1\n[next]\nbucket = next\n").starts_with("line 1: the share okay has squash without from"));
+    CHECK(refusal("[first]\nbucket = first\n\n[nfs]\nbucket = b2b\nsquash = AKIA1\n").starts_with("line 4: the share nfs has squash without from"));
+    CHECK(refusal("[nfs]\nbucket = b2b\nsquash = AKIA1\nfrom = 10.0.0.0/8\n") == "taken");
 }
 
 TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
