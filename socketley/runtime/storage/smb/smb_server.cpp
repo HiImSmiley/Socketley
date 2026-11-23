@@ -467,7 +467,8 @@ fs::fs_err connection::posix_path(std::string_view name, std::string& out)
 info_entry connection::entry_of(const open& o) const
 {
     info_entry e;
-    e.name      = fs::windows_name(fs::leaf(o.key));
+    // A POSIX open's names are as written; the others as SFM writes them for Windows.
+    e.name      = o.posix ? std::string(fs::leaf(o.key)) : fs::windows_name(fs::leaf(o.key));
     e.basics    = basics_of(o.n);
     e.reparse_tag = o.n.link.empty() ? 0 : reparse_tag_symlink;
     if (!o.directory && (o.staging || (o.handle && o.handle->staged_size(e.basics.end_of_file))))
@@ -478,8 +479,12 @@ info_entry connection::entry_of(const open& o) const
     }
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
     e.directory      = o.directory;
+    // The mode says what its user may do, as the listing's does -- not what this open asked for (a stat opens to read).
+    const fs::share* osh = share_of(o);
+    const auto ss = m_sessions.find(o.session);
+    const bool ro = !osh || osh->read_only || (ss != m_sessions.end() && ss->second.guest && !osh->guest_writes);
     e.posix_mode     = o.n.has_posix ? o.n.mode & 07777
-                       : o.directory ? (o.writable ? 0755 : 0555) : (o.writable ? 0644 : 0444);
+                       : o.directory ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
     e.uid            = o.n.has_posix ? o.n.uid : o.posix_uid;
     e.gid            = o.n.has_posix ? o.n.gid : o.posix_gid;
     e.delete_pending = o.delete_on_close;
@@ -493,7 +498,7 @@ connection::open* connection::open_of(uint64_t vid)
     return it == m_opens.end() ? nullptr : &it->second;
 }
 
-const fs::share* connection::share_of(const open& o)
+const fs::share* connection::share_of(const open& o) const
 {
     const auto s = m_sessions.find(o.session);
     if (s == m_sessions.end())
@@ -3686,7 +3691,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 info_entry pe;
                 pe.directory = dir;
                 pe.reparse_tag = n2.link.empty() ? 0 : reparse_tag_symlink;
-                pe.posix_mode = dir ? (writes ? 0755 : 0555) : (writes ? 0644 : 0444);
+                pe.posix_mode = dir ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
                 m_store.ids_of(who, pe.uid, pe.gid);
                 a.contexts.emplace_back(std::string(posix_guid), posix_tail(pe));
             }
@@ -5107,8 +5112,11 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         p->listed_at = 0;
         // A key's name no Windows name can stand for (an empty one of "a//b", ".", a NUL) is left out, or one key
         // would break the whole folder's listing (audit R12-H6); the rest are written as SFM writes them.
+        // A POSIX open lists them as they are (B75), a name with a NUL left out all the same.
         for (fs::entry& x : page)
-            if (x.name = fs::windows_name(x.name); !x.name.empty())
+            if (x.name = p->posix ? (x.name.find('\0') == std::string::npos ? x.name : std::string())
+                                  : fs::windows_name(x.name);
+                !x.name.empty())
                 p->listed.push_back(std::move(x));
         p->listing_more = !next.empty();
         p->list_after = std::move(next);

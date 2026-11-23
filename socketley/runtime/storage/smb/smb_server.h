@@ -615,7 +615,7 @@ private:
     // What let_go does, with the share and the user given: an open whose connection is gone (a durable one
     // whose time ran out) is let go of so too.
     static void release(fs::backing& store, open& o, const fs::share& share, const fs::who& who);
-    const fs::share* share_of(const open& o);
+    const fs::share* share_of(const open& o) const;
     fs::who who_of(const open& o);
     info_entry entry_of(const open& o) const;
     file_basics basics_of(const fs::node& n) const;
