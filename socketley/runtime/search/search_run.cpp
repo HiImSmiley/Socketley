@@ -665,12 +665,12 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
                     break;
                 }
 #if defined(__GLIBC__)
-        // Searched nothing for a tick and some since the last trim: what the searches' tables left in the heap
-        // goes back to the kernel (start() keeps it there while they run).
+        // Neither searched nor written to for a tick, and some of either since the last trim: what the searches'
+        // tables and the writes' batches left in the heap goes back to the kernel (start() keeps it there meanwhile).
         if (::in_worker_process())
         {
-            const uint64_t searches = m_owner.m_stat_searches;
-            if (searches == m_trim_searches_seen && searches != m_trim_searches_done)
+            const uint64_t searches = m_owner.m_stat_searches + m_owner.m_stat_writes;
+            if (!m_busy && searches == m_trim_searches_seen && searches != m_trim_searches_done)
             {
                 ::malloc_trim(0);
                 m_trim_searches_done = searches;
