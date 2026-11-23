@@ -4370,6 +4370,10 @@ def streamcluster_seeds():
         "mirrors": b"\x06" + b"branch=10.0.0.9:9092,dr=[fd00::9]:9093\nbranch mechanism=SCRAM-SHA-512 user=hq password=pa#ss tls=true\n"
                    b"# a comment\ndr user=u password=p ca=/etc/ca.pem\n",
         "mirrors_typo": b"\x06" + b"branch=10.0.0.9:9092\nbranch pasword=topsecretvalue1\n",
+        # A key that spells words of a refusal's own wording ("host:port, as"): the fuzzer's finding of 2026-11-23,
+        # the oracle's, not the parser's -- a refusal is judged on the file with its keys' bytes marked.
+        "nodes_key_spells_refusal": bytes.fromhex("0073656c6620210a6e6f6465206120ff7b225c5cffffffffffffffffffffffffffffffffffffffffffffffffffffff3235342e302e203132372e302e342e313a393139320a6b6579206b2073743a706f72742c20617320ff7b225c5cffffffffffffffff0a6b6579206b2073686f72747365637265faffffff740a206130202e343536370100000038390a6b6579206b20303738396162633a320a6b6579206b2030313233343536370100000038390a6b6579206b207373776f72643d5a0a"),
+        "nodes_key_words": b"\x00self a\nnode a 10.0.0.1:9092 bad-address\nkey k host:port,\n",
     }
     return out
 

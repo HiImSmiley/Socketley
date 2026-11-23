@@ -51,32 +51,45 @@ std::vector<std::string_view> words(std::string_view line)
     return w;
 }
 
-// Every value a line `key <name> <secret>` (a nodes file) or a word `password=<v>` (a key file) gives, of 8 bytes or
-// more and not elsewhere in the text, so finding it in a refusal can only mean the refusal quoted it.
-std::vector<std::string> secrets_of(std::string_view text, bool nodes_file)
+// The text with every value a line `key <name> <secret>` (a nodes file) or a word `password=<v>` (a key file) gives
+// replaced by as many bytes of one value the text holds nowhere, and that byte: a refusal of the marked text that
+// holds the byte quoted a secret, whatever words of its own wording a secret happened to spell. 0 when no byte is
+// free or there is no secret.
+char mark_secrets(std::string_view text, bool nodes_file, std::string& marked)
 {
-    std::vector<std::string> out;
+    bool seen[256] = {};
+    for (const unsigned char ch : text)
+        seen[ch] = true;
+    char m = 0;
+    for (int b = 1; b < 256 && !m; ++b)
+        if (!seen[b] && b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != '#' && b != '=' && (b < 0x20 || b > 0x7e))
+            m = static_cast<char>(b);
+    if (!m)
+        return 0;
+    marked.clear();
+    bool any = false;
     for (size_t at = 0; at <= text.size();)
     {
         const size_t nl = std::min(text.find('\n', at), text.size());
-        const auto w = words(text.substr(at, nl - at));
+        const std::string_view line = text.substr(at, nl - at);
+        std::string out(line);
+        const auto w = words(line);
+        const auto blank = [&](std::string_view v) {
+            const size_t off = static_cast<size_t>(v.data() - line.data());
+            out.replace(off, v.size(), std::string(v.size(), m));
+            any = any || !v.empty();
+        };
         if (nodes_file && w.size() >= 3 && w[0] == "key")
-            out.emplace_back(w[2]);
+            blank(w[2]);
         for (auto x : w)
             if (!nodes_file && x.starts_with("password="))
-                out.emplace_back(x.substr(9));
+                blank(x.substr(9));
+        marked += out;
+        if (nl < text.size())
+            marked += '\n';
         at = nl + 1;
     }
-    std::vector<std::string> kept;
-    for (auto& s : out)
-    {
-        size_t n = 0;
-        for (size_t p = text.find(s); p != std::string_view::npos; p = text.find(s, p + 1))
-            ++n;
-        if (s.size() >= 8 && n == 1)
-            kept.push_back(s);
-    }
-    return kept;
+    return any ? m : 0;
 }
 
 void nodes(std::string_view text)
@@ -85,8 +98,10 @@ void nodes(std::string_view text)
     std::string why;
     if (!st::parse_nodes(text, c, why))
     {
-        for (const auto& s : secrets_of(text, true))
-            FUZZ_CHECK(why.find(s) == std::string::npos, "a refusal of a nodes file quotes its key");
+        std::string marked, why2;
+        st::nodes_config c2;
+        if (const char m = mark_secrets(text, true, marked); m && !st::parse_nodes(marked, c2, why2))
+            FUZZ_CHECK(why2.find(m) == std::string::npos, "a refusal of a nodes file quotes its key");
         return;
     }
     FUZZ_CHECK(c.self_node() != nullptr, "a nodes file that reads names no node as self");
@@ -114,11 +129,10 @@ void mirrors(std::string_view in)
         FUZZ_CHECK(s.port != 0 && !s.name.empty(), "a source reads without a port or a name");
     if (!st::parse_mirror_keys(keys, out, why))
     {
-        // The refusal's own wording names the flag; a "password" made of it is not one the refusal quoted.
-        for (size_t at; (at = why.find("--replicate-key")) != std::string::npos;)
-            why.erase(at, 15);
-        for (const auto& s : secrets_of(keys, false))
-            FUZZ_CHECK(why.find(s) == std::string::npos, "a refusal of a key file quotes a password");
+        std::string marked, why2;
+        auto again = out;
+        if (const char m = mark_secrets(keys, false, marked); m && !st::parse_mirror_keys(marked, again, why2))
+            FUZZ_CHECK(why2.find(m) == std::string::npos, "a refusal of a key file quotes a password");
     }
 }
 
