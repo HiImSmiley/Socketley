@@ -17,6 +17,9 @@
 #include "../json/json_escape.h"
 #include "../util/byte_codec.h"
 #include "../util/crc.h"
+#include "block_cache.h"
+
+#include <sys/stat.h>
 
 namespace socketley::search
 {
@@ -223,17 +226,20 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
         return nullptr;
     std::vector<std::pair<ordinal, uint32_t>> found;
     for (size_t k = from; k < j; ++k)
-        for (uint32_t e = word_post[k]; e < word_post[k + 1]; ++e)
+    {
+        const posting pv = posting_of(k);
+        for (size_t e = 0; e < pv.docs.size(); ++e)
         {
             // Positions ascend by field, then place: the first of each field is its least.
             uint32_t field = 0xffffffffu;
-            for (uint32_t p = post_pos[e]; p < post_pos[e + 1]; ++p)
-                if (pos_fid(positions[p]) != field)
+            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                if (pos_fid(*p) != field)
                 {
-                    field = pos_fid(positions[p]);
-                    found.emplace_back(post_doc[e], positions[p]);
+                    field = pos_fid(*p);
+                    found.emplace_back(pv.docs[e], *p);
                 }
         }
+    }
     std::sort(found.begin(), found.end());
     auto s = std::make_unique<prefix_summary>();
     for (const auto& [doc, pos] : found)
@@ -303,8 +309,8 @@ size_t segment::first_word_at_or_after(std::string_view w) const
 
 size_t segment::memory() const
 {
-    size_t n = ordinals.capacity() * 4 + post_doc.capacity() * 4 + post_pos.capacity() * 4 + positions.capacity() * 4 +
-               word_post.capacity() * 4 + doc_fields.capacity() * 4 + field_words.capacity() * 4 +
+    size_t n = ordinals.capacity() * 4 + post_doc.memory() + post_pos.memory() + positions.memory() +
+               word_post.capacity() * 4 + doc_fields.memory() + field_words.memory() +
                tombstones.capacity() * 4 + geo_doc.capacity() * 20 +
                4 * (gram_keys.capacity() + gram_off.capacity() + gram_docs.capacity()) +
                4 * (run_off.capacity() + run_docs.capacity() + run_gram_keys.capacity() + run_gram_off.capacity() +
@@ -791,7 +797,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     auto seg = std::make_shared<segment>();
     builder b;
     seg->ordinals.reserve(docs.size());
-    seg->doc_fields.reserve(docs.size() + 1);
+    seg->doc_fields.mem.reserve(docs.size() + 1);
     // One stemmer for the batch, where the index stems.
     std::unique_ptr<stemmer> stems;
     if (roles && !roles->stem.empty())
@@ -843,8 +849,8 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         seg->docs.push_back(std::move(text));
         flattener f(b, fields, cutter, d.o, roles, stems.get(), parts.get());
         f.document(d.doc);
-        seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
-        seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
+        seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
+        seg->field_words.mem.insert(seg->field_words.mem.end(), f.m_field_words.begin(), f.m_field_words.end());
         if (roles && !roles->geo_field.empty())
         {
             double lat = 0, lng = 0;
@@ -866,7 +872,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             }
         }
     }
-    seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+    seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
     std::sort(tombstones.begin(), tombstones.end());
     tombstones.erase(std::unique(tombstones.begin(), tombstones.end()), tombstones.end());
     seg->tombstones = std::move(tombstones);
@@ -888,26 +894,26 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     for (const uint32_t i : order)
         seg->words.push_back(std::move(b.word_names[i]));
     seg->word_post.reserve(seg->words.size() + 1);
-    seg->positions.reserve(b.occ.size());
+    seg->positions.mem.reserve(b.occ.size());
     size_t at = 0;
     for (uint32_t w = 0; w < seg->words.size(); ++w)
     {
-        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
         while (at < b.occ.size() && b.occ[at].word == w)
         {
             const ordinal o = b.occ[at].o;
-            seg->post_doc.push_back(o);
-            seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+            seg->post_doc.mem.push_back(o);
+            seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
             while (at < b.occ.size() && b.occ[at].word == w && b.occ[at].o == o)
             {
-                if (seg->positions.size() == seg->post_pos.back() || seg->positions.back() != b.occ[at].pos)
-                    seg->positions.push_back(b.occ[at].pos);
+                if (seg->positions.mem.size() == seg->post_pos.mem.back() || seg->positions.mem.back() != b.occ[at].pos)
+                    seg->positions.mem.push_back(b.occ[at].pos);
                 ++at;
             }
         }
     }
-    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
-    seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
+    seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
 
     for (auto& [id, f] : b.facets)
     {
@@ -1024,9 +1030,13 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
 
 // ---- merging ----
 
-std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
+std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& on_disk,
                                         const std::vector<bitmap>& deleted, bool keep_tombstones, doc_writer* sink)
 {
+    // The parts read whole, so the merge walks memory; it runs off the loop.
+    std::vector<std::shared_ptr<const segment>> parts;
+    for (const auto& p : on_disk)
+        parts.push_back(p->file ? p->materialized() : p);
     auto seg = std::make_shared<segment>();
     // The documents that live, from every part, by ordinal; an ordinal lives in at most one part.
     struct live
@@ -1059,11 +1069,11 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
             sink->add(s.doc(d.local).text);
         else
             seg->docs.emplace_back(s.doc(d.local).text);
-        seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
-        seg->field_words.insert(seg->field_words.end(), s.field_words.begin() + s.doc_fields[d.local],
-                                s.field_words.begin() + s.doc_fields[d.local + 1]);
+        seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
+        seg->field_words.mem.insert(seg->field_words.mem.end(), s.field_words.mem.begin() + s.doc_fields.mem[d.local],
+                                s.field_words.mem.begin() + s.doc_fields.mem[d.local + 1]);
     }
-    seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+    seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
     if (keep_tombstones)
     {
         std::vector<ordinal> t;
@@ -1098,25 +1108,25 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
                 continue;
             const size_t w = cursor[p]++;
             for (uint32_t e = s.word_post[w]; e < s.word_post[w + 1]; ++e)
-                if (!deleted[p].contains(s.post_doc[e]))
-                    entries.push_back({s.post_doc[e], p, e});
+                if (!deleted[p].contains(s.post_doc.mem[e]))
+                    entries.push_back({s.post_doc.mem[e], p, e});
         }
         if (entries.empty())
             continue;
         std::sort(entries.begin(), entries.end(), [](const entry& a, const entry& b) { return a.o < b.o; });
         seg->words.push_back(word);
-        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
         for (const entry& e : entries)
         {
             const segment& s = *parts[e.part];
-            seg->post_doc.push_back(e.o);
-            seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
-            seg->positions.insert(seg->positions.end(), s.positions.begin() + s.post_pos[e.at],
-                                  s.positions.begin() + s.post_pos[e.at + 1]);
+            seg->post_doc.mem.push_back(e.o);
+            seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
+            seg->positions.mem.insert(seg->positions.mem.end(), s.positions.mem.begin() + s.post_pos.mem[e.at],
+                                  s.positions.mem.begin() + s.post_pos.mem[e.at + 1]);
         }
     }
-    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
-    seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
+    seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
     // Facets: values merged by value, their documents unioned and cut to those that live.
     std::unordered_map<uint16_t, std::vector<const segment::facet*>> by_field;
     std::unordered_map<uint16_t, std::vector<uint32_t>> part_of;
@@ -1306,6 +1316,7 @@ constexpr char seg_magic[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '1'};
 // A segment whose documents stand in a file of their own: no text beside the keys, its trigram section always there, a
 // flag before the run section, the documents' table last.
 constexpr char seg_magic2[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '2'};
+constexpr char seg_magic3[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '3'};
 
 void put_v(std::string& out, uint64_t v)
 {
@@ -1461,11 +1472,66 @@ bool segment::read_vectors(std::string_view in, segment& out)
     return r.ok && r.at == body.size();
 }
 
+namespace
+{
+
+// The paged parts of a v3 segment, in their order.
+constexpr const char* paged_names[5] = {"post_doc", "post_pos", "positions", "doc_fields", "field_words"};
+
+}   // namespace
+
 void segment::write(std::string& out) const
 {
+    // v3 (8.3.4): the magic, the resident part `meta` (the body of v2, the paged arrays left empty in it), each paged
+    // array as its pages and their index, a TOC of every part with its place, length, CRC32C and count, then the
+    // TOC's length and the CRC32C of everything after the magic.  A part of 4 KiB or more starts on a 4 KiB boundary.
     const bool outside = !doc_index.empty();
-    out.append(outside ? seg_magic2 : seg_magic, 8);
-    const size_t body = out.size();
+    out.append(seg_magic3, 8);
+    struct part
+    {
+        std::string name;
+        uint64_t at{0}, len{0};
+        uint32_t crc{0};
+        uint64_t count{0};
+    };
+    std::vector<part> parts;
+    const auto add = [&](std::string name, const std::string& bytes, uint64_t count) {
+        if (bytes.size() >= 4096)
+            out.append((4096 - out.size() % 4096) % 4096, '\0');
+        parts.push_back({std::move(name), out.size(), bytes.size(), crc::crc32c(bytes), count});
+        out += bytes;
+    };
+    std::string meta;
+    meta += static_cast<char>(outside ? 1 : 0);
+    write_body(meta, outside, false);
+    add("meta", meta, 0);
+    const u32_array* arrays[5] = {&post_doc, &post_pos, &positions, &doc_fields, &field_words};
+    for (int i = 0; i < 5; ++i)
+    {
+        const std::vector<uint32_t> values = arrays[i]->all();
+        std::string pages, index;
+        u32_array::write_pages(values, pages, index);
+        add(paged_names[i], pages, values.size());
+        add(std::string(paged_names[i]) + ".idx", index, values.size());
+    }
+    std::string toc;
+    put_v(toc, parts.size());
+    for (const part& p : parts)
+    {
+        put_s(toc, p.name);
+        put_v(toc, p.at);
+        put_v(toc, p.len);
+        put_v(toc, p.count);
+        bytes::append32(toc, p.crc);
+    }
+    out += toc;
+    bytes::append32(out, static_cast<uint32_t>(toc.size()));
+    bytes::append32(out, crc::crc32c(std::string_view(out).substr(8)));
+}
+
+void segment::write_body(std::string& out, bool outside, bool arrays) const
+{
+    const auto big = [&](const u32_array& a) { return arrays ? a.all() : std::vector<uint32_t>{}; };
     put_u32s(out, ordinals, true);
     for (size_t i = 0; i < ordinals.size(); ++i)
     {
@@ -1478,11 +1544,11 @@ void segment::write(std::string& out) const
     for (const auto& w : words)
         put_s(out, w);
     put_u32s(out, word_post, true);
-    put_u32s(out, post_doc, false);
-    put_u32s(out, post_pos, true);
-    put_u32s(out, positions, false);
-    put_u32s(out, doc_fields, true);
-    put_u32s(out, field_words, false);
+    put_u32s(out, big(post_doc), false);
+    put_u32s(out, big(post_pos), true);
+    put_u32s(out, big(positions), false);
+    put_u32s(out, big(doc_fields), true);
+    put_u32s(out, big(field_words), false);
     put_v(out, facets.size());
     std::vector<uint16_t> ids;
     for (const auto& [id, f] : facets)
@@ -1571,7 +1637,21 @@ void segment::write(std::string& out) const
             put_v(out, t.doc_len[i]);
         }
     }
-    bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
+}
+
+bool segment::check_arrays() const
+{
+    // The bounds the postings and the field lengths are read by: the first and last of each, ascending. A paged array
+    // is checked by its first and last pages here; each page carries its own CRC32C.
+    const size_t n_doc = post_doc.size(), n_pp = post_pos.size(), n_pos = positions.size();
+    const size_t n_df = doc_fields.size(), n_fw = field_words.size();
+    if (n_pp != n_doc + 1 || n_df != ordinals.size() + 1 || word_post.back() != n_doc)
+        return false;
+    if (post_pos.at(0) != 0 || post_pos.at(n_pp - 1) != n_pos || doc_fields.at(0) != 0 || doc_fields.at(n_df - 1) != n_fw)
+        return false;
+    if (!post_pos.paged() && (!ascending(post_pos.mem, false) || !ascending(doc_fields.mem, false)))
+        return false;
+    return true;
 }
 
 bool segment::check_file(std::string_view in)
@@ -1579,20 +1659,115 @@ bool segment::check_file(std::string_view in)
     if (in.size() < 12)
         return false;
     if (std::memcmp(in.data(), seg_magic, 8) != 0 && std::memcmp(in.data(), seg_magic2, 8) != 0 &&
-        in.substr(0, 8) != "SKLVEC01")
+        std::memcmp(in.data(), seg_magic3, 8) != 0 && in.substr(0, 8) != "SKLVEC01")
         return false;
     return bytes::load32(in.data() + in.size() - 4) == crc::crc32c(in.substr(8, in.size() - 12));
 }
 
+namespace
+{
+
+struct toc_entry
+{
+    std::string name;
+    uint64_t at{0}, len{0}, count{0};
+    uint32_t crc{0};
+};
+
+// A v3 file's TOC from its last bytes (`tail` the file's end, `size` the file's length); false where it is not one.
+bool read_toc(std::string_view tail, uint64_t size, std::vector<toc_entry>& out)
+{
+    if (tail.size() < 8)
+        return false;
+    const uint32_t len = bytes::load32(tail.data() + tail.size() - 8);
+    if (len + 8 > tail.size())
+        return false;
+    std::string_view t = tail.substr(tail.size() - 8 - len, len);
+    size_t at = 0;
+    uint64_t n = 0;
+    if (!bytes::load_uvarint(t.data(), t.size(), at, n) || n > 64)
+        return false;
+    const uint64_t toc_at = size - 8 - len;
+    for (uint64_t i = 0; i < n; ++i)
+    {
+        toc_entry e;
+        uint64_t nl = 0;
+        if (!bytes::load_uvarint(t.data(), t.size(), at, nl) || nl > 64 || at + nl > t.size())
+            return false;
+        e.name.assign(t.substr(at, nl));
+        at += nl;
+        if (!bytes::load_uvarint(t.data(), t.size(), at, e.at) || !bytes::load_uvarint(t.data(), t.size(), at, e.len) ||
+            !bytes::load_uvarint(t.data(), t.size(), at, e.count) || at + 4 > t.size())
+            return false;
+        e.crc = bytes::load32(t.data() + at);
+        at += 4;
+        if (e.at < 8 || e.at + e.len > toc_at || e.count > 0xffffffffu)
+            return false;
+        out.push_back(std::move(e));
+    }
+    return at == t.size();
+}
+
+const toc_entry* find_part(const std::vector<toc_entry>& toc, std::string_view name)
+{
+    for (const auto& e : toc)
+        if (e.name == name)
+            return &e;
+    return nullptr;
+}
+
+}   // namespace
+
 bool segment::read(std::string_view in, segment& out)
 {
     out = segment{};
+    if (in.size() >= 16 && std::memcmp(in.data(), seg_magic3, 8) == 0)
+    {
+        // A v3 file whole in memory: every part checked and read.
+        if (bytes::load32(in.data() + in.size() - 4) != crc::crc32c(in.substr(8, in.size() - 12)))
+            return false;
+        std::vector<toc_entry> toc;
+        if (!read_toc(in, in.size(), toc))
+            return false;
+        const auto bytes_of = [&](const toc_entry& e) { return in.substr(e.at, e.len); };
+        for (const auto& e : toc)
+            if (crc::crc32c(bytes_of(e)) != e.crc)
+                return false;
+        const toc_entry* meta = find_part(toc, "meta");
+        if (!meta || meta->len < 1)
+            return false;
+        size_t counts[5];
+        for (int i = 0; i < 5; ++i)
+        {
+            const toc_entry* p = find_part(toc, paged_names[i]);
+            if (!p)
+                return false;
+            counts[i] = p->count;
+        }
+        const std::string_view m = bytes_of(*meta);
+        if (!parse_body(m.substr(1), m[0] == 1, out, counts))
+            return false;
+        u32_array* arrays[5] = {&out.post_doc, &out.post_pos, &out.positions, &out.doc_fields, &out.field_words};
+        for (int i = 0; i < 5; ++i)
+        {
+            const toc_entry* p = find_part(toc, paged_names[i]);
+            const toc_entry* x = find_part(toc, std::string(paged_names[i]) + ".idx");
+            if (!x || !arrays[i]->load(bytes_of(*p), counts[i], bytes_of(*x)))
+                return false;
+        }
+        return out.check_arrays();
+    }
     if (in.size() < 12 || (std::memcmp(in.data(), seg_magic, 8) != 0 && std::memcmp(in.data(), seg_magic2, 8) != 0))
         return false;
     const bool outside = std::memcmp(in.data(), seg_magic2, 8) == 0;
     const std::string_view body = in.substr(8, in.size() - 12);
     if (bytes::load32(in.data() + in.size() - 4) != crc::crc32c(body))
         return false;
+    return parse_body(body, outside, out, nullptr) && out.check_arrays();
+}
+
+bool segment::parse_body(std::string_view body, bool outside, segment& out, const size_t* counts)
+{
     reader r{body};
     r.u32s(out.ordinals, true);
     if (!r.ok || !ascending(out.ordinals, true))
@@ -1608,20 +1783,19 @@ bool segment::read(std::string_view in, segment& out)
     for (size_t i = 0; i < nwords && r.ok; ++i)
         out.words.emplace_back(r.s());
     r.u32s(out.word_post, true);
-    r.u32s(out.post_doc, false);
-    r.u32s(out.post_pos, true);
-    r.u32s(out.positions, false);
-    r.u32s(out.doc_fields, true);
-    r.u32s(out.field_words, false);
+    r.u32s(out.post_doc.mem, false);
+    r.u32s(out.post_pos.mem, true);
+    r.u32s(out.positions.mem, false);
+    r.u32s(out.doc_fields.mem, true);
+    r.u32s(out.field_words.mem, false);
     if (!r.ok)
         return false;
-    // Every index into another array within it, so a read never runs past one.
-    if (out.word_post.size() != out.words.size() + 1 || out.word_post.front() != 0 ||
-        out.word_post.back() != out.post_doc.size() || out.post_pos.size() != out.post_doc.size() + 1 ||
-        out.post_pos.front() != 0 || out.post_pos.back() != out.positions.size() ||
-        out.doc_fields.size() != out.ordinals.size() + 1 || out.doc_fields.front() != 0 ||
-        out.doc_fields.back() != out.field_words.size() || !ascending(out.word_post, false) ||
-        !ascending(out.post_pos, false) || !ascending(out.doc_fields, false))
+    // Every index into another array within it, so a read never runs past one; arrays in parts of their own (v3)
+    // are checked once read, by their counts here.
+    const size_t n_doc = counts ? counts[0] : out.post_doc.mem.size(), n_pos = counts ? counts[2] : out.positions.mem.size();
+    const size_t n_pp = counts ? counts[1] : out.post_pos.mem.size(), n_df = counts ? counts[3] : out.doc_fields.mem.size();
+    if (out.word_post.size() != out.words.size() + 1 || out.word_post.front() != 0 || out.word_post.back() != n_doc ||
+        n_pp != n_doc + 1 || n_df != out.ordinals.size() + 1 || !ascending(out.word_post, false) || (n_pos > 0xffffffffu))
         return false;
     for (size_t i = 1; i < out.words.size(); ++i)
         if (!(out.words[i - 1] < out.words[i]))
@@ -1752,6 +1926,130 @@ bool segment::read(std::string_view in, segment& out)
         }
     }
     return r.ok && r.at == body.size();
+}
+
+}   // namespace socketley::search
+
+namespace socketley::search
+{
+
+std::shared_ptr<segment> segment::open_file(const std::string& path, std::string& why)
+{
+    auto seg = std::make_shared<segment>();
+    auto file = seg_file::open(path, why);
+    if (!file)
+        return nullptr;
+    struct stat st{};
+    if (::fstat(file->fd, &st) != 0 || st.st_size < 16)
+        return why = path + " is no segment", nullptr;
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    std::string head;
+    if (!read_at(file->fd, 0, 8, head))
+        return why = path + " cannot be read", nullptr;
+    if (std::memcmp(head.data(), seg_magic3, 8) != 0)
+    {
+        // An older segment, read whole into memory as before.
+        std::string bytes;
+        if (!read_at(file->fd, 0, size, bytes) || !read(bytes, *seg))
+            return why = path + " is damaged", nullptr;
+        return seg;
+    }
+    // The TOC from the end, then `meta` whole; the paged arrays keep only their index in memory.
+    const uint64_t tail_len = std::min<uint64_t>(size, 64 * 1024);
+    std::string tail;
+    if (!read_at(file->fd, size - tail_len, tail_len, tail))
+        return why = path + " cannot be read", nullptr;
+    std::vector<toc_entry> toc;
+    if (!read_toc(tail, size, toc))
+        return why = path + " has no readable table of its parts", nullptr;
+    const auto part = [&](std::string_view name, std::string& out) -> const toc_entry* {
+        const toc_entry* e = find_part(toc, name);
+        if (!e || !read_at(file->fd, e->at, e->len, out) || crc::crc32c(out) != e->crc)
+            return nullptr;
+        return e;
+    };
+    std::string meta;
+    if (!part("meta", meta) || meta.empty())
+        return why = path + ": its part meta is damaged", nullptr;
+    size_t counts[5];
+    for (int i = 0; i < 5; ++i)
+    {
+        const toc_entry* p = find_part(toc, paged_names[i]);
+        if (!p)
+            return why = path + " lacks its part " + paged_names[i], nullptr;
+        counts[i] = p->count;
+    }
+    if (!parse_body(std::string_view(meta).substr(1), meta[0] == 1, *seg, counts))
+        return why = path + ": its part meta does not read", nullptr;
+    u32_array* arrays[5] = {&seg->post_doc, &seg->post_pos, &seg->positions, &seg->doc_fields, &seg->field_words};
+    for (int i = 0; i < 5; ++i)
+    {
+        std::string index;
+        const toc_entry* p = find_part(toc, paged_names[i]);
+        const toc_entry* x = part(std::string(paged_names[i]) + ".idx", index);
+        if (!x || !arrays[i]->page_from(file, static_cast<uint32_t>(1 + i), p->at, counts[i], index))
+            return why = path + ": the index of " + paged_names[i] + " is damaged", nullptr;
+    }
+    if (!seg->check_arrays())
+        return why = path + ": its postings do not agree with its words", nullptr;
+    seg->file = std::move(file);
+    return seg;
+}
+
+bool segment::page_out(const std::string& path, std::string& why)
+{
+    const auto opened = open_file(path, why);
+    if (!opened || !opened->file)
+        return why = why.empty() ? path + " is no v3 segment" : why, false;
+    if (opened->post_doc.size() != post_doc.size() || opened->positions.size() != positions.size())
+        return why = path + " does not hold the segment just written", false;
+    post_doc = std::move(opened->post_doc);
+    post_pos = std::move(opened->post_pos);
+    positions = std::move(opened->positions);
+    doc_fields = std::move(opened->doc_fields);
+    field_words = std::move(opened->field_words);
+    file = opened->file;
+    return true;
+}
+
+std::shared_ptr<const segment> segment::materialized() const
+{
+    auto copy = std::make_shared<segment>(*this);
+    // Its own prefix summaries: the cache is per segment and holds no paged bytes.
+    copy->prefixes = std::make_shared<prefix_cache>();
+    for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions, &copy->doc_fields, &copy->field_words})
+        a->unpage();
+    copy->file.reset();
+    return copy;
+}
+
+segment::posting segment::posting_of(size_t w) const
+{
+    posting out;
+    if (w + 1 >= word_post.size())
+        return out;
+    const uint32_t e0 = word_post[w], e1 = word_post[w + 1];
+    out.docs = post_doc.range(e0, e1);
+    out.bounds = post_pos.range(e0, e1 + 1);
+    if (out.bounds.size() == static_cast<size_t>(e1 - e0) + 1 && out.docs.size() == static_cast<size_t>(e1 - e0) &&
+        out.bounds.front() <= out.bounds.back())
+        out.pos = positions.range(out.bounds.front(), out.bounds.back());
+    if (out.bounds.size() != static_cast<size_t>(e1 - e0) + 1 || out.docs.size() != static_cast<size_t>(e1 - e0) ||
+        out.pos.size() != static_cast<size_t>(out.bounds.back() - out.bounds.front()))
+    {
+        // A page that cannot be read: the word has no entries rather than bounds past what is there.
+        out.docs = u32_view();
+        out.bounds = u32_view();
+    }
+    return out;
+}
+
+u32_view segment::fields_of(size_t l) const
+{
+    const u32_view d = doc_fields.range(l, l + 2);
+    if (d.size() != 2 || d[0] > d[1])
+        return {};
+    return field_words.range(d[0], d[1]);
 }
 
 }   // namespace socketley::search

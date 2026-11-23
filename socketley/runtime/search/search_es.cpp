@@ -1194,14 +1194,15 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                                 const size_t wi = sgm.first_word_at_or_after(w);
                                 if (wi >= sgm.words.size() || sgm.words[wi] != w)
                                     continue;
-                                for (uint32_t e = sgm.word_post[wi]; e < sgm.word_post[wi + 1]; ++e)
+                                const segment::posting pv = sgm.posting_of(wi);
+                                for (size_t e = 0; e < pv.docs.size(); ++e)
                                 {
-                                    const ordinal o = sgm.post_doc[e];
+                                    const ordinal o = pv.docs[e];
                                     if (!v->live.contains(o) || v->deleted[si]->contains(o))
                                         continue;
                                     bool in_field = fid < 0;
-                                    for (uint32_t p = sgm.post_pos[e]; !in_field && p < sgm.post_pos[e + 1]; ++p)
-                                        in_field = pos_fid(sgm.positions[p]) == static_cast<uint16_t>(fid);
+                                    for (const uint32_t* p = pv.pos_begin(e); !in_field && p != pv.pos_end(e); ++p)
+                                        in_field = pos_fid(*p) == static_cast<uint16_t>(fid);
                                     n += in_field;
                                 }
                             }

@@ -784,15 +784,16 @@ bool fuzzy_typos(const search::view& v, std::string_view query, const std::vecto
                 // A first code point other than the word's spends a typo, as fuzzy_score() counts it.
                 const uint32_t t = dist + (points_of(std::string_view(*word).substr(0, b0 < 0x80 ? 1 : 4))[0] != a[0]);
                 const auto k = static_cast<size_t>(word - s.words.data());
-                for (uint32_t e = s.word_post[k]; e < s.word_post[k + 1]; ++e)
+                const search::segment::posting pv = s.posting_of(k);
+                for (size_t e = 0; e < pv.docs.size(); ++e)
                 {
-                    const search::ordinal o = s.post_doc[e];
+                    const search::ordinal o = pv.docs[e];
                     if (o >= n || cur[o] <= t)
                         continue;
                     // An occurrence counts where one of its positions is in a field asked for.
                     bool in = false;
-                    for (uint32_t q = s.post_pos[e]; q < s.post_pos[e + 1] && !in; ++q)
-                        in = std::find(fids.begin(), fids.end(), search::pos_fid(s.positions[q])) != fids.end();
+                    for (const uint32_t* q = pv.pos_begin(e); q != pv.pos_end(e) && !in; ++q)
+                        in = std::find(fids.begin(), fids.end(), search::pos_fid(*q)) != fids.end();
                     if (in && !v.deleted[i]->contains(o))
                         cur[o] = static_cast<uint8_t>(t);
                 }

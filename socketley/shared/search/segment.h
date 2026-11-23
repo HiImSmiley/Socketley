@@ -17,6 +17,7 @@
 #include "bitmap.h"
 #include "doc_store.h"
 #include "hnsw.h"
+#include "paged_array.h"
 #include "text.h"
 #include "../json/json_doc.h"
 
@@ -157,12 +158,29 @@ struct segment
     // Words in byte order, each with the documents holding it and the positions in each.
     std::vector<std::string> words;
     std::vector<uint32_t> word_post;   // per word: first entry in post_doc; one more at the end
-    std::vector<ordinal> post_doc;     // per entry: the document's ordinal
-    std::vector<uint32_t> post_pos;    // per entry: first position in positions; one more at the end
-    std::vector<uint32_t> positions;   // make_pos(), ascending per entry
+    // The postings and the field lengths: in memory while built, read in pages through the block cache once the
+    // segment is on disk (8.3.4); a reader takes them through posting_of() and fields_of().
+    u32_array post_doc;                // per entry: the document's ordinal
+    u32_array post_pos;                // per entry: first position in positions; one more at the end
+    u32_array positions;               // make_pos(), ascending per entry
     // Per document, its fields with how many words each has (for exactness), as (fid, count) pairs.
-    std::vector<uint32_t> doc_fields;  // per local doc: first pair; one more at the end
-    std::vector<uint32_t> field_words; // fid << 16 | min(count, 0xffff)
+    u32_array doc_fields;              // per local doc: first pair; one more at the end
+    u32_array field_words;             // fid << 16 | min(count, 0xffff)
+    // A word's entries, each entry's bounds in `pos` (one more than there are entries, from bounds.front()) and the
+    // positions themselves.
+    struct posting
+    {
+        u32_view docs, bounds, pos;
+        uint32_t base() const { return bounds.empty() ? 0 : bounds.front(); }
+        // Entry k's positions.
+        const uint32_t* pos_begin(size_t k) const { return pos.data() + (bounds[k] - base()); }
+        const uint32_t* pos_end(size_t k) const { return pos.data() + (bounds[k + 1] - base()); }
+    };
+    posting posting_of(size_t word) const;
+    // Local document `l`'s (fid << 16 | count) pairs.
+    u32_view fields_of(size_t l) const;
+    // The file the paged parts are read from; null for a segment held in memory.
+    std::shared_ptr<const seg_file> file;
     // Field values: per field, strings by normalized value and numbers by value, each with its documents.
     struct facet
     {
@@ -234,9 +252,22 @@ struct segment
     size_t memory() const;
     bitmap all() const { return bitmap::from_sorted(ordinals); }
 
-    // On-disk form, and back; false for bytes that are not a whole segment.
+    // On-disk form (v3: parts 4 KiB apart, a TOC with a CRC32C each, the file's CRC32C last), and back whole into
+    // memory; false for bytes that are not a whole segment.
     void write(std::string& out) const;
     static bool read(std::string_view in, segment& out);
+    // A segment file opened: a v3 one with its postings and field lengths paged, an older one read whole.
+    static std::shared_ptr<segment> open_file(const std::string& path, std::string& why);
+    // Its postings and field lengths read from the file it was just written to from now on, their memory let go.
+    bool page_out(const std::string& path, std::string& why);
+    // A copy with every paged part in memory, for a merge.
+    std::shared_ptr<const segment> materialized() const;
+    // The body of v1/v2, the `meta` part of v3 (the paged arrays in it only with `arrays`), and back; `counts` are the
+    // paged arrays' lengths where they stand in parts of their own.
+    void write_body(std::string& out, bool outside, bool arrays) const;
+    static bool parse_body(std::string_view body, bool outside, segment& out, const size_t* counts);
+    // The paged arrays' bounds one against another.
+    bool check_arrays() const;
     // Whether a segment file's or its vectors file's bytes hold the checksum they were written with.
     static bool check_file(std::string_view in);
 };

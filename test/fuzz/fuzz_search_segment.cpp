@@ -27,18 +27,18 @@ void check(std::string_view in)
         return;
     FUZZ_CHECK(s.word_post.size() == s.words.size() + 1, "a word table per word");
     for (size_t w = 0; w + 1 < s.word_post.size(); ++w)
-        FUZZ_CHECK(s.word_post[w] <= s.word_post[w + 1] && s.word_post[w + 1] <= s.post_doc.size(), "entries in range");
-    for (size_t e = 0; e + 1 < s.post_pos.size(); ++e)
-        FUZZ_CHECK(s.post_pos[e] <= s.post_pos[e + 1] && s.post_pos[e + 1] <= s.positions.size(), "positions in range");
-    for (size_t d = 0; d + 1 < s.doc_fields.size(); ++d)
-        FUZZ_CHECK(s.doc_fields[d + 1] <= s.field_words.size(), "fields in range");
+        FUZZ_CHECK(s.word_post[w] <= s.word_post[w + 1] && s.word_post[w + 1] <= s.post_doc.mem.size(), "entries in range");
+    for (size_t e = 0; e + 1 < s.post_pos.mem.size(); ++e)
+        FUZZ_CHECK(s.post_pos.mem[e] <= s.post_pos.mem[e + 1] && s.post_pos.mem[e + 1] <= s.positions.mem.size(), "positions in range");
+    for (size_t d = 0; d + 1 < s.doc_fields.mem.size(); ++d)
+        FUZZ_CHECK(s.doc_fields.mem[d + 1] <= s.field_words.mem.size(), "fields in range");
     FUZZ_CHECK(s.keys.size() == s.ordinals.size() && s.docs.size() == s.ordinals.size(), "a key and a document each");
     std::string again;
     s.write(again);
     segment back;
     FUZZ_CHECK(segment::read(again, back), "a segment written again reads again");
-    FUZZ_CHECK(back.ordinals == s.ordinals && back.words == s.words && back.post_doc == s.post_doc &&
-                   back.positions == s.positions && back.docs == s.docs,
+    FUZZ_CHECK(back.ordinals == s.ordinals && back.words == s.words && back.post_doc.mem == s.post_doc.mem &&
+                   back.positions.mem == s.positions.mem && back.docs == s.docs,
                "and holds the same documents and words");
 }
 
@@ -46,8 +46,8 @@ void check(std::string_view in)
 bool same(const socketley::search::segment& a, const socketley::search::segment& b)
 {
     return a.ordinals == b.ordinals && a.keys == b.keys && a.docs == b.docs && a.tombstones == b.tombstones &&
-           a.words == b.words && a.word_post == b.word_post && a.post_doc == b.post_doc && a.post_pos == b.post_pos &&
-           a.positions == b.positions && a.doc_fields == b.doc_fields && a.field_words == b.field_words;
+           a.words == b.words && a.word_post == b.word_post && a.post_doc.mem == b.post_doc.mem && a.post_pos.mem == b.post_pos.mem &&
+           a.positions.mem == b.positions.mem && a.doc_fields.mem == b.doc_fields.mem && a.field_words.mem == b.field_words.mem;
 }
 
 void built(std::string_view in)
@@ -80,8 +80,8 @@ void built(std::string_view in)
     FUZZ_CHECK(segment::read(bytes, back), "a segment built reads back");
     FUZZ_CHECK(same(*seg, back), "with every array it was built with");
     const auto merged = merge_segments({seg}, {bitmap()}, true);
-    FUZZ_CHECK(merged && merged->words == seg->words && merged->post_doc == seg->post_doc &&
-                   merged->positions == seg->positions && merged->ordinals == seg->ordinals,
+    FUZZ_CHECK(merged && merged->words == seg->words && merged->post_doc.mem == seg->post_doc.mem &&
+                   merged->positions.mem == seg->positions.mem && merged->ordinals == seg->ordinals,
                "merged alone it keeps every word, entry and position");
 }
 

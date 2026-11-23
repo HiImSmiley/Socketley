@@ -771,11 +771,10 @@ bool index::load(std::string& why)
             ids.push_back(id);
             continue;
         }
-        std::string bytes;
-        auto seg = std::make_shared<segment>();
-        std::string docs_why;
-        if (!read_whole_file(m_opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg) ||
-            (!seg->doc_index.empty() && !attach_docs(*seg, id, docs_why)))
+        // Its postings and field lengths stay in the file, read in pages through the block cache (8.3.4).
+        std::string docs_why, open_why;
+        auto seg = segment::open_file(m_opts.dir + "/" + seg_name(id), open_why);
+        if (!seg || (!seg->doc_index.empty() && !attach_docs(*seg, id, docs_why)))
         {
             why = "segment " + std::to_string(id) + " of " + m_opts.dir + " is damaged";
             return false;
@@ -1173,6 +1172,10 @@ built_batch index::build(staged_batch& staged, bool ram) const
             b.ok = false;
         else if (b.ok && !write_file("MANIFEST", b.manifest, b.error))
             b.ok = false;
+        // Once on disk, its postings are read from there: the memory they took is let go.
+        if (b.ok && (!seg->ordinals.empty() || !seg->tombstones.empty()) &&
+            !seg->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
+            b.ok = false;
         if (b.ok && !seg->doc_index.empty() && !attach_docs(*seg, b.seg_id, b.error))
             b.ok = false;
     }
@@ -1305,7 +1308,8 @@ std::optional<built_batch> index::plan_merge(bool write_manifest) const
         merged->write(bytes);
         if (!write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
             !write_file(seg_name(b.seg_id), bytes, b.error) ||
-            (write_manifest && !write_file("MANIFEST", b.manifest, b.error)))
+            (write_manifest && !write_file("MANIFEST", b.manifest, b.error)) ||
+            !merged->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
             b.ok = false;
         else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
             b.ok = false;
@@ -1383,7 +1387,8 @@ std::optional<built_batch> index::flush(uint64_t journal_from) const
     merged->write(bytes);
     if (!write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
         !write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error) ||
-        (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error)))
+        (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error)) ||
+        !merged->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
         b.ok = false;
     b.seg = std::move(merged);
     m_pending_journal = journal_from;

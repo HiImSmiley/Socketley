@@ -225,21 +225,23 @@ public:
             if (plain)
             {
                 const bitmap& gone = *m_v.deleted[i];
-                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
-                    if (gone.empty() || !gone.contains(s.post_doc[e]))
-                        hit.push_back(s.post_doc[e]);
+                // The documents alone: no position is read.
+                for (const ordinal o : s.post_doc.range(s.word_post[at], s.word_post[at + 1]))
+                    if (gone.empty() || !gone.contains(o))
+                        hit.push_back(o);
                 continue;
             }
-            for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            const segment::posting pv = s.posting_of(at);
+            for (size_t e = 0; e < pv.docs.size(); ++e)
             {
                 bool ok = false;
-                for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1] && !ok; ++p)
+                for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e) && !ok; ++p)
                 {
-                    const uint16_t fid = pos_fid(s.positions[p]);
+                    const uint16_t fid = pos_fid(*p);
                     ok = fid < m_f.searchable.size() && m_f.searchable[fid] && !(normal_only && m_f.typo_off[fid]);
                 }
-                if (ok && !m_v.deleted[i]->contains(s.post_doc[e]))
-                    hit.push_back(s.post_doc[e]);
+                if (ok && !m_v.deleted[i]->contains(pv.docs[e]))
+                    hit.push_back(pv.docs[e]);
             }
         }
         if (m_v.segs.size() > 1)
@@ -306,9 +308,12 @@ public:
             if (ranges.empty())
                 ranges = prefix_range(prefix);
             for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
-                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
-                    if (gone.empty() || !gone.contains(s.post_doc[e]))
-                        fn(s.post_doc[e], s.positions.data() + s.post_pos[e], s.positions.data() + s.post_pos[e + 1]);
+            {
+                const segment::posting pv = s.posting_of(at);
+                for (size_t e = 0; e < pv.docs.size(); ++e)
+                    if (gone.empty() || !gone.contains(pv.docs[e]))
+                        fn(pv.docs[e], pv.pos_begin(e), pv.pos_end(e));
+            }
         }
     }
     bool searchable(uint32_t pos) const
@@ -350,18 +355,21 @@ public:
             const segment& s = *m_v.segs[i];
             const bitmap& gone = *m_v.deleted[i];
             for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
-                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            {
+                const segment::posting pv = s.posting_of(at);
+                for (size_t e = 0; e < pv.docs.size(); ++e)
                 {
-                    const ordinal o = s.post_doc[e];
+                    const ordinal o = pv.docs[e];
                     if (!gone.empty() && gone.contains(o))
                         continue;
-                    for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1]; ++p)
+                    for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
                     {
-                        const uint16_t fid = pos_fid(s.positions[p]);
+                        const uint16_t fid = pos_fid(*p);
                         if (fid < m_f.searchable.size() && m_f.searchable[fid])
-                            fn(o, s.positions[p]);
+                            fn(o, *p);
                     }
                 }
+            }
         }
     }
 
@@ -403,16 +411,24 @@ public:
                 continue;
             const size_t at = static_cast<size_t>(found);
             const bitmap& gone = *m_v.deleted[i];
-            for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            if (plain)
             {
-                bool ok = plain;
-                for (uint32_t p = s.post_pos[e]; !ok && p < s.post_pos[e + 1]; ++p)
+                for (const ordinal o : s.post_doc.range(s.word_post[at], s.word_post[at + 1]))
+                    if (gone.empty() || !gone.contains(o))
+                        fn(o);
+                continue;
+            }
+            const segment::posting pv = s.posting_of(at);
+            for (size_t e = 0; e < pv.docs.size(); ++e)
+            {
+                bool ok = false;
+                for (const uint32_t* p = pv.pos_begin(e); !ok && p != pv.pos_end(e); ++p)
                 {
-                    const uint16_t fid = pos_fid(s.positions[p]);
+                    const uint16_t fid = pos_fid(*p);
                     ok = fid < m_f.searchable.size() && m_f.searchable[fid] && !(normal_only && m_f.typo_off[fid]);
                 }
-                if (ok && (gone.empty() || !gone.contains(s.post_doc[e])))
-                    fn(s.post_doc[e]);
+                if (ok && (gone.empty() || !gone.contains(pv.docs[e])))
+                    fn(pv.docs[e]);
             }
         }
     }
@@ -457,16 +473,19 @@ public:
         if (found < 0)
             return;
         const size_t at = static_cast<size_t>(found);
-        const auto b = seg.post_doc.begin() + seg.word_post[at], e = seg.post_doc.begin() + seg.word_post[at + 1];
-        const auto it = std::lower_bound(b, e, o);
-        if (it == e || *it != o)
+        const u32_view docs = seg.post_doc.range(seg.word_post[at], seg.word_post[at + 1]);
+        const auto it = std::lower_bound(docs.begin(), docs.end(), o);
+        if (it == docs.end() || *it != o)
             return;
-        const size_t entry = static_cast<size_t>(it - seg.post_doc.begin());
-        for (uint32_t p = seg.post_pos[entry]; p < seg.post_pos[entry + 1]; ++p)
+        const size_t entry = seg.word_post[at] + static_cast<size_t>(it - docs.begin());
+        const u32_view b = seg.post_pos.range(entry, entry + 2);
+        if (b.size() != 2)
+            return;
+        for (const uint32_t p : seg.positions.range(b[0], b[1]))
         {
-            const uint16_t fid = pos_fid(seg.positions[p]);
+            const uint16_t fid = pos_fid(p);
             if (fid < m_f.searchable.size() && m_f.searchable[fid])
-                out.push_back(seg.positions[p]);
+                out.push_back(p);
         }
     }
 
@@ -480,16 +499,17 @@ public:
             const size_t at = s.first_word_at_or_after(w);
             if (at >= s.words.size() || s.words[at] != w)
                 continue;
-            for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            const segment::posting pv = s.posting_of(at);
+            for (size_t e = 0; e < pv.docs.size(); ++e)
             {
-                const ordinal o = s.post_doc[e];
+                const ordinal o = pv.docs[e];
                 if (m_v.deleted[i]->contains(o))
                     continue;
-                for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1]; ++p)
+                for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
                 {
-                    const uint16_t fid = pos_fid(s.positions[p]);
+                    const uint16_t fid = pos_fid(*p);
                     if (fid < m_f.searchable.size() && m_f.searchable[fid])
-                        fn(o, s.positions[p]);
+                        fn(o, *p);
                 }
             }
         }
@@ -1755,9 +1775,9 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
                     if (!all)
                         continue;
                     uint32_t count = 0xffff;
-                    for (uint32_t f = s.doc_fields[local]; f < s.doc_fields[local + 1]; ++f)
-                        if ((s.field_words[f] >> 16) == fid)
-                            count = s.field_words[f] & 0xffff;
+                    for (const uint32_t x : s.fields_of(local))
+                        if ((x >> 16) == fid)
+                            count = x & 0xffff;
                     if (count == exact.size() && count <= 30)
                     {
                         type = "exactMatch";

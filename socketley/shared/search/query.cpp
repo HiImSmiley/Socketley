@@ -52,13 +52,14 @@ std::pair<uint64_t, uint64_t> field_totals(const std::shared_ptr<const segment>&
     {
         slot.first = s;
         slot.second.clear();
-        for (size_t l = 0; l + 1 < s->doc_fields.size(); ++l)
-            for (uint32_t i = s->doc_fields[l]; i < s->doc_fields[l + 1]; ++i)
-            {
-                auto& t = slot.second[static_cast<uint16_t>(s->field_words[i] >> 16)];
-                ++t.first;
-                t.second += s->field_words[i] & 0xffff;
-            }
+        // Each (fid, count) pair is one document's field: every pair once, whatever document it is of.
+        const u32_view fw = s->field_words.range(0, s->field_words.size());
+        for (const uint32_t x : fw)
+        {
+            auto& t = slot.second[static_cast<uint16_t>(x >> 16)];
+            ++t.first;
+            t.second += x & 0xffff;
+        }
         // Segments gone are forgotten as new ones come.
         for (auto it = c.made.begin(); it != c.made.end();)
             it = it->second.first.expired() ? c.made.erase(it) : std::next(it);
@@ -69,11 +70,9 @@ std::pair<uint64_t, uint64_t> field_totals(const std::shared_ptr<const segment>&
 
 uint32_t field_len(const segment& s, size_t local, uint16_t fid)
 {
-    if (local + 1 >= s.doc_fields.size())
-        return 0;
-    for (uint32_t i = s.doc_fields[local]; i < s.doc_fields[local + 1]; ++i)
-        if ((s.field_words[i] >> 16) == fid)
-            return s.field_words[i] & 0xffff;
+    for (const uint32_t x : s.fields_of(local))
+        if ((x >> 16) == fid)
+            return x & 0xffff;
     return 0;
 }
 
@@ -132,18 +131,19 @@ void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector
         const size_t w = s.first_word_at_or_after(word);
         if (w >= s.words.size() || s.words[w] != word)
             continue;
-        for (uint32_t e = s.word_post[w]; e < s.word_post[w + 1]; ++e)
+        const segment::posting pv = s.posting_of(w);
+        for (size_t e = 0; e < pv.docs.size(); ++e)
         {
-            const ordinal o = s.post_doc[e];
+            const ordinal o = pv.docs[e];
             if (v.deleted[si]->contains(o) || !v.live.contains(o))
                 continue;
             uint32_t tf = 0;
-            for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1]; ++p)
-                if (pos_fid(s.positions[p]) == fid)
+            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                if (pos_fid(*p) == fid)
                 {
                     ++tf;
                     if (where)
-                        (*where)[o].push_back(pos_at(s.positions[p]));
+                        (*where)[o].push_back(pos_at(*p));
                 }
             if (!tf)
                 continue;

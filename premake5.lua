@@ -2000,6 +2000,8 @@ project "fuzz_search_tokenizer"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
         "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2029,6 +2031,8 @@ project "fuzz_search_filter"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
         "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2058,6 +2062,8 @@ project "fuzz_search_query"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
         "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2087,6 +2093,8 @@ project "fuzz_search_segment"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
         "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }

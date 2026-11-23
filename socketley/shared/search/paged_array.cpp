@@ -1,0 +1,223 @@
+#include "paged_array.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cstring>
+
+#include "block_cache.h"
+#include "../util/byte_codec.h"
+#include "../util/crc.h"
+
+namespace socketley::search
+{
+
+namespace
+{
+
+void put_var(std::string& out, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        out += static_cast<char>(v | 0x80);
+        v >>= 7;
+    }
+    out += static_cast<char>(v);
+}
+
+bool get_var(std::string_view in, size_t& at, uint64_t& v)
+{
+    v = 0;
+    for (int shift = 0; shift < 64; shift += 7)
+    {
+        if (at >= in.size())
+            return false;
+        const auto b = static_cast<uint8_t>(in[at++]);
+        v |= uint64_t{b & 0x7fu} << shift;
+        if (!(b & 0x80))
+            return true;
+    }
+    return false;
+}
+
+// A page's values from its bytes; false where they are not `n` values.
+bool decode(std::string_view in, size_t n, std::vector<uint32_t>& out)
+{
+    out.resize(n);
+    size_t at = 0;
+    int64_t prev = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        uint64_t z = 0;
+        if (!get_var(in, at, z))
+            return false;
+        const int64_t d = static_cast<int64_t>(z >> 1) ^ -static_cast<int64_t>(z & 1);
+        prev += d;
+        if (prev < 0 || prev > UINT32_MAX)
+            return false;
+        out[i] = static_cast<uint32_t>(prev);
+    }
+    return at == in.size();
+}
+
+}   // namespace
+
+seg_file::~seg_file()
+{
+    if (fd >= 0)
+        ::close(fd);
+    cache_drop_file(id);
+}
+
+std::shared_ptr<const seg_file> seg_file::open(const std::string& path, std::string& why)
+{
+    auto f = std::make_shared<seg_file>();
+    f->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (f->fd < 0)
+    {
+        why = path + " cannot be opened: " + std::strerror(errno);
+        return nullptr;
+    }
+    f->id = cache_file_id();
+    f->path = path;
+    return f;
+}
+
+void u32_array::write_pages(const std::vector<uint32_t>& values, std::string& out, std::string& index)
+{
+    const size_t base = out.size();
+    for (size_t p = 0; p * page_values < values.size(); ++p)
+    {
+        const size_t from = out.size();
+        int64_t prev = 0;
+        for (size_t i = p * page_values; i < values.size() && i < (p + 1) * page_values; ++i)
+        {
+            const int64_t d = static_cast<int64_t>(values[i]) - prev;
+            put_var(out, static_cast<uint64_t>((d << 1) ^ (d >> 63)));
+            prev = values[i];
+        }
+        bytes::append64(index, from - base);
+        bytes::append32(index, crc::crc32c(std::string_view(out).substr(from)));
+    }
+    bytes::append64(index, out.size() - base);
+}
+
+namespace
+{
+
+bool read_index(std::string_view index, size_t count, std::vector<uint64_t>& at, std::vector<uint32_t>& crc)
+{
+    const size_t pages = (count + u32_array::page_values - 1) / u32_array::page_values;
+    if (index.size() != pages * 12 + 8)
+        return false;
+    at.resize(pages + 1);
+    crc.resize(pages);
+    for (size_t p = 0; p < pages; ++p)
+    {
+        at[p] = bytes::load64(index.data() + p * 12);
+        crc[p] = bytes::load32(index.data() + p * 12 + 8);
+    }
+    at[pages] = bytes::load64(index.data() + pages * 12);
+    for (size_t p = 0; p < pages; ++p)
+        if (at[p] > at[p + 1])
+            return false;
+    return true;
+}
+
+}   // namespace
+
+bool u32_array::page_from(std::shared_ptr<const seg_file> file, uint32_t part, uint64_t base, size_t count,
+                          std::string_view index)
+{
+    if (!read_index(index, count, m_at, m_crc))
+        return false;
+    m_file = std::move(file);
+    m_part = part;
+    m_base = base;
+    m_count = count;
+    std::vector<uint32_t>().swap(mem);
+    return true;
+}
+
+bool u32_array::load(std::string_view bytes, size_t count, std::string_view index)
+{
+    std::vector<uint64_t> at;
+    std::vector<uint32_t> crc;
+    if (!read_index(index, count, at, crc) || at.back() > bytes.size())
+        return false;
+    mem.clear();
+    mem.reserve(count);
+    std::vector<uint32_t> page;
+    for (size_t p = 0; p + 1 < at.size(); ++p)
+    {
+        const std::string_view b = bytes.substr(at[p], at[p + 1] - at[p]);
+        const size_t n = std::min(page_values, count - p * page_values);
+        if (crc::crc32c(b) != crc[p] || !decode(b, n, page))
+            return false;
+        mem.insert(mem.end(), page.begin(), page.end());
+    }
+    return true;
+}
+
+std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
+{
+    const std::string key = cache_key(m_file->id, m_part, static_cast<uint32_t>(p));
+    if (auto held = cache_get(key))
+        return std::static_pointer_cast<const std::vector<uint32_t>>(held);
+    std::string bytes;
+    if (p + 1 >= m_at.size() || !read_at(m_file->fd, m_base + m_at[p], m_at[p + 1] - m_at[p], bytes) ||
+        crc::crc32c(bytes) != m_crc[p])
+        return nullptr;
+    auto values = std::make_shared<std::vector<uint32_t>>();
+    if (!decode(bytes, std::min(page_values, m_count - p * page_values), *values))
+        return nullptr;
+    const size_t weight = values->size() * 4 + 64;
+    return std::static_pointer_cast<const std::vector<uint32_t>>(cache_put(key, std::move(values), weight));
+}
+
+u32_view u32_array::range(size_t a, size_t b) const
+{
+    if (!m_file)
+        return b <= mem.size() && a <= b ? u32_view(mem.data() + a, b - a, nullptr) : u32_view();
+    if (a >= b || b > m_count)
+        return {};
+    const size_t pa = a / page_values, pb = (b - 1) / page_values;
+    if (pa == pb)
+    {
+        auto pg = page(pa);
+        if (!pg)
+            return {};
+        const uint32_t* p = pg->data() + (a - pa * page_values);
+        return u32_view(p, b - a, std::move(pg));
+    }
+    std::vector<uint32_t> out;
+    out.reserve(b - a);
+    for (size_t p = pa; p <= pb; ++p)
+    {
+        auto pg = page(p);
+        if (!pg)
+            return {};
+        const size_t from = p == pa ? a - pa * page_values : 0;
+        const size_t to = p == pb ? b - pb * page_values : pg->size();
+        out.insert(out.end(), pg->begin() + static_cast<std::ptrdiff_t>(from), pg->begin() + static_cast<std::ptrdiff_t>(to));
+    }
+    return u32_view(std::move(out));
+}
+
+uint32_t u32_array::at(size_t i) const
+{
+    if (!m_file)
+        return mem[i];
+    auto pg = i < m_count ? page(i / page_values) : nullptr;
+    return pg ? (*pg)[i % page_values] : 0;
+}
+
+std::vector<uint32_t> u32_array::all() const
+{
+    if (!m_file)
+        return mem;
+    const u32_view v = range(0, m_count);
+    return std::vector<uint32_t>(v.begin(), v.end());
+}
+
+}   // namespace socketley::search
