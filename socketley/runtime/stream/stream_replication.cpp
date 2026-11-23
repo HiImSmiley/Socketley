@@ -2,6 +2,7 @@
 // the leader's high watermark and in-sync replicas, and the controller's leader fencing silent nodes and electing new
 // leaders from what was in sync.
 #include "stream_run.h"
+#include "stream_node_frames.h"
 
 #include <algorithm>
 
@@ -416,7 +417,7 @@ void stream_run::watch_nodes(int64_t now_ms)
         // Not while leaving: the controller fenced this node when it said so ('S'), and a heartbeat would tell it
         // the node is back, which puts its replicas into the in-sync sets again until it is gone.
         if (cb >= 0 && node_of_broker(cb) != m_node_number && !m_leaving)
-            m_cluster->send_to(node_of_broker(cb), 'B', std::to_string(m_node_number) + " " + std::to_string(now_ms));
+            m_cluster->send_to(node_of_broker(cb), 'B', node_frame::encode_beat(m_node_number, now_ms));
         // The controller's own node holds its lease while a quorum of voters answers it.
         else if (cb >= 0 && m_cluster->is_leader() && m_cluster->has_quorum())
             renew_lease(now_ms + lease_ms);

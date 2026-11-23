@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 
 #include "stream_kafka_client.h"
+#include "stream_mirror_sources.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/net/reconnect_policy.h"
 
@@ -28,19 +29,6 @@ namespace socketley::stream
 {
 
 class stream_run;
-
-struct mirror_source
-{
-    std::string name, host;
-    uint16_t port{0};
-    kafka_client_auth auth;
-    bool tls{false};
-    std::string ca;
-};
-
-// The sources --replicate and --replicate-key name; false with `why`.
-bool parse_mirror_sources(std::string_view list, std::string_view key_file, std::vector<mirror_source>& out,
-                          std::string& why);
 
 class mirror
 {

@@ -1,4 +1,5 @@
 #include "stream_cluster.h"
+#include "stream_node_frames.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -353,20 +354,20 @@ std::string stream_cluster::greeting(const std::string& to) const
     socketley::random_bytes(nonce.data(), nonce.size());
     const std::string mac =
         socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + m_self->name + "|" + to + "|" + nonce);
-    return m_self->name + std::string(1, '\0') + nonce + mac;
+    return node_frame::encode_greeting(m_self->name, nonce, mac);
 }
 
 bool stream_cluster::check_greeting(link& l, std::string_view body)
 {
-    const size_t z = body.find('\0');
-    if (z == std::string_view::npos || body.size() != z + 1 + 16 + 32)
+    node_frame::greeting g;
+    if (!node_frame::decode_greeting(body, g))
         return false;
-    const std::string name(body.substr(0, z));
+    const std::string name(g.name);
     const cluster_node* n = m_nodes.find(name);
     // A removed node (`nodes remove`) is no longer one of the cluster's.
     if (!n || n->number == m_self->number || m_run.node_removed(n->number))
         return false;
-    const std::string_view nonce = body.substr(z + 1, 16), mac = body.substr(z + 17, 32);
+    const std::string_view nonce = g.nonce, mac = g.mac;
     const std::string want =
         socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + name + "|" + m_self->name + "|" + std::string(nonce));
     if (!socketley::crypto::secure_equal(want, mac))
@@ -401,29 +402,22 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
         }
         case 'P':
         {
-            socketley::bytes::reader r(body);
             uint64_t cookie = 0;
             std::string record;
-            if (!r.u64(cookie) || !r.bytes(record, 16u << 20))
+            if (!node_frame::decode_cookie_bytes(body, node_frame::record_cap, cookie, record))
                 return false;
             const uint32_t from = static_cast<uint32_t>(l.peer - 1);
             propose(std::move(record), [this, from, cookie](bool ok) {
                 if (link* back = to_node(from))
-                {
-                    socketley::bytes::writer w;
-                    w.u64(cookie);
-                    w.flag(ok);
-                    send(*back, 'p', w.take());
-                }
+                    send(*back, 'p', node_frame::encode_verdict(cookie, ok));
             });
             return true;
         }
         case 'p':
         {
-            socketley::bytes::reader r(body);
             uint64_t cookie = 0;
             bool ok = false;
-            if (!r.u64(cookie) || !r.flag(ok))
+            if (!node_frame::decode_verdict(body, cookie, ok))
                 return false;
             if (auto it = m_forwarded.find(cookie); it != m_forwarded.end())
             {
@@ -435,51 +429,37 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
         }
         case 'K':
         {
-            socketley::bytes::reader r(body);
-            uint64_t cookie = 0;
-            std::string principal, frame;
-            bool admin = false;
-            if (!r.u64(cookie) || !r.bytes(principal, 1024) || !r.flag(admin) || !r.bytes(frame, 256u << 20))
+            node_frame::kafka_ask ask;
+            if (!node_frame::decode_kafka_ask(body, ask))
                 return false;
+            const uint64_t cookie = ask.cookie;
             const uint32_t from = static_cast<uint32_t>(l.peer - 1);
-            m_run.serve_for_node(std::move(principal), admin, std::move(frame),
+            m_run.serve_for_node(std::move(ask.principal), ask.admin, std::move(ask.frame),
                                  [this, from, cookie](bool ok, std::string_view answer) {
                                      if (link* back = to_node(from))
-                                     {
-                                         socketley::bytes::writer w;
-                                         w.u64(cookie);
-                                         w.bytes(ok ? answer : std::string_view());
-                                         send(*back, 'k', w.take());
-                                     }
+                                         send(*back, 'k', node_frame::encode_cookie_bytes(cookie, ok ? answer : std::string_view()));
                                  });
             return true;
         }
         case 'V':
         {
-            socketley::bytes::reader r(body);
             uint64_t cookie = 0;
             std::string payload;
-            if (!r.u64(cookie) || !r.bytes(payload, 256u << 20))
+            if (!node_frame::decode_cookie_bytes(body, node_frame::payload_cap, cookie, payload))
                 return false;
             const uint32_t from = static_cast<uint32_t>(l.peer - 1);
             m_run.run_verb_local(std::move(payload), [this, from, cookie](bool, std::string_view answer) {
                 if (link* back = to_node(from))
-                {
-                    socketley::bytes::writer w;
-                    w.u64(cookie);
-                    w.bytes(answer);
-                    send(*back, 'v', w.take());
-                }
+                    send(*back, 'v', node_frame::encode_cookie_bytes(cookie, answer));
             });
             return true;
         }
         case 'v':
         case 'k':
         {
-            socketley::bytes::reader r(body);
             uint64_t cookie = 0;
             std::string answer;
-            if (!r.u64(cookie) || !r.bytes(answer, 256u << 20))
+            if (!node_frame::decode_cookie_bytes(body, node_frame::payload_cap, cookie, answer))
                 return false;
             if (auto it = m_asked.find(cookie); it != m_asked.end())
             {
@@ -733,10 +713,7 @@ void stream_cluster::propose(std::string record, std::function<void(bool)> done)
         return done(false);
     const uint64_t cookie = m_next_cookie++;
     m_forwarded[cookie] = std::move(done);
-    socketley::bytes::writer w;
-    w.u64(cookie);
-    w.bytes(record);
-    send(*l, 'P', w.take());
+    send(*l, 'P', node_frame::encode_cookie_bytes(cookie, record));
 }
 
 bool stream_cluster::is_leader() const
@@ -770,10 +747,7 @@ void stream_cluster::ask_controller_verb(std::string payload, std::function<void
         return done(false, "error: no node leads the cluster's controller now; ask again");
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
-    socketley::bytes::writer w;
-    w.u64(cookie);
-    w.bytes(payload);
-    send(*l, 'V', w.take());
+    send(*l, 'V', node_frame::encode_cookie_bytes(cookie, payload));
 }
 
 void stream_cluster::asked(uint64_t cookie, std::function<void(bool, std::string_view)> done)
@@ -790,10 +764,7 @@ void stream_cluster::ask_node_verb(uint32_t node, std::string payload, std::func
         return done(false, "error: no link up to node " + std::to_string(node));
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
-    socketley::bytes::writer w;
-    w.u64(cookie);
-    w.bytes(payload);
-    send(*l, 'V', w.take());
+    send(*l, 'V', node_frame::encode_cookie_bytes(cookie, payload));
 }
 
 bool stream_cluster::send_to(uint32_t node, char tag, std::string_view body)
@@ -813,12 +784,7 @@ void stream_cluster::ask_controller(const kconn& from, std::string frame, std::f
         return done(false, {});
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
-    socketley::bytes::writer w;
-    w.u64(cookie);
-    w.bytes(from.principal);
-    w.flag(from.admin || from.idp_admin);
-    w.bytes(frame);
-    send(*l, 'K', w.take());
+    send(*l, 'K', node_frame::encode_kafka_ask(cookie, from.principal, from.admin || from.idp_admin, frame));
 }
 
 uint64_t stream_cluster::links_up() const

@@ -1,4 +1,5 @@
 #include "stream_run.h"
+#include "stream_node_frames.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -421,20 +422,20 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
         // "<node> <sent ms>": answered with when it was sent and whether the node is fenced, which renews its lease.
         uint32_t n = 0;
         int64_t sent = 0;
-        const auto [p, ec] = std::from_chars(body.data(), body.data() + body.size(), n);
-        if (p < body.data() + body.size())
-            std::from_chars(p + 1, body.data() + body.size(), sent);
+        if (!node_frame::decode_beat(body, n, sent))
+            return false;
         if (n != from || !m_cluster || !m_cluster->is_leader())
             return true;
         m_node_seen[from] = wall::now_ms_coarse();
-        m_cluster->send_to(from, 'b', std::to_string(sent) + " " + (m_fenced.contains(from) ? "1" : "0"));
+        m_cluster->send_to(from, 'b', node_frame::encode_beat_answer(sent, m_fenced.contains(from)));
         return true;
     }
     if (tag == 'b')
     {
         int64_t sent = 0;
-        const auto [p, ec] = std::from_chars(body.data(), body.data() + body.size(), sent);
-        const bool fenced = p + 1 < body.data() + body.size() && p[1] == '1';
+        bool fenced = false;
+        if (!node_frame::decode_beat_answer(body, sent, fenced))
+            return false;
         if (!fenced && m_cluster && m_cluster->controller_broker() >= 0 &&
             node_of_broker(m_cluster->controller_broker()) == from)
             renew_lease(sent + lease_ms);
@@ -444,7 +445,8 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
     {
         // A node stopping: fenced now, not after the session, its partitions led elsewhere at once.
         uint32_t n = 0;
-        std::from_chars(body.data(), body.data() + body.size(), n);
+        if (!node_frame::decode_stopping(body, n))
+            return false;
         if (n != from || !m_cluster || !m_cluster->is_leader())
             return true;
         m_node_seen[from] = wall::now_ms_coarse() - 3600000;
@@ -530,7 +532,7 @@ void stream_run::stop()
             }
         }
         else if (const int32_t cb = m_cluster->controller_broker(); cb >= 0)
-            m_cluster->send_to(node_of_broker(cb), 'S', std::to_string(m_node_number));
+            m_cluster->send_to(node_of_broker(cb), 'S', node_frame::encode_stopping(m_node_number));
         LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": leaving the cluster; the controller leads this "
                   "node's partitions elsewhere first").c_str());
     }

@@ -3011,6 +3011,29 @@ project "fuzz_body_coding"
 
     fuzz_target_settings()
 
+project "fuzz_stream_cluster"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_cluster.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_nodes.cpp",
+        "socketley/runtime/stream/stream_consumer_protocol.cpp",
+        "socketley/runtime/stream/stream_txn.cpp",
+        "socketley/runtime/stream/stream_share.cpp",
+        "socketley/runtime/stream/stream_tier_manifest.cpp",
+        "socketley/runtime/stream/stream_mirror_sources.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 project "fuzz_decompress"
     kind "ConsoleApp"
     language "C++"
@@ -5579,6 +5602,7 @@ project "test_stream"
 
     files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
             "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_consumer_groups.cpp",
+            "socketley/runtime/stream/stream_consumer_protocol.cpp",
             "socketley/runtime/stream/stream_topics.cpp",
             "socketley/shared/util/uuid.cpp",
             "socketley/runtime/stream/stream_acl.cpp", "socketley/runtime/stream/stream_quota.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",

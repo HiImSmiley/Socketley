@@ -2436,6 +2436,7 @@ KEPT_BUDGET = {
     "sievebudget": 76,   # 71 kept, 69 of them lf-
     "decoders": 24,      # 18 kept, all lf-
     "kafka": 8,          # 0 kept
+    "streamcluster": 8,  # 0 kept
     "decompress": 8,     # 0 kept
     "protobufwire": 8,   # 0 kept
     "searchtokenizer": 8,   # 0 kept
@@ -4314,6 +4315,58 @@ def quic_seeds():
         "initial_cut": _quic_dgram(1, i[1][:200]),
     }
 
+# ─────────────────────────────── stream cluster ──────────────────────────────
+#
+# fuzz_stream_cluster: byte 0 the reader (0 nodes file, 1/7 node frame, 2 KIP-848 subscription or assignment,
+# 3 transaction log record, 4 share state, 5 tier manifest, 6 --replicate list then the --replicate-key file).
+
+def _sc_str(s):
+    s = s.encode() if isinstance(s, str) else s
+    return struct.pack(">h", len(s)) + s
+
+def _sc_assignment(parts):
+    b = struct.pack(">hi", 0, len(parts))
+    for t, ps in parts:
+        b += _sc_str(t) + struct.pack(">i", len(ps)) + b"".join(struct.pack(">i", p) for p in ps)
+    return b + struct.pack(">i", -1)
+
+def streamcluster_seeds():
+    nodes = ("self a\n"
+             "node a 10.0.0.1:9092 10.0.0.1:9192 rack=r1\n"
+             "node b 10.0.0.2:9092 10.0.0.2:9192 rack=r2 ca=/etc/socketley/ca.pem\n"
+             "node c [fd00::3]:9092 [fd00::3]:9192\n"
+             "voters a b c\n"
+             "key cluster 0123456789abcdef0123456789abcdef\n")
+    cookie = struct.pack(">Q", 7)
+    out = {
+        "nodes_three": b"\x00" + nodes.encode(),
+        "nodes_short_key": b"\x00self a\nnode a 127.0.0.1:9092 127.0.0.1:9192\nkey k shortsecret\n",
+        "nodes_two_selves": b"\x00self a\nself b\nnode a 127.0.0.1:1 127.0.0.1:2\nkey k 0123456789abcdefXYZ\n",
+        "frame_greeting": b"\x01\x00" + b"node-b\x00" + bytes(range(16)) + bytes(range(32, 64)),
+        "frame_proposal": b"\x01\x01" + cookie + struct.pack(">I", 12) + b"T orders p=3",
+        "frame_verdict": b"\x01\x02" + cookie + b"\x01",
+        "frame_kafka_ask": b"\x01\x03" + cookie + struct.pack(">I", 10) + b"User:alice" + b"\x00" + struct.pack(">I", 4) + b"\x00\x12\x00\x03",
+        "frame_beat": b"\x01\x04" + b"2 1795408982635",
+        "frame_beat_answer": b"\x01\x05" + b"1795408982635 0",
+        "frame_stopping": b"\x01\x06" + b"2",
+        "assignment_v0": b"\x02" + _sc_assignment([("orders", [0, 1, 2]), ("payments", [5])]),
+        "subscription_v1": b"\x02" + struct.pack(">hi", 1, 2) + _sc_str("orders") + _sc_str("payments") + struct.pack(">i", -1) +
+                           struct.pack(">i", 1) + _sc_str("orders") + struct.pack(">ii", 1, 0),
+        "txn_key": b"\x03" + struct.pack(">h", 0) + _sc_str("shop-checkout-1"),
+        "txn_value": b"\x03" + struct.pack(">hqhib", 0, 1 << 50, 3, 60000, 1) + struct.pack(">i", 1) + _sc_str("orders") +
+                     struct.pack(">ii", 1, 2) + struct.pack(">qq", 1795408982635, 1795408982000),
+        "share_empty": b"\x04" + b"\x00" * 16,
+        "manifest": b"\x05" + json.dumps({"version": 1, "topic": "orders", "topic_id": "OF7NMsBGT72KlfBATCkSGw", "partition": 0,
+                                         "segments": [{"base": 0, "last": 99, "epoch": 0, "size": 16356, "max_ts": 1795408982635,
+                                                       "name": "00000000000000000000-0"}]}).encode(),
+        "manifest_path": b"\x05" + b'{"topic":"t","topic_id":"x","partition":0,"segments":[{"base":0,"last":1,"name":"../etc"}]}',
+        "mirrors": b"\x06" + b"branch=10.0.0.9:9092,dr=[fd00::9]:9093\nbranch mechanism=SCRAM-SHA-512 user=hq password=pa#ss tls=true\n"
+                   b"# a comment\ndr user=u password=p ca=/etc/ca.pem\n",
+        "mirrors_typo": b"\x06" + b"branch=10.0.0.9:9092\nbranch pasword=topsecretvalue1\n",
+    }
+    return out
+
+
 def main(argv):
     root = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
     total = 0
@@ -4356,6 +4409,7 @@ def main(argv):
                         ("sievebudget", sievebudget_seeds()),
                         ("decoders", decoders_seeds()),
                         ("kafka", kafka_seeds()),
+                        ("streamcluster", streamcluster_seeds()),
                         ("decompress", decompress_seeds()),
                         ("protobufwire", protobufwire_seeds()),
                         ("searchtokenizer", searchtokenizer_seeds()),

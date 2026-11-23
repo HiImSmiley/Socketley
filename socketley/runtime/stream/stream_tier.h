@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "stream_tier_manifest.h"
 #include "stream_topics.h"
 #include "../../shared/persist/segment_log.h"
 #include "../../shared/storage/s3_client.h"
@@ -34,25 +35,6 @@ namespace socketley::stream
 
 class stream_run;
 struct partition;
-
-struct remote_segment
-{
-    int64_t base{0}, last{0};
-    int32_t epoch{0};
-    uint64_t size{0};
-    int64_t max_ts{-1};
-    // The objects' common name, without the extension.
-    std::string name;
-};
-
-struct tier_manifest
-{
-    std::string topic, topic_id;
-    int32_t partition{0};
-    std::vector<remote_segment> segments;
-};
-std::string manifest_json(const tier_manifest& m);
-bool parse_manifest(std::string_view text, tier_manifest& m);
 
 class tier
 {

@@ -1,0 +1,1 @@
+{"version": 1, "topic": "orders", "topic_id": "OF7NMsBGT72KlfBATCkSGw", "partition": 0, "segments": [{"base": 0, "last": 99, "epoch": 0, "size": 16356, "max_ts": 1795408982635, "name": "00000000000000000000-0"}]}

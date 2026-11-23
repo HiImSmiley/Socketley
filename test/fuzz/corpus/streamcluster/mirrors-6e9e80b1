@@ -1,0 +1,4 @@
+branch=10.0.0.9:9092,dr=[fd00::9]:9093
+branch mechanism=SCRAM-SHA-512 user=hq password=pa#ss tls=true
+# a comment
+dr user=u password=p ca=/etc/ca.pem
