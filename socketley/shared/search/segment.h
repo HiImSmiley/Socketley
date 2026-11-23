@@ -3,6 +3,7 @@
 // documents as written, their words with the field and position of every occurrence, and their field values for
 // filters, facets and sorting. A document is known by its ordinal, the number Meilisearch would give it: the lowest
 // free one when it is first written, kept when it is replaced. Within a segment documents stand in ordinal order.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -126,6 +127,12 @@ struct field_roles
     // bound.  Such a document cannot be updated or cut again from what was stored, so an owner that sets it replaces
     // its documents whole and keeps its text rules.
     size_t doc_limit{0};
+    // The fields a document is stored with (top-level names, `*` for all); unset is every one. `unstored` names those
+    // left out of every document. A field not stored is indexed all the same, but GET shows it not, an update that
+    // merges does not keep it, and the index cannot cut it again: a change of its text rules is refused.
+    std::optional<std::vector<std::string>> stored;
+    std::vector<std::string> unstored;
+    bool stores_all() const { return (!stored || std::find(stored->begin(), stored->end(), "*") != stored->end()) && unstored.empty(); }
 };
 
 struct segment
@@ -327,7 +334,8 @@ struct staged_doc
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter,
                                        const field_roles* roles = nullptr,
-                                       const std::function<uint64_t(std::string_view)>& vocabulary = {});
+                                       const std::function<uint64_t(std::string_view)>& vocabulary = {},
+                                       std::string_view primary_key = {});
 // Several segments made into one, in order, the documents in `drop` and those each later one deletes left out; their
 // text written to `sink` where given, else held in the segment.
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,

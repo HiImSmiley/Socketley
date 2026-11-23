@@ -792,7 +792,8 @@ bool coordinate(const jvalue* v, double& out)
 
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter, const field_roles* roles,
-                                       const std::function<uint64_t(std::string_view)>& vocabulary)
+                                       const std::function<uint64_t(std::string_view)>& vocabulary,
+                                       std::string_view primary_key)
 {
     std::sort(docs.begin(), docs.end(), [](const staged_doc& a, const staged_doc& b) { return a.o < b.o; });
     auto seg = std::make_shared<segment>();
@@ -844,7 +845,24 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         seg->ordinals.push_back(d.o);
         seg->keys.push_back(d.key);
         std::string text;
-        write_json(text, d.doc);
+        if (roles && !roles->stores_all() && d.doc.k == jvalue::kind::object)
+        {
+            // Only the fields the index stores, its primary key always.
+            jvalue kept;
+            kept.k = jvalue::kind::object;
+            for (const auto& [name, x] : d.doc.members)
+            {
+                const bool listed = !roles->stored || std::find(roles->stored->begin(), roles->stored->end(), "*") !=
+                                                          roles->stored->end() ||
+                                    std::find(roles->stored->begin(), roles->stored->end(), name) != roles->stored->end();
+                const bool left = std::find(roles->unstored.begin(), roles->unstored.end(), name) != roles->unstored.end();
+                if (name == primary_key || (listed && !left))
+                    kept.members.emplace_back(name, x);
+            }
+            write_json(text, kept);
+        }
+        else
+            write_json(text, d.doc);
         if (roles && roles->doc_limit && text.size() > roles->doc_limit)
             text = "{\"_cut\":true}";
         seg->docs.push_back(std::move(text));

@@ -793,7 +793,8 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     for (const auto& [name, value] : patch.members)
     {
         bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
-                     name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-mapping" || name == "x-socketley-typesense";
+                     name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-mapping" || name == "x-socketley-typesense" ||
+                     name == "x-socketley-storedAttributes";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -818,6 +819,24 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
             else
             {
                 err = api_fail("bad_request", type_error("." + name, "an object", value));
+                return false;
+            }
+            continue;
+        }
+        // socketley's own: the fields documents are stored with (every one where unset); the others are indexed alone.
+        if (name == "x-socketley-storedAttributes")
+        {
+            bool strings = value.k == jvalue::kind::array;
+            for (const jvalue& x : value.items)
+                strings = strings && x.k == jvalue::kind::string;
+            if (value.k == jvalue::kind::null)
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-storedAttributes"; });
+            else if (strings)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("invalid_settings_stored_attributes",
+                               type_error(".x-socketley-storedAttributes", "an array of strings", value));
                 return false;
             }
             continue;
@@ -1020,6 +1039,24 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
     // geo_point is the documents' point.
     if (const jvalue* m = value_at(s, "x-socketley-mapping"); m && m->k == jvalue::kind::object)
     {
+        // _source as Elasticsearch takes it: off stores no field, includes stores those, excludes leaves those out.
+        if (const jvalue* src = value_at(*m, "_source"); src && src->k == jvalue::kind::object)
+        {
+            if (const jvalue* en = value_at(*src, "enabled"); en && en->k == jvalue::kind::boolean && !en->b)
+                t.roles.stored.emplace();
+            const auto names = [](const jvalue* l, std::vector<std::string>& into) {
+                if (l && l->k == jvalue::kind::array)
+                    for (const jvalue& x : l->items)
+                        if (x.k == jvalue::kind::string)
+                            into.push_back(x.s);
+            };
+            if (const jvalue* inc = value_at(*src, "includes"); inc && inc->k == jvalue::kind::array && !inc->items.empty())
+            {
+                t.roles.stored.emplace();
+                names(inc, *t.roles.stored);
+            }
+            names(value_at(*src, "excludes"), t.roles.unstored);
+        }
         std::vector<std::pair<std::string, const jvalue*>> stack;
         if (const jvalue* props = value_at(*m, "properties"); props && props->k == jvalue::kind::object)
             for (const auto& [name, spec] : props->members)
@@ -1054,6 +1091,12 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
                 for (const auto& [name, x] : sub->members)
                     stack.push_back({path + "." + name, &x});
         }
+    }
+    if (const jvalue* sa = value_at(s, "x-socketley-storedAttributes"); sa && sa->k == jvalue::kind::array)
+    {
+        t.roles.stored.emplace();
+        for (const jvalue& x : sa->items)
+            t.roles.stored->push_back(x.s);
     }
     if (const jvalue* ds = value_at(s, "x-socketley-dates"); ds && ds->k == jvalue::kind::array)
         for (const jvalue& x : ds->items)

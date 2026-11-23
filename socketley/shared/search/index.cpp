@@ -1003,6 +1003,11 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
         out.docs.clear();
         return out;
     };
+    // An index that keeps fields unstored cannot cut its documents again: what it did not store is gone.
+    if (out.rebuild && !v.settings->roles.stores_all() && !v.segs.empty())
+        return fail("invalid_settings_stored_attributes",
+                    "This change cuts every document again, and the index does not store every field "
+                    "(`x-socketley-storedAttributes`): send the documents again into an index with the new settings.");
     // The primary key: the index's, else the one the write names, else the one field of the first document ending
     // in `id`.
     if (pk_hint && out.primary_key && *pk_hint != *out.primary_key)
@@ -1222,7 +1227,7 @@ built_batch index::build(staged_batch& staged, bool ram) const
         return n;
     };
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
-                             *cutter, &staged.settings->roles, vocabulary);
+                             *cutter, &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()));
     seg->index_keys();
     b.seg_id = m_next_seg.fetch_add(1);
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
