@@ -90,7 +90,7 @@ scroll_first=$(E POST '/books/_search?scroll=1m' --data '{"query":{"match":{"tit
 
 # Left alone for 30 s the index writes its RAM segment out: from then on its pages are read from the files.
 for _ in $(seq 1 90); do
-    [ -n "$(find "$T/s" -name 'seg-*' ! -name '*.v' ! -name '*.d' 2>/dev/null)" ] && break
+    [ -n "$(find "$T/s" -name 'seg-*.v' 2>/dev/null)" ] && break
     sleep 1
 done
 same "the index is written to its files" "$([ -n "$(find "$T/s" -name 'seg-*.v')" ] && echo yes)" "yes"
