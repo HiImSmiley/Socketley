@@ -2714,6 +2714,15 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             }
             se->set_archive_credentials(pa.args[++i]);
             return 0;
+        // The nodes of a cluster this runtime is one of, a storage cluster's file.
+        case fnv1a("--nodes"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--nodes requires the absolute path of a file naming this node, every node and their key\n";
+                return 1;
+            }
+            se->set_nodes_file(pa.args[++i]);
+            return 0;
         // Every segment file read back and checked once in this long, as a storage's --scrub.
         case fnv1a("--scrub"):
         {

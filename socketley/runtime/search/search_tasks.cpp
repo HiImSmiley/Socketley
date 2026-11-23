@@ -181,7 +181,7 @@ void search_run::schedule()
     for (auto& tp : m_tasks)
     {
         task& t = *tp;
-        if (t.status != "enqueued" || (t.type != "taskCancelation" && t.type != "taskDeletion"))
+        if (t.status != "enqueued" || t.held || (t.type != "taskCancelation" && t.type != "taskDeletion"))
             continue;
         t.batch = m_next_batch++;
         t.started_ns = now_ns();
@@ -288,7 +288,8 @@ void search_run::schedule()
             head = tp.get();
             break;
         }
-    if (!head)
+    // A task a cluster has not committed yet holds up those after it, which keeps the log's order.
+    if (!head || head->held)
         return;
     std::vector<task*> batch{head};
     if (head->type == "documentAdditionOrUpdate")
@@ -305,6 +306,8 @@ void search_run::schedule()
             }
             if (!after || tp->status != "enqueued")
                 continue;
+            if (tp->held)
+                break;
             if (tp->index_uid != head->index_uid)
                 continue;
             if (tp->type != "documentAdditionOrUpdate" || batch.size() >= 1000 || bytes + tp->body.size() > (100u << 20))

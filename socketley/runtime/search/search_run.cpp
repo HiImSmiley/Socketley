@@ -470,6 +470,8 @@ bool search_run::start(std::string& why)
     // Shard 0 keeps the tasks, and alone runs them.
     if (m_shard == 0)
         load_tasks();
+    if (!setup_cluster(why))
+        return false;
     if (const std::string path(m_owner.get_schema_path()); !path.empty() && m_shard == 0)
     {
         m_schema.set_path(path);
@@ -530,6 +532,7 @@ void search_run::stop()
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().drop_origin(this);
     stop_replica();
+    stop_cluster();
     if (m_bucket)
         m_bucket->stop();
     m_lane.retire(m_loop);
@@ -541,7 +544,7 @@ void search_run::stop()
 
 bool search_run::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_loop.owner_drained(this) && (!m_cluster_wal_token || m_loop.token_inflight(m_cluster_wal_token) == 0);
 }
 
 void search_run::on_loop_turn()
@@ -569,7 +572,7 @@ void search_run::on_loop_turn()
         m_embed_due = false;
         pump_embeddings();
     }
-    if (!m_stopped && m_shard == 0 && !m_declared.empty() && !replica())
+    if (!m_stopped && m_shard == 0 && !m_declared.empty() && !replica() && !cluster_follower())
         pump_sources();
 }
 
@@ -578,6 +581,12 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req)
         return;
+    if (m_cluster && req == &m_cluster->tick_req)
+    {
+        m_cluster->tick_armed = false;
+        cluster_tick();
+        return;
+    }
     if (m_notify && m_notify->owns(req))
     {
         m_notify->on_timer();
@@ -722,7 +731,7 @@ void search_run::retire_day_indexes()
     // --keep: an index whose name ends in its day (logs-2026.11.22, events_2026-11-22) goes whole once that day is
     // older than the bound, as a time series rolls over without ILM (plan 6.2).
     const int64_t keep = m_owner.get_keep_s();
-    if (!keep || m_shard != 0 || m_stopped || replica())
+    if (!keep || m_shard != 0 || m_stopped || replica() || cluster_follower())
         return;
     const int64_t now_ms = now_ns() / 1'000'000;
     // The names first: a deletion can run at once and take its index out of m_indexes.
@@ -829,6 +838,20 @@ std::string search_run::stats() const
         line("replica_resets", "", m_replica_resets);
     }
     line("replica_streams", "", m_replica_streams.size());
+    if (m_cluster)
+    {
+        const auto& n = *m_cluster->node;
+        out += "cluster_node:" + m_cluster->self + "\ncluster_role:" +
+               (n.current_role() == socketley::raft::role::leader ? "leader" : n.leader() ? "follower" : "candidate") +
+               "\ncluster_leader:" + (n.current_role() == socketley::raft::role::leader ? m_cluster->self : cluster_leader_url()) + "\n";
+        line("cluster_term", "", n.term());
+        line("cluster_commit", "", n.commit_index());
+        line("cluster_applied", "", m_cluster->applied);
+        line("cluster_messages_sent", "", m_cluster->sent);
+        line("cluster_messages_received", "", m_cluster->received);
+        line("cluster_messages_dropped", "", m_cluster->dropped);
+        line("cluster_writes_lost", "", m_cluster->lost);
+    }
     if (m_bucket)
     {
         const auto& b = m_bucket->fig();
@@ -1078,10 +1101,23 @@ void search_run::reconcile_schema()
     for (const schema_line& l : m_schema.value())
     {
         const schema_line* prev = declared(l.uid);
-        if (!prev || prev->text != l.text)
+        // In a cluster the leader makes what a line asks for, whichever node led when the line was read.
+        bool changed = !prev || prev->text != l.text;
+        if (m_cluster)
         {
+            const auto led = m_schema_led.find(l.uid);
+            changed = !cluster_follower() && (led == m_schema_led.end() || led->second != l.text);
+        }
+        if (changed)
+        {
+            if (m_cluster)
+                m_schema_led[l.uid] = l.text;
             api_index* ix = find_index(l.uid);
-            if (!ix)
+            bool making = false;
+            for (const auto& t : m_tasks)
+                making = making || (t->type == "indexCreation" && t->index_uid == l.uid &&
+                                    (t->status == "enqueued" || t->status == "processing"));
+            if (!ix && !making)
             {
                 task t;
                 t.type = "indexCreation";
@@ -1527,7 +1563,13 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         r.parts = path_parts(r.path);
-        // A replica's writes are made at its source.
+        // A message of another node of the cluster.
+        if (m_cluster && r.method == "POST" && r.parts.size() == 1 && r.parts[0] == "~raft")
+        {
+            answer(c, cluster_receive(r), r.origin);
+            continue;
+        }
+        // A replica's writes are made at its source, a cluster's at its leader.
         if (auto no = replica_refusal(r, typesense_key))
         {
             answer(c, *no, r.origin);

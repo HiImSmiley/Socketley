@@ -19,6 +19,8 @@
 
 #include <time.h>
 
+#include "../../shared/cluster/raft.h"
+#include "../../shared/cluster/raft_storage.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/cors.h"
 #include "../../shared/http/key_bar.h"
@@ -118,6 +120,9 @@ struct task
     uint64_t received{0};
     // The runtime's own write of the vectors its embedders made: never listed, kept or told of.
     bool internal{false};
+    // In a cluster (--nodes): proposed and not yet committed, so not run; and the log entry that carries it.
+    bool held{false};
+    uint64_t raft_index{0};
 };
 
 class search_run : public io_handler, public socketley::http::conn_hooks, public request_origin
@@ -430,6 +435,48 @@ private:
     bool replica() const;
     // A write a replica refuses: 403 naming where to make it; nullopt for a read.
     std::optional<response> replica_refusal(const request& r, bool typesense);
+
+    // ---- a cluster (search_nodes.cpp, --nodes): the write tasks a Raft log every node holds and runs once committed ----
+    struct cluster_peer
+    {
+        std::string name, url;
+        socketley::raft::node_id id{0};
+        std::unique_ptr<socketley::http_peer> peer;
+        std::deque<std::string> out;
+        bool sending{false};
+    };
+    struct cluster_state
+    {
+        std::string self, key;
+        socketley::raft::node_id id{0};
+        std::vector<cluster_peer> peers;
+        std::unique_ptr<socketley::raft::node> node;
+        socketley::raft::storage::wal wal;
+        socketley::raft::ready pending;
+        socketley::raft::index_t applied{0};
+        uint64_t applied_uid{0};
+        socketley::raft::soft_state soft;
+        std::map<socketley::raft::index_t, uint64_t> held;   // a proposal not yet committed -> its task
+        io_request tick_req{};
+        __kernel_timespec tick_ts{};
+        bool tick_armed{false};
+        uint64_t sent{0}, dropped{0}, received{0}, lost{0};
+    };
+    std::unique_ptr<cluster_state> m_cluster;
+    uint32_t m_cluster_wal_token{0};
+    std::map<std::string, std::string> m_schema_led;   // the --schema lines this node made as the cluster's leader
+    bool setup_cluster(std::string& why);
+    void stop_cluster();
+    bool cluster_follower() const;
+    std::string cluster_leader_url() const;
+    void cluster_pump();
+    void cluster_after_persist(bool ok);
+    void cluster_apply(const socketley::raft::ready& r);
+    void cluster_send(const socketley::raft::message& m);
+    void cluster_flush(cluster_peer& p);
+    response cluster_receive(const request& r);
+    void cluster_tick();
+    bool cluster_propose(task& t);
 
     // ---- the archive (search_tiers.cpp): each index's files copied to --archive once it is quiet; with --keep an old
     // day index is kept there alone and read back when a request names it; --scrub reads every segment file back ----

@@ -1031,6 +1031,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.search_archive = std::string(se->get_archive());
             cfg.search_archive_credentials = std::string(se->get_archive_credentials());
             cfg.search_scrub_s = se->get_scrub_s();
+            cfg.search_nodes = std::string(se->get_nodes_file());
             cfg.search_cache = se->get_cache_bytes();
             cfg.search_max_bytes = se->get_max_bytes();
             cfg.search_notify_targets = std::string(se->get_notify_targets());
@@ -1718,6 +1719,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("archive_credentials", cfg.search_archive_credentials);
             if (cfg.search_scrub_s)
                 append_int_field("scrub", cfg.search_scrub_s);
+            if (!cfg.search_nodes.empty())
+                append_str_field("nodes", cfg.search_nodes);
             append_int_field("cache", cfg.search_cache);
             if (cfg.search_max_bytes > 0)
                 append_int_field("max_bytes", cfg.search_max_bytes);
@@ -2272,6 +2275,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.search_archive = json_get_string(d, "archive");
             cfg.search_archive_credentials = json_get_string(d, "archive_credentials");
             cfg.search_scrub_s = static_cast<int64_t>(json_get_uint32(d, "scrub", 0));
+            cfg.search_nodes = json_get_string(d, "nodes");
             cfg.search_cache = json_get_size(d, "cache", 256ull << 20);
             cfg.search_max_bytes = json_get_size(d, "max_bytes", 0);
             cfg.search_notify_targets = json_get_string(d, "notify_targets");

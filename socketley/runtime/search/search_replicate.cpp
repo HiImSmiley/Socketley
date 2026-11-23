@@ -224,7 +224,7 @@ void search_run::ping_replicas()
 
 std::optional<search_run::response> search_run::replica_refusal(const request& r, bool typesense)
 {
-    if (!replica())
+    if (!replica() && !cluster_follower())
         return std::nullopt;
     const std::string& m = r.method;
     if (m == "GET" || m == "HEAD" || m == "OPTIONS")
@@ -245,25 +245,33 @@ std::optional<search_run::response> search_run::replica_refusal(const request& r
     }
     if (m == "DELETE" && (last == "scroll" || last == "_pit"))
         return std::nullopt;
-    const std::string source(m_owner.get_replicate());
+    const bool led = !replica();
+    const std::string source = led ? cluster_leader_url() : std::string(m_owner.get_replicate());
     std::string at = source;
     while (!at.empty() && at.back() == '/')
         at.pop_back();
     at += r.path + (r.query.empty() ? std::string() : "?" + r.query);
-    const std::string why = "This search runtime is a copy of " + source + "; write there.";
+    const std::string why = led ? (source.empty() ? std::string("The cluster has no leader now; write again shortly.")
+                                                  : "This node does not lead the cluster; write to " + source + ".")
+                                : "This search runtime is a copy of " + source + "; write there.";
     response out;
-    out.status = 403;
-    out.extra = "Location: " + at + "\r\n";
+    // A cluster's follower sends the write on to the leader as it was (307 keeps the method and body).
+    out.status = led ? (source.empty() ? 503 : 307) : 403;
+    if (!source.empty())
+        out.extra = "Location: " + at + "\r\n";
+    if (led && source.empty())
+        out.extra = "Retry-After: 1\r\n";
     const bool es = !typesense && !p.empty() && api_of(r, false) == "elasticsearch";
     if (es)
         out.body = "{\"error\":{\"root_cause\":[{\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) +
-                   "}],\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) + "},\"status\":403}";
+                   "}],\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) +
+                   "},\"status\":" + std::to_string(out.status) + "}";
     else if (typesense)
         out.body = "{\"message\":" + jstr(why) + "}";
     else
     {
-        api_error e = api_fail("read_only_replica", why);
-        e.status = 403;
+        api_error e = api_fail(led ? "not_leader" : "read_only_replica", why);
+        e.status = out.status;
         out.body = e.json();
     }
     ++m_owner.m_stat_refused;

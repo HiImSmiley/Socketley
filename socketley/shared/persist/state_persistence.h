@@ -325,6 +325,7 @@ struct runtime_config
     int64_t search_keep_s = 0;
     std::string search_replicate, search_replicate_key;
     std::string search_archive, search_archive_credentials;
+    std::string search_nodes;
     int64_t search_scrub_s = 0;
     uint64_t search_cache = 256ull << 20;
     uint64_t search_max_bytes = 0;

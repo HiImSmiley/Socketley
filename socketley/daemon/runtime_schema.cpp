@@ -228,6 +228,7 @@ constexpr row rows[] = {
     {"--replicate-key", "H", "path", "Its key", "A file holding an admin key of that search runtime.", "Replication", {}, "/etc/socketley/search.replica-key"},
     {"--archive", "H", "text", "Archive", "An S3 bucket each index's files are copied to; with --keep an old day index is kept there and read back when asked for.", "Archive", {}, "https://s3.example.com/search/home"},
     {"--archive-credentials", "H", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/search.s3"},
+    {"--nodes", "H", "path", "Cluster nodes", "Make it a node of a search cluster whose writes go through one Raft log.", "Cluster", {}, "/etc/socketley/search.nodes"},
     {"--scrub", "H", "duration", "Scrub every", "Read every segment file back once in this long and check it; never unless given.", "Durability", {}, "30d"},
     {"--keep", "H", "duration", "Keep day indexes", "How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given.", "Search", {}, "14d"},
     {"--cache", "H", "size", "Cache", "Memory for the documents opened from disk most recently; 256M unless given.", "Search", {}, "256M"},

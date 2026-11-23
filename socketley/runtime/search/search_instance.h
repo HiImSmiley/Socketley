@@ -65,6 +65,9 @@ public:
     std::string_view get_archive() const { return m_archive; }
     void set_archive_credentials(std::string_view p) { m_archive_credentials = std::string(p); }
     std::string_view get_archive_credentials() const { return m_archive_credentials; }
+    // The file naming this node, every node of its cluster and the key they speak with (--nodes, a storage's form).
+    void set_nodes_file(std::string_view f) { m_nodes = std::string(f); }
+    std::string_view get_nodes_file() const { return m_nodes; }
     // How long a pass reading every segment file back takes (--scrub), in seconds; 0 never.
     void set_scrub_s(int64_t s) { m_scrub_s = s; }
     int64_t get_scrub_s() const { return m_scrub_s; }
@@ -121,6 +124,7 @@ private:
     int64_t m_keep_s{0};
     std::string m_replicate, m_replicate_key;
     std::string m_archive, m_archive_credentials;
+    std::string m_nodes;
     int64_t m_scrub_s{0};
     std::string m_apis{"meilisearch,elasticsearch"};
     uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
