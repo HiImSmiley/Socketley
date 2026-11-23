@@ -350,6 +350,10 @@ fuzz_corpus_of() {
         fuzz_dav_xml)        corpus=davxml ;;
         fuzz_dns_xfr)        corpus=dnsxfr ;;
         fuzz_mdns)           corpus=mdns ;;
+        fuzz_stream_txn_log) corpus=streamtxnlog ;;
+        fuzz_stream_tier_manifest) corpus=streamtiermanifest ;;
+        fuzz_stream_share_state) corpus=streamsharestate ;;
+        fuzz_metrics_otlp)   corpus=metricsotlp ;;
         *)                   corpus= ;;
     esac
 }

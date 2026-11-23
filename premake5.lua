@@ -2939,6 +2939,70 @@ project "fuzz_stream_config"
 
     fuzz_target_settings()
 
+project "fuzz_stream_txn_log"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_txn_log.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_txn.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_stream_tier_manifest"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_tier_manifest.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_tier_manifest.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_stream_share_state"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_share_state.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_share.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_metrics_otlp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_metrics_otlp.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/metrics/metrics_otlp.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_kafka_request"
     kind "ConsoleApp"
     language "C++"
