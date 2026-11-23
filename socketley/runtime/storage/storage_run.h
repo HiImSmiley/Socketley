@@ -70,6 +70,7 @@
 #include "fs_snapshots.h"
 #include "nextcloud/nc_api.h"
 #include "storage_dav.h"
+#include "../../shared/net/mesh_whois.h"
 #include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
 
@@ -1907,8 +1908,21 @@ public:
     const std::vector<share_snapshot>& current_snapshots();
     // `snapshot <share> <name> [remove]`, on shard 0: an error's text, empty when it was made (or removed).
     std::string snapshot_verb(const std::vector<std::string>& words);
+    // The whois file of the mesh runtime `node` (`from = mesh:<node>`, share_P76 5.4), looked at again at most once a
+    // second; null while no good one was read.
+    const socketley::mesh::whois* mesh_whois_of(const std::string& node);
+    // Why the share file cannot be served as it is: a mesh node it names whose whois file is not there. Empty when it
+    // can.
+    std::string mesh_refusal(const share_set& shares);
 private:
     socketley::watched<share_set> m_shares;
+    struct mesh_seen
+    {
+        socketley::mesh::whois file;
+        uint64_t looked{0};
+        bool said{false};
+    };
+    std::unordered_map<std::string, std::unique_ptr<mesh_seen>> m_mesh_whois;
     // The shares' snapshots (fs_snapshots.h), <dir>/.fs/snapshots, looked at again at most once a second.
     socketley::watched<std::vector<share_snapshot>> m_snapshots;
     uint64_t m_snapshots_looked{0};

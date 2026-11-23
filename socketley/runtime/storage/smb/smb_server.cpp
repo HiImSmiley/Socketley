@@ -487,7 +487,7 @@ info_entry connection::entry_of(const open& o) const
     // The mode says what its user may do, as the listing's does -- not what this open asked for (a stat opens to read).
     const fs::share* osh = share_of(o);
     const auto ss = m_sessions.find(o.session);
-    const bool ro = !osh || osh->read_only || (ss != m_sessions.end() && ss->second.guest && !osh->guest_writes);
+    const bool ro = !osh || osh->read_only || (ss != m_sessions.end() && ss->second.who.guest && !osh->guest_writes);
     e.posix_mode     = o.n.has_posix ? o.n.mode & 07777
                        : o.directory ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
     e.uid            = o.n.has_posix ? o.n.uid : o.posix_uid;
@@ -2141,7 +2141,11 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     if (a.anonymous())
     {
         s.guest = true;
-        signed_in(sid, m_cfg.guests, {}, a.flags, !tok.mic.empty(), wrapped, std::move(r));
+        // mesh_login = on: a guest from a mesh address with a user is that user's session, with --anonymous or not.
+        fs::who from = s.who;
+        from.address = m_peer;
+        const bool mesh = m_store.mesh_login_of(from, s.mesh_user, s.mesh_account);
+        signed_in(sid, m_cfg.guests || mesh, {}, a.flags, !tok.mic.empty(), wrapped, std::move(r));
         return;
     }
     // The address's failures on every shard are counted before the password is checked (audit R12-H5).
@@ -2636,6 +2640,12 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
     s.key = std::move(key);
     s.valid = true;
     s.who.guest = s.guest;
+    if (s.guest && !s.mesh_user.empty())
+    {
+        s.who.guest = false;
+        s.who.user = s.mesh_user;
+        s.who.account = s.mesh_account;
+    }
     uint16_t session_flags = 0;
     if (s.guest)
         session_flags |= session_guest;
@@ -2709,7 +2719,8 @@ void connection::do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, s
     {
         bool found = false;
         for (fs::share& sh : m_store.shares(s->who))
-            if (same_name(sh.name, name) && (!s->guest || sh.guest_ok))
+            // A guest is offered a guest share; a guest sign-in mesh_login made its user's session is that user.
+            if (same_name(sh.name, name) && (!s->who.guest || sh.guest_ok))
             {
                 t.share = std::move(sh);
                 found = true;
@@ -2907,7 +2918,7 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
 {
     session& s = m_sessions.at(sid);
     tree& t = s.trees.at(tid);
-    const bool ro = t.share.read_only || (s.guest && !t.share.guest_writes);
+    const bool ro = t.share.read_only || (s.who.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
     if ((ro && writes) || (q.options & opt_directory))
     {
@@ -3170,7 +3181,7 @@ void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, u
     }
     session& s = m_sessions.at(sid);
     const fs::share share = s.trees.at(tid).share;
-    if ((share.read_only || (s.guest && !share.guest_writes)) && (q.desired_access & (access_delete | access_maximum | access_generic_all)))
+    if ((share.read_only || (s.who.guest && !share.guest_writes)) && (q.desired_access & (access_delete | access_maximum | access_generic_all)))
     {
         r(status::access_denied, {});
         return;
@@ -3433,7 +3444,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         create_stream(w, sid, tid, std::move(q), std::move(key), std::move(stream), std::move(r));
         return;
     }
-    const bool ro = t.share.read_only || (s.guest && !t.share.guest_writes);
+    const bool ro = t.share.read_only || (s.who.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
     if (ro && writes)
     {

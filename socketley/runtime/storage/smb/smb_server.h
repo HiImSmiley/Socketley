@@ -277,6 +277,9 @@ private:
         uint64_t   id{0};
         bool       valid{false};
         bool       guest{false};
+        // A guest sign-in that mesh_login made its mesh user's session: the protocol's guest (no key, no signing),
+        // the store's user of this name (who::account says whence).
+        std::string mesh_user, mesh_account;
         // Every request taken sealed and every answer given so (the drive's --smb ...,seal), or a client that has
         // sealed one of its own.
         bool       encrypt{false};

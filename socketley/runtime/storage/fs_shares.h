@@ -42,8 +42,20 @@ struct share_rule
     int64_t commit_after_ms{1000};
     // `time_machine = <size>`: a share a Mac backs up to with Time Machine, its volume this size (0: none).
     uint64_t time_machine_bytes{0};
-    // The addresses it is offered to; empty for any the listener admits.
+    // The addresses it is offered to; empty for any the listener admits (with from_mesh: those alone).
     std::vector<ip_block> from;
+    // `from = mesh:<node>[/tag:<t>]` (share_P76 5.4): the addresses the whois file of the mesh runtime <node> names, a
+    // member's own (not one behind a router), and with a tag only a member that has it.
+    struct mesh_from
+    {
+        std::string node;
+        std::string tag;
+    };
+    std::vector<mesh_from> from_mesh;
+    // `bind_user = mesh`: an SMB, SFTP or FTP session only by the user the client's mesh address belongs to.
+    bool bind_user_mesh{false};
+    // `mesh_login = on`: an SMB guest from a mesh address with a user is that user's session.
+    bool mesh_login{false};
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's
     // policy let them do and short of what they deny (share_P76 6.3.10); `group:<name>` the members of an IAM group,
     // `*` every signed-in user.

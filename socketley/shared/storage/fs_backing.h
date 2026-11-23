@@ -81,6 +81,9 @@ struct share
     uint64_t    time_machine_bytes{0};
     // `squash`: the user an NFS client of the share is (fs::who::user for its requests).
     std::string squash{};
+    // Where squash is a user's name rather than an access key, the source of that name (fs::who::account): "mesh:<node>"
+    // for the mesh user a client's address belongs to (share_P76 5.4), judged by name as an idp account is.
+    std::string squash_account{};
     // `audit`: 0 nothing goes into the audit, 1 its changes, 2 its opens for reading too.
     uint8_t     audit{1};
     // `worm`: how long a file written through the share can be neither overwritten nor removed, 0 for no hold.
@@ -349,6 +352,14 @@ public:
     virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
     // A signed-in session ended by its client (SMB LOGOFF), for the audit.
     virtual void signed_out(const who& w) { (void)w; }
+    // `mesh_login = on` (share_P76 5.4): a guest sign-in from `w`'s address made the session of the mesh user it belongs
+    // to, as the user's name and its source (who::user, who::account); false where no share says so or the address
+    // has no user.
+    virtual bool mesh_login_of(const who& w, std::string& user, std::string& account)
+    {
+        (void)w, (void)user, (void)account;
+        return false;
+    }
     // A script's word (Lua on_session, on_file): whether a signed-in session may go on, whether a file may be opened
     // as asked; allowed where there is none, and asked only when hooks_*() says there is.
     struct file_ask

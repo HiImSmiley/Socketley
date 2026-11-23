@@ -16034,7 +16034,9 @@ NFS needs
 .B squash
 and
 .BR from ,
-or
+a
+.BI from " = mesh:" node
+(its members are their mesh users), or
 .B tls_user
 for clients with certificates.
 .TP
@@ -16177,7 +16179,38 @@ both.
 The addresses and blocks it is offered to, such as
 .BR 192.168.1.0/24 ;
 this machine and private networks only, since SMB is served to no one on the
-Internet.
+Internet. It also takes
+.BI mesh: node
+and
+.BI mesh: node /tag: name\fR,
+the addresses the mesh runtime
+.I node
+of this daemon says belong to its network: a member's own address (with a tag,
+only a member that has it), or an address behind one of its routers. The mesh node
+writes who each address is to its state's
+.B whois
+file at every netmap; the storage reads it again within a second. A share file
+that names a mesh node whose whois file is not there is refused at start. Over NFS
+from such an address the client is the member's mesh user, judged as the storage's
+user of that name, whatever uid AUTH_SYS claims; a member without a user (a tagged
+server) and an address behind a router are the share's
+.BR squash .
+.TP
+.B bind_user
+.B mesh
+lets an SMB, SFTP or FTP session use the share only when its user is the mesh user
+of the address it comes from: a device password stolen from a laptop is no use from
+any other device. Needs a
+.BI from " = mesh:" node\fR.
+.TP
+.B mesh_login
+.B on
+makes an SMB guest sign-in from a member's own mesh address the session of that
+member's user, with or without
+.BR \-\-anonymous ,
+for clients that sign in as guests (macOS, Linux, a television); the session is
+not signed, as no guest session is. Needs a
+.BI from " = mesh:" node\fR.
 .TP
 .B recycle_name
 The name of the recycle view at the share's root,
@@ -16243,10 +16276,7 @@ and the same in any case. Before the first share, the file may name
 (see
 .BR Protection ).
 Settings the drives do not act on yet
-.RB ( encrypt ,
-.BR bind_user ,
-.BR mesh_login ,
-.BR lock_home )
+.RB ( encrypt )
 are refused by name, so a file never seems to do what it does not.
 .PP
 Over WebDAV, a path under

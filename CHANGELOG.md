@@ -110,6 +110,14 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- Network drives and the mesh: a share file's `from = mesh:<node>[/tag:<t>]`
+  offers a share to the addresses a mesh runtime of the daemon names, by the
+  `whois` file each mesh node now writes beside its state at every netmap
+  (`shared/net/mesh_whois`); over NFS such a member is its mesh user, never the uid
+  AUTH_SYS claims; `bind_user = mesh` lets an SMB, SFTP or FTP session in only as
+  the mesh user of its address; `mesh_login = on` makes an SMB guest from a
+  member's address that member's session. A share file naming a mesh node whose
+  whois file is missing is refused at start.
 - Network drives: FTP and FTPS (`--ftp`, `--ftps`, `ftp_ports`), SMB 3.1.1
   compression (LZ77, LZ77+Huffman, LZNT1, Pattern_V1), SMB multichannel (the
   interfaces, session binding, a lost channel leaving the session), persistent handles on

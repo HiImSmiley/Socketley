@@ -314,3 +314,48 @@ TEST_CASE("the drives' own settings at their bounds: commit_after, versions, tim
     CHECK(r.squash == "AKIA1");
     CHECK(one("squash = two words", r) != "taken");
 }
+
+TEST_CASE("the mesh identity: from = mesh:<node>[/tag:<t>], bind_user = mesh, mesh_login = on")
+{
+    const auto one = [](const std::string& setting, socketley::storage::share_rule& out)
+    {
+        share_set s;
+        std::string why;
+        const bool ok = parse_shares("[nfs]\nbucket = bkt\n" + setting + "\n", s, why);
+        if (ok)
+            out = s.shares.front();
+        return ok ? std::string("taken") : why;
+    };
+    socketley::storage::share_rule r;
+    REQUIRE(one("from = 192.168.1.0/24, mesh:home, mesh:lab/tag:k8s", r) == "taken");
+    CHECK(r.from.size() == 1);
+    REQUIRE(r.from_mesh.size() == 2);
+    CHECK(r.from_mesh[0].node == "home");
+    CHECK(r.from_mesh[0].tag.empty());
+    CHECK(r.from_mesh[1].node == "lab");
+    CHECK(r.from_mesh[1].tag == "tag:k8s");
+    // A mesh entry alone, and in any order.
+    REQUIRE(one("from = mesh:home", r) == "taken");
+    CHECK(r.from.empty());
+    CHECK(r.from_mesh.size() == 1);
+    // Not a node name, not a tag, a selector other than a tag.
+    CHECK(one("from = mesh:", r).find("mesh:<node>") != std::string::npos);
+    CHECK(one("from = mesh:Home", r) != "taken");
+    CHECK(one("from = mesh:home/laptop", r) != "taken");
+    CHECK(one("from = mesh:home/group:x", r) != "taken");
+    CHECK(one("from = mesh:home/tag:", r) != "taken");
+    // squash with a mesh entry alone: its members without a user, and routed addresses, are the squash user.
+    REQUIRE(one("protocols = nfs\nfrom = mesh:home\nsquash = AKIA1", r) == "taken");
+    CHECK(r.squash == "AKIA1");
+    // bind_user and mesh_login name the node through from.
+    REQUIRE(one("from = mesh:home\nbind_user = mesh\nmesh_login = on", r) == "taken");
+    CHECK(r.bind_user_mesh);
+    CHECK(r.mesh_login);
+    CHECK(one("bind_user = mesh", r).find("without from = mesh:<node>") != std::string::npos);
+    CHECK(one("from = 10.0.0.0/8\nmesh_login = on", r).find("without from = mesh:<node>") != std::string::npos);
+    CHECK(one("from = mesh:home\nbind_user = yes", r).find("bind_user is mesh") != std::string::npos);
+    CHECK(one("from = mesh:home\nmesh_login = yes", r).find("mesh_login is on") != std::string::npos);
+    REQUIRE(one("from = mesh:home\nbind_user = off\nmesh_login = off", r) == "taken");
+    CHECK(!r.bind_user_mesh);
+    CHECK(!r.mesh_login);
+}

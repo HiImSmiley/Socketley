@@ -3036,6 +3036,27 @@ void storage_staging::copy_from(std::shared_ptr<fs::handle> src, uint64_t from, 
 
 storage_backing::storage_backing(storage_run& run) : m_run(run) {}
 
+bool storage_backing::mesh_login_of(const fs::who& w, std::string& user, std::string& account)
+{
+    const share_set* file = m_run.current_shares();
+    sockaddr_storage peer{};
+    if (!file || !sockaddr_of(w.address, peer))
+        return false;
+    const sockaddr* psa = reinterpret_cast<const sockaddr*>(&peer);
+    for (const share_rule& r : file->shares)
+        if (r.mesh_login && (r.protocols & share_smb))
+            for (const share_rule::mesh_from& m : r.from_mesh)
+                if (const socketley::mesh::whois* wf = m_run.mesh_whois_of(m.node))
+                    if (const auto id = wf->lookup(psa);
+                        id && id->via.empty() && !id->user.empty() && (m.tag.empty() || id->has_tag(m.tag)))
+                    {
+                        user = id->user;
+                        account = "mesh:" + m.node;
+                        return true;
+                    }
+    return false;
+}
+
 std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
 {
     auto c = std::make_shared<conn>();
@@ -3096,6 +3117,10 @@ const share_set* storage_run::current_shares()
         // The lifecycle rules `recycle` keeps, made by the first shard as the file it read says.
         if (read && m_store.shard() == 0)
             recycle_apply(m_shares.value());
+        // A mesh node the new file names without its whois file admits no one by mesh, which the log says.
+        if (read)
+            if (const std::string mesh_why = mesh_refusal(m_shares.value()); !mesh_why.empty())
+                LOG_WARN(("storage: --shares: " + mesh_why + "; no address is taken by it").c_str());
     }
     return &m_shares.value();
 }
@@ -3230,15 +3255,44 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
         // who may list the bucket. Over NFS a client with a verified certificate is the user its name maps to
         // (tls_user); one without, only from `from` and as the `squash` user.
-        if (!(r.protocols & protocol) ||
-            (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
+        if (!(r.protocols & protocol))
             continue;
-        std::string nfs_user;
+        // From the blocks it names, or from an address a mesh node it names says is its network's (share_P76 5.4): a
+        // member's own address, with a tag only a member that has it; behind a router the router's, never a user.
+        const sockaddr* psa = reinterpret_cast<const sockaddr*>(&peer);
+        const bool by_block = !r.from.empty() && addressed && ip_block::any_contains(r.from, psa);
+        std::optional<socketley::mesh::identity> mesh_id;
+        std::string mesh_node;
+        if (!by_block && !r.from_mesh.empty() && addressed)
+            for (const share_rule::mesh_from& m : r.from_mesh)
+                if (const socketley::mesh::whois* wf = m_run.mesh_whois_of(m.node))
+                    if (auto id = wf->lookup(psa); id && (m.tag.empty() || (id->via.empty() && id->has_tag(m.tag))))
+                    {
+                        mesh_id = std::move(id);
+                        mesh_node = m.node;
+                        break;
+                    }
+        if ((!r.from.empty() || !r.from_mesh.empty()) && !by_block && !mesh_id)
+            continue;
+        // The mesh user of the address, where it is a member's own and the member has one.
+        const std::string mesh_user = mesh_id && mesh_id->via.empty() ? mesh_id->user : std::string();
+        // bind_user = mesh: a signed-in session only by that user (an SMB, SFTP or FTP session; NFS is that user).
+        if (r.bind_user_mesh && !nfs && (mesh_user.empty() || user.empty() || user != mesh_user))
+            continue;
+        std::string nfs_user, nfs_account;
         if (nfs)
         {
-            nfs_user = !w.principal.empty() ? tls_user_of(r, w.principal)
-                       : !r.from.empty()    ? r.squash
-                                            : std::string();
+            // A certificate's name; else the mesh user of a member's own address (the uid AUTH_SYS claims is never
+            // taken); else, from what `from` names, the squash user.
+            if (!w.principal.empty())
+                nfs_user = tls_user_of(r, w.principal);
+            else if (!mesh_user.empty())
+            {
+                nfs_user = mesh_user;
+                nfs_account = "mesh:" + mesh_node;
+            }
+            else if (by_block || mesh_id)
+                nfs_user = r.squash;
             if (nfs_user.empty())
                 continue;
         }
@@ -3248,6 +3302,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         {
             fs::who sw = w;
             sw.user = nfs_user;
+            sw.account = nfs_account;
             as_squash = judge(sw);
             if (as_squash->anonymous || !as_squash->user)
                 continue;
@@ -3272,9 +3327,10 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.commit_after_ms = r.commit_after_ms;
         s.time_machine_bytes = r.time_machine_bytes;
         s.squash     = nfs ? nfs_user : r.squash;
+        s.squash_account = nfs ? nfs_account : std::string();
         s.comment    = r.comment;
         s.browseable = r.browseable;
-        s.from_named = !r.from.empty();
+        s.from_named = !r.from.empty() || !r.from_mesh.empty();
         s.persistent = r.persistent;
         s.grants     = grants;
         s.case_sensitive = r.case_sensitive;
@@ -6261,6 +6317,12 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                     add("tls_user=" + std::to_string(r.tls_user.size()) + " names");
                 if (!r.from.empty())
                     add("from=" + std::to_string(r.from.size()) + " blocks");
+                for (const share_rule::mesh_from& m : r.from_mesh)
+                    add("from=mesh:" + m.node + (m.tag.empty() ? std::string() : "/" + m.tag));
+                if (r.bind_user_mesh)
+                    add("bind_user=mesh");
+                if (r.mesh_login)
+                    add("mesh_login=on");
                 if (r.audit != share_audit_writes)
                     add(r.audit == share_audit_off ? "audit=off" : "audit=all");
                 if (!r.av)

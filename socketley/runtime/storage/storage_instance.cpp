@@ -583,6 +583,13 @@ bool storage_instance::setup(event_loop& loop)
             m_graveyard.retire(std::move(run));
             return false;
         }
+        // A `from = mesh:<node>` needs the mesh runtime's whois file (share_P76 5.4).
+        if (why = run->mesh_refusal(shares); !why.empty())
+        {
+            LOG_ERROR(("storage: --shares: " + why).c_str());
+            m_graveyard.retire(std::move(run));
+            return false;
+        }
         run->set_shares_file(m_shares);
     }
     run->set_clamav(m_clamav);

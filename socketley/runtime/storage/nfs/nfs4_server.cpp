@@ -212,6 +212,7 @@ fs::who connection::who_for(const fs::share& s) const
 {
     fs::who w;
     w.user = s.squash;
+    w.account = s.squash_account;
     w.address = m_peer;
     w.protocol = "nfs";
     w.principal = principal();

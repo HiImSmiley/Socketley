@@ -81,8 +81,7 @@ bool block_is_private(const ip_block& b)
 
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
-constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt"};
+constexpr std::string_view not_yet[] = {"encrypt"};
 
 // A size: a number and K, M, G or T (powers of 1024); 0 for none.
 uint64_t size_of(std::string_view value)
@@ -141,11 +140,19 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             return true;
         // squash names who AUTH_SYS clients are, and only from the addresses `from` names: without them it would be
         // anyone's.
-        if (!cur->squash.empty() && cur->from.empty())
+        if (!cur->squash.empty() && cur->from.empty() && cur->from_mesh.empty())
         {
             why = "line " + std::to_string(cur_line) + ": the share " + cur->name +
                   " has squash without from: NFS's AUTH_SYS proves nothing, so squash needs from = <addresses> to say "
                   "whose it is (a client with a certificate needs neither)";
+            return false;
+        }
+        // Whose mesh address a session is comes from the mesh node from names.
+        if ((cur->bind_user_mesh || cur->mesh_login) && cur->from_mesh.empty())
+        {
+            why = "line " + std::to_string(cur_line) + ": the share " + cur->name + " has " +
+                  (cur->bind_user_mesh ? "bind_user = mesh" : "mesh_login = on") +
+                  " without from = mesh:<node>, which names the mesh node that says whose an address is";
             return false;
         }
         if (cur_bucket || valid_bucket_name(cur->bucket))
@@ -358,13 +365,59 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "from")
         {
+            // Addresses and blocks, and mesh:<node>[/tag:<t>], in any order.
+            std::string blocks;
+            cur->from.clear();
+            cur->from_mesh.clear();
+            for (size_t pos = 0; pos <= value.size();)
+            {
+                const size_t comma = std::min(value.find(',', pos), value.size());
+                std::string_view item = value.substr(pos, comma - pos);
+                while (!item.empty() && (item.front() == ' ' || item.front() == '\t'))
+                    item.remove_prefix(1);
+                while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
+                    item.remove_suffix(1);
+                pos = comma + 1;
+                if (!item.starts_with("mesh:"))
+                {
+                    if (!item.empty())
+                        blocks += (blocks.empty() ? "" : ",") + std::string(item);
+                    continue;
+                }
+                share_rule::mesh_from m;
+                const std::string_view rest = item.substr(5);
+                const size_t slash = rest.find('/');
+                m.node = std::string(rest.substr(0, slash));
+                if (slash != std::string_view::npos)
+                    m.tag = std::string(rest.substr(slash + 1));
+                const bool node_ok = !m.node.empty() && m.node.size() <= 63 &&
+                    std::all_of(m.node.begin(), m.node.end(), [](char ch)
+                                { return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'; });
+                if (!node_ok || (slash != std::string_view::npos && (!m.tag.starts_with("tag:") || m.tag.size() < 5)))
+                    return fail("a mesh entry of from is mesh:<node> or mesh:<node>/tag:<tag>, the node a mesh "
+                                "runtime of this daemon, not " + std::string(item));
+                cur->from_mesh.push_back(std::move(m));
+            }
             std::string bad;
-            if (!ip_block::parse_list(value, cur->from, bad))
-                return fail("from is a list of addresses and blocks such as 192.168.1.0/24, not " + bad);
+            if (!blocks.empty() && !ip_block::parse_list(blocks, cur->from, bad))
+                return fail("from is a list of addresses and blocks such as 192.168.1.0/24, or mesh:<node>, not " + bad);
             for (const ip_block& b : cur->from)
                 if (!block_is_private(b))
                     return fail("from names addresses on the internet, which SMB is not served to; name this machine "
                                 "or private networks");
+        }
+        else if (key == "bind_user")
+        {
+            if (value != "mesh" && value != "off")
+                return fail("bind_user is mesh (a session only by the user its mesh address belongs to) or off, not " +
+                            std::string(value));
+            cur->bind_user_mesh = value == "mesh";
+        }
+        else if (key == "mesh_login")
+        {
+            if (value != "on" && value != "off")
+                return fail("mesh_login is on (a guest from a mesh address is its user) or off, not " + std::string(value));
+            cur->mesh_login = value == "on";
         }
         else if (key == "tls_user")
         {
