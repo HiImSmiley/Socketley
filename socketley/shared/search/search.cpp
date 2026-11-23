@@ -411,27 +411,61 @@ public:
     void each_range_position_in(const std::string& prefix, const bitmap& only, F&& fn)
     {
         const auto ranges = prefix_range(prefix);
+        const uint64_t only_n = only.size();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
             for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
-                each_entry_in(i, at, only, fn);
+                each_entry_in(i, at, only, only_n, fn);
     }
     template <typename F>
     void each_position_in(const std::string& w, const bitmap& only, F&& fn)
     {
+        const uint64_t only_n = only.size();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
             const segment& s = *m_v.segs[i];
             const size_t at = s.first_word_at_or_after(w);
             if (at < s.words.size() && s.words[at] == w)
-                each_entry_in(i, at, only, fn);
+                each_entry_in(i, at, only, only_n, fn);
         }
     }
     template <typename F>
-    void each_entry_in(size_t i, size_t at, const bitmap& only, F&& fn)
+    void each_entry_in(size_t i, size_t at, const bitmap& only, uint64_t only_n, F&& fn)
     {
         const segment& s = *m_v.segs[i];
         const bitmap& gone = *m_v.deleted[i];
         const size_t from = s.word_post[at], n = s.word_post[at + 1] - from;
+        const auto take = [&](ordinal o, uint32_t a, uint32_t b) {
+            for (const uint32_t p : s.positions.range(a, b))
+            {
+                const uint16_t fid = pos_fid(p);
+                if (fid < m_f.searchable.size() && m_f.searchable[fid])
+                    fn(o, p);
+            }
+        };
+        // Far fewer documents asked about than the word has (a common word, a page's words bucket): each looked up
+        // in its entries, which are ascending, rather than every entry tested against them.
+        if (n > 256 && only_n * 32 < n)
+        {
+            const size_t end = from + n;
+            const uint32_t first = s.post_doc.at(from), last = s.post_doc.at(end - 1);
+            size_t cur = from;
+            only.each([&](uint32_t o) {
+                if (o < first)
+                    return true;
+                if (o > last)
+                    return false;
+                cur = s.post_doc.lower_bound(cur, end, o);
+                if (cur >= end)
+                    return false;
+                if (s.post_doc.at(cur) != o || (!gone.empty() && gone.contains(o)))
+                    return true;
+                const uint32_t a = s.post_pos.at(cur), b = s.post_pos.at(cur + 1);
+                if (a < b)
+                    take(o, a, b);
+                return true;
+            });
+            return;
+        }
         u32_view bounds;
         bool bad = false;
         size_t e = 0;
@@ -449,12 +483,7 @@ public:
                     return;
                 }
             }
-            for (const uint32_t p : s.positions.range(bounds[k], bounds[k + 1]))
-            {
-                const uint16_t fid = pos_fid(p);
-                if (fid < m_f.searchable.size() && m_f.searchable[fid])
-                    fn(o, p);
-            }
+            take(o, bounds[k], bounds[k + 1]);
         });
     }
 

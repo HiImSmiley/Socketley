@@ -1373,3 +1373,37 @@ TEST_CASE("a word's documents kept with the view are kept per fields searched: a
     std::sort(got.begin(), got.end());
     CHECK(got == v{"1", "3", "4"});
 }
+
+TEST_CASE("a word of many documents ranked for a few: their positions looked up in its entries rank as walked")
+{
+    // "common" in some 3,000 documents over two segments, "zebra" in three: the words bucket ranked holds three, so
+    // the prefix "co"'s positions (a range: 120 more words under it) are found document by document in common's
+    // entries, not by walking them all.
+    auto ix = memory_index();
+    std::vector<std::string> first, second;
+    first.push_back(R"({"id":"b","t":"common zebra"})");
+    for (int i = 0; i < 120; ++i)
+        first.push_back(R"({"id":"w)" + std::to_string(i) + R"(","t":"cox)" + std::to_string(i) + R"("})");
+    for (int i = 0; i < 1500; ++i)
+        first.push_back(R"({"id":"f)" + std::to_string(i) + R"(","t":"common filler"})");
+    for (int i = 1500; i < 3000; ++i)
+    {
+        if (i == 2200)
+            second.push_back(R"({"id":"c","t":"zebra one two three four common"})");
+        second.push_back(R"({"id":"f)" + std::to_string(i) + R"(","t":"filler common"})");
+    }
+    second.push_back(R"({"id":"a","t":"zebra common"})");
+    add(*ix, first);
+    add(*ix, second);
+    for (int round = 0; round < 2; ++round)
+    {
+        // Near and in order, near the other way round, far.
+        const auto got = ids(*ix->current(), q("zebra co"));
+        REQUIRE(got.size() >= 3);
+        CHECK(v(got.begin(), got.begin() + 3) == v{"a", "b", "c"});
+        // The word as written, not a prefix, by the same lookups.
+        const auto whole = ids(*ix->current(), q("zebra common "));
+        REQUIRE(whole.size() >= 3);
+        CHECK(v(whole.begin(), whole.begin() + 3) == v{"a", "b", "c"});
+    }
+}
