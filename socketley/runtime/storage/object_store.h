@@ -1060,10 +1060,11 @@ public:
                     change_origin who, std::function<void(st)> cb);
 
     // A new body made of an existing object's, or of its version `src_version` when that is not empty, with the
-    // metadata `meta` names and the checksum `algo` of its bytes, or none.
+    // metadata `meta` names and the checksum `algo` of its bytes, or none. A copy is a new file with an id of its
+    // own, unless `same_file` (a drive's rename in a bucket that keeps versions): then it keeps the id `meta` records.
     void copy(std::string_view src_bucket, std::string_view src_key, std::string src_version,
               std::string_view dst_bucket, std::string_view dst_key, object_meta meta, checksum_algo algo,
-              std::function<void(put_result)> cb, change_origin who = {});
+              std::function<void(put_result)> cb, change_origin who = {}, bool same_file = false);
     void copy(std::string_view src_bucket, std::string_view src_key, std::string_view dst_bucket,
               std::string_view dst_key, object_meta meta, std::function<void(put_result)> cb,
               checksum_algo algo = checksum_algo::none)

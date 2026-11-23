@@ -5409,6 +5409,70 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
             cb(fs::fs_err::access);
             return;
         }
+        // A bucket that keeps versions keeps the file's under its old name, which the store's move cannot: the new
+        // name is a copy of the file as it is -- its metadata, tags, file id and fs part, so its streams and attributes
+        // go with it -- and the old name gets a delete marker, its versions behind it (share_P76 8.2.3's marker naming
+        // the new key is not there yet). A body stored sealed, packed or in a tier is not copied so.
+        if (m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
+        {
+            if (is_encrypted(m) || is_compressed(m) || is_tiered(m))
+            {
+                cb(fs::fs_err::not_supported);
+                return;
+            }
+            const auto copy = [this, c, s, from, to, cb]()
+            {
+                m_run.m_store.open_object(s.bucket, from, 0, [this, c, s, from, to, cb](open_result o)
+                {
+                    if (o.fd >= 0)
+                        m_run.m_loop.close_fd(o.fd);
+                    if (o.status != st::ok)
+                    {
+                        cb(err_of(o.status));
+                        return;
+                    }
+                    object_meta meta;
+                    meta.content_type = o.meta.content_type;
+                    for (const auto& [k, v] : o.meta.extra)
+                        if (k.starts_with("x-amz-meta-") || k == "cache-control" || k == "content-disposition" ||
+                            k == "content-encoding" || k == "content-language" || k == "expires")
+                            meta.extra.push_back({k, v});
+                    set_tags_extra(meta, tags_of(o.meta));
+                    // The same file: its id (recorded, or the one its old name gives), under which its streams lie.
+                    set_file_id(meta, file_id_of(o.meta, s.bucket, from));
+                    set_fs_extra(meta, o.fs);
+                    m_run.m_store.copy(s.bucket, from, std::string(), s.bucket, to, std::move(meta),
+                                       checksum_algo::none, [this, s, from, to, cb](put_result pr)
+                    {
+                        if (pr.status != st::ok)
+                        {
+                            cb(err_of(pr.status));
+                            return;
+                        }
+                        m_run.notify_put(s.bucket, to, pr.meta);
+                        m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, cb](remove_result rr)
+                        {
+                            if (rr.status == st::ok)
+                                m_run.notify_delete(s.bucket, from);
+                            cb(err_of(rr.status));
+                        });
+                    }, m_run.origin_of(*c), true);
+                });
+            };
+            if (replace)
+            {
+                copy();
+                return;
+            }
+            m_run.m_store.stat_object(s.bucket, to, [copy, cb](st r2, const object_meta& there)
+            {
+                if (r2 == st::ok && !is_delete_marker(there))
+                    cb(fs::fs_err::exists);
+                else
+                    copy();
+            });
+            return;
+        }
         m_run.m_store.move(s.bucket, from, to, replace, m_run.origin_of(*c), [this, s, from, to, m, cb](st r2)
         {
             if (r2 == st::ok)
@@ -5416,7 +5480,6 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                 m_run.notify_delete(s.bucket, from);
                 m_run.notify_put(s.bucket, to, m);
             }
-            // A bucket that keeps versions is renamed by the drive's copy, which comes with fs_move.
             cb(err_of(r2));
         });
     });

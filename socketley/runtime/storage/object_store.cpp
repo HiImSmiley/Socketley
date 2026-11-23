@@ -3211,7 +3211,7 @@ struct copy_state
 
 void object_store::copy(std::string_view src_bucket, std::string_view src_key, std::string src_version,
                         std::string_view dst_bucket, std::string_view dst_key, object_meta meta, checksum_algo algo,
-                        std::function<void(put_result)> cb, change_origin who)
+                        std::function<void(put_result)> cb, change_origin who, bool same_file)
 {
     bucket* sb = find_bucket(src_bucket);
     bucket* db = find_bucket(dst_bucket);
@@ -3233,9 +3233,11 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
     cs->cb         = std::move(cb);
     cs->who        = std::move(who);
     cs->algo       = algo;
-    // The copy is a new object, whose version only its owner gives, and a new file with an id of its own.
+    // The copy is a new object, whose version only its owner gives, and a new file with an id of its own -- or the
+    // file renamed, the id it had.
     clear_version_extra(cs->meta);
-    erase_if(cs->meta.extra, [](const auto& e) { return e.first == file_id_extra; });
+    if (!same_file)
+        erase_if(cs->meta.extra, [](const auto& e) { return e.first == file_id_extra; });
     ++db->active_ops;
     ++m_inflight;
 
