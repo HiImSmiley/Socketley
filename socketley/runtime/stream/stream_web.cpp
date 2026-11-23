@@ -301,6 +301,16 @@ void web_front::respond(const std::shared_ptr<wconn>& c, int status, std::string
 {
     std::string& o = c->out;
     o += "HTTP/1.1 " + std::to_string(status) + " " + socketley::http::status_text(status) + "\r\n";
+    const auto relayed = [&] {
+        if (!c->relayed)
+            return false;
+        auto done = std::move(c->relayed);
+        c->relayed = nullptr;
+        std::string all = std::move(o);
+        o.clear();
+        done(std::move(all));
+        return true;
+    };
     if (!body.empty() || status != 204)
         o.append("Content-Type: ").append(type).append("\r\n");
     o += "Content-Length: " + std::to_string(status == 204 ? 0 : body.size()) + "\r\n";
@@ -309,12 +319,17 @@ void web_front::respond(const std::shared_ptr<wconn>& c, int status, std::string
     o += c->keep_alive ? "\r\n" : "Connection: close\r\n\r\n";
     if (status != 204)
         o.append(body);
+    if (relayed())
+        return;
     m_http.flush(c);
 }
 
 void web_front::finish(const std::shared_ptr<wconn>& c)
 {
     c->waiting = false;
+    // A relayed request has no connection here to resume.
+    if (c->fd < 0)
+        return;
     m_http.resume(c);
 }
 
@@ -843,14 +858,92 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
     });
 }
 
-void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest)
+void web_front::serve_relayed(std::string principal, bool admin, const sockaddr_storage& peer, web_request rq,
+                              bool keep_alive, std::string cors, std::function<void(std::string)> done)
+{
+    auto c = std::make_shared<wconn>();
+    c->fd = -1;
+    c->principal = std::move(principal);
+    c->admin = admin;
+    c->acl_peer = peer;
+    c->keep_alive = keep_alive;
+    c->cors = std::move(cors);
+    c->relayed = std::move(done);
+    m_relayed.push_back(c);
+    std::erase_if(m_relayed, [](const auto& w) { return !w->relayed; });
+    v2_consumers(c, rq, std::string_view(rq.path).substr(11));
+}
+
+void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request& in, std::string_view rest)
 {
     const std::string type = "application/vnd.kafka.v2+json";
+    web_request rq = in;
+    const std::string path_copy(rest);
+    rest = path_copy;
     const size_t slash = rest.find('/');
     const std::string group(rest.substr(0, slash));
     rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
     if (group.empty() || !m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::group, group))
         return respond(c, 403, R"({"error_code":40301,"message":"Not authorized to access group."})", type);
+    // An instance lives on one shard, the one its group and name hash to, whichever shard its requests come to (the
+    // shards share the --web port): a request for another's is passed on and its answer passed back.
+    if (m_run.m_shards > 1 && c->fd >= 0)
+    {
+        std::string id;
+        if (rest.empty() || rest == "/")
+        {
+            json::jvalue d;
+            if (!rq.body.empty() && json::json_reader(rq.body).document(d))
+                id = std::string(json::string_of(d, "name"));
+            if (id.empty())
+            {
+                // Named here, so the shard it hashes to is known before it is made.
+                id = "rest-consumer-" + socketley::random_hex(8);
+                const size_t brace = rq.body.find('{');
+                const bool empty_obj = rq.body.find_first_not_of(" \t\r\n{}") == std::string::npos;
+                rq.body = brace == std::string::npos || empty_obj ? "{\"name\":" + q(id) + "}"
+                                                                 : rq.body.substr(0, brace + 1) + "\"name\":" + q(id) + "," +
+                                                                       rq.body.substr(brace + 1);
+            }
+        }
+        else if (rest.starts_with("/instances/"))
+            id = std::string(rest.substr(11, rest.find('/', 11) == std::string_view::npos ? std::string_view::npos
+                                                                                          : rest.find('/', 11) - 11));
+        const auto owner = static_cast<uint32_t>(internal_partition_of(group + "/" + id, m_run.m_shards));
+        if (!id.empty() && owner != m_run.m_shard)
+        {
+            socketley::bytes::writer w(command_prefix);
+            w.u8(static_cast<uint8_t>(verb::web_consumer));
+            w.bytes(c->principal);
+            w.flag(c->admin);
+            w.bytes(std::string_view(reinterpret_cast<const char*>(&c->acl_peer), sizeof c->acl_peer));
+            w.bytes(rq.method);
+            w.bytes("/consumers/" + group + std::string(rest));
+            w.bytes(rq.query);
+            w.bytes(rq.body);
+            w.bytes(rq.header("accept"));
+            w.bytes(rq.header("content-type"));
+            w.flag(c->keep_alive);
+            w.bytes(c->cors);
+            c->waiting = true;
+            std::weak_ptr<wconn> weak = c;
+            m_run.ask(owner, w.take(), [this, weak](bool ok, std::string_view reply) {
+                auto cc = weak.lock();
+                if (!cc || cc->dead)
+                    return;
+                if (!ok || !reply.starts_with("HTTP/1.1 "))
+                    respond(cc, 503, R"({"error_code":50301,"message":"the shard that keeps this consumer instance did not answer"})",
+                            "application/vnd.kafka.v2+json");
+                else
+                {
+                    cc->out.append(reply);
+                    m_http.flush(cc);
+                }
+                finish(cc);
+            });
+            return;
+        }
+    }
     json::jvalue doc;
     const bool has_body = !rq.body.empty() && json::json_reader(rq.body).document(doc);
     if (rest.empty() || rest == "/")

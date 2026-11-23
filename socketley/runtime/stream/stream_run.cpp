@@ -4101,6 +4101,31 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 return answer("error: " + name + " has " + std::to_string(n) + " partitions");
             return answer(std::to_string(part) + " " + std::to_string(t->owners[part]));
         }
+        case verb::web_consumer:
+        {
+            std::string principal, peer, method, path, query, body, accept, ctype, cors;
+            bool admin = false, keep = true;
+            if (!r.bytes(principal, 1024) || !r.flag(admin) || !r.bytes(peer, sizeof(sockaddr_storage)) || !r.bytes(method, 16) ||
+                !r.bytes(path, 4096) || !r.bytes(query, 4096) || !r.bytes(body, 16u << 20) || !r.bytes(accept, 256) ||
+                !r.bytes(ctype, 256) || !r.flag(keep) || !r.bytes(cors, 4096) || peer.size() != sizeof(sockaddr_storage))
+                return answer("error: the command is cut off");
+            // Only a sibling passes a web request on.
+            if (const std::string& from = request_channel::serving().from; !from.empty() && from != m_owner.get_name())
+                return answer("error: only this stream's shards pass on web requests");
+            if (!m_web)
+                return answer("error: no --web here");
+            sockaddr_storage ss{};
+            std::memcpy(&ss, peer.data(), sizeof ss);
+            web_request rq;
+            rq.method = std::move(method);
+            rq.path = std::move(path);
+            rq.query = std::move(query);
+            rq.body = std::move(body);
+            rq.fields = {{"accept", std::move(accept)}, {"content-type", std::move(ctype)}};
+            m_web->serve_relayed(std::move(principal), admin, ss, std::move(rq), keep, std::move(cors),
+                                 [this, ticket](std::string answer) { complete(ticket, answer); });
+            return;
+        }
         case verb::produce:
         {
             uint32_t part = 0;

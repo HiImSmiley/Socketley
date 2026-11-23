@@ -47,6 +47,8 @@ struct wconn : socketley::http::server_conn
     int64_t idp_signed_in_ms{0};
     // NATS over WebSocket (P4, /~nats): its frames' bytes go to shard 0's NATS front, which answers through this.
     bool nats_ws{false};
+    // A request another shard passed on (a REST consumer instance kept here): no socket, its answer handed back.
+    std::function<void(std::string)> relayed;
 };
 
 class web_front : public socketley::http::conn_hooks
@@ -71,6 +73,10 @@ public:
     // What shard 0's NATS front sent a WebSocket client of this port, or its end.
     void nats_out(uint64_t id, std::string_view bytes, bool close);
 
+    // A REST consumer instance's request passed on by the shard it arrived at, answered here as if it had come here;
+    // `done` hears the whole HTTP answer.
+    void serve_relayed(std::string principal, bool admin, const sockaddr_storage& peer, web_request rq, bool keep_alive,
+                       std::string cors, std::function<void(std::string)> done);
 private:
     // The webhooks taken, by their signature, until their time is past: a delivery sent again is answered and not
     // written twice, as Standard Webhooks asks of a receiver.
@@ -101,6 +107,8 @@ private:
         int64_t last_used_ms{0};
     };
     std::map<std::string, rest_consumer> m_consumers;
+    // Requests passed on from other shards, kept until answered (their callbacks hold them weakly).
+    std::vector<std::shared_ptr<wconn>> m_relayed;
     void v2_consumers(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
     void v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, size_t max_bytes);
     std::string v3_topic(std::string_view topic) const;

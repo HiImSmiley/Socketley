@@ -83,6 +83,8 @@ enum class verb : uint8_t
                               // "part <g>\t<topic>/<p>\t<start>\t<in flight>\t<acquired>\t<archived>" for its share-partitions
     nats_ws = 68,             // u8 op, u32 shard, u64 conn, bytes -> "ok": NATS over --web's WebSocket between a shard
                               // and shard 0 (1 open with the peer, 2 bytes in, 3 closed; 4 bytes out, 5 close)
+    web_consumer = 120,       // principal, flag admin, peer, method, path, query, body, accept, content type, flag keep
+                              // alive, cors -> the whole HTTP answer of a REST consumer instance kept on this shard
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."
