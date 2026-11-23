@@ -171,7 +171,7 @@ void stream_run::pump_dir_moves(int64_t now_ms)
                                      m.error = *result;
                                  }
                              if (result->empty())
-                                 m_part_dirs[name] = dest;
+                                 place_partition(name, dest);
                              else
                                  LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + name + " did not move to " +
                                             dest + ": " + *result).c_str());

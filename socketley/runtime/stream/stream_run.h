@@ -703,10 +703,13 @@ private:
     void notify(std::string_view event, std::string_view fields);
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
-    // JBOD (P3): every --dir, the first m_data_dir; where each partition's directory lies, found or chosen (the one with
-    // most room) on first use.
+    // JBOD (P3): every --dir, the first m_data_dir; where each partition's directory lies, found or chosen on first use
+    // (the directory holding the fewest of this shard's partitions, of those the one with the most room), and how many
+    // each directory holds.
     std::vector<std::string> m_data_dirs;
     mutable std::map<std::string, std::string> m_part_dirs;
+    mutable std::map<std::string, size_t> m_dir_parts;
+    void place_partition(const std::string& name, const std::string& dir) const;
     // AlterReplicaLogDirs: partitions moving to another directory, let go here, copied off the loop, opened again.
     struct dir_move
     {

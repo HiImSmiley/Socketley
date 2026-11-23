@@ -1327,28 +1327,51 @@ std::string stream_run::partition_dir(std::string_view topic, int32_t index) con
         return m_data_dir + "/" + name;
     if (auto it = m_part_dirs.find(name); it != m_part_dirs.end())
         return it->second + "/" + name;
-    // Where it already lies, or the directory with the most room for a new one.
+    // Where it already lies, or for a new one the directory holding the fewest partitions, as Kafka places them, and of
+    // those the one with the most room: by room alone, directories of one filesystem or of disks alike tie on every
+    // partition of a new topic, and the first was given them all.
     std::string best;
+    size_t fewest = SIZE_MAX;
     uint64_t room = 0;
     for (const auto& d : m_data_dirs)
     {
         struct stat st{};
         if (::stat((d + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode))
         {
-            m_part_dirs[name] = d;
+            place_partition(name, d);
             return d + "/" + name;
         }
         struct statvfs fs{};
-        if (::statvfs(d.c_str(), &fs) == 0 && static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize > room)
+        if (::statvfs(d.c_str(), &fs) != 0)
+            continue;
+        const uint64_t free = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
+        const auto n = m_dir_parts.find(d);
+        const size_t held = n == m_dir_parts.end() ? 0 : n->second;
+        if (held < fewest || (held == fewest && free > room))
         {
-            room = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
+            fewest = held;
+            room = free;
             best = d;
         }
     }
     if (best.empty())
         best = m_data_dir;
-    m_part_dirs[name] = best;
+    place_partition(name, best);
     return best + "/" + name;
+}
+
+void stream_run::place_partition(const std::string& name, const std::string& dir) const
+{
+    auto [it, made] = m_part_dirs.try_emplace(name, dir);
+    if (!made)
+    {
+        if (it->second == dir)
+            return;
+        if (auto n = m_dir_parts.find(it->second); n != m_dir_parts.end() && n->second > 0)
+            --n->second;
+        it->second = dir;
+    }
+    ++m_dir_parts[dir];
 }
 
 std::vector<stream_run::broker_entry> stream_run::cluster_brokers(const kconn* c) const
