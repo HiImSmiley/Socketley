@@ -39,6 +39,7 @@ const RT = [
   ['metrics', 'Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs', 'Prometheus, VictoriaMetrics'],
   ['mqtt', 'MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rules', 'Mosquitto'],
   ['proxy', 'HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI', 'HAProxy, nginx'],
+  ['search', 'Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs', 'Meilisearch, Elasticsearch, Typesense'],
   ['server', 'TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path', 'Node.js (ws, uWebSockets.js), Go, nginx'],
   ['storage', 'S3 object storage over a directory, with versioning, replication, a web drive and git', 'MinIO'],
   ['sync', 'One job that carries a directory to a storage, from it, or both ways', 'rclone, mc'],
@@ -54,7 +55,7 @@ const NAV = [
   ['Start', [['', 'Overview', 'home'], ['install', 'Install', 'download'], ['tour', 'Ten-minute tour', 'rocket'], ['concepts', 'Concepts', 'layers'], ['how', 'How it works', 'flow']]],
   ['Performance', [['bench', 'Benchmarks', 'bars']]],
   ['Runtimes', RT.map(r => ['rt/' + r[0], r[0], r[0]])],
-  ['Guides', [['lua', 'Lua scripting', 'code'], ['deploy', 'Deployment', 'shield'], ['operate', 'Operating it', 'eye'], ['cluster', 'Cluster', 'nodes'], ['sdk', 'SDK: C, C++, Rust, Node', 'pkg'], ['examples', 'Examples', 'folder']]],
+  ['Guides', [['lua', 'Lua scripting', 'code'], ['deploy', 'Deployment', 'shield'], ['operate', 'Operating it', 'eye'], ['cluster', 'Cluster', 'nodes'], ['elasticsearch', 'Moving from Elasticsearch', 'search'], ['sdk', 'SDK: C, C++, Rust, Node', 'pkg'], ['examples', 'Examples', 'folder']]],
   ['Reference', [['cli', 'CLI', 'term'], ['flags', 'All flags', 'list'], ['env', 'Environment & files', 'gear'], ['man', 'Manual', 'book']]],
 ];
 const TITLES = Object.fromEntries(NAV.flatMap(g => g[1]).map(([h, t]) => [h, t]));
@@ -245,7 +246,7 @@ function foldSec(s, open) {
 }
 
 // ─── flags ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-const LETTER = { server: 'S', client: 'C', proxy: 'P', cache: 'K', storage: 'T', dns: 'D', sync: 'Y', idp: 'I', db: 'B', mqtt: 'M', mail: 'E', tunnel: 'U', metrics: 'R', mcp: 'X', web: 'W' };
+const LETTER = { server: 'S', client: 'C', proxy: 'P', cache: 'K', storage: 'T', dns: 'D', sync: 'Y', idp: 'I', db: 'B', mqtt: 'M', mail: 'E', tunnel: 'U', metrics: 'R', mcp: 'X', web: 'W', search: 'H' };
 // One flag a row: the flag with what it takes, then what it is; a click opens its entry in the manual beneath.
 function flagRow(f, rt, opts = {}) {
   const ref = rt ? f.ref[rt] : (Object.values(f.ref).find(Boolean) || '');
@@ -625,6 +626,7 @@ const CONTENT = {
   deploy: ['Deployment', 'Guide', 'Running socketley on a machine that matters: the service, permissions, TLS, state, backups and limits.'],
   operate: ['Operating it', 'Guide', 'Is it running, where the log is, why a runtime failed, and what blocks it.'],
   cluster: ['Cluster', 'Guide', 'Daemons on several machines that see each other\'s runtimes, and the opt-in Raft mode.'],
+  elasticsearch: ['Moving from Elasticsearch', 'Guide', 'Pointing an application, a log shipper or Grafana at a search runtime: what carries over, what differs, and how the data moves.'],
   sdk: ['SDK: C, C++, Rust, Node', 'Guide', 'Any runtime inside your own program, with or without a daemon, from C, C++, Rust or Node; or a daemon controlled from one.'],
   cli: ['CLI', 'Reference', 'Every command socketley takes, with its options.'],
   env: ['Environment & files', 'Reference', 'The variables the daemon and the CLI read, and where everything lives on disk.'],

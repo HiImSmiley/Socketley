@@ -1,0 +1,17 @@
+<p class="lead">A <b>search</b> runtime answers full-text, faceted, geo and vector searches over JSON documents. It speaks the Meilisearch API, the Elasticsearch API and the Typesense API on one port, so their clients, SDKs and InstantSearch widgets talk to it unchanged.</p>
+<pre class="code">socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
+curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
+curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'</pre>
+
+<h2>What it does</h2>
+<div class="feats">
+<div><b>Finds as you type</b><p>Prefixes from the first letter, typos by Meilisearch's rules, stemming, compound words, CJK dictionaries; ranking rules, synonyms and stop words.</p></div>
+<div><b>Facets and filters</b><p>Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's <code>_acl</code> shows it only to who may see it.</p></div>
+<div><b>Vectors</b><p>Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.</p></div>
+<div><b>Stays on disk</b><p>Segments read in pages through a bounded cache, a journal that loses no acknowledged write, <code>--keep</code> for day indexes and <code>--archive</code> to S3.</p></div>
+<div><b>Feeds itself</b><p><code>source=db://</code> and <code>source=stream://</code> keep an index in step with a db or a stream; <code>--notify-targets</code> takes a runtime's events.</p></div>
+<div><b>Scales out</b><p><code>--shards</code> splits an index over cores, <code>--replicate</code> keeps a read copy, <code>--nodes</code> runs a Raft cluster of full copies.</p></div>
+</div>
+
+<h2>Works with</h2>
+<p>A <a href="#/rt/db">db</a> or a stream as a source, the <a href="#/rt/idp">idp</a> for tenant tokens and its people search, <a href="#/rt/mail">mail</a> for its message index, <a href="#/rt/metrics">metrics</a> for its log index, and a <a href="#/rt/storage">storage</a> for its archive. Coming from Elasticsearch: <a href="#/elasticsearch">Moving from Elasticsearch</a>.</p>
