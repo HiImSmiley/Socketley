@@ -3,8 +3,12 @@
 // out of what each read (RFC 5531's record marking) and handed whole to its nfs::connection, its replies written back
 // behind their marks. A connection's reading stops while it has many records waiting, so a client is held by TCP.
 //
-// One shard listens: a client's sessions and stateids live in that worker's state_table, which every connection of
-// the client (nconnect) then finds; the opens, locks and bytes are the store's, shared with SMB and WebDAV as ever.
+// Every shard listens, and a connection is served by the shard that keeps its client's state (its client id and
+// sessions, in that worker's state_table): its first COMPOUND names the client (EXCHANGE_ID's owner) or its state (a
+// session or client id, whose first byte is its shard), and a connection another shard keeps is handed there before
+// it is answered, so every connection of a client (nconnect) finds its state. A connection that asks for TLS is
+// handed to shard 0 at its probe, before the handshake that could not be handed. The opens, locks and bytes are the
+// store's, shared with SMB and WebDAV as ever.
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -12,6 +16,8 @@
 
 #include "nfs4_server.h"
 #include "../../../shared/http/conn_server.h"
+
+namespace socketley::storage { class handover_box; }
 
 namespace socketley::storage::nfs
 {
@@ -26,6 +32,9 @@ public:
 
     // The port on `host` (every address of both families with none); false with `why` when it cannot be had.
     bool listen(const std::string& host, uint16_t port, std::string& why);
+    // One shard of `shards`, taking connections at `path_of(shard)` and handing others to theirs.
+    bool listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                         std::string& why);
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
@@ -48,7 +57,16 @@ private:
         std::unique_ptr<nfs::connection> nfs;
         // Inside serve(): a reply made there goes out with the read's flush.
         bool serving{false};
+        // Its shard is decided (by its first call, or as one handed over).
+        bool routed{false};
     };
+    // The shard the first record names, or this one; false while the record is not whole.
+    bool shard_of(std::string_view in, uint32_t& to) const;
+    bool route(const std::shared_ptr<http::server_conn>& sc);
+    std::unique_ptr<handover_box> m_box;
+    uint32_t m_shard{0}, m_shards{1};
+    std::function<std::string(uint32_t)> m_box_path;
+    bool m_adopting{false};
     // Records a connection may have waiting before its reading stops.
     static constexpr size_t max_queued = 32;
 

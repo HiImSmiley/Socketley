@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
+
+#include <unistd.h>
 
 #include <openssl/rand.h>
 
@@ -10,6 +13,7 @@
 #include "../../../shared/crypto/mac.h"
 #include "../../../shared/net/oncrpc.h"
 #include "../../../shared/storage/fs_names.h"
+#include "../../../shared/util/hex.h"
 #include "../../../shared/util/wall_clock.h"
 
 namespace socketley::storage::nfs
@@ -289,6 +293,9 @@ void connection::next_record()
     {
         std::string record = std::move(m_queue.front());
         m_queue.pop_front();
+        // A REPLY is the client's answer to a callback: nothing waits on it, a recall's DELEGRETURN does the work.
+        if (record.size() >= 8 && bytes::load_be32(record.data() + 4) == 1)
+            continue;
         oncrpc::call call;
         if (!oncrpc::parse_call(record, call))
             continue;
@@ -436,6 +443,8 @@ void connection::step(std::shared_ptr<compound> c)
         case op_destroy_clientid:
         {
             const uint64_t id = c->args.u64();
+            if (const auto cl = m_st.clients.find(id); cl != m_st.clients.end())
+                m_st.forget(cl->second.owner);
             m_st.clients.erase(id);
             std::erase_if(m_st.sessions, [id](const auto& p) { return p.second.client == id; });
             done(c, opnum, ok);
@@ -444,24 +453,49 @@ void connection::step(std::shared_ptr<compound> c)
         case op_bind_conn_to_session:
         {
             const std::string id(c->args.fixed(16));
-            c->args.u32();
+            const uint32_t dir = c->args.u32();
             c->args.boolean();
-            if (!m_st.sessions.contains(id))
+            const auto ss = m_st.sessions.find(id);
+            if (ss == m_st.sessions.end())
             {
                 done(c, opnum, badsession);
                 return;
             }
+            // CDFC4_BACK (2) and CDFC4_BACK_OR_BOTH (7) put the back channel here; the fore channel is any connection.
+            const bool back = (dir == 2 || dir == 7) && ss->second.cb_program;
+            if (back)
+            {
+                ss->second.back_send = m_send;
+                ss->second.back_alive = m_alive;
+            }
             xdr::writer w;
             w.fixed(id);
-            w.u32(1);   // CDFS4_FORE
+            w.u32(back ? 3 : 1);   // CDFS4_BOTH, CDFS4_FORE
             w.boolean(false);
             done(c, opnum, ok, w.out());
             return;
         }
         case op_reclaim_complete:
+        {
+            // What this client had before the start is back: the grace period ends once every such client says so.
             c->args.boolean();
+            const auto s = m_st.sessions.find(c->session);
+            const auto cl = s == m_st.sessions.end() ? m_st.clients.end() : m_st.clients.find(s->second.client);
+            if (cl == m_st.clients.end())
+            {
+                done(c, opnum, badsession);
+                return;
+            }
+            if (cl->second.reclaim_done)
+            {
+                done(c, opnum, complete_already);
+                return;
+            }
+            cl->second.reclaim_done = true;
+            m_st.reclaimable.erase(cl->second.owner);
             done(c, opnum, ok);
             return;
+        }
         case op_secinfo_no_name:
         {
             c->args.u32();
@@ -559,9 +593,25 @@ void connection::step(std::shared_ptr<compound> c)
             return;
         }
         case op_delegreturn:
-            c->args.fixed(16);
+        {
+            const std::string sid(c->args.fixed(16));
+            if (!c->args.ok())
+            {
+                done(c, opnum, badxdr);
+                return;
+            }
+            const auto it = m_st.states.find(sid.substr(4));
+            if (it == m_st.states.end() || !it->second.deleg)
+            {
+                done(c, opnum, bad_stateid);
+                return;
+            }
+            if (it->second.handle)
+                it->second.handle->closing([](bool, bool) {});
+            m_st.states.erase(it);
             done(c, opnum, ok);
             return;
+        }
         case op_release_lockowner:
             c->args.u64();
             c->args.opaque(1024);
@@ -649,7 +699,8 @@ void connection::do_exchange_id(const std::shared_ptr<compound>& c)
             return;
         }
         state_table::client cl;
-        cl.id = (static_cast<uint64_t>(m_st.boot) << 32) | m_st.next_client++;
+        cl.id = (static_cast<uint64_t>(m_cfg.shard & 0xFF) << 56) |
+                (static_cast<uint64_t>(m_st.boot & 0xFFFFFF) << 32) | (m_st.next_client++ & 0xFFFFFFFFu);
         cl.owner = owner;
         cl.verifier = verifier;
         found = &m_st.clients.emplace(cl.id, cl).first->second;
@@ -673,7 +724,6 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     const uint64_t client_id = r.u64();
     const uint32_t seq = r.u32();
     const uint32_t flags = r.u32();
-    (void)flags;
     // fore and back channel attributes: headerpadsize, maxrequestsize, maxresponsesize, maxresponsesize_cached,
     // maxoperations, maxrequests, rdma_ird<1>
     uint32_t fore[6], back[6];
@@ -685,11 +735,14 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
         v = r.u32();
     for (uint32_t n = r.count(1); n && r.ok(); --n)
         r.u32();
-    r.u32();   // cb_program
-    // callback security parameters: each a flavor and its body.
+    const uint32_t cb_program = r.u32();
+    // callback security parameters: each a flavor and its body; the first of AUTH_NONE and AUTH_SYS is used.
+    uint32_t cb_flavor = ~0u;
     for (uint32_t n = r.count(8); n && r.ok(); --n)
     {
         const uint32_t flavor = r.u32();
+        if (cb_flavor == ~0u && (flavor == oncrpc::auth_none || flavor == oncrpc::auth_sys))
+            cb_flavor = flavor;
         if (flavor == oncrpc::auth_sys)
         {
             r.u32();
@@ -724,20 +777,30 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     }
     ++cl->second.create_seq;
     cl->second.confirmed = true;
+    m_st.record(cl->second.owner);
     state_table::session s;
     s.client = client_id;
+    const bool back_chan = (flags & session_conn_back_chan) && cb_flavor != ~0u;
+    if (back_chan)
+    {
+        s.back_send = m_send;
+        s.back_alive = m_alive;
+        s.cb_program = cb_program;
+        s.cb_flavor = cb_flavor;
+    }
     const uint32_t slots = std::clamp<uint32_t>(fore[5], 1, state_table::max_slots);
     s.slots.resize(slots);
     s.max_ops = std::clamp<uint32_t>(fore[4], 2, max_ops);
     s.max_request = std::min<uint32_t>(fore[1], max_io + 64 * 1024);
     s.max_response = std::min<uint32_t>(fore[2], max_io + 64 * 1024);
-    const std::string id = random_bytes(16);
+    std::string id = random_bytes(16);
+    id[0] = static_cast<char>(m_cfg.shard & 0xFF);
     m_st.sessions[id] = s;
     xdr::writer w;
     w.fixed(id);
     w.u32(seq);
-    // No back channel: callbacks (recalls) are not sent, which a client without delegations does not need.
-    w.u32(0);
+    // The back channel on this connection where it was asked for: delegations are recalled over it.
+    w.u32(back_chan ? session_conn_back_chan : 0);
     const uint32_t fore_out[6] = {0, s.max_request, s.max_response, std::min<uint32_t>(fore[3], 64 * 1024), s.max_ops,
                                   slots};
     for (const uint32_t v : fore_out)
@@ -1198,100 +1261,143 @@ void connection::do_readdir(const std::shared_ptr<compound>& c)
         return;
     }
     const uint32_t room = std::clamp<uint32_t>(maxcount, 512, max_io);
-    // Entries by their place in the folder: cookie n is the n-th (3 onwards, 0..2 being reserved).
-    const auto emit = [this, c, want, room, cookie](const std::vector<std::pair<std::string, std::pair<fh, fs::node>>>& all,
-                                                    bool complete)
+    const auto cookie_of = [](std::string_view name)
     {
-        xdr::writer w;
-        w.fixed(std::string(8, '\0'));
-        size_t at = cookie >= 3 ? static_cast<size_t>(cookie - 2) : 0;
-        bool full = false;
-        for (; at < all.size(); ++at)
+        // FNV-1a over the name, 63 bits, past the three a client may not be given (RFC 8881 16.24.4).
+        uint64_t h = 1469598103934665603ull;
+        for (const char ch : name)
+            h = (h ^ static_cast<uint8_t>(ch)) * 1099511628211ull;
+        h &= 0x7FFFFFFFFFFFFFFFull;
+        return h < 3 ? h + 3 : h;
+    };
+    const auto sorted = [](std::vector<dir_item>& items)
+    {
+        std::sort(items.begin(), items.end(), [](const dir_item& x, const dir_item& y)
         {
-            xdr::writer e;
-            e.boolean(true);
-            e.u64(at + 3);
-            e.opaque(all[at].first);
-            const auto& [f, n] = all[at].second;
-            e.raw(attrs(f, n, want, c->uid, c->gid, static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size));
-            if (w.size() + e.size() + 16 > room)
-            {
-                full = true;
-                break;
-            }
-            w.raw(e.out());
-        }
-        if (full && w.size() <= 8)
-        {
-            done(c, op_readdir, toosmall);
-            return;
-        }
-        w.boolean(false);
-        w.boolean(!full && complete);
-        done(c, op_readdir, ok, w.out());
+            return x.cookie != y.cookie ? x.cookie < y.cookie : x.name < y.name;
+        });
     };
     if (c->cur.pseudo_root)
     {
-        std::vector<std::pair<std::string, std::pair<fh, fs::node>>> all;
+        dir_list d;
         for (const fs::share& s : my_shares())
         {
-            fh f;
-            f.share = s;
-            f.directory = true;
-            f.key = s.prefix;
-            fs::node n;
-            n.err = fs::fs_err::ok;
-            n.directory = true;
-            all.push_back({s.name, {f, n}});
+            dir_item it;
+            it.cookie = cookie_of(s.name);
+            it.name = s.name;
+            it.f.share = s;
+            it.f.directory = true;
+            it.f.key = s.prefix;
+            it.n.err = fs::fs_err::ok;
+            it.n.directory = true;
+            d.items.push_back(std::move(it));
         }
-        emit(all, true);
+        sorted(d.items);
+        readdir_emit(c, d, cookie, want, room);
         return;
     }
     const fh dir = c->cur;
     auto alive = m_alive;
-    // The whole folder a page at a time (at most 10,000 names), then the client's part of it.
-    struct walk
+    // The folder's change value says whether a listing kept is still it; a backing that keeps none says 0, and a
+    // listing is then kept two seconds.
+    m_store.folder_change(who_for(dir.share), dir.share, dir.key,
+                          [this, alive, c, dir, cookie, want, room, cookie_of, sorted](uint64_t change)
     {
-        std::vector<std::pair<std::string, std::pair<fh, fs::node>>> all;
-        std::function<void(std::string)> page;
-    };
-    auto wk = std::make_shared<walk>();
-    std::weak_ptr<walk> weak = wk;
-    wk->page = [this, alive, c, dir, emit, weak](std::string cursor)
-    {
-        auto self = weak.lock();
-        if (!self)
+        if (!*alive)
             return;
-        m_store.list(who_for(dir.share), dir.share, dir.key, cursor, 1000,
-                     [this, alive, c, dir, emit, self](fs::fs_err e, std::vector<fs::entry> page, std::string next)
+        const int64_t now = socketley::wall::now_ms();
+        for (const auto& d : m_dirs)
+            if (d->share == dir.share.name && d->key == dir.key &&
+                (change ? d->change == change : now - d->at_ms < 2000))
+            {
+                readdir_emit(c, *d, cookie, want, room);
+                return;
+            }
+        auto d = std::make_shared<dir_list>();
+        d->share = dir.share.name;
+        d->key = dir.key;
+        d->change = change;
+        d->at_ms = now;
+        // The whole folder a page at a time, at most a million names.
+        auto page = std::make_shared<std::function<void(std::string)>>();
+        std::weak_ptr<std::function<void(std::string)>> weak = page;
+        *page = [this, alive, c, dir, d, cookie, want, room, cookie_of, sorted, weak](std::string cursor)
         {
-            if (!*alive)
+            auto self = weak.lock();
+            if (!self)
                 return;
-            if (e != fs::fs_err::ok)
+            m_store.list(who_for(dir.share), dir.share, dir.key, cursor, 1000,
+                         [this, alive, c, dir, d, cookie, want, room, cookie_of, sorted, self](
+                             fs::fs_err e, std::vector<fs::entry> entries, std::string next)
             {
-                done(c, op_readdir, status_of(e));
-                return;
-            }
-            for (fs::entry& x : page)
-            {
-                if (x.name.empty())
-                    continue;
-                fh f;
-                f.share = dir.share;
-                f.directory = x.n.directory;
-                f.key = dir.key + x.name + (x.n.directory ? "/" : "");
-                f.file_id = x.n.file_id;
-                self->all.push_back({x.name, {f, x.n}});
-            }
-            if (!next.empty() && self->all.size() < 10000)
-            {
-                self->page(next);
-                return;
-            }
-            emit(self->all, next.empty());
-        });
-    };
-    wk->page({});
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok)
+                {
+                    done(c, op_readdir, status_of(e));
+                    return;
+                }
+                for (fs::entry& x : entries)
+                {
+                    if (x.name.empty())
+                        continue;
+                    dir_item it;
+                    it.cookie = cookie_of(x.name);
+                    it.f.share = dir.share;
+                    it.f.directory = x.n.directory;
+                    it.f.key = dir.key + x.name + (x.n.directory ? "/" : "");
+                    it.f.file_id = x.n.file_id;
+                    it.name = std::move(x.name);
+                    it.n = std::move(x.n);
+                    d->items.push_back(std::move(it));
+                }
+                if (!next.empty() && d->items.size() < 1000000)
+                {
+                    (*self)(next);
+                    return;
+                }
+                sorted(d->items);
+                if (m_dirs.size() >= 4)
+                    m_dirs.erase(m_dirs.begin());
+                m_dirs.push_back(d);
+                readdir_emit(c, *d, cookie, want, room);
+            });
+        };
+        (*page)({});
+    });
+}
+
+void connection::readdir_emit(const std::shared_ptr<compound>& c, const dir_list& d, uint64_t cookie,
+                              const std::vector<uint32_t>& want, uint32_t room)
+{
+    // From the first name after the cookie; the verifier is none (zeros), as every cookie stays good.
+    xdr::writer w;
+    w.fixed(std::string(8, '\0'));
+    auto at = std::upper_bound(d.items.begin(), d.items.end(), cookie,
+                               [](uint64_t ck, const dir_item& it) { return ck < it.cookie; });
+    bool full = false;
+    for (; at != d.items.end(); ++at)
+    {
+        xdr::writer e;
+        e.boolean(true);
+        e.u64(at->cookie);
+        e.opaque(at->name);
+        e.raw(attrs(at->f, at->n, want, c->uid, c->gid, static_cast<uint64_t>(at->n.mtime_ms) << 20 ^ at->n.size));
+        if (w.size() + e.size() + 16 > room)
+        {
+            full = true;
+            break;
+        }
+        w.raw(e.out());
+    }
+    if (full && w.size() <= 8)
+    {
+        done(c, op_readdir, toosmall);
+        return;
+    }
+    w.boolean(false);
+    w.boolean(!full);
+    done(c, op_readdir, ok, w.out());
 }
 
 // ─── Opens, reads and writes ────────────────────────────────────────────────
@@ -1306,6 +1412,15 @@ state_table::open_state* connection::state_of(std::string_view stateid)
     const auto it = m_st.states.find(other);
     if (it == m_st.states.end())
         return nullptr;
+    // A delegation's stateid reads and writes through its client's open of the file (RFC 8881 9.1.4.3).
+    if (it->second.deleg)
+    {
+        for (auto& [o, st] : m_st.states)
+            if (!st.deleg && st.lock_of.empty() && st.client == it->second.client && st.key == it->second.key &&
+                st.share.name == it->second.share.name)
+                return &st;
+        return nullptr;
+    }
     // A lock's stateid reads and writes through its open.
     if (!it->second.lock_of.empty())
     {
@@ -1359,10 +1474,35 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     std::string name;
     if (claim == claim_null)
         name.assign(r.opaque(255));
+    else if (claim == claim_previous)
+        r.u32();   // the delegation it had: none is given here
     else if (claim != claim_fh)
     {
-        done(c, op_open, claim == claim_previous ? no_grace : notsupp);
+        done(c, op_open, notsupp);
         return;
+    }
+    // In the grace period only a client written down before the start opens, and only by reclaiming (RFC 8881 9.11).
+    {
+        const int64_t now = socketley::wall::now_ms();
+        const auto s = m_st.sessions.find(c->session);
+        const auto cl = s == m_st.sessions.end() ? m_st.clients.end() : m_st.clients.find(s->second.client);
+        const bool may_reclaim = cl != m_st.clients.end() && !cl->second.reclaim_done &&
+                                 m_st.reclaimable.count(cl->second.owner);
+        if (claim == claim_previous && !m_st.in_grace(now))
+        {
+            done(c, op_open, no_grace);
+            return;
+        }
+        if (claim == claim_previous && !may_reclaim)
+        {
+            done(c, op_open, reclaim_bad);
+            return;
+        }
+        if (claim != claim_previous && m_st.in_grace(now))
+        {
+            done(c, op_open, grace);
+            return;
+        }
     }
     if (!r.ok())
     {
@@ -1376,7 +1516,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     }
     if (c->cur.pseudo_root)
     {
-        done(c, op_open, claim == claim_fh ? isdir : rofs);
+        done(c, op_open, claim != claim_null ? isdir : rofs);
         return;
     }
     fh target = c->cur;
@@ -1443,7 +1583,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                        ((share_access & share_access_write) ? fs::use_write : 0);
             ask.shares = fs::use_all & ~(((share_deny & 1) ? fs::use_read : 0) | ((share_deny & 2) ? fs::use_write : 0));
             ask.may_wait = false;
-            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, owner_client, node](
+            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client, node](
                                                    fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
             {
                 if (!*alive)
@@ -1463,6 +1603,8 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 s.share = share;
                 s.key = key;
                 s.write = share_access & share_access_write;
+                s.access = share_access;
+                s.deny = share_deny;
                 s.handle = std::move(h);
                 uint32_t seqid = 0;
                 std::string other;
@@ -1473,16 +1615,20 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 f.file_id = node.file_id ? node.file_id : fs::default_file_id(share.bucket, key);
                 c->cur = f;
                 c->has_cur = true;
-                xdr::writer w;
-                w.raw(sid);
-                // change_info: not atomic, before and after unknown to the client alike.
-                w.boolean(false);
-                w.u64(0);
-                w.u64(1);
-                w.u32(open4_result_locktype_posix);
-                w.u32(0);   // attrset bitmap: none
-                w.u32(0);   // OPEN_DELEGATE_NONE
-                done(c, op_open, ok, w.out());
+                const std::string fhb = encode_fh(f);
+                delegate(c, share, key, fhb, share_access & share_access_write, [this, c, sid](std::string deleg)
+                {
+                    xdr::writer w;
+                    w.raw(sid);
+                    // change_info: not atomic, before and after unknown to the client alike.
+                    w.boolean(false);
+                    w.u64(0);
+                    w.u64(1);
+                    w.u32(open4_result_locktype_posix);
+                    w.u32(0);   // attrset bitmap: none
+                    w.raw(deleg);
+                    done(c, op_open, ok, w.out());
+                });
             });
         };
         if (exists)
@@ -2151,9 +2297,10 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
     const uint32_t type = r.u32();
     std::string sid;
     uint64_t off = 0, len = 0;
+    bool reclaim = false;
     if (opnum == op_lock)
     {
-        r.boolean();   // reclaim
+        reclaim = r.boolean();
         off = r.u64();
         len = r.u64();
         const bool new_owner = r.boolean();
@@ -2191,10 +2338,59 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
         done(c, opnum, badxdr);
         return;
     }
+    if (opnum == op_lock && reclaim != m_st.in_grace(socketley::wall::now_ms()))
+    {
+        done(c, opnum, reclaim ? no_grace : grace);
+        return;
+    }
     if (opnum == op_lockt)
     {
-        // Not tested against the table: a client that asks is told there is none, and its LOCK finds out.
-        done(c, opnum, ok);
+        // Tested through an open of the file this table has (its own locks are not in its way), or one made for the
+        // test and let go: whether another's lock covers what a lock of this type would.
+        if (!c->has_cur || c->cur.directory || c->cur.pseudo_root)
+        {
+            done(c, opnum, !c->has_cur ? nofilehandle : isdir);
+            return;
+        }
+        const uint64_t tl = len == ~uint64_t{0} ? ~uint64_t{0} - off : len;
+        const bool w = type == write_lt || type == writew_lt;
+        const auto answer = [this, c, opnum, off, len](bool blocked)
+        {
+            if (!blocked)
+            {
+                done(c, opnum, ok);
+                return;
+            }
+            // LOCK4denied: the range asked (the lock in the way is not told), its type, no owner.
+            xdr::writer d;
+            d.u64(off);
+            d.u64(len);
+            d.u32(write_lt);
+            d.u64(0);
+            d.opaque({});
+            done(c, opnum, denied, d.out());
+        };
+        for (const auto& [other_id, st] : m_st.states)
+            if (st.lock_of.empty() && st.handle && st.key == c->cur.key && st.share.name == c->cur.share.name)
+            {
+                answer(st.handle->blocked(off, tl, w));
+                return;
+            }
+        fs::open_ask ask;
+        ask.uses = 0;
+        ask.shares = fs::use_all;
+        ask.may_wait = false;
+        auto alive = m_alive;
+        m_store.open(who_for(c->cur.share), c->cur.share, c->cur.key, ask,
+                     [alive, answer, off, tl, w](fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
+        {
+            if (!*alive)
+                return;
+            const bool blocked = e == fs::fs_err::ok && h && h->blocked(off, tl, w);
+            if (h)
+                h->closing([](bool, bool) {});
+            answer(blocked);
+        });
         return;
     }
     const std::string other = sid.substr(4);
@@ -2287,6 +2483,157 @@ void connection::do_test_stateid(const std::shared_ptr<compound>& c)
     done(c, op_test_stateid, ok, w.out());
 }
 
+// ─── Delegations ────────────────────────────────────────────────────────────
+
+void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
+                          const std::string& fh, bool write, std::function<void(std::string)> then)
+{
+    const auto none = [then]()
+    {
+        xdr::writer w;
+        w.u32(0);   // OPEN_DELEGATE_NONE
+        then(w.take());
+    };
+    const auto s = m_st.sessions.find(c->session);
+    if (s == m_st.sessions.end() || !s->second.back_send || s->second.back_alive.expired() ||
+        m_st.states.size() >= state_table::max_states)
+    {
+        none();
+        return;
+    }
+    const uint64_t client = s->second.client;
+    // One delegation of a file per client: a second OPEN of it is under the first.
+    for (const auto& [o, st] : m_st.states)
+        if (st.deleg && st.client == client && st.key == key && st.share.name == share.name)
+        {
+            none();
+            return;
+        }
+    // The lease is the client's for this file: its other opens of it do not break it, any other client's do.
+    fs::open_ask ask;
+    ask.uses = 0;
+    ask.shares = fs::use_all;
+    ask.may_wait = false;
+    ask.lease.key = "nfs:" + std::to_string(client) + ":" + key;
+    ask.lease.want = fs::cache_read | fs::cache_handle | (write ? fs::cache_write : 0);
+    auto alive = m_alive;
+    const std::string session = c->session;
+    m_store.open(who_for(share), share, key, ask,
+                 [this, alive, share, key, fh, write, client, session, none, then](
+                     fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got got)
+    {
+        if (!*alive)
+        {
+            if (h)
+                h->closing([](bool, bool) {});
+            return;
+        }
+        const bool read = e == fs::fs_err::ok && h && (got.lease_state & fs::cache_read) && !got.breaking;
+        const bool wr = read && write && (got.lease_state & fs::cache_write);
+        if (!read || (write && !wr))
+        {
+            if (h)
+                h->closing([](bool, bool) {});
+            none();
+            return;
+        }
+        state_table::open_state d;
+        d.client = client;
+        d.share = share;
+        d.key = key;
+        d.deleg = wr ? 2 : 1;
+        d.session = session;
+        d.fh = fh;
+        d.handle = h;
+        uint32_t seqid = 0;
+        std::string other;
+        const std::string sid = new_stateid(std::move(d), seqid, other);
+        // A break of the lease, which another client's open makes, is the delegation's recall.
+        h->on_break([this, alive, other](const fs::lease_break&)
+        {
+            if (*alive)
+                recall(other);
+        });
+        xdr::writer w;
+        w.u32(wr ? 2 : 1);   // OPEN_DELEGATE_WRITE, OPEN_DELEGATE_READ
+        w.raw(sid);
+        w.boolean(false);    // recall
+        if (wr)
+        {
+            // nfs_space_limit4: NFS_LIMIT_SIZE, no limit.
+            w.u32(1);
+            w.u64(~uint64_t{0});
+        }
+        // nfsace4: ALLOW, no flags, no mask, no one: the client asks ACCESS for what it may do.
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        w.opaque({});
+        then(w.take());
+    });
+}
+
+void connection::recall(const std::string& other)
+{
+    const auto d = m_st.states.find(other);
+    if (d == m_st.states.end() || !d->second.deleg)
+        return;
+    const auto s = m_st.sessions.find(d->second.session);
+    const auto alive = s == m_st.sessions.end() ? std::shared_ptr<bool>() : s->second.back_alive.lock();
+    if (!alive || !*alive || !s->second.back_send)
+    {
+        // No way to tell the client: the delegation is given up, and the break goes on.
+        if (d->second.handle)
+            d->second.handle->closing([](bool, bool) {});
+        m_st.states.erase(d);
+        return;
+    }
+    state_table::session& ss = s->second;
+    // CB_COMPOUND (program cb_program, version 1, procedure 1): CB_SEQUENCE on the back slot, then CB_RECALL.
+    xdr::writer w;
+    w.u32(m_cb_xid++);
+    w.u32(0);   // CALL
+    w.u32(2);
+    w.u32(ss.cb_program);
+    w.u32(1);
+    w.u32(1);
+    if (ss.cb_flavor == oncrpc::auth_sys)
+    {
+        xdr::writer cred;
+        cred.u32(static_cast<uint32_t>(socketley::wall::now_sec()));
+        cred.opaque("socketley");
+        cred.u32(0);
+        cred.u32(0);
+        cred.u32(0);
+        w.u32(oncrpc::auth_sys);
+        w.opaque(cred.out());
+    }
+    else
+    {
+        w.u32(oncrpc::auth_none);
+        w.opaque({});
+    }
+    w.u32(oncrpc::auth_none);
+    w.opaque({});
+    w.opaque({});   // tag
+    w.u32(1);       // minor version
+    w.u32(0);       // callback_ident (not used in 4.1)
+    w.u32(2);
+    w.u32(11);      // OP_CB_SEQUENCE
+    w.fixed(d->second.session);
+    w.u32(++ss.cb_seq);
+    w.u32(0);
+    w.u32(0);
+    w.boolean(false);
+    w.u32(0);       // referring call lists
+    w.u32(4);       // OP_CB_RECALL
+    w.u32(d->second.seqid);
+    w.fixed(other);
+    w.boolean(false);   // truncate
+    w.opaque(d->second.fh);
+    ss.back_send(w.take());
+}
+
 // ─── NFSv4.1: OPEN_DOWNGRADE ────────────────────────────────────────────────
 
 void connection::do_open_downgrade(const std::shared_ptr<compound>& c)
@@ -2294,7 +2641,7 @@ void connection::do_open_downgrade(const std::shared_ptr<compound>& c)
     const std::string sid(c->args.fixed(16));
     c->args.u32();
     const uint32_t access = c->args.u32() & share_access_both;
-    c->args.u32();
+    const uint32_t deny = c->args.u32() & 3;
     if (!c->args.ok())
     {
         done(c, op_open_downgrade, badxdr);
@@ -2306,18 +2653,66 @@ void connection::do_open_downgrade(const std::shared_ptr<compound>& c)
         done(c, op_open_downgrade, bad_stateid);
         return;
     }
-    if (!access || (access & share_access_write && !it->second.write))
+    // Each a part of what the open had (RFC 8881 18.18.3).
+    if (!access || (access & ~it->second.access) || (deny & ~it->second.deny))
     {
         done(c, op_open_downgrade, inval);
         return;
     }
-    // The open writes no more when write is dropped; its share modes stay what it opened with until it closes.
+    const std::string other = it->first;
+    const auto answer = [this, c, other]()
+    {
+        const auto s = m_st.states.find(other);
+        if (s == m_st.states.end())
+        {
+            done(c, op_open_downgrade, bad_stateid);
+            return;
+        }
+        ++s->second.seqid;
+        xdr::writer w;
+        w.u32(s->second.seqid);
+        w.fixed(other);
+        done(c, op_open_downgrade, ok, w.out());
+    };
+    if (access == it->second.access && deny == it->second.deny)
+    {
+        answer();
+        return;
+    }
+    // The open table's entry made again with what is left, so a share mode dropped lets others in at once: the old
+    // let go first, as the new one asks no more than it had.
     it->second.write = access & share_access_write;
-    ++it->second.seqid;
-    xdr::writer w;
-    w.u32(it->second.seqid);
-    w.fixed(it->first);
-    done(c, op_open_downgrade, ok, w.out());
+    it->second.access = access;
+    it->second.deny = deny;
+    if (it->second.handle)
+        std::exchange(it->second.handle, nullptr)->closing([](bool, bool) {});
+    fs::open_ask ask;
+    ask.uses = ((access & share_access_read) ? fs::use_read : 0) | ((access & share_access_write) ? fs::use_write : 0);
+    ask.shares = fs::use_all & ~(((deny & 1) ? fs::use_read : 0) | ((deny & 2) ? fs::use_write : 0));
+    ask.may_wait = false;
+    auto alive = m_alive;
+    const fs::share share = it->second.share;
+    m_store.open(who_for(share), share, it->second.key, ask,
+                 [this, alive, c, other, answer](fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
+    {
+        if (!*alive)
+            return;
+        const auto s = m_st.states.find(other);
+        if (s == m_st.states.end())
+        {
+            if (h)
+                h->closing([](bool, bool) {});
+            done(c, op_open_downgrade, bad_stateid);
+            return;
+        }
+        if (e != fs::fs_err::ok)
+        {
+            done(c, op_open_downgrade, status_of(e));
+            return;
+        }
+        s->second.handle = std::move(h);
+        answer();
+    });
 }
 
 // ─── NFSv4.2 (RFC 7862) ─────────────────────────────────────────────────────
@@ -3007,6 +3402,61 @@ void connection::do_xattr(const std::shared_ptr<compound>& c, uint32_t opnum)
     });
 }
 
+void state_table::load(const std::string& path, int64_t now_ms, uint32_t lease_secs)
+{
+    m_records_path = path;
+    if (path.empty())
+        return;
+    // An owner a line, in hex.
+    if (FILE* f = std::fopen(path.c_str(), "re"))
+    {
+        char line[2200];
+        while (std::fgets(line, sizeof line, f))
+        {
+            std::string_view l(line);
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
+                l.remove_suffix(1);
+            std::string owner;
+            if (!l.empty() && hex_decode(l, owner))
+                m_recorded.insert(std::move(owner));
+        }
+        std::fclose(f);
+    }
+    reclaimable = m_recorded;
+    grace_until_ms = now_ms + static_cast<int64_t>(lease_secs) * 1000;
+}
+
+void state_table::write_records() const
+{
+    if (m_records_path.empty())
+        return;
+    // Written whole beside the old and moved over it, so a start never reads half a list.
+    const std::string tmp = m_records_path + ".new";
+    FILE* f = std::fopen(tmp.c_str(), "we");
+    if (!f)
+        return;
+    bool ok = true;
+    for (const std::string& o : m_recorded)
+        ok = ok && std::fputs((hex_encode(o) + "\n").c_str(), f) >= 0;
+    ok = std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0 && ok;
+    std::fclose(f);
+    if (!ok || std::rename(tmp.c_str(), m_records_path.c_str()) != 0)
+        std::remove(tmp.c_str());
+}
+
+void state_table::record(const std::string& owner)
+{
+    if (m_recorded.insert(owner).second)
+        write_records();
+}
+
+void state_table::forget(const std::string& owner)
+{
+    reclaimable.erase(owner);
+    if (m_recorded.erase(owner))
+        write_records();
+}
+
 size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
 {
     // A client that has not renewed in two leases is gone: its sessions, and its opens closed with their writes
@@ -3018,6 +3468,8 @@ size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
             gone.push_back(id);
     for (const uint64_t id : gone)
     {
+        if (const auto cl = clients.find(id); cl != clients.end())
+            forget(cl->second.owner);
         clients.erase(id);
         std::erase_if(sessions, [id](const auto& p) { return p.second.client == id; });
         for (auto it = states.begin(); it != states.end();)

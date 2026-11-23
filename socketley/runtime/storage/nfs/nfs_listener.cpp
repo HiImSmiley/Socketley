@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include "nfs4_proto.h"
+#include "../conn_handover.h"
 #include "../../../shared/crypto/tls_context.h"
 #include "../../../shared/net/oncrpc.h"
 #include "../../../shared/util/wall_clock.h"
@@ -39,12 +41,93 @@ listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, n
       m_server(loop, this, rt, *this, max_conns)
 {
     m_state.boot = static_cast<uint32_t>(socketley::wall::now_sec());
+    m_state.load(m_cfg.records_path, socketley::wall::now_ms(), m_cfg.lease_secs);
     // A READ's MiB is sealed by the kernel once the connection speaks TLS.
     if (m_tls)
         m_server.use_kernel_tls(64u << 10);
 }
 
 listener::~listener() = default;
+
+bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                               std::string& why)
+{
+    if (shards <= 1)
+        return true;
+    m_box = std::make_unique<handover_box>(m_loop);
+    m_shard = shard;
+    m_shards = shards;
+    m_box_path = std::move(path_of);
+    return m_box->open(m_box_path(shard), [this](int fd, std::string backlog)
+    {
+        m_adopting = true;
+        if (!m_server.adopt(fd, backlog))
+            ::close(fd);
+        m_adopting = false;
+    }, why);
+}
+
+bool listener::shard_of(std::string_view in, uint32_t& to) const
+{
+    to = m_shard;
+    size_t used = 0;
+    bool bad = false;
+    std::string record;
+    if (!oncrpc::take_record(in, used, record, bad))
+        return bad;
+    oncrpc::call call;
+    if (!oncrpc::parse_call(record, call) || call.prog != nfs_program)
+        return true;
+    // RPC-over-TLS's probe: TLS clients are shard 0's.
+    if (call.proc == proc_null)
+    {
+        if (call.cred_flavor == oncrpc::auth_tls)
+            to = 0;
+        return true;
+    }
+    if (call.proc != proc_compound)
+        return true;
+    xdr::reader r(call.args);
+    r.opaque(64);
+    r.u32();
+    if (r.u32() == 0)
+        return true;
+    const uint32_t op = r.u32();
+    uint32_t named = m_shard;
+    if (op == op_exchange_id)
+    {
+        r.fixed(8);
+        const std::string_view owner = r.opaque(1024);
+        uint32_t h = 2166136261u;
+        for (const char ch : owner)
+            h = (h ^ static_cast<uint8_t>(ch)) * 16777619u;
+        named = h % m_shards;
+    }
+    else if (op == op_sequence || op == op_bind_conn_to_session || op == op_destroy_session)
+    {
+        const std::string_view sid = r.fixed(16);
+        named = sid.empty() ? m_shard : static_cast<uint8_t>(sid[0]);
+    }
+    else if (op == op_create_session || op == op_destroy_clientid)
+        named = static_cast<uint32_t>(r.u64() >> 56);
+    // State of a start with other shards is no shard's now: answered here, which says it is stale.
+    if (r.ok() && named < m_shards)
+        to = named;
+    return true;
+}
+
+bool listener::route(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    uint32_t to = m_shard;
+    if (!shard_of(c->in.view(), to))
+        return false;
+    c->routed = true;
+    if (to == m_shard || c->unsent() != 0 || c->in_held || !m_box->give(m_box_path(to), c->fd, c->in.view()))
+        return false;
+    m_server.give_away(sc);
+    return true;
+}
 
 void listener::on_cqe(struct io_uring_cqe* cqe)
 {
@@ -64,6 +147,8 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
 
 void listener::stop()
 {
+    if (m_box)
+        m_box->close();
     m_server.stop();
 }
 
@@ -83,6 +168,8 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
     if (m_on_accept)
         m_on_accept();
     auto* c = static_cast<conn*>(sc.get());
+    if (m_adopting)
+        c->routed = true;
     std::weak_ptr<http::server_conn> weak = sc;
     c->nfs = std::make_unique<nfs::connection>(m_cfg, m_state, m_store, peer_text(c->peer), [this, weak](std::string body)
     {
@@ -121,6 +208,14 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
         return;
     if (!c->nfs)
         accepted(sc);
+    // A connection whose client another shard keeps goes there before anything of it is answered here.
+    if (m_box && !c->routed)
+    {
+        if (route(sc))
+            return;
+        if (!c->routed)
+            return;
+    }
     c->serving = true;
     while (http::conn_server::takes_more(*c) && c->nfs->queued() < max_queued)
     {

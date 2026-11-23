@@ -5141,10 +5141,9 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
 
 bool storage_run::nfs_start(std::string& err)
 {
-    // One shard serves NFS: a client's sessions and stateids are that worker's (nfs_listener.h).
-    if (m_store.shard() != 0)
-        return true;
+    // Every shard serves NFS, each client's state on one of them (nfs_listener.h).
     nfs::nfs_config cfg;
+    cfg.shard = static_cast<uint32_t>(m_store.shard());
     // The key filehandles are sealed with, kept in <dir>/.fs/fh.key (0600) so a handle holds across restarts.
     const std::string dir = m_store.options().dir + "/.fs";
     const std::string path = dir + "/fh.key";
@@ -5153,40 +5152,45 @@ bool storage_run::nfs_start(std::string& err)
         err = "storage: --nfs: cannot make " + dir + ": " + std::strerror(errno);
         return false;
     }
+    // One key for every shard: made by whichever shard comes first, linked into place whole (link() never replaces),
+    // and read by all of them, the first too, so none ever seals with a key another does not have.
     char key[32];
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd >= 0)
+    if (fd < 0)
     {
-        const ssize_t n = ::read(fd, key, sizeof key);
-        ::close(fd);
-        if (n != static_cast<ssize_t>(sizeof key))
-        {
-            err = "storage: --nfs: " + path + " is not a key of 32 bytes; remove it to have one made (every NFS "
-                  "client then mounts again)";
-            return false;
-        }
-    }
-    else
-    {
-        if (RAND_bytes(reinterpret_cast<unsigned char*>(key), sizeof key) != 1)
+        char fresh[32];
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(fresh), sizeof fresh) != 1)
         {
             err = "storage: --nfs: no random bytes for the filehandle key";
             return false;
         }
-        const std::string tmp = path + ".new";
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        const bool written = fd >= 0 && ::write(fd, key, sizeof key) == static_cast<ssize_t>(sizeof key) &&
-                             ::fsync(fd) == 0;
-        if (fd >= 0)
-            ::close(fd);
-        if (!written || ::rename(tmp.c_str(), path.c_str()) != 0)
+        const std::string tmp = path + ".new" + std::to_string(m_store.shard());
+        const int w = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        const bool written = w >= 0 && ::write(w, fresh, sizeof fresh) == static_cast<ssize_t>(sizeof fresh) &&
+                             ::fsync(w) == 0;
+        if (w >= 0)
+            ::close(w);
+        ::OPENSSL_cleanse(fresh, sizeof fresh);
+        if (!written || (::link(tmp.c_str(), path.c_str()) != 0 && errno != EEXIST))
         {
             ::unlink(tmp.c_str());
             err = "storage: --nfs: cannot write " + path + ": " + std::strerror(errno);
             return false;
         }
+        ::unlink(tmp.c_str());
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    const ssize_t got = fd >= 0 ? ::read(fd, key, sizeof key) : -1;
+    if (fd >= 0)
+        ::close(fd);
+    if (got != static_cast<ssize_t>(sizeof key))
+    {
+        err = "storage: --nfs: " + path + " is not a key of 32 bytes; remove it to have one made (every NFS "
+              "client then mounts again)";
+        return false;
     }
     cfg.fh_key.assign(key, sizeof key);
+    cfg.records_path = dir + "/nfs-clients." + std::to_string(m_store.shard());
     ::OPENSSL_cleanse(key, sizeof key);
     cfg.write_verifier.resize(8);
     if (RAND_bytes(reinterpret_cast<unsigned char*>(cfg.write_verifier.data()), 8) != 1)
@@ -5209,6 +5213,13 @@ bool storage_run::nfs_start(std::string& err)
               (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
         m_nfs.reset();
         return false;
+    }
+    if (m_store.shards() > 1)
+    {
+        const std::string name(m_owner.get_name());
+        if (!m_nfs->listen_handover(static_cast<uint32_t>(m_store.shard()), m_store.shards(),
+                                    [name](uint32_t s) { return storage_instance::nfs_shard_socket(name, s); }, why))
+            LOG_WARN(("storage " + name + ": NFS connections are not handed between shards -- " + why).c_str());
     }
     return true;
 }

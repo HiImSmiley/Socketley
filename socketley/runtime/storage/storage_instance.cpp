@@ -224,6 +224,12 @@ std::string storage_instance::smb_shard_socket(std::string_view runtime_name, ui
                                                 std::string(runtime_name) + ".smb" + std::to_string(shard));
 }
 
+std::string storage_instance::nfs_shard_socket(std::string_view runtime_name, uint32_t shard)
+{
+    return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
+                                                std::string(runtime_name) + ".nfs" + std::to_string(shard));
+}
+
 bool storage_instance::smb_quic() const
 {
     socketley::storage::smb::smb_flag f;

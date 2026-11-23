@@ -13,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,6 +34,12 @@ struct nfs_config
     // The server's owner and scope as EXCHANGE_ID says them.
     std::string server_owner;
     uint32_t    lease_secs{90};
+    // The shard this worker is: a client id's top byte and a session id's first byte name the shard that keeps them,
+    // which a new connection of the client is handed to (nfs_listener.h).
+    uint32_t    shard{0};
+    // Where the clients that hold state are written down (<dir>/.fs/nfs-clients.<shard>), so after a start they, and
+    // only they, reclaim it in the grace period; empty for none kept.
+    std::string records_path;
 };
 
 // What a worker keeps of its NFS clients, shared by its connections.
@@ -47,6 +54,8 @@ public:
         uint32_t    create_seq{1};
         bool        confirmed{false};
         int64_t     renewed_ms{0};
+        // RECLAIM_COMPLETE came: what it had before the start is reclaimed.
+        bool        reclaim_done{false};
     };
     struct slot
     {
@@ -57,6 +66,13 @@ public:
     struct session
     {
         uint64_t          client{0};
+        // The back channel (CREATE_SESSION with CONN_BACK_CHAN, or BIND_CONN_TO_SESSION): the connection it is on, the
+        // client's callback program, the security it asked for, and the sequence of its one slot.
+        std::function<void(std::string record)> back_send;
+        std::weak_ptr<bool> back_alive;
+        uint32_t          cb_program{0};
+        uint32_t          cb_flavor{0};
+        uint32_t          cb_seq{0};
         std::vector<slot> slots;
         uint32_t          max_ops{16};
         uint32_t          max_request{0};
@@ -71,7 +87,14 @@ public:
         std::string key;
         bool        write{false};
         bool        dirty{false};
+        // OPEN's share_access and share_deny, which OPEN_DOWNGRADE lowers.
+        uint32_t    access{0}, deny{0};
         std::string lock_of;
+        // A delegation (RFC 8881 10.2): read or write, its lease held by an open of its own, recalled over the back
+        // channel of `session` when another client's open breaks it.
+        uint32_t    deleg{0};
+        std::string session;
+        std::string fh;
         std::shared_ptr<fs::handle>  handle;
         std::shared_ptr<fs::staging> staging;
     };
@@ -85,7 +108,22 @@ public:
     // Clients silent past two leases forgotten, their opens closed; how many.
     size_t expire(int64_t now_ms, uint32_t lease_secs);
 
+    // The grace period after a start (RFC 8881 8.4.2): the owners of the clients written down before it, which only
+    // reclaim until each says RECLAIM_COMPLETE or the period (one lease) is over.
+    void load(const std::string& path, int64_t now_ms, uint32_t lease_secs);
+    bool in_grace(int64_t now_ms) const { return now_ms < grace_until_ms && !reclaimable.empty(); }
+    // A client with state is written down; one that is gone is struck off.
+    void record(const std::string& owner);
+    void forget(const std::string& owner);
+    std::set<std::string> reclaimable;
+    int64_t grace_until_ms{0};
+
     static constexpr size_t max_clients = 4096, max_states = 65536, max_slots = 64;
+
+private:
+    void write_records() const;
+    std::set<std::string> m_recorded;
+    std::string m_records_path;
 };
 
 class connection
@@ -192,6 +230,11 @@ private:
     void do_lock(const std::shared_ptr<compound>& c, uint32_t opnum);
     void do_test_stateid(const std::shared_ptr<compound>& c);
     void do_open_downgrade(const std::shared_ptr<compound>& c);
+    // A delegation of `key` for the compound's client where its session has a back channel and the open table
+    // grants the lease: its open_delegation4 for the OPEN reply, OPEN_DELEGATE_NONE otherwise.
+    void delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
+                  const std::string& fh, bool write, std::function<void(std::string)> then);
+    void recall(const std::string& other);
     void do_verify(const std::shared_ptr<compound>& c, bool want_same);
     // NFSv4.2.
     void do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum);
@@ -240,10 +283,31 @@ private:
     std::function<void()> m_idle;
     std::function<bool(uint32_t)> m_upgrade;
     std::function<std::string()> m_principal_of;
+    uint32_t m_cb_xid{1};
     // The client certificate's name, asked once the connection speaks TLS.
     std::string m_principal;
     std::vector<fs::share> m_shares;
     int64_t m_shares_at{0};
+    // A folder as READDIR gives it: every name, ordered by its cookie (a hash of the name), so a client that goes on
+    // from a cookie misses nothing that was there and sees nothing twice however the folder changes meanwhile. Kept
+    // for the few folders this connection reads, until the folder's change value moves.
+    struct dir_item
+    {
+        uint64_t cookie{0};
+        std::string name;
+        fh f;
+        fs::node n;
+    };
+    struct dir_list
+    {
+        std::string share, key;
+        uint64_t change{0};
+        int64_t at_ms{0};
+        std::vector<dir_item> items;
+    };
+    std::vector<std::shared_ptr<dir_list>> m_dirs;
+    void readdir_emit(const std::shared_ptr<compound>& c, const dir_list& d, uint64_t cookie,
+                      const std::vector<uint32_t>& want, uint32_t room);
     // The minor version of the COMPOUND running, which the attributes offered follow.
     uint32_t m_minor{1};
 };
