@@ -649,7 +649,8 @@ bool stream_run::share_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t
         return true;
     }
     ++session.epoch;
-    const int32_t max_records = v >= 2 && q->max_records > 0 ? q->max_records : 500;
+    // MaxRecords is v1's as well as v2's (KIP-932's stable version): a v1 client's max.poll.records holds too.
+    const int32_t max_records = v >= 1 && q->max_records > 0 ? q->max_records : 500;
     // The records each partition of the session can give now; parked a while when none can.
     auto fill = [this, q, resp, group, member, l, max_records, ack_errors, frame](bool last_try) {
         resp->responses.clear();

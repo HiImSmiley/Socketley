@@ -23,6 +23,7 @@ COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+. "$HERE/lib_verdicts.sh"
 
 echo "=== Integration: share groups (KIP-932) with Kafka's share consumer ==="
 SC="$KAFKA_HOME/bin/kafka-console-share-consumer.sh"
@@ -44,13 +45,14 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
     && ok || bad "the group's settings are set with kafka-configs" ""
 
 share() {  # <out file> [seconds]: one share consumer of group sg, its records a line each
-    timeout "${2:-25}" "$SC" --bootstrap-server "127.0.0.1:$P" --topic q --group sg >"$1" 2>"$1.err" &
+    timeout "${2:-25}" "$SC" --bootstrap-server "127.0.0.1:$P" --topic q --group sg --command-property max.poll.records=10 >"$1" 2>"$1.err" &
     PIDS="${PIDS:-} $!"
 }
 seq 1 200 | sed 's/^/r/' | "$BIN" s produce q >/dev/null 2>&1
 share "$T/a"; share "$T/b"
 sleep 3
-seq 201 400 | sed 's/^/r/' | "$BIN" s produce q >/dev/null 2>&1
+# One record a batch while both wait, so neither can take them all at once (a fetch takes whole batches).
+for i in $(seq 201 400); do "$BIN" s produce q "r$i" >/dev/null 2>&1; done
 for _ in $(seq 1 200); do [ "$(cat "$T/a" "$T/b" | sort -u | wc -l)" -ge 400 ] && break; sleep 0.1; done
 all=$(cat "$T/a" "$T/b" | sort)
 [ "$(sort -u <<<"$all" | wc -l)" = 400 ] && ok || bad "every record reaches one of the two" "$(sort -u <<<"$all" | wc -l) of 400; $(tail -3 "$T/a.err")"
@@ -94,6 +96,60 @@ sleep 4
 "$BIN" s produce q r-after-restart >/dev/null 2>&1
 for _ in $(seq 1 150); do grep -q 'r-after-restart' "$T/e" && break; sleep 0.1; done
 [ "$(cat "$T/e")" = r-after-restart ] && ok || bad "after a restart only the new record is delivered" "$(wc -l < "$T/e") lines: $(head -3 "$T/e")"
+
+# ShareFetch v1 (KIP-932's stable version, Kafka 4.1-4.3's clients) spoken raw: its MaxRecords holds.
+"$BIN" s topic create q1 --partitions 1 >/dev/null 2>&1
+"$KAFKA_HOME/bin/kafka-configs.sh" --bootstrap-server "127.0.0.1:$P" --command-config "$T/admin.props" --alter --entity-type groups --entity-name raw \
+    --add-config share.auto.offset.reset=earliest >/dev/null 2>&1
+TID=$("$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "127.0.0.1:$P" --describe --topic q1 2>/dev/null | awk '/TopicId:/ {print $4; exit}')
+tally < <(timeout 60 python3 - "$P" "$HERE" "$TID" 2>&1 <<'PY'
+import base64, sys, time, uuid
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); tid = base64.urlsafe_b64decode(sys.argv[3] + "==")
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:300]))
+c = k.Conn(port)
+member = str(uuid.uuid4())
+def heartbeat(epoch):
+    w = k.W(True); w.string("raw").string(member).i32(epoch).string(None); w.count(1); w.string("q1"); w.tags()
+    r = c.call(76, 1, w.b, flexible=True)
+    r.i32(); e = r.i16(); r.string(); r.string(); ep = r.i32(); r.i32()
+    parts = []
+    if r.i8() >= 0:
+        parts = r.array(lambda: (r.uuid(), r.array(r.i32), r.tags())[:2])
+        r.tags()
+    return e, ep, parts
+e, epoch, parts = heartbeat(0)
+for _ in range(50):
+    if any(t == tid and 0 in ps for t, ps in parts):
+        break
+    time.sleep(0.2); e, epoch, parts = heartbeat(epoch)
+check("a raw ShareGroupHeartbeat v1 member is given q1/0", e == 0 and any(t == tid and 0 in ps for t, ps in parts), (e, epoch, parts))
+# Fifty records, one a batch, after the member joined (share.auto.offset.reset is latest).
+p = k.Conn(port)
+for i in range(50):
+    k.produce(p, "q1", 0, k.batch([(None, b"m%d" % i, [])]))
+def share_fetch(epoch):
+    global r
+    w = k.W(True); w.string("raw").string(member).i32(epoch).i32(3000).i32(1).i32(1 << 20).i32(5).i32(5)
+    w.count(1); w.b += tid; w.count(1); w.i32(0); w.count(0); w.tags(); w.tags(); w.count(0); w.tags()
+    r = c.call(78, 1, w.b, flexible=True)
+    r.i32(); top = r.i16(); r.string(); r.i32()
+    res = {"got": 0, "perr": None}
+    def part():
+        r.i32(); res["perr"] = r.i16(); r.string(); r.i16(); r.string(); r.i32(); r.i32(); r.tags(); r.bytes_()
+        for first, last, _ in r.array(lambda: (r.i64(), r.i64(), r.i16(), r.tags())[:3]):
+            res["got"] += last - first + 1
+        r.tags()
+    r.array(lambda: (r.uuid(), r.array(part), r.tags()))
+    return top, res["perr"], res["got"]
+# The session's first fetch (epoch 0) opens it; what it acquires counts with the next.
+t0, p0, got0 = share_fetch(0)
+top, perr, got = share_fetch(1)
+check("a ShareFetch v1 asking for at most 5 records acquires at most 5 (of 50), each fetch", top == 0 and perr == 0 and 1 <= got <= 5 and got0 <= 5,
+      (top, perr, got0, got))
+PY
+)
 
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="
