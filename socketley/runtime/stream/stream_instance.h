@@ -98,6 +98,14 @@ public:
     // Bytes the logs may hold before a produce is refused, 0 for no bound (--max-bytes).
     void set_max_bytes(uint64_t n) { m_max_bytes = n; }
     uint64_t get_max_bytes() const { return m_max_bytes; }
+    // Tiered storage (P3): the bucket sealed segments of remote.storage.enable topics go to (the one --storage grammar),
+    // the credentials signing for it, and the disk kept for pieces read back from it (default 1 GiB).
+    void set_tier_storage(std::string_view s) { m_tier_storage = std::string(s); }
+    std::string_view get_tier_storage() const { return m_tier_storage; }
+    void set_tier_credentials(std::string_view s) { m_tier_credentials = std::string(s); }
+    std::string_view get_tier_credentials() const { return m_tier_credentials; }
+    void set_tier_cache(uint64_t n) { m_tier_cache = n; }
+    uint64_t get_tier_cache() const { return m_tier_cache; }
     // Every shard answers as one broker on -p, passing on what another shard leads, for a network with one port open.
     void set_no_cluster(bool on) { m_no_cluster = on; }
     bool get_no_cluster() const { return m_no_cluster; }
@@ -148,6 +156,8 @@ private:
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};
     uint64_t m_max_bytes{0};
+    std::string m_tier_storage, m_tier_credentials;
+    uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};
 

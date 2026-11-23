@@ -325,6 +325,9 @@ struct runtime_config
     bool stream_auto_create = false;
     uint32_t stream_max_packet = 100u << 20;
     uint64_t stream_max_bytes = 0;
+    std::string stream_tier_storage;
+    std::string stream_tier_credentials;
+    uint64_t stream_tier_cache = 1ull << 30;
 
     // Search
     std::string search_keys;

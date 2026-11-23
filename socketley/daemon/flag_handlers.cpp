@@ -2929,6 +2929,38 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_nodes(pa.args[++i]);
             return 0;
+        // Tiered storage: the bucket (the one --storage grammar), its credentials, the disk for pieces read back.
+        case fnv1a("--storage"):
+        {
+            socketley::storage::storage_target t;
+            if (std::string why; next.empty() || !socketley::storage::parse_storage_target(next, t, why, true, false))
+            {
+                flag_out() << "--storage requires a runtime and a bucket (files/stream), or a URL and one "
+                             "(https://storage.example/stream)\n";
+                return 1;
+            }
+            sm->set_tier_storage(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--credentials"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--credentials requires the absolute path of a file holding access_key and secret_key\n";
+                return 1;
+            }
+            sm->set_tier_credentials(pa.args[++i]);
+            return 0;
+        case fnv1a("--cache"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(pa.args[++i], bytes) || bytes < (64u << 20))
+            {
+                flag_out() << "--cache requires a size of at least 64M such as 1G\n";
+                return 1;
+            }
+            sm->set_tier_cache(bytes);
+            return 0;
+        }
         // Kafka's ssl.principal.mapping.rules: RULE:pattern/replacement/[L|U] and DEFAULT, comma-separated.
         case fnv1a("--principal-rules"):
             if (next.empty())

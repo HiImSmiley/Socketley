@@ -38,6 +38,7 @@
 #include "stream_topics.h"
 #include "stream_txn.h"
 #include "stream_share.h"
+#include "stream_tier.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_replica.h"
@@ -369,6 +370,7 @@ class stream_run : public io_handler, public socketley::http::conn_hooks, public
     friend class web_front;
     friend class stream_cluster;
     friend class replica_fetcher;
+    friend class tier;
 
 public:
     stream_run(stream_instance& owner, event_loop& loop);
@@ -916,6 +918,13 @@ private:
                             const socketley::kafka::InitProducerIdRequest& q);
     // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
     void txn_verb(uint64_t ticket, std::string_view payload);
+    // ─── tiered storage (P3) ───
+    std::unique_ptr<tier> m_tier;
+    int64_t m_last_tier_watch_ms{0};
+    // The partition's first offset anywhere: the bucket's for a tiered one, else the disk's.
+    int64_t log_start(const partition& p) const;
+    void watch_tier(int64_t now_ms);
+    void tier_verb(uint64_t ticket, std::string_view payload);
     // ─── share groups (P3, KIP-932) ───
     // A group's settings a client set (IncrementalAlterConfigs on a GROUP): share.*, errors.deadletterqueue.*.
     std::string group_config(std::string_view group, std::string_view key, std::string_view fallback) const;

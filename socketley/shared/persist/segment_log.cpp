@@ -2040,7 +2040,10 @@ void log::retain(int64_t now_ms)
     facts.reserve(m_segs.size());
     for (const auto& s : m_segs)
         facts.push_back({s.base, s.size, s.max_ts});
-    const size_t n = segments_to_let_go(facts, m_start, m_durable_seg, now_ms, m_opt.retention_ms, m_opt.retention_bytes);
+    size_t n = segments_to_let_go(facts, m_start, m_durable_seg, now_ms, m_opt.retention_ms, m_opt.retention_bytes);
+    // A segment not yet in the tier stays, whatever its age.
+    while (n > 0 && m_segs[n].base > m_retain_limit)
+        --n;
     for (size_t i = 0; i < n; ++i)
     {
         segment& s = m_segs.front();

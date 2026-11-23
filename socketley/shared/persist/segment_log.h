@@ -289,6 +289,8 @@ public:
 
     // Segments wholly older than the retention, or beyond its size, and those below `start`, let go.
     void retain(int64_t now_ms);
+    // Retention lets go only of segments wholly below `offset` (tiered storage: what is uploaded); INT64_MAX: no limit.
+    void set_retain_limit(int64_t offset) { m_retain_limit = offset; }
     // DeleteRecords: the log starts at `offset` (bounded by the high watermark); false when it is out of range.
     bool delete_before(int64_t offset);
     // A compaction of the sealed segments, null when there are none; its descriptors are its own.
@@ -357,6 +359,7 @@ private:
     void sealed_now(segment& s);
     std::function<void(int64_t base, int64_t end, const std::string& path)> m_on_sealed;
     leader_epoch_cache m_epochs;
+    int64_t m_retain_limit{INT64_MAX};
     // Below it every byte was synced (the file recovery-point-offset-checkpoint); a start after a crash reads in
     // full the segments from it on.
     int64_t m_recovery_point{0};

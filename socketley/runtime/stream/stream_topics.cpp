@@ -308,6 +308,12 @@ std::string config_value(const topic_meta& t, const broker_defaults& d, const co
     return k.fallback;
 }
 
+bool tiered(const topic_meta& t)
+{
+    const auto it = t.configs.find("remote.storage.enable");
+    return it != t.configs.end() && it->second == "true" && !t.internal && !compacted(t);
+}
+
 seglog::options log_options(const topic_meta& t, const broker_defaults& d)
 {
     seglog::options o;
@@ -326,6 +332,14 @@ seglog::options log_options(const topic_meta& t, const broker_defaults& d)
     {
         o.sync = seglog::sync_policy::interval;
         o.flush_ms = ms;
+    }
+    // A tiered topic keeps on the disk what local.retention.* say (-2: the whole retention), the bucket the rest.
+    if (tiered(t))
+    {
+        if (const int64_t ms = number_of(t, "local.retention.ms", -2); ms != -2)
+            o.retention_ms = ms < 0 ? o.retention_ms : std::min(ms, o.retention_ms < 0 ? INT64_MAX : o.retention_ms);
+        if (const int64_t b = number_of(t, "local.retention.bytes", -2); b != -2)
+            o.retention_bytes = b < 0 ? o.retention_bytes : std::min(b, o.retention_bytes < 0 ? INT64_MAX : o.retention_bytes);
     }
     if (t.internal)
     {

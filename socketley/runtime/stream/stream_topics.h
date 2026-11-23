@@ -135,6 +135,8 @@ struct broker_defaults
 
 // A topic's setting as given, or as the broker has it.
 std::string config_value(const topic_meta& t, const broker_defaults& d, const config_key& k);
+// remote.storage.enable=true on a topic that is not compacted nor internal (KIP-405 tiers no compacted topic).
+bool tiered(const topic_meta& t);
 // The segment log's options for a topic's partitions.
 seglog::options log_options(const topic_meta& t, const broker_defaults& d);
 int32_t max_message_bytes(const topic_meta& t);

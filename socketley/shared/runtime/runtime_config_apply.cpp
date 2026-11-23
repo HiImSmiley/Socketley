@@ -467,6 +467,12 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_max_packet(cfg.stream_max_packet);
     if (asked("max_bytes", cfg.stream_max_bytes != 0))
         sm.set_max_bytes(cfg.stream_max_bytes);
+    if (asked("storage", !cfg.stream_tier_storage.empty()))
+        sm.set_tier_storage(cfg.stream_tier_storage);
+    if (asked("credentials", !cfg.stream_tier_credentials.empty()))
+        sm.set_tier_credentials(cfg.stream_tier_credentials);
+    if (asked("tier_cache", cfg.stream_tier_cache != (1ull << 30)))
+        sm.set_tier_cache(cfg.stream_tier_cache);
     if (asked("no_cluster", cfg.no_cluster))
         sm.set_no_cluster(cfg.no_cluster);
 }

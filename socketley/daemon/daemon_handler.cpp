@@ -4879,6 +4879,32 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = out;
         return 0;
     }
+    // Tiered storage: what each partition has in the bucket, and topics made again from the bucket's manifests.
+    if (verb == "tier" && (pa.count == 4 || pa.count == 5) && (pa.args[3] == "status" || pa.args[3] == "restore"))
+    {
+        if (pa.args[3] == "status" && pa.count == 4)
+        {
+            std::string out = "TOPIC\tPARTITION\tROLE\tSEGMENTS\tBYTES\tOFFSETS\tBACKLOG\tSTATE\n";
+            for (size_t s = 0; s < shards; ++s)
+            {
+                if (!ask(s, start(sm::verb::tier_status).take(), reply))
+                    return 2;
+                if (reply.starts_with("error: "))
+                    return told(reply);
+                out += reply;
+            }
+            conn->write_buf = out;
+            return 0;
+        }
+        if (pa.args[3] == "restore")
+        {
+            auto w = start(sm::verb::tier_restore);
+            w.bytes(pa.count == 5 ? pa.args[4] : std::string_view());
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply);
+        }
+    }
     // The cluster's nodes, and `nodes promote`: this node made the controller's only voter (two nodes whose voter
     // is gone; the nodes file must already name it the voter).
     if (verb == "nodes" && (pa.count == 3 || (pa.count == 4 && pa.args[3] == "promote")))

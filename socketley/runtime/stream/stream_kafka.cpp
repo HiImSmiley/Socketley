@@ -49,7 +49,7 @@ struct api_range
 constexpr api_range served[] = {
     {0, 3, 11},   // Produce
     {1, 4, 12},   // Fetch
-    {2, 1, 7},    // ListOffsets
+    {2, 1, 9},    // ListOffsets (v8 earliest-local, v9 latest-tiered: KIP-405, KIP-1005)
     {3, 0, 12},   // Metadata
     {8, 2, 9},    // OffsetCommit: v9 is the one a KIP-848 member commits with
     {9, 1, 9},    // OffsetFetch: v8 asks for several groups, v9 names the KIP-848 member asking
@@ -1474,7 +1474,7 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             }
             pd.high_watermark = p->hw >= 0 ? p->hw : log.high_watermark();
             pd.last_stable_offset = stable_end(*p);
-            pd.log_start_offset = log.start();
+            pd.log_start_offset = log_start(*p);
             if (remaining <= 0 && total > 0)
                 continue;
             int64_t cap = std::min<int64_t>(std::max(0, fp.partition_max_bytes), remaining > 0 ? remaining : 0);
@@ -1495,6 +1495,21 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             switch (log.read(fp.fetch_offset, static_cast<uint32_t>(cap), s))
             {
                 case seglog::read_status::out_of_range:
+                    // Below the disk's start a tiered partition is read back from the bucket: from the cache now,
+                    // or nothing yet and the fetch woken once the piece is on the disk.
+                    if (m_tier && !from_replica && fp.fetch_offset < log.start())
+                    {
+                        const auto g = m_tier->read(tm->name, fp.partition, fp.fetch_offset, static_cast<uint32_t>(cap), s,
+                                                    [this, alive = m_alive, name = tm->name, idx = fp.partition] {
+                                                        if (*alive)
+                                                            if (partition* q = local(name, idx))
+                                                                wake_fetches(*q);
+                                                    });
+                        if (g == tier::got::ok)
+                            break;
+                        if (g == tier::got::pending)
+                            continue;
+                    }
                     pd.error_code = err::offset_out_of_range;
                     // A follower told where this log starts, so one behind it begins there.
                     if (from_replica)
@@ -2178,7 +2193,12 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
             if (pq.timestamp == -1)
                 pr.offset = q.isolation_level == 1 ? stable_end(*p) : readable_end(*p);
             else if (pq.timestamp == -2)
+                pr.offset = log_start(*p);
+            // KIP-405's earliest-local and KIP-1005's latest-tiered.
+            else if (pq.timestamp == -4 && v >= 8)
                 pr.offset = log.start();
+            else if (pq.timestamp == -5 && v >= 9)
+                pr.offset = m_tier ? m_tier->remote_last(tm->name, pq.partition_index) : -1;
             else if (pq.timestamp == -3)
             {
                 const auto [ts, off] = log.max_timestamp();
@@ -2187,7 +2207,9 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
             }
             else if (pq.timestamp >= 0)
             {
-                const int64_t off = log.offset_for_time(pq.timestamp);
+                // A time before the disk's records is looked for in the bucket's segments first.
+                const int64_t remote = m_tier ? m_tier->offset_for_time(tm->name, pq.partition_index, pq.timestamp) : -1;
+                const int64_t off = remote >= 0 && remote < log.start() ? remote : log.offset_for_time(pq.timestamp);
                 if (off < readable_end(*p))
                 {
                     pr.offset = off;

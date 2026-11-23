@@ -1,6 +1,7 @@
 #include "stream_instance.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
+#include "../../shared/storage/storage_target.h"
 #include "../../shared/persist/sync_mode.h"
 
 #include "../../shared/ipc/stream_command.h"
@@ -93,6 +94,16 @@ std::string stream_instance::config_refusal() const
         return "stream: --topics requires the absolute path of a file of declared topics, `topic <name> [setting=value …]` a line\n";
     if (m_partitions < 1 || m_partitions > 10000)
         return "stream: --partitions requires a count from 1 to 10000\n";
+    if (!m_tier_storage.empty())
+    {
+        socketley::storage::storage_target t;
+        if (std::string why; !socketley::storage::parse_storage_target(m_tier_storage, t, why, true, false))
+            return "stream: --storage " + why + "\n";
+        if (m_tier_credentials.empty())
+            return "stream: --storage needs --credentials, the file the bucket's requests are signed with\n";
+    }
+    else if (!m_tier_credentials.empty())
+        return "stream: --credentials signs for --storage; give it as well\n";
     return {};
 }
 

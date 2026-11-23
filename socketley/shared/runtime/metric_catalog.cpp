@@ -842,6 +842,11 @@ constexpr field stream_fields[] = {
     gauge("transactions_open", "socketley_stream_transactions_open", "Transactions open at the coordinators of a stream's shards."),
     counter("transactions_committed", "socketley_stream_transactions_committed_total", "Transactions a stream's coordinators committed."),
     counter("transactions_aborted", "socketley_stream_transactions_aborted_total", "Transactions a stream's coordinators aborted, by their producer or past their timeout."),
+    counter("tier_uploaded_bytes", "socketley_stream_tier_uploaded_bytes_total", "Bytes of sealed segments a stream put in its tier bucket."),
+    counter("tier_upload_failures", "socketley_stream_tier_upload_failures_total", "Segment uploads to the tier bucket that failed and were tried again."),
+    gauge("tier_backlog_segments", "socketley_stream_tier_backlog_segments", "Sealed segments waiting to go to the tier bucket."),
+    counter("tier_reads", "socketley_stream_tier_reads_total", "Fetches answered from pieces read back from the tier bucket."),
+    gauge("tier_cache_bytes", "socketley_stream_tier_cache_bytes", "Bytes of pieces from the tier bucket kept on the disk."),
 };
 
 constexpr field mesh_fields[] = {

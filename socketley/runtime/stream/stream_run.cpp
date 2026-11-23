@@ -15,6 +15,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "../../shared/storage/storage_target.h"
 #include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
 #include "stream_cluster.h"
@@ -204,6 +205,18 @@ bool stream_run::start(std::string& why)
     }
     else if (m_shard == 0 && !open_meta(why))
         return false;
+    // Tiered storage: the bucket and what signs for it, read now so a bad file is said at the start.
+    if (const std::string_view where = m_owner.get_tier_storage(); !where.empty())
+    {
+        socketley::storage::storage_target target;
+        socketley::storage::storage_credentials cred;
+        if (!socketley::storage::parse_storage_target(where, target, why, true, false) ||
+            !socketley::storage::read_storage_credentials(std::string(m_owner.get_tier_credentials()), cred, why))
+            return false;
+        m_tier = std::make_unique<tier>(*this, m_loop, m_io, m_resolver, std::move(target), std::move(cred), m_data_dir,
+                                        m_owner.get_tier_cache() / std::max<uint32_t>(1, m_shards), m_cluster_id,
+                                        std::string(m_owner.get_name()));
+    }
     if (!open_partitions(why) || !open_offsets(why))
         return false;
     if (const std::string path(m_owner.get_notify_targets()); !path.empty())
@@ -488,6 +501,8 @@ void stream_run::stop()
     }
     else if (m_cluster)
         m_cluster->stop();
+    if (m_tier)
+        m_tier->stop();
     for (auto& [b, f] : m_fetchers)
         f->stop();
     for (auto& [name, parts] : m_parts)
@@ -619,6 +634,7 @@ void stream_run::tick()
     balance_shards(now);
     txn_tick(now);
     share_tick(now);
+    watch_tier(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -1440,10 +1456,13 @@ bool stream_run::open_partitions(std::string& why)
             if (!p->log)
                 return false;
             // At each roll the producers as of the log's end (Kafka's <offset>.snapshot), the newest two kept.
-            p->log->on_sealed([raw, dir](int64_t, int64_t end, const std::string&) {
+            p->log->on_sealed([this, raw, dir](int64_t base, int64_t end, const std::string& path) {
                 if (!raw->producers.empty())
                     seglog::write_snapshot(dir, end, producers_blob(raw->producers));
                 seglog::prune_snapshots(dir, INT64_MAX, 2);
+                // A tiered topic's segment goes to the bucket.
+                if (m_tier)
+                    m_tier->sealed(raw->topic, raw->index, base, end, path);
             });
             // Transactions open here at the stop, and the aborted ones a read_committed reader skips.
             for (const auto& [pid, e] : raw->producers)
@@ -3537,6 +3556,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::txn_group_marker:
         case verb::txn_topic:
             return txn_verb(ticket, payload);
+        case verb::tier_status:
+        case verb::tier_restore:
+            return tier_verb(ticket, payload);
         case verb::internal_topic:
         case verb::share_state_read:
         case verb::share_state_write:
@@ -4756,6 +4778,14 @@ std::string stream_run::stats() const
             static_cast<uint64_t>(std::count_if(m_txns.begin(), m_txns.end(),
                                                 [](const auto& kv) { return kv.second.state == txn::status::ongoing; })));
     st::put(out, "transactions_committed", m_txn_committed);
+    if (m_tier)
+    {
+        st::put(out, "tier_uploaded_bytes", m_tier->uploaded_bytes);
+        st::put(out, "tier_upload_failures", m_tier->upload_failures);
+        st::put(out, "tier_backlog_segments", m_tier->backlog());
+        st::put(out, "tier_reads", m_tier->reads);
+        st::put(out, "tier_cache_bytes", m_tier->cache_bytes);
+    }
     st::put(out, "transactions_aborted", m_txn_aborted);
     st::put(out, "produce_pipelined", m_c.produce_pipelined);
     st::put(out, "auth_failures", m_c.auth_failed);

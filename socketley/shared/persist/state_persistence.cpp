@@ -1089,6 +1089,9 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_auto_create = sm->get_auto_create();
             cfg.stream_max_packet = sm->get_max_packet();
             cfg.stream_max_bytes = sm->get_max_bytes();
+            cfg.stream_tier_storage = std::string(sm->get_tier_storage());
+            cfg.stream_tier_credentials = std::string(sm->get_tier_credentials());
+            cfg.stream_tier_cache = sm->get_tier_cache();
             cfg.no_cluster = sm->get_no_cluster();
             break;
         }
@@ -1823,6 +1826,12 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_int_field("max_packet", cfg.stream_max_packet);
             if (cfg.stream_max_bytes)
                 append_int_field("max_bytes", cfg.stream_max_bytes);
+            if (!cfg.stream_tier_storage.empty())
+                append_str_field("storage", cfg.stream_tier_storage);
+            if (!cfg.stream_tier_credentials.empty())
+                append_str_field("credentials", cfg.stream_tier_credentials);
+            if (cfg.stream_tier_cache != (1ull << 30))
+                append_int_field("tier_cache", cfg.stream_tier_cache);
             if (cfg.no_cluster)
                 append_bool_field("no_cluster", true);
             break;
@@ -2365,6 +2374,10 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_auto_create = json_get_bool(d, "auto_create");
             cfg.stream_max_packet = json_get_uint32(d, "max_packet", 100u << 20);
             cfg.stream_max_bytes = json_get_size(d, "max_bytes");
+            cfg.stream_tier_storage = json_get_string(d, "storage");
+            cfg.stream_tier_credentials = json_get_string(d, "credentials");
+            if (const uint64_t tc = json_get_size(d, "tier_cache"); tc)
+                cfg.stream_tier_cache = tc;
             cfg.no_cluster = json_get_bool(d, "no_cluster");
             break;
         case runtime_web:

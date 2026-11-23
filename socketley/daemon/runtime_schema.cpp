@@ -260,6 +260,9 @@ constexpr row rows[] = {
     {"--topics", "L", "path", "Declared topics", "A file of topics, `topic <name> [setting=value …]` a line, made and changed to match at start and whenever it changes; a topic goes only with the word delete.", "Stream", {}, "/etc/socketley/stream.topics"},
     {"--auto-create", "L", "switch", "Auto-create topics", "Make a topic the first time a client names it.", "Stream"},
     {"--max-bytes", "L", "size", "Quota", "The most bytes the logs hold before a produce is refused.", "Stream", {}, "500G"},
+    {"--storage", "L", "text", "Tier bucket", "Where sealed segments of topics with remote.storage.enable=true go: a storage runtime and a bucket, or a URL and one.", "Stream", {}, "files/stream"},
+    {"--credentials", "L", "path", "Tier credentials", "The file the tier bucket's requests are signed with: access_key and secret_key, or a storage's ACCESS:SECRET line.", "Stream", {}, "/etc/socketley/stream.creds"},
+    {"--cache", "L", "size", "Tier cache", "Disk for pieces read back from the tier bucket; the least recently read go first.", "Stream", {}, "1G"},
     {"--max-packet", "L", "size", "Max request", "The largest request a client may send; 100M unless given.", "Stream", {}, "100M"},
     {"--fsync", "L", "choice", "Sync to disk", "When an answered produce is on the disk: always before the answer, every --fsync-interval, or never.", "Durability", "always,interval,never"},
     {"--fsync-interval", "L", "duration", "Sync every", "How often --fsync interval syncs to disk.", "Durability", {}, "1s"},
@@ -608,6 +611,8 @@ std::string_view state_key(const row& r)
         return "cache_mode";
     if ((r.types == "B" && (r.flag == "--cache" || r.flag == "--replicate")) || (r.types == "H" && r.flag == "--replicate"))
         return r.flag.substr(2);
+    if (r.types == "L" && r.flag == "--cache")
+        return "tier_cache";
     if (r.flag == "--mode")
         return "mode";
     for (const state_key_row& k : state_keys)
