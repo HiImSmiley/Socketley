@@ -98,15 +98,16 @@ public:
     void space(const fs::who& w, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb) override;
     void watch_locks(std::weak_ptr<std::function<void()>> fn) override;
 
-private:
-    // A folder's rename, its keys listed and then each renamed.
-    void list_tree(std::shared_ptr<tree_move> t, std::string resume);
-    void move_tree(std::shared_ptr<tree_move> t);
-    // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user.
+    // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user; for a runtime
+    // asking through storage_rpc without a principal (protocol "rpc", no user), the runtime's own, as the daemon is.
     std::shared_ptr<conn> judge(const fs::who& w);
     // The same for a request through share `s`, which carries what the share grants its user.
     std::shared_ptr<conn> judge(const fs::who& w, const fs::share& s);
 
+private:
+    // A folder's rename, its keys listed and then each renamed.
+    void list_tree(std::shared_ptr<tree_move> t, std::string resume);
+    void move_tree(std::shared_ptr<tree_move> t);
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;
     // Kerberos: the acceptor over the keytab of the --idp runtime, read when it changed and looked at once a minute.

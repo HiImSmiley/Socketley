@@ -1000,6 +1000,14 @@ public:
     // A search runtime's call (source=storage://): `cdc` for a bucket's names on this shard, `rights` for the buckets
     // an account lists, `check` for which of a bucket's keys it may read; from `asker`, answered under `ticket`.
     void search_call(uint64_t ticket, std::string_view asker, std::string_view call);
+    // storage_rpc version 5's operations (move ... disconnect), asked by the runtime `from` (empty: the daemon); in
+    // storage_rpc_drive.cpp.
+    // The runtime a bucket is the own of (its tag socketley:runtime, set by the first make_bucket through storage_rpc),
+    // empty for none.
+    static constexpr std::string_view rpc_runtime_tag = "socketley:runtime";
+    std::string rpc_runtime_of(std::string_view bucket) const;
+    void serve_rpc_drive(storage_rpc::request rq, std::string from,
+                         std::function<void(storage_rpc::op, const storage_rpc::reply&)> answer);
     void stop_rpc();
     // The operation an S3 request is, by the name S3 gives it.
     static std::string_view operation_name(const s3_request& r);

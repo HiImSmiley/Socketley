@@ -12,6 +12,7 @@
 #include "body_reader.h"
 #include "s3_encryption.h"
 #include "s3_names.h"
+#include "s3_tagging.h"
 #include "s3_xml.h"
 #include "storage_instance.h"
 #include "../../shared/util/logging.h"
@@ -107,6 +108,28 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
     }
     ++m_c.requests;
     runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
+    // Who asks, as the channel stamped it: the daemon (empty), or a runtime by its name (share_P76 H9).
+    const std::string from(request_channel::serving().from);
+    // The users and their passwords' hashes go to the daemon and to an identity provider, and to no other runtime.
+    if (rq.kind == op::users && !from.empty())
+    {
+        bool idp = false;
+        {
+            std::shared_lock lock(mgr->mutex);
+            const runtime_instance* asker = mgr->get(from);
+            idp = asker && asker->get_type() == runtime_idp;
+        }
+        if (!idp)
+        {
+            answer(rq.kind, refusal("AccessDenied", "only the daemon and an idp runtime are given this storage's users"));
+            return true;
+        }
+    }
+    if (static_cast<uint8_t>(rq.kind) >= static_cast<uint8_t>(op::move))
+    {
+        serve_rpc_drive(std::move(rq), from, answer);
+        return true;
+    }
     // A stream its writer stopped feeding is looked for at every request, not only as another begins.
     sweep_streams();
 
@@ -553,11 +576,36 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
         case op::make_bucket:
         {
             m_rpc[ticket] = std::make_shared<rpc_state>();
-            m_store.create_bucket(rq.bucket, {}, [this, ticket, answer](st s) {
+            m_store.create_bucket(rq.bucket, {}, [this, ticket, answer, bucket = rq.bucket, from](st s) {
                 // Answered by stop_rpc() already when the runtime stopped first.
                 if (!m_rpc.count(ticket))
                     return;
-                answer(op::make_bucket, s == st::ok || s == st::bucket_exists ? storage_rpc::reply{} : refusal_for(s));
+                if (s != st::ok && s != st::bucket_exists)
+                {
+                    answer(op::make_bucket, refusal_for(s));
+                    return;
+                }
+                // The first runtime to make it, or to find it made, is its runtime (socketley:runtime), which
+                // storage_rpc's version 5 lets it reach without a principal.
+                if (!from.empty() && rpc_runtime_of(bucket).empty())
+                {
+                    tag_set tags;
+                    s3_error err;
+                    if (const auto xml = m_store.bucket_tagging(bucket))
+                        if (!parse_tagging_xml(*xml, tags, err, max_bucket_tags))
+                            tags.clear();
+                    if (tags.size() < max_bucket_tags)
+                    {
+                        tags.emplace_back(std::string(rpc_runtime_tag), from);
+                        m_node.set_doc(bucket_doc::tagging, bucket, tagging_xml(tags), [this, ticket, answer](st)
+                        {
+                            if (m_rpc.count(ticket))
+                                answer(op::make_bucket, storage_rpc::reply{});
+                        });
+                        return;
+                    }
+                }
+                answer(op::make_bucket, storage_rpc::reply{});
             });
             return true;
         }

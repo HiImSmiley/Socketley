@@ -2847,6 +2847,8 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
     // A policy's aws:SourceIp sees the drive's client, as it sees an HTTP one.
     c->peer = w.address;
     c->ip_known = ip_of(w.address, c->ip);
+    if (w.protocol == "rpc" && w.user.empty() && !w.guest)
+        return c;
     if (w.guest || !m_run.m_auth)
     {
         c->anonymous = true;

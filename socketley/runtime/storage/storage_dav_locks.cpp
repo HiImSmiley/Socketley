@@ -237,6 +237,25 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             watch_told(body);
             reply(true, {});
             return;
+        // From the shard storage_rpc asked: this shard's part of `sessions` or `disconnect <who>` (storage_rpc v5).
+        case 'v':
+        {
+            std::vector<std::string> words;
+            std::string_view rest = body.substr(1);
+            while (!rest.empty() && words.size() < 4)
+            {
+                const size_t nl = rest.find('\n');
+                words.emplace_back(rest.substr(0, nl));
+                rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            }
+            if (words.empty() || (words[0] != "sessions" && words[0] != "disconnect"))
+            {
+                reply(false, {});
+                return;
+            }
+            reply(true, drive_verb_part(words));
+            return;
+        }
         // From the owner of a key: a change of it, for this shard's watches of its bucket.
         case 'n':
         {
