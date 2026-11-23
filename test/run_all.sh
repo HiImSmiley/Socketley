@@ -355,6 +355,7 @@ fuzz_corpus_of() {
         fuzz_stream_tier_manifest) corpus=streamtiermanifest ;;
         fuzz_stream_share_state) corpus=streamsharestate ;;
         fuzz_metrics_otlp)   corpus=metricsotlp ;;
+        fuzz_amqp)           corpus=amqp ;;
         *)                   corpus= ;;
     esac
 }
