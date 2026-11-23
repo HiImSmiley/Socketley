@@ -20,6 +20,7 @@
 #include "../cli/runtime_type_parser.h"
 #include "../cli/command_hashing.h"
 #include "../runtime/cache/cache_instance.h"
+#include "../runtime/storage/fs_shares.h"
 #include "../runtime/storage/storage_instance.h"
 #include "../runtime/dns/dns_instance.h"
 #include "../runtime/sync/sync_instance.h"
@@ -8349,11 +8350,16 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
                 conn->write_buf = "cannot change the notification targets file while running; stop, import, and start\n";
                 return 1;
             }
-            // Its content is read again as it changes; the file a running runtime watches is the one it started with.
-            if (cfg.has("shares") && cfg.storage_shares != std::string(stg->get_shares()))
+            // A new share file is taken by the running workers, each reading it whole; a wrong one is refused here,
+            // where the caller sees why, rather than kept from the workers in their logs alone.
+            if (cfg.has("shares") && !cfg.storage_shares.empty() && cfg.storage_shares != std::string(stg->get_shares()))
             {
-                conn->write_buf = "cannot change the share file while running; edit the file itself, or stop, import, and start\n";
-                return 1;
+                socketley::storage::share_set shares;
+                if (std::string why; !socketley::storage::load_shares(cfg.storage_shares, shares, why))
+                {
+                    conn->write_buf = "the share file is refused: " + why + "\n";
+                    return 1;
+                }
             }
             if (cfg.has("replication_targets") &&
                 cfg.storage_replication_targets != std::string(stg->get_replication_targets()))

@@ -928,9 +928,14 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         ms.set_anycast(cfg.mesh_anycast);
     }
 
-    // A storage quota is read at each put, so it moves under a serving runtime.
+    // A storage quota is read at each put, so it moves under a serving runtime; so does its share file, read whole
+    // before it is taken (a wrong one leaves the shares in force).
     if (rt.get_type() == runtime_storage)
-        static_cast<storage_instance&>(rt).set_max_bytes(cfg.storage_max_bytes);
+    {
+        auto& stg = static_cast<storage_instance&>(rt);
+        stg.set_max_bytes(cfg.storage_max_bytes);
+        stg.set_shares(cfg.storage_shares);
+    }
 
     // The setters above write fields the hot paths do not read; this is what
     // makes them true for a runtime that is already serving.
