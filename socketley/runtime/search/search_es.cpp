@@ -1146,6 +1146,23 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
     const size_t size = es_at(body, "size") ? static_cast<size_t>(std::atol(text_of(*es_at(body, "size")).c_str()))
                         : params.count("size") ? static_cast<size_t>(std::atol(params.at("size").c_str()))
                                                : 10;
+    // ES's result window: neither negative, together at most 10,000.
+    for (const auto& [name, at] : {std::pair<const char*, const char*>{"from", "from"}, {"size", "size"}})
+    {
+        const std::string text = es_at(body, at) ? text_of(*es_at(body, at)) : params.count(at) ? params.at(at) : "";
+        if (!text.empty() && text[0] == '-')
+        {
+            err = es_error{400, "illegal_argument_exception", std::string("[") + name + "] parameter cannot be negative, found [" + text + "]"};
+            return false;
+        }
+    }
+    if (from > 10000 || size > 10000 || from + size > 10000)
+    {
+        err = es_error{400, "illegal_argument_exception",
+                       "Result window is too large, from + size must be less than or equal to: [10000] but was [" +
+                           std::to_string(from + size) + "]."};
+        return false;
+    }
     out.from = from;
     out.size = size;
     // collapse: the hits in order, the first of each value of the field kept (one group for those without it).

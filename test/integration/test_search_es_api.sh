@@ -64,6 +64,7 @@ same "a number range, _source filtered" "$(S '{"query":{"range":{"n":{"gt":3}}},
 same "fuzziness AUTO" "$(S '{"query":{"match":{"msg":{"query":"dsik","fuzziness":"AUTO"}}}}' | ids)" "a/b c,1"
 same "query_string" "$(S '{"query":{"query_string":{"query":"msg:disk AND NOT level:WARN"}}}' | ids)" "1"
 same "?q=" "$(E GET '/logs-a/_search?q=user' | ids)" "2"
+same "a window past 10,000 or a negative size is refused, a negative slop read as none" "$(S '{"query":{"match_all":{}},"from":9995,"size":10}' | jq_py 'print(d["status"])') $(S '{"query":{"match_all":{}},"size":-1}' | jq_py 'print(d["status"])') $(S '{"query":{"match_phrase":{"msg":{"query":"almost full","slop":-1}}}}' | ids)" "400 400 a/b c"
 same "query_string * and *:* are every document, as Grafana sends them" "$(S '{"query":{"query_string":{"query":"*","analyze_wildcard":true}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"query_string":{"query":"*:*"}}}' | jq_py 'print(d["hits"]["total"]["value"])')" "$(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])')"
 same "an index pattern" "$(E POST '/logs-*/_search' --data '{"query":{"match":{"msg":"disk"}},"size":5}' | jq_py 'print(sorted((h["_index"],h["_id"]) for h in d["hits"]["hits"]))')" "[('logs-a', '1'), ('logs-a', 'a/b c'), ('logs-b', 'b1')]"
 same "highlight" "$(S '{"query":{"match":{"msg":"disk"}},"highlight":{"fields":{"msg":{}}}}' | jq_py 'print([h.get("highlight") for h in d["hits"]["hits"]][:2])')" "[{'msg': ['<em>disk</em> almost full']}, {'msg': ['<em>disk</em> full on node seven']}]"
@@ -113,4 +114,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 44 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 45 ] || exit 1

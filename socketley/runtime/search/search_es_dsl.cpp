@@ -125,6 +125,15 @@ double number_of(const jvalue* v, double fallback)
     return d;
 }
 
+// A count a request names, held to [0, most]: a negative, NaN or huge one made an integer would be undefined.
+size_t count_of(const jvalue* v, size_t fallback, size_t most)
+{
+    const double d = number_of(v, static_cast<double>(fallback));
+    if (!(d > 0))
+        return 0;
+    return d >= static_cast<double>(most) ? most : static_cast<size_t>(d);
+}
+
 es_error fail(std::string reason, std::string type = "parsing_exception", int status = 400)
 {
     es_error e;
@@ -360,8 +369,8 @@ bool match_query(const es_context& c, const std::string& field, const jvalue& bo
     const jvalue* op = key_of(body, "operator");
     const bool all = op && (text_of(*op) == "and" || text_of(*op) == "AND");
     const jvalue* fz = key_of(body, "fuzziness");
-    const uint32_t pl = static_cast<uint32_t>(number_of(key_of(body, "prefix_length"), 0));
-    const size_t me = static_cast<size_t>(number_of(key_of(body, "max_expansions"), 50));
+    const uint32_t pl = static_cast<uint32_t>(count_of(key_of(body, "prefix_length"), 0, 1000));
+    const size_t me = count_of(key_of(body, "max_expansions"), 50, 10000);
     const auto words = analyze(c, text_of(*text));
     out.k = query_node::kind::words;
     out.fields = {{field, 1.0}};
@@ -391,9 +400,9 @@ bool phrase_query(const es_context& c, const std::vector<std::pair<std::string, 
     const auto words = analyze(c, text_of(*text));
     out.k = query_node::kind::phrase;
     out.fields = fields;
-    out.slop = static_cast<uint32_t>(number_of(key_of(body, "slop"), 0));
+    out.slop = static_cast<uint32_t>(count_of(key_of(body, "slop"), 0, 100000));
     out.boost = number_of(key_of(body, "boost"), 1.0);
-    const size_t me = static_cast<size_t>(number_of(key_of(body, "max_expansions"), 50));
+    const size_t me = count_of(key_of(body, "max_expansions"), 50, 10000);
     for (size_t i = 0; i < words.size(); ++i)
         out.terms.push_back(word_term(c, words[i], nullptr, 0, me, prefix && i + 1 == words.size()));
     if (words.empty())
@@ -532,7 +541,7 @@ bool score_function(const es_context& c, const jvalue& fn, query_node::function&
     if (const jvalue* rs = key_of(fn, "random_score"))
     {
         f.k = query_node::function::kind::random;
-        f.seed = static_cast<uint64_t>(number_of(key_of(*rs, "seed"), static_cast<double>(c.now_ms)));
+        f.seed = static_cast<uint64_t>(count_of(key_of(*rs, "seed"), static_cast<size_t>(c.now_ms), size_t{1} << 53));
         return true;
     }
     if (key_of(fn, "script_score"))
@@ -835,8 +844,8 @@ bool es_query(const jvalue& q, const es_context& c, query_node& out, es_error& e
             autofz.k = jvalue::kind::string;
             autofz.s = "AUTO";
             out.terms = {word_term(c, norm.empty() ? value : norm, fz ? fz : &autofz,
-                                   static_cast<uint32_t>(number_of(key_of(*body, "prefix_length"), 0)),
-                                   static_cast<size_t>(number_of(key_of(*body, "max_expansions"), 50)), false)};
+                                   static_cast<uint32_t>(count_of(key_of(*body, "prefix_length"), 0, 1000)),
+                                   count_of(key_of(*body, "max_expansions"), 50, 10000), false)};
             out.boost = number_of(key_of(*body, "boost"), boost);
             return true;
         }
@@ -962,8 +971,8 @@ bool es_query(const jvalue& q, const es_context& c, query_node& out, es_error& e
         out.embedder = text_of(*field);
         for (const jvalue& x : vec->items)
             out.vector.push_back(static_cast<float>(number_of(&x, 0)));
-        out.num_candidates = static_cast<size_t>(number_of(key_of(b, "num_candidates"), 100));
-        out.knn_k = static_cast<size_t>(number_of(key_of(b, "k"), static_cast<double>(out.num_candidates)));
+        out.num_candidates = count_of(key_of(b, "num_candidates"), 100, 10000);
+        out.knn_k = count_of(key_of(b, "k"), out.num_candidates, 10000);
         out.boost = boost;
         if (const jvalue* f = key_of(b, "filter"))
         {
@@ -1508,8 +1517,8 @@ bool es_aggs(const jvalue& aggs, const es_context& c, std::vector<agg_request>& 
             if (type == "terms")
             {
                 r.k = K::terms;
-                r.size = static_cast<size_t>(number_of(key_of(b, "size"), 10));
-                r.min_doc_count = static_cast<uint64_t>(number_of(key_of(b, "min_doc_count"), 1));
+                r.size = count_of(key_of(b, "size"), 10, 65536);
+                r.min_doc_count = static_cast<uint64_t>(count_of(key_of(b, "min_doc_count"), 1, size_t{1} << 31));
                 if (const jvalue* m = key_of(b, "missing"))
                     r.missing = text_of(*m);
                 for (const char* list : {"include", "exclude"})
@@ -1637,7 +1646,7 @@ bool es_aggs(const jvalue& aggs, const es_context& c, std::vector<agg_request>& 
                 r.k = K::histogram;
                 r.interval = number_of(key_of(b, "interval"), 0);
                 r.offset = number_of(key_of(b, "offset"), 0);
-                r.min_doc_count = static_cast<uint64_t>(number_of(key_of(b, "min_doc_count"), 0));
+                r.min_doc_count = static_cast<uint64_t>(count_of(key_of(b, "min_doc_count"), 0, size_t{1} << 31));
                 if (const jvalue* eb = key_of(b, "extended_bounds"))
                 {
                     r.ext_min = number_of(key_of(*eb, "min"), 0);
@@ -1653,7 +1662,7 @@ bool es_aggs(const jvalue& aggs, const es_context& c, std::vector<agg_request>& 
             else if (type == "date_histogram")
             {
                 r.k = K::date_histogram;
-                r.min_doc_count = static_cast<uint64_t>(number_of(key_of(b, "min_doc_count"), 0));
+                r.min_doc_count = static_cast<uint64_t>(count_of(key_of(b, "min_doc_count"), 0, size_t{1} << 31));
                 if (const jvalue* z = key_of(b, "time_zone"); z && !parse_offset(text_of(*z), r.tz_minutes))
                 {
                     err = fail("time_zone [" + text_of(*z) + "] is not an offset: socketley reads offsets such as +01:00",
@@ -1710,8 +1719,8 @@ bool es_aggs(const jvalue& aggs, const es_context& c, std::vector<agg_request>& 
             else if (type == "top_hits")
             {
                 r.k = K::top_hits;
-                r.top_size = static_cast<size_t>(number_of(key_of(b, "size"), 3));
-                r.top_from = static_cast<size_t>(number_of(key_of(b, "from"), 0));
+                r.top_size = count_of(key_of(b, "size"), 3, 100);
+                r.top_from = count_of(key_of(b, "from"), 0, 10000);
                 std::string spec;
                 write_json(spec, b);
                 r.top_spec = spec;
