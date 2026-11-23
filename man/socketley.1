@@ -10541,7 +10541,7 @@ TLS 1.3 proves the server's name to the client and hides the sign-in from whoeve
 records it, so over QUIC a client on the Internet is served; a share's
 .B from
 still holds. Windows 11 connects with
-.BR "net use Z: \\\\files.example.com\\fotos /TRANSPORT:QUIC" ,
+.BR "net use Z: \e\efiles.example.com\efotos /TRANSPORT:QUIC" ,
 Samba 4.23's smbclient with its option
 .BR "client smb transports = quic" ;
 neither connects to a self-signed certificate. A client opens one stream and
@@ -16116,7 +16116,7 @@ the source keeps the source's digests instead of being read back to hash.
 .PP
 An object a drive writes has a multipart ETag over parts of 8 MiB, doubled for a
 file of more than 10,000 such parts (S3's bound):
-md5(md5(part 1) \(.. md5(part N))-N, which S3 clients take for what it is and
+md5(md5(part 1) .\|.\|. md5(part N))-N, which S3 clients take for what it is and
 not for the MD5 of the body. Its CRC64NVME (x-amz-checksum-crc64nvme, of type
 FULL_OBJECT) is of the whole bytes, and GET ?partNumber reads its parts. The
 parts' digests are kept in the bucket's
