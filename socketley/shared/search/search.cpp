@@ -1537,6 +1537,31 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
     return &r;
 }
 
+// (document, position) pairs grouped by document, stable: two counting passes over 16 bits of the document.  The
+// table a range of words makes is long and only ever looked up by document (a document's positions are sorted after),
+// where one std::sort of it was a fifth of a search as a person types.
+static void group_by_doc(std::vector<std::pair<ordinal, uint32_t>>& t)
+{
+    if (t.size() < 4096)
+    {
+        std::sort(t.begin(), t.end());
+        return;
+    }
+    std::vector<std::pair<ordinal, uint32_t>> tmp(t.size());
+    std::vector<uint32_t> at(65536 + 1);
+    for (const unsigned shift : {0u, 16u})
+    {
+        std::fill(at.begin(), at.end(), 0);
+        for (const auto& x : t)
+            ++at[((x.first >> shift) & 0xffff) + 1];
+        for (size_t k = 1; k < at.size(); ++k)
+            at[k] += at[k - 1];
+        for (const auto& x : t)
+            tmp[at[(x.first >> shift) & 0xffff]++] = x;
+        t.swap(tmp);
+    }
+}
+
 void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_word, std::vector<uint32_t>& out)
 {
     // A phrase or split stands where its first or its last word does.
@@ -1560,7 +1585,7 @@ void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_w
                     m_words.each_range_position(d.words[0], [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
                 else
                     m_words.each_position(word_of(d), [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
-            std::sort(t.begin(), t.end());
+            group_by_doc(t);
         }
         for (auto at = std::lower_bound(t.begin(), t.end(), std::pair<ordinal, uint32_t>{o, 0}); at != t.end() && at->first == o;
              ++at)
