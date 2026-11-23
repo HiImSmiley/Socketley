@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 #include <ctime>
+#include <memory>
 #include <new>
 
 namespace socketley::dns
@@ -274,7 +275,7 @@ uint64_t cache::take_space(uint32_t len)
     }
 }
 
-size_t cache::read_entry(uint64_t pos, uint8_t* scratch, size_t cap) const
+size_t cache::read_entry(uint64_t pos, uint8_t* scratch, size_t cap, uint32_t* need) const
 {
     if (pos % align || pos < m_arena_len)
         return 0;
@@ -285,14 +286,33 @@ size_t cache::read_entry(uint64_t pos, uint8_t* scratch, size_t cap) const
     if (e->stamp.load(std::memory_order_acquire) != pos + 1)
         return 0;
     const uint32_t len = e->len;
-    if (len < sizeof(entry_head) || len > cap || pos % m_arena_len + len > m_arena_len)
+    if (len < sizeof(entry_head) || pos % m_arena_len + len > m_arena_len)
         return 0;
+    if (len > cap)
+    {
+        if (need)
+            *need = len;
+        return 0;
+    }
     std::memcpy(scratch, e, len);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (e->stamp.load(std::memory_order_relaxed) != pos + 1 ||
         m_h->head.load(std::memory_order_relaxed) > pos + m_arena_len)
         return 0;
     return len;
+}
+
+const uint8_t* cache::copy_entry(uint64_t pos, uint8_t* small, size_t small_cap, size_t& len) const
+{
+    uint32_t need = 0;
+    len = read_entry(pos, small, small_cap, &need);
+    if (len || need == 0)
+        return small;
+    thread_local std::unique_ptr<uint8_t[]> big;
+    if (!big)
+        big = std::make_unique_for_overwrite<uint8_t[]>(max_entry);
+    len = read_entry(pos, big.get(), max_entry);
+    return big.get();
 }
 
 size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap, uint32_t now_s, hit_info& info,
@@ -326,11 +346,12 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         n = 0;
     }
 
-    alignas(64) uint8_t scratch[max_entry];
+    alignas(64) uint8_t small[small_entry];
     for (size_t c = 0; c < n; ++c)
     {
         const uint64_t pos = pos_of(candidates[c].word);
-        const size_t len = read_entry(pos, scratch, sizeof scratch);
+        size_t len = 0;
+        const uint8_t* scratch = copy_entry(pos, small, sizeof small, len);
         if (len == 0)
         {
             if (!m_readonly)

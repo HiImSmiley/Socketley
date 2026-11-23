@@ -401,6 +401,37 @@ TEST_CASE("cache: an answer too large for the buffer asked into is found as too 
     CHECK_FALSE(info.too_large);
 }
 
+TEST_CASE("cache: an entry larger than a lookup copies on its stack comes back whole")
+{
+    region r(4 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    const std::string name = wire_of("wide.example.net.");
+    const cache::key k{name, type::A};
+    // Past small_entry: the A record and 3000 bytes behind it, ending in a byte to find.
+    one_answer a(300);
+    a.sections += std::string(3000, '\x5a');
+    a.sections.back() = '\x07';
+    a.in.sections = a.sections;
+    REQUIRE(a.sections.size() > cache::small_entry);
+    REQUIRE(c.insert(k, a.in, 1000));
+    answer_buf out(query("wide.example.net", type::A));
+    cache::hit_info info;
+    const size_t n = c.lookup(k, out.b, out.qend, sizeof out.b, 1100, info);
+    REQUIRE(n == out.qend + a.sections.size());
+    CHECK(info.how == cache::found::fresh);
+    CHECK(rd32(out.b + out.qend + 6) == 200);
+    CHECK(out.b[n - 1] == 7);
+    // And a small one after it, from the stack again.
+    const std::string small_name = wire_of("narrow.example.net.");
+    one_answer b(300, 3);
+    REQUIRE(c.insert(cache::key{small_name, type::A}, b.in, 1000));
+    answer_buf out2(query("narrow.example.net", type::A));
+    const size_t m = c.lookup(cache::key{small_name, type::A}, out2.b, out2.qend, sizeof out2.b, 1100, info);
+    REQUIRE(m == out2.qend + b.sections.size());
+    CHECK(out2.b[m - 1] == 3);
+}
+
 TEST_CASE("cache: a refresh is claimed once, near the end of a hit entry's life")
 {
     region r(4 << 20);

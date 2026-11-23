@@ -302,6 +302,20 @@ public:
         // Not zeroed, so the pages a quiet server never fills are never resident.
         m_rx_bufs = std::make_unique_for_overwrite<uint8_t[]>(static_cast<size_t>(udp_batch) * udp_rx_buf);
         m_tx_bufs = std::make_unique_for_overwrite<uint8_t[]>(static_cast<size_t>(udp_batch) * reply_buf);
+        // recvmmsg's headers point at the same buffers for good; a receive rewrites only the lengths and flags of the
+        // ones it filled, which udp_done puts back before the next.
+        for (unsigned i = 0; i < udp_batch; ++i)
+        {
+            m_rx_iov[i].iov_base = m_rx_bufs.get() + i * udp_rx_buf;
+            m_rx_iov[i].iov_len = udp_rx_buf;
+            msghdr& h = m_rx[i].msg_hdr;
+            h.msg_name = &m_rx_src[i];
+            h.msg_namelen = sizeof m_rx_src[i];
+            h.msg_iov = &m_rx_iov[i];
+            h.msg_iovlen = 1;
+            h.msg_control = m_rx_cbuf[i];
+            h.msg_controllen = sizeof m_rx_cbuf[i];
+        }
     }
     ~dns_run() override
     {
@@ -581,6 +595,8 @@ private:
     sockaddr_storage m_rx_src[udp_batch]{};
     alignas(cmsghdr) char m_rx_cbuf[udp_batch][128]{};
     std::unique_ptr<uint8_t[]> m_rx_bufs;
+    // The headers at the front of m_rx the last recvmmsg filled, whose lengths it rewrote.
+    unsigned m_rx_used{0};
     mmsghdr m_tx[udp_batch]{};
     iovec   m_tx_iov[udp_batch]{};
     sockaddr_storage m_tx_dst[udp_batch]{};
@@ -1051,22 +1067,19 @@ void dns_run::udp_done(udp_ep& ep, int res)
     // sendmmsg for each batch of them rather than a completion each.
     for (int round = 0; res >= 0 && round < udp_rounds; ++round)
     {
-        for (unsigned i = 0; i < udp_batch; ++i)
+        // Only what the last receive filled is put back: a batch of three costs three, not 64.
+        for (unsigned i = 0; i < m_rx_used; ++i)
         {
-            m_rx_iov[i].iov_base = m_rx_bufs.get() + i * udp_rx_buf;
-            m_rx_iov[i].iov_len = udp_rx_buf;
             msghdr& h = m_rx[i].msg_hdr;
-            h = msghdr{};
-            h.msg_name = &m_rx_src[i];
             h.msg_namelen = sizeof m_rx_src[i];
-            h.msg_iov = &m_rx_iov[i];
-            h.msg_iovlen = 1;
-            h.msg_control = m_rx_cbuf[i];
             h.msg_controllen = sizeof m_rx_cbuf[i];
+            h.msg_flags = 0;
         }
+        m_rx_used = 0;
         const int n = ::recvmmsg(ep.fd, m_rx, udp_batch, MSG_DONTWAIT, nullptr);
         if (n <= 0)
             break;
+        m_rx_used = static_cast<unsigned>(n);
         for (int i = 0; i < n; ++i)
             if (!(m_rx[i].msg_hdr.msg_flags & MSG_TRUNC))
                 udp_query(ep, m_rx_bufs.get() + static_cast<size_t>(i) * udp_rx_buf, m_rx[i].msg_len, m_rx_src[i],

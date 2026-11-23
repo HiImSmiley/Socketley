@@ -139,6 +139,8 @@ public:
     static uint32_t now();
 
     static constexpr uint32_t max_entry = 65535 + 256;
+    // What a lookup copies on its stack: nearly every answer's entry.
+    static constexpr uint32_t small_entry = 2048;
 
 private:
     struct header;
@@ -148,9 +150,15 @@ private:
     uint64_t hash(const key& k) const;
     bool lock(bucket& b);
     void unlock(bucket& b);
-    // The entry at ring position `pos` copied to `scratch` when it is still there and whole; its length or 0.
-    size_t read_entry(uint64_t pos, uint8_t* scratch, size_t cap) const;
-    bool reinsert(uint64_t pos);
+    // The entry at ring position `pos` copied to `scratch` when it is still there and whole; its length or 0. One
+    // larger than cap gives 0 too, with its length in *need when that is asked.
+    size_t read_entry(uint64_t pos, uint8_t* scratch, size_t cap, uint32_t* need = nullptr) const;
+    // The entry at `pos` copied to `small` when it fits, else to this thread's buffer of max_entry: where it went, and
+    // its length in len (0: gone or torn). A lookup's frame then holds a page, not 64 KB the stack-clash probes walk
+    // through on every question.
+    const uint8_t* copy_entry(uint64_t pos, uint8_t* small, size_t small_cap, size_t& len) const;
+    // Kept out of lookup, which calls it rarely, so its scratch is not lookup's frame too.
+    [[gnu::noinline]] bool reinsert(uint64_t pos);
     uint64_t take_space(uint32_t len);
 
     header*  m_h{nullptr};
