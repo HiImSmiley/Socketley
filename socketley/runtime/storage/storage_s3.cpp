@@ -1530,6 +1530,38 @@ void storage_run::op_copy_object(const std::shared_ptr<conn>& c)
             send_error_st(cc, s);
             return;
         }
+        // x-socketley-move (share_P76 8.4.2): a rename without a copy, judged as a GetObject of the source (the copy's
+        // own), a PutObject of the target and a DeleteObject of the source, answered x-socketley-moved; where the store
+        // cannot rename (another bucket, a version, a bucket that keeps versions) it is the copy S3 makes.
+        const s3_request& rq = cc->req;
+        if (http_token_equals(http_trim_ows(rq.header("x-socketley-move")), "true", 4) && src_bucket == rq.bucket &&
+            src_version.empty() && !replace && src_key != rq.key &&
+            m_store.bucket_versioning(src_bucket) == versioning::off && !rq.has_header("x-amz-copy-source-if-match") &&
+            !rq.has_header("x-amz-copy-source-if-none-match") && app_allowed(cc, "DELETE", src_bucket, src_key))
+        {
+            std::weak_ptr<conn> w2 = cc;
+            const std::string dst_key = rq.key;
+            m_store.move(src_bucket, src_key, dst_key, true, origin_of(*cc),
+                         [this, w2, src_bucket, src_key, src_version, dst_key, replace, sm](st r2)
+            {
+                auto c2 = w2.lock();
+                if (!c2 || c2->dead)
+                    return;
+                if (r2 != st::ok)
+                {
+                    op_copy_from(c2, src_bucket, src_key, src_version, replace, sm);
+                    return;
+                }
+                notify_delete(src_bucket, src_key);
+                notify_put(src_bucket, dst_key, sm);
+                response resp;
+                resp.headers.emplace_back("Content-Type", "application/xml");
+                resp.headers.emplace_back("x-socketley-moved", "true");
+                resp.body = copy_result_xml(sm);
+                send_response(c2, std::move(resp));
+            });
+            return;
+        }
         op_copy_from(cc, src_bucket, src_key, src_version, replace, sm);
     };
     if (src_version.empty())

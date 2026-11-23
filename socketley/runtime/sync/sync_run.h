@@ -19,6 +19,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "../../shared/storage/s3_client.h"
 #include <sys/stat.h>
 
 #include "../../shared/storage/storage_target.h"
@@ -41,6 +43,8 @@ struct sync_stats
     uint64_t indexed{0};
     uint64_t carried{0};
     uint64_t removed{0};
+    // Files renamed here that the storage renamed too (x-socketley-move), without their bytes going again.
+    uint64_t moved{0};
     uint64_t bytes_carried{0};
     uint64_t waiting{0};
     uint64_t failures{0};
@@ -87,21 +91,12 @@ private:
     // What one file still owes one target.
     struct job
     {
-        // 'p' to carry it there, 'd' to take it away.
+        // 'p' to carry it there, 'd' to take it away, 'm' to rename `from` there to it.
         char        kind{'p'};
         std::string path;
         uint64_t    size{0};
         int64_t     mtime_ns{0};
-    };
-
-    // A file carried in parts: which, from what descriptor, the upload's id and the parts the target has taken.
-    struct upload
-    {
-        job j;
-        std::shared_ptr<int> fd;
-        std::string id;
-        uint64_t part{0};
-        std::vector<std::string> etags;
+        std::string from{};
     };
 
     // A file the storage has that this side is to have, brought in pieces into a file of its own below --dir and
@@ -127,7 +122,8 @@ private:
         std::unique_ptr<socketley::http_peer> peer;
         bool busy{false};
         std::string path;
-        std::unique_ptr<upload> mpu;
+        // A file carried in parts (shared/storage/s3_client's put_file).
+        std::shared_ptr<socketley::s3::put_file_op> put;
         std::unique_ptr<fetch> get;
     };
 
@@ -187,16 +183,16 @@ private:
                                                     std::string_view query,
                                                     std::vector<std::pair<std::string, std::string>> extra,
                                                     std::string body = {}) const;
-    // [off, off + len) of `fd` as the request's body.
-    void body_from(const target& t, socketley::http_request& rq, const std::shared_ptr<int>& fd,
-                   uint64_t off, uint64_t len) const;
+    static socketley::s3::client_credentials credentials_of(const target& t);
     void carry(target& t, lane& l, const job& j);
+    // A file past multipart_above, carried in parts.
     void begin_upload(target& t, lane& l, const job& j, std::shared_ptr<int> fd);
-    void send_part(target& t, lane& l);
-    void complete_upload(target& t, lane& l);
-    // Gives up on the upload in progress and asks the target to drop its parts; with `why`, that is the failure.
-    void abort_upload(target& t, lane& l, const std::string& why);
     void remove(target& t, lane& l, const job& j);
+    // A file renamed here: a CopyObject with x-socketley-move, which a socketley storage makes a rename; any other S3
+    // copies, and the old key is then removed.
+    void move(target& t, lane& l, const job& j);
+    // A rename seen here: a move for each target that holds the old name as the file is now, else both looked at.
+    void check_rename(const std::string& from, const std::string& to);
     // What an exchange came to: a file the target now holds, or an answer that is not that.
     void carried(target& t, lane& l, const job& j, std::string etag);
     void refused(target& t, lane& l, const job& j, const socketley::http_answer& a);
@@ -289,6 +285,9 @@ private:
     std::unordered_map<int, std::string> m_watches;
     // Paths inotify named, looked at once the walk in progress, if any, is over.
     std::unordered_set<std::string, string_hash, string_equal> m_changed;
+    // A rename inotify told in two halves: the old name by its cookie until the new one comes, and the pairs whole.
+    std::unordered_map<uint32_t, std::string> m_moved_from;
+    std::vector<std::pair<std::string, std::string>> m_renamed;
     // A directory came or went, or the kernel dropped events: only a walk can say what changed.
     bool m_rewalk{false};
     // The last failure written to the log, so one that repeats each walk is said once.
