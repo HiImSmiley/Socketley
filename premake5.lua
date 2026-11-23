@@ -3433,6 +3433,61 @@ project "fuzz_worker_chan"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the SSH transport before and after the key exchange, and an SFTP session after the sign-in ───
+--
+-- Reachable by anything that can open the --sftp port: the transport from the first byte, the SFTP session once a
+-- user signed in. libcrypto (the bundled OpenSSL's ML-KEM beside X25519) and the sources each needs.
+
+project "fuzz_ssh"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_ssh.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/ssh_transport.cpp",
+        "socketley/shared/crypto/ssh_cipher.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/crc.cpp"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
+project "fuzz_sftp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz", "test/unit" }
+
+    files {
+        "test/fuzz/fuzz_sftp.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/storage/sftp/sftp_server.cpp",
+        "socketley/shared/net/ssh_connection.cpp",
+        "socketley/shared/net/ssh_transport.cpp",
+        "socketley/shared/crypto/ssh_cipher.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/storage/fs_names.cpp",
+        "socketley/shared/storage/fs_handles.cpp",
+        "socketley/shared/crypto/ntlm.cpp",
+        "socketley/shared/util/unicode.cpp"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
 project "fuzz_ssh_cert"
     kind "ConsoleApp"
     language "C++"
