@@ -127,7 +127,9 @@ private:
     std::string m_nodes;
     int64_t m_scrub_s{0};
     std::string m_apis{"meilisearch,elasticsearch"};
-    uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
+    // 0: the machine's (an eighth of its memory, 256 MiB to 8 GiB), as an index of a million documents reads more
+    // pages than 256 MiB hold.
+    uint64_t m_cache_bytes{0}, m_cache_applied{UINT64_MAX};
     uint64_t m_max_bytes{0};
     std::string m_notify_targets;
     std::string m_idp, m_idp_audience;

@@ -327,7 +327,7 @@ struct runtime_config
     std::string search_archive, search_archive_credentials;
     std::string search_nodes;
     int64_t search_scrub_s = 0;
-    uint64_t search_cache = 256ull << 20;
+    uint64_t search_cache = 0;   // 0: the machine's share
     uint64_t search_max_bytes = 0;
     std::string search_notify_targets;
     std::string search_schema;

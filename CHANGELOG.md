@@ -304,6 +304,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   An Elasticsearch search sorted by score, of words in one field, finds its best hits by block-max WAND over per-block
   bounds each segment now keeps, instead of scoring every match.
   Request bodies sent with `Content-Encoding: gzip` or `deflate` are opened, as Meilisearch takes them.
+  A search runtime's `--cache` follows the machine unless given (an eighth of its memory, 256M to 8G).
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
   mappings, aliases and templates; `_doc`, `_bulk`, `_mget`, `_update`, `_delete_by_query`; `_search`, `_count`,
   `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),

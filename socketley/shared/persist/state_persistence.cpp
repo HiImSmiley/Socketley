@@ -2276,7 +2276,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.search_archive_credentials = json_get_string(d, "archive_credentials");
             cfg.search_scrub_s = static_cast<int64_t>(json_get_uint32(d, "scrub", 0));
             cfg.search_nodes = json_get_string(d, "nodes");
-            cfg.search_cache = json_get_size(d, "cache", 256ull << 20);
+            cfg.search_cache = json_get_size(d, "cache", 0);
             cfg.search_max_bytes = json_get_size(d, "max_bytes", 0);
             cfg.search_notify_targets = json_get_string(d, "notify_targets");
             cfg.search_schema = json_get_string(d, "schema");

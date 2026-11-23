@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <unistd.h>
 #include "search_instance.h"
 #include "../../shared/persist/sync_mode.h"
 
@@ -88,10 +90,17 @@ bool search_instance::runs_drained()
 
 void search_instance::on_loop_turn()
 {
-    // --cache, applied when it changes, so an edit takes effect without a restart.
+    // --cache, applied when it changes, so an edit takes effect without a restart; unset, the machine's share.
     if (m_cache_applied != m_cache_bytes)
     {
-        socketley::search::set_doc_cache_bytes(m_cache_bytes);
+        uint64_t bytes = m_cache_bytes;
+        if (!bytes)
+        {
+            const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
+            const uint64_t memory = pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0;
+            bytes = std::clamp<uint64_t>(memory / 8, 256ull << 20, 8ull << 30);
+        }
+        socketley::search::set_doc_cache_bytes(bytes);
         m_cache_applied = m_cache_bytes;
     }
     m_graveyard.reap();
