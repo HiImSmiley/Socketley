@@ -37,6 +37,7 @@
 #include "stream_scram.h"
 #include "stream_topics.h"
 #include "stream_txn.h"
+#include "stream_share.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_replica.h"
@@ -915,6 +916,67 @@ private:
                             const socketley::kafka::InitProducerIdRequest& q);
     // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
     void txn_verb(uint64_t ticket, std::string_view payload);
+    // ─── share groups (P3, KIP-932) ───
+    // A group's settings a client set (IncrementalAlterConfigs on a GROUP): share.*, errors.deadletterqueue.*.
+    std::string group_config(std::string_view group, std::string_view key, std::string_view fallback) const;
+    share::limits share_limits(std::string_view group) const;
+    // At the group's coordinator: its members, what each subscribes to and is assigned.
+    struct share_member
+    {
+        int32_t epoch{0};
+        std::vector<std::string> topics;
+        std::string rack, client_id;
+        int64_t last_heard_ms{0};
+        std::map<std::string, std::vector<int32_t>> assignment;
+        bool told{false};
+    };
+    struct share_group
+    {
+        int32_t epoch{0}, assignment_epoch{0};
+        std::map<std::string, share_member> members;
+        std::map<std::string, int32_t> layout;
+    };
+    std::map<std::string, share_group> m_share_groups;
+    void reassign_share(const std::string& group, share_group& g);
+    // At a partition's leader: each group's share-partition, read from __share_group_state on first use.
+    struct share_part
+    {
+        share::partition_state st;
+        bool loaded{false}, loading{false}, writing{false}, dirty{false};
+        std::vector<std::function<void(bool)>> waiters;
+    };
+    std::map<std::string, share_part> m_share_parts;
+    struct share_session
+    {
+        int32_t epoch{0};
+        std::set<std::pair<std::string, int32_t>> parts;
+        int64_t last_ms{0};
+    };
+    std::map<std::pair<std::string, std::string>, share_session> m_share_sessions;
+    // At the leader of a __share_group_state partition: each key's latest state.
+    std::map<std::string, std::string> m_share_states;
+    int64_t m_last_share_tick_ms{0};
+    share_part* share_part_of(const std::string& group, const std::string& topic, int32_t index, partition& p);
+    void save_share_part(const std::string& key, std::function<void(bool)> done);
+    void share_state_write(const std::string& key, std::string value, std::function<void(bool)> done);
+    void share_state_read(const std::string& key, std::function<void(bool, std::string)> done);
+    void ensure_internal(const std::string& name, std::function<void(bool)> done);
+    void took_share_state_partition(partition& p);
+    void left_share_state_partition(const partition& p);
+    std::vector<share::batch_span> share_batches(partition& p, int64_t from, int64_t end, size_t max_bytes);
+    void share_dead_letters(const std::string& group, partition& p, const std::vector<int64_t>& offsets);
+    int16_t share_ack(const std::string& group, const std::string& member, const std::string& topic, int32_t index,
+                      const std::vector<std::tuple<int64_t, int64_t, std::vector<int8_t>>>& batches,
+                      std::vector<std::string>& to_save);
+    void share_tick(int64_t now_ms);
+    void share_verb(uint64_t ticket, std::string_view payload);
+    bool share_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool share_group_describe(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool share_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool share_acknowledge(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_share_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool alter_share_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r,
+                             bool remove);
     // A batch a follower appended as its leader wrote it: its producer noted, a marker ending its transaction.
     void track_replicated(partition& p, const char* batch, const seglog::batch_view& b);
     // Up to `count` records from `from`: u32 n, u64 next, then each u64 offset, u64 timestamp, bytes key, bytes value,

@@ -62,6 +62,10 @@ enum class verb : uint8_t
     txn_marker = 48,          // topic, partition, u64 pid, u16 epoch, flag commit, u32 coordinator epoch -> "ok"
     txn_group_marker = 49,    // group, u64 pid, u16 epoch, flag commit -> "ok": at the group's coordinator
     txn_topic = 50,           // -> "ok": __transaction_state made where it is made (shard 0, the controller)
+    internal_topic = 51,      // name -> "ok": an internal topic (__share_group_state) made where it is made
+    share_state_read = 52,    // key -> "v<state>" or "none", at the leader of the key's __share_group_state partition
+    share_state_write = 53,   // key, state (empty: forget it) -> "ok" once replicated
+    share_reset = 54,         // key -> "ok": a share-partition's leader reads its state again
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

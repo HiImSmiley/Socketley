@@ -85,6 +85,13 @@ constexpr api_range served[] = {
     {44, 0, 1},   // IncrementalAlterConfigs
     {65, 0, 0},   // DescribeTransactions
     {66, 0, 2},   // ListTransactions
+    {76, 1, 1},   // ShareGroupHeartbeat (KIP-932)
+    {77, 1, 1},   // ShareGroupDescribe
+    {78, 1, 2},   // ShareFetch
+    {79, 1, 2},   // ShareAcknowledge
+    {90, 0, 1},   // DescribeShareGroupOffsets
+    {91, 0, 0},   // AlterShareGroupOffsets
+    {92, 0, 0},   // DeleteShareGroupOffsets
     {45, 0, 1},   // AlterPartitionReassignments
     {46, 0, 0},   // ListPartitionReassignments
     {47, 0, 0},   // OffsetDelete
@@ -306,6 +313,13 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 27: return write_txn_markers(c, v, corr, r);
         case 28: return txn_offset_commit(c, v, corr, r);
         case 65: return describe_transactions(c, v, corr, r);
+        case 76: return share_group_heartbeat(c, v, corr, r);
+        case 77: return share_group_describe(c, v, corr, r);
+        case 78: return share_fetch(c, v, corr, r);
+        case 79: return share_acknowledge(c, v, corr, r);
+        case 90: return describe_share_offsets(c, v, corr, r);
+        case 91: return alter_share_offsets(c, v, corr, r, false);
+        case 92: return alter_share_offsets(c, v, corr, r, true);
         case 66: return list_transactions(c, v, corr, r);
         case 45: return alter_reassignments(c, v, corr, r);
         case 46: return list_reassignments(c, v, corr, r);
@@ -735,7 +749,7 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
         {"group.version", 0, 1, 1},   // KIP-848's ConsumerGroupHeartbeat is served
         {"transaction.version", 0, 0, 0},
         {"eligible.leader.replicas.version", 0, 0, 0},
-        {"share.version", 0, 0, 0},
+        {"share.version", 0, 1, 1},   // KIP-932's share groups are served
     };
     for (const auto& f : features)
     {
@@ -2783,6 +2797,19 @@ bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t
         lg.group_state = state;
         lg.group_type = type;
     }
+    // Share groups, type "share", with ListGroups v5's filter.
+    for (const auto& [id, g] : m_share_groups)
+    {
+        const std::string_view state = g.members.empty() ? "Empty" : "Stable";
+        if (!may(*c, acl_op::describe, acl_resource::group, id) || !named(q.states_filter, state) ||
+            !named(q.types_filter, "share"))
+            continue;
+        auto& lg = resp.groups.emplace_back();
+        lg.group_id = id;
+        lg.protocol_type = "share";
+        lg.group_state = state;
+        lg.group_type = "share";
+    }
     respond(c, 16, v, corr, resp);
     return true;
 }
@@ -3590,6 +3617,39 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 cr.documentation_null = true;
             }
         }
+        else if (res.resource_type == 32)
+        {
+            // A group's settings, as set or as the broker has them.
+            if (!administers(*c, acl_op::describe_configs, acl_resource::group, res.resource_name))
+            {
+                rr.error_code = err::group_authorization_failed;
+                continue;
+            }
+            static constexpr struct
+            {
+                const char* name;
+                const char* fallback;
+                int8_t type;
+            } group_keys[] = {
+                {"share.auto.offset.reset", "latest", 2},       {"share.isolation.level", "read_uncommitted", 2},
+                {"share.record.lock.duration.ms", "30000", 3},  {"share.delivery.count.limit", "5", 3},
+                {"share.session.timeout.ms", "45000", 3},       {"share.heartbeat.interval.ms", "5000", 3},
+                {"consumer.session.timeout.ms", "45000", 3},    {"consumer.heartbeat.interval.ms", "5000", 3},
+                {"errors.deadletterqueue.topic.name", "", 2},
+            };
+            for (const auto& gk : group_keys)
+            {
+                if (!wanted(gk.name))
+                    continue;
+                const std::string set = group_config(res.resource_name, gk.name, "\x01");
+                auto& cr = rr.configs.emplace_back();
+                cr.name = gk.name;
+                cr.value = keep.emplace_back(set == "\x01" ? gk.fallback : set);
+                cr.config_source = set == "\x01" ? 5 : 8;   // DEFAULT_CONFIG, or GROUP_CONFIG
+                cr.config_type = gk.type;
+                cr.documentation_null = true;
+            }
+        }
         else
             rr.error_code = err::invalid_request;
     }
@@ -3703,6 +3763,74 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         results.push_back(res);
     };
+    // A group's settings (resource type GROUP): the share group's, and its dead-letter topic (KIP-1191).
+    const auto group_apply = [&](std::string_view name, bool validate_only,
+                                 const std::vector<std::tuple<std::string, std::string, int8_t>>& ops) {
+        one res{32, name, err::none, {}};
+        std::string why;
+        if (!administers(*c, acl_op::alter_configs, acl_resource::group, name))
+            res.error = err::group_authorization_failed;
+        else
+            for (const auto& [key, value, op] : ops)
+            {
+                const auto number = [&](int64_t lo, int64_t hi) {
+                    int64_t n = 0;
+                    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+                    return ec == std::errc() && ptr == value.data() + value.size() && n >= lo && n <= hi;
+                };
+                if (op == 1)
+                    continue;
+                if (op != 0)
+                    why = "APPEND and SUBTRACT take a list setting, and " + key + " is none";
+                else if (key == "share.auto.offset.reset")
+                {
+                    if (value != "earliest" && value != "latest")
+                        why = key + " is earliest or latest";
+                }
+                else if (key == "share.isolation.level")
+                {
+                    if (value != "read_committed" && value != "read_uncommitted")
+                        why = key + " is read_committed or read_uncommitted";
+                }
+                else if (key == "share.record.lock.duration.ms")
+                {
+                    if (!number(1000, 3600000))
+                        why = key + " is 1000 to 3600000";
+                }
+                else if (key == "share.delivery.count.limit")
+                {
+                    if (!number(2, 10))
+                        why = key + " is 2 to 10";
+                }
+                else if (key == "share.session.timeout.ms" || key == "share.heartbeat.interval.ms" ||
+                         key == "consumer.session.timeout.ms" || key == "consumer.heartbeat.interval.ms")
+                {
+                    if (!number(1000, 3600000))
+                        why = key + " is 1000 to 3600000";
+                }
+                else if (key == "errors.deadletterqueue.topic.name")
+                {
+                    if (!value.empty() && !topic_store::name_refusal(value).empty())
+                        why = topic_store::name_refusal(value);
+                }
+                else
+                    why = "no group setting named " + key;
+                if (!why.empty())
+                    break;
+            }
+        if (res.error == err::none && !why.empty())
+        {
+            res.error = err::invalid_config;
+            res.message = keep.emplace_back(why);
+        }
+        else if (res.error == err::none && !validate_only)
+        {
+            for (const auto& [key, value, op] : ops)
+                m_topics.set_broker("group." + std::string(name) + "." + key, op == 0 ? value : std::string());
+            changed = true;
+        }
+        results.push_back(res);
+    };
     const auto check = [](const std::string& key, const std::string& value, std::string& why) {
         const config_key* ck = find_config_key(key);
         if (!ck)
@@ -3726,6 +3854,14 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
                     ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),
                                      cf.config_operation);
                 broker_apply(res.resource_name, q.validate_only, ops);
+            }
+            else if (res.resource_type == 32)
+            {
+                std::vector<std::tuple<std::string, std::string, int8_t>> ops;
+                for (const auto& cf : res.configs)
+                    ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),
+                                     cf.config_operation);
+                group_apply(res.resource_name, q.validate_only, ops);
             }
             else
             apply(res.resource_type, res.resource_name, q.validate_only,

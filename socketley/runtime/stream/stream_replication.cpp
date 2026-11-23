@@ -58,6 +58,13 @@ void stream_run::refresh_roles()
                     else if (!p->leader && was)
                         left_offsets_partition(*p);
                 }
+                if (name == "__share_group_state" && p->log)
+                {
+                    if (p->leader && !was)
+                        took_share_state_partition(*p);
+                    else if (!p->leader && was)
+                        left_share_state_partition(*p);
+                }
                 if (name == "__transaction_state" && p->log)
                 {
                     if (p->leader && !was)

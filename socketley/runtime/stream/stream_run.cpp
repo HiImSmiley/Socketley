@@ -618,6 +618,7 @@ void stream_run::tick()
     pump_releases(now);
     balance_shards(now);
     txn_tick(now);
+    share_tick(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -3480,7 +3481,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     if (m_cluster && m_shard == 0 && !m_cluster->is_leader() &&
         (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
          static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids ||
-         static_cast<verb>(v) == verb::elect || static_cast<verb>(v) == verb::txn_topic))
+         static_cast<verb>(v) == verb::elect || static_cast<verb>(v) == verb::txn_topic ||
+         static_cast<verb>(v) == verb::internal_topic))
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
@@ -3535,6 +3537,11 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::txn_group_marker:
         case verb::txn_topic:
             return txn_verb(ticket, payload);
+        case verb::internal_topic:
+        case verb::share_state_read:
+        case verb::share_state_write:
+        case verb::share_reset:
+            return share_verb(ticket, payload);
         case verb::lease:
         {
             uint64_t until = 0;
