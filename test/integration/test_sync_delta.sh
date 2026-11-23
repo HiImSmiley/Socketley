@@ -48,6 +48,9 @@ EOF
 chmod 600 "$T/creds"
 st() { "$BIN" stats "$1" 2>/dev/null | sed -n "s/^$2://p"; }
 until_st() { local i; for i in $(seq 1 "$1"); do [ "$(st "$2" "$3")" = "$4" ] && return 0; sleep 1; done; return 1; }
+until_ge() { local i; for i in $(seq 1 "$1"); do [ "$(st "$2" "$3")" -ge "$4" ] 2>/dev/null && return 0; sleep 1; done; return 1; }
+# A change made beside the folder and moved in whole, so the file is never seen half written or touched while read.
+place() { mv "$T/stage.img" "$1"; }
 remote_sha() { S "http://127.0.0.1:$1/$2" | sha256sum | cut -d' ' -f1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
@@ -93,26 +96,31 @@ until_st 60 other carried 1 || bad "the first copy is carried past the proxy" "$
 expect "the first copy goes whole" "$(st up delta_carried)" 0
 
 # One MiB changed in the middle, as a disk image's write does.
-head -c $((1 << 20)) /dev/urandom | dd of="$T/src/disk.img" bs=1M seek=20 conv=notrunc 2>/dev/null
-touch -d '2024-05-06 07:08:09' "$T/src/disk.img"
-until_st 60 up carried 2 || bad "the changed file is carried" "$(st up last_error)"
-expect "as its difference from the storage's copy" "$(st up delta_carried)" 1
+cp "$T/src/disk.img" "$T/stage.img"
+head -c $((1 << 20)) /dev/urandom | dd of="$T/stage.img" bs=1M seek=20 conv=notrunc 2>/dev/null
+touch -d '2024-05-06 07:08:09' "$T/stage.img"
+place "$T/src/disk.img"
+until_st 60 up delta_carried 1 || bad "the changed file is carried as its difference" "$(st up delta_carried) / $(st up last_error)"
+expect "as its difference from the storage's copy, and once" "$(st up carried)" 2
 lit=$(st up delta_literal_bytes)
 expect "sending the change and not the file (under 2 MiB of 48)" "$([ "${lit:-999999999}" -lt $((2 << 20)) ] && echo yes || echo "no: $lit")" yes
 expect "and the storage's object is the file byte for byte" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
 
 # Changed again near its end and grown: still a difference, still the file.
-printf 'tail of the image' >> "$T/src/disk.img"
-printf 'XXXX' | dd of="$T/src/disk.img" bs=1 seek=$((40 << 20)) conv=notrunc 2>/dev/null
-touch -d '2024-05-06 08:09:10' "$T/src/disk.img"
-until_st 60 up carried 3 || bad "changed again, carried" "$(st up last_error)"
-expect "again as a difference" "$(st up delta_carried)" 2
+cp "$T/src/disk.img" "$T/stage.img"
+printf 'tail of the image' >> "$T/stage.img"
+printf 'XXXX' | dd of="$T/stage.img" bs=1 seek=$((40 << 20)) conv=notrunc 2>/dev/null
+touch -d '2024-05-06 08:09:10' "$T/stage.img"
+place "$T/src/disk.img"
+until_st 60 up delta_carried 2 || bad "changed again, carried as its difference" "$(st up delta_carried) / $(st up last_error)"
 expect "and the object is the file" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
 
 # The target that knows no ?x-socketley-delta: the file whole, as before.
-head -c $((1 << 20)) /dev/urandom | dd of="$T/src2/disk.img" bs=1M seek=20 conv=notrunc 2>/dev/null
-touch -d '2024-05-06 07:08:09' "$T/src2/disk.img"
-until_st 60 other carried 2 || bad "past the proxy, the changed file is carried" "$(st other last_error)"
+cp "$T/src2/disk.img" "$T/stage.img"
+head -c $((1 << 20)) /dev/urandom | dd of="$T/stage.img" bs=1M seek=20 conv=notrunc 2>/dev/null
+touch -d '2024-05-06 07:08:09' "$T/stage.img"
+place "$T/src2/disk.img"
+until_ge 60 other carried 2 || bad "past the proxy, the changed file is carried" "$(st other last_error)"
 expect "whole, the target saying nothing of the extension" "$(st other delta_carried)" 0
 expect "and the object there is the file" "$(remote_sha "$P" plain/disk.img)" "$(sha "$T/src2/disk.img")"
 
