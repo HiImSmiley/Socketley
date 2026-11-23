@@ -3,6 +3,7 @@
 #include "doctest.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <map>
@@ -660,4 +661,53 @@ TEST_CASE("resolver: without --dot-probe nothing is probed and every question go
     CHECK(r.counted().dot_probes == 0);
     for (const server& s : l.n.sent_to)
         CHECK(s.kind == upstream_kind::plain);
+}
+
+TEST_CASE("resolver: at most max_per_zone questions out to one zone at once; the rest wait for a slot, others go on")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    REQUIRE(l.o.max_per_zone == 32);
+    // The delegation to example.lab. learnt first, so every name below is a question to its server alone.
+    CHECK(l.ask(r, "www.example.lab.", type::A).rcode == rcode::NOERROR);
+    REQUIRE(l.ask(r, "www.other.lab.", type::A).rcode == rcode::NOERROR);
+    l.n.asked.clear();
+    const auto out_to = [&](const char* ip) {
+        int n = 0;
+        for (const auto& p : l.n.queue)
+            n += text_of(p.to) == ip && !l.n.cancelled.count(p.ticket);
+        return n;
+    };
+    // Forty names example.lab. does not have, asked at once: thirty-two go out, eight wait.
+    int answered = 0;
+    for (int i = 0; i < 40; ++i)
+    {
+        std::string w;
+        REQUIRE(name_from_text("n" + std::to_string(i) + ".example.lab.", std::string_view("\0", 1), w));
+        r.resolve(w, type::A, [&](const resolution& x) { answered += x.rcode == rcode::NXDOMAIN; }, 1000);
+    }
+    CHECK(out_to("10.0.0.3") == 32);
+    CHECK(r.counted().zone_waits == 8);
+    // Another zone's question goes out meanwhile, not behind them.
+    std::string w;
+    REQUIRE(name_from_text("nope.other.lab.", std::string_view("\0", 1), w));
+    bool other = false;
+    r.resolve(w, type::A, [&](const resolution&) { other = true; }, 1000);
+    CHECK(out_to("10.0.0.4") == 1);
+    // Answered one at a time: each answer hands its slot to a waiting question, never more than 32 out.
+    int most = 0;
+    while (!l.n.queue.empty())
+    {
+        most = std::max(most, out_to("10.0.0.3"));
+        net::pending p = l.n.queue.front();
+        l.n.queue.pop_front();
+        if (l.n.cancelled.count(p.ticket))
+            continue;
+        const std::string a = l.n.servers[text_of(p.to)](p.query, p.tcp);
+        r.answer(p.ticket, reinterpret_cast<const uint8_t*>(a.data()), a.size(), 1000);
+    }
+    CHECK(most == 32);
+    CHECK(answered == 40);
+    CHECK(other);
+    CHECK(r.busy() == 0);
 }
