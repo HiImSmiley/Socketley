@@ -48,6 +48,9 @@ public:
     // the pages of other sites that may call it from a browser (--origins).
     void set_web_port(uint16_t p) { m_web = p; }
     uint16_t get_web_port() const { return m_web; }
+    // NATS (P3): the core protocol and JetStream on this port, on shard 0; 0 for none.
+    void set_nats_port(uint16_t p) { m_nats = p; }
+    uint16_t get_nats_port() const { return m_nats; }
     uint16_t web_port() const override { return m_web; }
     void set_origins(std::string_view o) { m_origins = std::string(o); }
     std::string_view get_origins() const { return m_origins; }
@@ -163,6 +166,7 @@ private:
     uint64_t m_max_bytes{0};
     std::string m_tier_storage, m_tier_credentials;
     std::string m_replicate, m_replicate_key;
+    uint16_t m_nats{0};
     uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};

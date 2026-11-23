@@ -1093,6 +1093,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_tier_credentials = std::string(sm->get_tier_credentials());
             cfg.stream_tier_cache = sm->get_tier_cache();
             cfg.stream_replicate = std::string(sm->get_replicate());
+            cfg.stream_nats = sm->get_nats_port();
             cfg.stream_replicate_key = std::string(sm->get_replicate_key());
             cfg.no_cluster = sm->get_no_cluster();
             break;
@@ -1836,6 +1837,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_int_field("tier_cache", cfg.stream_tier_cache);
             if (!cfg.stream_replicate.empty())
                 append_str_field("replicate", cfg.stream_replicate);
+            if (cfg.stream_nats)
+                append_int_field("nats", cfg.stream_nats);
             if (!cfg.stream_replicate_key.empty())
                 append_str_field("replicate_key", cfg.stream_replicate_key);
             if (cfg.no_cluster)
@@ -2385,6 +2388,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             if (const uint64_t tc = json_get_size(d, "tier_cache"); tc)
                 cfg.stream_tier_cache = tc;
             cfg.stream_replicate = json_get_string(d, "replicate");
+            cfg.stream_nats = static_cast<uint16_t>(json_get_uint32(d, "nats", 0));
             cfg.stream_replicate_key = json_get_string(d, "replicate_key");
             cfg.no_cluster = json_get_bool(d, "no_cluster");
             break;

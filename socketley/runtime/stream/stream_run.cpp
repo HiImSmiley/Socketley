@@ -364,6 +364,16 @@ bool stream_run::start(std::string& why)
         if (!m_web->start(web, why))
             return false;
     }
+    // NATS on shard 0, which leads the JetStream streams' topics.
+    if (const uint16_t nats = m_owner.get_nats_port(); nats && m_shard == 0)
+    {
+        m_nats = std::make_unique<nats_front>(*this);
+        if (!m_nats->start(nats, why))
+        {
+            why = "--nats " + std::to_string(nats) + ": " + why;
+            return false;
+        }
+    }
     m_boot.start_accepting();
     arm_tick();
     return true;
@@ -482,6 +492,8 @@ void stream_run::stop()
         m_own->stop();
     if (m_web)
         m_web->stop();
+    if (m_nats)
+        m_nats->stop();
     if (m_notify)
         m_notify->stop();
     // Answers still waiting for a sync are let go: their connections close with the run.
@@ -536,7 +548,7 @@ bool stream_run::drained()
 
 size_t stream_run::conn_count() const
 {
-    return m_boot.size() + (m_own ? m_own->size() : 0) + (m_web ? m_web->size() : 0);
+    return m_boot.size() + (m_own ? m_own->size() : 0) + (m_web ? m_web->size() : 0) + (m_nats ? m_nats->size() : 0);
 }
 
 void stream_run::on_cqe(struct io_uring_cqe* cqe)
@@ -558,8 +570,10 @@ void stream_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     if (m_own && m_own->on_cqe(req, cqe))
         return;
-    if (m_web)
-        m_web->on_cqe(req, cqe);
+    if (m_web && m_web->on_cqe(req, cqe))
+        return;
+    if (m_nats)
+        m_nats->on_cqe(req, cqe);
 }
 
 void stream_run::on_loop_turn()
@@ -567,6 +581,8 @@ void stream_run::on_loop_turn()
     m_boot.on_loop_turn();
     if (m_own)
         m_own->on_loop_turn();
+    if (m_nats)
+        m_nats->on_loop_turn();
     if (m_web)
         m_web->on_loop_turn();
     // Answers made ready during the turn, sent now that nothing they answer is still on the stack.
@@ -633,6 +649,8 @@ void stream_run::tick()
     m_groups.tick(now);
     if (m_web)
         m_web->tick(now);
+    if (m_nats)
+        m_nats->tick(now);
     pump_routes(now);
     pump_transforms(now);
     if (m_cluster)
