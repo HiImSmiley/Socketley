@@ -100,6 +100,10 @@ def int_literal(ctype, value):
     return str(v)
 
 
+class UnknownType(Exception):
+    pass
+
+
 class Field:
     def __init__(self, d, parent_struct, structs, common):
         self.name = d["name"]
@@ -122,7 +126,7 @@ class Field:
             elif base in common:
                 self.struct = common[base]
             else:
-                raise SystemExit(f"{parent_struct}: field {self.name} names unknown type {base}")
+                raise UnknownType(f"{parent_struct}: field {self.name} names unknown type {base}")
 
     def ctype(self):
         if self.struct:
@@ -176,9 +180,24 @@ def load(path):
         d = json.loads(strip_comments(f.read()))
     structs = []
     common = {}
-    for cs in d.get("commonStructs", []):
-        common[cs["name"]] = Struct(cs["name"], cs["fields"], structs, common)
-    top = Struct(d["name"], d["fields"], structs, common)
+    # A common struct may name one the file lists after it: each built once the ones it names are.
+    pending = list(d.get("commonStructs", []))
+    while pending:
+        later = []
+        for cs in pending:
+            mark = len(structs)
+            try:
+                common[cs["name"]] = Struct(cs["name"], cs["fields"], structs, common)
+            except UnknownType:
+                del structs[mark:]
+                later.append(cs)
+        if len(later) == len(pending):
+            raise SystemExit(f"{path}: common structs name types never defined: {[c['name'] for c in later]}")
+        pending = later
+    try:
+        top = Struct(d["name"], d["fields"], structs, common)
+    except UnknownType as e:
+        raise SystemExit(str(e))
     d["_structs"] = structs
     d["_top"] = top
     d["_valid"] = vrange(d["validVersions"])

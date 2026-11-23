@@ -7,6 +7,571 @@
 namespace socketley::kafka
 {
 
+bool AddOffsetsToTxnRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transactional_id = s;
+    }
+    producer_id = r.i64();
+    producer_epoch = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddOffsetsToTxnRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 3) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    w.i64(producer_id);
+    w.i16(producer_epoch);
+    (v >= 3) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddOffsetsToTxnResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddOffsetsToTxnResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnRequest::AddPartitionsToTxnTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnRequest::AddPartitionsToTxnTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 3) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnRequest::AddPartitionsToTxnTransaction::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 4)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            transactional_id = s;
+        }
+    }
+    if (v >= 4)
+    {
+        producer_id = r.i64();
+    }
+    if (v >= 4)
+    {
+        producer_epoch = r.i16();
+    }
+    if (v >= 4)
+    {
+        verify_only = r.i8() != 0;
+    }
+    if (v >= 4)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            topics.clear();
+            if (n > 0)
+            {
+                topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!topics.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnRequest::AddPartitionsToTxnTransaction::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 4)
+    {
+        (v >= 3) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    }
+    if (v >= 4)
+    {
+        w.i64(producer_id);
+    }
+    if (v >= 4)
+    {
+        w.i16(producer_epoch);
+    }
+    if (v >= 4)
+    {
+        w.i8(verify_only ? 1 : 0);
+    }
+    if (v >= 4)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+            for (const auto& e : topics)
+                e.encode(w, v);
+        }
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 4)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            transactions.clear();
+            if (n > 0)
+            {
+                transactions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!transactions.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v <= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            v3_and_below_transactional_id = s;
+        }
+    }
+    if (v <= 3)
+    {
+        v3_and_below_producer_id = r.i64();
+    }
+    if (v <= 3)
+    {
+        v3_and_below_producer_epoch = r.i16();
+    }
+    if (v <= 3)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            v3_and_below_topics.clear();
+            if (n > 0)
+            {
+                v3_and_below_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!v3_and_below_topics.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 4)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(transactions.size())) : w.count(static_cast<int32_t>(transactions.size()));
+            for (const auto& e : transactions)
+                e.encode(w, v);
+        }
+    }
+    if (v <= 3)
+    {
+        (v >= 3) ? w.compact_string(v3_and_below_transactional_id, false) : w.string(v3_and_below_transactional_id, false);
+    }
+    if (v <= 3)
+    {
+        w.i64(v3_and_below_producer_id);
+    }
+    if (v <= 3)
+    {
+        w.i16(v3_and_below_producer_epoch);
+    }
+    if (v <= 3)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(v3_and_below_topics.size())) : w.count(static_cast<int32_t>(v3_and_below_topics.size()));
+            for (const auto& e : v3_and_below_topics)
+                e.encode(w, v);
+        }
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnResponse::AddPartitionsToTxnPartitionResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    partition_error_code = r.i16();
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnResponse::AddPartitionsToTxnPartitionResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(partition_error_code);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnResponse::AddPartitionsToTxnTopicResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        results_by_partition.clear();
+        if (n > 0)
+        {
+            results_by_partition.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!results_by_partition.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnResponse::AddPartitionsToTxnTopicResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 3) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(results_by_partition.size())) : w.count(static_cast<int32_t>(results_by_partition.size()));
+        for (const auto& e : results_by_partition)
+            e.encode(w, v);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnResponse::AddPartitionsToTxnResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 4)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            transactional_id = s;
+        }
+    }
+    if (v >= 4)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            topic_results.clear();
+            if (n > 0)
+            {
+                topic_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!topic_results.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnResponse::AddPartitionsToTxnResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 4)
+    {
+        (v >= 3) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    }
+    if (v >= 4)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(topic_results.size())) : w.count(static_cast<int32_t>(topic_results.size()));
+            for (const auto& e : topic_results)
+                e.encode(w, v);
+        }
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AddPartitionsToTxnResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    if (v >= 4)
+    {
+        error_code = r.i16();
+    }
+    if (v >= 4)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            results_by_transaction.clear();
+            if (n > 0)
+            {
+                results_by_transaction.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!results_by_transaction.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v <= 3)
+    {
+        {
+            const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            results_by_topic_v3_and_below.clear();
+            if (n > 0)
+            {
+                results_by_topic_v3_and_below.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!results_by_topic_v3_and_below.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AddPartitionsToTxnResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    if (v >= 4)
+    {
+        w.i16(error_code);
+    }
+    if (v >= 4)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(results_by_transaction.size())) : w.count(static_cast<int32_t>(results_by_transaction.size()));
+            for (const auto& e : results_by_transaction)
+                e.encode(w, v);
+        }
+    }
+    if (v <= 3)
+    {
+        {
+            (v >= 3) ? w.compact_count(static_cast<int32_t>(results_by_topic_v3_and_below.size())) : w.count(static_cast<int32_t>(results_by_topic_v3_and_below.size()));
+            for (const auto& e : results_by_topic_v3_and_below)
+                e.encode(w, v);
+        }
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool AlterClientQuotasRequest::EntityData::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -900,6 +1465,583 @@ void AlterPartitionReassignmentsResponse::encode(writer& w, int16_t v) const
     {
         w.i8(allow_replication_factor_change ? 1 : 0);
     }
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(responses.size())) : w.count(static_cast<int32_t>(responses.size()));
+        for (const auto& e : responses)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsRequest::AlterReplicaLogDirTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsRequest::AlterReplicaLogDirTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsRequest::AlterReplicaLogDir::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        path = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsRequest::AlterReplicaLogDir::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(path, false) : w.string(path, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        dirs.clear();
+        if (n > 0)
+        {
+            dirs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!dirs.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(dirs.size())) : w.count(static_cast<int32_t>(dirs.size()));
+        for (const auto& e : dirs)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsResponse::AlterReplicaLogDirPartitionResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsResponse::AlterReplicaLogDirPartitionResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsResponse::AlterReplicaLogDirTopicResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsResponse::AlterReplicaLogDirTopicResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterReplicaLogDirsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        results.clear();
+        if (n > 0)
+        {
+            results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterReplicaLogDirsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(results.size())) : w.count(static_cast<int32_t>(results.size()));
+        for (const auto& e : results)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsRequest::AlterShareGroupOffsetsRequestPartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    start_offset = r.i64();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsRequest::AlterShareGroupOffsetsRequestPartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i64(start_offset);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsRequest::AlterShareGroupOffsetsRequestTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsRequest::AlterShareGroupOffsetsRequestTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsResponse::AlterShareGroupOffsetsResponsePartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsResponse::AlterShareGroupOffsetsResponsePartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsResponse::AlterShareGroupOffsetsResponseTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsResponse::AlterShareGroupOffsetsResponseTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterShareGroupOffsetsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        responses.clear();
+        if (n > 0)
+        {
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!responses.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterShareGroupOffsetsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
     w.i16(error_code);
     (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
     {
@@ -2472,6 +3614,222 @@ void CreateAclsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool CreateDelegationTokenRequest::CreatableRenewers::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_name = s;
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateDelegationTokenRequest::CreatableRenewers::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(principal_type, false) : w.string(principal_type, false);
+    (v >= 2) ? w.compact_string(principal_name, false) : w.string(principal_name, false);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool CreateDelegationTokenRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 3))
+                return false;
+            owner_principal_type_null = is_null;
+            owner_principal_type = s;
+        }
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 3))
+                return false;
+            owner_principal_name_null = is_null;
+            owner_principal_name = s;
+        }
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        renewers.clear();
+        if (n > 0)
+        {
+            renewers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!renewers.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    max_lifetime_ms = r.i64();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateDelegationTokenRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(owner_principal_type, (owner_principal_type_null && v >= 3)) : w.string(owner_principal_type, (owner_principal_type_null && v >= 3));
+    }
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(owner_principal_name, (owner_principal_name_null && v >= 3)) : w.string(owner_principal_name, (owner_principal_name_null && v >= 3));
+    }
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(renewers.size())) : w.count(static_cast<int32_t>(renewers.size()));
+        for (const auto& e : renewers)
+            e.encode(w, v);
+    }
+    w.i64(max_lifetime_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool CreateDelegationTokenResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_name = s;
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            token_requester_principal_type = s;
+        }
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            token_requester_principal_name = s;
+        }
+    }
+    issue_timestamp_ms = r.i64();
+    expiry_timestamp_ms = r.i64();
+    max_timestamp_ms = r.i64();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        token_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        hmac = s;
+    }
+    throttle_time_ms = r.i32();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateDelegationTokenResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (v >= 2) ? w.compact_string(principal_type, false) : w.string(principal_type, false);
+    (v >= 2) ? w.compact_string(principal_name, false) : w.string(principal_name, false);
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(token_requester_principal_type, false) : w.string(token_requester_principal_type, false);
+    }
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(token_requester_principal_name, false) : w.string(token_requester_principal_name, false);
+    }
+    w.i64(issue_timestamp_ms);
+    w.i64(expiry_timestamp_ms);
+    w.i64(max_timestamp_ms);
+    (v >= 2) ? w.compact_string(token_id, false) : w.string(token_id, false);
+    (v >= 2) ? w.compact_bytes(hmac, false) : w.bytes(hmac, false);
+    w.i32(throttle_time_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool CreatePartitionsRequest::CreatePartitionsAssignment::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -3904,6 +5262,200 @@ void DeleteRecordsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool DeleteShareGroupOffsetsRequest::DeleteShareGroupOffsetsRequestTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteShareGroupOffsetsRequest::DeleteShareGroupOffsetsRequestTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteShareGroupOffsetsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteShareGroupOffsetsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteShareGroupOffsetsResponse::DeleteShareGroupOffsetsResponseTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    topic_id = r.uuid_();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteShareGroupOffsetsResponse::DeleteShareGroupOffsetsResponseTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    w.uuid_(topic_id);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteShareGroupOffsetsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        responses.clear();
+        if (n > 0)
+        {
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!responses.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteShareGroupOffsetsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(responses.size())) : w.count(static_cast<int32_t>(responses.size()));
+        for (const auto& e : responses)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool DeleteTopicsRequest::DeleteTopicState::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -5264,6 +6816,302 @@ void DescribeConfigsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool DescribeDelegationTokenRequest::DescribeDelegationTokenOwner::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_name = s;
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeDelegationTokenRequest::DescribeDelegationTokenOwner::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(principal_type, false) : w.string(principal_type, false);
+    (v >= 2) ? w.compact_string(principal_name, false) : w.string(principal_name, false);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeDelegationTokenRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        owners_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        owners.clear();
+        if (n > 0)
+        {
+            owners.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!owners.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeDelegationTokenRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (owners_null)
+        (v >= 2) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(owners.size())) : w.count(static_cast<int32_t>(owners.size()));
+        for (const auto& e : owners)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeDelegationTokenResponse::DescribedDelegationTokenRenewer::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_name = s;
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeDelegationTokenResponse::DescribedDelegationTokenRenewer::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(principal_type, false) : w.string(principal_type, false);
+    (v >= 2) ? w.compact_string(principal_name, false) : w.string(principal_name, false);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeDelegationTokenResponse::DescribedDelegationToken::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal_name = s;
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            token_requester_principal_type = s;
+        }
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            token_requester_principal_name = s;
+        }
+    }
+    issue_timestamp = r.i64();
+    expiry_timestamp = r.i64();
+    max_timestamp = r.i64();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        token_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        hmac = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        renewers.clear();
+        if (n > 0)
+        {
+            renewers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!renewers.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeDelegationTokenResponse::DescribedDelegationToken::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(principal_type, false) : w.string(principal_type, false);
+    (v >= 2) ? w.compact_string(principal_name, false) : w.string(principal_name, false);
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(token_requester_principal_type, false) : w.string(token_requester_principal_type, false);
+    }
+    if (v >= 3)
+    {
+        (v >= 2) ? w.compact_string(token_requester_principal_name, false) : w.string(token_requester_principal_name, false);
+    }
+    w.i64(issue_timestamp);
+    w.i64(expiry_timestamp);
+    w.i64(max_timestamp);
+    (v >= 2) ? w.compact_string(token_id, false) : w.string(token_id, false);
+    (v >= 2) ? w.compact_bytes(hmac, false) : w.bytes(hmac, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(renewers.size())) : w.count(static_cast<int32_t>(renewers.size()));
+        for (const auto& e : renewers)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeDelegationTokenResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        tokens.clear();
+        if (n > 0)
+        {
+            tokens.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!tokens.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    throttle_time_ms = r.i32();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeDelegationTokenResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(tokens.size())) : w.count(static_cast<int32_t>(tokens.size()));
+        for (const auto& e : tokens)
+            e.encode(w, v);
+    }
+    w.i32(throttle_time_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool DescribeGroupsRequest::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -6180,6 +8028,921 @@ void DescribeProducersResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool DescribeQuorumRequest::PartitionData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumRequest::PartitionData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumRequest::TopicData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumRequest::TopicData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::ReplicaState::decode(reader& r, int16_t v)
+{
+    (void)v;
+    replica_id = r.i32();
+    if (v >= 2)
+    {
+        replica_directory_id = r.uuid_();
+    }
+    log_end_offset = r.i64();
+    if (v >= 1)
+    {
+        last_fetch_timestamp = r.i64();
+    }
+    if (v >= 1)
+    {
+        last_caught_up_timestamp = r.i64();
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::ReplicaState::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(replica_id);
+    if (v >= 2)
+    {
+        w.uuid_(replica_directory_id);
+    }
+    w.i64(log_end_offset);
+    if (v >= 1)
+    {
+        w.i64(last_fetch_timestamp);
+    }
+    if (v >= 1)
+    {
+        w.i64(last_caught_up_timestamp);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::PartitionData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    if (v >= 2)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 2))
+                return false;
+            error_message_null = is_null;
+            error_message = s;
+        }
+    }
+    leader_id = r.i32();
+    leader_epoch = r.i32();
+    high_watermark = r.i64();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        current_voters.clear();
+        if (n > 0)
+        {
+            current_voters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!current_voters.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        observers.clear();
+        if (n > 0)
+        {
+            observers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!observers.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::PartitionData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    if (v >= 2)
+    {
+        (true) ? w.compact_string(error_message, (error_message_null && v >= 2)) : w.string(error_message, (error_message_null && v >= 2));
+    }
+    w.i32(leader_id);
+    w.i32(leader_epoch);
+    w.i64(high_watermark);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(current_voters.size())) : w.count(static_cast<int32_t>(current_voters.size()));
+        for (const auto& e : current_voters)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(observers.size())) : w.count(static_cast<int32_t>(observers.size()));
+        for (const auto& e : observers)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::TopicData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::TopicData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::Listener::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 2)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            name = s;
+        }
+    }
+    if (v >= 2)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            host = s;
+        }
+    }
+    if (v >= 2)
+    {
+        port = static_cast<uint16_t>(r.i16());
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::Listener::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 2)
+    {
+        (true) ? w.compact_string(name, false) : w.string(name, false);
+    }
+    if (v >= 2)
+    {
+        (true) ? w.compact_string(host, false) : w.string(host, false);
+    }
+    if (v >= 2)
+    {
+        w.i16(static_cast<int16_t>(port));
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::Node::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 2)
+    {
+        node_id = r.i32();
+    }
+    if (v >= 2)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            listeners.clear();
+            if (n > 0)
+            {
+                listeners.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!listeners.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::Node::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 2)
+    {
+        w.i32(node_id);
+    }
+    if (v >= 2)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(listeners.size())) : w.count(static_cast<int32_t>(listeners.size()));
+            for (const auto& e : listeners)
+                e.encode(w, v);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeQuorumResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    if (v >= 2)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 2))
+                return false;
+            error_message_null = is_null;
+            error_message = s;
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            nodes.clear();
+            if (n > 0)
+            {
+                nodes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!nodes.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeQuorumResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    if (v >= 2)
+    {
+        (true) ? w.compact_string(error_message, (error_message_null && v >= 2)) : w.string(error_message, (error_message_null && v >= 2));
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(nodes.size())) : w.count(static_cast<int32_t>(nodes.size()));
+            for (const auto& e : nodes)
+                e.encode(w, v);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsRequest::DescribeShareGroupOffsetsRequestTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsRequest::DescribeShareGroupOffsetsRequestTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsRequest::DescribeShareGroupOffsetsRequestGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        topics_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsRequest::DescribeShareGroupOffsetsRequestGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    if (topics_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        groups.clear();
+        if (n > 0)
+        {
+            groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(groups.size())) : w.count(static_cast<int32_t>(groups.size()));
+        for (const auto& e : groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponsePartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    start_offset = r.i64();
+    leader_epoch = r.i32();
+    if (v >= 1)
+    {
+        lag = r.i64();
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponsePartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i64(start_offset);
+    w.i32(leader_epoch);
+    if (v >= 1)
+    {
+        w.i64(lag);
+    }
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeShareGroupOffsetsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        groups.clear();
+        if (n > 0)
+        {
+            groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeShareGroupOffsetsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(groups.size())) : w.count(static_cast<int32_t>(groups.size()));
+        for (const auto& e : groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool DescribeTopicPartitionsRequest::TopicRequest::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -6607,6 +9370,224 @@ void DescribeTopicPartitionsResponse::encode(writer& w, int16_t v) const
         if (true)
             w.i8(1);
         next_cursor.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeTransactionsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        transactional_ids.clear();
+        if (n > 0)
+        {
+            transactional_ids.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                transactional_ids.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeTransactionsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(transactional_ids.size())) : w.count(static_cast<int32_t>(transactional_ids.size()));
+        for (const auto& e : transactional_ids)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeTransactionsResponse::TopicData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeTransactionsResponse::TopicData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic, false) : w.string(topic, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeTransactionsResponse::TransactionState::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transactional_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transaction_state = s;
+    }
+    transaction_timeout_ms = r.i32();
+    transaction_start_time_ms = r.i64();
+    producer_id = r.i64();
+    producer_epoch = r.i16();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeTransactionsResponse::TransactionState::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (true) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    (true) ? w.compact_string(transaction_state, false) : w.string(transaction_state, false);
+    w.i32(transaction_timeout_ms);
+    w.i64(transaction_start_time_ms);
+    w.i64(producer_id);
+    w.i16(producer_epoch);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeTransactionsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        transaction_states.clear();
+        if (n > 0)
+        {
+            transaction_states.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!transaction_states.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeTransactionsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(transaction_states.size())) : w.count(static_cast<int32_t>(transaction_states.size()));
+        for (const auto& e : transaction_states)
+            e.encode(w, v);
     }
     if (true)
     {
@@ -7108,6 +10089,160 @@ void ElectLeadersResponse::encode(writer& w, int16_t v) const
         for (const auto& e : replica_election_results)
             e.encode(w, v);
     }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool EndTxnRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transactional_id = s;
+    }
+    producer_id = r.i64();
+    producer_epoch = r.i16();
+    committed = r.i8() != 0;
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void EndTxnRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 3) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    w.i64(producer_id);
+    w.i16(producer_epoch);
+    w.i8(committed ? 1 : 0);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool EndTxnResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    if (v >= 5)
+    {
+        producer_id = r.i64();
+    }
+    if (v >= 5)
+    {
+        producer_epoch = r.i16();
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void EndTxnResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    if (v >= 5)
+    {
+        w.i64(producer_id);
+    }
+    if (v >= 5)
+    {
+        w.i16(producer_epoch);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ExpireDelegationTokenRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        hmac = s;
+    }
+    expiry_time_period_ms = r.i64();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ExpireDelegationTokenRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_bytes(hmac, false) : w.bytes(hmac, false);
+    w.i64(expiry_time_period_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ExpireDelegationTokenResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    expiry_timestamp_ms = r.i64();
+    throttle_time_ms = r.i32();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ExpireDelegationTokenResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    w.i64(expiry_timestamp_ms);
+    w.i32(throttle_time_ms);
     if (v >= 2)
     {
         w.uvarint(0);
@@ -8391,6 +11526,112 @@ void FindCoordinatorResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool GetTelemetrySubscriptionsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    client_instance_id = r.uuid_();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void GetTelemetrySubscriptionsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(client_instance_id);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool GetTelemetrySubscriptionsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    client_instance_id = r.uuid_();
+    subscription_id = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        accepted_compression_types.clear();
+        if (n > 0)
+        {
+            accepted_compression_types.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                accepted_compression_types.push_back(r.i8());
+            }
+        }
+    }
+    push_interval_ms = r.i32();
+    telemetry_max_bytes = r.i32();
+    delta_temporality = r.i8() != 0;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        requested_metrics.clear();
+        if (n > 0)
+        {
+            requested_metrics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                requested_metrics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void GetTelemetrySubscriptionsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    w.uuid_(client_instance_id);
+    w.i32(subscription_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(accepted_compression_types.size())) : w.count(static_cast<int32_t>(accepted_compression_types.size()));
+        for (const auto& e : accepted_compression_types)
+            w.i8(e);
+    }
+    w.i32(push_interval_ms);
+    w.i32(telemetry_max_bytes);
+    w.i8(delta_temporality ? 1 : 0);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(requested_metrics.size())) : w.count(static_cast<int32_t>(requested_metrics.size()));
+        for (const auto& e : requested_metrics)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool HeartbeatRequest::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -9433,6 +12674,149 @@ void LeaveGroupResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool ListConfigResourcesRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            resource_types.clear();
+            if (n > 0)
+            {
+                resource_types.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    resource_types.push_back(r.i8());
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListConfigResourcesRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(resource_types.size())) : w.count(static_cast<int32_t>(resource_types.size()));
+            for (const auto& e : resource_types)
+                w.i8(e);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListConfigResourcesResponse::ConfigResource::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        resource_name = s;
+    }
+    if (v >= 1)
+    {
+        resource_type = r.i8();
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListConfigResourcesResponse::ConfigResource::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(resource_name, false) : w.string(resource_name, false);
+    if (v >= 1)
+    {
+        w.i8(resource_type);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListConfigResourcesResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        config_resources.clear();
+        if (n > 0)
+        {
+            config_resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!config_resources.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListConfigResourcesResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(config_resources.size())) : w.count(static_cast<int32_t>(config_resources.size()));
+        for (const auto& e : config_resources)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool ListGroupsRequest::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -10248,6 +13632,206 @@ void ListPartitionReassignmentsResponse::encode(writer& w, int16_t v) const
     {
         (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
         for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListTransactionsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        state_filters.clear();
+        if (n > 0)
+        {
+            state_filters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                state_filters.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        producer_id_filters.clear();
+        if (n > 0)
+        {
+            producer_id_filters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                producer_id_filters.push_back(r.i64());
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        duration_filter = r.i64();
+    }
+    if (v >= 2)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 2))
+                return false;
+            transactional_id_pattern_null = is_null;
+            transactional_id_pattern = s;
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListTransactionsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(state_filters.size())) : w.count(static_cast<int32_t>(state_filters.size()));
+        for (const auto& e : state_filters)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(producer_id_filters.size())) : w.count(static_cast<int32_t>(producer_id_filters.size()));
+        for (const auto& e : producer_id_filters)
+            w.i64(e);
+    }
+    if (v >= 1)
+    {
+        w.i64(duration_filter);
+    }
+    if (v >= 2)
+    {
+        (true) ? w.compact_string(transactional_id_pattern, (transactional_id_pattern_null && v >= 2)) : w.string(transactional_id_pattern, (transactional_id_pattern_null && v >= 2));
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListTransactionsResponse::TransactionState::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transactional_id = s;
+    }
+    producer_id = r.i64();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transaction_state = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListTransactionsResponse::TransactionState::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    w.i64(producer_id);
+    (true) ? w.compact_string(transaction_state, false) : w.string(transaction_state, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListTransactionsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        unknown_state_filters.clear();
+        if (n > 0)
+        {
+            unknown_state_filters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                unknown_state_filters.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        transaction_states.clear();
+        if (n > 0)
+        {
+            transaction_states.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!transaction_states.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListTransactionsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(unknown_state_filters.size())) : w.count(static_cast<int32_t>(unknown_state_filters.size()));
+        for (const auto& e : unknown_state_filters)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(transaction_states.size())) : w.count(static_cast<int32_t>(transaction_states.size()));
+        for (const auto& e : transaction_states)
             e.encode(w, v);
     }
     if (true)
@@ -12953,6 +16537,146 @@ void ProduceResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool PushTelemetryRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    client_instance_id = r.uuid_();
+    subscription_id = r.i32();
+    terminating = r.i8() != 0;
+    compression_type = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        metrics = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void PushTelemetryRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(client_instance_id);
+    w.i32(subscription_id);
+    w.i8(terminating ? 1 : 0);
+    w.i8(compression_type);
+    (true) ? w.compact_bytes(metrics, false) : w.bytes(metrics, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool PushTelemetryResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void PushTelemetryResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool RenewDelegationTokenRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        hmac = s;
+    }
+    renew_period_ms = r.i64();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void RenewDelegationTokenRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_bytes(hmac, false) : w.bytes(hmac, false);
+    w.i64(renew_period_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool RenewDelegationTokenResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    expiry_timestamp_ms = r.i64();
+    throttle_time_ms = r.i32();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void RenewDelegationTokenResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    w.i64(expiry_timestamp_ms);
+    w.i32(throttle_time_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool RequestHeader::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -13163,6 +16887,4150 @@ void SaslHandshakeResponse::encode(writer& w, int16_t v) const
         (false) ? w.compact_count(static_cast<int32_t>(mechanisms.size())) : w.count(static_cast<int32_t>(mechanisms.size()));
         for (const auto& e : mechanisms)
             (false) ? w.compact_string(e, false) : w.string(e, false);
+    }
+}
+
+bool ShareAcknowledgeRequest::AcknowledgementBatch::decode(reader& r, int16_t v)
+{
+    (void)v;
+    first_offset = r.i64();
+    last_offset = r.i64();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        acknowledge_types.clear();
+        if (n > 0)
+        {
+            acknowledge_types.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                acknowledge_types.push_back(r.i8());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeRequest::AcknowledgementBatch::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i64(first_offset);
+    w.i64(last_offset);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(acknowledge_types.size())) : w.count(static_cast<int32_t>(acknowledge_types.size()));
+        for (const auto& e : acknowledge_types)
+            w.i8(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeRequest::AcknowledgePartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        acknowledgement_batches.clear();
+        if (n > 0)
+        {
+            acknowledgement_batches.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!acknowledgement_batches.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeRequest::AcknowledgePartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(acknowledgement_batches.size())) : w.count(static_cast<int32_t>(acknowledgement_batches.size()));
+        for (const auto& e : acknowledgement_batches)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeRequest::AcknowledgeTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeRequest::AcknowledgeTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        group_id_null = is_null;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        member_id_null = is_null;
+        member_id = s;
+    }
+    share_session_epoch = r.i32();
+    if (v >= 2)
+    {
+        is_renew_ack = r.i8() != 0;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, group_id_null) : w.string(group_id, group_id_null);
+    (true) ? w.compact_string(member_id, member_id_null) : w.string(member_id, member_id_null);
+    w.i32(share_session_epoch);
+    if (v >= 2)
+    {
+        w.i8(is_renew_ack ? 1 : 0);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeResponse::LeaderIdAndEpoch::decode(reader& r, int16_t v)
+{
+    (void)v;
+    leader_id = r.i32();
+    leader_epoch = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeResponse::LeaderIdAndEpoch::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(leader_id);
+    w.i32(leader_epoch);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeResponse::PartitionData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (!current_leader.decode(r, v))
+        return false;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeResponse::PartitionData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    current_leader.encode(w, v);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeResponse::ShareAcknowledgeTopicResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeResponse::ShareAcknowledgeTopicResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeResponse::NodeEndpoint::decode(reader& r, int16_t v)
+{
+    (void)v;
+    node_id = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    port = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_null = is_null;
+        rack = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeResponse::NodeEndpoint::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(node_id);
+    (true) ? w.compact_string(host, false) : w.string(host, false);
+    w.i32(port);
+    (true) ? w.compact_string(rack, rack_null) : w.string(rack, rack_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareAcknowledgeResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (v >= 2)
+    {
+        acquisition_lock_timeout_ms = r.i32();
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        responses.clear();
+        if (n > 0)
+        {
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!responses.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        node_endpoints.clear();
+        if (n > 0)
+        {
+            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!node_endpoints.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareAcknowledgeResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (v >= 2)
+    {
+        w.i32(acquisition_lock_timeout_ms);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(responses.size())) : w.count(static_cast<int32_t>(responses.size()));
+        for (const auto& e : responses)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(node_endpoints.size())) : w.count(static_cast<int32_t>(node_endpoints.size()));
+        for (const auto& e : node_endpoints)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchRequest::AcknowledgementBatch::decode(reader& r, int16_t v)
+{
+    (void)v;
+    first_offset = r.i64();
+    last_offset = r.i64();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        acknowledge_types.clear();
+        if (n > 0)
+        {
+            acknowledge_types.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                acknowledge_types.push_back(r.i8());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchRequest::AcknowledgementBatch::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i64(first_offset);
+    w.i64(last_offset);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(acknowledge_types.size())) : w.count(static_cast<int32_t>(acknowledge_types.size()));
+        for (const auto& e : acknowledge_types)
+            w.i8(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchRequest::FetchPartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    if (v <= 0)
+    {
+        partition_max_bytes = r.i32();
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        acknowledgement_batches.clear();
+        if (n > 0)
+        {
+            acknowledgement_batches.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!acknowledgement_batches.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchRequest::FetchPartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    if (v <= 0)
+    {
+        w.i32(partition_max_bytes);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(acknowledgement_batches.size())) : w.count(static_cast<int32_t>(acknowledgement_batches.size()));
+        for (const auto& e : acknowledgement_batches)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchRequest::FetchTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchRequest::FetchTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchRequest::ForgottenTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchRequest::ForgottenTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        group_id_null = is_null;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        member_id_null = is_null;
+        member_id = s;
+    }
+    share_session_epoch = r.i32();
+    max_wait_ms = r.i32();
+    min_bytes = r.i32();
+    max_bytes = r.i32();
+    if (v >= 1)
+    {
+        max_records = r.i32();
+    }
+    if (v >= 1)
+    {
+        batch_size = r.i32();
+    }
+    if (v >= 2)
+    {
+        share_acquire_mode = r.i8();
+    }
+    if (v >= 2)
+    {
+        is_renew_ack = r.i8() != 0;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        forgotten_topics_data.clear();
+        if (n > 0)
+        {
+            forgotten_topics_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!forgotten_topics_data.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, group_id_null) : w.string(group_id, group_id_null);
+    (true) ? w.compact_string(member_id, member_id_null) : w.string(member_id, member_id_null);
+    w.i32(share_session_epoch);
+    w.i32(max_wait_ms);
+    w.i32(min_bytes);
+    w.i32(max_bytes);
+    if (v >= 1)
+    {
+        w.i32(max_records);
+    }
+    if (v >= 1)
+    {
+        w.i32(batch_size);
+    }
+    if (v >= 2)
+    {
+        w.i8(share_acquire_mode);
+    }
+    if (v >= 2)
+    {
+        w.i8(is_renew_ack ? 1 : 0);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(forgotten_topics_data.size())) : w.count(static_cast<int32_t>(forgotten_topics_data.size()));
+        for (const auto& e : forgotten_topics_data)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::LeaderIdAndEpoch::decode(reader& r, int16_t v)
+{
+    (void)v;
+    leader_id = r.i32();
+    leader_epoch = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::LeaderIdAndEpoch::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(leader_id);
+    w.i32(leader_epoch);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::AcquiredRecords::decode(reader& r, int16_t v)
+{
+    (void)v;
+    first_offset = r.i64();
+    last_offset = r.i64();
+    delivery_count = r.i16();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::AcquiredRecords::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i64(first_offset);
+    w.i64(last_offset);
+    w.i16(delivery_count);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::PartitionData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    acknowledge_error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        acknowledge_error_message_null = is_null;
+        acknowledge_error_message = s;
+    }
+    if (!current_leader.decode(r, v))
+        return false;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(v <= 0))
+            return false;
+        records_null = is_null;
+        records.mem = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        acquired_records.clear();
+        if (n > 0)
+        {
+            acquired_records.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!acquired_records.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::PartitionData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    w.i16(acknowledge_error_code);
+    (true) ? w.compact_string(acknowledge_error_message, acknowledge_error_message_null) : w.string(acknowledge_error_message, acknowledge_error_message_null);
+    current_leader.encode(w, v);
+    w.records(records, (records_null && v <= 0), true);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(acquired_records.size())) : w.count(static_cast<int32_t>(acquired_records.size()));
+        for (const auto& e : acquired_records)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::ShareFetchableTopicResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::ShareFetchableTopicResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::NodeEndpoint::decode(reader& r, int16_t v)
+{
+    (void)v;
+    node_id = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    port = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_null = is_null;
+        rack = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::NodeEndpoint::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(node_id);
+    (true) ? w.compact_string(host, false) : w.string(host, false);
+    w.i32(port);
+    (true) ? w.compact_string(rack, rack_null) : w.string(rack, rack_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareFetchResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (v >= 1)
+    {
+        acquisition_lock_timeout_ms = r.i32();
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        responses.clear();
+        if (n > 0)
+        {
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!responses.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        node_endpoints.clear();
+        if (n > 0)
+        {
+            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!node_endpoints.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareFetchResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (v >= 1)
+    {
+        w.i32(acquisition_lock_timeout_ms);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(responses.size())) : w.count(static_cast<int32_t>(responses.size()));
+        for (const auto& e : responses)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(node_endpoints.size())) : w.count(static_cast<int32_t>(node_endpoints.size()));
+        for (const auto& e : node_endpoints)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        group_ids.clear();
+        if (n > 0)
+        {
+            group_ids.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                group_ids.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    include_authorized_operations = r.i8() != 0;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(group_ids.size())) : w.count(static_cast<int32_t>(group_ids.size()));
+        for (const auto& e : group_ids)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    w.i8(include_authorized_operations ? 1 : 0);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeResponse::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeResponse::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeResponse::Assignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeResponse::Member::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    member_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_host = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        subscribed_topic_names.clear();
+        if (n > 0)
+        {
+            subscribed_topic_names.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                subscribed_topic_names.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    if (!assignment.decode(r, v))
+        return false;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeResponse::Member::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    w.i32(member_epoch);
+    (true) ? w.compact_string(client_id, false) : w.string(client_id, false);
+    (true) ? w.compact_string(client_host, false) : w.string(client_host, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subscribed_topic_names.size())) : w.count(static_cast<int32_t>(subscribed_topic_names.size()));
+        for (const auto& e : subscribed_topic_names)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    assignment.encode(w, v);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_state = s;
+    }
+    group_epoch = r.i32();
+    assignment_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        assignor_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        members.clear();
+        if (n > 0)
+        {
+            members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!members.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    authorized_operations = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeResponse::DescribedGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(group_state, false) : w.string(group_state, false);
+    w.i32(group_epoch);
+    w.i32(assignment_epoch);
+    (true) ? w.compact_string(assignor_name, false) : w.string(assignor_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(members.size())) : w.count(static_cast<int32_t>(members.size()));
+        for (const auto& e : members)
+            e.encode(w, v);
+    }
+    w.i32(authorized_operations);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupDescribeResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        groups.clear();
+        if (n > 0)
+        {
+            groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupDescribeResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(groups.size())) : w.count(static_cast<int32_t>(groups.size()));
+        for (const auto& e : groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupHeartbeatRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        subscribed_topic_names_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        subscribed_topic_names.clear();
+        if (n > 0)
+        {
+            subscribed_topic_names.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                subscribed_topic_names.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupHeartbeatRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    w.i32(member_epoch);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    if (subscribed_topic_names_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subscribed_topic_names.size())) : w.count(static_cast<int32_t>(subscribed_topic_names.size()));
+        for (const auto& e : subscribed_topic_names)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupHeartbeatResponse::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupHeartbeatResponse::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupHeartbeatResponse::Assignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupHeartbeatResponse::Assignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ShareGroupHeartbeatResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        member_id_null = is_null;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    heartbeat_interval_ms = r.i32();
+    if ((true) && r.i8() < 0)
+        assignment_null = true;
+    else
+    {
+        assignment_null = false;
+        if (!assignment.decode(r, v))
+            return false;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ShareGroupHeartbeatResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(member_id, member_id_null) : w.string(member_id, member_id_null);
+    w.i32(member_epoch);
+    w.i32(heartbeat_interval_ms);
+    if (assignment_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        assignment.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        group_ids.clear();
+        if (n > 0)
+        {
+            group_ids.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                group_ids.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    include_authorized_operations = r.i8() != 0;
+    if (v >= 1)
+    {
+        include_topology_description = r.i8() != 0;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(group_ids.size())) : w.count(static_cast<int32_t>(group_ids.size()));
+        for (const auto& e : group_ids)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    w.i8(include_authorized_operations ? 1 : 0);
+    if (v >= 1)
+    {
+        w.i8(include_topology_description ? 1 : 0);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::KeyValue::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        key = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        value = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::KeyValue::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(key, false) : w.string(key, false);
+    (true) ? w.compact_string(value, false) : w.string(value, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TopicInfo::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    partitions = r.i32();
+    replication_factor = r.i16();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_configs.clear();
+        if (n > 0)
+        {
+            topic_configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_configs.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TopicInfo::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    w.i32(partitions);
+    w.i16(replication_factor);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_configs.size())) : w.count(static_cast<int32_t>(topic_configs.size()));
+        for (const auto& e : topic_configs)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::Subtopology::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        source_topics.clear();
+        if (n > 0)
+        {
+            source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                source_topics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        repartition_sink_topics.clear();
+        if (n > 0)
+        {
+            repartition_sink_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                repartition_sink_topics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        state_changelog_topics.clear();
+        if (n > 0)
+        {
+            state_changelog_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!state_changelog_topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        repartition_source_topics.clear();
+        if (n > 0)
+        {
+            repartition_source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!repartition_source_topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::Subtopology::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(source_topics.size())) : w.count(static_cast<int32_t>(source_topics.size()));
+        for (const auto& e : source_topics)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(repartition_sink_topics.size())) : w.count(static_cast<int32_t>(repartition_sink_topics.size()));
+        for (const auto& e : repartition_sink_topics)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(state_changelog_topics.size())) : w.count(static_cast<int32_t>(state_changelog_topics.size()));
+        for (const auto& e : state_changelog_topics)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(repartition_source_topics.size())) : w.count(static_cast<int32_t>(repartition_source_topics.size()));
+        for (const auto& e : repartition_source_topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::Topology::decode(reader& r, int16_t v)
+{
+    (void)v;
+    epoch = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        subtopologies_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        subtopologies.clear();
+        if (n > 0)
+        {
+            subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!subtopologies.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::Topology::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(epoch);
+    if (subtopologies_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subtopologies.size())) : w.count(static_cast<int32_t>(subtopologies.size()));
+        for (const auto& e : subtopologies)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::Endpoint::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    port = static_cast<uint16_t>(r.i16());
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::Endpoint::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(host, false) : w.string(host, false);
+    w.i16(static_cast<int16_t>(port));
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TaskOffset::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    partition = r.i32();
+    offset = r.i64();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TaskOffset::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    w.i32(partition);
+    w.i64(offset);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TaskIds::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TaskIds::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        active_tasks.clear();
+        if (n > 0)
+        {
+            active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!active_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        standby_tasks.clear();
+        if (n > 0)
+        {
+            standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!standby_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        warmup_tasks.clear();
+        if (n > 0)
+        {
+            warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!warmup_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::Assignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(active_tasks.size())) : w.count(static_cast<int32_t>(active_tasks.size()));
+        for (const auto& e : active_tasks)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(standby_tasks.size())) : w.count(static_cast<int32_t>(standby_tasks.size()));
+        for (const auto& e : standby_tasks)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(warmup_tasks.size())) : w.count(static_cast<int32_t>(warmup_tasks.size()));
+        for (const auto& e : warmup_tasks)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::Member::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        instance_id_null = is_null;
+        instance_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_host = s;
+    }
+    topology_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        process_id = s;
+    }
+    if ((true) && r.i8() < 0)
+        user_endpoint_null = true;
+    else
+    {
+        user_endpoint_null = false;
+        if (!user_endpoint.decode(r, v))
+            return false;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        client_tags.clear();
+        if (n > 0)
+        {
+            client_tags.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!client_tags.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        task_offsets.clear();
+        if (n > 0)
+        {
+            task_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!task_offsets.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        task_end_offsets.clear();
+        if (n > 0)
+        {
+            task_end_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!task_end_offsets.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (!assignment.decode(r, v))
+        return false;
+    if (!target_assignment.decode(r, v))
+        return false;
+    is_classic = r.i8() != 0;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::Member::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    w.i32(member_epoch);
+    (true) ? w.compact_string(instance_id, instance_id_null) : w.string(instance_id, instance_id_null);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    (true) ? w.compact_string(client_id, false) : w.string(client_id, false);
+    (true) ? w.compact_string(client_host, false) : w.string(client_host, false);
+    w.i32(topology_epoch);
+    (true) ? w.compact_string(process_id, false) : w.string(process_id, false);
+    if (user_endpoint_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        user_endpoint.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(client_tags.size())) : w.count(static_cast<int32_t>(client_tags.size()));
+        for (const auto& e : client_tags)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(task_offsets.size())) : w.count(static_cast<int32_t>(task_offsets.size()));
+        for (const auto& e : task_offsets)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(task_end_offsets.size())) : w.count(static_cast<int32_t>(task_end_offsets.size()));
+        for (const auto& e : task_end_offsets)
+            e.encode(w, v);
+    }
+    assignment.encode(w, v);
+    target_assignment.encode(w, v);
+    w.i8(is_classic ? 1 : 0);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            name = s;
+        }
+    }
+    if (v >= 1)
+    {
+        node_type = r.i8();
+    }
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            source_topics.clear();
+            if (n > 0)
+            {
+                source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    source_topics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+                }
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 1))
+                return false;
+            sink_topic_null = is_null;
+            sink_topic = s;
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            stores.clear();
+            if (n > 0)
+            {
+                stores.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    stores.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+                }
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            successors.clear();
+            if (n > 0)
+            {
+                successors.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    successors.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TopologyDescriptionNode::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        (true) ? w.compact_string(name, false) : w.string(name, false);
+    }
+    if (v >= 1)
+    {
+        w.i8(node_type);
+    }
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(source_topics.size())) : w.count(static_cast<int32_t>(source_topics.size()));
+            for (const auto& e : source_topics)
+                (true) ? w.compact_string(e, false) : w.string(e, false);
+        }
+    }
+    if (v >= 1)
+    {
+        (true) ? w.compact_string(sink_topic, (sink_topic_null && v >= 1)) : w.string(sink_topic, (sink_topic_null && v >= 1));
+    }
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(stores.size())) : w.count(static_cast<int32_t>(stores.size()));
+            for (const auto& e : stores)
+                (true) ? w.compact_string(e, false) : w.string(e, false);
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(successors.size())) : w.count(static_cast<int32_t>(successors.size()));
+            for (const auto& e : successors)
+                (true) ? w.compact_string(e, false) : w.string(e, false);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TopologyDescriptionSubtopology::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            subtopology_id = s;
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            nodes.clear();
+            if (n > 0)
+            {
+                nodes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!nodes.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TopologyDescriptionSubtopology::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    }
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(nodes.size())) : w.count(static_cast<int32_t>(nodes.size()));
+            for (const auto& e : nodes)
+                e.encode(w, v);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TopologyDescriptionGlobalStore::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        if (!source.decode(r, v))
+            return false;
+    }
+    if (v >= 1)
+    {
+        if (!processor.decode(r, v))
+            return false;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TopologyDescriptionGlobalStore::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        source.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        processor.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::TopologyDescription::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            subtopologies.clear();
+            if (n > 0)
+            {
+                subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!subtopologies.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            global_stores.clear();
+            if (n > 0)
+            {
+                global_stores.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!global_stores.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::TopologyDescription::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(subtopologies.size())) : w.count(static_cast<int32_t>(subtopologies.size()));
+            for (const auto& e : subtopologies)
+                e.encode(w, v);
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(global_stores.size())) : w.count(static_cast<int32_t>(global_stores.size()));
+            for (const auto& e : global_stores)
+                e.encode(w, v);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_state = s;
+    }
+    group_epoch = r.i32();
+    assignment_epoch = r.i32();
+    if ((true) && r.i8() < 0)
+        topology_null = true;
+    else
+    {
+        topology_null = false;
+        if (!topology.decode(r, v))
+            return false;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        members.clear();
+        if (n > 0)
+        {
+            members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!members.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    authorized_operations = r.i32();
+    if (v >= 1)
+    {
+        if ((v >= 1) && r.i8() < 0)
+            topology_description_null = true;
+        else
+        {
+            topology_description_null = false;
+            if (!topology_description.decode(r, v))
+                return false;
+        }
+    }
+    if (v >= 1)
+    {
+        topology_description_status = r.i8();
+    }
+    if (v >= 1)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 1))
+                return false;
+            assignor_name_null = is_null;
+            assignor_name = s;
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::DescribedGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(group_state, false) : w.string(group_state, false);
+    w.i32(group_epoch);
+    w.i32(assignment_epoch);
+    if (topology_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        topology.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(members.size())) : w.count(static_cast<int32_t>(members.size()));
+        for (const auto& e : members)
+            e.encode(w, v);
+    }
+    w.i32(authorized_operations);
+    if (v >= 1)
+    {
+        if ((topology_description_null && v >= 1))
+            w.i8(-1);
+        else
+        {
+            if (v >= 1)
+                w.i8(1);
+            topology_description.encode(w, v);
+        }
+    }
+    if (v >= 1)
+    {
+        w.i8(topology_description_status);
+    }
+    if (v >= 1)
+    {
+        (true) ? w.compact_string(assignor_name, (assignor_name_null && v >= 1)) : w.string(assignor_name, (assignor_name_null && v >= 1));
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupDescribeResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        groups.clear();
+        if (n > 0)
+        {
+            groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupDescribeResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(groups.size())) : w.count(static_cast<int32_t>(groups.size()));
+        for (const auto& e : groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::KeyValue::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        key = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        value = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::KeyValue::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(key, false) : w.string(key, false);
+    (true) ? w.compact_string(value, false) : w.string(value, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::TopicInfo::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    partitions = r.i32();
+    replication_factor = r.i16();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_configs.clear();
+        if (n > 0)
+        {
+            topic_configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_configs.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::TopicInfo::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    w.i32(partitions);
+    w.i16(replication_factor);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_configs.size())) : w.count(static_cast<int32_t>(topic_configs.size()));
+        for (const auto& e : topic_configs)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::CopartitionGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        source_topics.clear();
+        if (n > 0)
+        {
+            source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                source_topics.push_back(r.i16());
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        source_topic_regex.clear();
+        if (n > 0)
+        {
+            source_topic_regex.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                source_topic_regex.push_back(r.i16());
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        repartition_source_topics.clear();
+        if (n > 0)
+        {
+            repartition_source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                repartition_source_topics.push_back(r.i16());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::CopartitionGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(source_topics.size())) : w.count(static_cast<int32_t>(source_topics.size()));
+        for (const auto& e : source_topics)
+            w.i16(e);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(source_topic_regex.size())) : w.count(static_cast<int32_t>(source_topic_regex.size()));
+        for (const auto& e : source_topic_regex)
+            w.i16(e);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(repartition_source_topics.size())) : w.count(static_cast<int32_t>(repartition_source_topics.size()));
+        for (const auto& e : repartition_source_topics)
+            w.i16(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::Subtopology::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        source_topics.clear();
+        if (n > 0)
+        {
+            source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                source_topics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        source_topic_regex.clear();
+        if (n > 0)
+        {
+            source_topic_regex.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                source_topic_regex.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        state_changelog_topics.clear();
+        if (n > 0)
+        {
+            state_changelog_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!state_changelog_topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        repartition_sink_topics.clear();
+        if (n > 0)
+        {
+            repartition_sink_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                repartition_sink_topics.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        repartition_source_topics.clear();
+        if (n > 0)
+        {
+            repartition_source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!repartition_source_topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        copartition_groups.clear();
+        if (n > 0)
+        {
+            copartition_groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!copartition_groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::Subtopology::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(source_topics.size())) : w.count(static_cast<int32_t>(source_topics.size()));
+        for (const auto& e : source_topics)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(source_topic_regex.size())) : w.count(static_cast<int32_t>(source_topic_regex.size()));
+        for (const auto& e : source_topic_regex)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(state_changelog_topics.size())) : w.count(static_cast<int32_t>(state_changelog_topics.size()));
+        for (const auto& e : state_changelog_topics)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(repartition_sink_topics.size())) : w.count(static_cast<int32_t>(repartition_sink_topics.size()));
+        for (const auto& e : repartition_sink_topics)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(repartition_source_topics.size())) : w.count(static_cast<int32_t>(repartition_source_topics.size()));
+        for (const auto& e : repartition_source_topics)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(copartition_groups.size())) : w.count(static_cast<int32_t>(copartition_groups.size()));
+        for (const auto& e : copartition_groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::Topology::decode(reader& r, int16_t v)
+{
+    (void)v;
+    epoch = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        subtopologies.clear();
+        if (n > 0)
+        {
+            subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!subtopologies.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::Topology::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(epoch);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subtopologies.size())) : w.count(static_cast<int32_t>(subtopologies.size()));
+        for (const auto& e : subtopologies)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::TaskIds::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::TaskIds::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::Endpoint::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    port = static_cast<uint16_t>(r.i16());
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::Endpoint::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(host, false) : w.string(host, false);
+    w.i16(static_cast<int16_t>(port));
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::TaskOffset::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    partition = r.i32();
+    offset = r.i64();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::TaskOffset::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    w.i32(partition);
+    w.i64(offset);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    endpoint_information_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        instance_id_null = is_null;
+        instance_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    rebalance_timeout_ms = r.i32();
+    if ((true) && r.i8() < 0)
+        topology_null = true;
+    else
+    {
+        topology_null = false;
+        if (!topology.decode(r, v))
+            return false;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        active_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        active_tasks.clear();
+        if (n > 0)
+        {
+            active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!active_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        standby_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        standby_tasks.clear();
+        if (n > 0)
+        {
+            standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!standby_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        warmup_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        warmup_tasks.clear();
+        if (n > 0)
+        {
+            warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!warmup_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        process_id_null = is_null;
+        process_id = s;
+    }
+    if ((true) && r.i8() < 0)
+        user_endpoint_null = true;
+    else
+    {
+        user_endpoint_null = false;
+        if (!user_endpoint.decode(r, v))
+            return false;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        client_tags_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        client_tags.clear();
+        if (n > 0)
+        {
+            client_tags.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!client_tags.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        task_offsets_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        task_offsets.clear();
+        if (n > 0)
+        {
+            task_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!task_offsets.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        task_end_offsets_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        task_end_offsets.clear();
+        if (n > 0)
+        {
+            task_end_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!task_end_offsets.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    shutdown_application = r.i8() != 0;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    w.i32(member_epoch);
+    w.i32(endpoint_information_epoch);
+    (true) ? w.compact_string(instance_id, instance_id_null) : w.string(instance_id, instance_id_null);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    w.i32(rebalance_timeout_ms);
+    if (topology_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        topology.encode(w, v);
+    }
+    if (active_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(active_tasks.size())) : w.count(static_cast<int32_t>(active_tasks.size()));
+        for (const auto& e : active_tasks)
+            e.encode(w, v);
+    }
+    if (standby_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(standby_tasks.size())) : w.count(static_cast<int32_t>(standby_tasks.size()));
+        for (const auto& e : standby_tasks)
+            e.encode(w, v);
+    }
+    if (warmup_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(warmup_tasks.size())) : w.count(static_cast<int32_t>(warmup_tasks.size()));
+        for (const auto& e : warmup_tasks)
+            e.encode(w, v);
+    }
+    (true) ? w.compact_string(process_id, process_id_null) : w.string(process_id, process_id_null);
+    if (user_endpoint_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        user_endpoint.encode(w, v);
+    }
+    if (client_tags_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(client_tags.size())) : w.count(static_cast<int32_t>(client_tags.size()));
+        for (const auto& e : client_tags)
+            e.encode(w, v);
+    }
+    if (task_offsets_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(task_offsets.size())) : w.count(static_cast<int32_t>(task_offsets.size()));
+        for (const auto& e : task_offsets)
+            e.encode(w, v);
+    }
+    if (task_end_offsets_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(task_end_offsets.size())) : w.count(static_cast<int32_t>(task_end_offsets.size()));
+        for (const auto& e : task_end_offsets)
+            e.encode(w, v);
+    }
+    w.i8(shutdown_application ? 1 : 0);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::Status::decode(reader& r, int16_t v)
+{
+    (void)v;
+    status_code = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        status_detail = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::Status::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i8(status_code);
+    (true) ? w.compact_string(status_detail, false) : w.string(status_detail, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::TaskIds::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        subtopology_id = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::TaskIds::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(subtopology_id, false) : w.string(subtopology_id, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::Endpoint::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    port = static_cast<uint16_t>(r.i16());
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::Endpoint::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(host, false) : w.string(host, false);
+    w.i16(static_cast<int16_t>(port));
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::TopicPartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::TopicPartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(topic, false) : w.string(topic, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::EndpointToPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (!user_endpoint.decode(r, v))
+        return false;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        active_partitions.clear();
+        if (n > 0)
+        {
+            active_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!active_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        standby_partitions.clear();
+        if (n > 0)
+        {
+            standby_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!standby_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::EndpointToPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    user_endpoint.encode(w, v);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(active_partitions.size())) : w.count(static_cast<int32_t>(active_partitions.size()));
+        for (const auto& e : active_partitions)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(standby_partitions.size())) : w.count(static_cast<int32_t>(standby_partitions.size()));
+        for (const auto& e : standby_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool StreamsGroupHeartbeatResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    heartbeat_interval_ms = r.i32();
+    if (v <= 0)
+    {
+        acceptable_recovery_lag_legacy = r.i32();
+    }
+    task_offset_interval_ms = r.i32();
+    if (v >= 1)
+    {
+        acceptable_recovery_lag = r.i64();
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        status_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        status.clear();
+        if (n > 0)
+        {
+            status.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!status.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        active_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        active_tasks.clear();
+        if (n > 0)
+        {
+            active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!active_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        standby_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        standby_tasks.clear();
+        if (n > 0)
+        {
+            standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!standby_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        warmup_tasks_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        warmup_tasks.clear();
+        if (n > 0)
+        {
+            warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!warmup_tasks.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        topology_description_required = r.i8() != 0;
+    }
+    endpoint_information_epoch = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        partitions_by_user_endpoint_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        partitions_by_user_endpoint.clear();
+        if (n > 0)
+        {
+            partitions_by_user_endpoint.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions_by_user_endpoint.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void StreamsGroupHeartbeatResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    w.i32(member_epoch);
+    w.i32(heartbeat_interval_ms);
+    if (v <= 0)
+    {
+        w.i32(acceptable_recovery_lag_legacy);
+    }
+    w.i32(task_offset_interval_ms);
+    if (v >= 1)
+    {
+        w.i64(acceptable_recovery_lag);
+    }
+    if (status_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(status.size())) : w.count(static_cast<int32_t>(status.size()));
+        for (const auto& e : status)
+            e.encode(w, v);
+    }
+    if (active_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(active_tasks.size())) : w.count(static_cast<int32_t>(active_tasks.size()));
+        for (const auto& e : active_tasks)
+            e.encode(w, v);
+    }
+    if (standby_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(standby_tasks.size())) : w.count(static_cast<int32_t>(standby_tasks.size()));
+        for (const auto& e : standby_tasks)
+            e.encode(w, v);
+    }
+    if (warmup_tasks_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(warmup_tasks.size())) : w.count(static_cast<int32_t>(warmup_tasks.size()));
+        for (const auto& e : warmup_tasks)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.i8(topology_description_required ? 1 : 0);
+    }
+    w.i32(endpoint_information_epoch);
+    if (partitions_by_user_endpoint_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions_by_user_endpoint.size())) : w.count(static_cast<int32_t>(partitions_by_user_endpoint.size()));
+        for (const auto& e : partitions_by_user_endpoint)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
     }
 }
 
@@ -13386,6 +21254,927 @@ void SyncGroupResponse::encode(writer& w, int16_t v) const
     }
     (v >= 4) ? w.compact_bytes(assignment, false) : w.bytes(assignment, false);
     if (v >= 4)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitRequest::TxnOffsetCommitRequestPartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    committed_offset = r.i64();
+    if (v >= 2)
+    {
+        committed_leader_epoch = r.i32();
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        committed_metadata_null = is_null;
+        committed_metadata = s;
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitRequest::TxnOffsetCommitRequestPartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i64(committed_offset);
+    if (v >= 2)
+    {
+        w.i32(committed_leader_epoch);
+    }
+    (v >= 3) ? w.compact_string(committed_metadata, committed_metadata_null) : w.string(committed_metadata, committed_metadata_null);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitRequest::TxnOffsetCommitRequestTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v <= 5)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            name = s;
+        }
+    }
+    if (v >= 6)
+    {
+        topic_id = r.uuid_();
+    }
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitRequest::TxnOffsetCommitRequestTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v <= 5)
+    {
+        (v >= 3) ? w.compact_string(name, false) : w.string(name, false);
+    }
+    if (v >= 6)
+    {
+        w.uuid_(topic_id);
+    }
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        transactional_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    producer_id = r.i64();
+    producer_epoch = r.i16();
+    if (v >= 3)
+    {
+        generation_id_or_member_epoch = r.i32();
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            member_id = s;
+        }
+    }
+    if (v >= 3)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 3))
+                return false;
+            group_instance_id_null = is_null;
+            group_instance_id = s;
+        }
+    }
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 3) ? w.compact_string(transactional_id, false) : w.string(transactional_id, false);
+    (v >= 3) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    w.i64(producer_id);
+    w.i16(producer_epoch);
+    if (v >= 3)
+    {
+        w.i32(generation_id_or_member_epoch);
+    }
+    if (v >= 3)
+    {
+        (v >= 3) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    }
+    if (v >= 3)
+    {
+        (v >= 3) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 3)) : w.string(group_instance_id, (group_instance_id_null && v >= 3));
+    }
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitResponse::TxnOffsetCommitResponsePartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitResponse::TxnOffsetCommitResponsePartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v <= 5)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(false))
+                return false;
+            name = s;
+        }
+    }
+    if (v >= 6)
+    {
+        topic_id = r.uuid_();
+    }
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v <= 5)
+    {
+        (v >= 3) ? w.compact_string(name, false) : w.string(name, false);
+    }
+    if (v >= 6)
+    {
+        w.uuid_(topic_id);
+    }
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool TxnOffsetCommitResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (v >= 3) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 3)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void TxnOffsetCommitResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (v >= 3) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (v >= 3)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool UpdateFeaturesRequest::FeatureUpdateKey::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        feature = s;
+    }
+    max_version_level = r.i16();
+    if (v <= 0)
+    {
+        allow_downgrade = r.i8() != 0;
+    }
+    if (v >= 1)
+    {
+        upgrade_type = r.i8();
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void UpdateFeaturesRequest::FeatureUpdateKey::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(feature, false) : w.string(feature, false);
+    w.i16(max_version_level);
+    if (v <= 0)
+    {
+        w.i8(allow_downgrade ? 1 : 0);
+    }
+    if (v >= 1)
+    {
+        w.i8(upgrade_type);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool UpdateFeaturesRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    timeout_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        feature_updates.clear();
+        if (n > 0)
+        {
+            feature_updates.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!feature_updates.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        validate_only = r.i8() != 0;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void UpdateFeaturesRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(timeout_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(feature_updates.size())) : w.count(static_cast<int32_t>(feature_updates.size()));
+        for (const auto& e : feature_updates)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.i8(validate_only ? 1 : 0);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool UpdateFeaturesResponse::UpdatableFeatureResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        feature = s;
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void UpdateFeaturesResponse::UpdatableFeatureResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(feature, false) : w.string(feature, false);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool UpdateFeaturesResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (v <= 1)
+    {
+        {
+            const int32_t n = (true) ? r.compact_count() : r.count();
+            if (n < 0 && !(false))
+                return false;
+            results.clear();
+            if (n > 0)
+            {
+                results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+                for (int32_t i = 0; i < n && r.ok(); ++i)
+                {
+                    if (!results.emplace_back().decode(r, v))
+                        return false;
+                }
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void UpdateFeaturesResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (v <= 1)
+    {
+        {
+            (true) ? w.compact_count(static_cast<int32_t>(results.size())) : w.count(static_cast<int32_t>(results.size()));
+            for (const auto& e : results)
+                e.encode(w, v);
+        }
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersRequest::WritableTxnMarkerTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partition_indexes.clear();
+        if (n > 0)
+        {
+            partition_indexes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partition_indexes.push_back(r.i32());
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersRequest::WritableTxnMarkerTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(partition_indexes.size())) : w.count(static_cast<int32_t>(partition_indexes.size()));
+        for (const auto& e : partition_indexes)
+            w.i32(e);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersRequest::WritableTxnMarker::decode(reader& r, int16_t v)
+{
+    (void)v;
+    producer_id = r.i64();
+    producer_epoch = r.i16();
+    transaction_result = r.i8() != 0;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    coordinator_epoch = r.i32();
+    if (v >= 2)
+    {
+        transaction_version = r.i8();
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersRequest::WritableTxnMarker::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i64(producer_id);
+    w.i16(producer_epoch);
+    w.i8(transaction_result ? 1 : 0);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    w.i32(coordinator_epoch);
+    if (v >= 2)
+    {
+        w.i8(transaction_version);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        markers.clear();
+        if (n > 0)
+        {
+            markers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!markers.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(markers.size())) : w.count(static_cast<int32_t>(markers.size()));
+        for (const auto& e : markers)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersResponse::WritableTxnMarkerPartitionResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersResponse::WritableTxnMarkerPartitionResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersResponse::WritableTxnMarkerTopicResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersResponse::WritableTxnMarkerTopicResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersResponse::WritableTxnMarkerResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    producer_id = r.i64();
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersResponse::WritableTxnMarkerResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i64(producer_id);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool WriteTxnMarkersResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        markers.clear();
+        if (n > 0)
+        {
+            markers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!markers.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void WriteTxnMarkersResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(markers.size())) : w.count(static_cast<int32_t>(markers.size()));
+        for (const auto& e : markers)
+            e.encode(w, v);
+    }
+    if (v >= 1)
     {
         w.uvarint(0);
     }

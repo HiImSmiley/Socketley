@@ -10,6 +10,99 @@
 namespace socketley::kafka
 {
 
+struct AddOffsetsToTxnRequest
+{
+    static constexpr int16_t api_key = 25;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 4;
+    static constexpr int16_t first_flexible = 3;
+    std::string_view transactional_id{};
+    int64_t producer_id{0};
+    int16_t producer_epoch{0};
+    std::string_view group_id{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AddOffsetsToTxnResponse
+{
+    static constexpr int16_t api_key = 25;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 4;
+    static constexpr int16_t first_flexible = 3;
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AddPartitionsToTxnRequest
+{
+    static constexpr int16_t api_key = 24;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 5;
+    static constexpr int16_t first_flexible = 3;
+    struct AddPartitionsToTxnTopic
+    {
+        std::string_view name{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AddPartitionsToTxnTransaction
+    {
+        std::string_view transactional_id{};
+        int64_t producer_id{0};
+        int16_t producer_epoch{0};
+        bool verify_only{false};
+        std::vector<AddPartitionsToTxnTopic> topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<AddPartitionsToTxnTransaction> transactions{};
+    std::string_view v3_and_below_transactional_id{};
+    int64_t v3_and_below_producer_id{0};
+    int16_t v3_and_below_producer_epoch{0};
+    std::vector<AddPartitionsToTxnTopic> v3_and_below_topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AddPartitionsToTxnResponse
+{
+    static constexpr int16_t api_key = 24;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 5;
+    static constexpr int16_t first_flexible = 3;
+    struct AddPartitionsToTxnPartitionResult
+    {
+        int32_t partition_index{0};
+        int16_t partition_error_code{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AddPartitionsToTxnTopicResult
+    {
+        std::string_view name{};
+        std::vector<AddPartitionsToTxnPartitionResult> results_by_partition{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AddPartitionsToTxnResult
+    {
+        std::string_view transactional_id{};
+        std::vector<AddPartitionsToTxnTopicResult> topic_results{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::vector<AddPartitionsToTxnResult> results_by_transaction{};
+    std::vector<AddPartitionsToTxnTopicResult> results_by_topic_v3_and_below{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct AlterClientQuotasRequest
 {
     static constexpr int16_t api_key = 49;
@@ -180,6 +273,115 @@ struct AlterPartitionReassignmentsResponse
     std::string_view error_message{};
     bool error_message_null{false};
     std::vector<ReassignableTopicResponse> responses{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterReplicaLogDirsRequest
+{
+    static constexpr int16_t api_key = 34;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    struct AlterReplicaLogDirTopic
+    {
+        std::string_view name{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AlterReplicaLogDir
+    {
+        std::string_view path{};
+        std::vector<AlterReplicaLogDirTopic> topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<AlterReplicaLogDir> dirs{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterReplicaLogDirsResponse
+{
+    static constexpr int16_t api_key = 34;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    struct AlterReplicaLogDirPartitionResult
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AlterReplicaLogDirTopicResult
+    {
+        std::string_view topic_name{};
+        std::vector<AlterReplicaLogDirPartitionResult> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<AlterReplicaLogDirTopicResult> results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterShareGroupOffsetsRequest
+{
+    static constexpr int16_t api_key = 91;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct AlterShareGroupOffsetsRequestPartition
+    {
+        int32_t partition_index{0};
+        int64_t start_offset{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AlterShareGroupOffsetsRequestTopic
+    {
+        std::string_view topic_name{};
+        std::vector<AlterShareGroupOffsetsRequestPartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view group_id{};
+    std::vector<AlterShareGroupOffsetsRequestTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterShareGroupOffsetsResponse
+{
+    static constexpr int16_t api_key = 91;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct AlterShareGroupOffsetsResponsePartition
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AlterShareGroupOffsetsResponseTopic
+    {
+        std::string_view topic_name{};
+        uuid topic_id{};
+        std::vector<AlterShareGroupOffsetsResponsePartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    std::vector<AlterShareGroupOffsetsResponseTopic> responses{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -471,6 +673,50 @@ struct CreateAclsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct CreateDelegationTokenRequest
+{
+    static constexpr int16_t api_key = 38;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct CreatableRenewers
+    {
+        std::string_view principal_type{};
+        std::string_view principal_name{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view owner_principal_type{};
+    bool owner_principal_type_null{false};
+    std::string_view owner_principal_name{};
+    bool owner_principal_name_null{false};
+    std::vector<CreatableRenewers> renewers{};
+    int64_t max_lifetime_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct CreateDelegationTokenResponse
+{
+    static constexpr int16_t api_key = 38;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    int16_t error_code{0};
+    std::string_view principal_type{};
+    std::string_view principal_name{};
+    std::string_view token_requester_principal_type{};
+    std::string_view token_requester_principal_name{};
+    int64_t issue_timestamp_ms{0};
+    int64_t expiry_timestamp_ms{0};
+    int64_t max_timestamp_ms{0};
+    std::string_view token_id{};
+    std::string_view hmac{};
+    int32_t throttle_time_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct CreatePartitionsRequest
 {
     static constexpr int16_t api_key = 37;
@@ -743,6 +989,49 @@ struct DeleteRecordsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct DeleteShareGroupOffsetsRequest
+{
+    static constexpr int16_t api_key = 92;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct DeleteShareGroupOffsetsRequestTopic
+    {
+        std::string_view topic_name{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view group_id{};
+    std::vector<DeleteShareGroupOffsetsRequestTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DeleteShareGroupOffsetsResponse
+{
+    static constexpr int16_t api_key = 92;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct DeleteShareGroupOffsetsResponseTopic
+    {
+        std::string_view topic_name{};
+        uuid topic_id{};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    std::vector<DeleteShareGroupOffsetsResponseTopic> responses{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct DeleteTopicsRequest
 {
     static constexpr int16_t api_key = 20;
@@ -1011,6 +1300,60 @@ struct DescribeConfigsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct DescribeDelegationTokenRequest
+{
+    static constexpr int16_t api_key = 41;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct DescribeDelegationTokenOwner
+    {
+        std::string_view principal_type{};
+        std::string_view principal_name{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<DescribeDelegationTokenOwner> owners{};
+    bool owners_null{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeDelegationTokenResponse
+{
+    static constexpr int16_t api_key = 41;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct DescribedDelegationTokenRenewer
+    {
+        std::string_view principal_type{};
+        std::string_view principal_name{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribedDelegationToken
+    {
+        std::string_view principal_type{};
+        std::string_view principal_name{};
+        std::string_view token_requester_principal_type{};
+        std::string_view token_requester_principal_name{};
+        int64_t issue_timestamp{0};
+        int64_t expiry_timestamp{0};
+        int64_t max_timestamp{0};
+        std::string_view token_id{};
+        std::string_view hmac{};
+        std::vector<DescribedDelegationTokenRenewer> renewers{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int16_t error_code{0};
+    std::vector<DescribedDelegationToken> tokens{};
+    int32_t throttle_time_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct DescribeGroupsRequest
 {
     static constexpr int16_t api_key = 15;
@@ -1178,6 +1521,159 @@ struct DescribeProducersResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct DescribeQuorumRequest
+{
+    static constexpr int16_t api_key = 55;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct PartitionData
+    {
+        int32_t partition_index{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopicData
+    {
+        std::string_view topic_name{};
+        std::vector<PartitionData> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<TopicData> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeQuorumResponse
+{
+    static constexpr int16_t api_key = 55;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct ReplicaState
+    {
+        int32_t replica_id{0};
+        uuid replica_directory_id{};
+        int64_t log_end_offset{0};
+        int64_t last_fetch_timestamp{INT64_C(-1)};
+        int64_t last_caught_up_timestamp{INT64_C(-1)};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct PartitionData
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        int32_t leader_id{0};
+        int32_t leader_epoch{0};
+        int64_t high_watermark{0};
+        std::vector<ReplicaState> current_voters{};
+        std::vector<ReplicaState> observers{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopicData
+    {
+        std::string_view topic_name{};
+        std::vector<PartitionData> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Listener
+    {
+        std::string_view name{};
+        std::string_view host{};
+        uint16_t port{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Node
+    {
+        int32_t node_id{0};
+        std::vector<Listener> listeners{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<TopicData> topics{};
+    std::vector<Node> nodes{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeShareGroupOffsetsRequest
+{
+    static constexpr int16_t api_key = 90;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct DescribeShareGroupOffsetsRequestTopic
+    {
+        std::string_view topic_name{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribeShareGroupOffsetsRequestGroup
+    {
+        std::string_view group_id{};
+        std::vector<DescribeShareGroupOffsetsRequestTopic> topics{};
+        bool topics_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<DescribeShareGroupOffsetsRequestGroup> groups{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeShareGroupOffsetsResponse
+{
+    static constexpr int16_t api_key = 90;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct DescribeShareGroupOffsetsResponsePartition
+    {
+        int32_t partition_index{0};
+        int64_t start_offset{0};
+        int32_t leader_epoch{0};
+        int64_t lag{INT64_C(-1)};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribeShareGroupOffsetsResponseTopic
+    {
+        std::string_view topic_name{};
+        uuid topic_id{};
+        std::vector<DescribeShareGroupOffsetsResponsePartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribeShareGroupOffsetsResponseGroup
+    {
+        std::string_view group_id{};
+        std::vector<DescribeShareGroupOffsetsResponseTopic> topics{};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<DescribeShareGroupOffsetsResponseGroup> groups{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct DescribeTopicPartitionsRequest
 {
     static constexpr int16_t api_key = 75;
@@ -1250,6 +1746,49 @@ struct DescribeTopicPartitionsResponse
     std::vector<DescribeTopicPartitionsResponseTopic> topics{};
     Cursor next_cursor{};
     bool next_cursor_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeTransactionsRequest
+{
+    static constexpr int16_t api_key = 65;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    std::vector<std::string_view> transactional_ids{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeTransactionsResponse
+{
+    static constexpr int16_t api_key = 65;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct TopicData
+    {
+        std::string_view topic{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TransactionState
+    {
+        int16_t error_code{0};
+        std::string_view transactional_id{};
+        std::string_view transaction_state{};
+        int32_t transaction_timeout_ms{0};
+        int64_t transaction_start_time_ms{0};
+        int64_t producer_id{0};
+        int16_t producer_epoch{0};
+        std::vector<TopicData> topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<TransactionState> transaction_states{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -1350,6 +1889,59 @@ struct ElectLeadersResponse
     int32_t throttle_time_ms{0};
     int16_t error_code{0};
     std::vector<ReplicaElectionResult> replica_election_results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct EndTxnRequest
+{
+    static constexpr int16_t api_key = 26;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 5;
+    static constexpr int16_t first_flexible = 3;
+    std::string_view transactional_id{};
+    int64_t producer_id{0};
+    int16_t producer_epoch{0};
+    bool committed{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct EndTxnResponse
+{
+    static constexpr int16_t api_key = 26;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 5;
+    static constexpr int16_t first_flexible = 3;
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    int64_t producer_id{INT64_C(-1)};
+    int16_t producer_epoch{-1};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ExpireDelegationTokenRequest
+{
+    static constexpr int16_t api_key = 40;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    std::string_view hmac{};
+    int64_t expiry_time_period_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ExpireDelegationTokenResponse
+{
+    static constexpr int16_t api_key = 40;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    int16_t error_code{0};
+    int64_t expiry_timestamp_ms{0};
+    int32_t throttle_time_ms{0};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -1535,6 +2127,36 @@ struct FindCoordinatorResponse
     std::string_view host{};
     int32_t port{0};
     std::vector<Coordinator> coordinators{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct GetTelemetrySubscriptionsRequest
+{
+    static constexpr int16_t api_key = 71;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    uuid client_instance_id{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct GetTelemetrySubscriptionsResponse
+{
+    static constexpr int16_t api_key = 71;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    uuid client_instance_id{};
+    int32_t subscription_id{0};
+    std::vector<int8_t> accepted_compression_types{};
+    int32_t push_interval_ms{0};
+    int32_t telemetry_max_bytes{0};
+    bool delta_temporality{false};
+    std::vector<std::string_view> requested_metrics{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -1752,6 +2374,37 @@ struct LeaveGroupResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct ListConfigResourcesRequest
+{
+    static constexpr int16_t api_key = 74;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    std::vector<int8_t> resource_types{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ListConfigResourcesResponse
+{
+    static constexpr int16_t api_key = 74;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct ConfigResource
+    {
+        std::string_view resource_name{};
+        int8_t resource_type{16};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::vector<ConfigResource> config_resources{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct ListGroupsRequest
 {
     static constexpr int16_t api_key = 16;
@@ -1891,6 +2544,43 @@ struct ListPartitionReassignmentsResponse
     std::string_view error_message{};
     bool error_message_null{false};
     std::vector<OngoingTopicReassignment> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ListTransactionsRequest
+{
+    static constexpr int16_t api_key = 66;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    std::vector<std::string_view> state_filters{};
+    std::vector<int64_t> producer_id_filters{};
+    int64_t duration_filter{INT64_C(-1)};
+    std::string_view transactional_id_pattern{};
+    bool transactional_id_pattern_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ListTransactionsResponse
+{
+    static constexpr int16_t api_key = 66;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct TransactionState
+    {
+        std::string_view transactional_id{};
+        int64_t producer_id{0};
+        std::string_view transaction_state{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::vector<std::string_view> unknown_state_filters{};
+    std::vector<TransactionState> transaction_states{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -2331,6 +3021,58 @@ struct ProduceResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct PushTelemetryRequest
+{
+    static constexpr int16_t api_key = 72;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    uuid client_instance_id{};
+    int32_t subscription_id{0};
+    bool terminating{false};
+    int8_t compression_type{0};
+    std::string_view metrics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct PushTelemetryResponse
+{
+    static constexpr int16_t api_key = 72;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct RenewDelegationTokenRequest
+{
+    static constexpr int16_t api_key = 39;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    std::string_view hmac{};
+    int64_t renew_period_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct RenewDelegationTokenResponse
+{
+    static constexpr int16_t api_key = 39;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    int16_t error_code{0};
+    int64_t expiry_timestamp_ms{0};
+    int32_t throttle_time_ms{0};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct RequestHeader
 {
     static constexpr int16_t min_version = 1;
@@ -2404,6 +3146,668 @@ struct SaslHandshakeResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct ShareAcknowledgeRequest
+{
+    static constexpr int16_t api_key = 79;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct AcknowledgementBatch
+    {
+        int64_t first_offset{0};
+        int64_t last_offset{0};
+        std::vector<int8_t> acknowledge_types{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AcknowledgePartition
+    {
+        int32_t partition_index{0};
+        std::vector<AcknowledgementBatch> acknowledgement_batches{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AcknowledgeTopic
+    {
+        uuid topic_id{};
+        std::vector<AcknowledgePartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view group_id{};
+    bool group_id_null{true};
+    std::string_view member_id{};
+    bool member_id_null{false};
+    int32_t share_session_epoch{0};
+    bool is_renew_ack{false};
+    std::vector<AcknowledgeTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareAcknowledgeResponse
+{
+    static constexpr int16_t api_key = 79;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct LeaderIdAndEpoch
+    {
+        int32_t leader_id{0};
+        int32_t leader_epoch{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct PartitionData
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        LeaderIdAndEpoch current_leader{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ShareAcknowledgeTopicResponse
+    {
+        uuid topic_id{};
+        std::vector<PartitionData> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct NodeEndpoint
+    {
+        int32_t node_id{0};
+        std::string_view host{};
+        int32_t port{0};
+        std::string_view rack{};
+        bool rack_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    int32_t acquisition_lock_timeout_ms{0};
+    std::vector<ShareAcknowledgeTopicResponse> responses{};
+    std::vector<NodeEndpoint> node_endpoints{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareFetchRequest
+{
+    static constexpr int16_t api_key = 78;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct AcknowledgementBatch
+    {
+        int64_t first_offset{0};
+        int64_t last_offset{0};
+        std::vector<int8_t> acknowledge_types{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct FetchPartition
+    {
+        int32_t partition_index{0};
+        int32_t partition_max_bytes{0};
+        std::vector<AcknowledgementBatch> acknowledgement_batches{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct FetchTopic
+    {
+        uuid topic_id{};
+        std::vector<FetchPartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ForgottenTopic
+    {
+        uuid topic_id{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view group_id{};
+    bool group_id_null{true};
+    std::string_view member_id{};
+    bool member_id_null{false};
+    int32_t share_session_epoch{0};
+    int32_t max_wait_ms{0};
+    int32_t min_bytes{0};
+    int32_t max_bytes{2147483647};
+    int32_t max_records{0};
+    int32_t batch_size{0};
+    int8_t share_acquire_mode{0};
+    bool is_renew_ack{false};
+    std::vector<FetchTopic> topics{};
+    std::vector<ForgottenTopic> forgotten_topics_data{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareFetchResponse
+{
+    static constexpr int16_t api_key = 78;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct LeaderIdAndEpoch
+    {
+        int32_t leader_id{0};
+        int32_t leader_epoch{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct AcquiredRecords
+    {
+        int64_t first_offset{0};
+        int64_t last_offset{0};
+        int16_t delivery_count{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct PartitionData
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        int16_t acknowledge_error_code{0};
+        std::string_view acknowledge_error_message{};
+        bool acknowledge_error_message_null{true};
+        LeaderIdAndEpoch current_leader{};
+        records_ref records{};
+        bool records_null{false};
+        std::vector<AcquiredRecords> acquired_records{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ShareFetchableTopicResponse
+    {
+        uuid topic_id{};
+        std::vector<PartitionData> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct NodeEndpoint
+    {
+        int32_t node_id{0};
+        std::string_view host{};
+        int32_t port{0};
+        std::string_view rack{};
+        bool rack_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    int32_t acquisition_lock_timeout_ms{0};
+    std::vector<ShareFetchableTopicResponse> responses{};
+    std::vector<NodeEndpoint> node_endpoints{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareGroupDescribeRequest
+{
+    static constexpr int16_t api_key = 77;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    std::vector<std::string_view> group_ids{};
+    bool include_authorized_operations{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareGroupDescribeResponse
+{
+    static constexpr int16_t api_key = 77;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct TopicPartitions
+    {
+        uuid topic_id{};
+        std::string_view topic_name{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Assignment
+    {
+        std::vector<TopicPartitions> topic_partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Member
+    {
+        std::string_view member_id{};
+        std::string_view rack_id{};
+        bool rack_id_null{true};
+        int32_t member_epoch{0};
+        std::string_view client_id{};
+        std::string_view client_host{};
+        std::vector<std::string_view> subscribed_topic_names{};
+        Assignment assignment{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribedGroup
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        std::string_view group_id{};
+        std::string_view group_state{};
+        int32_t group_epoch{0};
+        int32_t assignment_epoch{0};
+        std::string_view assignor_name{};
+        std::vector<Member> members{};
+        int32_t authorized_operations{INT32_MIN};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<DescribedGroup> groups{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareGroupHeartbeatRequest
+{
+    static constexpr int16_t api_key = 76;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    std::string_view group_id{};
+    std::string_view member_id{};
+    int32_t member_epoch{0};
+    std::string_view rack_id{};
+    bool rack_id_null{true};
+    std::vector<std::string_view> subscribed_topic_names{};
+    bool subscribed_topic_names_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ShareGroupHeartbeatResponse
+{
+    static constexpr int16_t api_key = 76;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct TopicPartitions
+    {
+        uuid topic_id{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Assignment
+    {
+        std::vector<TopicPartitions> topic_partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    std::string_view member_id{};
+    bool member_id_null{true};
+    int32_t member_epoch{0};
+    int32_t heartbeat_interval_ms{0};
+    Assignment assignment{};
+    bool assignment_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct StreamsGroupDescribeRequest
+{
+    static constexpr int16_t api_key = 89;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    std::vector<std::string_view> group_ids{};
+    bool include_authorized_operations{false};
+    bool include_topology_description{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct StreamsGroupDescribeResponse
+{
+    static constexpr int16_t api_key = 89;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct KeyValue
+    {
+        std::string_view key{};
+        std::string_view value{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopicInfo
+    {
+        std::string_view name{};
+        int32_t partitions{0};
+        int16_t replication_factor{0};
+        std::vector<KeyValue> topic_configs{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Subtopology
+    {
+        std::string_view subtopology_id{};
+        std::vector<std::string_view> source_topics{};
+        std::vector<std::string_view> repartition_sink_topics{};
+        std::vector<TopicInfo> state_changelog_topics{};
+        std::vector<TopicInfo> repartition_source_topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Topology
+    {
+        int32_t epoch{0};
+        std::vector<Subtopology> subtopologies{};
+        bool subtopologies_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Endpoint
+    {
+        std::string_view host{};
+        uint16_t port{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TaskOffset
+    {
+        std::string_view subtopology_id{};
+        int32_t partition{0};
+        int64_t offset{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TaskIds
+    {
+        std::string_view subtopology_id{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Assignment
+    {
+        std::vector<TaskIds> active_tasks{};
+        std::vector<TaskIds> standby_tasks{};
+        std::vector<TaskIds> warmup_tasks{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Member
+    {
+        std::string_view member_id{};
+        int32_t member_epoch{0};
+        std::string_view instance_id{};
+        bool instance_id_null{true};
+        std::string_view rack_id{};
+        bool rack_id_null{true};
+        std::string_view client_id{};
+        std::string_view client_host{};
+        int32_t topology_epoch{0};
+        std::string_view process_id{};
+        Endpoint user_endpoint{};
+        bool user_endpoint_null{true};
+        std::vector<KeyValue> client_tags{};
+        std::vector<TaskOffset> task_offsets{};
+        std::vector<TaskOffset> task_end_offsets{};
+        Assignment assignment{};
+        Assignment target_assignment{};
+        bool is_classic{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopologyDescriptionNode
+    {
+        std::string_view name{};
+        int8_t node_type{0};
+        std::vector<std::string_view> source_topics{};
+        std::string_view sink_topic{};
+        bool sink_topic_null{true};
+        std::vector<std::string_view> stores{};
+        std::vector<std::string_view> successors{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopologyDescriptionSubtopology
+    {
+        std::string_view subtopology_id{};
+        std::vector<TopologyDescriptionNode> nodes{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopologyDescriptionGlobalStore
+    {
+        TopologyDescriptionNode source{};
+        TopologyDescriptionNode processor{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopologyDescription
+    {
+        std::vector<TopologyDescriptionSubtopology> subtopologies{};
+        std::vector<TopologyDescriptionGlobalStore> global_stores{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribedGroup
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{true};
+        std::string_view group_id{};
+        std::string_view group_state{};
+        int32_t group_epoch{0};
+        int32_t assignment_epoch{0};
+        Topology topology{};
+        bool topology_null{true};
+        std::vector<Member> members{};
+        int32_t authorized_operations{INT32_MIN};
+        TopologyDescription topology_description{};
+        bool topology_description_null{true};
+        int8_t topology_description_status{0};
+        std::string_view assignor_name{};
+        bool assignor_name_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<DescribedGroup> groups{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct StreamsGroupHeartbeatRequest
+{
+    static constexpr int16_t api_key = 88;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct KeyValue
+    {
+        std::string_view key{};
+        std::string_view value{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopicInfo
+    {
+        std::string_view name{};
+        int32_t partitions{0};
+        int16_t replication_factor{0};
+        std::vector<KeyValue> topic_configs{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct CopartitionGroup
+    {
+        std::vector<int16_t> source_topics{};
+        std::vector<int16_t> source_topic_regex{};
+        std::vector<int16_t> repartition_source_topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Subtopology
+    {
+        std::string_view subtopology_id{};
+        std::vector<std::string_view> source_topics{};
+        std::vector<std::string_view> source_topic_regex{};
+        std::vector<TopicInfo> state_changelog_topics{};
+        std::vector<std::string_view> repartition_sink_topics{};
+        std::vector<TopicInfo> repartition_source_topics{};
+        std::vector<CopartitionGroup> copartition_groups{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Topology
+    {
+        int32_t epoch{0};
+        std::vector<Subtopology> subtopologies{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TaskIds
+    {
+        std::string_view subtopology_id{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Endpoint
+    {
+        std::string_view host{};
+        uint16_t port{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TaskOffset
+    {
+        std::string_view subtopology_id{};
+        int32_t partition{0};
+        int64_t offset{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view group_id{};
+    std::string_view member_id{};
+    int32_t member_epoch{0};
+    int32_t endpoint_information_epoch{0};
+    std::string_view instance_id{};
+    bool instance_id_null{true};
+    std::string_view rack_id{};
+    bool rack_id_null{true};
+    int32_t rebalance_timeout_ms{-1};
+    Topology topology{};
+    bool topology_null{true};
+    std::vector<TaskIds> active_tasks{};
+    bool active_tasks_null{true};
+    std::vector<TaskIds> standby_tasks{};
+    bool standby_tasks_null{true};
+    std::vector<TaskIds> warmup_tasks{};
+    bool warmup_tasks_null{true};
+    std::string_view process_id{};
+    bool process_id_null{true};
+    Endpoint user_endpoint{};
+    bool user_endpoint_null{true};
+    std::vector<KeyValue> client_tags{};
+    bool client_tags_null{true};
+    std::vector<TaskOffset> task_offsets{};
+    bool task_offsets_null{true};
+    std::vector<TaskOffset> task_end_offsets{};
+    bool task_end_offsets_null{true};
+    bool shutdown_application{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct StreamsGroupHeartbeatResponse
+{
+    static constexpr int16_t api_key = 88;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct Status
+    {
+        int8_t status_code{0};
+        std::string_view status_detail{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TaskIds
+    {
+        std::string_view subtopology_id{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct Endpoint
+    {
+        std::string_view host{};
+        uint16_t port{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TopicPartition
+    {
+        std::string_view topic{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct EndpointToPartitions
+    {
+        Endpoint user_endpoint{};
+        std::vector<TopicPartition> active_partitions{};
+        std::vector<TopicPartition> standby_partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{true};
+    std::string_view member_id{};
+    int32_t member_epoch{0};
+    int32_t heartbeat_interval_ms{0};
+    int32_t acceptable_recovery_lag_legacy{0};
+    int32_t task_offset_interval_ms{0};
+    int64_t acceptable_recovery_lag{INT64_C(-1)};
+    std::vector<Status> status{};
+    bool status_null{false};
+    std::vector<TaskIds> active_tasks{};
+    bool active_tasks_null{true};
+    std::vector<TaskIds> standby_tasks{};
+    bool standby_tasks_null{true};
+    std::vector<TaskIds> warmup_tasks{};
+    bool warmup_tasks_null{true};
+    bool topology_description_required{false};
+    int32_t endpoint_information_epoch{0};
+    std::vector<EndpointToPartitions> partitions_by_user_endpoint{};
+    bool partitions_by_user_endpoint_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct SyncGroupRequest
 {
     static constexpr int16_t api_key = 14;
@@ -2448,6 +3852,177 @@ struct SyncGroupResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct TxnOffsetCommitRequest
+{
+    static constexpr int16_t api_key = 28;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 6;
+    static constexpr int16_t first_flexible = 3;
+    struct TxnOffsetCommitRequestPartition
+    {
+        int32_t partition_index{0};
+        int64_t committed_offset{0};
+        int32_t committed_leader_epoch{-1};
+        std::string_view committed_metadata{};
+        bool committed_metadata_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TxnOffsetCommitRequestTopic
+    {
+        std::string_view name{};
+        uuid topic_id{};
+        std::vector<TxnOffsetCommitRequestPartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::string_view transactional_id{};
+    std::string_view group_id{};
+    int64_t producer_id{0};
+    int16_t producer_epoch{0};
+    int32_t generation_id_or_member_epoch{-1};
+    std::string_view member_id{};
+    std::string_view group_instance_id{};
+    bool group_instance_id_null{true};
+    std::vector<TxnOffsetCommitRequestTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct TxnOffsetCommitResponse
+{
+    static constexpr int16_t api_key = 28;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 6;
+    static constexpr int16_t first_flexible = 3;
+    struct TxnOffsetCommitResponsePartition
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct TxnOffsetCommitResponseTopic
+    {
+        std::string_view name{};
+        uuid topic_id{};
+        std::vector<TxnOffsetCommitResponsePartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<TxnOffsetCommitResponseTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct UpdateFeaturesRequest
+{
+    static constexpr int16_t api_key = 57;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct FeatureUpdateKey
+    {
+        std::string_view feature{};
+        int16_t max_version_level{0};
+        bool allow_downgrade{false};
+        int8_t upgrade_type{1};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t timeout_ms{60000};
+    std::vector<FeatureUpdateKey> feature_updates{};
+    bool validate_only{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct UpdateFeaturesResponse
+{
+    static constexpr int16_t api_key = 57;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 0;
+    struct UpdatableFeatureResult
+    {
+        std::string_view feature{};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<UpdatableFeatureResult> results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct WriteTxnMarkersRequest
+{
+    static constexpr int16_t api_key = 27;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 1;
+    struct WritableTxnMarkerTopic
+    {
+        std::string_view name{};
+        std::vector<int32_t> partition_indexes{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct WritableTxnMarker
+    {
+        int64_t producer_id{0};
+        int16_t producer_epoch{0};
+        bool transaction_result{false};
+        std::vector<WritableTxnMarkerTopic> topics{};
+        int32_t coordinator_epoch{0};
+        int8_t transaction_version{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<WritableTxnMarker> markers{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct WriteTxnMarkersResponse
+{
+    static constexpr int16_t api_key = 27;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 1;
+    struct WritableTxnMarkerPartitionResult
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct WritableTxnMarkerTopicResult
+    {
+        std::string_view name{};
+        std::vector<WritableTxnMarkerPartitionResult> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct WritableTxnMarkerResult
+    {
+        int64_t producer_id{0};
+        std::vector<WritableTxnMarkerTopicResult> topics{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<WritableTxnMarkerResult> markers{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 // Every request the specifications name: its key, version range and first flexible version.
 struct api_spec
 {
@@ -2476,14 +4051,24 @@ inline constexpr api_spec api_specs[] = {
     {21, "DeleteRecords", 0, 2, 2},
     {22, "InitProducerId", 0, 6, 2},
     {23, "OffsetForLeaderEpoch", 2, 4, 4},
+    {24, "AddPartitionsToTxn", 0, 5, 3},
+    {25, "AddOffsetsToTxn", 0, 4, 3},
+    {26, "EndTxn", 0, 5, 3},
+    {27, "WriteTxnMarkers", 1, 2, 1},
+    {28, "TxnOffsetCommit", 0, 6, 3},
     {29, "DescribeAcls", 1, 3, 2},
     {30, "CreateAcls", 1, 3, 2},
     {31, "DeleteAcls", 1, 3, 2},
     {32, "DescribeConfigs", 1, 4, 4},
     {33, "AlterConfigs", 0, 2, 2},
+    {34, "AlterReplicaLogDirs", 1, 2, 2},
     {35, "DescribeLogDirs", 1, 5, 2},
     {36, "SaslAuthenticate", 0, 2, 2},
     {37, "CreatePartitions", 0, 3, 2},
+    {38, "CreateDelegationToken", 1, 3, 2},
+    {39, "RenewDelegationToken", 1, 2, 2},
+    {40, "ExpireDelegationToken", 1, 2, 2},
+    {41, "DescribeDelegationToken", 1, 3, 2},
     {42, "DeleteGroups", 0, 3, 2},
     {43, "ElectLeaders", 0, 2, 2},
     {44, "IncrementalAlterConfigs", 0, 1, 1},
@@ -2494,11 +4079,27 @@ inline constexpr api_spec api_specs[] = {
     {49, "AlterClientQuotas", 0, 1, 1},
     {50, "DescribeUserScramCredentials", 0, 0, 0},
     {51, "AlterUserScramCredentials", 0, 0, 0},
+    {55, "DescribeQuorum", 0, 2, 0},
+    {57, "UpdateFeatures", 0, 2, 0},
     {60, "DescribeCluster", 0, 2, 0},
     {61, "DescribeProducers", 0, 0, 0},
+    {65, "DescribeTransactions", 0, 0, 0},
+    {66, "ListTransactions", 0, 2, 0},
     {68, "ConsumerGroupHeartbeat", 0, 1, 0},
     {69, "ConsumerGroupDescribe", 0, 1, 0},
+    {71, "GetTelemetrySubscriptions", 0, 0, 0},
+    {72, "PushTelemetry", 0, 0, 0},
+    {74, "ListConfigResources", 0, 1, 0},
     {75, "DescribeTopicPartitions", 0, 0, 0},
+    {76, "ShareGroupHeartbeat", 1, 1, 0},
+    {77, "ShareGroupDescribe", 1, 1, 0},
+    {78, "ShareFetch", 1, 2, 0},
+    {79, "ShareAcknowledge", 1, 2, 0},
+    {88, "StreamsGroupHeartbeat", 0, 1, 0},
+    {89, "StreamsGroupDescribe", 0, 1, 0},
+    {90, "DescribeShareGroupOffsets", 0, 1, 0},
+    {91, "AlterShareGroupOffsets", 0, 0, 0},
+    {92, "DeleteShareGroupOffsets", 0, 0, 0},
 };
 
 }   // namespace socketley::kafka
