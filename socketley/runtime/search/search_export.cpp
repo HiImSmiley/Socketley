@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cmath>
 
+#include "search_instance.h"
 #include "search_json.h"
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/net/peer_address.h"
@@ -85,21 +86,6 @@ bool pattern_valid(std::string_view p)
     if (!p.empty() && p.back() == '*')
         p.remove_suffix(1);
     return index_uid_valid(p);
-}
-
-bool pattern_matches(std::string_view p, std::string_view uid)
-{
-    if (!p.empty() && p.back() == '*')
-        return uid.substr(0, p.size() - 1) == p.substr(0, p.size() - 1);
-    return p == uid;
-}
-
-const jvalue* member(const jvalue& o, std::string_view name)
-{
-    for (const auto& [k, v] : o.members)
-        if (k == name)
-            return &v;
-    return nullptr;
 }
 
 std::string json_of(const jvalue& v)
@@ -231,7 +217,7 @@ search_run::response search_run::r_export(request& r)
         else
             return fail("bad_request", "Unknown field `" + k + "`: expected one of `url`, `apiKey`, `payloadSize`, `indexes`");
     }
-    if (!member(body, "url"))
+    if (!json::member(body, "url"))
         return fail("invalid_export_url", "Missing field `url`");
     task t;
     t.type = "export";
@@ -249,7 +235,7 @@ void search_run::run_export(task& t, std::function<void(std::string details, std
     job->done = std::move(done);
     jvalue body;
     json::json_reader(t.body, json::json_policy{64, false, false, true}).document(body);
-    const std::string url = member(body, "url") && member(body, "url")->k == jvalue::kind::string ? member(body, "url")->s : "";
+    const std::string url = json::member(body, "url") && json::member(body, "url")->k == jvalue::kind::string ? json::member(body, "url")->s : "";
     std::string why;
     if (!parse_http_url(url, job->target, why))
     {
@@ -265,13 +251,13 @@ void search_run::run_export(task& t, std::function<void(std::string details, std
     }
     while (!job->target.path.empty() && job->target.path.back() == '/')
         job->target.path.pop_back();
-    if (const jvalue* k = member(body, "apiKey"); k && k->k == jvalue::kind::string)
+    if (const jvalue* k = json::member(body, "apiKey"); k && k->k == jvalue::kind::string)
         job->bearer = "Authorization: Bearer " + k->s + "\r\n";
-    if (const jvalue* p = member(body, "payloadSize"); p && p->k != jvalue::kind::null)
+    if (const jvalue* p = json::member(body, "payloadSize"); p && p->k != jvalue::kind::null)
         parse_bytes(*p, job->payload);
     job->payload = std::max<uint64_t>(job->payload, 1);
     jvalue patterns;
-    if (const jvalue* ix = member(body, "indexes"); ix && ix->k == jvalue::kind::object)
+    if (const jvalue* ix = json::member(body, "indexes"); ix && ix->k == jvalue::kind::object)
         patterns = *ix;
     else
     {
@@ -295,9 +281,9 @@ void search_run::run_export(task& t, std::function<void(std::string details, std
             json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(settings);
             std::erase_if(settings.members, [](const auto& m) { return m.first.starts_with("x-socketley"); });
             o.settings = json_of(settings);
-            if (const jvalue* f = member(s, "filter"))
+            if (const jvalue* f = json::member(s, "filter"))
                 o.filter = *f;
-            if (const jvalue* os = member(s, "overrideSettings"); os && os->k == jvalue::kind::boolean)
+            if (const jvalue* os = json::member(s, "overrideSettings"); os && os->k == jvalue::kind::boolean)
                 o.override_settings = os->b;
             o.views = ix->views();
             job->todo.push_back(std::move(o));
@@ -362,9 +348,9 @@ void search_run::export_flush()
         jvalue e;
         std::string message;
         if (a.status && json::json_reader(a.body, json::json_policy{16, true, false, false}).document(e) &&
-            member(e, "message") && member(e, "code"))
+            json::member(e, "message") && json::member(e, "code"))
         {
-            const auto text = [&](const char* k) { return member(e, k) && member(e, k)->k == jvalue::kind::string ? member(e, k)->s : std::string(); };
+            const auto text = [&](const char* k) { return json::member(e, k) && json::member(e, k)->k == jvalue::kind::string ? json::member(e, k)->s : std::string(); };
             message = "Failed to export documents to remote server " + text("code") + " (" + text("type") + "): " +
                       text("message") + " <" + text("link") + ">";
         }
@@ -430,7 +416,7 @@ void search_run::export_index()
         {
             jvalue e;
             json::json_reader(a.body, json::json_policy{16, true, false, false}).document(e);
-            if (!member(e, "code") || member(e, "code")->s != "index_not_found")
+            if (!json::member(e, "code") || json::member(e, "code")->s != "index_not_found")
             {
                 export_end("", api_fail("internal", "Failed to export documents to remote server: it answered 404 to "
                                                     "GET /indexes/" + o.uid).json());
