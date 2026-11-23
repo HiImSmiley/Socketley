@@ -1069,10 +1069,11 @@ void dns_run::udp_done(udp_ep& ep, int res)
             if (!(m_rx[i].msg_hdr.msg_flags & MSG_TRUNC))
                 udp_query(ep, m_rx_bufs.get() + static_cast<size_t>(i) * udp_rx_buf, m_rx[i].msg_len, m_rx_src[i],
                           m_rx[i].msg_hdr.msg_namelen, m_rx[i].msg_hdr);
-        // Answered at once rather than after the next read, which may wait: a batch that came short says the queue
-        // is drained for now, and its replies leave before anything else is read.
+        // A batch that came short says the queue is drained for now: its replies leave at once, and the next datagram
+        // is the armed read's to bring rather than another recvmmsg's to find missing (a syscall a wakeup, which under
+        // a steady load below saturation was what kept the core busier than Unbound's).
         if (static_cast<unsigned>(n) < udp_batch)
-            udp_flush(ep);
+            break;
     }
     udp_flush(ep);
     arm_udp(ep);
