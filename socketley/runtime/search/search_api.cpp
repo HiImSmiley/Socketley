@@ -709,16 +709,44 @@ bool read_documents(std::string_view kind, char delim, std::string_view body, st
     }
     if (kind == "ndjson")
     {
+        // A stream of objects, as Meilisearch reads it: apart by lines or by nothing at all (meilisearch-rust's
+        // `{...}{...}`).  Each object's end found by its braces, strings and their escapes stepped over.
         size_t at = 0;
         while (at < body.size())
         {
-            size_t nl = body.find('\n', at);
-            if (nl == std::string_view::npos)
-                nl = body.size();
-            const std::string_view line = body.substr(at, nl - at);
-            at = nl + 1;
-            if (line.find_first_not_of(" \t\r") == std::string_view::npos)
-                continue;
+            at = body.find_first_not_of(" \t\r\n", at);
+            if (at == std::string_view::npos)
+                break;
+            size_t end = at;
+            if (body[at] == '{')
+            {
+                int depth = 0;
+                bool in_string = false;
+                for (; end < body.size(); ++end)
+                {
+                    const char c = body[end];
+                    if (in_string)
+                    {
+                        if (c == '\\')
+                            ++end;
+                        else if (c == '"')
+                            in_string = false;
+                    }
+                    else if (c == '"')
+                        in_string = true;
+                    else if (c == '{')
+                        ++depth;
+                    else if (c == '}' && --depth == 0)
+                    {
+                        ++end;
+                        break;
+                    }
+                }
+            }
+            else
+                end = std::min(body.find('\n', at), body.size());
+            const std::string_view line = body.substr(at, std::min(end, body.size()) - at);
+            at = end;
             jvalue v;
             if (!json::json_reader(line, policy).document(v) || v.k != jvalue::kind::object)
             {
@@ -950,8 +978,12 @@ search_run::response search_run::route(request& r)
         const auto headers_of = [](const jvalue* h, std::string before) {
             jvalue all;
             bool good = json::json_reader(before, json::json_policy{4, true, false, true}).document(all);
-            if (!good)
+            // `headers: null` clears them all, as a header set to null clears that one.
+            if (!good || (h && h->k == jvalue::kind::null))
+            {
+                all = jvalue{};
                 all.k = jvalue::kind::object;
+            }
             if (h && h->k == jvalue::kind::object)
                 for (const auto& [n, v] : h->members)
                 {
@@ -2294,6 +2326,14 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
     }
     if (res.semantic_hits)
         out += ",\"semanticHitCount\":" + std::to_string(*res.semantic_hits);
+    // The query's vector, as Meilisearch shows it where retrieveVectors asks for vectors.
+    if (retrieve_vectors && !req.vector.empty())
+    {
+        out += ",\"queryVector\":[";
+        for (size_t i = 0; i < req.vector.size(); ++i)
+            out += (i ? "," : "") + fmt_f64(req.vector[i]);
+        out += "]";
+    }
     out += ",\"requestUid\":" + jstr(uuid_v7());
     // on_results is handed the answer whole and may give back another; it is kept open at its end, as callers add to it.
     if (m_script.wants_results())
@@ -2775,9 +2815,12 @@ search_run::response search_run::r_multi_search(request& r, who& w)
             seen.insert(o);
             return true;
         });
+        const jvalue* rv = value_at(q, "retrieveVectors");
+        const bool vectors = rv && rv->k == jvalue::kind::boolean && rv->b;
         for (size_t k = 0; k < res.hits.size(); ++k)
         {
-            std::string h = res.hits[k].json;
+            // A hit's _vectors only where its query asked for them, as a search of one index shows them.
+            std::string h = with_vectors(res.hits[k].json, vectors);
             // The score this hit was asked for is only shown where the query asked for it.
             const jvalue* show = value_at(q, "showRankingScore");
             if (!(show && show->b))
@@ -3020,10 +3063,15 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
             break;
         hits += (taken++ ? "," : "") + with_vectors(h.json, vectors);
     }
+    // showPerformanceDetails: the time the search for neighbours took, as a search shows its own.
+    const jvalue* pd = value_at(body, "showPerformanceDetails");
+    const std::string perf = pd && ((pd->k == jvalue::kind::boolean && pd->b) || pd->s == "true")
+                                 ? ",\"performanceDetails\":{\"similar\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}"
+                                 : std::string();
     return ok("{\"hits\":[" + hits + "],\"id\":" + jstr(id->s) + ",\"processingTimeMs\":" +
               std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
               ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
-              std::to_string(res.total ? res.total - 1 : 0) + "}");
+              std::to_string(res.total ? res.total - 1 : 0) + perf + "}");
 }
 
 search_run::response search_run::r_facet_search(request& r, who& w, const std::string& uid)

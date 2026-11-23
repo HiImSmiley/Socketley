@@ -554,9 +554,12 @@ bool setting_value(const std::string& key, const jvalue& v, std::string_view at,
         {
             if (!strings(values, std::string(at) + "." + name, code, list, err))
                 return false;
-            std::sort(list.begin(), list.end());
-            list.erase(std::unique(list.begin(), list.end()), list.end());
-            m[name] = list;
+            // A synonym's words in the order given, each once, as Meilisearch keeps them.
+            std::vector<std::string> once;
+            for (auto& w : list)
+                if (std::find(once.begin(), once.end(), w) == once.end())
+                    once.push_back(std::move(w));
+            m[name] = std::move(once);
         }
         out = obj();
         for (auto& [name, values] : m)
@@ -617,12 +620,36 @@ bool setting_value(const std::string& key, const jvalue& v, std::string_view at,
             err = api_fail(code, type_error(at, "an array", v));
             return false;
         }
+        // The locales Meilisearch's tokenizer names (whatlang's ISO 639-3 codes), and ISO 639-1's two letters.
+        static constexpr std::string_view locales[] = {
+            "epo", "eng", "rus", "cmn", "spa", "por", "ita", "ben", "fra", "deu", "ukr", "kat", "ara", "hin", "jpn",
+            "heb", "yid", "pol", "amh", "jav", "kor", "nob", "dan", "swe", "fin", "tur", "nld", "hun", "ces", "ell",
+            "bul", "bel", "mar", "kan", "ron", "slv", "hrv", "srp", "mkd", "lit", "lav", "est", "tam", "vie", "urd",
+            "tha", "guj", "uzb", "pan", "aze", "ind", "tel", "pes", "mal", "ori", "mya", "nep", "sin", "khm", "tuk",
+            "aka", "zul", "sna", "afr", "lat", "slk", "cat", "tgl", "hye", "zho"};
         for (size_t i = 0; i < v.items.size(); ++i)
+        {
             if (v.items[i].k != jvalue::kind::object || !value_at(v.items[i], "attributePatterns"))
             {
                 err = api_fail(code, "Missing field `attributePatterns` inside `[" + std::to_string(i) + "]`");
                 return false;
             }
+            const jvalue* ls = value_at(v.items[i], "locales");
+            for (size_t k = 0; ls && ls->k == jvalue::kind::array && k < ls->items.size(); ++k)
+            {
+                const jvalue& l = ls->items[k];
+                const bool two = l.k == jvalue::kind::string && l.s.size() == 2 &&
+                                 l.s.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos;
+                if (!two && (l.k != jvalue::kind::string ||
+                             std::find(std::begin(locales), std::end(locales), l.s) == std::end(locales)))
+                {
+                    err = api_fail(code, "Unknown value `" + l.s + "` at `[" + std::to_string(i) + "].locales[" +
+                                             std::to_string(k) + "]`: expected one of the ISO 639-3 locales Meilisearch "
+                                             "names, such as `eng`, `fra`, `jpn` or `cmn`");
+                    return false;
+                }
+            }
+        }
         out = v;
         return true;
     }
@@ -1462,6 +1489,8 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
             return false;
         else if (name == "attributesToSearchOn" && !list_of(out.search_on))
             return false;
+        else if (name == "attributesToSearchOn")
+            out.search_on_given = v.k != jvalue::kind::null;
         else if (name == "sort" && !list_of(out.sort))
             return false;
         else if (name == "cropMarker" && !string_of(out.crop_marker))

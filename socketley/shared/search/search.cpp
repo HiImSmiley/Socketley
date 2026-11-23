@@ -168,7 +168,7 @@ field_rules rules_for(const view& v, const search_request& r)
                 f.weight[id] = star ? 0 : static_cast<uint32_t>(k);
                 break;
             }
-        if (!r.search_on.empty())
+        if (r.search_on_given || !r.search_on.empty())
         {
             bool on = false;
             for (const auto& p : r.search_on)

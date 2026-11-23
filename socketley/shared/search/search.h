@@ -41,7 +41,8 @@ struct search_request
     std::optional<double> score_threshold;
     std::vector<std::string> sort;
     std::optional<std::string> distinct;
-    std::vector<std::string> search_on;   // attributesToSearchOn; empty: all searchable
+    std::vector<std::string> search_on;   // attributesToSearchOn
+    bool search_on_given{false};           // ... named, so an empty list searches no attribute (as Meilisearch's)
     matching strategy{matching::last};
     // Typos for this search over the index's typoTolerance: at most `max_typos` a word (-1: the index's), one from
     // `one_typo` code points and two from `two_typos` (0: the index's), as a Typesense query sets them.
