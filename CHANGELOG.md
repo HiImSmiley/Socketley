@@ -91,6 +91,11 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
   failed sign-ins end the connection. `protocols` names smb, nfs, sftp, ftp and
   webdav.
+- over SFTP the NIST curves are no longer offered: no `ecdh-sha2-nistp256/384`
+  key exchange and no ECDSA P-256 host key (ML-KEM-768 with X25519, X25519, and
+  Ed25519 and RSA host keys remain). A client that speaks only the NIST curves is
+  refused at the key exchange; a client that pinned the ECDSA host key in its
+  known_hosts asks again. A user's ECDSA key still signs in.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before

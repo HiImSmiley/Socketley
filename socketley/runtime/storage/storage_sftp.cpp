@@ -41,29 +41,6 @@ EVP_PKEY* make_rsa()
     return EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<size_t>(3072));
 }
 
-EVP_PKEY* make_p256()
-{
-    return EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
-}
-
-// "ecdsa-sha2-nistp256", "nistp256" and the uncompressed point (RFC 5656 3.1).
-std::string p256_blob(EVP_PKEY* k)
-{
-    size_t n = 0;
-    std::string q;
-    if (EVP_PKEY_get_octet_string_param(k, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY, nullptr, 0, &n) != 1)
-        return {};
-    q.resize(n);
-    if (EVP_PKEY_get_octet_string_param(k, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY, reinterpret_cast<unsigned char*>(q.data()),
-                                        n, &n) != 1)
-        return {};
-    ssh::wire_writer w;
-    w.string("ecdsa-sha2-nistp256");
-    w.string("nistp256");
-    w.string(q);
-    return w.take();
-}
-
 std::string bn_bytes(const BIGNUM* bn)
 {
     std::string out(static_cast<size_t>(BN_num_bytes(bn)), '\0');
@@ -310,21 +287,19 @@ bool storage_run::sftp_start(std::string& err)
         return false;
     }
     std::string why;
+    // An ECDSA key an earlier version made (host_ecdsa) stays on disk unused: the NIST curves are not offered.
     EVP_PKEY* ed = ed25519::load_or_make(dir + "/host_ed25519", "the SSH host key", why);
-    EVP_PKEY* ec = ed ? key_file::load_or_make(dir + "/host_ecdsa", "the SSH ECDSA host key", make_p256, why) : nullptr;
-    EVP_PKEY* rsa = ec ? key_file::load_or_make(dir + "/host_rsa", "the SSH RSA host key", make_rsa, why) : nullptr;
-    if (!ed || !ec || !rsa)
+    EVP_PKEY* rsa = ed ? key_file::load_or_make(dir + "/host_rsa", "the SSH RSA host key", make_rsa, why) : nullptr;
+    if (!ed || !rsa)
     {
         EVP_PKEY_free(ed);
-        EVP_PKEY_free(ec);
         err = "storage: --sftp: " + why;
         return false;
     }
-    side->keys = {ed, ec, rsa};
+    side->keys = {ed, rsa};
     ssh::transport_config cfg;
     const std::string ed_blob = ssh::ed25519_blob(ed25519::public_raw(ed)), r_blob = rsa_blob(rsa);
     cfg.host_keys.push_back({"ssh-ed25519", ed, ed_blob});
-    cfg.host_keys.push_back({"ecdsa-sha2-nistp256", ec, p256_blob(ec)});
     cfg.host_keys.push_back({"rsa-sha2-512", rsa, r_blob});
     cfg.host_keys.push_back({"rsa-sha2-256", rsa, r_blob});
     side->ed_line = ssh::line_of(ed_blob);

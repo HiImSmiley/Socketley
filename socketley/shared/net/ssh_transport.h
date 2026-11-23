@@ -134,7 +134,6 @@ private:
     bool m_first_done{false};
     std::string m_k, m_h, m_session_id, m_host_blob;
     // SHA-384 for ecdh-sha2-nistp384, SHA-256 for the rest.
-    bool m_sha384{false};
     std::string digest(std::string_view data) const;
     std::deque<std::string> m_held;
     std::deque<std::pair<std::string, uint32_t>> m_upper;

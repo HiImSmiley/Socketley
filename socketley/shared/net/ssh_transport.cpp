@@ -3,11 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
-#include <openssl/core_names.h>
 #include <openssl/crypto.h>
-#include <openssl/ec.h>
 #include <openssl/evp.h>
-#include <openssl/param_build.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
@@ -22,10 +19,9 @@ namespace
 constexpr std::string_view kex_mlkem = "mlkem768x25519-sha256";
 constexpr std::string_view kex_x25519 = "curve25519-sha256";
 constexpr std::string_view kex_x25519_libssh = "curve25519-sha256@libssh.org";
-constexpr std::string_view kex_p256 = "ecdh-sha2-nistp256";
-constexpr std::string_view kex_p384 = "ecdh-sha2-nistp384";
-constexpr std::string_view kex_ours =
-    "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384";
+// The NIST curves (ecdh-sha2-nistp256/384, an ecdsa-sha2-nistp256 host key) are not offered (share_P76 8.3): every
+// client of today has curve25519, and ssh-audit fails them.
+constexpr std::string_view kex_ours = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
 constexpr std::string_view cert_suffix = "-cert-v01@openssh.com";
 constexpr std::string_view strict_c = "kex-strict-c-v00@openssh.com";
 constexpr std::string_view strict_s = "kex-strict-s-v00@openssh.com";
@@ -74,76 +70,6 @@ bool contains(const std::vector<std::string_view>& v, std::string_view s)
     return std::find(v.begin(), v.end(), s) != v.end();
 }
 
-std::string sha384(std::string_view a)
-{
-    unsigned char md[SHA384_DIGEST_LENGTH];
-    SHA384(reinterpret_cast<const unsigned char*>(a.data()), a.size(), md);
-    return std::string(reinterpret_cast<const char*>(md), sizeof md);
-}
-
-// ECDH on P-256 or P-384 (RFC 5656 4): the client's point taken, a key of the server's made, the shared x-coordinate.
-bool ecdh(std::string_view curve, std::string_view q_c, std::string& q_s, std::string& secret)
-{
-    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
-    EVP_PKEY* peer = nullptr;
-    EVP_PKEY_CTX* pc = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
-    OSSL_PARAM* params = nullptr;
-    if (bld && pc && OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, std::string(curve).c_str(), 0) == 1 &&
-        OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_PUB_KEY, q_c.data(), q_c.size()) == 1 &&
-        (params = OSSL_PARAM_BLD_to_param(bld)) && EVP_PKEY_fromdata_init(pc) == 1)
-        EVP_PKEY_fromdata(pc, &peer, EVP_PKEY_PUBLIC_KEY, params);
-    OSSL_PARAM_free(params);
-    OSSL_PARAM_BLD_free(bld);
-    EVP_PKEY_CTX_free(pc);
-    // A point off the curve is refused here, before it is used.
-    EVP_PKEY_CTX* check = peer ? EVP_PKEY_CTX_new_from_pkey(nullptr, peer, nullptr) : nullptr;
-    bool ok = check && EVP_PKEY_public_check(check) == 1;
-    EVP_PKEY_CTX_free(check);
-    EVP_PKEY* mine = ok ? EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", std::string(curve).c_str()) : nullptr;
-    EVP_PKEY_CTX* dc = mine ? EVP_PKEY_CTX_new_from_pkey(nullptr, mine, nullptr) : nullptr;
-    size_t n = 0;
-    ok = dc && EVP_PKEY_derive_init(dc) == 1 && EVP_PKEY_derive_set_peer(dc, peer) == 1 &&
-         EVP_PKEY_derive(dc, nullptr, &n) == 1;
-    if (ok)
-    {
-        secret.resize(n);
-        ok = EVP_PKEY_derive(dc, reinterpret_cast<unsigned char*>(secret.data()), &n) == 1;
-        secret.resize(n);
-    }
-    size_t qlen = 0;
-    if (ok && EVP_PKEY_get_octet_string_param(mine, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY, nullptr, 0, &qlen) == 1)
-    {
-        q_s.resize(qlen);
-        ok = EVP_PKEY_get_octet_string_param(mine, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY,
-                                             reinterpret_cast<unsigned char*>(q_s.data()), qlen, &qlen) == 1;
-    }
-    else
-        ok = false;
-    EVP_PKEY_CTX_free(dc);
-    EVP_PKEY_free(mine);
-    EVP_PKEY_free(peer);
-    return ok;
-}
-
-// An ECDSA signature's DER as SSH carries it: mpint r and mpint s inside a string (RFC 5656 3.1.2).
-std::string ecdsa_wire(std::string_view der)
-{
-    const auto* p = reinterpret_cast<const unsigned char*>(der.data());
-    ECDSA_SIG* sig = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size()));
-    if (!sig)
-        return {};
-    const BIGNUM *r = nullptr, *s = nullptr;
-    ECDSA_SIG_get0(sig, &r, &s);
-    std::string rb(static_cast<size_t>(BN_num_bytes(r)), '\0'), sb(static_cast<size_t>(BN_num_bytes(s)), '\0');
-    BN_bn2bin(r, reinterpret_cast<unsigned char*>(rb.data()));
-    BN_bn2bin(s, reinterpret_cast<unsigned char*>(sb.data()));
-    ECDSA_SIG_free(sig);
-    wire_writer w;
-    w.mpint(rb);
-    w.mpint(sb);
-    return w.take();
-}
-
 // ML-KEM-768 encapsulation to the client's public key: the ciphertext and the shared secret.
 bool mlkem_encapsulate(std::string_view pk, std::string& ct, std::string& ss)
 {
@@ -179,10 +105,7 @@ std::string sign_with(const host_key& k, std::string_view data)
     std::string algo = k.algo;
     if (algo.ends_with(cert_suffix))
         algo.resize(algo.size() - cert_suffix.size());
-    const EVP_MD* md = algo == "rsa-sha2-512"          ? EVP_sha512()
-                       : algo == "rsa-sha2-256"        ? EVP_sha256()
-                       : algo == "ecdsa-sha2-nistp256" ? EVP_sha256()
-                                                       : nullptr;
+    const EVP_MD* md = algo == "rsa-sha2-512" ? EVP_sha512() : algo == "rsa-sha2-256" ? EVP_sha256() : nullptr;
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     size_t len = 0;
     std::string sig;
@@ -196,11 +119,6 @@ std::string sign_with(const host_key& k, std::string_view data)
         sig.resize(len);
     }
     EVP_MD_CTX_free(ctx);
-    if (ok && algo == "ecdsa-sha2-nistp256")
-    {
-        sig = ecdsa_wire(sig);
-        ok = !sig.empty();
-    }
     if (!ok)
         return {};
     wire_writer w;
@@ -539,7 +457,6 @@ bool transport::on_kexinit(std::string_view payload)
         a.comp_in.empty() || a.comp_out.empty())
         return fail(disconnect_key_exchange_failed, "no algorithms in common");
     m_algos = std::move(a);
-    m_sha384 = m_algos.kex == kex_p384;
     // A client that sent its first exchange packet on a guess that did not hold has it dropped.
     m_skip_guess = guess && !(kex.front() == m_algos.kex && host.front() == m_algos.host);
     if (m_kex == kex_state::idle)
@@ -575,15 +492,6 @@ bool transport::on_ecdh_init(std::string_view payload)
         noise::wipe(ss_x.data(), ss_x.size());
         kw.string(k);
         OPENSSL_cleanse(k.data(), k.size());
-    }
-    else if (m_algos.kex == kex_p256 || m_algos.kex == kex_p384)
-    {
-        const bool p384 = m_algos.kex == kex_p384;
-        std::string secret;
-        if (q_c.size() != (p384 ? 97u : 65u) || q_c[0] != 0x04 || !ecdh(p384 ? "P-384" : "P-256", q_c, q_s, secret))
-            return fail(disconnect_key_exchange_failed, "bad ECDH public key");
-        kw.mpint(secret);
-        OPENSSL_cleanse(secret.data(), secret.size());
     }
     else
     {
@@ -678,7 +586,7 @@ bool transport::on_ecdh_init(std::string_view payload)
 
 std::string transport::digest(std::string_view data) const
 {
-    return m_sha384 ? sha384(data) : sha256(data);
+    return sha256(data);
 }
 
 bool transport::on_newkeys()
