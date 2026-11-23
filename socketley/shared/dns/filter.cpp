@@ -685,9 +685,10 @@ bool filter_view::attach(std::string_view bytes)
         return false;
     image_head h;
     std::memcpy(&h, bytes.data(), sizeof h);
+    // An extension rule is ten bytes at least: a count its bytes cannot hold is refused before anything is reserved.
     if (h.magic != magic_value || h.version != format_version || h.bits > 40 ||
         bytes.size() != sizeof h + (size_t(1) << h.bits) * sizeof(slot) + h.ext_bytes ||
-        h.rules > (uint64_t(1) << h.bits) + h.ext_count)
+        h.rules > (uint64_t(1) << h.bits) + h.ext_count || h.ext_count > h.ext_bytes / 10)
         return false;
     // The extension read whole before the view takes the image: a rule that does not read refuses all of it.
     auto ext = std::make_shared<std::vector<ext_rule>>();

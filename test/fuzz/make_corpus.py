@@ -2771,6 +2771,9 @@ def dnsfilter_seeds():
         "over_head": b"\x01\x00" + b"\xff" * 32,
         "over_mid": b"\x01\x80" + bytes(64) + _dns_name("ads.example"),
         "over_tail": b"\x01\xfe" + b"\x01" * 16,
+        # A header whose extension count its bytes cannot hold (found on the jetson: attach() reserved 13 GB).
+        "img_count_past_bytes": b"\x00\x00" + struct.pack("<IIQQQIII", 0x534b4c46, 2, 1, 2, 0, 1, 0xFFFFFFFF, 0)
+                                + bytes(20) + bytes(2 * 16),
     }
 
 
