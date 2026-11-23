@@ -69,7 +69,7 @@ function on_index(i, d)
   return d
 end
 LUA
-sleep 1.5
+"$BIN" reload-lua s >/dev/null 2>&1
 wait_task "$P" "$(api "$P" POST /indexes/docs/documents --data '[{"id":4,"title":"Neu","lang":"de"}]' | task_of)" >/dev/null
 same "a changed script is read again" "$(api "$P" GET /indexes/docs/documents/4 | jq_py 'print(d["title"])')" "neu!"
 same "and a removed function is no longer called" "$(api "$P" POST /indexes/docs/search --data '{"q":""}' | jq_py 'print(d.get("extra"), d["estimatedTotalHits"])')" "None 3"

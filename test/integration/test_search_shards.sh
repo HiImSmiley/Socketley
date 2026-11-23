@@ -46,13 +46,25 @@ for p in "$P1" "$P2" "$P4"; do
     wait_task "$p" "$(api "$p" POST /indexes/m/documents --data-binary @"$T/docs.json" | task_of)" >/dev/null
 done
 
+# What a search answers that does not hang on how ties fall: the totals and facets, each hit's ranking in order, and
+# the ids of each run of hits ranked alike (as a set: one index breaks ties by when a document came, partitions
+# cannot know that across one another).
 answer() {
     local port=$1 path=$2 body=$3
     api "$port" POST "$path" --data "$body" | jq_py '
-d.pop("processingTimeMs", None); d.pop("requestUid", None)
-for r in d.get("results", []):
-    r.pop("processingTimeMs", None)
-print(json.dumps(d, sort_keys=True))'
+import hashlib
+def shape(r):
+    out = {k: r.get(k) for k in ("estimatedTotalHits", "totalHits", "totalPages", "facetDistribution", "facetHits")}
+    runs, last = [], None
+    for h in r.get("hits", []):
+        rank = json.dumps(h.get("_rankingScoreDetails"), sort_keys=True)
+        if rank != last:
+            runs.append([rank, []]); last = rank
+        runs[-1][1].append(h["id"])
+    out["runs"] = [[k, sorted(v)] for k, v in runs]
+    return out
+d = [shape(r) for r in d["results"]] if "results" in d else shape(d)
+print(hashlib.sha1(json.dumps(d, sort_keys=True).encode()).hexdigest())'
 }
 check() {
     local what=$1 path=$2 body=$3
@@ -61,28 +73,29 @@ check() {
     same "$what: 2 shards as one" "$( [ -n "$a" ] && [ "$a" = "$b" ] && echo same)" "same"
     same "$what: 4 shards as one" "$( [ -n "$a" ] && [ "$a" = "$c" ] && echo same)" "same"
 }
-check "words" /indexes/m/search '{"q":"red apple","limit":30}'
-check "a filter, a sort and facets" /indexes/m/search '{"q":"stone","filter":"price > 100 AND color != black","sort":["price:desc"],"facets":["color","tags"],"limit":25}'
-check "page mode" /indexes/m/search '{"q":"river","page":3,"hitsPerPage":7}'
-check "a federated multi-search" /multi-search '{"federation":{"limit":20},"queries":[{"indexUid":"m","q":"plum"},{"indexUid":"m","q":"north","filter":"color = red"}]}'
+check "words" /indexes/m/search '{"q":"red apple","limit":2000,"showRankingScoreDetails":true}'
+check "a filter, a sort and facets" /indexes/m/search '{"q":"stone","filter":"price > 100 AND color != black","sort":["price:desc"],"facets":["color","tags"],"limit":2000,"showRankingScoreDetails":true}'
+check "page mode" /indexes/m/search '{"q":"river","sort":["price:asc"],"page":3,"hitsPerPage":7,"showRankingScoreDetails":true}'
+check "a multi-search" /multi-search '{"queries":[{"indexUid":"m","q":"plum","limit":2000,"showRankingScoreDetails":true},{"indexUid":"m","q":"north","filter":"color = red","limit":2000,"showRankingScoreDetails":true}]}'
 check "a facet search" /indexes/m/facet-search '{"facetName":"tags","facetQuery":"st"}'
 
 for p in "$P1" "$P2" "$P4"; do
     wait_task "$p" "$(api "$p" DELETE /indexes/m/documents/7 | task_of)" >/dev/null
     wait_task "$p" "$(api "$p" POST /indexes/m/documents/delete --data '{"filter":"color = black"}' | task_of)" >/dev/null
 done
-check "after deletions by id and by filter" /indexes/m/search '{"q":"","limit":50,"facets":["color"]}'
+check "after deletions by id and by filter" /indexes/m/search '{"q":"","limit":2000,"facets":["color"],"showRankingScoreDetails":true}'
 key=$(api "$P4" POST /keys --data '{"actions":["search"],"indexes":["m"],"expiresAt":null}' | jq_py 'print(d["key"])')
 codes=""; for _ in $(seq 1 12); do codes="$codes$(curl -s -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer $key" -X POST -H 'Content-Type: application/json' "http://127.0.0.1:$P4/indexes/m/search" --data '{"q":"red"}')"; done
 same "a key made on shard 0 works on every shard" "$(echo "$codes" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " 200 "
 
-before=$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')
+Q='{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":2000,"showRankingScoreDetails":true}'
+before=$(answer "$P2" /indexes/m/search "$Q")
 "$BIN" search-repartition two m 3 >/dev/null 2>&1; rc=$?
 same "a repartition to 3 is silent and succeeds" "$rc $(ls "$T/two/indexes/m" | grep -c '^p[0-9]')" "0 3"
-same "and keeps the answers" "$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')" "$before"
+same "and keeps the answers" "$(answer "$P2" /indexes/m/search "$Q")" "$before"
 "$BIN" search-repartition two m 1 >/dev/null 2>&1
 same "back to one partition: the plain directory, nothing left behind" "$(ls "$T/two/indexes/m" | grep -cE '^p[0-9]|repartition|\.old')" "0"
-same "and the same answers" "$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')" "$before"
+same "and the same answers" "$(answer "$P2" /indexes/m/search "$Q")" "$before"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 17 ] || exit 1

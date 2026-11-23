@@ -24,6 +24,9 @@ P=$((SL_PORT_BASE+1944)); M=$((SL_PORT_BASE+1945))
 trap daemon_stop EXIT
 
 echo "=== Integration: the search runtime's figures ==="
+# The daemon's /metrics port, read once at its start.
+mkdir -p "$HOME/.config/socketley"
+printf 'config = {\n    metrics_port = %s\n}\n' "$M" > "$HOME/.config/socketley/config.lua"
 daemon_start "$BIN"
 search_keys "$T/keys"
 "$BIN" create search find -p "$P" --keys "$T/keys" --dir "$T/s" -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -39,7 +42,6 @@ same "requests by operation" "$([ "$(stat_of find op_search)" -ge 3 ] && echo ye
 same "requests by API" "$([ "$(stat_of find api_meilisearch)" -ge 4 ] && echo yes)" "yes"
 same "an index that is not answered 404 and counted" "$([ "$(stat_of find code_404)" -ge 1 ] && echo yes)" "yes"
 same "task statuses" "$(stat_of find task_status_succeeded)" "1"
-"$BIN" create metrics m -p "$M" --every 1s -s >/dev/null 2>&1
 for _ in $(seq 1 60); do curl -s "http://127.0.0.1:$M/metrics" | grep -q 'socketley_search_documents' && break; sleep 0.5; done
 same "the documents reach /metrics with their labels" "$(curl -s "http://127.0.0.1:$M/metrics" | grep '^socketley_search_documents{' | grep -c 'name="find".*index="movies"\|index="movies".*name="find"')" "1"
 

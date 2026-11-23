@@ -3241,6 +3241,39 @@ std::vector<merge_value> merge_values(const hit& h, double weight)
     return out;
 }
 
+// Two hits of partitions of one index by their rules in order: a rule's rank as a share of its most, a sort's value
+// in its direction (numbers after strings after none, as one index sorts); 1 where `a` goes first.
+int compare_parts(const hit& a, const hit& b)
+{
+    using kind = hit::part::kind;
+    const size_t n = std::min(a.parts.size(), b.parts.size());
+    for (size_t i = 0; i < n; ++i)
+    {
+        const hit::part& x = a.parts[i];
+        const hit::part& y = b.parts[i];
+        if (x.k == kind::rank && y.k == kind::rank)
+        {
+            const double l = static_cast<double>(x.rank) * static_cast<double>(y.max_rank);
+            const double rr = static_cast<double>(y.rank) * static_cast<double>(x.max_rank);
+            if (l != rr)
+                return l > rr ? 1 : -1;
+            continue;
+        }
+        if (x.k == kind::rank || y.k == kind::rank)
+            break;
+        const auto rank_of = [](const hit::part& p) { return p.k == kind::sort_missing ? 0 : p.k == kind::sort_string ? 1 : 2; };
+        if (rank_of(x) != rank_of(y))
+            return rank_of(x) > rank_of(y) ? 1 : -1;
+        if (x.k == kind::sort_string && x.text != y.text)
+            return (x.ascending ? x.text < y.text : x.text > y.text) ? 1 : -1;
+        if (x.k != kind::sort_string && x.k != kind::sort_missing && x.number != y.number)
+            return (x.ascending ? x.number < y.number : x.number > y.number) ? 1 : -1;
+    }
+    if (a.score != b.score)
+        return a.score > b.score ? 1 : -1;
+    return 0;
+}
+
 int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,
                          double bscore)
 {
@@ -3332,7 +3365,9 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
         // A semantic or hybrid search's hits are ordered by their mixed score, which every partition counts alike.
         if (by_score && a.h.score != b.h.score)
             return a.h.score > b.h.score;
-        const int c = compare_merge_values(a.values, a.h.score, b.values, b.h.score);
+        // Partitions of one index are ordered rule by rule as one index orders them, a sort among the rules
+        // included, which the merge of a federated search passes over.
+        const int c = compare_parts(a.h, b.h);
         if (c != 0)
             return c > 0;
         return a.order != b.order ? a.order < b.order : a.part < b.part;
