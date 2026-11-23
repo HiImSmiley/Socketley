@@ -1,0 +1,9 @@
+# meilisearch-php: the tests the runtime fails, each with its reason; OPEN marks a gap still to close.
+Tests.Endpoints.DynamicSearchRulesTest::testCanCreateOrUpdateDynamicSearchRule   # dynamic search rules: no /dynamic-search-rules routes are built; Meilisearch 1.56.2 refuses these too (the SDK sends actions as an array, 1.56 takes an object)
+Tests.Endpoints.DynamicSearchRulesTest::testCanDeleteAllDynamicSearchRules   # dynamic search rules: no /dynamic-search-rules routes are built; Meilisearch 1.56.2 refuses these too (the SDK sends actions as an array, 1.56 takes an object)
+Tests.Endpoints.DynamicSearchRulesTest::testCanDeleteDynamicSearchRule   # dynamic search rules: no /dynamic-search-rules routes are built; Meilisearch 1.56.2 refuses these too (the SDK sends actions as an array, 1.56 takes an object)
+Tests.Endpoints.DynamicSearchRulesTest::testCanFetchDynamicSearchRule   # dynamic search rules: no /dynamic-search-rules routes are built; Meilisearch 1.56.2 refuses these too (the SDK sends actions as an array, 1.56 takes an object)
+Tests.Endpoints.DynamicSearchRulesTest::testCanListDynamicSearchRules   # dynamic search rules: no /dynamic-search-rules routes are built; Meilisearch 1.56.2 refuses these too (the SDK sends actions as an array, 1.56 takes an object)
+Tests.Endpoints.NetworksTest::testUpdateNetworks   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
+Tests.Settings.EmbeddersTest::testCompositeEmbedder   # composite embedders (experimental compositeEmbedders): not built
+Tests.Settings.EmbeddersTest::testHuggingFacePooling   # huggingFace runs a model inside the server: socketley runs none in its own process, on purpose (serve it with TEI or Ollama as rest or ollama)
