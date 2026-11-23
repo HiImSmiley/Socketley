@@ -99,6 +99,9 @@ void stream_run::pump_bucket_sources(int64_t now_ms)
             std::string saved;
             if (socketley::read_file(m_state_dir + "/meta/bucket-" + name, saved))
                 bs.after = saved;
+            // Where the node that followed it before stood, when that is further on.
+            if (const std::string shared = shared_cursor(name); shared.starts_with("bucket:") && shared.substr(7) > bs.after)
+                bs.after = shared.substr(7);
             it = m_bucket_sources.emplace(name, std::move(bs)).first;
         }
     }
@@ -141,7 +144,7 @@ void stream_run::pump_bucket_sources(int64_t now_ms)
                 if (o.key > jt->second.after && !o.key.ends_with("/"))
                 {
                     if (o.size > socketley::storage_rpc::max_value)
-                        jt->second.state = "following; " + o.key + " is past 1 MiB and is passed over";
+                        jt->second.skipped = o.key;
                     else
                         keys.push_back(o.key);
                 }
@@ -255,6 +258,7 @@ void stream_run::bucket_object(const std::string& topic, std::vector<std::string
             ++kt->second.objects;
             kt->second.records += n;
             socketley::replace_file(m_state_dir + "/meta/bucket-" + topic, key, socketley::durability::data, nullptr);
+            share_cursor(topic, "bucket:" + key);
             bucket_object(topic, std::move(keys));
         };
         publish_chunks(topic, std::make_shared<std::vector<batch_record>>(std::move(records)), 0, std::move(next));

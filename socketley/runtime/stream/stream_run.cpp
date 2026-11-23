@@ -3956,7 +3956,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (auto b = m_bucket_sources.find(name); b != m_bucket_sources.end())
                 out += "  source state: " + b->second.state + ", " + std::to_string(b->second.objects) + " objects, " +
                        std::to_string(b->second.records) + " records" +
-                       (b->second.after.empty() ? std::string() : ", after " + b->second.after) + "\n";
+                       (b->second.after.empty() ? std::string() : ", after " + b->second.after) +
+                       (b->second.skipped.empty() ? std::string() : ", passed over " + b->second.skipped + " (past 1 MiB)") +
+                       "\n";
             for (size_t i = 0; i < t->owners.size(); ++i)
                 out += "  partition " + std::to_string(i) + " leader " + std::to_string(t->owners[i]) + "\n";
             return answer(out);

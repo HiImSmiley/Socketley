@@ -113,11 +113,17 @@ check("o2: its snapshot, its delete and the tombstone after it", ops.get('{"id":
 check("o3: its creation", ops.get('{"id":"o3"}') == ["c"], ops)
 check("nothing of another collection", all(json.loads(k)["id"].startswith("o") for k in by_key), list(by_key))
 o1 = by_key.get('{"id":"o1"}', [None, None])[1] or {}
-check("an envelope as Debezium's: after the document, before null, source naming the db and collection",
-      o1.get("after", {}).get("total") == 11 and o1.get("before") is None and o1.get("source", {}).get("connector") == "socketley-db"
+check("an envelope as Debezium's: after the document, before the version it replaced, source naming the db and collection",
+      o1.get("after", {}).get("total") == 11 and (o1.get("before") or {}).get("total") == 10 and o1.get("source", {}).get("connector") == "socketley-db"
       and o1["source"].get("collection") == "orders" and o1["source"].get("snapshot") == "false" and isinstance(o1.get("ts_ms"), int), o1)
 snap = by_key.get('{"id":"o1"}', [{}])[0] or {}
 check("a snapshot's envelope says so", snap.get("source", {}).get("snapshot") == "true", snap)
+check("and has no before", snap.get("before") is None, snap)
+gone = (by_key.get('{"id":"o2"}', [None, None]) + [None])[1] or {}
+check("a delete's envelope: before the document it removed, after null",
+      (gone.get("before") or {}).get("total") == 20 and gone.get("after") is None, gone)
+made = (by_key.get('{"id":"o3"}', [None]) or [None])[0] or {}
+check("a first version has no before", made.get("before") is None, made)
 PY
 )
 

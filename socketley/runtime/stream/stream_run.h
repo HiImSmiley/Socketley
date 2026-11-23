@@ -508,9 +508,16 @@ private:
         int64_t next_ms{0};
         uint64_t objects{0}, records{0};
         std::string state{"starting"};
+        // The last object passed over for being past what one get carries.
+        std::string skipped;
     };
     std::map<std::string, bucket_source> m_bucket_sources;
     void pump_bucket_sources(int64_t now_ms);
+    // In a cluster, where a source stands kept in the controller's metadata too (`cursor.<topic>` among the broker
+    // settings, at most every five seconds), so the node that leads the topic next goes on from there.
+    std::map<std::string, int64_t> m_cursor_shared_ms;
+    void share_cursor(const std::string& topic, const std::string& value);
+    std::string shared_cursor(const std::string& topic) const;
     void bucket_object(const std::string& topic, std::vector<std::string> keys);
     void publish_chunks(const std::string& topic, std::shared_ptr<std::vector<batch_record>> records, size_t at,
                         std::function<void(bool, std::string_view)> done);

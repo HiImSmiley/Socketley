@@ -719,6 +719,17 @@ void stream_run::pump_cdc(int64_t now_ms)
                 std::from_chars(saved.data(), saved.data() + saved.size(), ct.written);
                 since = ct.written;
             }
+            // Where the node that followed it before stood, when that is further on.
+            if (const std::string shared = shared_cursor(name); shared.starts_with("cdc:"))
+            {
+                uint64_t at = 0;
+                if (std::from_chars(shared.data() + 4, shared.data() + shared.size(), at).ec == std::errc() &&
+                    (!since || at > *since))
+                {
+                    ct.written = at;
+                    since = at;
+                }
+            }
             if (runtime.empty())
                 ct.follower = std::make_unique<db_follower>(url, coll, key, since);
             else
@@ -757,7 +768,8 @@ void stream_run::ask_cdc(const std::string& topic, cdc_topic& t)
     }
     else
         q += ",\"since\":\"" + t.reader->since_query() + "\"";
-    q += ",\"limit\":500}}";
+    // Each change with the version it replaced, for Debezium's `before`.
+    q += ",\"before\":true,\"limit\":500}}";
     auto* mgr = m_owner.get_runtime_manager();
     const uint64_t cookie = m_next_cookie++;
     if (!mgr || !mgr->requests().post(this, cookie, t.runtime, std::move(q), request_class::background))
@@ -884,6 +896,29 @@ void stream_run::save_cdc(const std::string& topic, cdc_topic& t)
     if (socketley::replace_file(m_state_dir + "/meta/cdc-" + topic, std::to_string(t.written) + "\n",
                                 socketley::durability::data, &why))
         t.dirty = false;
+    share_cursor(topic, "cdc:" + std::to_string(t.written));
+}
+
+void stream_run::share_cursor(const std::string& topic, const std::string& value)
+{
+    if (!m_clustered || !m_cluster)
+        return;
+    const std::string key = "cursor." + topic;
+    if (const auto it = m_topics.broker().find(key); it != m_topics.broker().end() && it->second == value)
+        return;
+    const int64_t now = wall::now_ms_coarse();
+    int64_t& last = m_cursor_shared_ms[topic];
+    if (now - last < 5000)
+        return;
+    last = now;
+    m_topics.set_broker(key, value);
+    topics_saved();
+}
+
+std::string stream_run::shared_cursor(const std::string& topic) const
+{
+    const auto it = m_topics.broker().find("cursor." + topic);
+    return it == m_topics.broker().end() ? std::string() : it->second;
 }
 
 }   // namespace socketley::stream

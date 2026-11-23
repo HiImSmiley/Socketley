@@ -1985,6 +1985,11 @@ void db_run::cdc_call(uint64_t ticket, const jvalue& q)
     const jvalue* since_v = string_member(q, "since");
     const jvalue* after = string_member(q, "after");
     const int64_t want = json::int_of(q, "limit", 500);
+    // A follower that asks for what each change replaced has the db keep it from now on, as a feed's ?before=1 does.
+    const jvalue* before_v = json::member(q, "before");
+    const bool with_before = before_v && before_v->k == jvalue::kind::boolean && before_v->b;
+    if (with_before)
+        m_store.keep_before = true;
     const size_t limit = static_cast<size_t>(std::clamp<int64_t>(want, 1, 5000));
     uint64_t since = 0;
     const bool has_since = since_v && std::from_chars(since_v->s.data(), since_v->s.data() + since_v->s.size(), since).ec == std::errc();
@@ -1998,7 +2003,8 @@ void db_run::cdc_call(uint64_t ticket, const jvalue& q)
         events += data;
         events += '}';
     };
-    const auto change = [&](std::string_view id, std::string_view owner, uint64_t v, bool del, std::string_view body) {
+    const auto change = [&](std::string_view id, std::string_view owner, uint64_t v, bool del, std::string_view body,
+                            std::string_view before = {}) {
         std::string d = "{\"collection\":";
         json::quote_into(d, coll);
         d += ",\"id\":";
@@ -2007,6 +2013,11 @@ void db_run::cdc_call(uint64_t ticket, const jvalue& q)
         {
             d += ",\"owner\":";
             json::quote_into(d, owner);
+        }
+        if (with_before && !before.empty())
+        {
+            d += ",\"before\":";
+            d += before;
         }
         if (del)
             d += ",\"deleted\":true}";
@@ -2032,7 +2043,7 @@ void db_run::cdc_call(uint64_t ticket, const jvalue& q)
             last = it->seq;
             if (it->coll == coll)
             {
-                add(it->seq, it->del ? "delete" : "put", change(it->id, it->owner, it->v, it->del, it->json));
+                add(it->seq, it->del ? "delete" : "put", change(it->id, it->owner, it->v, it->del, it->json, it->before));
                 ++n;
             }
         }

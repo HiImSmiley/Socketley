@@ -599,8 +599,14 @@ void stream_cluster::reconcile()
     const auto in = [](const std::vector<raft::node_id>& v, raft::node_id id) {
         return std::find(v.begin(), v.end(), id) != v.end();
     };
+    // Caught up: its link up and its log within 64 entries of the leader's, having taken at least one, so a node
+    // whose process is not running is never made a voter on a young log.
     const auto caught_up = [&](raft::node_id id) {
-        return id == core.id() || core.match_index(id) + 64 >= core.last_index();
+        if (id == core.id())
+            return true;
+        const auto it = m_out.find(static_cast<uint32_t>(id - 1));
+        const bool up = it != m_out.end() && it->second && it->second->state == link::phase::ready;
+        return up && core.match_index(id) > 0 && core.match_index(id) + 64 >= core.last_index();
     };
     const auto said = [&](const std::string& what, raft::proposal p) {
         if (p.status == raft::propose_status::ok)
