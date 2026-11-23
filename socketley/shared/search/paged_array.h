@@ -4,6 +4,7 @@
 // place and CRC32C stay in memory, the page itself is read through the block cache when a reader asks for a range of
 // it.  A range within one page is read in place, a wider one copied; either way the view keeps what it points at.
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -100,6 +101,7 @@ public:
         m_file.reset();
         m_at.clear();
         m_crc.clear();
+        m_first.reset();
     }
 
     // The pages of `values` appended to `out`, and their places (from `out`'s start) and CRCs to `index`.
@@ -120,6 +122,10 @@ private:
     size_t m_count{0};
     std::vector<uint64_t> m_at;   // per page its first byte from m_base, and one past the last page at the end
     std::vector<uint32_t> m_crc;
+    // Per page its first value once a reader has seen the page, with bit 32 set; 0 while not seen.  A binary search
+    // over the pages reads these and fetches the one page it ends in, not one at every step.  Shared by copies.
+    std::shared_ptr<std::atomic<uint64_t>[]> m_first;
+    uint64_t first_of(size_t p) const;
 };
 
 }   // namespace socketley::search

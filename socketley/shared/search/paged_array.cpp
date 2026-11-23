@@ -137,6 +137,7 @@ bool u32_array::page_from(std::shared_ptr<const seg_file> file, uint32_t part, u
     m_part = part;
     m_base = base;
     m_count = count;
+    m_first = std::shared_ptr<std::atomic<uint64_t>[]>(new std::atomic<uint64_t>[m_at.size()]());
     std::vector<uint32_t>().swap(mem);
     return true;
 }
@@ -213,6 +214,8 @@ std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
     if (auto held = cache_get(key))
     {
         near = {m_file->id, m_part, static_cast<uint32_t>(p), std::static_pointer_cast<const std::vector<uint32_t>>(held)};
+        if (m_first && !near.values->empty())
+            m_first[p].store((uint64_t{1} << 32) | near.values->front(), std::memory_order_relaxed);
         return near.values;
     }
     if (p + 1 >= m_at.size())
@@ -225,7 +228,11 @@ std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
         return nullptr;
     auto read = read_page(*m_file, key, at, len, crc, n);
     if (read)
+    {
         near = {m_file->id, m_part, static_cast<uint32_t>(p), read};
+        if (m_first && !read->empty())
+            m_first[p].store((uint64_t{1} << 32) | read->front(), std::memory_order_relaxed);
+    }
     return read;
 }
 
@@ -284,15 +291,16 @@ size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
     }
     if (a >= b || b > m_count)
         return b;
-    // The last page whose first value is below `v` holds the answer, or ends where it begins.
+    // The last page whose first value is below `v` holds the answer, or ends where it begins.  A page's first value
+    // seen before is read from m_first; only a page never seen is fetched for it.
     size_t lo = a / page_values, hi = (b - 1) / page_values;
     while (lo < hi)
     {
         const size_t mid = lo + (hi - lo + 1) / 2;
-        const auto* pg = page_lent(mid);
-        if (!pg || pg->empty())
+        const uint64_t f = first_of(mid);
+        if (!(f >> 32))
             return b;
-        if ((*pg)[0] < v)
+        if (static_cast<uint32_t>(f) < v)
             lo = mid;
         else
             hi = mid - 1;
@@ -305,6 +313,17 @@ size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
     const auto it = std::lower_bound(pg->begin() + static_cast<std::ptrdiff_t>(from),
                                      pg->begin() + static_cast<std::ptrdiff_t>(to), v);
     return base + static_cast<size_t>(it - pg->begin());
+}
+
+uint64_t u32_array::first_of(size_t p) const
+{
+    if (m_first)
+        if (const uint64_t f = m_first[p].load(std::memory_order_relaxed); f >> 32)
+            return f;
+    const auto* pg = page_lent(p);
+    if (!pg || pg->empty())
+        return 0;
+    return (uint64_t{1} << 32) | (*pg)[0];
 }
 
 uint32_t u32_array::at(size_t i) const
