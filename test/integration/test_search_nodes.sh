@@ -75,15 +75,18 @@ for round in $(seq 1 6); do
 done
 want=$(printf '%s\n' "${acked[@]}" | sort -n | tr '\n' ',')
 ids_of() { api "$1" GET '/indexes/books/documents?limit=1000&fields=id' | jq_py 'print(",".join(str(i) for i in sorted(r["id"] for r in d["results"])) + ",")'; }
+missing_of() { python3 -c "w=set('$want'.split(','))-{''}; g=set('$1'.split(','))-{''}; print(','.join(sorted(w-g, key=int)))"; }
 declare -A GOT
 for n in a b c; do
-    for _ in $(seq 1 100); do
+    # Waited for until it misses nothing acknowledged and holds what the leader of now holds: the first leader may be
+    # this node itself, just restarted and still catching up.
+    for _ in $(seq 1 150); do
         GOT[$n]=$(ids_of "${PORT[$n]}")
-        [ "${GOT[$n]}" = "$(ids_of "${PORT[$L]}")" ] && [ -n "${GOT[$n]}" ] && break
+        Lc=$(leader)
+        [ -z "$(missing_of "${GOT[$n]}")" ] && [ "$Lc" != none ] && [ "${GOT[$n]}" = "$(ids_of "${PORT[$Lc]}")" ] && break
         sleep 0.2
     done
-    missing=$(python3 -c "w=set('$want'.split(','))-{''}; g=set('${GOT[$n]}'.split(','))-{''}; print(','.join(sorted(w-g, key=int)))")
-    same "node $n holds every acknowledged write" "$missing" ""
+    same "node $n holds every acknowledged write" "$(missing_of "${GOT[$n]}")" ""
 done
 same "and the three nodes hold the same documents" "$([ "${GOT[a]}" = "${GOT[b]}" ] && [ "${GOT[b]}" = "${GOT[c]}" ] && echo same)" "same"
 same "the writes acknowledged in the loop" "$([ ${#acked[@]} -gt 10 ] && echo more-than-six)" "more-than-six"
