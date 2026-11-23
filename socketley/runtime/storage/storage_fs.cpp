@@ -12,6 +12,7 @@
 #include <charconv>
 #include <ctime>
 #include <cstring>
+#include <array>
 #include <map>
 #include <utility>
 
@@ -872,6 +873,9 @@ public:
             return;
         }
         // A part cut short loses what was hashed of it, and one past the end goes.
+        ++m_write_seq;
+        if (m_tail && n < m_tail->start + m_tail->len)
+            m_tail.reset();
         for (auto it = m_parts.begin(); it != m_parts.end();)
         {
             const uint64_t start = it->first * drive_part_bytes;
@@ -1193,6 +1197,20 @@ private:
     };
     // A part of a file written through this staging: its writes in flight, a count every write to it and a truncate
     // through it move on, and the digests of the count they were taken at.
+    // The digests of the first `len` bytes (whole MD5 blocks) of the part at `start`, as the file has them: what a
+    // commit hashed of a short last part, kept while no write reaches them, so a file that grows by writes in order,
+    // each one committed (NFS's stable writes), has its last part read on from there rather than again whole.
+    struct tail_prefix
+    {
+        uint64_t part_size{0};
+        uint64_t start{0};
+        crypto::md5_state md5{};
+        uint64_t crc{0};
+        uint64_t len{0};
+    };
+    std::shared_ptr<const tail_prefix> m_tail;
+    // Moved on by every change of the bytes, so a prefix hashed while one came is not kept.
+    uint64_t m_write_seq{0};
     struct part_track
     {
         uint32_t writes{0};
@@ -1514,6 +1532,85 @@ private:
         return true;
     }
 
+    // A part's digests from those of its first bytes (whole MD5 blocks) on: the bytes `ps` hold past pre.len hashed
+    // after them, and `next` the same for the whole MD5 blocks of the part now, for the commit after.
+    static bool hash_pieces_on(const std::vector<piece>& ps, const tail_prefix& pre, part_digest& d, tail_prefix& next)
+    {
+        uint64_t total = 0;
+        for (const piece& p : ps)
+            total += p.len;
+        crypto::md5_state md5 = pre.md5;
+        uint64_t crc = pre.crc, pos = pre.len, skip = pre.len;
+        const uint64_t keep = total / crypto::md5_block * crypto::md5_block;
+        uint64_t crc_kept = keep == pos ? crc : 0;
+        std::array<uint8_t, crypto::md5_block> blk{};
+        size_t blen = 0;
+        std::string buf;
+        for (const piece& p : ps)
+        {
+            uint64_t left = p.len, from = p.from;
+            if (skip >= left)
+            {
+                skip -= left;
+                continue;
+            }
+            left -= skip;
+            from += skip;
+            skip = 0;
+            while (left > 0)
+            {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(left, chunk));
+                if (p.fd < 0)
+                    buf.assign(n, '\0');
+                else
+                {
+                    buf.resize(n);
+                    if (::pread(p.fd, buf.data(), n, static_cast<off_t>(from)) != static_cast<ssize_t>(n))
+                        return false;
+                }
+                const auto* u = reinterpret_cast<const uint8_t*>(buf.data());
+                // The CRC as it is at the end of the whole blocks, kept for the next commit.
+                if (pos < keep && pos + n >= keep)
+                {
+                    const size_t cut = static_cast<size_t>(keep - pos);
+                    crc_kept = crc::crc64nvme(buf.data(), cut, crc);
+                    crc = crc::crc64nvme(buf.data() + cut, n - cut, crc_kept);
+                }
+                else
+                    crc = crc::crc64nvme(buf.data(), n, crc);
+                size_t i = 0;
+                if (blen)
+                {
+                    const size_t take = std::min(n, crypto::md5_block - blen);
+                    std::memcpy(blk.data() + blen, u, take);
+                    blen += take;
+                    i = take;
+                    if (blen == crypto::md5_block)
+                    {
+                        crypto::md5_blocks(md5, blk.data(), 1);
+                        blen = 0;
+                    }
+                }
+                const size_t whole = (n - i) / crypto::md5_block;
+                crypto::md5_blocks(md5, u + i, whole);
+                i += whole * crypto::md5_block;
+                std::memcpy(blk.data() + blen, u + i, n - i);
+                blen += n - i;
+                pos += n;
+                left -= n;
+                from += n;
+            }
+        }
+        if (pos != total)
+            return false;
+        next.md5 = md5;
+        next.crc = crc_kept;
+        next.len = keep;
+        d.md5 = crypto::md5_finish(md5, blk.data(), blen);
+        d.crc = crc;
+        return true;
+    }
+
     using digest_done = std::function<void(fs::fs_err, std::shared_ptr<std::vector<part_digest>>, uint64_t)>;
 
     // The digests of every part of the bytes as they are: those fed in order when every write came in order, else
@@ -1553,6 +1650,15 @@ private:
         const std::string rel = part_digests_rel_path(m_key);
         const object_meta under = m_under_meta;
         const uint64_t usize = m_under_size, size = m_size;
+        // The part whose first bytes the last commit hashed is read on from there; the last part, when short, keeps
+        // its own for the next commit.
+        const uint32_t last = n ? n - 1 : 0;
+        const bool tail_ok = m_tail && m_tail->part_size == part && m_tail->start % part == 0 &&
+                             m_tail->start / part < n &&
+                             m_tail->len <= std::min(size, m_tail->start + part) - m_tail->start;
+        const uint32_t resume = tail_ok ? static_cast<uint32_t>(m_tail->start / part) : UINT32_MAX;
+        auto pre = tail_ok ? std::make_shared<const tail_prefix>(*m_tail) : nullptr;
+        const uint64_t seq = m_write_seq;
         const bool base = m_under >= 0;
         auto loaded = std::make_shared<bool>(false);
         auto good = std::make_shared<bool>(true);
@@ -1585,6 +1691,24 @@ private:
                     (*out)[i] = {st->md5, st->crc};
                 else if (kept)
                     (*out)[i] = (*prior)[i];
+                else if (i == resume || (i == last && b - a < part))
+                {
+                    auto from = i == resume ? pre : std::make_shared<const tail_prefix>(tail_prefix{part, a, {}, 0, 0});
+                    auto next = std::make_shared<tail_prefix>(*from);
+                    const bool keep = i == last && b - a < part;
+                    ++*left;
+                    m_run.m_hash.submit(m_lane + i, [pieces, out, good, i, from, next]()
+                    {
+                        if (!hash_pieces_on((*pieces)[i], *from, (*out)[i], *next))
+                            *good = false;
+                    }, [this, self, one_done, next, seq, good, keep]()
+                    {
+                        // Kept while no byte was written since the pieces were taken.
+                        if (keep && *m_alive && *good && m_write_seq == seq)
+                            m_tail = next;
+                        one_done();
+                    });
+                }
                 else
                 {
                     ++*left;
@@ -2168,6 +2292,9 @@ private:
     {
         if (a >= b)
             return;
+        ++m_write_seq;
+        if (m_tail && a < m_tail->start + m_tail->len && b > m_tail->start)
+            m_tail.reset();
         auto it = m_written.upper_bound(a);
         if (it != m_written.begin() && std::prev(it)->second >= a)
         {
