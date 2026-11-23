@@ -64,6 +64,10 @@ public:
     // Spinning on, with the credit a batch would have earned and for STREAM_SPIN_NS at least, for an owner that knows
     // its traffic is a stream.
     void spin_for_stream() { m_spin = true; m_stream_spin = true; m_busy_credit = BUSY_CREDIT; }
+    // A quiet turn spins only while spinning pays: a spin that found work, or a sleep shorter than a spin lasts, counts
+    // for it, and a spin that found nothing or a longer sleep against. Off unless a runtime asks (the resolver: a
+    // question every 40 us spun 32 ring entries for nothing between them, a fifth of its CPU).
+    void set_spin_adaptive(bool on) { m_spin_adaptive = on; }
 
     bool init();
 
@@ -477,6 +481,11 @@ private:
     // write, and one that was woken for every write writes slower than 32 entries last.
     static constexpr uint64_t STREAM_SPIN_NS = 50000;
     bool     m_stream_spin{false};
+    bool     m_spin_adaptive{false};
+    // Spins and sleeps that would have been caught by one, less those that were not (set_spin_adaptive).
+    int      m_spin_score{1};
+    // How long a spin that found nothing lasted, its moving mean: the sleep a spin would have caught.
+    uint64_t m_spin_ns{15000};
     // The credit after a turn that found nothing: a batch refills it and a
     // quiet turn spends one, written once so a turn can read what the
     // settlement will say before it makes the entry the answer depends on.

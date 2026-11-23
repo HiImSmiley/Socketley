@@ -1,4 +1,5 @@
 #include "event_loop.h"
+#include <algorithm>
 #include <atomic>
 #include "../util/logging.h"
 #include "eventfd_wake.h"
@@ -1522,9 +1523,12 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         // spends answers for the phase instead of the instant.
         m_busy_credit = m_spin ? credit_after_turn(m_last_batch, m_busy_credit) : 0;
 
-        const uint64_t stream_until = m_stream_spin && m_busy_credit
+        const bool spin = m_busy_credit && (!m_spin_adaptive || m_spin_score > 0);
+        const uint64_t stream_until = m_stream_spin && spin
                                           ? socketley::turn_clock::read_ns() + STREAM_SPIN_NS : 0;
-        for (uint32_t s = m_busy_credit ? SPIN_BUDGET - spun : 0;
+        const uint64_t spin_from = m_spin_adaptive && spin ? socketley::turn_clock::read_ns() : 0;
+        bool found = false;
+        for (uint32_t s = spin ? SPIN_BUDGET - spun : 0;
              s > 0 || (stream_until && socketley::turn_clock::read_ns() < stream_until); s -= (s > 0))
         {
             // Entering the ring is what runs the task work that posts
@@ -1537,9 +1541,17 @@ uint32_t event_loop::poll_completions(int timeout_ms)
                 // A spin that found work is the phase still being busy, even
                 // when every turn of it drains one completion.
                 m_busy_credit = BUSY_CREDIT;
+                found = true;
                 break;
             }
             cqe = nullptr;
+        }
+        if (spin_from)
+        {
+            if (!found)
+                m_spin_ns += (static_cast<int64_t>(socketley::turn_clock::read_ns() - spin_from) -
+                              static_cast<int64_t>(m_spin_ns)) / 8;
+            m_spin_score = std::clamp(m_spin_score + (found ? 1 : -1), -8, 8);
         }
 
         if (!cqe)
@@ -1547,8 +1559,13 @@ uint32_t event_loop::poll_completions(int timeout_ms)
             struct __kernel_timespec ts{
                 timeout_ms / 1000,
                 static_cast<long long>(timeout_ms % 1000) * 1000000LL };
+            const uint64_t slept_from = m_spin_adaptive && !spin_from ? socketley::turn_clock::read_ns() : 0;
             if (enter_wait_timeout(&cqe, &ts) < 0 || !cqe)
             { m_last_batch = 0; return 0; }
+            // A sleep a spin would have caught counts for spinning, a longer one against.
+            if (slept_from)
+                m_spin_score = std::clamp(
+                    m_spin_score + (socketley::turn_clock::read_ns() - slept_from < m_spin_ns ? 1 : -1), -8, 8);
         }
     }
 
