@@ -34,7 +34,7 @@ T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1805))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create stream ev -p "$P" --anonymous --dir "$T/d" -s >/dev/null 2>&1 || bad "a stream is made" ""
+"$BIN" create stream ev -p "$P" --shards 1 --anonymous --dir "$T/d" -s >/dev/null 2>&1 || bad "a stream of one shard is made" ""
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create t --partitions 1 >/dev/null 2>&1 || bad "a topic is made" ""
 
@@ -110,7 +110,17 @@ e, keys, fin = api_versions()
 check("Produce 12, EndTxn 5 and TxnOffsetCommit 5 are served", keys.get(0, 0) >= 12 and keys.get(26, 0) >= 5 and keys.get(28, 0) >= 5, keys)
 check("transaction.version is finalized at 2", fin.get("transaction.version") == 2, fin)
 
-# A coordinator to ask: __transaction_state is made at the first InitProducerId; it may take a moment.
+# The transaction's coordinator, as a client finds it first (FindCoordinator, key type 1): asking makes
+# __transaction_state, which may take a moment; one shard, so it is this connection's.
+def find_txn_coordinator():
+    w = k.W(False)
+    w.string(TID).i8(1)
+    r = c.call(10, 1, w.b)
+    r.i32()
+    return r.i16()
+deadline = time.time() + 20
+while find_txn_coordinator() != 0 and time.time() < deadline:
+    time.sleep(0.3)
 deadline = time.time() + 20
 while True:
     err, pid, epoch = init_pid()

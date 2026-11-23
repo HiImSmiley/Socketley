@@ -31,9 +31,9 @@ PA=$((SL_PORT_BASE + 1806))
 PB=$((SL_PORT_BASE + 1807))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create stream hq -p "$PA" --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB" -s >/dev/null 2>&1 \
+"$BIN" create stream hq -p "$PA" --shards 1 --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB" -s >/dev/null 2>&1 \
     || bad "the head office's stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create stream branch -p "$PB" --anonymous --dir "$T/b" --replicate "hq=127.0.0.1:$PA" -s >/dev/null 2>&1 \
+"$BIN" create stream branch -p "$PB" --shards 1 --anonymous --dir "$T/b" --replicate "hq=127.0.0.1:$PA" -s >/dev/null 2>&1 \
     || bad "the branch's stream is made" ""
 for q in "$PA" "$PB"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 "$BIN" hq topic create orders --partitions 2 >/dev/null 2>&1 || bad "hq makes orders" ""
