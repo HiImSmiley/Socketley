@@ -7,7 +7,8 @@
 // conversation written so.
 //
 // Properties checked, beyond "did it crash":
-//   * every record that is an RPC CALL is answered once, by a REPLY of its xid, and nothing else is answered;
+//   * every record that is an RPC CALL is answered once, by a REPLY of its xid, and nothing else is answered; what
+//     else the server sends is a CALL of its own (a callback over the back channel);
 //   * a COMPOUND's answer repeats the request's tag (RFC 8881 16.2.3) and has no more results than it had operations,
 //     unless it is a retry's, answered from the slot's cache;
 //   * the table holds no more clients and sessions than records it was given, and no more states than operations.
@@ -20,6 +21,7 @@
 #include "shared/util/xdr.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <set>
 #include <string>
 #include <vector>
@@ -117,10 +119,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         c.take(std::move(rec));
         store.wake();
         FUZZ_CHECK(!c.busy(), "a memory backing's answer left the connection waiting");
-        FUZZ_CHECK(sent.size() == (is_call ? 1u : 0u), "a record answered other than once, or a non-call answered");
-        if (sent.empty())
+        // What went out for it: its REPLY, and the server's own CALLs over the session's back channel (a CB_RECALL of
+        // a delegation this record's OPEN conflicts with), which must be calls and nothing else.
+        std::vector<std::string> replies;
+        for (std::string& out : sent)
+        {
+            xdr::reader m(out);
+            m.u32();
+            if (m.u32() == 1)
+                replies.push_back(std::move(out));
+            else
+            {
+                oncrpc::call back;
+                FUZZ_CHECK(oncrpc::parse_call(out, back), "a message to the client that is neither a REPLY nor a CALL");
+            }
+        }
+        FUZZ_CHECK(replies.size() == (is_call ? 1u : 0u), "a record answered other than once, or a non-call answered");
+        if (replies.empty())
             continue;
-        xdr::reader r(sent.front());
+        xdr::reader r(replies.front());
         FUZZ_CHECK(r.u32() == call.xid && r.u32() == 1, "an answer that is no REPLY of the call's xid");
         if (call.prog != nfs_program || call.vers != nfs_version || call.proc != proc_compound)
             continue;
