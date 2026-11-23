@@ -2158,36 +2158,6 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         err = api_fail("index_not_found", "Index `" + uid + "` not found.");
         return false;
     }
-    // Disjunctive facets: a facet's counts as if its own filter were not there, so the values beside the chosen one
-    // still show what choosing them would give (InstantSearch's refinement lists).
-    if (const jvalue* dj = value_at(q, "x-socketley-disjunctiveFacets"); dj && dj->k == jvalue::kind::array)
-        for (const auto& name : dj->items)
-        {
-            search_request other = req;
-            std::erase_if(other.filters, [&](const filter_node& f) {
-                std::vector<const filter_node*> leaves;
-                filter_fields(f, leaves);
-                for (const filter_node* l : leaves)
-                    if (l->field == name.s)
-                        return true;
-                return false;
-            });
-            other.facets = {name.s};
-            other.offset = other.limit = 0;
-            other.page.reset();
-            other.hits_per_page.reset();
-            search_result counted;
-            search_error ignore;
-            if (!run_search(ix->views(), other, counted, ignore, uid))
-                continue;
-            std::erase_if(res.distribution, [&](const auto& d) { return d.first == name.s; });
-            std::erase_if(res.stats, [&](const auto& d) { return d.first == name.s; });
-            for (auto& d : counted.distribution)
-                res.distribution.push_back(std::move(d));
-            for (auto& d : counted.stats)
-                res.stats.push_back(std::move(d));
-            res.has_facets = true;
-        }
     ++m_owner.m_stat_searches;
     if (res.hits.empty() && res.total == 0)
     {

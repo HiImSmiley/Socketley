@@ -27,6 +27,11 @@ struct search_request
     // Filters ANDed: each one a parsed tree.
     std::vector<filter_node> filters;
     std::vector<std::string> facets;
+    // Facets counted as if the filters on their own fields were not there, in the same pass (InstantSearch's
+    // refinement lists): the words matched once over what the other filters leave.
+    std::vector<std::string> disjunctive;
+    // False where the caller counts the facets itself (a merge over partitions), the candidates still made.
+    bool count_facets{true};
     std::vector<std::string> retrieve{"*"};
     std::vector<std::string> highlight, crop;
     size_t crop_length{10};
@@ -106,6 +111,8 @@ struct search_result
     // A vector was asked for but the query had none in time: the hits are by words alone.
     bool words_only{false};
     bitmap candidates;
+    // Each disjunctive facet's candidates: the words' matches the filters on other fields leave.
+    std::vector<std::pair<std::string, bitmap>> facet_candidates;
 };
 
 struct search_error

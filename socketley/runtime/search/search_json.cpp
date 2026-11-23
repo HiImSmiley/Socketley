@@ -1434,6 +1434,12 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
                     (k == "oneTypo" ? out.one_typo : out.two_typos) = std::max<size_t>(1, static_cast<size_t>(n));
             }
         }
+        // Facets counted as if the filters on their own fields were not there.
+        else if (name == "x-socketley-disjunctiveFacets")
+        {
+            if (!list_of(out.disjunctive))
+                return false;
+        }
         // Typesense's stages: {"typos": typo_tokens_threshold, "drops": drop_tokens_threshold}.
         else if (name == "x-socketley-stages")
         {

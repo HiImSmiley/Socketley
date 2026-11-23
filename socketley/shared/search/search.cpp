@@ -2832,15 +2832,35 @@ void order_facet_values(const std::string& name, std::vector<std::pair<std::stri
         out.stats.push_back({name, {lo, hi}});
 }
 
+// The candidates a facet is counted over: its own where it is disjunctive, the search's otherwise.
+const bitmap& facet_candidates_of(const search_result& r, const std::string& name)
+{
+    for (const auto& [n, b] : r.facet_candidates)
+        if (n == name)
+            return b;
+    return r.candidates;
+}
+
+// The facets a request counts: its patterns and its disjunctive fields.
+std::vector<std::string> facet_patterns(const search_request& r)
+{
+    std::vector<std::string> all = r.facets;
+    for (const auto& d : r.disjunctive)
+        if (std::find(all.begin(), all.end(), d) == all.end())
+            all.push_back(d);
+    return all;
+}
+
 void searcher::facets(search_result& out)
 {
-    if (m_r.facets.empty())
+    const std::vector<std::string> patterns = facet_patterns(m_r);
+    if (patterns.empty() || !m_r.count_facets)
         return;
     out.has_facets = true;
     // The fields the patterns name, in field order.
     std::vector<std::string> names;
     for (const auto& name : m_v.fields->names())
-        for (const auto& p : m_r.facets)
+        for (const auto& p : patterns)
             if ((p == "*" || pattern_matches(p, name)) && std::find(names.begin(), names.end(), name) == names.end())
             {
                 bool filterable = false;
@@ -2850,9 +2870,9 @@ void searcher::facets(search_result& out)
                     names.push_back(name);
             }
     std::sort(names.begin(), names.end());
-    const bitmap& cand = out.candidates;
     for (const auto& name : names)
     {
+        const bitmap& cand = facet_candidates_of(out, name);
         const auto vals = m_v.values_of(name, false);
         std::vector<std::pair<std::string, uint64_t>> nums, strs;
         double lo = 0, hi = 0;
@@ -2887,16 +2907,17 @@ void searcher::facets(search_result& out)
 
 // A search of an index kept in partitions: the facets counted over each partition's candidates, a value's counts
 // summed by its normalized form (the first partition's spelling kept), then ordered and cut as one view's are.
-void count_facets(const std::vector<std::pair<const view*, const bitmap*>>& parts, const search_request& r,
+void count_facets(const std::vector<std::pair<const view*, const search_result*>>& parts, const search_request& r,
                   const index_settings& s, search_result& out)
 {
-    if (r.facets.empty() || parts.empty())
+    const std::vector<std::string> patterns = facet_patterns(r);
+    if (patterns.empty() || parts.empty())
         return;
     out.has_facets = true;
     std::vector<std::string> names;
-    for (const auto& [v, cand] : parts)
+    for (const auto& [v, res] : parts)
         for (const auto& name : v->fields->names())
-            for (const auto& p : r.facets)
+            for (const auto& p : patterns)
                 if ((p == "*" || pattern_matches(p, name)) && std::find(names.begin(), names.end(), name) == names.end())
                 {
                     bool filterable = false;
@@ -2906,15 +2927,15 @@ void count_facets(const std::vector<std::pair<const view*, const bitmap*>>& part
                         names.push_back(name);
                 }
     std::sort(names.begin(), names.end());
-    uint64_t cand_size = 0;
-    for (const auto& [v, cand] : parts)
-        cand_size += cand->size();
     for (const auto& name : names)
     {
         std::map<double, uint64_t> numbers;
         std::map<std::string, std::pair<std::string, uint64_t>> strings;
-        for (const auto& [v, cand] : parts)
+        uint64_t cand_size = 0;
+        for (const auto& [v, res] : parts)
         {
+            const bitmap* cand = &facet_candidates_of(*res, name);
+            cand_size += cand->size();
             const auto vals = v->values_of(name, false);
             for (size_t i = 0; i < vals.numbers.size(); ++i)
                 if (const uint64_t c = vals.number_docs[i].and_size(*cand))
@@ -2957,10 +2978,26 @@ bool searcher::run(search_result& out, search_error& err)
         m_placeholder = true;
     if (!parse_rules(err))
         return false;
-    // The universe: what the filters, the rights and the negatives leave.
+    // The universe: what the filters, the rights and the negatives leave.  A filter on a disjunctive facet's field is
+    // kept apart: the words are matched over what the others leave, and it is put back after.
     m_universe = m_v.live;
+    std::vector<std::pair<std::vector<std::string>, bitmap>> loose;
     for (const auto& f : m_r.filters)
-        m_universe &= m_v.filtered(f, m_r.contains_enabled);
+    {
+        std::vector<std::string> on;
+        if (!m_r.disjunctive.empty())
+        {
+            std::vector<const filter_node*> leaves;
+            filter_fields(f, leaves);
+            for (const filter_node* l : leaves)
+                if (std::find(m_r.disjunctive.begin(), m_r.disjunctive.end(), l->field) != m_r.disjunctive.end())
+                    on.push_back(l->field);
+        }
+        if (on.empty())
+            m_universe &= m_v.filtered(f, m_r.contains_enabled);
+        else
+            loose.push_back({std::move(on), m_v.filtered(f, m_r.contains_enabled)});
+    }
     if (m_r.allowed)
         m_universe &= *m_r.allowed;
     // The asker's tokens against each document's `_acl`, before anything is counted.
@@ -3008,8 +3045,14 @@ bool searcher::run(search_result& out, search_error& err)
             m_universe -= bitmap::from_sorted(drop);
         }
     }
+    // The loose filters together, and each disjunctive facet's: those not on its field.
+    std::optional<bitmap> tight;
+    for (const auto& [on, b] : loose)
+        tight = tight ? *tight & b : b;
+    const auto narrowed = [&](const bitmap& b) { return tight ? b & *tight : b; };
     // What the filters, rights and negatives leave, before the words narrow it: where the vectors look.
-    m_filtered = m_universe;
+    m_filtered = narrowed(m_universe);
+    bitmap relaxed = m_universe;
     if (!m_placeholder && !m_q.terms.empty())
     {
         build_nodes();
@@ -3056,7 +3099,7 @@ bool searcher::run(search_result& out, search_error& err)
         {
             const bitmap all = match_set(active);
             m_active.push_back(active);
-            m_bucket_docs.push_back(all - before);
+            m_bucket_docs.push_back(narrowed(all - before));
             m_bucket_words.push_back(words_now);
             before |= all;
             if (g == groups.size())
@@ -3067,9 +3110,19 @@ bool searcher::run(search_result& out, search_error& err)
                 words_now -= m_nodes[t].words;
             }
         }
-        m_universe = before;
+        relaxed = before;
     }
+    m_universe = narrowed(relaxed);
     out.candidates = m_universe;
+    if (!loose.empty())
+        for (const std::string& name : m_r.disjunctive)
+        {
+            bitmap cand = relaxed;
+            for (const auto& [on, b] : loose)
+                if (std::find(on.begin(), on.end(), name) == on.end())
+                    cand &= b;
+            out.facet_candidates.push_back({name, std::move(cand)});
+        }
     const bool page_mode = m_r.page || m_r.hits_per_page;
     const size_t hpp = m_r.hits_per_page.value_or(20);
     const size_t page = m_r.page.value_or(1);
@@ -3118,6 +3171,20 @@ bool searcher::run(search_result& out, search_error& err)
         out.candidates = bitmap::from_sorted(ok);
         out.total = ok.size();
         out.lower_bound = m_universe.size() > m_r.recheck_limit;
+        // A disjunctive facet counts only what the check let through too.
+        for (auto& [name, cand] : out.facet_candidates)
+        {
+            std::vector<uint32_t> passed;
+            size_t seen = 0;
+            cand.each([&](uint32_t o) {
+                if (seen++ >= m_r.recheck_limit)
+                    return false;
+                if (out.candidates.contains(o) || m_r.recheck(o))
+                    passed.push_back(o);
+                return true;
+            });
+            cand = bitmap::from_sorted(passed);
+        }
     }
     if (m_stop && m_r.score_threshold)
         out.total = m_out.size();
@@ -3401,7 +3468,7 @@ bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const sear
     each.hits_per_page.reset();
     each.offset = 0;
     each.limit = offset + limit;
-    each.facets.clear();
+    each.count_facets = false;
     struct merged
     {
         size_t part, order;
@@ -3448,9 +3515,9 @@ bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const sear
         out.hits.push_back(std::move(all[i].h));
     std::sort(cands.begin(), cands.end());
     out.candidates = bitmap::from_sorted(cands);
-    std::vector<std::pair<const view*, const bitmap*>> counted;
+    std::vector<std::pair<const view*, const search_result*>> counted;
     for (uint32_t k = 0; k < n; ++k)
-        counted.push_back({parts[k].get(), &results[k].candidates});
+        counted.push_back({parts[k].get(), &results[k]});
     count_facets(counted, r, *parts[0]->settings, out);
     return true;
 }
