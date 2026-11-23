@@ -129,6 +129,8 @@ constexpr config_key config_keys[] = {
     { "smb",                "--smb",                key_kind::text    },
     { "nfs",                "--nfs",                key_kind::text    },
     { "sftp",               "--sftp",               key_kind::text    },
+    { "ftp",                "--ftp",                key_kind::text    },
+    { "ftps",               "--ftps",               key_kind::text    },
     { "shares",             "--shares",             key_kind::text    },
     { "federation",         "--federation",         key_kind::text    },
     { "tls_offloaded",      "--tls-offloaded",      key_kind::text    },

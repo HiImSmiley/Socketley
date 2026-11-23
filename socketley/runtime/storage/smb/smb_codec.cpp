@@ -322,6 +322,17 @@ bool parse_negotiate(std::string_view msg, negotiate_req& out)
                 out.signing = u16_list(data, 2, sc);
                 break;
             }
+            case ctx_compression:
+            {
+                if (len < 8)
+                    return false;
+                const uint16_t cc = le16(data, 0);
+                if (data.size() < 8 + 2u * cc)
+                    return false;
+                out.compression_flags = le32(data, 4);
+                out.compression = u16_list(data, 8, cc);
+                break;
+            }
             case ctx_netname:
                 if (!unicode::from_utf16le(data, out.netname))
                     out.netname.clear();
@@ -335,6 +346,62 @@ bool parse_negotiate(std::string_view msg, negotiate_req& out)
         off += 8 + len;
     }
     return out.has_preauth;
+}
+
+bool parse_dfs_referral_req(std::string_view in, uint16_t& max_level, std::string& path)
+{
+    if (in.size() < 4)
+        return false;
+    max_level = le16(in, 0);
+    std::string_view name = in.substr(2);
+    // UTF-16LE up to its NUL.
+    size_t n = 0;
+    while (n + 1 < name.size() && (name[n] != '\0' || name[n + 1] != '\0'))
+        n += 2;
+    return n + 1 < name.size() && unicode::from_utf16le(name.substr(0, n), path) && !path.empty();
+}
+
+std::string build_dfs_referral(std::string_view consumed, const std::vector<std::string>& targets, uint32_t ttl_secs)
+{
+    std::string dfs_path, out;
+    unicode::to_utf16le(consumed, dfs_path);
+    dfs_path.append(2, '\0');
+    // PathConsumed counts the bytes of the path without its NUL; the referrals are root targets of storage servers.
+    put16(out, static_cast<uint16_t>(dfs_path.size() - 2));
+    put16(out, static_cast<uint16_t>(targets.size()));
+    put32(out, 0x3);   // ReferralServers | StorageServers
+    constexpr size_t entry = 34;
+    const size_t entries = entry * targets.size();
+    std::vector<std::string> names;
+    for (const std::string& t : targets)
+    {
+        std::string u;
+        unicode::to_utf16le(t, u);
+        u.append(2, '\0');
+        names.push_back(std::move(u));
+    }
+    // Each entry's offsets count from that entry: the DFS path and its alternate (the same) once after all entries,
+    // then each target's name.
+    const size_t strings_at = entries;
+    size_t name_at = strings_at + dfs_path.size();
+    for (size_t i = 0; i < targets.size(); ++i)
+    {
+        const size_t here = entry * i;
+        put16(out, 3);
+        put16(out, static_cast<uint16_t>(entry));
+        put16(out, 1);   // ServerType: a root target
+        put16(out, 0);
+        put32(out, ttl_secs);
+        put16(out, static_cast<uint16_t>(strings_at - here));
+        put16(out, static_cast<uint16_t>(strings_at - here));
+        put16(out, static_cast<uint16_t>(name_at - here));
+        out.append(16, '\0');
+        name_at += names[i].size();
+    }
+    out += dfs_path;
+    for (const std::string& n : names)
+        out += n;
+    return out;
 }
 
 std::string build_negotiate(const negotiate_resp& r)
@@ -375,6 +442,16 @@ std::string build_negotiate(const negotiate_resp& r)
         }
         if (r.posix)
             context(ctx_posix, std::string(posix_guid));
+        if (!r.compression.empty())
+        {
+            std::string comp;
+            put16(comp, static_cast<uint16_t>(r.compression.size()));
+            put16(comp, 0);
+            put32(comp, r.compression_flags);
+            for (const uint16_t a : r.compression)
+                put16(comp, a);
+            context(ctx_compression, comp);
+        }
     }
     std::string out;
     put16(out, 65);

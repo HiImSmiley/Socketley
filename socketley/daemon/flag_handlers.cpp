@@ -4193,6 +4193,25 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
             stg->set_sftp(pa.args[++i]);
             return 0;
         }
+        // FTP for network drives (storage/ftp/ftp_listener.h): --ftp takes AUTH TLS with --tls, --ftps speaks TLS from
+        // the first byte; each a port, or an address and a port, as --nfs's.
+        case fnv1a("--ftp"):
+        case fnv1a("--ftps"):
+        {
+            const bool implicit = pa.hashes[i] == fnv1a("--ftps");
+            socketley::storage::smb::smb_flag f;
+            if (i + 1 >= pa.count || !socketley::storage::smb::parse_nfs_flag(pa.args[i + 1], f))
+            {
+                flag_out() << (implicit ? "--ftps" : "--ftp") << " requires a port from 1 to 65535 or an address:port, such as "
+                           << (implicit ? "990, 192.168.1.10:990 or [fd00::10]:990\n" : "21, 192.168.1.10:21 or [fd00::10]:21\n");
+                return 1;
+            }
+            if (implicit)
+                stg->set_ftps(pa.args[++i]);
+            else
+                stg->set_ftp(pa.args[++i]);
+            return 0;
+        }
         // The tiers a lifecycle moves versions to, a file of `name url region access_key secret` lines read at every start.
         case fnv1a("--tiers"):
         {

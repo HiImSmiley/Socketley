@@ -70,6 +70,12 @@ struct authenticate
 // False for a message that is not an AUTHENTICATE or whose fields lie outside it.
 bool parse_authenticate(std::string_view msg, authenticate& out);
 
+// The NTLMv2 response a client with `nt_hash` gives to `server_challenge`: NTProofStr and its blob of `client_challenge`
+// (8 bytes) and `filetime`, which verify() takes. A server that is handed a password whole (FTP, SSH's password) proves
+// it this way to whatever keeps the hash.
+std::string client_response(std::string_view nt_hash, std::string_view user, std::string_view domain,
+                            std::string_view server_challenge, std::string_view client_challenge, uint64_t filetime);
+
 // Whether the client's NTLMv2 proof holds for `ntowf2` and `server_challenge`; the session key both ends now share
 // (the exported one, unsealed from KEY_EXCH when the client chose it) into `session_key`.
 bool verify(const authenticate& a, std::string_view ntowf2, std::string_view server_challenge,

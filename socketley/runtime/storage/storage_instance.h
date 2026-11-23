@@ -149,6 +149,14 @@ public:
     std::string_view get_sftp() const { return m_sftp; }
     uint16_t sftp_port() const;
     std::string sftp_host() const;
+    // What --ftp and --ftps say: a port or address:port as --nfs's; empty for none. --ftp takes AUTH TLS with --tls,
+    // --ftps speaks TLS from the first byte.
+    void set_ftp(std::string_view v) { m_ftp = std::string(v); }
+    std::string_view get_ftp() const { return m_ftp; }
+    void set_ftps(std::string_view v) { m_ftps = std::string(v); }
+    std::string_view get_ftps() const { return m_ftps; }
+    uint16_t ftp_port(bool implicit) const;
+    std::string ftp_host(bool implicit) const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }
@@ -218,6 +226,8 @@ private:
     std::string m_smb;
     std::string m_nfs;
     std::string m_sftp;
+    std::string m_ftp;
+    std::string m_ftps;
     bool        m_acls{false};
     bool        m_search_index{false};
     std::string m_search_runtime;

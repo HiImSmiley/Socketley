@@ -245,6 +245,7 @@ bool storage_run::lifecycle_walk(lifecycle_pass& p)
             continue;
         }
         // A version is noncurrent from the moment the one after it was made, and a marker with nothing behind it is spent.
+        const std::vector<share_snapshot>& snaps = current_snapshots();
         const std::string more = m_store.walk_versioned_keys(name, rule.prefix, p.has_resume ? p.resume : std::string{},
             lc_page, [&](const std::string& key, const object_meta* latest, const version_list& versions)
             {
@@ -257,8 +258,10 @@ bool storage_run::lifecycle_walk(lifecycle_pass& p)
                 uint32_t ahead = 0;
                 for (const object_meta& v : versions)
                 {
-                    // A version under a retention or a legal hold is not expired, whatever the rule says.
+                    // A version under a retention or a legal hold, or one a share's snapshot was taken of, is not
+                    // expired, whatever the rule says.
                     if (newer && !is_delete_marker(v) && !lock_holds(v, now, false) &&
+                        !snapshot_keeps(snaps, name, key, v.mtime_ms, newer->mtime_ms) &&
                         lifecycle_noncurrent_due(rule, key, v, newer->mtime_ms, ahead, now, m_lc_day_ms))
                         p.due.push_back({name, key, p.cfg, p.rule, false, version_of(v).id});
                     else if (newer && tierer::movable(v) &&

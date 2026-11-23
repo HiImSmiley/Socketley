@@ -54,6 +54,21 @@ public:
                      std::function<void(fs::fs_err, std::string)> cb) override;
     void write_stream(const fs::who& w, const fs::share& s, std::string key, std::string name, std::string data,
                       bool remove, std::function<void(fs::fs_err)> cb) override;
+    // FTP's PASS: an access key and its secret or a user and its login profile's password, as WebDAV and SFTP take
+    // them; else a drive password of the --idp runtime.
+    void check_password(const fs::who& w, std::string user, std::string password,
+                        std::function<void(fs::ntlm_check)> cb) override;
+    // The same for a request judged already (WebDAV's: AppleDouble `._name` files are the streams of `name`; a
+    // Nextcloud upload's chunks are read and staged into the file they make); `s` names only the bucket and its
+    // versions setting.
+    void read_into_as(std::shared_ptr<conn> c, const fs::share& s, std::string key, uint64_t off, uint32_t len, char* dst,
+                      std::function<void(fs::fs_err, uint32_t)> cb);
+    void stage_as(std::shared_ptr<conn> c, const fs::share& s, const fs::who& w, std::string key, bool keep,
+                  std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb);
+    void read_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
+                        std::function<void(fs::fs_err, std::string)> cb);
+    void write_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
+                         std::string data, bool remove, std::function<void(fs::fs_err)> cb);
     void stream_names(const fs::who& w, const fs::share& s, std::string key,
                       std::function<void(fs::fs_err, std::vector<std::string>)> cb) override;
     void versions(const fs::who& w, const fs::share& s, std::string key,
@@ -113,10 +128,13 @@ private:
     void move_tree(std::shared_ptr<tree_move> t);
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;
-    // Kerberos: the acceptor over the keytab of the --idp runtime, read when it changed and looked at once a minute.
+    // Kerberos: the acceptor over the keytab of the --idp runtime and the share file's `keytab` (an Active Directory's),
+    // read when either changed and looked at once a minute; the realm each one's keys are of.
     std::unique_ptr<krb5::acceptor> m_krb;
     int64_t m_krb_checked_ms{0};
-    int64_t m_krb_mtime{-1};
+    std::string m_krb_stamp;
+    std::string m_krb_idp_realm;
+    std::string m_krb_ad_realm;
 };
 
 }   // namespace socketley::storage

@@ -1,6 +1,9 @@
 #include "smb_server.h"
+#include "smb_ifinfo.h"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <ctime>
 #include <cstring>
 
@@ -13,6 +16,9 @@
 #include "../../../shared/util/der.h"
 #include "../../../shared/crypto/krb5_acceptor.h"
 #include "../../../shared/crypto/krb5_codec.h"
+#include "../../../shared/persist/read_file.h"
+#include "../../../shared/persist/replaced_file.h"
+#include "../../../shared/util/hex.h"
 #include "../../../shared/util/random_id.h"
 #include "../../../shared/util/unicode.h"
 
@@ -64,6 +70,40 @@ uint64_t persistent_id()
     if (!socketley::random_bytes(&v, sizeof v) || v == 0 || v == ~uint64_t{0})
         v = 0x5c5c5c5c5c5c5c5cull ^ static_cast<uint64_t>(::time(nullptr));
     return v;
+}
+
+// A persistent open as the durable table's file keeps it, tab-separated: its persistent id, the user, the CreateGuid,
+// the share, the key, writable, the access and share access, the lease (its key in the table, the client's key, v2,
+// what it caches), whether an oplock, and its timeout; hex where bytes.
+std::string persistent_line(const connection::open_record& r)
+{
+    const auto hx = [](std::string_view b) { return hex_encode(b); };
+    return std::to_string(r.id) + "\t" + hx(r.user) + "\t" + hx(r.create_guid) + "\t" + hx(r.share) + "\t" +
+           hx(r.key) + "\t" + (r.writable ? "1" : "0") + "\t" + std::to_string(r.access) + "\t" +
+           std::to_string(r.share_access) + "\t" + hx(r.fs_lease_key) + "\t" + hx(r.lease_key) + "\t" +
+           (r.lease_v2 ? "1" : "0") + "\t" + std::to_string(r.cached) + "\t" + (r.leased ? "1" : "0") +
+           (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\n";
+}
+
+bool parse_persistent_line(std::string_view line, connection::open_record& r)
+{
+    std::vector<std::string_view> f;
+    for (size_t at = 0; at <= line.size();)
+    {
+        const size_t tab = std::min(line.find('\t', at), line.size());
+        f.push_back(line.substr(at, tab - at));
+        at = tab + 1;
+    }
+    const auto num = [](std::string_view s, auto& out)
+    {
+        return std::from_chars(s.data(), s.data() + s.size(), out).ec == std::errc{};
+    };
+    return f.size() == 15 && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
+           hex_decode(f[3], r.share) && hex_decode(f[4], r.key) && num(f[6], r.access) && num(f[7], r.share_access) &&
+           hex_decode(f[8], r.fs_lease_key) && hex_decode(f[9], r.lease_key) && num(f[11], r.cached) &&
+           num(f[14], r.durable_ms) && (r.writable = f[5] == "1", r.lease_v2 = f[10] == "1", r.leased = f[12] == "1",
+                                        r.oplock = f[13] == "1", true) &&
+           !r.key.empty() && r.lease_key.size() <= 16;
 }
 
 // A symbolic link's target as node::link keeps it, out of a reparse buffer a client set (MS-FSCC 2.1.2): a Windows
@@ -305,6 +345,8 @@ connection::connection(const server_config& cfg, fs::backing& store, std::string
 connection::~connection()
 {
     *m_alive = false;
+    if (m_cfg.sessions)
+        std::erase_if(m_cfg.sessions->by_id, [this](const auto& p) { return p.second == this; });
 }
 
 uint32_t connection::status_of(fs::fs_err e) const
@@ -450,7 +492,9 @@ void connection::deliver(std::string frame)
 {
     if (m_ended)
         return;
-    (m_in_take || !m_push ? m_send : m_push)(std::move(frame));
+    // Within a take of this connection's own frames the answer goes with the rest of what is read; a channel's take
+    // or later, pushed.
+    ((m_in_take && m_take_channel == 0) || !m_push ? m_send : m_push)(std::move(frame));
 }
 
 void connection::keep_open(open o)
@@ -473,6 +517,9 @@ void connection::drop_open(uint64_t vid)
     const auto it = m_opens.find(vid);
     if (it == m_opens.end())
         return;
+    // A persistent open closed is no longer kept for the next worker.
+    if (it->second.persistent && m_cfg.durable && m_cfg.durable->persistent.erase(it->second.id.persistent))
+        m_cfg.durable->persistent_dirty = true;
     if (const auto s = m_sessions.find(it->second.session); s != m_sessions.end() && s->second.opens)
         --s->second.opens;
     m_opens.erase(it);
@@ -534,32 +581,159 @@ void connection::end()
     m_ended = true;
 }
 
-bool connection::consume(uint64_t mid, uint16_t charge)
+bool connection::consume(uint32_t channel, uint64_t mid, uint16_t charge)
 {
-    const uint64_t n = std::max<uint16_t>(charge, 1);
-    if (mid < m_seq_low || mid >= m_seq_high || n > m_seq_high - mid)
+    // Each channel has the window of its own connection (MS-SMB2 3.3.1.1: Connection.CommandSequenceWindow).
+    const auto ch = channel ? m_channels.find(channel) : m_channels.end();
+    if (channel && ch == m_channels.end())
         return false;
-    const size_t at = static_cast<size_t>(mid - m_seq_low);
+    uint64_t& low = channel ? ch->second.seq_low : m_seq_low;
+    uint64_t& high = channel ? ch->second.seq_high : m_seq_high;
+    std::deque<bool>& used = channel ? ch->second.seq_used : m_seq_used;
+    const uint64_t n = std::max<uint16_t>(charge, 1);
+    if (mid < low || mid >= high || n > high - mid)
+        return false;
+    const size_t at = static_cast<size_t>(mid - low);
     for (size_t i = 0; i < n; ++i)
-        if (m_seq_used[at + i])
+        if (used[at + i])
             return false;
     for (size_t i = 0; i < n; ++i)
-        m_seq_used[at + i] = true;
-    while (!m_seq_used.empty() && m_seq_used.front())
+        used[at + i] = true;
+    while (!used.empty() && used.front())
     {
-        m_seq_used.pop_front();
-        ++m_seq_low;
+        used.pop_front();
+        ++low;
     }
     return true;
 }
 
-uint16_t connection::grant(uint16_t asked)
+uint16_t connection::grant(uint32_t channel, uint16_t asked)
 {
-    const uint64_t room = credits_window - (m_seq_high - m_seq_low);
+    const auto ch = channel ? m_channels.find(channel) : m_channels.end();
+    if (channel && ch == m_channels.end())
+        return 0;
+    uint64_t& low = channel ? ch->second.seq_low : m_seq_low;
+    uint64_t& high = channel ? ch->second.seq_high : m_seq_high;
+    std::deque<bool>& used = channel ? ch->second.seq_used : m_seq_used;
+    const uint64_t room = credits_window - (high - low);
     const auto g = static_cast<uint16_t>(std::min<uint64_t>({std::max<uint16_t>(asked, 1), credits_max, room}));
-    m_seq_high += g;
-    m_seq_used.resize(static_cast<size_t>(m_seq_high - m_seq_low), false);
+    high += g;
+    used.resize(static_cast<size_t>(high - low), false);
     return g;
+}
+
+// ─── Channels (multichannel) ────────────────────────────────────────────────
+
+uint32_t connection::add_channel(send_fn send, send_fn push, std::function<void()> idle, uint64_t session,
+                                 std::string signing_key, uint64_t seq_low, uint64_t seq_high, std::deque<bool> seq_used)
+{
+    const uint32_t id = m_next_channel++;
+    channel_state c;
+    c.send = std::move(send);
+    c.push = std::move(push);
+    c.idle = std::move(idle);
+    c.session = session;
+    c.signing = std::move(signing_key);
+    c.seq_low = seq_low;
+    c.seq_high = seq_high;
+    c.seq_used = std::move(seq_used);
+    m_channels.emplace(id, std::move(c));
+    return id;
+}
+
+void connection::take_on(uint32_t channel, std::string frame, size_t off)
+{
+    if (!m_channels.contains(channel))
+        return;
+    const uint32_t was = m_take_channel;
+    m_take_channel = channel;
+    take(std::move(frame), off);
+    m_take_channel = was;
+}
+
+void connection::channel_gone(uint32_t channel)
+{
+    m_channels.erase(channel);
+    if (m_channels.empty() && !m_primary_alive)
+        closing();
+}
+
+bool connection::primary_gone()
+{
+    m_primary_alive = false;
+    return !m_channels.empty();
+}
+
+void connection::deliver_on(uint32_t channel, std::string frame)
+{
+    if (!channel)
+    {
+        if (m_primary_alive)
+            deliver(std::move(frame));
+        return;
+    }
+    const auto ch = m_channels.find(channel);
+    if (ch == m_channels.end())
+        return;
+    // An empty frame ends that channel's connection alone.
+    (m_in_take && m_take_channel == channel ? ch->second.send : ch->second.push)(std::move(frame));
+}
+
+void connection::push_any(std::string frame)
+{
+    if (m_primary_alive)
+    {
+        (m_push ? m_push : m_send)(std::move(frame));
+        return;
+    }
+    if (!m_channels.empty())
+        m_channels.begin()->second.push(std::move(frame));
+}
+
+const std::string& connection::signing_key(uint32_t channel, uint64_t session) const
+{
+    if (channel)
+        if (const auto ch = m_channels.find(channel); ch != m_channels.end() && ch->second.session == session)
+            return ch->second.signing;
+    static const std::string none;
+    const auto s = m_sessions.find(session);
+    return s == m_sessions.end() ? none : s->second.keys.signing;
+}
+
+void connection::notify_idle()
+{
+    if (m_idle && m_primary_alive)
+        m_idle();
+    for (auto& [id, ch] : m_channels)
+        if (ch.idle)
+            ch.idle();
+}
+
+connection* connection::holder_of(uint64_t sid) const
+{
+    if (!m_cfg.sessions)
+        return nullptr;
+    const auto it = m_cfg.sessions->by_id.find(sid);
+    if (it == m_cfg.sessions->by_id.end())
+        return nullptr;
+    const auto s = it->second->m_sessions.find(sid);
+    return s != it->second->m_sessions.end() && s->second.valid && !s->second.guest ? it->second : nullptr;
+}
+
+void connection::finish_binding()
+{
+    m_bind_due = false;
+    const auto it = m_sessions.find(m_bind_sid);
+    connection* primary = holder_of(m_bind_sid);
+    if (it == m_sessions.end() || !primary || primary == this || m_ended)
+        return;
+    // This connection is a channel of the session's from now on: its window goes with it, and its session entry was
+    // only the binding's.
+    const uint32_t id = primary->add_channel(m_send, m_push, m_idle, m_bind_sid, std::move(m_bind_key), m_seq_low,
+                                             m_seq_high, m_seq_used);
+    m_sessions.erase(it);
+    if (m_on_bound)
+        m_on_bound(primary->shared_from_this(), id);
 }
 
 void connection::take(std::string frame, size_t off)
@@ -573,6 +747,7 @@ void connection::take(std::string frame, size_t off)
         ~leave() { flag = false; }
     } left{m_in_take};
     auto w = std::make_shared<work>();
+    w->channel = m_take_channel;
     w->buf = std::make_shared<std::string>(std::move(frame));
     w->frame = std::string_view(*w->buf).substr(std::min(off, w->buf->size()));
     auto a = std::make_shared<arrival>();
@@ -587,7 +762,8 @@ void connection::take(std::string frame, size_t off)
 bool connection::check_off_loop(const std::shared_ptr<arrival>& a)
 {
     work& w = *a->w;
-    if (!m_check_offload || w.frame.size() < offload_min)
+    // A channel's frames are checked here, with the channel's key.
+    if (!m_check_offload || w.frame.size() < offload_min || w.channel)
         return false;
     uint64_t sid = 0;
     auto job = std::make_shared<crypt_job>();
@@ -659,8 +835,8 @@ bool connection::check_off_loop(const std::shared_ptr<arrival>& a)
         a->bad = job->seal && !*opened;
         take_arrived();
         // What waited for the frames under way to drop below the bound may read again.
-        if (!busy() && m_idle)
-            m_idle();
+        if (!busy())
+            notify_idle();
     });
     return true;
 }
@@ -673,8 +849,8 @@ void connection::take_arrived()
         m_arrivals.pop_front();
         if (a->bad)
         {
-            // A frame that cannot be opened cannot be answered; the connection is over.
-            deliver({});
+            // A frame that cannot be opened cannot be answered; the connection (the channel) is over.
+            deliver_on(a->w->channel, {});
             return;
         }
         proceed(a->w, a->opened);
@@ -693,7 +869,7 @@ void connection::proceed(const std::shared_ptr<work>& w, bool opened)
             (!opened && !open_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.decrypt, at, w->frame.size())))
         {
             // A frame that cannot be opened cannot be answered; the connection is over.
-            deliver({});
+            deliver_on(w->channel, {});
             return;
         }
         w->sealed = true;
@@ -702,10 +878,26 @@ void connection::proceed(const std::shared_ptr<work>& w, bool opened)
         // A client that seals what it sends is sent what the server begins (a lease's break) sealed too.
         s->second.client_seals = true;
     }
+    if (is_compressed(w->frame))
+    {
+        // Opened where it is taken, unsealed first and its signature checked after (MS-SMB2 3.3.5.2.1); one inside
+        // another, or sealed inside, is no message.
+        auto opened = std::make_shared<std::string>();
+        uint64_t inner = 0;
+        if (m_compression.empty() ||
+            !open_compressed(w->frame, m_compression, m_compression_chained, max_frame, *opened) ||
+            is_compressed(*opened) || transform_session(*opened, inner))
+        {
+            deliver_on(w->channel, {});
+            return;
+        }
+        w->buf = std::move(opened);
+        w->frame = *w->buf;
+    }
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
         // It is message 0, as an SMB2 NEGOTIATE would be (MS-SMB2 3.3.5.3.1).
-        if (!consume(0, 1))
+        if (!consume(0, 0, 1))
         {
             end();
             return;
@@ -722,7 +914,7 @@ void connection::proceed(const std::shared_ptr<work>& w, bool opened)
     }
     if (!split_compound(w->frame, w->parts) || w->parts.empty())
     {
-        deliver({});
+        deliver_on(w->channel, {});
         return;
     }
     for (const std::string_view part : w->parts)
@@ -798,9 +990,13 @@ void connection::next(const std::shared_ptr<work>& w)
     }
     // Each message id is taken once and only from those granted, so a recorded request cannot be played again
     // (MS-SMB2 3.3.5.2.3); a CANCEL takes none.
-    if (m_ended || (h.command != static_cast<uint16_t>(cmd::cancel) && !consume(h.message_id, h.credit_charge)))
+    if (m_ended || (h.command != static_cast<uint16_t>(cmd::cancel) && !consume(w->channel, h.message_id, h.credit_charge)))
     {
-        end();
+        // A channel that breaks the rules ends alone.
+        if (w->channel)
+            deliver_on(w->channel, {});
+        else
+            end();
         finish(w);
         return;
     }
@@ -863,7 +1059,7 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
     h.tree_id       = req.tree_id;
     h.session_id    = req.session_id;
     h.credit_charge = req.credit_charge;
-    h.credits       = grant(req.credits);
+    h.credits       = grant(w->channel, req.credits);
     if (w->made_session)
     {
         h.session_id = w->last_session = w->made_session;
@@ -928,7 +1124,7 @@ std::string connection::framed_joined(work& wk)
                 h.status == status::more_processing_required && m_dialect == dialect_311)
                 s->second.preauth = preauth_next(s->second.preauth, m);
             if (s != m_sessions.end() && s->second.valid && !s->second.guest && !w->sealed)
-                sign(m_dialect, m_signing, s->second.keys.signing, m);
+                sign(m_dialect, m_signing, signing_key(w->channel, h.session_id), m);
         }
         if (parsed && h.command == static_cast<uint16_t>(cmd::negotiate) && m_dialect == dialect_311 && !m_preauth.empty())
             m_preauth = preauth_next(m_preauth, m);
@@ -995,22 +1191,24 @@ connection::crypt_job connection::crypt_of(work& w)
         if (s != m_sessions.end() && s->second.valid && !s->second.guest)
         {
             j.sign = true;
-            j.key = s->second.keys.signing;
+            j.key = signing_key(w.channel, h.session_id);
         }
     }
+    if (w.compress)
+        j.compress = m_compress_send;
     return j;
 }
 
 void connection::crypt_job::run()
 {
-    const size_t n = m.size() - start;
-    if (seal)
-    {
-        if (seal_in_place(cipher, key, nonce, sid, m.data() + start - transform_size, m.data() + start, n))
-            start -= transform_size;
-    }
-    else if (sign)
-        ::socketley::storage::smb::sign(dialect, signing, key, m.data() + start, n);
+    if (sign && !seal)
+        ::socketley::storage::smb::sign(dialect, signing, key, m.data() + start, m.size() - start);
+    // The new message keeps the room the old one had before it.
+    if (compress.algorithm)
+        compress_message(m, start, start, compress, read_data_offset);
+    if (seal && seal_in_place(cipher, key, nonce, sid, m.data() + start - transform_size, m.data() + start,
+                              m.size() - start))
+        start -= transform_size;
 }
 
 std::string connection::crypt_job::done()
@@ -1039,7 +1237,7 @@ void connection::finish(const std::shared_ptr<work>& w)
         auto job = std::make_shared<crypt_job>(crypt_of(*w));
         w->answers.clear();
         w->answer_at = 0;
-        if (job->seal || job->sign)
+        if (job->seal || job->sign || job->compress.algorithm)
         {
             auto alive = m_alive;
             m_offload([job]() { job->run(); }, [this, alive, job, w]()
@@ -1070,8 +1268,8 @@ void connection::finish(const std::shared_ptr<work>& w)
             m_barrier_next.reset();
             start(next_w);
         }
-        if (m_idle && !busy())
-            m_idle();
+        if (!busy())
+            notify_idle();
     };
     // A frame of nothing but CANCELs is answered with nothing at all; a frame of no length would break the stream.
     if (out.empty())
@@ -1079,7 +1277,10 @@ void connection::finish(const std::shared_ptr<work>& w)
         go_on();
         return;
     }
-    deliver(std::move(out));
+    deliver_on(w->channel, std::move(out));
+    // A binding's answer went on this connection: from now on it is a channel of the session's connection.
+    if (m_bind_due)
+        finish_binding();
     // What went asynchronous in this frame may be answered now its interim answer has gone, and some already were.
     for (const uint64_t aid : w->went_async)
         if (const auto it = m_pending.find(aid); it != m_pending.end())
@@ -1141,11 +1342,14 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
             msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
                                p.req.session_id, msg);
         else if (!s->second.guest)
-            sign(m_dialect, m_signing, s->second.keys.signing, msg);
+            sign(m_dialect, m_signing, signing_key(p.channel, p.req.session_id), msg);
         std::string out;
         write_frame_length(out, msg.size());
         out += msg;
-        (m_push ? m_push : m_send)(std::move(out));
+        if (p.channel)
+            deliver_on(p.channel, std::move(out));
+        else
+            (m_push ? m_push : m_send)(std::move(out));
     }
     // The related operations that waited for it go on.
     if (p.after)
@@ -1306,9 +1510,21 @@ void connection::closing()
             e.expires_ms = now + o.durable_ms;
             const fs::share share = *sh;
             const fs::who who = who_of(o);
+            // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them.
+            if (o.persistent && o.staging && o.dirty)
+            {
+                o.dirty = false;
+                o.staging->commit([](fs::fs_err) {});
+            }
             auto parked = std::make_shared<open>(std::move(o));
             fs::backing* store = &m_store;
-            e.release = [store, parked, share, who]() { release(*store, *parked, share, who); };
+            std::weak_ptr<durable_table> table = m_cfg.durable;
+            e.release = [store, parked, share, who, table]()
+            {
+                if (auto t = table.lock(); t && parked->persistent && t->persistent.erase(parked->id.persistent))
+                    t->persistent_dirty = true;
+                release(*store, *parked, share, who);
+            };
             e.open = parked;
             m_cfg.durable->parked[parked->id.persistent] = std::move(e);
             continue;
@@ -1363,10 +1579,18 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::access_denied, {});
         return;
     }
+    // A channel speaks for the session it was bound to, signed with its own key (MS-SMB2 3.3.5.2.4).
+    if (w->channel)
+        if (const auto ch = m_channels.find(w->channel); ch == m_channels.end() || ch->second.session != h.session_id)
+        {
+            r(status::user_session_deleted, {});
+            return;
+        }
+    const std::string& key = signing_key(w->channel, h.session_id);
     // Checked off the loop with the key the session still has, or here.
-    const bool checked = w->at < w->sig.size() && w->sig[w->at] >= 0 && w->sig_key[w->at] == se.keys.signing;
+    const bool checked = w->at < w->sig.size() && w->sig[w->at] >= 0 && w->sig_key[w->at] == key;
     if (!w->sealed && !se.guest &&
-        !(checked ? w->sig[w->at] == 1 : signature_holds(m_dialect, m_signing, se.keys.signing, msg)))
+        !(checked ? w->sig[w->at] == 1 : signature_holds(m_dialect, m_signing, key, msg)))
     {
         r(status::access_denied, {});
         return;
@@ -1517,7 +1741,7 @@ void connection::do_smb1_negotiate(bool any, reply r)
     header h;
     h.command = static_cast<uint16_t>(cmd::negotiate);
     h.flags   = flag_response;
-    h.credits = grant(1);
+    h.credits = grant(0, 1);
     std::string msg;
     write_header(msg, h);
     msg += build_negotiate(a);
@@ -1551,7 +1775,10 @@ void connection::do_negotiate(std::string_view msg, reply r)
     a.dialect       = d;
     a.security_mode = m_security_mode;
     a.server_guid   = m_cfg.guid;
-    a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0) | (d >= dialect_300 ? cap_directory_leasing : 0);
+    a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0) |
+                      (d >= dialect_300 ? cap_directory_leasing | cap_persistent_handles : 0) |
+                      (m_cfg.dfs_targets.empty() ? 0 : cap_dfs) |
+                      (d >= dialect_300 && m_cfg.sessions ? cap_multi_channel : 0);
     a.system_time   = m_now();
     a.security_blob = offered_mechs();
     if (d >= dialect_300 && m_cfg.encrypt && (d == dialect_311 || (q.capabilities & cap_encryption)))
@@ -1565,6 +1792,19 @@ void connection::do_negotiate(std::string_view msg, reply r)
         a.has_signing = !q.signing.empty();
         a.salt    = random_bytes(32);
         m_preauth = preauth_next(preauth_start(), msg);
+        if (!q.compression.empty())
+        {
+            // Every algorithm of [MS-XCA] is opened; Pattern_V1 only stands in a chain.
+            const bool chained = q.compression_flags & compression_chained;
+            for (const uint16_t c : q.compression)
+                if (((c >= 1 && c <= 3) || (c == 4 && chained)) &&
+                    std::find(m_compression.begin(), m_compression.end(), c) == m_compression.end())
+                    m_compression.push_back(c);
+            m_compression_chained = chained && !m_compression.empty();
+            m_compress_send = choose_compression(m_compression, m_compression_chained, m_wan);
+            a.compression = m_compression.empty() ? std::vector<uint16_t>{0} : m_compression;
+            a.compression_flags = m_compression_chained ? compression_chained : 0;
+        }
     }
     else if (d >= dialect_300)
         m_cipher = (q.capabilities & cap_encryption) && m_cfg.encrypt ? cipher_aes128_ccm : 0;
@@ -1577,10 +1817,46 @@ void connection::do_negotiate(std::string_view msg, reply r)
 void connection::do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
 {
     session_setup_req q;
-    if (!parse_session_setup(msg, q) || (q.flags & setup_binding))
+    if (!parse_session_setup(msg, q))
     {
-        r(q.flags & setup_binding ? status::request_not_accepted : status::invalid_parameter, {});
+        r(status::invalid_parameter, {});
         return;
+    }
+    m_bind_next = 0;
+    // Binding (multichannel, MS-SMB2 3.3.5.5.2): a session of another connection of this client, on SMB 3, joined
+    // by this connection once it signs in again; the request signed with the session's key.
+    if ((q.flags & setup_binding) && !m_sessions.contains(h.session_id))
+    {
+        connection* primary = holder_of(h.session_id);
+        if (m_dialect < dialect_300 || !(m_capabilities & cap_multi_channel))
+        {
+            r(status::request_not_accepted, {});
+            return;
+        }
+        // Every connection of a client is on its ClientGuid's shard (the listener hands it there at NEGOTIATE), so
+        // the session is here or gone.
+        if (!primary || primary == this)
+        {
+            r(status::user_session_deleted, {});
+            return;
+        }
+        if (primary->m_dialect != m_dialect || primary->m_offer.client_guid != m_offer.client_guid ||
+            !signature_holds(m_dialect, primary->m_signing, primary->m_sessions.at(h.session_id).keys.signing, msg))
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        m_bind_next = h.session_id;
+    }
+    else if (q.flags & setup_binding)
+    {
+        // A binding's later leg: the session it began here, which carries the flag already.
+        const auto it = m_sessions.find(h.session_id);
+        if (it == m_sessions.end() || !it->second.binding)
+        {
+            r(status::request_not_accepted, {});
+            return;
+        }
     }
     spnego::client_token tok;
     std::string ntlm_msg;
@@ -1661,6 +1937,12 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | (v & 0x00FFFFFFFFFF0000ull) | (m_next_session++ & 0xFFFF);
             if (s.id == ~uint64_t{0} || s.id == 0)
                 s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | 1;
+        }
+        // A binding signs in again under the session it joins.
+        if (m_bind_next)
+        {
+            s.id = std::exchange(m_bind_next, 0);
+            s.binding = true;
         }
         s.preauth = m_preauth;
         if (m_dialect == dialect_311)
@@ -1784,6 +2066,11 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
         if (s.id == ~uint64_t{0} || s.id == 0)
             s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | 1;
     }
+    if (m_bind_next)
+    {
+        s.id = std::exchange(m_bind_next, 0);
+        s.binding = true;
+    }
     s.preauth = m_preauth;
     if (m_dialect == dialect_311)
         s.preauth = preauth_next(s.preauth, msg);
@@ -1794,6 +2081,117 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
     m_sessions.emplace(sid, std::move(s));
     w->made_session = sid;
     return sid;
+}
+
+bool durable_table::save(std::string& why)
+{
+    if (!persistent_dirty || path.empty())
+        return true;
+    std::string text;
+    for (const auto& [id, line] : persistent)
+        text += line;
+    // The page cache is enough: what it is for is a worker started again on the same machine.
+    if (!socketley::replace_file(path, text, socketley::durability::none, &why))
+        return false;
+    persistent_dirty = false;
+    return true;
+}
+
+void connection::restore_persistent(const server_config& cfg, fs::backing& store, uint64_t now_ms)
+{
+    if (!cfg.durable || cfg.durable->path.empty())
+        return;
+    std::string text;
+    if (!socketley::read_file(cfg.durable->path, text, {.missing_ok = true, .max_bytes = 16u << 20}) || text.empty())
+        return;
+    auto table = cfg.durable;
+    table->persistent_dirty = true;
+    std::weak_ptr<durable_table> weak = table;
+    for (size_t at = 0; at < text.size();)
+    {
+        const size_t nl = std::min(text.find('\n', at), text.size());
+        const std::string_view line = std::string_view(text).substr(at, nl - at);
+        at = nl + 1;
+        open_record rec;
+        if (!parse_persistent_line(line, rec))
+            continue;
+        fs::who who;
+        who.user = rec.user;
+        who.protocol = "smb";
+        const std::vector<fs::share> shares = store.shares(who);
+        const auto sh = std::find_if(shares.begin(), shares.end(), [&rec](const fs::share& x) { return x.name == rec.share; });
+        if (sh == shares.end() || !sh->persistent || table->parked.size() >= durable_table::max_parked)
+            continue;
+        // Kept in the file while it waits, and opened again as it was: its share modes, its lease.
+        table->persistent[rec.id] = std::string(line) + "\n";
+        const fs::share share = *sh;
+        fs::open_ask ask;
+        ask.uses = fs::uses_of_access(rec.access, rec.writable);
+        ask.shares = rec.share_access & fs::use_all;
+        ask.may_wait = false;
+        if (rec.leased || rec.oplock)
+        {
+            ask.lease.key = rec.fs_lease_key;
+            ask.lease.want = rec.cached;
+            ask.lease.level_only = rec.oplock;
+        }
+        fs::backing* sp = &store;
+        const auto forget = [weak, id = rec.id]()
+        {
+            if (auto t = weak.lock(); t && t->persistent.erase(id))
+                t->persistent_dirty = true;
+        };
+        store.stat(who, share, rec.key, [sp, weak, who, share, ask, rec, now_ms, forget](fs::node n)
+        {
+            if (n.err != fs::fs_err::ok)
+            {
+                forget();
+                return;
+            }
+            sp->open(who, share, rec.key, ask, [sp, weak, who, share, rec, n, now_ms, forget](
+                                                   fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got got)
+            {
+                auto t = weak.lock();
+                if (!t || e != fs::fs_err::ok || !h)
+                {
+                    if (h)
+                        h->closing([](bool, bool) {});
+                    forget();
+                    return;
+                }
+                auto o = std::make_shared<open>();
+                o->id = {rec.id, 0};
+                o->key = rec.key;
+                o->writable = rec.writable;
+                o->access = rec.access;
+                o->n = n;
+                o->handle = std::move(h);
+                o->leased = rec.leased;
+                o->oplock = rec.oplock;
+                std::memcpy(o->lease.key.data(), rec.lease_key.data(), rec.lease_key.size());
+                o->lease.v2 = rec.lease_v2;
+                o->lease_v2 = rec.lease_v2;
+                o->cached = got.lease_state;
+                o->durable = true;
+                o->durable_ms = rec.durable_ms;
+                o->create_guid = rec.create_guid;
+                o->persistent = true;
+                o->share_access = rec.share_access;
+                o->fs_lease_key = rec.fs_lease_key;
+                durable_table::entry pe;
+                pe.user = rec.user;
+                pe.create_guid = rec.create_guid;
+                pe.expires_ms = now_ms + rec.durable_ms;
+                pe.open = o;
+                pe.release = [sp, o, share, who, forget]()
+                {
+                    forget();
+                    release(*sp, *o, share, who);
+                };
+                t->parked[rec.id] = std::move(pe);
+            });
+        });
+    }
 }
 
 bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q,
@@ -2034,6 +2432,24 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
         r(status::access_denied, {});
         return;
     }
+    if (s.binding)
+    {
+        // A channel is the same user's: the session it joins answers for it from now on, with the key this sign-in
+        // made (Channel.SigningKey).
+        connection* primary = holder_of(sid);
+        const auto ps = primary ? primary->m_sessions.find(sid) : m_sessions.end();
+        if (!primary || s.guest || ps->second.who.user != s.who.user || ps->second.who.account != s.who.account)
+        {
+            m_sessions.erase(it);
+            r(status::access_denied, {});
+            return;
+        }
+        m_bind_due = true;
+        m_bind_sid = sid;
+        m_bind_key = s.keys.signing;
+    }
+    else if (m_cfg.sessions)
+        m_cfg.sessions->by_id[sid] = this;
     if (m_cfg.counters && !s.kerberos)
         ++(s.guest ? m_cfg.counters->logins_guest_ok : m_cfg.counters->logins_ntlm_ok);
     std::string mic;
@@ -2084,12 +2500,22 @@ void connection::do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, s
         }
     }
     const bool ro = t.ipc || t.share.read_only || (s->guest && !t.share.guest_writes);
+    const bool persistent_share = t.share.persistent;
     const uint32_t id = t.id;
     const bool ipc = t.ipc;
     s->trees.emplace(id, std::move(t));
     w->made_tree = id;
-    r(status::success, build_tree_connect(ipc ? share_pipe : share_disk, s->encrypt ? shareflag_encrypt : 0, 0,
-                                          ro ? access_read : access_all));
+    // A share asks a client on the internet to compress what it writes and is answered compressed (MS-SMB2 2.2.10).
+    const uint32_t compress = !ipc && m_wan && m_compress_send.algorithm ? shareflag_compress_data : 0;
+    // A share whose opens may be persistent is continuously available (MS-SMB2 2.2.10); a cluster's share is a DFS
+    // root.
+    const bool dfs = !ipc && !m_cfg.dfs_targets.empty();
+    const uint32_t caps = (!ipc && persistent_share && m_dialect >= dialect_300 ? share_cap_continuous_availability : 0) |
+                          (dfs ? share_cap_dfs : 0);
+    r(status::success, build_tree_connect(ipc ? share_pipe : share_disk,
+                                          (s->encrypt ? shareflag_encrypt : 0) | compress |
+                                              (dfs ? shareflag_dfs | shareflag_dfs_root : 0),
+                                          caps, ro ? access_read : access_all));
 }
 
 void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid,
@@ -2112,6 +2538,26 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     {
         open_pipe(w, sid, tid, q, std::move(r));
         return;
+    }
+    // A DFS path (MS-SMB2 3.3.5.9: the request's DFS flag) names the server and the share first.
+    if ((h.flags & flag_dfs) && !m_cfg.dfs_targets.empty())
+    {
+        std::string_view n = q.name;
+        while (n.starts_with('\\'))
+            n.remove_prefix(1);
+        const size_t first = n.find('\\');
+        if (first != std::string_view::npos)
+        {
+            const std::string_view rest = n.substr(first + 1);
+            const size_t second = rest.find('\\');
+            const std::string_view share = rest.substr(0, second);
+            if (share.size() == t.share.name.size() &&
+                std::equal(share.begin(), share.end(), t.share.name.begin(), [](char a, char b)
+                {
+                    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                }))
+                q.name = second == std::string_view::npos ? std::string() : std::string(rest.substr(second + 1));
+        }
     }
     if (durable_reconnect(w, sid, tid, q, r))
         return;
@@ -2990,8 +3436,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             };
             m_store.open(who, share, held, ask,
                          [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, answer, r, n2, fresh2,
-                          dir, asked, leased, oplock, aid, keep = again.lock()](fs::fs_err e, std::shared_ptr<fs::handle> hd,
-                                                                         fs::open_got got)
+                          dir, asked, leased, oplock, aid, ask, keep = again.lock()](fs::fs_err e,
+                                                                              std::shared_ptr<fs::handle> hd,
+                                                                              fs::open_got got)
             {
             if (!*alive)
                 return;
@@ -3012,6 +3459,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 waiting p;
                 p.req = h;
                 p.sealed = w->sealed;
+                p.channel = w->channel;
                 p.retry = keep;
                 m_pending.emplace(id, std::move(p));
                 w->async_id = id;
@@ -3071,8 +3519,14 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // Durable (MS-SMB2 3.3.5.9.6, 3.3.5.9.10): a file whose client caches its handle (a lease with H, a batch
             // oplock) is kept through a lost connection when asked, under a persistent id no other open shares.
             std::string durable_ctx_name, durable_ctx;
+            // Persistent (MS-SMB2 3.3.5.9.10): asked on a share that is continuously available, granted whatever
+            // the client caches.
+            bool persistent = false;
+            for (const create_context& c : q.contexts)
+                if (c.name == "DH2Q" && c.data.size() >= 32 && (le32(c.data, 4) & 2) && share.persistent)
+                    persistent = true;
             if (m_cfg.durable && !dir && !o.stream.size() &&
-                ((leased && (got.lease_state & fs::cache_handle)) ||
+                (persistent || (leased && (got.lease_state & fs::cache_handle)) ||
                  (!leased && oplock && oplock_of_cached(got.lease_state) == oplock_batch)))
             {
                 for (const create_context& c : q.contexts)
@@ -3080,11 +3534,14 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     {
                         const uint32_t asked_ms = le32(c.data, 0);
                         o.durable = true;
-                        o.durable_ms = asked_ms ? std::min<uint32_t>(asked_ms, 300000) : 60000;
+                        o.durable_ms = asked_ms ? std::min<uint32_t>(asked_ms, 300000) : (persistent ? 120000 : 60000);
                         o.create_guid.assign(c.data.substr(16, 16));
+                        o.persistent = persistent;
+                        o.share_access = q.share_access;
+                        o.fs_lease_key = ask.lease.key;
                         durable_ctx_name = "DH2Q";
                         put32(durable_ctx, o.durable_ms);
-                        put32(durable_ctx, 0);
+                        put32(durable_ctx, persistent ? 2 : 0);
                         break;
                     }
                     else if (c.name == "DHnQ" && c.data.size() >= 16)
@@ -3102,6 +3559,27 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             a.id = o.id;
             if (o.durable)
                 a.contexts.emplace_back(durable_ctx_name, durable_ctx);
+            if (o.persistent)
+            {
+                open_record rec;
+                rec.id = o.id.persistent;
+                rec.user = who.user;
+                rec.create_guid = o.create_guid;
+                rec.share = share.name;
+                rec.key = o.key;
+                rec.writable = o.writable;
+                rec.access = o.access;
+                rec.share_access = o.share_access;
+                rec.fs_lease_key = o.fs_lease_key;
+                rec.lease_key.assign(reinterpret_cast<const char*>(o.lease.key.data()), o.leased ? 16 : 0);
+                rec.lease_v2 = o.lease_v2;
+                rec.leased = o.leased;
+                rec.oplock = o.oplock;
+                rec.cached = o.cached;
+                rec.durable_ms = o.durable_ms;
+                m_cfg.durable->persistent[o.id.persistent] = persistent_line(rec);
+                m_cfg.durable->persistent_dirty = true;
+            }
             // AlSi: the room a new file asked for is what it is said to take until it is written (no space is held:
             // a file's bytes go to a staging file that grows as they come).
             for (const create_context& c : q.contexts)
@@ -3545,7 +4023,7 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
     std::string out;
     write_frame_length(out, msg.size());
     out += msg;
-    (m_push ? m_push : m_send)(std::move(out));
+    push_any(std::move(out));
 }
 
 void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t, std::string_view msg, reply r)
@@ -3729,6 +4207,7 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
         waiting p;
         p.req = h;
         p.sealed = w->sealed;
+        p.channel = w->channel;
         p.vid = vid;
         p.ranges = ranges;
         m_pending.emplace(aid, std::move(p));
@@ -3780,6 +4259,7 @@ void connection::do_change_notify(const std::shared_ptr<work>& w, const header& 
     waiting pw;
     pw.req = h;
     pw.sealed = w->sealed;
+    pw.channel = w->channel;
     pw.vid = vid;
     pw.notify = true;
     m_pending.emplace(aid, std::move(pw));
@@ -4133,6 +4613,7 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
     // when the frame is sealed and the answer's header, when the READ is the frame's one message, and its own head.
     const size_t room = w->parts.size() == 1 ? 4 + (w->sealed ? transform_size : 0) + header_size : 0;
     const size_t head = room + read_head_size;
+    w->compress = room && m_compress_send.algorithm && ((q.flags & read_request_compressed) || m_wan);
     // A buffer of a sent answer's when one is kept (spare_buffers, H8): no fault-and-zero of a fresh MiB per READ.
     auto buf = std::make_shared<std::string>();
     socketley::spare::take(*buf, head + q.length);
@@ -5566,8 +6047,67 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
     }
     if (do_file_control(o, q, r))
         return;
-    // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no offloaded copy (ODX: a token's read and write),
-    // which a client then copies with COPYCHUNK or itself; no other control.
+    // Multichannel: the addresses a client may open its other channels to (MS-SMB2 3.3.5.15.11).
+    if (q.ctl_code == fsctl_query_network_interface_info)
+    {
+        if (!m_cfg.sessions)
+        {
+            r(status::not_supported, {});
+            return;
+        }
+        const std::string out = network_interface_info(m_cfg.bound);
+        if (out.empty())
+        {
+            r(status::not_supported, {});
+            return;
+        }
+        if (out.size() > q.max_output)
+        {
+            r(status::buffer_too_small, {});
+            return;
+        }
+        r(status::success, build_ioctl(q.ctl_code, q.id, out));
+        return;
+    }
+    // DFS (MS-DFSC): a share of a cluster's node is a root whose targets are the share on every node, this one first.
+    if (q.ctl_code == fsctl_dfs_get_referrals && !m_cfg.dfs_targets.empty())
+    {
+        uint16_t level = 0;
+        std::string path;
+        if (!parse_dfs_referral_req(q.input, level, path) || level < 3)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        // \server\share[\path]: the share's root answers for all of it; a domain's referral (\domain) is none here.
+        std::vector<std::string_view> parts;
+        for (size_t at = 0; at < path.size();)
+        {
+            const size_t bs = std::min(path.find('\\', at), path.size());
+            if (bs > at)
+                parts.push_back(std::string_view(path).substr(at, bs - at));
+            at = bs + 1;
+        }
+        if (parts.size() < 2)
+        {
+            r(status::not_found, {});
+            return;
+        }
+        std::vector<std::string> targets;
+        for (const std::string& host : m_cfg.dfs_targets)
+            targets.push_back("\\" + host + "\\" + std::string(parts[1]));
+        const std::string consumed = "\\" + std::string(parts[0]) + "\\" + std::string(parts[1]);
+        const std::string out = build_dfs_referral(consumed, targets, 300);
+        if (out.size() > q.max_output)
+        {
+            r(status::buffer_overflow, {});
+            return;
+        }
+        r(status::success, build_ioctl(q.ctl_code, q.id, out));
+        return;
+    }
+    // No DFS otherwise, which a client is told as MS-SMB2 3.3.5.15.2 has it; no offloaded copy (ODX: a token's read
+    // and write), which a client then copies with COPYCHUNK or itself; no other control.
     r(q.ctl_code == fsctl_dfs_get_referrals ? status::fs_driver_required : status::not_supported, {});
 }
 

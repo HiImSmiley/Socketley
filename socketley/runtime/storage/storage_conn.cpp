@@ -25,6 +25,8 @@
 #include "s3_xml.h"
 #include "storage_instance.h"
 #include "smb/smb_listener.h"
+#include "ftp/ftp_listener.h"
+#include "../../shared/net/dns_feed.h"
 #include "nfs/nfs_listener.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
@@ -351,6 +353,7 @@ void s3_request::reset()
     chunked            = false;
     keep_alive         = true;
     expect_continue    = false;
+    apple_seen         = false;
     form.reset();
 }
 
@@ -628,6 +631,13 @@ void storage_run::sweep()
     if (m_nfs)
         m_nfs->sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 7200));
     sftp_sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 7200));
+    if (m_ftp)
+    {
+        // The passive span as the share file says it now.
+        if (const share_set* file = current_shares(); file && file->ftp_ports_lo)
+            m_ftp->set_ports(file->ftp_ports_lo, file->ftp_ports_hi);
+        m_ftp->sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 900));
+    }
     // Ten minutes after the start, then once a day.
     if (const int64_t now_ms = socketley::wall::now_ms_coarse(); m_orphan_sweep_ms == 0)
         m_orphan_sweep_ms = now_ms + 10 * 60 * 1000;
@@ -727,7 +737,8 @@ void storage_run::sweep()
         m_store.lifecycle_buckets() != 0 || m_store.any_doubt() || !m_access_logs.empty() || m_scrub.enabled() ||
         m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled() ||
         !m_locks_synced || m_locks.size() != 0 || (m_smb && m_smb->connections() != 0) ||
-        (m_nfs && (m_nfs->connections() != 0 || m_nfs->clients() != 0)) || sftp_connections() != 0)
+        (m_nfs && (m_nfs->connections() != 0 || m_nfs->clients() != 0)) || sftp_connections() != 0 ||
+        (m_ftp && m_ftp->connections() != 0))
         arm_sweep();
 }
 
@@ -751,6 +762,8 @@ void storage_run::on_turn()
     if (m_nfs)
         m_nfs->on_loop_turn();
     sftp_turn();
+    if (m_ftp)
+        m_ftp->on_loop_turn();
     if (m_wsd)
         m_wsd->on_loop_turn();
 }
@@ -775,6 +788,10 @@ void storage_run::stop()
     if (m_nfs)
         m_nfs->stop();
     sftp_stop();
+    if (m_ftp)
+        m_ftp->stop();
+    if (m_dns_sd)
+        dns_feed::write_records(m_owner.get_name(), {});
     if (m_mdns)
         m_mdns->stop();
     if (m_wsd)

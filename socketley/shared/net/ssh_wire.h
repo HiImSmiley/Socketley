@@ -27,7 +27,8 @@ enum msg : uint8_t
 
 // Disconnect reasons (RFC 4250 4.2.2).
 inline constexpr uint32_t disconnect_protocol_error = 2, disconnect_key_exchange_failed = 3,
-                          disconnect_mac_error = 5, disconnect_service_not_available = 7,
+                          disconnect_mac_error = 5, disconnect_compression_error = 6,
+                          disconnect_service_not_available = 7,
                           disconnect_by_application = 11, disconnect_too_many_connections = 12,
                           disconnect_auth_cancelled = 13, disconnect_no_more_auth_methods = 14;
 

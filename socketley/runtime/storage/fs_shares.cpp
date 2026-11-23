@@ -2,6 +2,7 @@
 #include "fs_shares.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <unordered_set>
 
@@ -81,7 +82,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "lock_home", "ftp_ports", "keytab"};
+    "bind_user", "mesh_login", "encrypt", "lock_home"};
 
 // A size: a number and K, M, G or T (powers of 1024); 0 for none.
 uint64_t size_of(std::string_view value)
@@ -199,6 +200,30 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail("audit_targets is a list of --notify-targets names separated by commas");
             continue;
         }
+        if (!cur && key == "ftp_ports")
+        {
+            // A span of ports, such as 40000-40099, that FTP's passive data connections are offered on.
+            const size_t dash = value.find('-');
+            uint32_t lo = 0, hi = 0;
+            const std::string_view a = trim(value.substr(0, dash)), b = dash == std::string_view::npos ? a : trim(value.substr(dash + 1));
+            const auto num = [](std::string_view t, uint32_t& n)
+            {
+                const auto r = std::from_chars(t.data(), t.data() + t.size(), n);
+                return !t.empty() && r.ec == std::errc() && r.ptr == t.data() + t.size();
+            };
+            if (!num(a, lo) || !num(b, hi) || lo < 1024 || hi > 65535 || lo > hi)
+                return fail("ftp_ports is a span of ports from 1024 to 65535, such as 40000-40099, not " + std::string(value));
+            out.ftp_ports_lo = static_cast<uint16_t>(lo);
+            out.ftp_ports_hi = static_cast<uint16_t>(hi);
+            continue;
+        }
+        if (!cur && key == "keytab")
+        {
+            if (value.empty() || value.front() != '/')
+                return fail("keytab is the absolute path of a keytab, such as /etc/socketley/ad.keytab");
+            out.keytab = std::string(value);
+            continue;
+        }
         if (!cur)
             return fail(key + " is no setting before the first [share]");
         if (key == "bucket")
@@ -276,12 +301,13 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail("case is sensitive or insensitive, not " + std::string(value));
             cur->case_sensitive = value == "sensitive";
         }
-        else if (key == "read_only" || key == "guest" || key == "browseable")
+        else if (key == "read_only" || key == "guest" || key == "browseable" || key == "persistent")
         {
             bool v = false;
             if (!on_off(value, v))
                 return fail(key + " is on or off, not " + std::string(value));
-            (key == "read_only" ? cur->read_only : key == "guest" ? cur->guest : cur->browseable) = v;
+            (key == "read_only" ? cur->read_only : key == "guest" ? cur->guest : key == "persistent" ? cur->persistent
+                                                                                               : cur->browseable) = v;
         }
         else if (key == "read" || key == "write" || key == "admin")
         {
@@ -319,9 +345,9 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 else if (p == "sftp")
                     cur->protocols |= share_sftp;
                 else if (p == "ftp")
-                    return fail(p + " is not served by this socketley yet; protocols names smb, nfs, sftp and webdav");
+                    cur->protocols |= share_ftp;
                 else
-                    return fail("protocols is a list of smb, nfs, sftp and webdav, not " + (p.empty() ? std::string("an empty name") : p));
+                    return fail("protocols is a list of smb, nfs, sftp, ftp and webdav, not " + (p.empty() ? std::string("an empty name") : p));
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;

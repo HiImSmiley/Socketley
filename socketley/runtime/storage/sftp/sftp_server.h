@@ -106,6 +106,9 @@ private:
     void do_statvfs(const req_ptr& q, bool by_handle);
     void do_fsync(const req_ptr& q);
     void do_copy_data(const req_ptr& q);
+    // check-file-handle and check-file-name (draft-ietf-secsh-filexfer-extensions-00 3.4): a range's hash, block by
+    // block or whole; the whole file's MD5 is its ETag where it is one, which is not read for it.
+    void do_check_file(const req_ptr& q, bool by_handle);
     void with_staging(uint32_t hid, std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb);
     // A size set through the open `hid` (0 for none: a staging made and committed for it).
     void set_size(const target& t, uint32_t hid, uint64_t size, std::function<void(fs::fs_err)> cb);

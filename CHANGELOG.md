@@ -64,6 +64,14 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   `--clients` alone (`403` for a token made for a resource server or for an
   application known only by its metadata address), and one account holds at most
   64 authorization codes that were not exchanged yet (`temporarily_unavailable`);
+- a storage's FTP port (`--ftp`, `--ftps`) takes a password in the clear only from
+  this machine and private networks, shows such a session only the shares whose
+  `from` names it and the guest shares, takes PORT and EPRT only to the client's own
+  address and a port of 1024 or more, and takes a TLS data connection only when it
+  resumes the control connection's TLS session;
+- an SMB 3.1.1 frame compressed with an algorithm the connection did not negotiate,
+  or one whose sizes do not add up, ends the connection; a share file's `protocols`
+  now takes `ftp`, and refuses only names it does not know;
 - a guest of the network drives (`--anonymous`) reaches only shares with
   `guest = on`, from private networks unless the share's `from` says otherwise
   (without a share file: every bucket, from private networks only), and writes only
@@ -95,6 +103,17 @@ index, and one saved before with its index on loses it, so give it `--search-bui
 A search runtime's `--schema` line takes its switches as bare words: `no-typo`, `stemming` and `decompound`
 where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are refused with the word to use, and a
 file holding one keeps the lines read before it, as any refused file does.
+### Added
+
+- Network drives: FTP and FTPS (`--ftp`, `--ftps`, `ftp_ports`), SMB 3.1.1
+  compression (LZ77, LZ77+Huffman, LZNT1, Pattern_V1), persistent handles on
+  `persistent = on` shares, DFS referrals across a storage cluster's nodes, NFS over
+  Kerberos (RPCSEC_GSS krb5, krb5i, krb5p), an Active Directory's keytab
+  (`keytab =`), share snapshots (`snapshot`, `snapshots`), DNS-SD in the storage's
+  zone, macOS AppleDouble files over WebDAV kept as the file's streams, SFTP's
+  `zlib@openssh.com` and `check-file`, and the Nextcloud clients (status.php, OCS,
+  Login Flow v2, `remote.php/dav`, chunked uploads).
+- idp: a KDC proxy (MS-KKDCP) at `POST /KdcProxy`.
 
 Three more come with the fleet:
 

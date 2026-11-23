@@ -267,6 +267,8 @@ public:
     bool adopt(int fd, std::string_view backlog);
     // Stops accepting and closes every connection; what the ring still owes them is waited for by drained().
     void stop();
+    // Stops accepting and keeps the connections it has: a port made for one connection (FTP's passive one).
+    void stop_accepting();
     bool listening() const { return m_listen_fd >= 0 || m_listen6_fd >= 0; }
 
     // True when the completion was one of this server's, and it is taken; the owner's own requests go first.
@@ -321,6 +323,11 @@ public:
 
     size_t size() const { return m_conns.size(); }
     bool empty() const { return m_conns.empty(); }
+    // Stopped, and nothing of it is left in the ring: a server made for a while (FTP's passive port) may be freed.
+    bool quiet() const
+    {
+        return m_stopped && m_conns.empty() && m_closing.empty() && !m_accept_pending && !m_accept6_pending;
+    }
     template <class F>
     void for_each(F&& f) const
     {

@@ -107,6 +107,35 @@ std::string accepted(uint32_t xid, uint32_t stat, std::string_view results, uint
     return w.take();
 }
 
+bool parse_gss_cred(std::string_view cred, gss_cred& out)
+{
+    xdr::reader r(cred);
+    const uint32_t version = r.u32();
+    out.proc = r.u32();
+    out.seq = r.u32();
+    out.service = r.u32();
+    out.handle = r.opaque(64);
+    return r.done() && version == 1 && out.proc <= gss_destroy && out.service >= gss_svc_none &&
+           out.service <= gss_svc_privacy;
+}
+
+std::string_view gss_signed_header(std::string_view record, const call& c)
+{
+    const size_t end = static_cast<size_t>(c.cred.data() - record.data()) + c.cred.size();
+    return end <= record.size() ? record.substr(0, end) : std::string_view();
+}
+
+std::string gss_init_res(std::string_view handle, uint32_t major, uint32_t minor, uint32_t window, std::string_view token)
+{
+    xdr::writer w;
+    w.opaque(handle);
+    w.u32(major);
+    w.u32(minor);
+    w.u32(window);
+    w.opaque(token);
+    return w.take();
+}
+
 std::string rpc_mismatch(uint32_t xid)
 {
     xdr::writer w = reply_head(xid, false);

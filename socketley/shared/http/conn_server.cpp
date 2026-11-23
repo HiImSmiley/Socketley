@@ -307,6 +307,17 @@ void conn_server::stop()
         close_conn(c);
 }
 
+void conn_server::stop_accepting()
+{
+    for (int* fd : {&m_listen_fd, &m_listen6_fd})
+        if (*fd >= 0)
+        {
+            ::shutdown(*fd, SHUT_RDWR);
+            m_loop.close_fd(*fd);
+            *fd = -1;
+        }
+}
+
 void conn_server::on_loop_turn()
 {
     std::erase_if(m_given, [this](int fd)

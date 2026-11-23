@@ -71,7 +71,7 @@ private:
     friend class quic_side;
     // An smb::connection as the port's are made: its answers by `send`, its asynchronous ones by `push`, `idle` told
     // when it takes frames again, and its work under the listener's bound.
-    std::unique_ptr<connection> open_connection(std::string peer, connection::send_fn send, connection::send_fn push,
+    std::shared_ptr<connection> open_connection(std::string peer, connection::send_fn send, connection::send_fn push,
                                                 std::function<void()> idle);
     // The connection's smb::connection, its answers written back on the server it came by.
     void start_smb(const std::shared_ptr<http::server_conn>& sc, std::string peer);
@@ -101,7 +101,13 @@ private:
 
     struct conn : http::server_conn
     {
-        std::unique_ptr<smb::connection> smb;
+        // Its smb::connection, or with `channel` the one whose session it was bound to (multichannel), which every
+        // channel of it holds.
+        std::shared_ptr<smb::connection> smb;
+        uint32_t channel{0};
+        // A binding that finished on this connection, taken up before its next frame.
+        std::shared_ptr<smb::connection> bound_to;
+        uint32_t bound_channel{0};
         bool refused{false};
         // Came by the relay node, its client named by the preamble.
         bool relayed{false};

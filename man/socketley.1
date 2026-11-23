@@ -1950,6 +1950,25 @@ Ends at once every SMB connection with a session of that id, of that user, or
 from that address (with or without its port), and prints how many. A client
 that still has the password signs in again; revoke it first to keep it out.
 .TP
+.IB storage " snapshot " "share name \fR[\fPremove\fR]\fP"
+Names the moment as a snapshot of the share (1 to 64 letters, digits,
+.BR . ,
+.B _
+and
+.BR \- ),
+or with
+.B remove
+takes the name away. Every version that was a file's latest at that moment is
+kept by the bucket's lifecycle, whatever its rules say, until the snapshot is
+removed, so "the state before the update" stays to be restored: Previous
+Versions on Windows lists the moment, and its files open as they were. Only a
+bucket that keeps versions takes one. The snapshots are kept in
+.IR <dir>/.fs/snapshots .
+.TP
+.IB storage " snapshots " "\fR[\fPshare\fR]\fP"
+Prints the snapshots, of one share or all: the share, the name, the moment
+(UTC), the bucket and the folder.
+.TP
 .IB mqtt " sessions"
 Prints the broker's sessions, from every shard, as a JSON array.
 Each entry has the client id, the user, whether the client is connected, the
@@ -10576,6 +10595,82 @@ changes it while the runtime is stopped, or with
 so does
 .BR import . See
 .BR "Network drives" .
+.IP
+A client of SMB 3.1.1 that offers compression (Windows 11 and Server 2022 with
+.B robocopy /compress
+or
+.BR "net use ... /compress" )
+has what it writes opened from any of the four algorithms of [MS-XCA] (LZNT1,
+LZ77, LZ77+Huffman and Pattern_V1, chained or not), each payload no larger than
+the message it says it is; a READ it asks compressed is answered so when a
+sample of it shrinks by an eighth, in LZ77 and, chained, Pattern_V1 for the runs
+at either end. A client over QUIC from the Internet is asked by its shares to
+compress, and has its READs compressed unasked; one on a LAN only when it asks.
+.TP
+.BI \-\-ftp " port" "\fR|\fP" address:port
+Serves the shares over FTP (RFC 959, with FEAT, UTF8, MLSD and MLST, SIZE, MDTM,
+REST, EPSV and EPRT) on this port of every address of
+.BR \-\-bind ,
+or of the one address given, such as
+.BR 21 .
+.B /
+lists the shares a user may see, each a folder; a share's files are the ones SMB,
+NFS and
+.B /~dav/
+see. With
+.BR \-\-tls ,
+a client switches to TLS with
+.B AUTH TLS
+(RFC 4217) and signs in after it with its access key and secret, or with a drive
+password of the
+.B \-\-idp
+runtime. Without TLS, a password is taken only from this machine and private
+networks, and such a session sees only the shares whose
+.B from
+names the client (a scanner, a camera) and those that take guests; from the
+Internet it is refused. With
+.BR \-\-anonymous ,
+.B anonymous
+or
+.B ftp
+signs in as a guest to the shares that take guests.
+.IP
+A data connection is passive (PASV, EPSV) on a port of the share file's
+.B ftp_ports
+(40000\-40099 without it), taken only from the client's own address, or active
+(PORT, EPRT) to the client's own address and a port of 1024 or more: no FXP and
+no bounce. With
+.B PROT P
+it speaks TLS and must resume the TLS session of its control connection, which the
+session ticket carries, so nobody else's connection is let into it (lftp, curl,
+FileZilla and WinSCP resume it); a share's files go over a data connection in the
+clear only where they could over the control connection.
+.B RETR
+reads a file as it was when its transfer began,
+.B STOR
+writes a copy that becomes the file when the transfer ends (after
+.BR REST ,
+from that offset),
+.B APPE
+adds to its end, and
+.B RNFR
+and
+.B RNTO
+rename without copying, as SMB does. One shard serves FTP. Port 21 needs root or
+CAP_NET_BIND_SERVICE.
+.B edit
+changes it while the runtime is stopped, or with
+.BR \-\-restart ;
+so does
+.BR import .
+.TP
+.BI \-\-ftps " port" "\fR|\fP" address:port
+Serves FTP as
+.B \-\-ftp
+does, in TLS from the first byte (implicit FTPS), such as
+.BR 990 .
+It needs
+.BR \-\-tls .
 .TP
 .BI \-\-nfs " port" "\fR|\fP" address:port
 Serves the shares whose
@@ -15681,6 +15776,83 @@ It keeps the next six seconds already buffered while the new stream's first segm
 is made.
 .
 .SS Network drives
+Before the first
+.B [share]
+of the share file,
+.B ftp_ports = 40000\-40099
+names the span of ports FTP's passive data connections are offered on (1024 to
+65535), and
+.B keytab = /etc/socketley/ad.keytab
+an Active Directory's keytab (made with
+.B ktpass
+or
+.BR msktutil ):
+a ticket of that domain for the storage's service signs in this storage's user of
+the principal's name, over SMB and NFS, beside the tickets of the
+.B \-\-idp
+runtime's KDC.
+.PP
+With
+.BR \-\-domain ,
+a dns runtime whose zones hold its first name serves the drives' services as
+DNS-SD records (RFC 6763, unicast:
+.BR b._dns-sd._udp ,
+.BR _smb._tcp ,
+.BR _adisk._tcp ,
+.BR _nfs._tcp ,
+.BR _ftp._tcp ,
+.BR _webdav(s)._tcp ),
+so the Finder lists them where mDNS does not reach; they are taken back when the
+runtime stops.
+.PP
+NFS clients sign in with Kerberos too (RPCSEC_GSS, RFC 2203: krb5, krb5i and
+krb5p), by the tickets the storage accepts over SMB; the principal's name is the
+user, mapped by a share's
+.B tls_user
+as a certificate's name is.
+.B mount \-o sec=krb5p
+needs
+.B rpc.gssd
+on the client. SECINFO offers krb5p, krb5i, krb5 and AUTH_SYS.
+.PP
+Over
+.BR /~dav/ ,
+the AppleDouble file
+.BI ._ name
+the Finder writes beside a file is kept as that file's streams (its FinderInfo
+in AFP_AfpInfo, its resource fork in AFP_Resource), which SMB clients read too,
+so S3 and Windows see no
+.B ._
+files; it is read back made of them, removed with them, and moved with the file.
+.PP
+Nextcloud's clients (the desktop client and
+.BR nextcloudcmd ,
+the Android and iOS apps) connect to the storage's address as to a Nextcloud
+server: status.php, OCS's capabilities and user, Login Flow v2 (a page of the
+storage where the user gives an access key and its secret, or a user and its
+password, which the app is given), and
+.BI /remote.php/dav/files/ user /
+(and
+.BR /remote.php/webdav/ ),
+which is what
+.B /~dav/
+shows that user, with Nextcloud's file ids, permissions and folder ETags that
+change with anything below them. Chunked uploads (v2) write their chunks beside
+the file under
+.B .socketley-uploads/
+and make the file of them in order when the client moves
+.BR .file .
+A request signed for S3 is S3's whatever its path; an unsigned one to a bucket
+named
+.BR status.php ,
+.BR ocs ,
+.B index.php
+or
+.B remote.php
+is Nextcloud's. The trash and versions views are answered empty (the drives'
+.B #recycle
+and Previous Versions hold them).
+.PP
 With
 .BR \-\-smb ,
 the buckets are network drives for Windows, macOS, Linux and phones, over SMB
@@ -15765,6 +15937,16 @@ media players take it.
 .BR off :
 left out of the list a client asks for (NetShareEnum), and still reached by its name.
 .TP
+.B persistent
+.BR on :
+continuously available over SMB 3 (CONTINUOUS_AVAILABILITY): a client's opens
+of it are persistent, kept through a restart of the worker (an update) in
+.IR <dir>/.fs/handles.<shard> ,
+their writes committed as the old worker ends, and taken back by the client when
+it connects again, for the time it asked (two minutes without it). What a worker
+that crashes had not committed is lost, as on any file server without
+write-through.
+.TP
 .B case
 .B insensitive
 (the default): an SMB client's name that is not there as written opens the key
@@ -15781,11 +15963,13 @@ The text the list shows beside it.
 .TP
 .B protocols
 .BR smb ,
-.B webdav
+.BR webdav ,
 .BR nfs ,
 .B sftp
+and
+.BR ftp ,
 or a list of them, the protocols it is offered over; all of them without it.
-FTP is refused by name, as this release does not serve it. A share over
+A share over
 NFS needs
 .B squash
 and
@@ -19465,6 +19649,14 @@ serves
 (SRV) and
 .B _kerberos
 (TXT, the realm) for it, so clients that look the KDC up find it.
+.IP
+The same KDC answers over HTTPS as a KDC proxy (MS-KKDCP):
+.B POST /KdcProxy
+on the provider's own port, so a client that reaches only 443 (through the
+entrance) still gets its tickets. MIT Kerberos takes it as
+.B kdc = https://auth.example.com/KdcProxy
+in its realm's section, Windows by the group policy "Specify KDC proxy servers
+for Kerberos clients". A message for another realm is refused.
 .TP
 .BI "\-\-issuer " url
 The https address the provider is reached at, which every token names. Default:

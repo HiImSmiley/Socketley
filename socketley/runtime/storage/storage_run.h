@@ -66,6 +66,8 @@
 #include "../../shared/storage/fs_backing.h"
 #include "../../shared/persist/watched_file.h"
 #include "fs_shares.h"
+#include "fs_snapshots.h"
+#include "nextcloud/nc_api.h"
 #include "storage_dav.h"
 #include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
@@ -221,6 +223,8 @@ struct s3_request
     bool   chunked{false};
     bool   keep_alive{true};
     bool   expect_continue{false};
+    // A WebDAV `._name` looked at as AppleDouble already (fell through to the object of that name).
+    bool   apple_seen{false};
     // The bucket came from the Host header and the whole path is the key.
     bool   vhost{false};
     // The Host header named a bucket's website, which serves its objects to anyone a policy lets read them.
@@ -343,6 +347,7 @@ namespace smb { class listener; struct smb_counters; }
 namespace nfs { class listener; }
 class storage_ssh_users;
 struct sftp_side;
+namespace ftp { class listener; }
 struct iam_state;
 
 struct response;
@@ -600,6 +605,12 @@ struct conn
     std::string parent_lease;
     // The share a WebDAV request's path named, whose folder it is in and whose names its answers give.
     std::shared_ptr<const dav_view> dav_share;
+    // Where a WebDAV request's hrefs begin: /~dav/, or a Nextcloud client's /remote.php/dav/files/<user>/, set for
+    // each request.
+    std::string dav_root{"/~dav/"};
+    // The request came by a Nextcloud path: its answers carry oc: properties; the user its path names.
+    bool        nextcloud{false};
+    std::string nc_user;
     // A missing key is answered AccessDenied, for a requester a policy lets read and not list, as S3 does.
     bool        hide_missing{false};
     // The grants the object's own ACL must give, the bucket's having left the request to them.
@@ -713,6 +724,8 @@ public:
     void sftp_turn();
     void sftp_stop();
     size_t sftp_connections() const;
+    // --ftp's and --ftps's ports, on shard 0.
+    bool ftp_start(std::string& err);
     bool listen_on(int fd);
     // A descriptor accepted somewhere else (the companion node), which becomes a
     // connection exactly as one of this run's own accepts does.
@@ -1152,6 +1165,20 @@ public:
     void app_body(const std::shared_ptr<conn>& c);
     void op_dav(const std::shared_ptr<conn>& c);
     void dav_body(const std::shared_ptr<conn>& c);
+    // Nextcloud's clients (storage_nextcloud.cpp): true when the path is one of theirs and the request is taken.
+    bool nc_request(const std::shared_ptr<conn>& c);
+    void nc_body(const std::shared_ptr<conn>& c);
+    void nc_history(const std::shared_ptr<conn>& c, const nextcloud::target& t);
+    void nc_upload(const std::shared_ptr<conn>& c, std::string user, std::string rest);
+    // The chunks under `chunks` of `bucket`, in order, made the file `key` by the file layer, then removed.
+    void nc_assemble(const std::shared_ptr<conn>& c, std::string bucket, std::string chunks, std::string key);
+    std::string nc_base(const std::shared_ptr<conn>& c) const;
+    std::string nc_login_path(std::string_view token) const;
+    // The app kinds of /~dav/ and of Nextcloud's paths, whose bodies app_body hands on.
+    static constexpr uint8_t app_dav_kind = 1, app_nextcloud_kind = 5;
+    // A macOS AppleDouble `._name` over WebDAV as the streams of `name` (AFP_AfpInfo, AFP_Resource), so S3 and
+    // Windows see no `._` files.
+    void dav_apple(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     void dav_propfind(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key);
     // PROPPATCH kept (share_P76 13, WebDAV): Windows' Win32 times and attributes into the header's fs part, every
     // other property as text in the file's stream dav:props, which PROPFIND of the file gives back.
@@ -1770,11 +1797,18 @@ private:
     std::shared_ptr<nfs::listener>   m_nfs;
     // SFTP's port with its host keys and SSH users (storage_sftp.cpp).
     std::shared_ptr<sftp_side>       m_sftp;
+    std::shared_ptr<ftp::listener>   m_ftp;
     // The drive told on the local link (mDNS/DNS-SD), on shard 0.
     std::unique_ptr<socketley::mdns::responder> m_mdns;
     // The drive shown in Windows' "Network" (WS-Discovery), on shard 0.
     std::unique_ptr<socketley::wsd::responder> m_wsd;
     std::string cfg_name_for_mdns() const;
+    // The drives' services as unicast DNS-SD records in the zone of the first --domain, for a dns runtime (dns_feed);
+    // whether they were written, so a stop takes them back.
+    void publish_dns_sd();
+    bool m_dns_sd{false};
+    // The hosts of the cluster's other nodes (set_cluster), each share's DFS targets beside this node.
+    std::vector<std::string> m_cluster_hosts;
 public:
     // --shares: the share file, looked at again at most once a second and read when it changed; a version refused
     // keeps the shares before it, and the log says why once.
@@ -1796,8 +1830,14 @@ public:
     // `socketley <storage> audit [count] [--user u] [--action a] [--json]`: every shard's latest audit lines, newest
     // last, as a table or as the JSON lines themselves; in storage_protect.cpp.
     static std::string audit_join(const std::vector<std::string>& words, const std::vector<std::string>& parts);
+    const std::vector<share_snapshot>& current_snapshots();
+    // `snapshot <share> <name> [remove]`, on shard 0: an error's text, empty when it was made (or removed).
+    std::string snapshot_verb(const std::vector<std::string>& words);
 private:
     socketley::watched<share_set> m_shares;
+    // The shares' snapshots (fs_snapshots.h), <dir>/.fs/snapshots, looked at again at most once a second.
+    socketley::watched<std::vector<share_snapshot>> m_snapshots;
+    uint64_t m_snapshots_looked{0};
     uint64_t m_shares_looked{0};
     authenticator*    m_auth;
     // The --idp runtime's sessions, verified here against the key it publishes.

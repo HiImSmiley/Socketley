@@ -52,6 +52,11 @@ bool storage_run::load_cluster_id(std::string& err)
 void storage_run::set_cluster(cluster_config cfg)
 {
     m_cluster_self = cfg.self;
+    // The other nodes' hosts, which the drives' DFS roots name beside this one.
+    m_cluster_hosts.clear();
+    for (const replication_target& p : cfg.peers)
+        if (!p.http.host.empty())
+            m_cluster_hosts.push_back(p.http.host);
     m_repl.set_sync(cfg.sync, cfg.sync_ms);
     m_repl.set_nodes(std::move(cfg.peers));
     m_store.set_mirror(true);

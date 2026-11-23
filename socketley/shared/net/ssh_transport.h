@@ -5,9 +5,9 @@
 // Ed25519, ECDSA P-256 or RSA host key (rsa-sha2-512/256, RFC 8332), or a certificate of one; the ciphers of
 // ssh_cipher.h; strict key exchange (kex-strict-s-v00@openssh.com,
 // against the Terrapin prefix truncation: sequence numbers reset at each NEWKEYS, nothing but the exchange before the
-// first); EXT_INFO with server-sig-algs for a client that asks (RFC 8308); and a new exchange after a GiB either way
-// or an hour, or whenever the client starts one. The ssh-userauth service is accepted here; every message of 50 and
-// up goes to the layers above.
+// first); EXT_INFO with server-sig-algs for a client that asks (RFC 8308); zlib@openssh.com, a zlib stream each way
+// from the sign-in on (ssh -C); and a new exchange after a GiB either way or an hour, or whenever the client starts
+// one. The ssh-userauth service is accepted here; every message of 50 and up goes to the layers above.
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -17,6 +17,8 @@
 
 #include "ssh_wire.h"
 #include "../crypto/ssh_cipher.h"
+#include "../util/deflate.h"
+#include "../util/inflate.h"
 
 typedef struct evp_pkey_st EVP_PKEY;
 
@@ -72,6 +74,8 @@ public:
     void disconnect(uint32_t reason, std::string_view why);
     // A new key exchange begun when the keys have carried enough or lasted long enough.
     void tick(int64_t now_ms);
+    // The user signed in, its USERAUTH_SUCCESS just sent: zlib@openssh.com, where it was chosen, compresses from here.
+    void authenticated();
 
     bool closed() const { return m_closed; }
     // The first exchange is done: the session's id is known and packets are sealed.
@@ -85,8 +89,12 @@ private:
     enum class kex_state { idle, sent_init, got_init, wait_newkeys };
     struct algos
     {
-        std::string kex, host, cipher_in, cipher_out, mac_in, mac_out;
+        std::string kex, host, cipher_in, cipher_out, mac_in, mac_out, comp_in, comp_out;
     };
+    // The next packet's payload opened from its zlib stream; false for one that is not, or opens past max_packet.
+    bool inflate_in(std::string& payload);
+    // Compression each way as the keys in use chose it, and whether it runs (after the sign-in).
+    void compression_chosen();
 
     bool take_version();
     bool take_packets(int64_t now_ms);
@@ -132,6 +140,16 @@ private:
     std::deque<std::pair<std::string, uint32_t>> m_upper;
     uint64_t m_bytes{0};
     int64_t m_kex_at_ms{0};
+    // zlib@openssh.com: chosen each way by the keys in use, running once the user signed in; one stream each way for
+    // the whole connection, its two-byte zlib header at its start.
+    bool m_authenticated{false};
+    bool m_auth_held{false};
+    bool m_zlib_in{false}, m_zlib_out{false};
+    bool m_zin_head{false}, m_zout_head{false};
+    std::unique_ptr<deflater> m_zout;
+    std::unique_ptr<inflater> m_zin;
+    // The compression of the keys the next NEWKEYS brings, each way.
+    bool m_zlib_in_next{false}, m_zlib_out_next{false};
 };
 
 }   // namespace socketley::ssh

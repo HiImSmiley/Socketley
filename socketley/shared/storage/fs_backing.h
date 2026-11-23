@@ -3,6 +3,9 @@
 // runtime (share_P76 14, "Grenze"). runtime/storage/storage_fs.cpp answers it with the object store, its policies
 // and its users; a unit or fuzz target answers it from memory. Every call answers once, through its callback, on the
 // loop that asked, and may answer before it returns.
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+
 #include <cstdint>
 #include <fnmatch.h>
 #include <cstring>
@@ -29,6 +32,8 @@ struct kerberos_check
 {
     bool        ok{false};
     std::string key;
+    // The encryption type of `key`, which GSS's per-message tokens (NFS's RPCSEC_GSS) are made under.
+    int32_t     key_etype{0};
     std::string answer;
     std::string error_token;
     std::string account, username, principal;
@@ -89,6 +94,11 @@ struct share
     uint64_t    max_file{0};
     // `quota`: the share's size, which its files together may not pass (0: none of its own).
     uint64_t    quota_bytes{0};
+    // `from` names the addresses it is offered to: its owner placed the clients there (a scanner), which may then use
+    // a protocol without TLS (plain FTP).
+    bool        from_named{false};
+    // `persistent = on`: SMB's opens of it may be persistent (CONTINUOUS_AVAILABILITY).
+    bool        persistent{false};
 };
 
 // Whether a name on the way to `key`, below the share's folder, is one its `veto` hides.
@@ -363,6 +373,29 @@ public:
     {
         (void)w;
         uid = gid = 1000;
+    }
+    // A password a client sent whole (FTP's PASS, SSH's password) checked as check_ntlm checks one: an NTLMv2 proof
+    // made of it here, so whatever keeps the user's NT hash (this backing's secrets, an idp's drive passwords) says.
+    virtual void check_password(const who& w, std::string user, std::string password, std::function<void(ntlm_check)> cb)
+    {
+        ntlm::authenticate a;
+        a.user = std::move(user);
+        a.domain = "WORKGROUP";
+        std::string challenge(8, '\0'), client(8, '\0');
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(challenge.data()), 8) != 1 ||
+            RAND_bytes(reinterpret_cast<unsigned char*>(client.data()), 8) != 1)
+        {
+            cb({});
+            return;
+        }
+        a.nt_response = ntlm::client_response(ntlm::nt_hash(password), a.user, a.domain, challenge, client, 0);
+        OPENSSL_cleanse(password.data(), password.size());
+        if (a.nt_response.empty())
+        {
+            cb({});
+            return;
+        }
+        check_ntlm(w, a, std::move(challenge), std::move(cb));
     }
     // Whether a sign-in check_ntlm gave an account still holds: the account not disabled or signed out, the device not
     // revoked. True for one of no account.

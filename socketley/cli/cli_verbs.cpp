@@ -61,6 +61,8 @@ constexpr verb verbs[] = {
     {"storage", "disconnect", "verb", shape::name_verb_rest, {}, "disconnect <session id|user|address>"},
     {"storage", "audit", "verb", shape::name_verb_rest, {}, "audit [count] [--user <name>] [--action <action>] [--json]"},
     {"storage", "share-file", "verb", shape::name_verb_rest, {}, "share-file [--set <text>]"},
+    {"storage", "snapshot", "verb", shape::name_verb_rest, {}, "snapshot <share> <name> [remove]"},
+    {"storage", "snapshots", "verb", shape::name_verb_rest, {}, "snapshots [share]"},
     {"dns", "lookup", "verb", shape::name_verb_rest, {}, "lookup <name> [type] [--client <address>] [--trace]"},
     {"dns", "flush", "verb", shape::name_verb_rest, {}, "flush [name]"},
     {"dns", "top", "verb", shape::name_verb_rest, {}, "top [--clients] [--blocked] [--count <n>] [--since <duration>]"},

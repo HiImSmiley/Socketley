@@ -1226,9 +1226,8 @@ bool if_resource(const fs::if_list& l, const std::string& bucket, const std::str
     k = path;
     if (l.resource.empty())
         return true;
-    const size_t at = l.resource.find("/~dav/");
     std::string decoded;
-    if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
+    if (!dav_url_rest(l.resource, v, decoded))
         return false;
     return split_dav(decoded, b, k, v);
 }

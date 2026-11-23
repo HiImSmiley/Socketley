@@ -201,6 +201,25 @@ bool parse_authenticate(std::string_view msg, authenticate& out)
     return true;
 }
 
+std::string client_response(std::string_view nt_hash, std::string_view user, std::string_view domain,
+                            std::string_view server_challenge, std::string_view client_challenge, uint64_t filetime)
+{
+    const std::string key = ntowf_v2(nt_hash, user, domain);
+    if (key.size() != 16 || server_challenge.size() != 8 || client_challenge.size() != 8)
+        return {};
+    // MS-NLMP 2.2.2.7: RespType and HiRespType 1, six reserved bytes, the time, the client's challenge, four reserved
+    // bytes, then the AV pairs (MsvAvEOL alone) and four more.
+    std::string blob("\x01\x01\0\0\0\0\0\0", 8);
+    for (int i = 0; i < 8; ++i)
+        blob += static_cast<char>((filetime >> (8 * i)) & 0xff);
+    blob += client_challenge;
+    blob.append(4, '\0');
+    blob.append(4, '\0');
+    blob.append(4, '\0');
+    const std::string proof = crypto::hmac_md5(key, std::string(server_challenge) + blob);
+    return proof.size() == 16 ? proof + blob : std::string();
+}
+
 bool verify(const authenticate& a, std::string_view ntowf2, std::string_view server_challenge,
             std::string& session_key)
 {

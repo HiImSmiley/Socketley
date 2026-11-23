@@ -25,6 +25,9 @@ struct share_rule
     bool guest{false};
     // Shown when a client lists the shares; a hidden one is still reached by its name.
     bool browseable{true};
+    // `persistent = on`: continuously available over SMB 3 -- its opens are kept through a restart of the worker
+    // (persistent handles, written to <dir>/.fs/handles.<shard>), and a client writes through.
+    bool persistent{false};
     // `case = sensitive`: names are looked up only as written (a share for Linux clients); `insensitive` (the default)
     // looks a missing name up again ignoring case.
     bool case_sensitive{false};
@@ -82,7 +85,7 @@ struct share_rule
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.
 std::string tls_user_of(const share_rule& r, std::string_view cn);
 
-inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4, share_sftp = 8;
+inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4, share_sftp = 8, share_ftp = 16;
 inline constexpr uint8_t share_audit_off = 0, share_audit_writes = 1, share_audit_all = 2;
 
 // Whether `sa` is this machine's or a private network's (loopback, RFC 1918, CGNAT, link-local, ULA): where a guest
@@ -98,6 +101,12 @@ struct share_set
     // `audit_targets = <name>, ...` before the first share: the --notify-targets the audit's lines and what clamd
     // found are sent to, beside the local audit ring.
     std::vector<std::string> audit_targets;
+    // `ftp_ports = 40000-40099` (global): the ports FTP's passive data connections are offered on; 0 and 0 for the
+    // default span.
+    uint16_t ftp_ports_lo{0}, ftp_ports_hi{0};
+    // `keytab = /etc/socketley/ad.keytab` (global): an Active Directory's keytab, whose tickets sign in this storage's
+    // user of the principal's name; empty for none.
+    std::string keytab;
 };
 
 // `text` as a share file; false with `why` naming the line and what is wrong with it.

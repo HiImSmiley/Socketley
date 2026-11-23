@@ -58,6 +58,7 @@ inline constexpr uint32_t object_name_invalid     = 0xC0000033;
 inline constexpr uint32_t object_name_not_found   = 0xC0000034;
 inline constexpr uint32_t object_name_collision   = 0xC0000035;
 inline constexpr uint32_t object_path_not_found   = 0xC000003A;
+inline constexpr uint32_t not_found               = 0xC0000225;
 inline constexpr uint32_t sharing_violation       = 0xC0000043;
 inline constexpr uint32_t file_lock_conflict      = 0xC0000054;
 inline constexpr uint32_t lock_not_granted        = 0xC0000055;
@@ -179,6 +180,9 @@ struct negotiate_req
     std::vector<uint16_t> signing;
     std::string netname;
     bool posix{false};
+    // COMPRESSION_CAPABILITIES: the algorithms offered, in the client's order, and its flags (chained).
+    std::vector<uint16_t> compression;
+    uint32_t compression_flags{0};
 };
 bool parse_negotiate(std::string_view msg, negotiate_req& out);
 
@@ -198,6 +202,9 @@ struct negotiate_resp
     bool     has_signing{false};
     // The POSIX extensions taken (the context echoed).
     bool     posix{false};
+    // The compression algorithms taken, in the client's order, and whether chained; none for no context.
+    std::vector<uint16_t> compression;
+    uint32_t compression_flags{0};
 };
 // The body of the answer, which follows its header in the message.
 std::string build_negotiate(const negotiate_resp& r);
@@ -219,7 +226,15 @@ std::string build_session_setup(uint16_t session_flags, std::string_view blob);
 
 inline constexpr uint8_t share_disk = 1, share_pipe = 2;
 inline constexpr uint32_t shareflag_manual_caching = 0, shareflag_no_caching = 0x30, shareflag_access_based_enum = 0x800,
-                          shareflag_encrypt = 0x8000;
+                          shareflag_encrypt = 0x8000, shareflag_compress_data = 0x00100000;
+// A TREE_CONNECT answer's Capabilities (MS-SMB2 2.2.10), and the share flags of a DFS root.
+inline constexpr uint32_t share_cap_dfs = 0x8, share_cap_continuous_availability = 0x10;
+inline constexpr uint32_t shareflag_dfs = 0x1, shareflag_dfs_root = 0x2;
+
+// MS-DFSC 2.2.2/2.2.4: REQ_GET_DFS_REFERRAL's path read, and RESP_GET_DFS_REFERRAL of root targets (version 3)
+// written: `consumed` the path it answers for (\server\share), each target a \host\share path.
+bool parse_dfs_referral_req(std::string_view in, uint16_t& max_level, std::string& path);
+std::string build_dfs_referral(std::string_view consumed, const std::vector<std::string>& targets, uint32_t ttl_secs);
 struct tree_connect_req
 {
     // "\\server\share" in UTF-8.
@@ -301,6 +316,8 @@ std::string build_close(uint16_t flags, const file_basics& b);
 // ─── FLUSH, READ, WRITE ─────────────────────────────────────────────────────
 bool parse_flush(std::string_view msg, file_id& id);
 
+// A READ that asks for its answer compressed (MS-SMB2 2.2.19).
+inline constexpr uint8_t read_request_compressed = 0x02;
 struct read_req
 {
     uint8_t  flags{0};

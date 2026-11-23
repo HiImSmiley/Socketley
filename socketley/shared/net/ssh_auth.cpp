@@ -57,6 +57,7 @@ void userauth::success(std::string_view user, std::string_view method)
     m_kbd_user.clear();
     const char ok = static_cast<char>(msg_userauth_success);
     m_t.send(std::string_view(&ok, 1));
+    m_t.authenticated();
 }
 
 bool userauth::failed_once()

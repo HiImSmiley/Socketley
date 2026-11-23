@@ -94,6 +94,7 @@ struct shard_call
         let_go        = 8,   // and checked, no longer counted
         pending_take  = 9,   // the sign-in `key` waiting for its second step, taken from the shard that keeps it
         presence      = 10,  // a session of the account `key` given (fields on=1) or ended, its sid and expiry `at`
+        kdc           = 11,  // a KDC message (field "req", hex) a KDC proxy took, answered by shard 0's KDC
     };
     op_t op{redeem};
     std::string key;

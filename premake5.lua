@@ -1830,6 +1830,9 @@ project "fuzz_smb_server"
     files {
         "test/fuzz/fuzz_smb_server.cpp",
         "socketley/runtime/storage/smb/smb_server.cpp",
+        "socketley/runtime/storage/smb/smb_compress.cpp",
+        "socketley/runtime/storage/smb/smb_ifinfo.cpp",
+        "socketley/shared/util/xpress.cpp",
         "socketley/runtime/storage/smb/smb_codec.cpp",
         "socketley/runtime/storage/smb/smb_crypto.cpp",
         "socketley/runtime/storage/smb/smb_info.cpp",
@@ -2022,6 +2025,8 @@ project "fuzz_nfs4"
         "socketley/shared/storage/fs_handles.cpp",
         "socketley/shared/crypto/ntlm.cpp",
         "socketley/shared/util/unicode.cpp",
+        "socketley/shared/crypto/krb5_gss.cpp",
+        "socketley/shared/crypto/krb5_crypto.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3361,6 +3366,38 @@ project "fuzz_decompress"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/snappy.cpp",
         "socketley/shared/util/zstd.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_ftp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_ftp.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/storage/ftp/ftp_codec.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_xpress"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_xpress.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/util/xpress.cpp"
     }
 
     fuzz_target_settings()
@@ -4760,6 +4797,37 @@ project "test_smb_crypto"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_xpress"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_xpress.cpp", "socketley/shared/util/xpress.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_smb_codec"
     kind "ConsoleApp"
     language "C++"
@@ -4992,7 +5060,7 @@ project "test_nfs4_server"
         "test/unit"
     }
 
-    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp", "socketley/shared/crypto/krb5_gss.cpp", "socketley/shared/crypto/krb5_crypto.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -5093,6 +5161,9 @@ project "test_smb_server"
     files {
         "test/unit/test_smb_server.cpp",
         "socketley/runtime/storage/smb/smb_server.cpp",
+        "socketley/runtime/storage/smb/smb_compress.cpp",
+        "socketley/runtime/storage/smb/smb_ifinfo.cpp",
+        "socketley/shared/util/xpress.cpp",
         "socketley/runtime/storage/smb/smb_codec.cpp",
         "socketley/runtime/storage/smb/smb_crypto.cpp",
         "socketley/runtime/storage/smb/smb_info.cpp",

@@ -96,6 +96,8 @@ private:
     void handle(const std::shared_ptr<conn>& c, request& rq);
     // The request answered by what it asks for, once the accounts are as current as handle() wants them.
     void route(const std::shared_ptr<conn>& c, request& rq);
+    // MS-KKDCP: a Kerberos client's KDC message over HTTPS, answered by this provider's KDC (--kerberos).
+    void kdc_proxy(const std::shared_ptr<conn>& c, request& rq);
     void respond(const std::shared_ptr<conn>& c, int status, std::string_view type, std::string_view body,
                  std::string_view extra_headers = {});
     void redirect(const std::shared_ptr<conn>& c, std::string_view location, std::string_view extra_headers = {});

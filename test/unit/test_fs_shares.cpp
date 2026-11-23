@@ -102,7 +102,6 @@ TEST_CASE("a setting this socketley's drives do not act on yet is refused by nam
 {
     CHECK(refusal("[okay]\nencrypt = required\n") == "line 2: encrypt is not taken yet by this socketley's network drives");
     CHECK(refusal("[okay]\nlock_home = node1\n") == "line 2: lock_home is not taken yet by this socketley's network drives");
-    CHECK(refusal("keytab = /etc/k\n") == "line 1: keytab is not taken yet by this socketley's network drives");
 }
 
 TEST_CASE("from names this machine and private networks only, SMB being served to no one on the internet")
@@ -154,7 +153,7 @@ TEST_CASE("the example share file is one the runtime takes")
     CHECK(s.shares[5].guest);
 }
 
-TEST_CASE("protocols names smb, nfs, sftp and webdav, all without it, and refuses what this socketley does not serve")
+TEST_CASE("protocols names smb, nfs, sftp, ftp and webdav, all without it, and refuses any other")
 {
     share_set s;
     std::string why;
@@ -169,8 +168,23 @@ TEST_CASE("protocols names smb, nfs, sftp and webdav, all without it, and refuse
     CHECK(s.shares[0].protocols == (socketley::storage::share_nfs | share_smb));
     REQUIRE(parse_shares("[eee]\nprotocols = sftp\n", s, why));
     CHECK(s.shares[0].protocols == socketley::storage::share_sftp);
-    CHECK(refusal("[a]\nprotocols = smb, ftp\n") == "line 2: ftp is not served by this socketley yet; protocols names smb, nfs, sftp and webdav");
-    CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb, nfs, sftp and webdav, not gopher");
+    REQUIRE(parse_shares("[fff]\nprotocols = ftp, smb\n", s, why));
+    CHECK(s.shares[0].protocols == (socketley::storage::share_ftp | share_smb));
+    CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb, nfs, sftp, ftp and webdav, not gopher");
+}
+
+TEST_CASE("ftp_ports and keytab are settings of the whole file, before the first share")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("ftp_ports = 40000-40099\nkeytab = /etc/socketley/ad.keytab\n[aaa]\nbucket = aaa\n", s, why));
+    CHECK(s.ftp_ports_lo == 40000);
+    CHECK(s.ftp_ports_hi == 40099);
+    CHECK(s.keytab == "/etc/socketley/ad.keytab");
+    CHECK(refusal("keytab = ad.keytab\n").starts_with("line 1: keytab is the absolute path of a keytab"));
+    CHECK(refusal("ftp_ports = 21-30\n").starts_with("line 1: ftp_ports is a span of ports from 1024 to 65535"));
+    CHECK(refusal("ftp_ports = 40099-40000\n").starts_with("line 1: ftp_ports is a span of ports"));
+    CHECK(refusal("[a]\nkeytab = /etc/k\n").starts_with("line 2: keytab"));
 }
 
 TEST_CASE("group:<name> grants the members of an IAM group, and nobody else")

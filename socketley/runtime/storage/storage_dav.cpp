@@ -39,7 +39,9 @@ enum app_kind : uint8_t
     app_share,
     app_ui,
     app_media,
+    app_nextcloud,
 };
+static_assert(app_dav == storage_run::app_dav_kind && app_nextcloud == storage_run::app_nextcloud_kind);
 
 constexpr uint64_t app_body_limit = 256 * 1024;
 // A folder's copy reads each of its objects whole, so one past this is refused rather than held.
@@ -75,6 +77,106 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
 {
     http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), m.mtime_ms, locks);
 }
+
+// A key whose last name is `._` and more: macOS's AppleDouble of the file of the rest of the name.
+bool apple_double_key(std::string_view key)
+{
+    const std::string_view name = key.substr(key.rfind('/') + 1);
+    return name.size() > 2 && name.starts_with("._") && name != "._.";
+}
+
+uint32_t be32_at(std::string_view s, size_t at)
+{
+    return static_cast<uint32_t>(static_cast<uint8_t>(s[at])) << 24 | static_cast<uint32_t>(static_cast<uint8_t>(s[at + 1])) << 16 |
+           static_cast<uint32_t>(static_cast<uint8_t>(s[at + 2])) << 8 | static_cast<uint8_t>(s[at + 3]);
+}
+
+void put_be32(std::string& o, uint32_t v)
+{
+    for (int i = 3; i >= 0; --i)
+        o += static_cast<char>((v >> (8 * i)) & 0xff);
+}
+
+// An AppleDouble file (RFC 1740, version 2, as macOS writes `._` files): the Finder's 32 bytes, the extended
+// attributes macOS packs behind them in the same entry, and the resource fork.
+struct apple_double
+{
+    std::string finder;
+    std::string attrs;
+    std::string resource;
+};
+
+// macOS's layout: two entries, the Finder's at 0x32, the resource fork after it; the attributes' own offsets count
+// from the file's start, so they are kept only where the Finder's entry stood there.
+constexpr uint32_t apple_finder_at = 26 + 2 * 12;
+
+bool parse_apple_double(std::string_view b, apple_double& out)
+{
+    if (b.size() < 26 || be32_at(b, 0) != 0x00051607 || be32_at(b, 4) != 0x00020000)
+        return false;
+    const uint16_t n = static_cast<uint16_t>(static_cast<uint8_t>(b[24]) << 8 | static_cast<uint8_t>(b[25]));
+    if (26 + size_t{12} * n > b.size())
+        return false;
+    for (uint16_t i = 0; i < n; ++i)
+    {
+        const size_t at = 26 + size_t{12} * i;
+        const uint32_t id = be32_at(b, at), off = be32_at(b, at + 4), len = be32_at(b, at + 8);
+        if (off > b.size() || len > b.size() - off)
+            return false;
+        const std::string_view e = b.substr(off, len);
+        if (id == 9)
+        {
+            out.finder.assign(e.substr(0, 32));
+            if (e.size() > 32 && off == apple_finder_at && n == 2)
+                out.attrs.assign(e.substr(32));
+        }
+        else if (id == 2)
+            out.resource.assign(e);
+    }
+    out.finder.resize(32, '\0');
+    return true;
+}
+
+std::string build_apple_double(const apple_double& a)
+{
+    std::string o;
+    put_be32(o, 0x00051607);
+    put_be32(o, 0x00020000);
+    o += "Mac OS X        ";
+    o += '\0';
+    o += '\2';
+    const uint32_t finder_len = 32 + static_cast<uint32_t>(a.attrs.size());
+    put_be32(o, 9);
+    put_be32(o, apple_finder_at);
+    put_be32(o, finder_len);
+    put_be32(o, 2);
+    put_be32(o, apple_finder_at + finder_len);
+    put_be32(o, static_cast<uint32_t>(a.resource.size()));
+    std::string finder = a.finder;
+    finder.resize(32, '\0');
+    o += finder;
+    o += a.attrs;
+    o += a.resource;
+    return o;
+}
+
+// AFP_AfpInfo as SMB's clients keep it (60 bytes): "AFP" and a NUL, version 1, a reserved word, the backup time
+// (never), the Finder's 32 bytes, ProDOS's 6 and 6 reserved.
+std::string afp_info_of(std::string_view finder)
+{
+    std::string o("AFP\0", 4);
+    put_be32(o, 0x00010000);
+    put_be32(o, 0);
+    put_be32(o, 0x80000000);
+    std::string f(finder);
+    f.resize(32, '\0');
+    o += f;
+    o.append(12, '\0');
+    return o;
+}
+
+constexpr std::string_view stream_afp_info = "AFP_AfpInfo", stream_resource = "AFP_Resource",
+                           stream_apple_attrs = "AFP_AppleDouble";
 
 // Dead properties as the stream dav:props keeps them: namespace, name and text of each.
 struct dead_prop
@@ -137,15 +239,15 @@ std::string dead_xml(const std::vector<dead_prop>& props)
 
 std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v)
 {
-    if (v && bucket == v->bucket && (key.starts_with(v->prefix) || std::string(key) + "/" == v->prefix))
+    if (v && !v->name.empty() && bucket == v->bucket && (key.starts_with(v->prefix) || std::string(key) + "/" == v->prefix))
     {
-        std::string h = "/~dav/";
+        std::string h = v->root;
         url_encode_to(h, v->name, true);
         h += '/';
         url_encode_to(h, key.size() > v->prefix.size() ? key.substr(v->prefix.size()) : std::string_view{}, true);
         return h;
     }
-    std::string h = "/~dav/";
+    std::string h = v ? v->root : std::string("/~dav/");
     if (!bucket.empty())
     {
         url_encode_to(h, bucket, true);
@@ -153,6 +255,13 @@ std::string dav_href(std::string_view bucket, std::string_view key, const dav_vi
     }
     url_encode_to(h, key, true);
     return h;
+}
+
+bool dav_url_rest(std::string_view url, const dav_view* v, std::string& rest)
+{
+    const std::string_view root = v ? std::string_view(v->root) : std::string_view("/~dav/");
+    const size_t at = url.find(root);
+    return at != std::string_view::npos && percent_decode(url.substr(at + root.size()), rest, false);
 }
 
 // The bucket and the key a path under /~dav/ names, the names checked and made NFC as every file protocol's are
@@ -226,6 +335,18 @@ bool storage_run::names_a_share(std::string_view name)
 
 bool storage_run::dav_route(const std::shared_ptr<conn>& c)
 {
+    // What an earlier request on the connection was routed to is not this one's.
+    c->share_grants = 0;
+    c->share_bucket.clear();
+    c->share_prefix.clear();
+    c->dav_share.reset();
+    // A Nextcloud client's hrefs begin at its files' root, which a view without a share carries.
+    if (c->dav_root != "/~dav/")
+    {
+        auto root = std::make_shared<dav_view>();
+        root->root = c->dav_root;
+        c->dav_share = std::move(root);
+    }
     const share_set* file = current_shares();
     if (!file)
         return true;
@@ -248,6 +369,7 @@ bool storage_run::dav_route(const std::shared_ptr<conn>& c)
     v->name      = r->name;
     v->bucket    = r->bucket;
     v->prefix    = r->prefix;
+    v->root      = c->dav_root;
     v->read_only = r->read_only;
     v->grants    = grants;
     v->veto      = r->veto;
@@ -292,11 +414,15 @@ bool storage_run::dav_destination(const std::shared_ptr<conn>& c, std::string_vi
 bool storage_run::app_request(const std::shared_ptr<conn>& c)
 {
     s3_request& r = c->req;
+    if (nc_request(c))
+        return true;
     if (r.vhost || r.bucket.empty() || r.bucket.front() != '~')
         return false;
     if (r.bucket == "~dav")
     {
         r.app = app_dav;
+        c->dav_root = "/~dav/";
+        c->nextcloud = false;
         op_dav(c);
     }
     else if (r.bucket == "~share")
@@ -326,6 +452,7 @@ void storage_run::app_body(const std::shared_ptr<conn>& c)
         case app_dav: dav_body(c); return;
         case app_share: share_body(c); return;
         case app_ui: ui_body(c); return;
+        case app_nextcloud: nc_body(c); return;
         default: send_error(c, make_error("InternalError")); return;
     }
 }
@@ -632,6 +759,12 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     }
     if (!app_login(c, "socketley"))
         return;
+    // A Nextcloud client's files are its own user's.
+    if (c->nextcloud && !c->nc_user.empty() && (!c->user || c->user->id != c->nc_user))
+    {
+        app_reply(c, 403, "Those are another user's files.\n");
+        return;
+    }
     // A path that begins with a share's name is in the share's bucket and folder, by its settings.
     if (!dav_route(c))
         return;
@@ -702,7 +835,7 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     }
     // A file's PUT streams down the S3 path as it arrives; anything else is read whole first, which is nothing for
     // the methods that carry no body.
-    if (r.method == "PUT" && file)
+    if (r.method == "PUT" && file && !apple_double_key(key))
     {
         dav_put(c, std::move(bucket), std::move(key));
         return;
@@ -864,6 +997,12 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     const std::string_view m = r.method;
     const bool folder_path = key.empty() || key.back() == '/';
 
+    if (!r.apple_seen && apple_double_key(key) &&
+        (m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE" || m == "PROPFIND" || m == "MOVE" || m == "COPY"))
+    {
+        dav_apple(c, std::move(bucket), std::move(key));
+        return;
+    }
     if (m == "PROPFIND")
     {
         dav_propfind(c, bucket, key);
@@ -1008,13 +1147,9 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 std::string dst_b, dst_k;
                 if (method != "DELETE")
                 {
-                    std::string_view dest = cc->req.header("destination");
-                    if (const size_t at = dest.find("/~dav/"); at != std::string_view::npos)
-                        dest = dest.substr(at + 6);
-                    else
-                        dest = {};
+                    const std::string_view dest = cc->req.header("destination");
                     std::string decoded;
-                    if (dest.empty() || !percent_decode(dest, decoded, false))
+                    if (!dav_url_rest(dest, cc->dav_share.get(), decoded))
                     {
                         app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                         return;
@@ -1154,10 +1289,9 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         }
         if (method == "COPY" || method == "MOVE")
         {
-            std::string_view dest = cc->req.header("destination");
-            const size_t at = dest.find("/~dav/");
+            const std::string_view dest = cc->req.header("destination");
             std::string decoded, dst_b, dst_k;
-            if (at == std::string_view::npos || !percent_decode(dest.substr(at + 6), decoded, false))
+            if (!dav_url_rest(dest, cc->dav_share.get(), decoded))
             {
                 app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                 return;
@@ -1380,19 +1514,20 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
     if (bucket.empty())
     {
         std::string x(multistatus_head);
-        dir_response(x, "/~dav/", "", 0);
+        const std::string root = c->dav_share ? c->dav_share->root : std::string("/~dav/");
+        dir_response(x, root, "", 0);
         if (children)
         {
             for (const std::string& name : dav_listed_shares(c))
             {
-                std::string h = "/~dav/";
+                std::string h = root;
                 url_encode_to(h, name, true);
                 h += '/';
                 dir_response(x, h, name, 0);
             }
             for (const bucket_info& b : m_store.buckets())
                 if (lists_bucket(c, b) && !names_a_share(b.name))
-                    dir_response(x, dav_href(b.name, {}), b.name, b.created_ms,
+                    dir_response(x, dav_href(b.name, {}, c->dav_share.get()), b.name, b.created_ms,
                                  b.owner.empty() ? default_owner : std::string_view(b.owner));
         }
         x += "</D:multistatus>";
@@ -1446,28 +1581,73 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 app_reply(cc, 404, "Not found.\n");
                 return;
             }
-            std::string x(multistatus_head);
-            const dav_view* v = cc->dav_share.get();
-            // A share's own folder is the share, by its name.
-            const std::string_view shown = v && prefix == v->prefix ? std::string_view(v->name)
-                                           : prefix.empty() ? std::string_view(bucket) : last_name(prefix);
-            dir_response(x, dav_href(bucket, prefix, v), shown, 0, {}, dav_lockdiscovery(bucket, prefix, v) + *quota);
-            if (children)
+            auto page = std::make_shared<list_page>(std::move(p));
+            const auto build = [this, weak, bucket, prefix, children, quota, page](const std::vector<uint64_t>& changes)
             {
-                // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
-                const auto locks = [this, &bucket, v](const std::string& path)
+                auto c2 = weak.lock();
+                if (!c2 || c2->dead)
+                    return;
+                const list_page& pg = *page;
+                std::string x(multistatus_head);
+                const dav_view* v = c2->dav_share.get();
+                const bool writable = !(v && v->read_only);
+                // A Nextcloud client's: the oc: properties, and each folder's ETag, which changes with anything below
+                // it (fs_notify), so the client walks only into folders that changed.
+                const auto nc_dir = [&](size_t i, const std::string& folder)
                 {
-                    return m_locks.size() && !m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())).empty()
-                               ? dav_lockdiscovery(bucket, path, v) : std::string{};
+                    if (!c2->nextcloud)
+                        return std::string();
+                    return "<D:getetag>\"" + std::to_string(i < changes.size() ? changes[i] : 0) + "\"</D:getetag>" +
+                           nextcloud::oc_props(fs::default_file_id(bucket, folder), true, writable, 0, false);
                 };
-                for (const std::string& sub : p.prefixes)
-                    dir_response(x, dav_href(bucket, sub, v), last_name(sub), 0, {}, locks(sub));
-                for (const list_entry& e : p.objects)
-                    if (e.key != prefix)
-                        file_response(x, dav_href(bucket, e.key, v), last_name(e.key), e.meta, locks(e.key));
+                // A share's own folder is the share, by its name.
+                const std::string_view shown = v && prefix == v->prefix && !v->name.empty() ? std::string_view(v->name)
+                                               : prefix.empty() ? std::string_view(bucket) : last_name(prefix);
+                dir_response(x, dav_href(bucket, prefix, v), shown, 0, {},
+                             dav_lockdiscovery(bucket, prefix, v) + *quota + nc_dir(0, prefix));
+                if (children)
+                {
+                    // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
+                    const auto locks = [this, &bucket, v](const std::string& path)
+                    {
+                        return m_locks.size() && !m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())).empty()
+                                   ? dav_lockdiscovery(bucket, path, v) : std::string{};
+                    };
+                    for (size_t i = 0; i < pg.prefixes.size(); ++i)
+                        dir_response(x, dav_href(bucket, pg.prefixes[i], v), last_name(pg.prefixes[i]), 0, {},
+                                     locks(pg.prefixes[i]) + nc_dir(i + 1, pg.prefixes[i]));
+                    for (const list_entry& e : pg.objects)
+                        if (e.key != prefix)
+                            file_response(x, dav_href(bucket, e.key, v), last_name(e.key), e.meta,
+                                          locks(e.key) + (c2->nextcloud ? nextcloud::oc_props(file_id_of(e.meta, bucket, e.key), false,
+                                                                                              writable, e.meta.size, false)
+                                                                        : std::string()));
+                }
+                x += "</D:multistatus>";
+                app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");
+            };
+            if (!cc->nextcloud)
+            {
+                build({});
+                return;
             }
-            x += "</D:multistatus>";
-            app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
+            // The folder's change values, its own first, asked of every shard.
+            if (!m_fs_backing)
+                m_fs_backing = std::make_shared<storage_backing>(*this);
+            std::vector<std::string> folders{prefix};
+            if (children)
+                folders.insert(folders.end(), page->prefixes.begin(), page->prefixes.end());
+            auto changes = std::make_shared<std::vector<uint64_t>>(folders.size());
+            auto left = std::make_shared<size_t>(folders.size());
+            fs::share sh;
+            sh.bucket = bucket;
+            for (size_t i = 0; i < folders.size(); ++i)
+                m_fs_backing->folder_change(fs::who{}, sh, folders[i], [changes, left, i, build](uint64_t v)
+                {
+                    (*changes)[i] = v;
+                    if (--*left == 0)
+                        build(*changes);
+                });
         };
         // Its children are every page of the folder; the folder alone is whether it has one entry.
         auto go = [this, bucket, q, answer, children]() mutable
@@ -1507,8 +1687,11 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             if (!c2 || c2->dead)
                 return;
             std::string x(multistatus_head);
+            const bool writable = !(c2->dav_share && c2->dav_share->read_only);
             file_response(x, dav_href(bucket, key, c2->dav_share.get()), last_name(key), m,
-                          dav_lockdiscovery(bucket, key, c2->dav_share.get()) + dead_xml(decode_dead(kept)));
+                          dav_lockdiscovery(bucket, key, c2->dav_share.get()) + dead_xml(decode_dead(kept)) +
+                              (c2->nextcloud ? nextcloud::oc_props(file_id_of(m, bucket, key), false, writable, m.size, false)
+                                             : std::string()));
             x += "</D:multistatus>";
             app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");
         });
@@ -1688,14 +1871,14 @@ void storage_run::dav_collection(const std::shared_ptr<conn>& c, const std::stri
         std::vector<std::pair<std::string, std::string>> links;
         for (const std::string& name : dav_listed_shares(c))
         {
-            std::string h = "/~dav/";
+            std::string h = c->dav_share ? c->dav_share->root : std::string("/~dav/");
             url_encode_to(h, name, true);
             h += '/';
             links.emplace_back(std::move(h), name + "/");
         }
         for (const bucket_info& b : m_store.buckets())
             if (lists_bucket(c, b) && !names_a_share(b.name))
-                links.emplace_back(dav_href(b.name, {}), b.name + "/");
+                links.emplace_back(dav_href(b.name, {}, c->dav_share.get()), b.name + "/");
         app_reply(c, 200, page("/", links), "text/html; charset=utf-8");
         return;
     }
@@ -2492,6 +2675,182 @@ void storage_run::dav_restore(const std::shared_ptr<conn>& c, std::string bucket
         {
             if (auto c2 = weak.lock(); c2 && !c2->dead)
                 app_reply(c2, rr.status == st::ok ? 204 : 500);
+        });
+    });
+}
+
+// ─── AppleDouble ────────────────────────────────────────────────────────────
+
+void storage_run::dav_apple(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    const size_t slash = key.rfind('/');
+    const std::string dir = slash == std::string::npos ? std::string() : key.substr(0, slash + 1);
+    const std::string base = dir + key.substr(dir.size() + 2);
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    // Not a file's: the object of that name, if any, as any other.
+    const auto as_object = [this](const std::shared_ptr<conn>& cc)
+    {
+        cc->req.apple_seen = true;
+        dav_body(cc);
+    };
+    std::weak_ptr<conn> weak = c;
+    m_store.stat_object(bucket, base, [this, weak, bucket, key, base, as_object](st r, const object_meta& m)
+    {
+        auto c = weak.lock();
+        if (!c || c->dead)
+            return;
+        const std::string_view method = c->req.method;
+        if (r != st::ok)
+        {
+            if (method == "PUT")
+                app_reply(c, 409, "The file this AppleDouble belongs to is not there.\n");
+            else
+                as_object(c);
+            return;
+        }
+        auto backing = m_fs_backing;
+        // The three streams read, then what the method does with them.
+        auto ad = std::make_shared<apple_double>();
+        auto have = std::make_shared<bool>(false);
+        const auto with_streams = [this, backing, c, bucket, base, ad, have](std::function<void()> then)
+        {
+            backing->read_stream_as(c, bucket, base, std::string(stream_afp_info), [=](fs::fs_err e, std::string info)
+            {
+                if (e == fs::fs_err::ok && info.size() >= 48)
+                {
+                    ad->finder = info.substr(16, 32);
+                    *have = true;
+                }
+                backing->read_stream_as(c, bucket, base, std::string(stream_resource), [=](fs::fs_err e2, std::string res)
+                {
+                    if (e2 == fs::fs_err::ok && !res.empty())
+                    {
+                        ad->resource = std::move(res);
+                        *have = true;
+                    }
+                    backing->read_stream_as(c, bucket, base, std::string(stream_apple_attrs),
+                                            [=](fs::fs_err e3, std::string attrs)
+                    {
+                        if (e3 == fs::fs_err::ok && !attrs.empty())
+                        {
+                            ad->attrs = std::move(attrs);
+                            *have = true;
+                        }
+                        then();
+                    });
+                });
+            });
+        };
+        // The streams of `dst` written from `a`, each it holds, the others removed.
+        const auto write_all = [this, backing, c, bucket](std::string dst, apple_double a,
+                                                          std::function<void(fs::fs_err)> done)
+        {
+            backing->write_stream_as(c, bucket, dst, std::string(stream_afp_info), afp_info_of(a.finder), false,
+                                     [=](fs::fs_err e)
+            {
+                if (e != fs::fs_err::ok)
+                {
+                    done(e);
+                    return;
+                }
+                backing->write_stream_as(c, bucket, dst, std::string(stream_resource), a.resource, a.resource.empty(),
+                                         [=](fs::fs_err e2)
+                {
+                    if (e2 != fs::fs_err::ok && e2 != fs::fs_err::not_found)
+                    {
+                        done(e2);
+                        return;
+                    }
+                    backing->write_stream_as(c, bucket, dst, std::string(stream_apple_attrs), a.attrs, a.attrs.empty(),
+                                             [=](fs::fs_err e3)
+                    {
+                        done(e3 == fs::fs_err::not_found ? fs::fs_err::ok : e3);
+                    });
+                });
+            });
+        };
+        const auto status = [](fs::fs_err e) { return fs::http_status(e); };
+        if (method == "PUT")
+        {
+            apple_double a;
+            if (!parse_apple_double(c->body, a))
+            {
+                app_reply(c, 415, "That is no AppleDouble file.\n");
+                return;
+            }
+            write_all(base, std::move(a), [this, c, status](fs::fs_err e)
+            {
+                if (e == fs::fs_err::ok)
+                    app_reply(c, 201, {});
+                else
+                    app_reply(c, status(e), "The AppleDouble could not be kept.\n");
+            });
+            return;
+        }
+        if (method == "DELETE")
+        {
+            write_all(base, apple_double{}, [this, c, status](fs::fs_err e)
+            {
+                app_reply(c, e == fs::fs_err::ok ? 204 : status(e), {});
+            });
+            return;
+        }
+        if (method == "MOVE")
+        {
+            // A file's streams went with it when it was renamed; its AppleDouble has nothing left to move.
+            app_reply(c, 201, {});
+            return;
+        }
+        with_streams([this, c, bucket, key, base, ad, have, m, as_object, write_all, status]()
+        {
+            if (c->dead)
+                return;
+            if (!*have)
+            {
+                as_object(c);
+                return;
+            }
+            const std::string_view method = c->req.method;
+            if (method == "COPY")
+            {
+                const std::string_view dest = c->req.header("destination");
+                std::string decoded, dst_b, dst_k;
+                if (!dav_url_rest(dest, c->dav_share.get(), decoded) || decoded.empty() || !dav_destination(c, decoded) ||
+                    !split_dav(decoded, dst_b, dst_k, c->dav_share.get()) || dst_b != bucket || !apple_double_key(dst_k))
+                {
+                    app_reply(c, 400, "An AppleDouble is copied to another one in its bucket.\n");
+                    return;
+                }
+                const size_t s2 = dst_k.rfind('/');
+                const std::string ddir = s2 == std::string::npos ? std::string() : dst_k.substr(0, s2 + 1);
+                write_all(ddir + dst_k.substr(ddir.size() + 2), *ad, [this, c, status](fs::fs_err e)
+                {
+                    app_reply(c, e == fs::fs_err::ok ? 201 : status(e), {});
+                });
+                return;
+            }
+            const std::string blob = build_apple_double(*ad);
+            if (method == "PROPFIND")
+            {
+                object_meta shown = m;
+                shown.size = blob.size();
+                shown.content_type = std::string_view("application/octet-stream");
+                std::string x(multistatus_head);
+                file_response(x, dav_href(bucket, key, c->dav_share.get()), last_name(key), shown);
+                x += "</D:multistatus>";
+                app_reply(c, 207, std::move(x), "application/xml; charset=utf-8");
+                return;
+            }
+            response resp;
+            resp.status = 200;
+            resp.headers.emplace_back("Content-Type", "application/octet-stream");
+            resp.head_only = method == "HEAD";
+            resp.has_length_override = resp.head_only;
+            resp.length_override = blob.size();
+            if (!resp.head_only)
+                resp.body = blob;
+            send_response(c, std::move(resp));
         });
     });
 }

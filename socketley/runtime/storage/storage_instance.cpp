@@ -121,6 +121,18 @@ std::string storage_instance::nfs_host() const
     return socketley::storage::smb::parse_nfs_flag(m_nfs, f) ? f.host : std::string{};
 }
 
+uint16_t storage_instance::ftp_port(bool implicit) const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_nfs_flag(implicit ? m_ftps : m_ftp, f) ? f.port : 0;
+}
+
+std::string storage_instance::ftp_host(bool implicit) const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_nfs_flag(implicit ? m_ftps : m_ftp, f) ? f.host : std::string{};
+}
+
 void storage_instance::set_shares(std::string_view f)
 {
     if (f == m_shares)
@@ -191,7 +203,7 @@ bool storage_instance::drive_verb(uint64_t ticket, const worker_proto::verb_call
             answer_verb(ticket, get_shard_index() == 0 ? share_file_verb(call.words) : std::string());
         return true;
     }
-    if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect" && v != "audit")
+    if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect" && v != "audit" && v != "snapshot" && v != "snapshots")
         return false;
     if (call.pass == worker_proto::verb_pass::join)
     {

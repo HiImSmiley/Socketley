@@ -15,7 +15,7 @@ inline constexpr uint32_t auth_none = 0, auth_sys = 1, rpcsec_gss = 6, auth_tls 
 inline constexpr uint32_t accept_success = 0, prog_unavail = 1, prog_mismatch = 2, proc_unavail = 3,
                           garbage_args = 4, system_err = 5;
 inline constexpr uint32_t auth_badcred = 1, auth_rejectedcred = 2, auth_badverf = 3, auth_rejectedverf = 4,
-                          auth_tooweak = 5;
+                          auth_tooweak = 5, rpcsec_gss_credproblem = 13, rpcsec_gss_ctxproblem = 14;
 // No record is longer than this; a client's WRITE of 1 MiB fits with room.
 inline constexpr size_t max_record = 2u << 20;
 
@@ -47,6 +47,24 @@ struct call
 // A record as a CALL; false for one that is not (a REPLY, an RPC version other than 2, a malformed header).
 bool parse_call(std::string_view record, call& out);
 bool parse_auth_sys(std::string_view cred, auth_sys_cred& out);
+
+// RPCSEC_GSS (RFC 2203 5): the credential of version 1, and its procedures and services.
+inline constexpr uint32_t gss_data = 0, gss_init = 1, gss_continue_init = 2, gss_destroy = 3;
+inline constexpr uint32_t gss_svc_none = 1, gss_svc_integrity = 2, gss_svc_privacy = 3;
+// The highest sequence number a context takes (RFC 2203 5.3.3.1).
+inline constexpr uint32_t gss_maxseq = 0x80000000u;
+struct gss_cred
+{
+    uint32_t proc{0};
+    uint32_t seq{0};
+    uint32_t service{0};
+    std::string_view handle;
+};
+bool parse_gss_cred(std::string_view cred, gss_cred& out);
+// The call's header as RPCSEC_GSS's verifier signs it: from the xid to the end of the credential.
+std::string_view gss_signed_header(std::string_view record, const call& c);
+// rpc_gss_init_res (RFC 2203 5.2.3.1).
+std::string gss_init_res(std::string_view handle, uint32_t major, uint32_t minor, uint32_t window, std::string_view token);
 
 // The accepted reply to `xid` with `results` (accept_success), or its other accept states; a PROG_MISMATCH names the
 // versions taken. `verf_flavor`/`verf` the server's verifier (AUTH_NONE but for the TLS probe's STARTTLS).

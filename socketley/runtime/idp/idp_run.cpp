@@ -42,6 +42,7 @@
 #include "../../shared/http/cookie.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/der.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/text_list.h"
@@ -868,6 +869,8 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         ssh_user_cert(c, rq);
     else if (p == "/ssh/krl" && get)
         ssh_krl(c);
+    else if (p == "/KdcProxy" && post)
+        kdc_proxy(c, rq);
     else if (p == "/userinfo" && (get || post))
         userinfo(c, rq);
     else if (p == "/users" && get)
@@ -890,7 +893,7 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
              p == "/token" || p == "/userinfo" || p == "/users" || p == "/groups" || p == "/logout" || p == "/" || p.starts_with("/account") ||
              p == "/device" || p == "/device_authorization" || p == "/ssh/ca.pub" || p == "/ssh/user-cert" ||
-             p == "/ssh/krl")
+             p == "/ssh/krl" || p == "/KdcProxy")
         respond(c, 405, "text/plain", "method not allowed\n");
     else
         respond(c, 404, "text/plain", "not found\n");
@@ -2480,6 +2483,95 @@ void idp_run::ssh_ca_pub(const std::shared_ptr<conn>& c)
         return;
     }
     respond(c, 200, "text/plain", m_ssh_ca_line + "\n", any_origin);
+}
+
+void idp_run::kdc_proxy(const std::shared_ptr<conn>& c, request& rq)
+{
+    // MS-KKDCP 2.2.2: KDC-PROXY-MESSAGE ::= SEQUENCE { kerb-message [0] OCTET STRING, target-domain [1]
+    // GeneralString OPTIONAL, dclocator-hint [2] INTEGER OPTIONAL }, the message behind its four-byte TCP length.
+    if (!m_owner.get_kerberos_port())
+    {
+        respond(c, 404, "text/plain", "this provider runs no KDC (--kerberos)\n");
+        return;
+    }
+    std::string_view in = rq.body, seq, field, kerb, realm;
+    uint8_t tag = 0;
+    bool ok = rq.body.size() <= 64 * 1024 && der::take(in, tag, seq) && tag == der::sequence && in.empty();
+    while (ok && !seq.empty())
+    {
+        std::string_view inner;
+        ok = der::take(seq, tag, field);
+        if (!ok)
+            break;
+        if (tag == der::context(0))
+            ok = der::take(field, tag, inner) && tag == der::octets && (kerb = inner, true);
+        else if (tag == der::context(1))
+            ok = der::take(field, tag, inner) && tag == 0x1B && (realm = inner, true);
+    }
+    uint32_t len = 0;
+    if (ok && kerb.size() > 4)
+        len = static_cast<uint32_t>(static_cast<uint8_t>(kerb[0])) << 24 | static_cast<uint32_t>(static_cast<uint8_t>(kerb[1])) << 16 |
+              static_cast<uint32_t>(static_cast<uint8_t>(kerb[2])) << 8 | static_cast<uint8_t>(kerb[3]);
+    if (!ok || kerb.size() <= 4 || len != kerb.size() - 4)
+    {
+        respond(c, 400, "text/plain", "not a KDC-PROXY-MESSAGE\n");
+        return;
+    }
+    const std::string ours = socketley::idp::realm_of(m_owner.get_domains());
+    if (!realm.empty() && realm != ours)
+    {
+        respond(c, 400, "text/plain", "this proxy serves the realm " + ours + " only\n");
+        return;
+    }
+    const auto answer = [this, c](std::string_view reply)
+    {
+        if (reply.empty())
+        {
+            respond(c, 503, "text/plain", "the KDC gave no answer\n");
+            return;
+        }
+        std::string framed;
+        for (int i = 3; i >= 0; --i)
+            framed += static_cast<char>((reply.size() >> (8 * i)) & 0xff);
+        framed += reply;
+        respond(c, 200, "application/kerberos",
+                der::tlv(der::sequence, der::tlv(der::context(0), der::tlv(der::octets, framed))));
+    };
+    const std::string req(kerb.substr(4));
+    if (m_kdc)
+    {
+        answer(m_kdc->answer(req));
+        return;
+    }
+    // The KDC is shard 0's; the connection waits for its answer.
+    std::weak_ptr<conn> weak = c;
+    c->waiting = true;
+    if (!cross(0, shard_call{shard_call::kdc, "kdc", {{"req", hex_encode(req)}}, 0},
+               [this, weak](bool delivered, std::string_view reply)
+               {
+                   auto cc = weak.lock();
+                   if (!cc || cc->dead)
+                       return;
+                   cc->waiting = false;
+                   std::string out;
+                   if (!delivered || !hex_decode(reply, out) || out.empty())
+                       respond(cc, 503, "text/plain", "the KDC gave no answer\n");
+                   else
+                   {
+                       std::string framed;
+                       for (int i = 3; i >= 0; --i)
+                           framed += static_cast<char>((out.size() >> (8 * i)) & 0xff);
+                       framed += out;
+                       respond(cc, 200, "application/kerberos",
+                               der::tlv(der::sequence, der::tlv(der::context(0), der::tlv(der::octets, framed))));
+                   }
+                   if (!cc->waiting)
+                       m_http.resume(cc);
+               }))
+    {
+        c->waiting = false;
+        respond(c, 503, "text/plain", "the KDC is not reachable\n");
+    }
 }
 
 void idp_run::ssh_krl(const std::shared_ptr<conn>& c)
@@ -5350,6 +5442,17 @@ void idp_run::shard_answer(uint64_t ticket, std::string_view payload)
             }
             note_session(call.key, sid, call.at, on);
             mgr->requests().complete_deferred(ticket, request_status::ok, {});
+            return;
+        }
+        case shard_call::kdc:
+        {
+            std::string req, reply;
+            for (const auto& [k, v] : call.fields)
+                if (k == "req" && !hex_decode(v, req))
+                    req.clear();
+            if (m_kdc && !req.empty())
+                reply = m_kdc->answer(req);
+            mgr->requests().complete_deferred(ticket, request_status::ok, hex_encode(reply));
             return;
         }
         case shard_call::pending_take:

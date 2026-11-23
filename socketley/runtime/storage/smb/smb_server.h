@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "smb_codec.h"
+#include "smb_compress.h"
 #include "smb_crypto.h"
 #include "smb_info.h"
 #include "smb_rpc.h"
@@ -73,6 +74,14 @@ struct durable_table
     };
     std::unordered_map<uint64_t, entry> parked;
     static constexpr size_t max_parked = 16384;
+    // Persistent opens (a `persistent = on` share, CONTINUOUS_AVAILABILITY): a line each by persistent id, written to
+    // `path` (<dir>/.fs/handles.<shard>) once a second when they changed, so a worker started again (an update)
+    // parks them as its predecessor left them and their clients take them back.
+    std::string path;
+    std::map<uint64_t, std::string> persistent;
+    bool persistent_dirty{false};
+    // The lines written, when they changed; false with `why` when the file could not be.
+    bool save(std::string& why);
 
     void expire(uint64_t now_ms)
     {
@@ -110,6 +119,20 @@ struct server_config
     std::shared_ptr<smb_counters> counters;
     // Durable opens kept while their client reconnects; none keeps none.
     std::shared_ptr<durable_table> durable;
+    // A node of a storage cluster: the hosts of every node, this one first, which each share is a DFS root of
+    // (MS-DFSC), so a client goes on at another node when one is gone; empty for no DFS.
+    std::vector<std::string> dfs_targets;
+    // The shard's signed-in sessions by id and the connection holding each, which a second connection's binding
+    // (multichannel) joins; none takes no binding.
+    std::shared_ptr<struct session_registry> sessions;
+    // The address the port listens on, empty for every one: what a multichannel client is told it may connect to.
+    std::string bound;
+};
+
+class connection;
+struct session_registry
+{
+    std::unordered_map<uint64_t, connection*> by_id;
 };
 
 // The shard a session ID was given on.
@@ -118,7 +141,7 @@ inline uint8_t shard_of_session(uint64_t id)
     return static_cast<uint8_t>(id >> 56);
 }
 
-class connection
+class connection : public std::enable_shared_from_this<connection>
 {
 public:
     using send_fn = std::function<void(std::string frame)>;
@@ -132,6 +155,21 @@ public:
     // A frame's bytes behind its 4-byte length, from `off` of those given; its answer goes out through `send`, perhaps
     // before this returns.
     void take(std::string frame, size_t off = 0);
+    // Multichannel (MS-SMB2 3.3.5.5): another connection of the client bound to a session of this one is a channel
+    // of it, its frames taken here, answered through its own send and push, its message ids its own window (carried
+    // over from where it stands), its requests and answers signed with the channel's key.
+    uint32_t add_channel(send_fn send, send_fn push, std::function<void()> idle, uint64_t session,
+                         std::string signing_key, uint64_t seq_low, uint64_t seq_high, std::deque<bool> seq_used);
+    void take_on(uint32_t channel, std::string frame, size_t off = 0);
+    // A channel's connection went; the last of all of them going ends the connection as closing() does.
+    void channel_gone(uint32_t channel);
+    // This connection's own transport went: false when no channel is left, and the caller ends it with closing().
+    bool primary_gone();
+    // Where a binding that finished on this connection is told: the connection it is a channel of now, and which.
+    void set_on_bound(std::function<void(std::shared_ptr<connection> primary, uint32_t channel)> fn)
+    {
+        m_on_bound = std::move(fn);
+    }
     // Whether it takes no more frames for now: as many as it answers at once are under way, or one that waits for
     // them all is.
     bool busy() const { return m_barrier || m_inflight >= max_inflight || m_arrivals.size() >= max_inflight; }
@@ -158,10 +196,22 @@ public:
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
     // Where an asynchronous answer goes, a frame of its own sent whenever it is made (`send` when unset).
     void set_push(send_fn fn) { m_push = std::move(fn); }
+    // A client on the internet (over QUIC), whose READs a share compresses unasked: a LAN's are faster sent whole.
+    void set_wan(bool on) { m_wan = on; }
     // The connection is over: every open file's writes are committed as a close would.
     void closing();
     // Once a second or so: the files written and quiet since are committed.
     void tick();
+    // The persistent opens the durable table's file holds, each opened again and parked for its client to take back.
+    static void restore_persistent(const server_config& cfg, fs::backing& store, uint64_t now_ms);
+    // A persistent open as that file keeps it.
+    struct open_record
+    {
+        uint64_t    id{0};
+        std::string user, create_guid, share, key, fs_lease_key, lease_key;
+        bool        writable{false}, lease_v2{false}, leased{false}, oplock{false};
+        uint32_t    access{0}, share_access{0}, cached{0}, durable_ms{0};
+    };
     // What a sign-in may hold before it is done (audit R12-H1): sessions begun and not finished on a connection, the
     // client's NTLM NEGOTIATE and SPNEGO mechanism list kept for the MIC, and the time to finish it or to negotiate.
     static constexpr size_t   max_signing_in   = 4;
@@ -188,7 +238,14 @@ public:
     // Whether a session of it is `who`: its id (hex, as `sessions` prints it), its user or its client's address.
     bool matches(std::string_view who) const;
     // Ended at once, as a revocation ends it.
-    void disconnect() { end(); }
+    void disconnect()
+    {
+        // Every channel's connection with it.
+        for (auto& [id, ch] : m_channels)
+            ch.push({});
+        end();
+    }
+    bool primary_alive() const { return m_primary_alive; }
     void count_answer(uint16_t command, uint32_t status);
     // The mechanisms NEGOTIATE's SPNEGO token offers: Kerberos first where the backing takes tickets, then NTLM.
     std::string offered_mechs();
@@ -228,6 +285,8 @@ private:
         bool       mic_due{false};
         // The script's on_session has allowed it.
         bool       hooked{false};
+        // A binding's sign-in (multichannel): the session is another connection's, which this one joins.
+        bool       binding{false};
         // When its sign-in began, which it has a bound to finish in.
         uint64_t   began_ms{0};
         std::string key;
@@ -274,6 +333,11 @@ private:
         bool       durable{false};
         uint32_t   durable_ms{0};
         std::string create_guid;
+        // Persistent too: written to the durable table's file, so a worker started again keeps it; and what it was
+        // opened with, which the next worker opens it with again.
+        bool       persistent{false};
+        uint32_t   share_access{0};
+        std::string fs_lease_key;
         // A named stream of the file (`name:stream`, share_P76 8.2.5): its bytes held here whole, written to the
         // stream area at a FLUSH or the CLOSE when changed.
         std::string stream;
@@ -338,6 +402,10 @@ private:
         uint32_t last_tree{0};
         bool sealed{false};
         uint64_t sealed_session{0};
+        // A READ's answer the client asked compressed, or one of a share that compresses.
+        bool compress{false};
+        // The channel it came by (multichannel), 0 for the connection's own.
+        uint32_t channel{0};
         // A session or tree the message being answered made, whose id its answer's header carries.
         uint64_t made_session{0};
         uint32_t made_tree{0};
@@ -383,6 +451,8 @@ private:
         std::string key;
         uint64_t    nonce{0};
         uint64_t    sid{0};
+        // Compressed after it is signed and before it is sealed, when it pays (MS-SMB2 3.1.4.4).
+        compress_choice compress{};
         void run();
         std::string done();
     };
@@ -395,6 +465,7 @@ private:
         std::shared_ptr<std::function<void(uint64_t)>> retry;
         header   req;
         bool     sealed{false};
+        uint32_t channel{0};
         uint64_t vid{0};
         std::vector<fs::range_req> ranges;
         // Its interim answer is still in the frame being answered, so its final one waits for that to go.
@@ -575,12 +646,45 @@ private:
     bool                 m_ended{false};
     // MS-SMB2 3.3.1.1's command sequence window: the message ids the client may still use, [m_seq_low, m_seq_high),
     // and which of them it already has; each id is taken once, a request outside it or reused ends the connection.
-    bool consume(uint64_t mid, uint16_t charge);
-    // The credits an answer grants, as many as asked up to what keeps the window within credits_window.
-    uint16_t grant(uint16_t asked);
+    // consume(channel, ...) below; and the credits an answer grants, as many as asked up to what keeps the window
+    // within credits_window (grant(channel, ...)).
     uint64_t             m_seq_low{0};
     uint64_t             m_seq_high{1};
     std::deque<bool>     m_seq_used{false};
+    // The channels bound to this connection's sessions (multichannel), and which one take_on() runs for.
+    struct channel_state
+    {
+        send_fn send, push;
+        std::function<void()> idle;
+        uint64_t session{0};
+        std::string signing;
+        uint64_t seq_low{0}, seq_high{1};
+        std::deque<bool> seq_used{false};
+    };
+    std::map<uint32_t, channel_state> m_channels;
+    uint32_t             m_next_channel{1};
+    uint32_t             m_take_channel{0};
+    bool                 m_primary_alive{true};
+    // A binding finished on this connection, done once its answer went: the session, the channel's signing key.
+    bool                 m_bind_due{false};
+    uint64_t             m_bind_sid{0};
+    std::string          m_bind_key;
+    // The session id a binding's sign-in takes in place of a new one.
+    uint64_t             m_bind_next{0};
+    std::function<void(std::shared_ptr<connection>, uint32_t)> m_on_bound;
+    bool consume(uint32_t channel, uint64_t mid, uint16_t charge);
+    uint16_t grant(uint32_t channel, uint16_t asked);
+    // The frame through the channel's send (or push outside take), or the connection's own; one for a channel that is
+    // gone goes nowhere, an unasked one (a break) by any channel left.
+    void deliver_on(uint32_t channel, std::string frame);
+    void push_any(std::string frame);
+    // The key a session's message on `channel` is signed with.
+    const std::string& signing_key(uint32_t channel, uint64_t session) const;
+    // Told that it takes frames again: its own transport and its channels'.
+    void notify_idle();
+    // The connection in this shard's registry holding session `sid` valid, or null.
+    connection* holder_of(uint64_t sid) const;
+    void finish_binding();
     std::map<uint64_t, waiting> m_pending;
     // A lease's break as this connection told it (MS-SMB2's Lease.Breaking is the lease's, not an open's): which
     // the next acknowledgment answers, whichever open of the lease the break went through and whether it is still
@@ -600,6 +704,11 @@ private:
     uint16_t             m_cipher{0};
     uint16_t             m_signing{sign_aes_cmac};
     bool                 m_negotiated{false};
+    // The compression algorithms negotiated (3.1.1), whether chained, and what answers are compressed with.
+    std::vector<uint16_t> m_compression;
+    bool                 m_compression_chained{false};
+    compress_choice      m_compress_send{};
+    bool                 m_wan{false};
     // When the connection was taken, which it has a bound to negotiate in.
     uint64_t             m_born_ms{0};
     // 3.1.1's hash over NEGOTIATE, which each session's starts from.

@@ -29,8 +29,12 @@
 #include "storage_instance.h"
 #include "storage_run.h"
 #include "smb/smb_listener.h"
+#include "ftp/ftp_listener.h"
+#include "../../shared/net/dns_feed.h"
 #include "nfs/nfs_listener.h"
 #include "../idp/idp_kerberos.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/net/mdns.h"
 #include "../../shared/net/wsd.h"
@@ -2971,6 +2975,82 @@ void storage_backing::ids_of(const fs::who& w, uint32_t& uid, uint32_t& gid)
     }
 }
 
+const std::vector<share_snapshot>& storage_run::current_snapshots()
+{
+    if (!m_snapshots.configured())
+        m_snapshots.set_path(m_store.options().dir + "/.fs/snapshots");
+    if (const uint64_t now = m_store.now_ms(); now - m_snapshots_looked >= 1000 || m_snapshots_looked == 0)
+    {
+        m_snapshots_looked = now;
+        std::string why;
+        if (::access(m_snapshots.path().c_str(), F_OK) == 0 &&
+            !m_snapshots.refresh([](std::vector<share_snapshot>& s, std::string_view text, std::string& w)
+                                 { return parse_snapshots(text, s, w); }, why))
+            LOG_WARN(("storage: the snapshots are not read: " + why + "; those read before stay").c_str());
+    }
+    return m_snapshots.value();
+}
+
+std::string storage_run::snapshot_verb(const std::vector<std::string>& words)
+{
+    if (words.size() < 3 || words.size() > 4 || (words.size() == 4 && words[3] != "remove"))
+        return "error: snapshot <share> <name> [remove]";
+    const std::string& share = words[1];
+    const std::string& name = words[2];
+    if (!valid_snapshot_name(name))
+        return "error: a snapshot's name is 1 to 64 letters, digits, '.', '_' or '-'";
+    // The share as the share file names it, or a bucket of its name without one.
+    std::string bucket, prefix, shown = share;
+    const auto lower = [](std::string x)
+    {
+        for (char& ch : x)
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch + 32);
+        return x;
+    };
+    if (const share_set* file = current_shares())
+    {
+        for (const share_rule& r : file->shares)
+            if (lower(r.name) == lower(share))
+            {
+                bucket = r.bucket;
+                prefix = r.prefix;
+                shown = r.name;
+            }
+    }
+    else if (m_store.has_bucket(share))
+        bucket = share;
+    if (bucket.empty())
+        return "error: no share " + share;
+    std::vector<share_snapshot> all = current_snapshots();
+    const auto it = std::find_if(all.begin(), all.end(), [&](const share_snapshot& s)
+    {
+        return lower(s.share) == lower(shown) && s.name == name;
+    });
+    if (words.size() == 4)
+    {
+        if (it == all.end())
+            return "error: " + shown + " has no snapshot " + name;
+        all.erase(it);
+    }
+    else
+    {
+        if (it != all.end())
+            return "error: " + shown + " has a snapshot " + name + " already";
+        if (m_store.bucket_versioning(bucket) == versioning::off)
+            return "error: the bucket " + bucket + " keeps no versions, so a snapshot of " + shown + " would keep nothing";
+        all.push_back({shown, name, static_cast<int64_t>(m_store.now_ms()), bucket, prefix});
+    }
+    const std::string dir = m_store.options().dir + "/.fs";
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+        return "error: cannot make " + dir + ": " + std::strerror(errno);
+    std::string why;
+    if (!socketley::replace_file(dir + "/snapshots", format_snapshots(all), socketley::durability::data_and_dir, &why))
+        return "error: the snapshots are not written: " + why;
+    m_snapshots_looked = 0;
+    return {};
+}
+
 std::vector<fs::share> storage_backing::shares(const fs::who& w)
 {
     std::vector<fs::share> out;
@@ -3008,13 +3088,13 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     static const std::vector<std::string> none;
     const std::vector<std::string>& groups = c->anonymous || !c->user ? none : c->user->groups;
     const bool nfs = w.protocol == "nfs";
+    const uint8_t protocol = nfs ? share_nfs : w.protocol == "sftp" ? share_sftp : w.protocol == "ftp" ? share_ftp : share_smb;
     for (const share_rule& r : file->shares)
     {
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
         // who may list the bucket. Over NFS a client with a verified certificate is the user its name maps to
         // (tls_user); one without, only from `from` and as the `squash` user.
-        const uint8_t bit = nfs ? share_nfs : w.protocol == "sftp" ? share_sftp : share_smb;
-        if (!(r.protocols & bit) ||
+        if (!(r.protocols & protocol) ||
             (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
         std::string nfs_user;
@@ -3058,6 +3138,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.squash     = nfs ? nfs_user : r.squash;
         s.comment    = r.comment;
         s.browseable = r.browseable;
+        s.from_named = !r.from.empty();
+        s.persistent = r.persistent;
         s.grants     = grants;
         s.case_sensitive = r.case_sensitive;
         s.audit      = r.audit;
@@ -3135,32 +3217,83 @@ void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, 
     });
 }
 
+void storage_backing::check_password(const fs::who& w, std::string user, std::string password,
+                                     std::function<void(fs::ntlm_check)> cb)
+{
+    if (m_run.m_auth)
+    {
+        auth_verdict v = m_run.m_auth->authorize_basic(user, password);
+        if (!v.allowed)
+            v = m_run.m_auth->authorize_password(user, password);
+        if (v.allowed && v.user && !v.user->disabled)
+        {
+            OPENSSL_cleanse(password.data(), password.size());
+            fs::ntlm_check c;
+            c.ok = true;
+            c.username = v.user->id;
+            cb(std::move(c));
+            return;
+        }
+    }
+    if (std::string(m_run.m_owner.get_idp()).empty())
+    {
+        OPENSSL_cleanse(password.data(), password.size());
+        cb({});
+        return;
+    }
+    fs::backing::check_password(w, std::move(user), std::move(password), std::move(cb));
+}
+
 bool storage_backing::kerberos_ready()
 {
     const std::string idp(m_run.m_owner.get_idp());
-    if (idp.empty())
+    const share_set* file = m_run.current_shares();
+    const std::string ad = file ? file->keytab : std::string();
+    if (idp.empty() && ad.empty())
+    {
+        m_krb.reset();
         return false;
+    }
     const int64_t now = socketley::wall::now_ms();
     if (m_krb && now - m_krb_checked_ms < 60000)
         return true;
     m_krb_checked_ms = now;
-    struct stat sb{};
-    const std::string path = socketley::idp::idp_keytab_path(idp);
-    if (::stat(path.c_str(), &sb) != 0)
+    // Both files' times and names: either changed, both are read again.
+    const auto stamp_of = [](const std::string& path)
     {
-        m_krb.reset();
-        return false;
-    }
-    const int64_t mtime = static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000 + sb.st_mtim.tv_nsec;
-    if (m_krb && mtime == m_krb_mtime)
+        struct stat sb{};
+        if (path.empty() || ::stat(path.c_str(), &sb) != 0)
+            return std::string("-");
+        return std::to_string(static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000 + sb.st_mtim.tv_nsec);
+    };
+    const std::string idp_path = idp.empty() ? std::string() : socketley::idp::idp_keytab_path(idp);
+    const std::string stamp = idp_path + "\t" + stamp_of(idp_path) + "\t" + ad + "\t" + stamp_of(ad);
+    if (m_krb && stamp == m_krb_stamp)
         return true;
-    std::vector<krb5::keytab_entry> keys;
-    if (!socketley::idp::read_idp_keytab(idp, keys))
+    std::vector<krb5::keytab_entry> keys, ad_keys;
+    if (!idp.empty())
+        socketley::idp::read_idp_keytab(idp, keys);
+    m_krb_idp_realm = keys.empty() ? std::string() : keys.front().realm;
+    if (!ad.empty())
+    {
+        std::string bytes, why;
+        if (!socketley::read_file(ad, bytes, {.missing_ok = false, .max_bytes = 1u << 20}, &why) ||
+            !krb5::decode_keytab(bytes, ad_keys) || ad_keys.empty())
+        {
+            ad_keys.clear();
+            if (stamp != m_krb_stamp)
+                LOG_WARN(("storage: the keytab " + ad + " of the share file is not read: " +
+                          (why.empty() ? std::string("not a keytab with keys") : why)).c_str());
+        }
+    }
+    m_krb_ad_realm = ad_keys.empty() ? std::string() : ad_keys.front().realm;
+    keys.insert(keys.end(), std::make_move_iterator(ad_keys.begin()), std::make_move_iterator(ad_keys.end()));
+    m_krb_stamp = stamp;
+    if (keys.empty())
     {
         m_krb.reset();
         return false;
     }
-    m_krb_mtime = mtime;
     if (m_krb)
         m_krb->set_keys(std::move(keys));
     else
@@ -3190,9 +3323,22 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
         cb(std::move(out));
         return;
     }
-    // The account behind the principal, asked of the idp, which says whether it may still sign in.
     const std::string user = a.client.names.front();
     const std::string principal = user + "@" + a.crealm;
+    // An Active Directory's user (the share file's keytab) is this storage's user of the same name.
+    if (!m_krb_ad_realm.empty() && a.crealm == m_krb_ad_realm && a.crealm != m_krb_idp_realm)
+    {
+        fs::kerberos_check c;
+        c.ok = true;
+        c.username = user;
+        c.principal = principal;
+        c.key = a.session.bytes;
+        c.key_etype = a.session.etype;
+        c.answer = a.ap_rep;
+        cb(std::move(c));
+        return;
+    }
+    // The account behind the principal, asked of the idp, which says whether it may still sign in.
     std::string payload(socketley::idp::command_marker);
     payload += "kerberos\n" + user;
     m_run.m_transport.ask(std::string(m_run.m_owner.get_idp()), std::move(payload),
@@ -3221,6 +3367,7 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
                 c.username = std::string(f[2]);
                 c.principal = principal;
                 c.key = a.session.bytes;
+                c.key_etype = a.session.etype;
                 c.answer = a.ap_rep;
             }
         }
@@ -3448,6 +3595,10 @@ void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max
             times->push_back(it.meta.mtime_ms / 1000 * 1000);
         return true;
     };
+    // A snapshot of the share is a moment too, which its name stands for in the store (fs_snapshots.h).
+    for (const share_snapshot& sn : m_run.current_snapshots())
+        if (sn.bucket == s.bucket && sn.prefix == s.prefix)
+            times->push_back(sn.at_ms / 1000 * 1000);
     wk->done = [times, max, cb](st r)
     {
         std::vector<int64_t>& t = *times;
@@ -4049,7 +4200,14 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
 void storage_backing::read_stream(const fs::who& w, const fs::share& s, std::string key, std::string name,
                                   std::function<void(fs::fs_err, std::string)> cb)
 {
-    auto c = judge(w, s);
+    read_stream_as(judge(w, s), s.bucket, std::move(key), std::move(name), std::move(cb));
+}
+
+void storage_backing::read_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
+                                     std::function<void(fs::fs_err, std::string)> cb)
+{
+    fs::share s;
+    s.bucket = std::move(bucket);
     m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, cb](st r, const object_meta& m)
     {
         if (r != st::ok)
@@ -4084,7 +4242,14 @@ void storage_backing::read_stream(const fs::who& w, const fs::share& s, std::str
 void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::string key, std::string name,
                                    std::string data, bool remove, std::function<void(fs::fs_err)> cb)
 {
-    auto c = judge(w, s);
+    write_stream_as(judge(w, s), s.bucket, std::move(key), std::move(name), std::move(data), remove, std::move(cb));
+}
+
+void storage_backing::write_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
+                                      std::string data, bool remove, std::function<void(fs::fs_err)> cb)
+{
+    fs::share s;
+    s.bucket = std::move(bucket);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access);
@@ -4496,7 +4661,12 @@ void storage_run::read_object_bytes(int fd, uint64_t data_off, const object_meta
 void storage_backing::read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
                                 char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
 {
-    auto c = judge(w, s);
+    read_into_as(judge(w, s), s, std::move(key), off, len, dst, std::move(cb));
+}
+
+void storage_backing::read_into_as(std::shared_ptr<conn> c, const fs::share& s, std::string key, uint64_t off,
+                                   uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
+{
     m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, off, len, dst, cb](open_result o)
     {
         const auto done = [this, &o, &cb](fs::fs_err e)
@@ -4703,7 +4873,12 @@ void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                             std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
 {
-    auto c = judge(w, s);
+    stage_as(judge(w, s), s, w, std::move(key), keep, std::move(cb));
+}
+
+void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, const fs::who& w, std::string key, bool keep,
+                               std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
+{
     if (fs::vetoed(s, key) || fs::ext_denied(s, key) || !m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access, nullptr);
@@ -5282,15 +5457,53 @@ bool storage_run::nfs_start(std::string& err)
     return true;
 }
 
+bool storage_run::ftp_start(std::string& err)
+{
+    // One shard serves FTP: a session's passive port is that worker's (ftp_listener.h).
+    if (m_store.shard() != 0)
+        return true;
+    ftp::ftp_config cfg;
+    cfg.guests = m_owner.get_anonymous();
+    if (const share_set* file = current_shares(); file && file->ftp_ports_lo)
+    {
+        cfg.ports_lo = file->ftp_ports_lo;
+        cfg.ports_hi = file->ftp_ports_hi;
+    }
+    const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
+    m_ftp = std::make_shared<ftp::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns, m_tls.get());
+    m_ftp->set_on_accept([this] { arm_sweep(); });
+    for (const bool implicit : {false, true})
+    {
+        const uint16_t port = m_owner.ftp_port(implicit);
+        if (!port)
+            continue;
+        const std::string host = m_owner.ftp_host(implicit);
+        std::string why;
+        if (!m_ftp->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, implicit, why))
+        {
+            err = std::string("storage: ") + (implicit ? "--ftps " : "--ftp ") + std::to_string(port) + ": " + why +
+                  (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+            m_ftp->stop();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool storage_run::fs_start(std::string& err)
 {
     const uint16_t port = m_owner.smb_port();
-    if (!port && !m_owner.smb_quic() && !m_owner.nfs_port() && !m_owner.sftp_port())
+    const bool ftp = m_owner.ftp_port(false) || m_owner.ftp_port(true);
+    if (!port && !m_owner.smb_quic() && !m_owner.nfs_port() && !m_owner.sftp_port() && !ftp)
         return true;
     m_fs_backing = std::make_shared<storage_backing>(*this);
+    if (m_store.shard() == 0)
+        publish_dns_sd();
     if (m_owner.nfs_port() && !nfs_start(err))
         return false;
     if (!sftp_start(err))
+        return false;
+    if (ftp && !ftp_start(err))
         return false;
     if (!port && !m_owner.smb_quic())
         return true;
@@ -5313,6 +5526,18 @@ bool storage_run::fs_start(std::string& err)
     m_smb_counters = std::make_shared<smb::smb_counters>();
     cfg.counters = m_smb_counters;
     cfg.durable = std::make_shared<smb::durable_table>();
+    // A node of a cluster is one of the DFS targets of its shares: by its first --domain, else its NetBIOS name.
+    if (!m_cluster_hosts.empty())
+    {
+        cfg.dfs_targets.push_back(cfg.dns_name.empty() ? cfg.netbios_name : cfg.dns_name);
+        cfg.dfs_targets.insert(cfg.dfs_targets.end(), m_cluster_hosts.begin(), m_cluster_hosts.end());
+    }
+    // The persistent opens a worker before this one left, opened again and parked for their clients.
+    if (const std::string fsdir = m_store.options().dir + "/.fs"; ::mkdir(fsdir.c_str(), 0700) == 0 || errno == EEXIST)
+    {
+        cfg.durable->path = fsdir + "/handles." + std::to_string(m_store.shard());
+        smb::connection::restore_persistent(cfg, *m_fs_backing, m_store.now_ms());
+    }
     // --max-connections bounds it when given; otherwise a thousand drives per shard, far past a household or an office.
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
@@ -5413,6 +5638,58 @@ bool storage_run::fs_start(std::string& err)
         }
     }
     return true;
+}
+
+void storage_run::publish_dns_sd()
+{
+    // DNS-SD in the zone of the first --domain (RFC 6763 11, unicast): a dns runtime serving it gives Finder and
+    // avahi's browse domains these services, so a Mac sees the drives where mDNS does not reach.
+    std::string d(m_owner.get_domain());
+    d = d.substr(0, d.find(','));
+    if (d.empty())
+        return;
+    const std::string inst = cfg_name_for_mdns();
+    std::string rec = "b._dns-sd._udp." + d + ". 3600 IN PTR " + d + ".\n" +
+                      "lb._dns-sd._udp." + d + ". 3600 IN PTR " + d + ".\n";
+    const auto service = [&](std::string_view type, uint16_t port, const std::vector<std::string>& txt)
+    {
+        const std::string t = std::string(type) + "." + d + ".";
+        const std::string name = inst + "." + t;
+        rec += "_services._dns-sd._udp." + d + ". 3600 IN PTR " + t + "\n";
+        rec += t + " 3600 IN PTR " + name + "\n";
+        if (port)
+            rec += name + " 3600 IN SRV 0 0 " + std::to_string(port) + " " + d + ".\n";
+        std::string t_rec;
+        for (const std::string& x : txt)
+            t_rec += " \"" + x + "\"";
+        rec += name + " 3600 IN TXT" + (t_rec.empty() ? std::string(" \"\"") : t_rec) + "\n";
+    };
+    if (const uint16_t p = m_owner.smb_port())
+    {
+        service("_smb._tcp", p, {});
+        std::vector<std::string> disks;
+        if (const share_set* file = current_shares())
+            for (const share_rule& r : file->shares)
+                if (r.time_machine_bytes && (r.protocols & share_smb))
+                    disks.push_back("dk" + std::to_string(disks.size()) + "=adVN=" + r.name + ",adVF=0x82");
+        if (!disks.empty())
+        {
+            disks.insert(disks.begin(), "sys=waMa=0,adVF=0x100");
+            service("_adisk._tcp", 9, disks);
+        }
+        service("_device-info._tcp", 0, {"model=Xserve"});
+    }
+    if (const uint16_t p = m_owner.nfs_port())
+        service("_nfs._tcp", p, {"path=/"});
+    if (const uint16_t p = m_owner.ftp_port(false))
+        service("_ftp._tcp", p, {"path=/"});
+    if (const uint16_t p = m_owner.effective_port(); p && m_tls)
+        service("_webdavs._tcp", p, {"path=/~dav/"});
+    else if (p)
+        service("_webdav._tcp", p, {"path=/~dav/"});
+    if (!dns_feed::write_records(m_owner.get_name(), rec))
+        LOG_WARN(("storage: the drives' DNS-SD records could not be written for " + d).c_str());
+    m_dns_sd = true;
 }
 
 std::string storage_run::cfg_name_for_mdns() const
@@ -5607,7 +5884,8 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 if (r.protocols != 0xFF)
                 {
                     std::string ps;
-                    for (const auto& [bit, name] : {std::pair{share_smb, "smb"}, {share_nfs, "nfs"}, {share_sftp, "sftp"}, {share_webdav, "webdav"}})
+                    for (const auto& [bit, name] : {std::pair{share_smb, "smb"}, {share_nfs, "nfs"}, {share_sftp, "sftp"},
+                                                    {share_ftp, "ftp"}, {share_webdav, "webdav"}})
                         if (r.protocols & bit)
                             ps += (ps.empty() ? "" : ",") + std::string(name);
                     add("protocols=" + ps);
@@ -5718,12 +5996,39 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
     }
     if (v == "disconnect")
         return std::to_string(words.size() == 2 && m_smb ? m_smb->disconnect(words[1]) : 0);
+    // A share's snapshots are shard 0's to make and to say.
+    if (v == "snapshot")
+        return m_store.shard() == 0 ? snapshot_verb(words) : std::string();
+    if (v == "snapshots")
+    {
+        if (m_store.shard() != 0)
+            return {};
+        for (const share_snapshot& s : current_snapshots())
+        {
+            if (words.size() >= 2 && words[1] != "--tsv" && s.share != words[1])
+                continue;
+            char at[32] = "-";
+            const time_t t = static_cast<time_t>(s.at_ms / 1000);
+            tm g{};
+            if (gmtime_r(&t, &g))
+                std::strftime(at, sizeof at, "%Y-%m-%d %H:%M:%S", &g);
+            row({s.share, s.name, at, s.bucket, s.prefix.empty() ? "/" : s.prefix});
+        }
+        return out;
+    }
     return {};
 }
 
 std::string storage_run::drive_verb_join(const std::vector<std::string>& words, const std::vector<std::string>& parts)
 {
     const std::string& v = words.front();
+    if (v == "snapshot")
+    {
+        std::string out;
+        for (const std::string& p : parts)
+            out += p;
+        return out.empty() ? std::string() : out + "\n";
+    }
     if (v == "disconnect")
     {
         if (words.size() != 2)
@@ -5749,6 +6054,8 @@ std::string storage_run::drive_verb_join(const std::vector<std::string>& words, 
         rows.push_back({"NAME", "BUCKET", "FOLDER", "SETTINGS"});
     else if (v == "sessions")
         rows.push_back({"SHARD", "SESSION", "USER", "ADDRESS", "DIALECT", "SECURITY", "OPENS", "SINCE (UTC)", "DEVICE"});
+    else if (v == "snapshots")
+        rows.push_back({"SHARE", "NAME", "AT (UTC)", "BUCKET", "FOLDER"});
     else
         rows.push_back({"SHARD", "SESSION", "USER", "SHARE", "PATH", "MODE", "LEASE"});
     for (const std::string& p : parts)
@@ -5766,7 +6073,8 @@ std::string storage_run::drive_verb_join(const std::vector<std::string>& words, 
             at = nl + 1;
         }
     if (rows.size() == 1)
-        return v == "shares" ? "no shares\n" : v == "sessions" ? "no sessions\n" : "no open files\n";
+        return v == "shares" ? "no shares\n" : v == "sessions" ? "no sessions\n" : v == "snapshots" ? "no snapshots\n"
+                                                                                                : "no open files\n";
     std::vector<size_t> width;
     for (const auto& r : rows)
         for (size_t c = 0; c < r.size(); ++c)

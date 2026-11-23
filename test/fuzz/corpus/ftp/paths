@@ -1,0 +1,4 @@
+RETR ../../../etc/passwd
+CWD ////a/./b/../c
+PORT 1,2,3,4,0,0
+MDTM 19700101000000.123 file

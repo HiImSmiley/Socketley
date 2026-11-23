@@ -11,6 +11,7 @@
 #include <openssl/rand.h>
 
 #include "nfs4_proto.h"
+#include "../../../shared/crypto/krb5_gss.h"
 #include "../../../shared/crypto/mac.h"
 #include "../../../shared/net/oncrpc.h"
 #include "../../../shared/storage/fs_names.h"
@@ -189,18 +190,19 @@ uint32_t connection::status_of(fs::fs_err e) const
 
 const std::vector<fs::share>& connection::my_shares()
 {
-    // Asked again at most once a second: the share file is read at most that often too.
+    // Asked again at most once a second, and for another principal (a second RPCSEC_GSS user on the connection).
     const int64_t now = socketley::wall::now_ms_coarse();
-    if (!m_shares_at || now - m_shares_at >= 1000)
+    if (m_principal.empty() && m_principal_of)
+        m_principal = m_principal_of();
+    if (!m_shares_at || now - m_shares_at >= 1000 || m_shares_for != principal())
     {
-        if (m_principal.empty() && m_principal_of)
-            m_principal = m_principal_of();
         fs::who w;
         w.address = m_peer;
         w.protocol = "nfs";
-        w.principal = m_principal;
+        w.principal = principal();
         m_shares = m_store.shares(w);
         m_shares_at = now;
+        m_shares_for = principal();
     }
     return m_shares;
 }
@@ -211,8 +213,184 @@ fs::who connection::who_for(const fs::share& s) const
     w.user = s.squash;
     w.address = m_peer;
     w.protocol = "nfs";
-    w.principal = m_principal;
+    w.principal = principal();
     return w;
+}
+
+// ─── RPCSEC_GSS ─────────────────────────────────────────────────────────────
+
+bool state_table::gss_take(gss_context& g, uint32_t seq)
+{
+    const auto bit = [&g](uint32_t i) -> bool { return (g.seen[i / 64] >> (i % 64)) & 1; };
+    const auto set = [&g](uint32_t i) { g.seen[i / 64] |= uint64_t{1} << (i % 64); };
+    if (seq > g.seq_high || (g.seq_high == 0 && g.seen[0] == 0 && g.seen[1] == 0))
+    {
+        // The window slides up: what falls out of it is forgotten.
+        const uint32_t by = seq - g.seq_high;
+        std::array<uint64_t, 2> next{};
+        if (by < gss_window)
+            for (uint32_t i = 0; i + by < gss_window; ++i)
+                if (bit(i))
+                    next[(i + by) / 64] |= uint64_t{1} << ((i + by) % 64);
+        g.seen = next;
+        g.seq_high = seq;
+        set(0);
+        return true;
+    }
+    const uint32_t back = g.seq_high - seq;
+    if (back >= gss_window || bit(back))
+        return false;
+    set(back);
+    return true;
+}
+
+void connection::gss_init(uint32_t xid, std::string token)
+{
+    fs::who w;
+    w.address = m_peer;
+    w.protocol = "nfs";
+    m_running = true;
+    auto alive = m_alive;
+    m_store.accept_kerberos(w, std::move(token), [this, alive, xid](fs::kerberos_check k)
+    {
+        if (!*alive)
+            return;
+        std::string handle(16, '\0');
+        const bool fresh = RAND_bytes(reinterpret_cast<unsigned char*>(handle.data()), 16) == 1;
+        if (!k.ok || !fresh || k.key_etype == 0 || m_st.gss.size() >= state_table::max_gss)
+        {
+            // GSS_S_FAILURE, and the KRB-ERROR the client is to be told.
+            m_send(oncrpc::accepted(xid, oncrpc::accept_success,
+                                    oncrpc::gss_init_res({}, 0x000D0000u, 0, 0, k.error_token)));
+        }
+        else
+        {
+            state_table::gss_context g;
+            g.key = krb5::key{k.key_etype, k.key};
+            g.user = k.username;
+            g.used_ms = socketley::wall::now_ms_coarse();
+            xdr::writer win;
+            win.u32(state_table::gss_window);
+            const std::string verf = krb5::gss::get_mic(g.key, g.sent++, win.out());
+            m_st.gss.emplace(handle, std::move(g));
+            m_send(oncrpc::accepted(xid, oncrpc::accept_success,
+                                    oncrpc::gss_init_res(handle, 0, 0, state_table::gss_window, k.answer),
+                                    0, 0, oncrpc::rpcsec_gss, verf));
+        }
+        m_running = false;
+        next_record();
+        if (!m_running && m_idle)
+            m_idle();
+    });
+}
+
+bool connection::gss_call(std::string_view record, const oncrpc::call& call, compound& c, std::string& args)
+{
+    oncrpc::gss_cred g;
+    oncrpc::parse_gss_cred(call.cred, g);
+    const auto it = m_st.gss.find(std::string(g.handle));
+    if (it == m_st.gss.end())
+    {
+        m_send(oncrpc::auth_error(call.xid, oncrpc::rpcsec_gss_credproblem));
+        return false;
+    }
+    state_table::gss_context& ctx = it->second;
+    uint64_t mic_seq = 0;
+    if (g.seq >= oncrpc::gss_maxseq)
+    {
+        m_st.gss.erase(it);
+        m_send(oncrpc::auth_error(call.xid, oncrpc::rpcsec_gss_ctxproblem));
+        return false;
+    }
+    if (call.verf_flavor != oncrpc::rpcsec_gss ||
+        !krb5::gss::verify_mic(ctx.key, oncrpc::gss_signed_header(record, call), call.verf, mic_seq))
+    {
+        m_send(oncrpc::auth_error(call.xid, oncrpc::rpcsec_gss_credproblem));
+        return false;
+    }
+    // A call outside the window, or one taken already, is dropped without a word (RFC 2203 5.3.3.1).
+    if (!state_table::gss_take(ctx, g.seq))
+        return false;
+    ctx.used_ms = socketley::wall::now_ms_coarse();
+    xdr::writer seqw;
+    seqw.u32(g.seq);
+    const std::string verf = krb5::gss::get_mic(ctx.key, ctx.sent++, seqw.out());
+    if (g.proc == oncrpc::gss_destroy)
+    {
+        m_send(oncrpc::accepted(call.xid, oncrpc::accept_success, {}, 0, 0, oncrpc::rpcsec_gss, verf));
+        m_st.gss.erase(it);
+        return false;
+    }
+    if (call.proc == proc_null)
+    {
+        m_send(oncrpc::accepted(call.xid, oncrpc::accept_success, {}, 0, 0, oncrpc::rpcsec_gss, verf));
+        return false;
+    }
+    // The arguments as the service carries them: plain, behind a MIC of themselves and their sequence number, or
+    // sealed with it.
+    std::string body;
+    if (g.service == oncrpc::gss_svc_none)
+        body.assign(call.args);
+    else
+    {
+        xdr::reader r(call.args);
+        std::string data;
+        uint64_t s = 0;
+        bool ok = false;
+        if (g.service == oncrpc::gss_svc_integrity)
+        {
+            const std::string_view integ = r.opaque(oncrpc::max_record);
+            const std::string_view mic = r.opaque(1024);
+            ok = r.ok() && krb5::gss::verify_mic(ctx.key, integ, mic, s) && (data.assign(integ), true);
+        }
+        else
+        {
+            const std::string_view sealed = r.opaque(oncrpc::max_record);
+            ok = r.ok() && krb5::gss::unwrap(ctx.key, sealed, data, s);
+        }
+        xdr::reader d(data);
+        if (!ok || d.u32() != g.seq || !d.ok())
+        {
+            m_send(oncrpc::accepted(call.xid, oncrpc::garbage_args, {}, 0, 0, oncrpc::rpcsec_gss, verf));
+            return false;
+        }
+        body.assign(d.rest());
+    }
+    c.gss = true;
+    c.gss_handle.assign(g.handle);
+    c.gss_key = ctx.key;
+    c.gss_seq = g.seq;
+    c.gss_service = g.service;
+    m_gss_user = ctx.user;
+    args = std::move(body);
+    return true;
+}
+
+std::string connection::gss_reply(const compound& c, std::string_view body)
+{
+    uint64_t sent = 0;
+    if (const auto it = m_st.gss.find(c.gss_handle); it != m_st.gss.end())
+    {
+        sent = it->second.sent;
+        it->second.sent += 2;
+    }
+    xdr::writer seqw;
+    seqw.u32(c.gss_seq);
+    const std::string verf = krb5::gss::get_mic(c.gss_key, sent, seqw.out());
+    if (c.gss_service == oncrpc::gss_svc_none)
+        return oncrpc::accepted(c.xid, oncrpc::accept_success, body, 0, 0, oncrpc::rpcsec_gss, verf);
+    xdr::writer data;
+    data.u32(c.gss_seq);
+    data.raw(body);
+    xdr::writer out;
+    if (c.gss_service == oncrpc::gss_svc_integrity)
+    {
+        out.opaque(data.out());
+        out.opaque(krb5::gss::get_mic(c.gss_key, sent + 1, data.out()));
+    }
+    else
+        out.opaque(krb5::gss::wrap(c.gss_key, sent + 1, data.out()));
+    return oncrpc::accepted(c.xid, oncrpc::accept_success, out.out(), 0, 0, oncrpc::rpcsec_gss, verf);
 }
 
 // ─── Filehandles ────────────────────────────────────────────────────────────
@@ -312,6 +490,36 @@ void connection::next_record()
             m_send(oncrpc::accepted(call.xid, oncrpc::prog_mismatch, {}, 4, 4));
             continue;
         }
+        // RPCSEC_GSS (RFC 2203): a context begun by a NULL with its AP-REQ, then calls signed or sealed under it.
+        auto c = std::make_shared<compound>();
+        std::string opened;
+        if (call.cred_flavor == oncrpc::rpcsec_gss)
+        {
+            oncrpc::gss_cred g;
+            if (!oncrpc::parse_gss_cred(call.cred, g))
+            {
+                m_send(oncrpc::auth_error(call.xid, oncrpc::auth_badcred));
+                continue;
+            }
+            if (g.proc == oncrpc::gss_init || g.proc == oncrpc::gss_continue_init)
+            {
+                xdr::reader r(call.args);
+                const std::string token(r.opaque(64 * 1024));
+                if (call.proc != proc_null || !r.ok())
+                {
+                    m_send(oncrpc::accepted(call.xid, oncrpc::garbage_args));
+                    continue;
+                }
+                gss_init(call.xid, token);
+                if (m_running)
+                    return;
+                continue;
+            }
+            if (!gss_call(record, call, *c, opened))
+                continue;
+        }
+        else
+            m_gss_user.clear();
         if (call.proc == proc_null)
         {
             // The RPC-over-TLS probe (RFC 9289): STARTTLS and the handshake where the runtime has TLS; else answered
@@ -326,10 +534,11 @@ void connection::next_record()
             m_send(oncrpc::accepted(call.xid, oncrpc::proc_unavail));
             continue;
         }
-        auto c = std::make_shared<compound>();
         c->xid = call.xid;
         // AUTH_SYS's uid and gid are shown back as the owner of what the client sees, and trusted for nothing.
-        if (call.cred_flavor == oncrpc::auth_sys)
+        if (c->gss)
+            c->uid = c->gid = 65534;
+        else if (call.cred_flavor == oncrpc::auth_sys)
         {
             oncrpc::auth_sys_cred a;
             if (!oncrpc::parse_auth_sys(call.cred, a))
@@ -347,9 +556,17 @@ void connection::next_record()
             m_send(oncrpc::auth_error(call.xid, oncrpc::auth_tooweak));
             continue;
         }
-        const size_t args_at = static_cast<size_t>(call.args.data() - record.data());
-        c->record = std::move(record);
-        c->args = xdr::reader(std::string_view(c->record).substr(args_at));
+        if (c->gss)
+        {
+            c->record = std::move(opened);
+            c->args = xdr::reader(c->record);
+        }
+        else
+        {
+            const size_t args_at = static_cast<size_t>(call.args.data() - record.data());
+            c->record = std::move(record);
+            c->args = xdr::reader(std::string_view(c->record).substr(args_at));
+        }
         m_running = true;
         run(std::move(c));
     }
@@ -500,19 +717,25 @@ void connection::step(std::shared_ptr<compound> c)
             return;
         }
         case op_secinfo_no_name:
-        {
-            c->args.u32();
-            xdr::writer w;
-            w.u32(1);
-            w.u32(oncrpc::auth_sys);
-            done(c, opnum, ok, w.out());
-            return;
-        }
         case op_secinfo:
         {
-            c->args.opaque(255);
+            if (opnum == op_secinfo)
+                c->args.opaque(255);
+            else
+                c->args.u32();
+            // Kerberos first where the storage takes tickets (krb5p, krb5i, krb5: RPCSEC_GSS over RFC 4121's
+            // mechanism), then AUTH_SYS.
             xdr::writer w;
-            w.u32(1);
+            const bool krb = m_store.kerberos_ready();
+            w.u32(krb ? 4 : 1);
+            if (krb)
+                for (const uint32_t svc : {oncrpc::gss_svc_privacy, oncrpc::gss_svc_integrity, oncrpc::gss_svc_none})
+                {
+                    w.u32(oncrpc::rpcsec_gss);
+                    w.opaque(std::string_view("\x2A\x86\x48\x86\xF7\x12\x01\x02\x02", 9));
+                    w.u32(0);
+                    w.u32(svc);
+                }
             w.u32(oncrpc::auth_sys);
             done(c, opnum, ok, w.out());
             return;
@@ -644,7 +867,7 @@ void connection::finish(std::shared_ptr<compound> c)
             sl.reply = body.out();
         }
     c->answered = true;
-    m_send(oncrpc::accepted(c->xid, oncrpc::accept_success, body.out()));
+    m_send(c->gss ? gss_reply(*c, body.out()) : oncrpc::accepted(c->xid, oncrpc::accept_success, body.out()));
     m_running = false;
     next_record();
     if (!m_running && m_idle)
@@ -851,7 +1074,7 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     }
     if (seq == sl.seq && sl.replied)
     {
-        m_send(oncrpc::accepted(c->xid, oncrpc::accept_success, sl.reply));
+        m_send(c->gss ? gss_reply(*c, sl.reply) : oncrpc::accepted(c->xid, oncrpc::accept_success, sl.reply));
         c->ops_left = 0;
         m_running = false;
         next_record();
@@ -3682,6 +3905,8 @@ size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
     // A client that has not renewed in two leases is gone: its sessions, and its opens closed with their writes
     // committed (RFC 8881 8.3: the server may release its state once the lease ran out).
     const int64_t limit = static_cast<int64_t>(lease_secs) * 2000;
+    // An RPCSEC_GSS context unused for two hours is forgotten; its client makes another from its ticket.
+    std::erase_if(gss, [now_ms](const auto& p) { return now_ms - p.second.used_ms > 2 * 3600 * 1000; });
     std::vector<uint64_t> gone;
     for (const auto& [id, cl] : clients)
         if (now_ms - cl.renewed_ms > limit)

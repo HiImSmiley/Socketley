@@ -33,6 +33,10 @@ constexpr std::string_view ext_info_c = "ext-info-c";
 constexpr std::string_view ciphers =
     "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr";
 constexpr std::string_view macs = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com";
+// zlib@openssh.com compresses from the sign-in on; plain zlib (from the first NEWKEYS) is not offered, so nothing
+// unauthenticated is ever inflated.
+constexpr std::string_view zlib_openssh = "zlib@openssh.com";
+constexpr std::string_view compressions = "none,zlib@openssh.com";
 constexpr size_t mlkem_pk = 1184, mlkem_ct = 1088;
 
 std::string sha256(std::string_view a)
@@ -281,6 +285,8 @@ bool transport::take_packets(int64_t now_ms)
         std::string payload;
         if (!m_rx->open(m_rx_seq, at, m_rx_len, payload))
             return fail(disconnect_mac_error, "corrupted packet");
+        if (m_zin && !inflate_in(payload))
+            return fail(disconnect_compression_error, "bad compressed packet");
         const uint32_t seq = m_rx_seq++;
         m_in_off += need;
         m_rx_have_len = false;
@@ -384,6 +390,18 @@ bool transport::next(std::string& payload, uint32_t& seq)
 
 void transport::seal(std::string_view payload)
 {
+    std::string packed;
+    if (m_zout)
+    {
+        // The stream's zlib header before its first block; each packet ends on a byte its reader opens whole.
+        if (!m_zout_head)
+        {
+            packed.assign("\x78\x01", 2);
+            m_zout_head = true;
+        }
+        m_zout->compress(payload, packed);
+        payload = packed;
+    }
     if (!m_tx->seal(m_tx_seq++, payload, m_out))
     {
         m_closed = true;
@@ -465,8 +483,8 @@ void transport::send_kexinit()
     w.string(ciphers);
     w.string(macs);
     w.string(macs);
-    w.string("none");
-    w.string("none");
+    w.string(compressions);
+    w.string(compressions);
     w.string("");
     w.string("");
     w.boolean(false);
@@ -514,9 +532,11 @@ bool transport::on_kexinit(std::string_view payload)
     a.cipher_out = pick(enc_sc, ciphers);
     a.mac_in = cipher_is_aead(a.cipher_in) ? std::string() : pick(mac_cs, macs);
     a.mac_out = cipher_is_aead(a.cipher_out) ? std::string() : pick(mac_sc, macs);
+    a.comp_in = pick(comp_cs, compressions);
+    a.comp_out = pick(comp_sc, compressions);
     if (a.kex.empty() || a.host.empty() || a.cipher_in.empty() || a.cipher_out.empty() ||
         (!cipher_is_aead(a.cipher_in) && a.mac_in.empty()) || (!cipher_is_aead(a.cipher_out) && a.mac_out.empty()) ||
-        !contains(comp_cs, "none") || !contains(comp_sc, "none"))
+        a.comp_in.empty() || a.comp_out.empty())
         return fail(disconnect_key_exchange_failed, "no algorithms in common");
     m_algos = std::move(a);
     m_sha384 = m_algos.kex == kex_p384;
@@ -622,6 +642,10 @@ bool transport::on_ecdh_init(std::string_view payload)
     const char newkeys = static_cast<char>(msg_newkeys);
     seal(std::string_view(&newkeys, 1));
     m_tx = std::move(m_tx_next);
+    m_zlib_out_next = m_algos.comp_out == zlib_openssh;
+    m_zlib_in_next = m_algos.comp_in == zlib_openssh;
+    m_zlib_out = m_zlib_out_next;
+    compression_chosen();
     if (m_strict)
         m_tx_seq = 0;
     m_kex = kex_state::wait_newkeys;
@@ -643,6 +667,12 @@ bool transport::on_ecdh_init(std::string_view payload)
         seal(m_held.front());
         m_held.pop_front();
     }
+    if (m_auth_held)
+    {
+        m_auth_held = false;
+        m_authenticated = true;
+        compression_chosen();
+    }
     return true;
 }
 
@@ -654,6 +684,8 @@ std::string transport::digest(std::string_view data) const
 bool transport::on_newkeys()
 {
     m_rx = std::move(m_rx_next);
+    m_zlib_in = m_zlib_in_next;
+    compression_chosen();
     if (m_strict)
         m_rx_seq = 0;
     m_newkeys_in = true;
@@ -662,6 +694,55 @@ bool transport::on_newkeys()
     m_kexinit_c.clear();
     m_bytes = 0;
     return true;
+}
+
+void transport::authenticated()
+{
+    // A USERAUTH_SUCCESS held behind an exchange goes out as it was, uncompressed; compression begins after it.
+    if (!m_held.empty())
+    {
+        m_auth_held = true;
+        return;
+    }
+    m_authenticated = true;
+    compression_chosen();
+}
+
+void transport::compression_chosen()
+{
+    if (!m_authenticated)
+        return;
+    // One stream each way for the connection: a later exchange that keeps zlib keeps it going.
+    if (m_zlib_out && !m_zout)
+        m_zout = std::make_unique<deflater>();
+    else if (!m_zlib_out)
+        m_zout.reset();
+    if (m_zlib_in && !m_zin)
+        m_zin = std::make_unique<inflater>();
+    else if (!m_zlib_in)
+        m_zin.reset();
+}
+
+bool transport::inflate_in(std::string& payload)
+{
+    std::string_view in = payload;
+    if (!m_zin_head)
+    {
+        // CMF and FLG (RFC 1950): deflate, a window of at most 32 KiB, no dictionary, the check holding.
+        if (in.size() < 2)
+            return false;
+        const auto cmf = static_cast<uint8_t>(in[0]), flg = static_cast<uint8_t>(in[1]);
+        if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7 || (flg & 0x20) || ((cmf << 8) | flg) % 31 != 0)
+            return false;
+        in.remove_prefix(2);
+        m_zin_head = true;
+    }
+    m_zin->feed(reinterpret_cast<const uint8_t*>(in.data()), in.size());
+    std::string out;
+    if (m_zin->run(out, max_packet) != inflater::result::need_input)
+        return false;
+    payload = std::move(out);
+    return !payload.empty();
 }
 
 std::string transport::derive(char letter, size_t len) const

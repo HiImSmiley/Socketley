@@ -1,10 +1,13 @@
 #include "sftp_server.h"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
 
 #include "../../../shared/storage/fs_names.h"
+#include "../../../shared/util/hex.h"
 #include "../../../shared/util/wall_clock.h"
 
 namespace socketley::storage::sftp
@@ -363,6 +366,7 @@ void session::do_init(const req_ptr&)
                                     {"limits@openssh.com", "1"},
                                     {"expand-path@openssh.com", "1"},
                                     {"copy-data", "1"},
+                                    {"check-file", "md5,sha1,sha256,sha512"},
                                     {"home-directory", "1"},
                                     {"users-groups-by-id@openssh.com", "1"}})
     {
@@ -1320,6 +1324,8 @@ void session::do_extended(const req_ptr& q)
         do_realpath(q, true);
     else if (name == "copy-data")
         do_copy_data(q);
+    else if (name == "check-file-handle" || name == "check-file-name")
+        do_check_file(q, name == "check-file-handle");
     else if (name == "limits@openssh.com")
     {
         ssh::wire_writer w;
@@ -1432,6 +1438,157 @@ void session::do_fsync(const req_ptr& q)
     {
         if (*alive)
             status_of(q, e);
+    });
+}
+
+void session::do_check_file(const req_ptr& q, bool by_handle)
+{
+    ssh::wire_reader& r = q->r;
+    const std::string what(r.string(4096));
+    const std::string algos(r.string(256));
+    const uint64_t start = r.u64();
+    const uint64_t length = r.u64();
+    const uint32_t block = r.u32();
+    if (!r.ok())
+    {
+        status(q, fx_bad_message);
+        return;
+    }
+    // The first of the client's algorithms that is had.
+    std::string algo;
+    for (size_t at = 0; at <= algos.size() && algo.empty();)
+    {
+        const size_t comma = std::min(algos.find(',', at), algos.size());
+        const std::string a = algos.substr(at, comma - at);
+        if (a == "md5" || a == "sha1" || a == "sha256" || a == "sha512")
+            algo = a;
+        at = comma + 1;
+    }
+    if (algo.empty())
+    {
+        status(q, fx_op_unsupported, "No hash of those");
+        return;
+    }
+    fs::share share;
+    std::string key;
+    if (by_handle)
+    {
+        handle_state* hs = handle_of(what);
+        if (!hs || hs->dir || hs->root || !hs->readable)
+        {
+            status(q, fx_failure, "Invalid handle");
+            return;
+        }
+        share = hs->share;
+        key = hs->key;
+    }
+    else
+    {
+        target t;
+        if (!resolve(what, t) || t.root || t.share_root)
+        {
+            status(q, fx_no_such_file);
+            return;
+        }
+        share = t.share;
+        key = t.key;
+    }
+    auto alive = m_alive;
+    m_store.stat(m_who, share, key, [this, alive, q, share, key, algo, start, length, block](fs::node n)
+    {
+        if (!*alive)
+            return;
+        if (n.err != fs::fs_err::ok || n.directory)
+        {
+            status_of(q, n.err != fs::fs_err::ok ? n.err : fs::fs_err::is_dir);
+            return;
+        }
+        const uint64_t end = length == 0 ? n.size : std::min<uint64_t>(n.size, start + length);
+        const auto answer = [this, q, algo](const std::string& hashes)
+        {
+            ssh::wire_writer w;
+            w.byte(fxp_extended_reply);
+            w.u32(q->id);
+            w.string("check-file");
+            w.string(algo);
+            w.raw(hashes);
+            reply(w.take());
+        };
+        // The whole file's MD5 as its ETag says it, where it is one (an object written in one part).
+        std::string tag = n.etag;
+        if (tag.size() >= 2 && tag.front() == '"')
+            tag = tag.substr(1, tag.size() - 2);
+        std::string md5;
+        if (algo == "md5" && start == 0 && end == n.size && block == 0 && tag.size() == 32 && hex_decode(tag, md5))
+        {
+            answer(md5);
+            return;
+        }
+        // Else read and hashed, a block (or the whole range) at a time.
+        const EVP_MD* md = algo == "md5" ? EVP_md5() : algo == "sha1" ? EVP_sha1() : algo == "sha256" ? EVP_sha256() : EVP_sha512();
+        struct job
+        {
+            uint64_t at, end, block_end;
+            uint32_t block;
+            EVP_MD_CTX* ctx{nullptr};
+            std::string out;
+            std::string buf;
+            ~job() { EVP_MD_CTX_free(ctx); }
+        };
+        auto j = std::make_shared<job>();
+        j->at = start;
+        j->end = end;
+        j->block = block;
+        j->block_end = block ? std::min<uint64_t>(end, start + block) : end;
+        j->ctx = EVP_MD_CTX_new();
+        if (!j->ctx || EVP_DigestInit_ex(j->ctx, md, nullptr) != 1)
+        {
+            status(q, fx_failure);
+            return;
+        }
+        auto step = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> weak = step;
+        *step = [this, alive, q, share, key, j, md, answer, weak]()
+        {
+            auto again = weak.lock();
+            if (!*alive || !again)
+                return;
+            if (j->at >= j->block_end)
+            {
+                unsigned char d[EVP_MAX_MD_SIZE];
+                unsigned int dn = 0;
+                EVP_DigestFinal_ex(j->ctx, d, &dn);
+                j->out.append(reinterpret_cast<const char*>(d), dn);
+                if (j->at >= j->end)
+                {
+                    answer(j->out);
+                    return;
+                }
+                EVP_DigestInit_ex(j->ctx, md, nullptr);
+                j->block_end = std::min<uint64_t>(j->end, j->at + j->block);
+            }
+            const auto n = static_cast<uint32_t>(std::min<uint64_t>(1u << 20, j->block_end - j->at));
+            j->buf.resize(n);
+            m_store.read_into(m_who, share, key, j->at, n, j->buf.data(), [this, alive, q, j, again](fs::fs_err e, uint32_t got)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok || got == 0)
+                {
+                    status_of(q, e != fs::fs_err::ok ? e : fs::fs_err::io);
+                    return;
+                }
+                EVP_DigestUpdate(j->ctx, j->buf.data(), got);
+                j->at += got;
+                (*again)();
+            });
+        };
+        if (start >= end)
+        {
+            // An empty range: one hash of nothing.
+            j->block_end = start;
+        }
+        (*step)();
     });
 }
 

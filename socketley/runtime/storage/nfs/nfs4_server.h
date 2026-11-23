@@ -19,6 +19,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../../shared/crypto/krb5_crypto.h"
+#include "../../../shared/net/oncrpc.h"
 #include "../../../shared/storage/fs_backing.h"
 #include "../../../shared/util/xdr.h"
 
@@ -101,8 +103,26 @@ public:
         std::shared_ptr<fs::staging> staging;
     };
 
+    // An RPCSEC_GSS context (RFC 2203): the GSS key its AP-REQ left, the user its principal is, the sequence window
+    // of the calls it took, and the sequence numbers of the tokens sent under it.
+    struct gss_context
+    {
+        krb5::key   key;
+        std::string user;
+        uint32_t    seq_high{0};
+        // Bit i: seq_high - i was taken.
+        std::array<uint64_t, 2> seen{};
+        uint64_t    sent{0};
+        int64_t     used_ms{0};
+    };
+    static constexpr uint32_t gss_window = 128;
+    static constexpr size_t max_gss = 4096;
+    // Whether `seq` may be taken under `g` (new, within the window), and it marked taken.
+    static bool gss_take(gss_context& g, uint32_t seq);
+
     std::unordered_map<uint64_t, client> clients;
     std::unordered_map<std::string, session> sessions;
+    std::unordered_map<std::string, gss_context> gss;
     std::unordered_map<std::string, open_state> states;
     uint64_t next_client{1};
     uint32_t boot{0};
@@ -181,6 +201,12 @@ private:
         bool        sequenced{false};
         bool        cache_this{false};
         uint32_t    uid{0}, gid{0};
+        // Under RPCSEC_GSS: its context, sequence number and service, whose reply is signed or sealed as the call was.
+        bool        gss{false};
+        std::string gss_handle;
+        krb5::key   gss_key;
+        uint32_t    gss_seq{0};
+        uint32_t    gss_service{0};
         std::string tag;
         uint32_t    minor{1};
         // A compound its connection lost before it was answered gives its slot back, so the client's retry runs.
@@ -265,6 +291,14 @@ private:
     bool decode_fh(std::string_view bytes, fh& out);
     // The shares this client's address is offered over NFS, each with the user its clients are.
     const std::vector<fs::share>& my_shares();
+    // Who the running call is: its RPCSEC_GSS context's user, else the client certificate's name.
+    const std::string& principal() const { return m_gss_user.empty() ? m_principal : m_gss_user; }
+    // RPCSEC_GSS: a context begun (an AP-REQ accepted), a call of one taken, and a reply signed or sealed for it.
+    void gss_init(uint32_t xid, std::string token);
+    // A call under RPCSEC_GSS: false when it was answered here (a NULL, a DESTROY, a refusal) or dropped (outside its
+    // window); else its context's user set and its arguments, opened as its service says, in `args`.
+    bool gss_call(std::string_view record, const oncrpc::call& call, compound& c, std::string& args);
+    std::string gss_reply(const compound& c, std::string_view body);
     fs::who who_for(const fs::share& s) const;
     // What some attributes need beside the node: the share's space, and the ACL computed from the rights.
     struct attr_extras
@@ -321,6 +355,9 @@ private:
     std::vector<std::shared_ptr<dir_list>> m_dirs;
     void readdir_emit(const std::shared_ptr<compound>& c, const dir_list& d, uint64_t cookie,
                       const std::vector<uint32_t>& want, uint32_t room);
+    // The principal the shares above were asked for, and the running call's RPCSEC_GSS user.
+    std::string m_shares_for;
+    std::string m_gss_user;
     // The minor version of the COMPOUND running, which the attributes offered follow.
     uint32_t m_minor{1};
 };

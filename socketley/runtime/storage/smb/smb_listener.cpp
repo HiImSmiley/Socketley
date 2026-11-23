@@ -89,6 +89,7 @@ public:
             if (!alive.expired())
                 serve(*raw);
         });
+        c->smb->set_wan(is_public_address(reinterpret_cast<const sockaddr*>(&qc.remote)));
         if (m_l.m_on_accept)
             m_l.m_on_accept();
         m_all.insert(raw);
@@ -190,7 +191,7 @@ private:
     struct qconn final : quic::app_conn
     {
         quic::conn* qc{nullptr};
-        std::unique_ptr<connection> smb;
+        std::shared_ptr<connection> smb;
         int64_t sid{-1};
         // What came in on the stream from `off` on, and the bytes taken whose window is not given back yet.
         std::string in;
@@ -306,6 +307,9 @@ listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, s
     : m_loop(loop), m_rt(rt), m_store(store), m_cfg(std::move(cfg)), m_max_conns(max_conns),
       m_server(loop, this, rt, *this, max_conns)
 {
+    // The shard's sessions, which a second connection of a client binds to (multichannel).
+    if (!m_cfg.sessions)
+        m_cfg.sessions = std::make_shared<session_registry>();
 }
 
 listener::~listener()
@@ -338,6 +342,7 @@ bool listener::listen_relay(const std::string& path, std::string& why)
 
 bool listener::listen(const std::string& host, uint16_t port, std::string& why)
 {
+    m_cfg.bound = host;
     if (!m_server.listen_tcp(host, port, true, false, why))
         return false;
     m_server.start_accepting();
@@ -393,6 +398,10 @@ void listener::stop()
     if (m_box)
         m_box->close();
     m_server.stop();
+    // The persistent opens as the connections just closed left them, for the worker that comes next.
+    if (m_cfg.durable)
+        if (std::string why; !m_cfg.durable->save(why))
+            LOG_WARN(("storage: the persistent opens are not written: " + why).c_str());
     if (m_relay)
         m_relay->stop();
 }
@@ -411,7 +420,11 @@ void listener::sweep(int64_t now, int64_t idle_secs)
 {
     // Durable opens whose clients did not come back in their time.
     if (m_cfg.durable)
+    {
         m_cfg.durable->expire(static_cast<uint64_t>(now) * 1000);
+        if (std::string why; !m_cfg.durable->save(why))
+            LOG_WARN(("storage: the persistent opens are not written: " + why).c_str());
+    }
     m_server.sweep(now, idle_secs);
     if (m_relay)
         m_relay->sweep(now, idle_secs);
@@ -422,8 +435,9 @@ void listener::sweep(int64_t now, int64_t idle_secs)
     m_server.for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
     if (m_relay)
         m_relay->for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
+    // A connection with channels is ticked once, by its own transport, or by a channel when that is gone.
     for (const auto& c : all)
-        if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead)
+        if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead && (!s->channel || !s->smb->primary_alive()))
             s->smb->tick();
 }
 
@@ -433,7 +447,7 @@ size_t listener::sessions() const
     const auto count = [&n](const std::shared_ptr<http::server_conn>& c)
     {
         const auto* s = static_cast<const conn*>(c.get());
-        if (s->smb)
+        if (s->smb && (!s->channel || !s->smb->primary_alive()))
             n += s->smb->sessions();
     };
     m_server.for_each(count);
@@ -458,7 +472,7 @@ void listener::describe(std::vector<session_view>& sessions, std::vector<open_vi
     const auto each = [&](const std::shared_ptr<http::server_conn>& c)
     {
         const auto* s = static_cast<const conn*>(c.get());
-        if (s->smb && !c->dead)
+        if (s->smb && !c->dead && (!s->channel || !s->smb->primary_alive()))
             s->smb->describe(sessions, opens);
     };
     m_server.for_each(each);
@@ -474,7 +488,8 @@ size_t listener::disconnect(std::string_view who)
         m_relay->for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
     size_t n = 0;
     for (const auto& c : all)
-        if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead && s->smb->matches(who))
+        if (auto* s = static_cast<conn*>(c.get());
+            s->smb && !c->dead && (!s->channel || !s->smb->primary_alive()) && s->smb->matches(who))
         {
             s->smb->disconnect();
             ++n;
@@ -580,12 +595,22 @@ void listener::start_smb(const std::shared_ptr<http::server_conn>& sc, std::stri
                 return;
             server_of(*cc).resume(cc);
         });
+    // Bound as a channel of another connection's session: from the next frame on, that connection takes this one's.
+    c->smb->set_on_bound([weak](std::shared_ptr<connection> primary, uint32_t channel)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        auto* x = static_cast<conn*>(cc.get());
+        x->bound_to = std::move(primary);
+        x->bound_channel = channel;
+    });
 }
 
-std::unique_ptr<connection> listener::open_connection(std::string peer, connection::send_fn send,
+std::shared_ptr<connection> listener::open_connection(std::string peer, connection::send_fn send,
                                                       connection::send_fn push, std::function<void()> idle)
 {
-    auto smb = std::make_unique<smb::connection>(m_cfg, m_store, std::move(peer), std::move(send), filetime_now);
+    auto smb = std::make_shared<smb::connection>(m_cfg, m_store, std::move(peer), std::move(send), filetime_now);
     if (m_offload)
         smb->set_offload(m_offload);
     if (m_check_offload)
@@ -627,6 +652,13 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
     // A connection of another shard's client goes there before anything of it is answered here.
     if (m_box && !c->routed && !c->relayed && route(sc))
         return;
+    // A binding finished: this connection is a channel of the session's now (its own object goes, nothing of it on
+    // the stack here).
+    if (c->bound_to)
+    {
+        c->smb = std::move(c->bound_to);
+        c->channel = c->bound_channel;
+    }
     while (http::conn_server::takes_more(*c) && !c->smb->busy())
     {
         size_t len = 0;
@@ -661,7 +693,10 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
             frame.assign(c->in.view(4, len));
             c->in.consume(whole);
         }
-        c->smb->take(std::move(frame), off);
+        if (c->channel)
+            c->smb->take_on(c->channel, std::move(frame), off);
+        else
+            c->smb->take(std::move(frame), off);
     }
     // An answer the store has yet to give holds the connection's reading until it is sent.
     c->waiting = c->smb->busy();
@@ -705,8 +740,14 @@ void listener::reopen()
 void listener::closing(const std::shared_ptr<http::server_conn>& sc)
 {
     auto* c = static_cast<conn*>(sc.get());
-    if (c->smb)
-        c->smb->closing();
+    auto smb = std::move(c->smb);
+    if (!smb)
+        return;
+    // A channel's going leaves the session to the others; the connection's own, too, while a channel is left.
+    if (c->channel)
+        smb->channel_gone(c->channel);
+    else if (!smb->primary_gone())
+        smb->closing();
 }
 
 }   // namespace socketley::storage::smb
