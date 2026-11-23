@@ -1,5 +1,5 @@
 #pragma once
-// Kafka's transactions (P3, 6.4; KIP-98, KIP-447, KIP-890 part 1): a transactional id's state as its coordinator keeps
+// Kafka's transactions (P3, 6.4; KIP-98, KIP-447, KIP-890 parts 1 and 2): a transactional id's state as its coordinator keeps
 // it in __transaction_state, written in Kafka's own TransactionLogKey/Value form, and the decisions on it as functions
 // of that state alone, so a test drives them without a broker. The coordinator is the broker leading the id's
 // partition of __transaction_state, as a group's leads its partition of __consumer_offsets.
@@ -49,6 +49,11 @@ struct meta
     // Markers still to write for a prepared transaction, and whether a client waits on the end.
     std::set<topic_part> markers_due;
     std::set<std::string> groups_due;
+    // KIP-890 part 2: 2 once the client ends with EndTxn v5 or adds by Produce v12 (each end then raises the epoch),
+    // the producer id an end past the last epoch moves to, and the one it moved from, which a retry of that end names.
+    int16_t client_tv{0};
+    int64_t next_producer_id{-1};
+    int64_t prev_producer_id{-1};
 };
 
 // TransactionLogKey v0 and TransactionLogValue v0, as Kafka's coordinator writes them (groups kept in a tagged
@@ -84,6 +89,17 @@ int16_t check_producer(const meta& m, int64_t pid, int16_t epoch);
 // EndTxn: NONE with `prepare` true when the transaction is to be prepared now; NONE with it false for a retry of an
 // end already reached; an error otherwise.
 int16_t decide_end(const meta& m, bool commit, bool& prepare);
+
+// EndTxn under transaction.version 2, where every end raises the epoch: the producer's (pid, epoch) is either the
+// transaction's own (NONE with `prepare`, or an abort of nothing begun: `prepare` with nothing to mark), or the one
+// the end just raised from, a retry answered by the end it repeats; anything else is fenced.
+int16_t decide_end_v2(const meta& m, bool commit, int64_t pid, int16_t epoch, bool& prepare);
+// The producer id and epoch a client goes on with after an end: the next id at epoch 0 when the epochs ran out.
+inline std::pair<int64_t, int16_t> after_end(const meta& m)
+{
+    return m.next_producer_id >= 0 ? std::pair<int64_t, int16_t>{m.next_producer_id, 0}
+                                   : std::pair<int64_t, int16_t>{m.producer_id, m.epoch};
+}
 
 // A partition's transactions.
 struct aborted

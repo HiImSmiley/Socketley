@@ -84,7 +84,7 @@ void db_follower::main()
         int status = 0;
         err.clear();
         cl.stream(
-            m_url + "/_replicate?since=" + m_reader.since_query(),
+            m_url + "/_replicate?before=1&since=" + m_reader.since_query(),
             {{"Authorization", "Bearer " + secret}},
             [&](int st) {
                 status = st;

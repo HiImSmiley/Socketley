@@ -1,5 +1,6 @@
 #include "stream_cluster.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -329,7 +330,8 @@ bool stream_cluster::check_greeting(link& l, std::string_view body)
         return false;
     const std::string name(body.substr(0, z));
     const cluster_node* n = m_nodes.find(name);
-    if (!n || n->number == m_self->number)
+    // A removed node (`nodes remove`) is no longer one of the cluster's.
+    if (!n || n->number == m_self->number || m_run.node_removed(n->number))
         return false;
     const std::string_view nonce = body.substr(z + 1, 16), mac = body.substr(z + 17, 32);
     const std::string want =
@@ -515,8 +517,143 @@ void stream_cluster::tick(int64_t now_ms)
         m_group.tick();
     }
     for (const auto& n : m_nodes.nodes)
-        if (n.number != m_self->number)
+        if (n.number != m_self->number && !m_run.node_removed(n.number))
             dial(n);
+    if (now_ms - m_last_reconcile_ms >= 1000)
+    {
+        m_last_reconcile_ms = now_ms;
+        reconcile();
+    }
+}
+
+bool stream_cluster::reload(const nodes_config& file, std::string& why)
+{
+    if (file.self != m_nodes.self)
+        return why = "the nodes file names " + file.self + " self now, and this node is " + m_nodes.self, false;
+    if (file.secret != m_nodes.secret || file.key_name != m_nodes.key_name)
+        return why = "the nodes file's key changed, which every node must take at once: restart them with it", false;
+    if (file.nodes.size() < m_nodes.nodes.size())
+        return why = "a node's line is gone; a node leaves by `nodes drain` and `nodes remove`, its line staying so the "
+                     "nodes after it keep their numbers", false;
+    for (size_t i = 0; i < m_nodes.nodes.size(); ++i)
+    {
+        const cluster_node& a = m_nodes.nodes[i];
+        const cluster_node& b = file.nodes[i];
+        if (a.name != b.name || a.client_host != b.client_host || a.client_port != b.client_port ||
+            a.node_host != b.node_host || a.node_port != b.node_port || a.ca != b.ca)
+            return why = "the line of node " + a.name + " changed; only lines after the last may be added, and a "
+                         "node's addresses change by a restart", false;
+    }
+    if (file.voters.empty())
+        return why = "the nodes file names no voter", false;
+    std::map<uint32_t, std::pair<sockaddr_storage, socklen_t>> fresh;
+    for (size_t i = m_nodes.nodes.size(); i < file.nodes.size(); ++i)
+    {
+        const cluster_node& n = file.nodes[i];
+        if (!n.ca.empty() != m_tls)
+            return why = "node " + n.name + (m_tls ? " has no ca=" : " has a ca=") + " where the others do" +
+                         (m_tls ? "" : " not") + "; the links of a cluster are all TLS or none", false;
+        auto eps = resolve_all(n.node_host, std::to_string(n.node_port).c_str(), AF_UNSPEC);
+        if (eps.empty())
+            return why = "the node " + n.name + "'s address " + n.node_host + " does not resolve", false;
+        if (!m_tls && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&eps.front().addr)))
+            return why = "the node " + n.name + " is at a public address (" + n.node_host +
+                         ") and the nodes file gives no ca=, so its link would be cleartext over the Internet", false;
+        fresh[n.number] = {eps.front().addr, eps.front().len};
+    }
+    const size_t added = file.nodes.size() - m_nodes.nodes.size();
+    m_nodes = file;
+    m_self = m_nodes.self_node();
+    for (const auto& [number, a] : fresh)
+    {
+        m_addr[number] = a.first;
+        m_addr_len[number] = a.second;
+    }
+    for (const auto& n : m_nodes.nodes)
+        if (fresh.contains(n.number))
+            dial(n);
+    LOG_INFO(("stream " + std::string(m_run.m_owner.get_name()) + ": the nodes file was read again: " +
+              std::to_string(added) + " node(s) added, voters " + [&] {
+                  std::string v;
+                  for (const auto& x : m_nodes.voters)
+                      v += (v.empty() ? "" : ",") + x;
+                  return v;
+              }()).c_str());
+    return true;
+}
+
+void stream_cluster::reconcile()
+{
+    if (!m_group.is_open() || m_stopped)
+        return;
+    auto& core = m_group.core();
+    if (core.current_role() != raft::role::leader || core.transferee() != raft::no_node)
+        return;
+    std::vector<raft::node_id> voters, learners;
+    for (const auto& n : m_nodes.nodes)
+        if (!m_run.node_removed(n.number))
+            (m_nodes.is_voter(n.name) ? voters : learners).push_back(raft_id(n.number));
+    // A controller is never left without a voter.
+    if (voters.empty())
+        return;
+    const auto in = [](const std::vector<raft::node_id>& v, raft::node_id id) {
+        return std::find(v.begin(), v.end(), id) != v.end();
+    };
+    const auto caught_up = [&](raft::node_id id) {
+        return id == core.id() || core.match_index(id) + 64 >= core.last_index();
+    };
+    const auto said = [&](const std::string& what, raft::proposal p) {
+        if (p.status == raft::propose_status::ok)
+            LOG_INFO(("stream " + std::string(m_run.m_owner.get_name()) + ": controller: " + what).c_str());
+    };
+    // 1. A node of the file not yet a member joins as a learner, sent the log or a snapshot by this leader.
+    for (const auto id : voters)
+        if (!core.is_member(id))
+            return said("node " + std::to_string(id - 1) + " joins as a learner", m_group.propose_add_learner(id));
+    for (const auto id : learners)
+        if (!core.is_member(id))
+            return said("node " + std::to_string(id - 1) + " joins as a learner", m_group.propose_add_learner(id));
+    // 2. A learner the file makes a voter votes once it has caught up.
+    for (const auto id : voters)
+        if (core.is_learner(id) && caught_up(id))
+            return said("node " + std::to_string(id - 1) + " votes", m_group.propose_add(id));
+    // 3. A voter the file no longer makes one leaves the voters (and comes back a learner by 1); this leader hands
+    // its leadership to a voter that stays first.
+    for (const auto id : std::vector<raft::node_id>(core.voters()))
+        if (!in(voters, id))
+        {
+            if (id == core.id())
+            {
+                for (const auto to : voters)
+                    if (core.is_voter(to) && caught_up(to))
+                    {
+                        if (m_group.transfer_leadership(to))
+                            LOG_INFO(("stream " + std::string(m_run.m_owner.get_name()) + ": controller: handed to node " +
+                                      std::to_string(to - 1) + ", this node no longer votes").c_str());
+                        return;
+                    }
+                return;
+            }
+            if (core.voters().size() <= 1)
+                return;
+            return said("node " + std::to_string(id - 1) + " no longer votes", m_group.propose_remove(id));
+        }
+    // 4. A removed node is no member.
+    for (const auto id : std::vector<raft::node_id>(core.learners()))
+        if (!in(voters, id) && !in(learners, id))
+            return said("node " + std::to_string(id - 1) + " leaves", m_group.propose_remove(id));
+}
+
+std::string stream_cluster::membership_line() const
+{
+    if (!m_group.is_open())
+        return {};
+    std::string v, l;
+    for (const auto id : m_group.core().voters())
+        v += (v.empty() ? "" : ",") + std::to_string(id - 1);
+    for (const auto id : m_group.core().learners())
+        l += (l.empty() ? "" : ",") + std::to_string(id - 1);
+    return "voters " + (v.empty() ? std::string("-") : v) + " learners " + (l.empty() ? std::string("-") : l);
 }
 
 void stream_cluster::propose(std::string record, std::function<void(bool)> done)
@@ -647,6 +784,32 @@ bool stream_cluster::promote(const nodes_config& file, std::string& why)
     return true;
 }
 
+stream_cluster::quorum_state stream_cluster::quorum() const
+{
+    quorum_state q;
+    if (!m_group.is_open())
+        return q;
+    const auto& core = m_group.core();
+    q.leader = core.leader() == raft::no_node ? -1 : broker_of(static_cast<uint32_t>(core.leader() - 1), 0);
+    q.term = core.term();
+    q.commit = core.commit_index();
+    const bool leads = core.current_role() == raft::role::leader;
+    for (const auto& n : m_nodes.nodes)
+    {
+        const raft::node_id id = raft_id(n.number);
+        if (!core.is_member(id))
+            continue;
+        // A member's log end is the leader's to know; elsewhere only this node's own.
+        int64_t end = -1;
+        if (n.number == m_self->number)
+            end = static_cast<int64_t>(core.last_index());
+        else if (leads)
+            end = static_cast<int64_t>(core.match_index(id));
+        q.members.push_back({broker_of(n.number, 0), core.is_voter(id), end, -1, -1});
+    }
+    return q;
+}
+
 std::string stream_cluster::describe_nodes() const
 {
     const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
@@ -663,9 +826,12 @@ std::string stream_cluster::describe_nodes() const
                        ? "up"
                        : "down";
         }
+        const bool member = !m_group.is_open() || m_group.core().is_member(id);
+        const std::string state = m_run.node_state(n.number);
         out += n.name + "\t" + std::to_string(n.number) + "\t" + n.client_host + ":" + std::to_string(n.client_port) +
                "\t" + n.node_host + ":" + std::to_string(n.node_port) + "\t" + (n.rack.empty() ? "-" : n.rack) + "\t" +
-               (voter ? "voter" : "learner") + "\t" + link + "\t" + (leader == id ? "controller" : "-") + "\n";
+               (voter ? "voter" : member ? "learner" : "-") + "\t" + link + "\t" + (leader == id ? "controller" : "-") +
+               "\t" + (state.empty() ? "serving" : state) + "\n";
     }
     return out;
 }

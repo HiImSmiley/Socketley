@@ -103,6 +103,8 @@ private:
         bool feed{false};
         bool all{false};
         bool replica{false};
+        // ?before=1: each change with its document's JSON before it.
+        bool before{false};
         std::string coll;
         principal who;
         grounds rests_on;

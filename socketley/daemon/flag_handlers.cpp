@@ -2931,6 +2931,16 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_nodes(pa.args[++i]);
             return 0;
+        // A pass over every sealed segment, its CRCs checked, in this long.
+        case fnv1a("--scrub"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 3600, 1000ull * 365 * 86400,
+                               "--scrub requires how long a pass over every sealed segment takes, at least 1h, as 7d\n", secs))
+                return 1;
+            sm->set_scrub_ms(static_cast<int64_t>(secs) * 1000);
+            return 0;
+        }
         // KIP-714: the metrics runtime clients' own metrics go to.
         case fnv1a("--client-metrics"):
             if (next.empty() || !socketley::valid_runtime_name(next))

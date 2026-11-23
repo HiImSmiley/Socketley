@@ -50,6 +50,7 @@ struct route_record
     std::string key;
     bool key_null{true};
     std::string value;
+    bool value_null{false};
     std::vector<std::pair<std::string, std::string>> headers;
 };
 

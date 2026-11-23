@@ -22552,7 +22552,20 @@ made on first use, its state written there in Kafka's form. When a producer adds
 a partition to its transaction, the coordinator gives that partition's leader the
 transaction before the producer hears back, and the commit or abort marker takes
 it away again, so a write that comes after its transaction ended is refused and
-no transaction hangs open (KIP-890's first part). A read_committed consumer reads
+no transaction hangs open (KIP-890's first part). Its second part is served at
+.B transaction.version
+2, finalized from the start
+.RB ( "kafka\-features.sh downgrade" " lowers it):"
+a 4.0 client ends each transaction with EndTxn v5, which raises the producer's
+epoch, so a write of the ended transaction that comes late is fenced at the
+partition itself, and adds partitions and groups without AddPartitionsToTxn: the
+partition's leader adds the partition at the coordinator when Produce v12 first
+writes there, and the group's coordinator adds the group on TxnOffsetCommit v5
+.RB ( stats
+counts these as
+.BR txn_implicit_adds ).
+A producer id whose epochs run out goes on with the next one.
+A read_committed consumer reads
 up to the last stable offset, the first offset of the oldest transaction still
 open, and is told which transactions in what it gets were aborted. Offsets a
 transaction commits (\fBsendOffsetsToTransaction\fR) take effect with its commit.
@@ -23419,6 +23432,27 @@ counts
 .B cdc_topics
 and
 .BR cdc_records .
+.IP
+A topic written from a storage bucket's objects names one with
+.BI source=storage:// runtime / bucket\fR[\fB/\fIprefix\fR]:
+shard 0 lists the prefix every five seconds after the last key it took, in key
+order, and reads each new object over the request channel. An object whose first line is JSON is
+NDJSON, a record a line: a line with
+.B value
+is read as
+.B export
+writes one
+.RB ( {"key":...,"value":...,"headers":{...}} ),
+any other line is the value whole, keyed by the object's key. Any other object is one record, its key the
+object's. The last key taken is kept in
+.B <state>/stream/<name>/meta/bucket\-<topic>
+over a restart; an object past 1 MiB is passed over and named in
+.BR "topic show" 's
+.BR "source state" ,
+which also counts the objects and records taken.
+.B stats
+counts
+.BR bucket_source_topics .
 .TP
 .BI "socketley " stream " topic show|delete " topic
 .TP

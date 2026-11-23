@@ -100,6 +100,29 @@ public:
     // A line a node: name, number, client and node addresses, rack, voter or learner, link up or down (this one:
     // self), and whether it leads the controller.
     std::string describe_nodes() const;
+    // The controller's Raft group as DescribeQuorum tells it: the leader's broker, term, commit index, and each member.
+    struct quorum_member
+    {
+        int32_t broker;
+        bool voter;
+        int64_t log_end, last_fetch_ms, last_caught_up_ms;
+    };
+    struct quorum_state
+    {
+        int32_t leader{-1};
+        uint64_t term{0}, commit{0};
+        std::vector<quorum_member> members;
+    };
+    quorum_state quorum() const;
+    // `nodes reload`: the nodes file read again, which may only add nodes after the ones it had (a node's number is
+    // its place) and change the voters; the new nodes are dialled, and the controller's leader moves its membership
+    // to the file's one single-server change a second. False with `why`, nothing changed.
+    bool reload(const nodes_config& file, std::string& why);
+    // At the controller's leader: the next change toward the file's voters and the learners the other nodes are,
+    // a removed node (`nodes remove`) no member at all.
+    void reconcile();
+    // The membership as the controller has it now, for `nodes`.
+    std::string membership_line() const;
 
 private:
     using link = socketley::cluster::peer_link;
@@ -142,6 +165,7 @@ private:
     raft::options m_opts;
     bool m_was_leader{false};
     int64_t m_last_tick_ms{0};
+    int64_t m_last_reconcile_ms{0};
     // Proposals waiting for their index to be applied, and those of other nodes' to answer when they are.
     std::map<raft::index_t, std::function<void(bool)>> m_waiting;
     uint64_t m_next_cookie{1};

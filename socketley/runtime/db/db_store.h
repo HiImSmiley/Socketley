@@ -79,6 +79,9 @@ struct event
     uint64_t v{0};
     bool del{false};
     std::string json;
+    // The document before the change, for a feed that asks ?before=1 (a stream's CDC): kept only while the store's
+    // keep_before is set, empty for a document made.
+    std::string before;
 };
 
 struct query
@@ -139,6 +142,8 @@ struct copy_job
 class store
 {
 public:
+    // Each change's event carries its document's JSON before it (a feed asked ?before=1 once); off until then.
+    bool keep_before{false};
     static constexpr uint32_t format_version = 2;
     static constexpr size_t   max_doc        = 1u << 20;
     static constexpr size_t   max_write      = 32u << 20;

@@ -48,6 +48,9 @@ public:
     // the pages of other sites that may call it from a browser (--origins).
     void set_web_port(uint16_t p) { m_web = p; }
     uint16_t get_web_port() const { return m_web; }
+    // --scrub: how long a pass reading back every sealed segment and checking its CRCs takes; 0 for none.
+    void set_scrub_ms(int64_t ms) { m_scrub_ms = ms; }
+    int64_t get_scrub_ms() const { return m_scrub_ms; }
     // KIP-714: the metrics runtime Kafka clients' own metrics go to; none, and no client is asked for any.
     void set_client_metrics(std::string_view s) { m_client_metrics = std::string(s); }
     std::string_view get_client_metrics() const { return m_client_metrics; }
@@ -122,6 +125,7 @@ public:
     bool get_no_cluster() const { return m_no_cluster; }
 
     std::string data_dir() const;
+    std::vector<std::string> data_dirs() const;
     // For a fuzzer or a unit test that drives the run through stream_run::serve_local(): no port is listened on.
     void set_serve_without_ports(bool on) { m_no_ports = on; }
     bool serves_without_ports() const { return m_no_ports; }
@@ -171,6 +175,7 @@ private:
     std::string m_replicate, m_replicate_key;
     uint16_t m_nats{0};
     std::string m_client_metrics;
+    int64_t m_scrub_ms{0};
     uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};

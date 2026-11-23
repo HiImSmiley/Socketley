@@ -46,6 +46,7 @@
 #include "stream_replica.h"
 #include "stream_web.h"
 #include "kafka/kafka_messages.h"
+#include "../../shared/ipc/stream_command.h"
 #include "../../shared/crypto/password_file.h"
 #include "../../shared/crypto/service_keys.h"
 #include "../../shared/crypto/tls_context.h"
@@ -111,6 +112,8 @@ struct partition
     std::map<int64_t, open_txn> txns;
     std::vector<txn::aborted> aborted;
     uint64_t bytes_in{0};
+    // Every byte a client wrote here since it opened, for the balance across nodes (bytes_in is the shards').
+    uint64_t bytes_in_total{0};
     // The replicated high watermark, the least end of the in-sync replicas, which consumers read up to; -1 for a
     // partition of one replica, which reads to its log's.
     int64_t hw{-1};
@@ -210,6 +213,8 @@ struct kconn : socketley::http::server_conn
     uint64_t cold_ahead{0};
     // A request a sibling shard passed on, answered into `out` and not to a socket.
     bool forwarded{false};
+    // A Produce v12 waits for its transaction's coordinator to add its partitions; nothing after it is taken meanwhile.
+    bool txn_adding{false};
     // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512, 4 OAUTHBEARER),
     // and its exchange.
     uint8_t sasl{0};
@@ -494,6 +499,21 @@ private:
         bool dirty{false};
     };
     void pump_cdc(int64_t now_ms);
+    // A topic fed from a storage bucket's objects (source=storage://<runtime>/<bucket>[/<prefix>]): listed every five
+    // seconds after the last key taken, each new object read and its records published, the last key kept.
+    struct bucket_source
+    {
+        std::string runtime, bucket, prefix, after;
+        bool busy{false};
+        int64_t next_ms{0};
+        uint64_t objects{0}, records{0};
+        std::string state{"starting"};
+    };
+    std::map<std::string, bucket_source> m_bucket_sources;
+    void pump_bucket_sources(int64_t now_ms);
+    void bucket_object(const std::string& topic, std::vector<std::string> keys);
+    void publish_chunks(const std::string& topic, std::shared_ptr<std::vector<batch_record>> records, size_t at,
+                        std::function<void(bool, std::string_view)> done);
     void cdc_next(const std::string& topic);
     void save_cdc(const std::string& topic, cdc_topic& t);
     // The next page of a db of this daemon's changes, asked by its name.
@@ -654,6 +674,50 @@ private:
     void notify(std::string_view event, std::string_view fields);
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
+    // JBOD (P3): every --dir, the first m_data_dir; where each partition's directory lies, found or chosen (the one with
+    // most room) on first use.
+    std::vector<std::string> m_data_dirs;
+    mutable std::map<std::string, std::string> m_part_dirs;
+    // AlterReplicaLogDirs: partitions moving to another directory, let go here, copied off the loop, opened again.
+    struct dir_move
+    {
+        std::string topic;
+        int32_t index;
+        std::string to;
+        int64_t since_ms;
+        uint8_t phase{0};   // 0 asked, 1 let go and copying, 2 done
+        std::string error;
+    };
+    std::vector<dir_move> m_dir_moves;
+    void pump_dir_moves(int64_t now_ms);
+    bool alter_replica_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_quorum(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool update_features(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // --scrub: every sealed segment read back and its batches' CRCs checked over the interval, a segment at a time.
+    struct scrub_state
+    {
+        std::vector<std::pair<std::string, std::string>> queue;   // (which, path)
+        bool running{false};
+        int64_t pass_started_ms{0};
+        uint64_t errors{0}, segments{0}, bytes{0};
+    };
+    scrub_state m_scrub;
+    void scrub_tick(int64_t now_ms);
+    // The features ApiVersions reports: each one's served range and its level now (UpdateFeatures' or the default).
+    struct feature_row
+    {
+        std::string_view name;
+        int16_t min, max, finalized;
+    };
+    static constexpr feature_row feature_table[] = {
+        {"metadata.version", 7, 21, 21},   // 3.9-IV0
+        {"kraft.version", 0, 0, 0},
+        {"group.version", 0, 1, 1},        // KIP-848's ConsumerGroupHeartbeat is served
+        {"transaction.version", 0, 2, 2},  // KIP-890 part 2: every end raises the epoch, Produce v12 adds
+        {"eligible.leader.replicas.version", 0, 1, 1},   // KIP-966's ELR is kept
+        {"share.version", 0, 1, 1},        // KIP-932's share groups are served
+    };
+    bool feature_range(std::string_view name, int16_t& min, int16_t& max, int16_t& now) const;
     void recover_producer(partition& p, const seglog::batch_view& b);
 
     // Brokers as the metadata names them.
@@ -691,6 +755,37 @@ private:
     // The controller's leader: when each node was last heard from, and the nodes it fenced.
     std::map<uint32_t, int64_t> m_node_seen;
     std::set<uint32_t> m_fenced;
+
+    // ─── nodes added, drained, removed and balanced (P3) ───
+public:
+    // A node's state as the controller's metadata holds it (`node.<name>` among the broker settings): "" serving,
+    // "draining" (its replicas moving off, nothing new placed there) or "removed" (no longer one of the cluster's).
+    std::string node_state(uint32_t number) const;
+    bool node_removed(uint32_t number) const { return node_state(number) == "removed"; }
+    // Whether new replicas may go to the node: serving, not fenced.
+    bool node_placeable(uint32_t number) const;
+private:
+    struct balance_move
+    {
+        std::string topic;
+        int32_t partition;
+        uint32_t from_node;
+        int32_t to_broker;
+    };
+    std::deque<balance_move> m_balance_moves;
+    std::map<std::pair<std::string, int32_t>, std::pair<uint64_t, int64_t>> m_balance_seen;
+    std::set<std::pair<std::string, int32_t>> m_drain_stuck;
+    int64_t m_last_node_tick_ms{0};
+    // At the controller's leader every two seconds: the replicas of draining nodes and the planned balance moves
+    // reassigned, a few at a time under the replication throttle, which an automatic one is let go of after.
+    void node_tick(int64_t now_ms);
+    // The replicas this node's shards hold, a line each: topic, partition, bytes, bytes written there since it
+    // opened; asked of every node for `nodes balance`.
+    void collect_node_sizes(std::function<void(std::string)> done);
+    void plan_balance(bool dry_run, int64_t throttle, std::function<void(std::string)> done);
+    // The replication throttle a move by drain or balance runs under: the rate given, or 100 MiB/s where none is set.
+    void ensure_move_throttle(int64_t rate);
+    void nodes_verb(uint64_t ticket, std::string_view payload);
     // The fetch a follower sends a leader, and what its answer brings applied to the local replicas.
     std::string build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v);
     void apply_replica_fetch(int32_t leader, std::string_view body, int16_t v);
@@ -917,13 +1012,27 @@ private:
     bool add_offsets_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool end_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    void hold_txn_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
+                          std::shared_ptr<socketley::kafka::TxnOffsetCommitResponse> resp,
+                          std::shared_ptr<std::deque<std::string>> keep, int64_t pid, int16_t epoch,
+                          std::vector<std::pair<std::string, std::string>> records, std::vector<txn_offset> held);
+    // The core of AddPartitionsToTxn at the coordinator, which Produce v12 and TxnOffsetCommit v5 reach by txn_add
+    // (KIP-890 part 2): each partition's leader told before `done`, with the worst error and each partition's.
+    void add_to_txn(const std::string& id, int64_t pid, int16_t epoch, std::vector<txn::topic_part> parts,
+                    std::vector<std::string> groups, bool tv2,
+                    std::function<void(int16_t, const std::map<txn::topic_part, int16_t>&)> done);
+    // Produce v12's transactional batches at partitions their transaction has not reached: added at its coordinator,
+    // then the request taken again from its bytes. False when nothing was to add.
+    bool add_implicitly(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, std::string_view body,
+                        const socketley::kafka::ProduceRequest& q);
+    bool m_txn_rerun{false};
     bool describe_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool list_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     // WriteTxnMarkers, which kafka-transactions.sh abort sends a partition's leader for a transaction left open.
     bool write_txn_markers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool init_transactional(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
                             const socketley::kafka::InitProducerIdRequest& q);
-    // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
+    // relay, txn_allow, txn_marker, txn_group_marker, txn_add, txn_topic.
     void txn_verb(uint64_t ticket, std::string_view payload);
     // ─── client telemetry (P3, KIP-714) ───
     bool get_telemetry_subscriptions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
@@ -1267,6 +1376,7 @@ private:
     {
         uint64_t requests{0}, request_errors{0}, bytes_in{0}, bytes_out{0}, records_in{0}, batches_in{0};
         uint64_t zero_copy_bytes{0}, copied_bytes{0}, duplicates{0}, offset_commits{0}, fetch_waits{0};
+        uint64_t txn_implicit_adds{0};
         uint64_t storage_errors{0}, torn_bytes{0}, auth_failed{0};
         // Produce requests taken behind one waiting for its sync, to share it.
         uint64_t produce_pipelined{0};

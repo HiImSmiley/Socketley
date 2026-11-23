@@ -47,7 +47,7 @@ struct api_range
 
 // What this broker answers: each API from Kafka's lowest version to the highest whose fields it fills in.
 constexpr api_range served[] = {
-    {0, 3, 11},   // Produce
+    {0, 3, 12},   // Produce (v12: KIP-890 part 2, the leader adds the partition to the transaction)
     {1, 4, 12},   // Fetch
     {2, 1, 9},    // ListOffsets (v8 earliest-local, v9 latest-tiered: KIP-405, KIP-1005)
     {3, 0, 12},   // Metadata
@@ -79,9 +79,10 @@ constexpr api_range served[] = {
     {42, 0, 2},   // DeleteGroups
     {24, 0, 3},   // AddPartitionsToTxn (v4 and after are the brokers' own)
     {25, 0, 4},   // AddOffsetsToTxn
-    {26, 0, 4},   // EndTxn
+    {26, 0, 5},   // EndTxn (v5: every end raises the epoch)
     {27, 1, 2},   // WriteTxnMarkers (kafka-transactions.sh abort)
-    {28, 0, 4},   // TxnOffsetCommit
+    {28, 0, 5},   // TxnOffsetCommit (v5: adds the group itself)
+    {34, 1, 2},   // AlterReplicaLogDirs (JBOD)
     {44, 0, 1},   // IncrementalAlterConfigs
     {65, 0, 0},   // DescribeTransactions
     {66, 0, 2},   // ListTransactions
@@ -98,6 +99,8 @@ constexpr api_range served[] = {
     {45, 0, 1},   // AlterPartitionReassignments
     {46, 0, 0},   // ListPartitionReassignments
     {47, 0, 0},   // OffsetDelete
+    {55, 0, 2},   // DescribeQuorum
+    {57, 0, 2},   // UpdateFeatures
     {60, 0, 1},   // DescribeCluster
     {48, 0, 1},   // DescribeClientQuotas
     {49, 0, 1},   // AlterClientQuotas
@@ -316,6 +319,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 27: return write_txn_markers(c, v, corr, r);
         case 28: return txn_offset_commit(c, v, corr, r);
         case 65: return describe_transactions(c, v, corr, r);
+        case 34: return alter_replica_log_dirs(c, v, corr, r);
+        case 55: return describe_quorum(c, v, corr, r);
+        case 57: return update_features(c, v, corr, r);
         case 71: return get_telemetry_subscriptions(c, v, corr, r);
         case 72: return push_telemetry(c, v, corr, r);
         case 74: return list_config_resources(c, v, corr, r);
@@ -732,6 +738,25 @@ int stream_run::route(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, i
 
 // ─── versions and metadata ──────────────────────────────────────────────────
 
+bool stream_run::feature_range(std::string_view name, int16_t& min, int16_t& max, int16_t& now) const
+{
+    for (const auto& f : feature_table)
+        if (f.name == name)
+        {
+            min = f.min;
+            max = f.max;
+            now = f.finalized;
+            if (auto it = m_topics.broker().find("feature." + std::string(name)); it != m_topics.broker().end())
+            {
+                int16_t n = now;
+                std::from_chars(it->second.data(), it->second.data() + it->second.size(), n);
+                now = std::clamp(n, min, max);
+            }
+            return true;
+        }
+    return false;
+}
+
 bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
     k::ApiVersionsRequest q;
@@ -745,29 +770,16 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
     }
     for (const auto& s : served)
         resp.api_keys.push_back({s.key, s.min, s.max});
-    // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these): the metadata
-    // version of the newest 3.x this broker answers as, and every other feature finalized at 0 -- no
-    // transactions of version 2, no share groups; group.version 1, as KIP-848's groups are served -- so a client keeps
-    // to the protocols the broker speaks.
-    static constexpr int16_t metadata_version = 21;   // 3.9-IV0
-    static constexpr struct
-    {
-        std::string_view name;
-        int16_t min, max, finalized;
-    } features[] = {
-        {"metadata.version", 7, metadata_version, metadata_version},
-        {"kraft.version", 0, 0, 0},
-        {"group.version", 0, 1, 1},   // KIP-848's ConsumerGroupHeartbeat is served
-        {"transaction.version", 0, 0, 0},
-        {"eligible.leader.replicas.version", 0, 0, 0},
-        {"share.version", 0, 1, 1},   // KIP-932's share groups are served
-    };
-    for (const auto& f : features)
+    // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these), at the levels
+    // UpdateFeatures set within what is served.
+    for (const auto& f : feature_table)
     {
         resp.supported_features.push_back({f.name, f.min, f.max});
+        int16_t min = 0, max = 0, now = 0;
+        feature_range(f.name, min, max, now);
         // A feature finalized at 0 is left out, as Kafka leaves it out.
-        if (f.finalized > 0)
-            resp.finalized_features.push_back({f.name, f.finalized, f.finalized});
+        if (now > 0)
+            resp.finalized_features.push_back({f.name, now, now});
     }
     resp.finalized_features_epoch = 0;
     respond(c, k::ApiVersionsRequest::api_key, v, corr, resp);
@@ -944,11 +956,137 @@ void stream_run::note_producer(partition& p, const seglog::batch_view& b, int64_
     e.last_ts = b.max_ts;
 }
 
+bool stream_run::add_implicitly(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, std::string_view body,
+                                const k::ProduceRequest& q)
+{
+    // The partitions led here whose first batch is transactional at an epoch their open transaction does not have.
+    std::vector<std::pair<std::string, int32_t>> parts;
+    int64_t pid = -1;
+    int16_t epoch = -1;
+    for (const auto& tq : q.topic_data)
+    {
+        const topic_meta* tm = m_topics.find(tq.name);
+        // What the produce refuses anyway is not added.
+        if (!tm || tm->internal || tm->configs.contains("mirror") || !may(*c, acl_op::write, acl_resource::topic, tm->name))
+            continue;
+        for (const auto& pq : tq.partition_data)
+        {
+            partition* part = local(tm->name, pq.index);
+            if (!part || !part->leader || pq.records_null || pq.records.mem.size() < seglog::batch_header)
+                continue;
+            seglog::batch_view b;
+            const char* why = nullptr;
+            if (!seglog::batch_view::parse(pq.records.mem.data(), pq.records.mem.size(), b, why) ||
+                !b.transactional() || b.control() || b.producer_id < 0)
+                continue;
+            if (const auto open = part->txns.find(b.producer_id);
+                open != part->txns.end() && b.producer_epoch <= open->second.epoch)
+                continue;
+            // A batch of an epoch the producer has passed is fenced by the produce itself.
+            if (const auto pe = part->producers.find(b.producer_id);
+                pe != part->producers.end() && b.producer_epoch < pe->second.epoch)
+                continue;
+            if (pid >= 0 && (b.producer_id != pid || b.producer_epoch != epoch))
+                continue;
+            pid = b.producer_id;
+            epoch = b.producer_epoch;
+            parts.emplace_back(tm->name, pq.index);
+        }
+    }
+    if (parts.empty())
+        return false;
+    const int32_t coord = coordinator_broker("__transaction_state", q.transactional_id);
+    if (coord < 0)
+        return false;
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::txn_add));
+    w.bytes(q.transactional_id);
+    w.u64(static_cast<uint64_t>(pid));
+    w.u32(static_cast<uint16_t>(epoch));
+    w.u32(static_cast<uint32_t>(parts.size()));
+    for (const auto& [t, p] : parts)
+    {
+        w.bytes(t);
+        w.u32(static_cast<uint32_t>(p));
+    }
+    w.u32(0);
+    ++m_c.txn_implicit_adds;
+    c->txn_adding = true;
+    std::weak_ptr<kconn> weak = c;
+    ask_broker(coord, w.take(), [this, alive = m_alive, weak, v, corr, body](bool ok, std::string_view a) {
+        if (!*alive)
+            return;
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        cc->txn_adding = false;
+        k::reader rr(body);
+        if (ok && a == "ok")
+        {
+            // Taken again from the bytes still held, now that every leader here has the transaction.
+            m_txn_rerun = true;
+            const bool now = produce(cc, v, corr, rr);
+            m_txn_rerun = false;
+            if (now)
+                finish(cc);
+            return;
+        }
+        // The coordinator could not be reached or is between ends: retriable as NOT_ENOUGH_REPLICAS, as Kafka maps a
+        // verification it could not finish; a fenced producer is told so.
+        int e = err::not_enough_replicas;
+        if (ok && a.starts_with("error "))
+            std::from_chars(a.data() + 6, a.data() + a.size(), e);
+        switch (e)
+        {
+            case err::concurrent_transactions:
+            case err::coordinator_not_available:
+            case err::not_coordinator:
+            case err::coordinator_load_in_progress:
+                e = err::not_enough_replicas;
+                break;
+            case err::producer_fenced:
+                e = err::invalid_producer_epoch;
+                break;
+            default:
+                break;
+        }
+        k::ProduceRequest q2;
+        k::ProduceResponse resp;
+        if (q2.decode(rr, v))
+            for (const auto& tq : q2.topic_data)
+            {
+                auto& tr = resp.responses.emplace_back();
+                tr.name = tq.name;
+                tr.topic_id = tq.topic_id;
+                for (const auto& pq : tq.partition_data)
+                {
+                    auto& pr = tr.partition_responses.emplace_back();
+                    pr.index = pq.index;
+                    pr.error_code = static_cast<int16_t>(e);
+                    pr.base_offset = -1;
+                    pr.log_append_time_ms = -1;
+                    pr.log_start_offset = -1;
+                    pr.error_message_null = true;
+                }
+            }
+        respond(cc, 0, v, corr, resp);
+        finish(cc);
+    });
+    return true;
+}
+
 bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
+    const std::string_view body = r.rest();
     k::ProduceRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
+    // KIP-890 part 2: a transactional Produce v12 adds its partitions to the transaction at the coordinator first.
+    // acks=0 is not transactional (Kafka's producer refuses it with idempotence), so it never waits here.
+    if (v >= 12 && !q.transactional_id_null && q.acks != 0 && !m_txn_rerun &&
+        may(*c, acl_op::write, acl_resource::transactional_id, q.transactional_id) &&
+        add_implicitly(c, v, corr, body, q))
+        return false;
     auto op = std::make_shared<produce_op>();
     op->conn = c;
     op->version = v;
@@ -1238,6 +1376,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     ++m_c.batches_in;
                     m_c.bytes_in += len;
                     part->bytes_in += len;
+                    part->bytes_in_total += len;
                     m_total_bytes += len;
                 }
                 if (first)
@@ -4127,10 +4266,13 @@ bool stream_run::describe_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, i
     if (!q.decode(r, v))
         return bad_request(c);
     k::DescribeLogDirsResponse resp;
+    const auto dirs = m_data_dirs.empty() ? std::vector<std::string>{m_data_dir} : m_data_dirs;
+    for (const auto& root : dirs)
+    {
     auto& d = resp.results.emplace_back();
-    d.log_dir = m_data_dir;
+    d.log_dir = root;
     struct statvfs fs{};
-    if (::statvfs(m_data_dir.c_str(), &fs) == 0)
+    if (::statvfs(root.c_str(), &fs) == 0)
     {
         d.total_bytes = static_cast<int64_t>(fs.f_blocks * fs.f_frsize);
         d.usable_bytes = static_cast<int64_t>(fs.f_bavail * fs.f_frsize);
@@ -4152,8 +4294,13 @@ bool stream_run::describe_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, i
         auto& dt = d.topics.emplace_back();
         dt.name = name;
         for (const auto& p : parts)
-            if (p && p->log && (which.empty() || std::find(which.begin(), which.end(), p->index) != which.end()))
-                dt.partitions.push_back({p->index, static_cast<int64_t>(p->log->bytes()), 0, false});
+            if (p && p->log && p->log->dir().starts_with(root + "/") &&
+                (which.empty() || std::find(which.begin(), which.end(), p->index) != which.end()))
+                dt.partitions.push_back({p->index, static_cast<int64_t>(p->log->bytes()), 0,
+                                         std::any_of(m_dir_moves.begin(), m_dir_moves.end(), [&](const dir_move& m) {
+                                             return m.topic == name && m.index == p->index && m.phase < 2;
+                                         })});
+    }
     }
     respond(c, 35, v, corr, resp);
     return true;

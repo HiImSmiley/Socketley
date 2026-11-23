@@ -28,6 +28,8 @@ struct db_change
     // Where that copy ends: nothing to write, and the topic stands at `seq` from here.
     bool synced{false};
     std::string id, owner, doc;
+    // The document before the change (a db asked ?before=1 gives it), empty when the db did not say.
+    std::string before;
     uint64_t version{0};
 };
 

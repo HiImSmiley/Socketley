@@ -330,6 +330,7 @@ struct runtime_config
     uint64_t stream_tier_cache = 1ull << 30;
     uint16_t stream_nats = 0;
     std::string stream_client_metrics;
+    int64_t stream_scrub_ms = 0;
     std::string stream_replicate;
     std::string stream_replicate_key;
 

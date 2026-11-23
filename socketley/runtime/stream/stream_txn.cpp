@@ -126,10 +126,13 @@ std::string log_value(const meta& m)
     }
     put64(o, m.updated_ms);
     put64(o, m.started_ms);
-    // Ours after Kafka's fields: the groups.
+    // Ours after Kafka's fields: the groups, then KIP-890 part 2's client version and producer ids.
     put32(o, static_cast<int32_t>(m.groups.size()));
     for (const auto& g : m.groups)
         put_str(o, g);
+    put16(o, m.client_tv);
+    put64(o, m.next_producer_id);
+    put64(o, m.prev_producer_id);
     return o;
 }
 
@@ -173,6 +176,14 @@ bool parse_log_value(std::string_view b, meta& m)
         const int32_t ng = r.count(2);
         for (int32_t i = 0; r.ok && i < ng; ++i)
             m.groups.insert(r.str());
+    }
+    m.client_tv = 0;
+    m.next_producer_id = m.prev_producer_id = -1;
+    if (r.ok && r.at + 18 <= b.size())
+    {
+        m.client_tv = r.i16();
+        m.next_producer_id = r.i64();
+        m.prev_producer_id = r.i64();
     }
     return r.ok;
 }
@@ -277,6 +288,47 @@ int16_t decide_end(const meta& m, bool commit, bool& prepare)
             return commit ? err::invalid_txn_state : err::concurrent_transactions;
         case status::empty:
             return err::invalid_txn_state;
+        default:
+            return err::invalid_txn_state;
+    }
+}
+
+int16_t decide_end_v2(const meta& m, bool commit, int64_t pid, int16_t epoch, bool& prepare)
+{
+    prepare = false;
+    // The end before this one, asked again: by the id and epoch it raised from, or, the epochs having run out, by the
+    // id it moved from now that the next one is at 0.
+    const bool retry = (pid == m.producer_id && epoch >= 0 && epoch == m.epoch - 1) ||
+                       (m.prev_producer_id >= 0 && pid == m.prev_producer_id && m.epoch == 0 &&
+                        (m.state == status::complete_commit || m.state == status::complete_abort));
+    if (retry)
+        switch (m.state)
+        {
+            case status::prepare_commit: return commit ? err::concurrent_transactions : err::invalid_txn_state;
+            case status::prepare_abort: return commit ? err::invalid_txn_state : err::concurrent_transactions;
+            case status::complete_commit: return commit ? err::none : err::invalid_txn_state;
+            case status::complete_abort: return commit ? err::invalid_txn_state : err::none;
+            default: return err::producer_fenced;
+        }
+    if (const int16_t e = check_producer(m, pid, epoch))
+        return e;
+    switch (m.state)
+    {
+        case status::ongoing:
+            prepare = true;
+            return err::none;
+        // Nothing was added, as a client that wrote nothing knows only from here: an abort ends it all the same,
+        // raising the epoch; a commit of nothing is not one.
+        case status::empty:
+        case status::complete_commit:
+        case status::complete_abort:
+            if (commit)
+                return err::invalid_txn_state;
+            prepare = true;
+            return err::none;
+        case status::prepare_commit:
+        case status::prepare_abort:
+            return err::concurrent_transactions;
         default:
             return err::invalid_txn_state;
     }

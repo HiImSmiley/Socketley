@@ -281,8 +281,17 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 // A db of this daemon by name, as every runtime names another: db://<runtime>/<collection>.
                 socketley::runtime_target t;
                 std::string why;
+                // A storage bucket's objects under a prefix (P3): each new one's NDJSON lines, or the object whole.
+                if (value.starts_with("storage://"))
+                {
+                    if (!socketley::parse_runtime_target(value, {socketley::kind_bit(socketley::target_kind::storage), false, 0},
+                                                         t, why))
+                        return "source: " + why;
+                    return {};
+                }
                 if (!value.starts_with("db://"))
-                    return "source is db://<runtime>/<collection>, or a db's address, http:// or https://";
+                    return "source is db://<runtime>/<collection>, storage://<runtime>/<bucket>[/<prefix>], or a db's "
+                           "address, http:// or https://";
                 if (!socketley::parse_runtime_target(value, {socketley::kind_bit(socketley::target_kind::db), false, 0}, t,
                                                      why))
                     return "source: " + why;

@@ -4943,22 +4943,89 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             return told(reply);
         }
     }
-    // The cluster's nodes, and `nodes promote`: this node made the controller's only voter (two nodes whose voter
-    // is gone; the nodes file must already name it the voter).
-    if (verb == "nodes" && (pa.count == 3 || (pa.count == 4 && pa.args[3] == "promote")))
+    // The cluster's nodes, and their changes: `nodes promote` (this node made the controller's only voter, two nodes
+    // whose voter is gone; the nodes file must already name it the voter), `nodes reload` (every node reads its file
+    // again: nodes added after the last, the voters changed), `nodes drain|undrain <name> [--throttle <bytes/s>]`,
+    // `nodes remove <name>` and `nodes balance [--dry-run] [--throttle <bytes/s>]`.
+    if (verb == "nodes")
     {
-        if (pa.count == 4)
+        const std::string_view sub = pa.count >= 4 ? pa.args[3] : std::string_view();
+        uint64_t throttle = 0;
+        bool dry = false;
+        bool bad = false;
+        const size_t first_flag = sub == "drain" || sub == "undrain" || sub == "remove" ? 5 : 4;
+        for (size_t i = first_flag; i < pa.count; ++i)
+        {
+            if (pa.args[i] == "--dry-run" && sub == "balance")
+                dry = true;
+            else if (pa.args[i] == "--throttle" && (sub == "balance" || sub == "drain") && i + 1 < pa.count)
+            {
+                const std::string v = value_of(i);
+                if (std::from_chars(v.data(), v.data() + v.size(), throttle).ec != std::errc() || throttle == 0)
+                    bad = true;
+            }
+            else
+                bad = true;
+        }
+        if (bad || ((sub == "drain" || sub == "undrain" || sub == "remove") && pa.count < 5))
+        {
+            conn->write_buf = "usage: socketley <stream> nodes [promote|reload|drain <node> [--throttle <bytes/s>]|"
+                              "undrain <node>|remove <node>|balance [--dry-run] [--throttle <bytes/s>]]\n";
+            return 1;
+        }
+        if (sub == "promote" && pa.count == 4)
         {
             if (!ask(0, start(sm::verb::nodes_promote).take(), reply))
                 return 2;
             return told(reply == "ok" ? std::string("this node is the controller's only voter now\n") : reply);
         }
-        if (!ask(0, start(sm::verb::nodes_list).take(), reply))
-            return 2;
-        if (reply.starts_with("error: "))
+        if (sub == "reload" && pa.count == 4)
+        {
+            auto w = start(sm::verb::nodes_reload);
+            w.flag(true);
+            if (!ask(0, w.take(), reply))
+                return 2;
             return told(reply);
-        conn->write_buf = "NODE\tNUMBER\tCLIENT\tNODE_PORT\tRACK\tCONTROLLER\tLINK\tLEADS\n" + reply;
-        return 0;
+        }
+        if (sub == "drain" || sub == "undrain")
+        {
+            auto w = start(sm::verb::nodes_drain);
+            w.bytes(pa.args[4]);
+            w.flag(sub == "undrain");
+            w.u64(throttle);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply.starts_with("ok ") ? reply.substr(3) : reply);
+        }
+        if (sub == "remove")
+        {
+            auto w = start(sm::verb::nodes_remove);
+            w.bytes(pa.args[4]);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply.starts_with("ok ") ? reply.substr(3) : reply);
+        }
+        if (sub == "balance")
+        {
+            auto w = start(sm::verb::nodes_balance);
+            w.flag(dry);
+            w.u64(throttle);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: ") || reply == "balanced\n")
+                return told(reply);
+            conn->write_buf = std::string(dry ? "PLANNED (dry run)\n" : "MOVING\n") + "PARTITION\tFROM\tWEIGHT\n" + reply;
+            return 0;
+        }
+        if (pa.count == 3)
+        {
+            if (!ask(0, start(sm::verb::nodes_list).take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+            conn->write_buf = "NODE\tNUMBER\tCLIENT\tNODE_PORT\tRACK\tCONTROLLER\tLINK\tLEADS\tSTATE\n" + reply;
+            return 0;
+        }
     }
     // A partition's replicas moved to brokers (another shard of the node: moved there without a copy; other nodes:
     // a reassignment, the new replicas catching up before the old ones leave).

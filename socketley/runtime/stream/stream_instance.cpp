@@ -1,4 +1,6 @@
 #include "stream_instance.h"
+
+#include <algorithm>
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_mirror.h"
@@ -21,7 +23,30 @@ stream_instance::~stream_instance() = default;
 
 std::string stream_instance::data_dir() const
 {
-    return m_dir.empty() ? stream_state_dir(get_name()) + "/data" : m_dir;
+    return data_dirs().front();
+}
+
+std::vector<std::string> stream_instance::data_dirs() const
+{
+    // JBOD (P3): --dir a comma list, the first holding what is the stream's own (offsets, the tier's cache).
+    std::vector<std::string> out;
+    for (std::string_view rest = m_dir; !rest.empty();)
+    {
+        const size_t comma = rest.find(',');
+        std::string_view one = rest.substr(0, comma);
+        while (!one.empty() && one.front() == ' ')
+            one.remove_prefix(1);
+        while (!one.empty() && (one.back() == ' ' || one.back() == '/'))
+            one.remove_suffix(1);
+        if (!one.empty() && std::find(out.begin(), out.end(), one) == out.end())
+            out.emplace_back(one);
+        if (comma == std::string_view::npos)
+            break;
+        rest.remove_prefix(comma + 1);
+    }
+    if (out.empty())
+        out.push_back(stream_state_dir(get_name()) + "/data");
+    return out;
 }
 
 std::string stream_instance::config_refusal() const
@@ -58,8 +83,10 @@ std::string stream_instance::config_refusal() const
     if (get_shards() > 1 && !m_no_cluster && port + get_shards() > 65535)
         return "stream: -p " + std::to_string(port) + " with --shards " + std::to_string(get_shards()) +
                " needs the ports up to " + std::to_string(port + get_shards()) + ", past 65535\n";
-    if (!m_dir.empty() && m_dir.front() != '/')
-        return "stream: --dir requires the absolute path of the directory the logs are kept in\n";
+    if (!m_dir.empty())
+        for (const auto& d : data_dirs())
+            if (d.front() != '/')
+                return "stream: --dir requires absolute paths of the directories the logs are kept in, comma-separated\n";
     if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(m_fsync, m))
         return "stream: --fsync requires always, interval or never\n";
     if (m_web != 0 && (m_web == port || (get_shards() > 1 && !m_no_cluster && m_web > port && m_web <= port + get_shards())))

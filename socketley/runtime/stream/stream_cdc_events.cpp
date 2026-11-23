@@ -20,7 +20,9 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view c
     key += "}";
     // A document's first version is its creation; a later one an update; a snapshot's every one is read.
     const char* op = c.del ? "d" : c.snapshot ? "r" : c.version <= 1 ? "c" : "u";
-    value = "{\"before\":null,\"after\":";
+    value = "{\"before\":";
+    value += c.before.empty() ? std::string("null") : c.before;
+    value += ",\"after\":";
     value += c.del || c.doc.empty() ? std::string("null") : c.doc;
     value += ",\"source\":{\"version\":\"" SOCKETLEY_VERSION "\",\"connector\":\"socketley-db\",\"name\":";
     json::quote_into(value, db);
@@ -93,6 +95,8 @@ void cdc_reader::take(const socketley::http::sse::received& ev, std::vector<db_c
         std::from_chars(ver->s.data(), ver->s.data() + ver->s.size(), c.version);
     if (const json::jvalue* d = json::member(v, "doc"))
         json::write_into(c.doc, *d);
+    if (const json::jvalue* b = json::member(v, "before"))
+        json::write_into(c.before, *b);
     out.push_back(std::move(c));
 }
 

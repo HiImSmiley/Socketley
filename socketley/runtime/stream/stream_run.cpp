@@ -141,6 +141,9 @@ bool stream_run::start(std::string& why)
         return false;
     }
     m_data_dir = m_owner.data_dir();
+    m_data_dirs = m_owner.data_dirs();
+    for (const auto& d : m_data_dirs)
+        mkdirs(d);
     mkdirs(m_data_dir);
     struct stat st{};
     if (::stat(m_data_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || ::access(m_data_dir.c_str(), W_OK) != 0)
@@ -660,9 +663,12 @@ void stream_run::tick()
     watch_nodes(now);
     pump_releases(now);
     balance_shards(now);
+    node_tick(now);
     txn_tick(now);
     share_tick(now);
     watch_tier(now);
+    pump_dir_moves(now);
+    scrub_tick(now);
     if (m_mirror)
         m_mirror->tick(now);
     if (m_shard == 0)
@@ -994,7 +1000,7 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 
 bool stream_run::pipelines(const kconn& c) const
 {
-    return !c.forwarded && m_quota.all().empty() && c.answers_in_order.size() < max_pipelined;
+    return !c.forwarded && !c.txn_adding && m_quota.all().empty() && c.answers_in_order.size() < max_pipelined;
 }
 
 void stream_run::send_ready_answers(kconn& c)
@@ -1269,7 +1275,33 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
 
 std::string stream_run::partition_dir(std::string_view topic, int32_t index) const
 {
-    return m_data_dir + "/" + std::string(topic) + "-" + std::to_string(index);
+    const std::string name = std::string(topic) + "-" + std::to_string(index);
+    if (m_data_dirs.size() <= 1)
+        return m_data_dir + "/" + name;
+    if (auto it = m_part_dirs.find(name); it != m_part_dirs.end())
+        return it->second + "/" + name;
+    // Where it already lies, or the directory with the most room for a new one.
+    std::string best;
+    uint64_t room = 0;
+    for (const auto& d : m_data_dirs)
+    {
+        struct stat st{};
+        if (::stat((d + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            m_part_dirs[name] = d;
+            return d + "/" + name;
+        }
+        struct statvfs fs{};
+        if (::statvfs(d.c_str(), &fs) == 0 && static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize > room)
+        {
+            room = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
+            best = d;
+        }
+    }
+    if (best.empty())
+        best = m_data_dir;
+    m_part_dirs[name] = best;
+    return best + "/" + name;
 }
 
 std::vector<stream_run::broker_entry> stream_run::cluster_brokers(const kconn* c) const
@@ -1281,7 +1313,7 @@ std::vector<stream_run::broker_entry> stream_run::cluster_brokers(const kconn* c
         out.push_back({broker_id(s), c ? advertised_host(*c) : std::string(), broker_port(s), me ? me->rack : std::string()});
     for (const auto& n : m_nodes.nodes)
     {
-        if (me && n.number == me->number)
+        if ((me && n.number == me->number) || node_removed(n.number))
             continue;
         for (uint32_t s = 0; s < per; ++s)
             out.push_back({broker_of(n.number, m_one_broker ? 0 : s), n.client_host,
@@ -1761,13 +1793,14 @@ void stream_run::remove_doomed(std::vector<std::string> dirs)
 void stream_run::sweep_doomed()
 {
     std::vector<std::string> dirs;
-    if (DIR* d = ::opendir(m_data_dir.c_str()))
-    {
-        while (const dirent* e = ::readdir(d))
-            if (std::string_view(e->d_name).ends_with("-delete"))
-                dirs.push_back(m_data_dir + "/" + e->d_name);
-        ::closedir(d);
-    }
+    for (const auto& root : m_data_dirs.empty() ? std::vector<std::string>{m_data_dir} : m_data_dirs)
+        if (DIR* d = ::opendir(root.c_str()))
+        {
+            while (const dirent* e = ::readdir(d))
+                if (std::string_view(e->d_name).ends_with("-delete") || std::string_view(e->d_name).ends_with("-moving"))
+                    dirs.push_back(root + "/" + e->d_name);
+            ::closedir(d);
+        }
     remove_doomed(std::move(dirs));
 }
 
@@ -1995,7 +2028,8 @@ std::map<int32_t, size_t> stream_run::broker_loads() const
 {
     std::map<int32_t, size_t> load;
     for (const auto& b : cluster_brokers(nullptr))
-        load[b.id] = 0;
+        if (!m_clustered || node_placeable(node_of_broker(b.id)))
+            load[b.id] = 0;
     for (const auto& [n, other] : m_topics.all())
         for (const int32_t o : other.owners)
             if (auto it = load.find(leader_broker(o)); it != load.end())
@@ -2128,7 +2162,8 @@ std::map<int32_t, size_t> stream_run::replica_loads() const
 {
     std::map<int32_t, size_t> load;
     for (const auto& b : cluster_brokers(nullptr))
-        load[b.id] = 0;
+        if (!m_clustered || node_placeable(node_of_broker(b.id)))
+            load[b.id] = 0;
     for (const auto& [n, t] : m_topics.all())
         for (size_t p = 0; p < t.owners.size(); ++p)
             for (const int32_t r : replicas_of(t, p))
@@ -3531,7 +3566,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
          static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids ||
          static_cast<verb>(v) == verb::elect || static_cast<verb>(v) == verb::txn_topic ||
-         static_cast<verb>(v) == verb::internal_topic))
+         static_cast<verb>(v) == verb::internal_topic || static_cast<verb>(v) == verb::nodes_drain ||
+         static_cast<verb>(v) == verb::nodes_remove || static_cast<verb>(v) == verb::nodes_balance))
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
@@ -3584,11 +3620,19 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::txn_allow:
         case verb::txn_marker:
         case verb::txn_group_marker:
+        case verb::txn_add:
         case verb::txn_topic:
             return txn_verb(ticket, payload);
         case verb::tier_status:
         case verb::tier_restore:
             return tier_verb(ticket, payload);
+        case verb::replica_sizes:
+        case verb::node_sizes:
+        case verb::nodes_reload:
+        case verb::nodes_drain:
+        case verb::nodes_remove:
+        case verb::nodes_balance:
+            return nodes_verb(ticket, payload);
         case verb::mirror_list:
         case verb::mirror_add:
         case verb::mirror_promote:
@@ -3868,6 +3912,10 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             // Where a topic fed by a db stands, on shard 0, which follows it.
             if (auto c = m_cdc.find(name); c != m_cdc.end())
                 out += "  source state: " + (c->second.follower ? c->second.follower->state() : c->second.state) + "\n";
+            if (auto b = m_bucket_sources.find(name); b != m_bucket_sources.end())
+                out += "  source state: " + b->second.state + ", " + std::to_string(b->second.objects) + " objects, " +
+                       std::to_string(b->second.records) + " records" +
+                       (b->second.after.empty() ? std::string() : ", after " + b->second.after) + "\n";
             for (size_t i = 0; i < t->owners.size(); ++i)
                 out += "  partition " + std::to_string(i) + " leader " + std::to_string(t->owners[i]) + "\n";
             return answer(out);
@@ -4788,6 +4836,7 @@ std::string stream_run::stats() const
     st::put(out, "routes", m_routes.size());
     st::put(out, "cdc_topics", m_cdc.size());
     st::put(out, "cdc_records", m_cdc_records);
+    st::put(out, "bucket_source_topics", m_bucket_sources.size());
     st::put(out, "route_delivered", delivered);
     st::put(out, "route_retried", retried);
     st::put(out, "route_dead_letters", dead);
@@ -4808,6 +4857,7 @@ std::string stream_run::stats() const
     st::put(out, "fsyncs", m_ring.fsyncs);
     st::put(out, "storage_errors", m_ring.write_errors);
     st::put(out, "duplicate_batches", m_c.duplicates);
+    st::put(out, "txn_implicit_adds", m_c.txn_implicit_adds);
     st::put(out, "transactions_open",
             static_cast<uint64_t>(std::count_if(m_txns.begin(), m_txns.end(),
                                                 [](const auto& kv) { return kv.second.state == txn::status::ongoing; })));

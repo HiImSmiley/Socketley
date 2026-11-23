@@ -146,6 +146,7 @@ bool stream_run::route_read(partition& p, int64_t from, route_record& out)
             out.key_null = rec.key_null;
             out.key = std::string(rec.key);
             out.value = std::string(rec.value);
+            out.value_null = rec.value_null;
             out.headers.clear();
             for (const auto& h : rec.headers)
                 out.headers.emplace_back(std::string(h.key), std::string(h.value));
@@ -689,7 +690,8 @@ void stream_run::pump_cdc(int64_t now_ms)
             }
         }
         auto it = m_cdc.find(name);
-        if (url.empty() || coll.empty() || (runtime.empty() && key.empty()))
+        // storage:// is a bucket's objects, followed by pump_bucket_sources.
+        if (url.empty() || url.starts_with("storage://") || coll.empty() || (runtime.empty() && key.empty()))
         {
             if (it != m_cdc.end())
                 m_cdc.erase(it);
@@ -723,6 +725,7 @@ void stream_run::pump_cdc(int64_t now_ms)
         }
     }
     std::erase_if(m_cdc, [&](const auto& e) { return !m_topics.find(e.first); });
+    pump_bucket_sources(now_ms);
     for (auto& [name, ct] : m_cdc)
     {
         if (ct.follower && ct.pending.size() < 1000)

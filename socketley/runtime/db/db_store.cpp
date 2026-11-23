@@ -2123,6 +2123,9 @@ bool store::write(const principal& who, std::vector<write_op>& ops, std::string&
     {
         event e;
         e.seq = seq;
+        // What it was, read before the undo's copy goes, for a feed that asks.
+        if (keep_before && u.had)
+            json_of(u.before, e.before);
         // Nothing is taken back past here, so what the undo held is the event's.
         e.coll = std::move(u.coll);
         e.id = u.id;

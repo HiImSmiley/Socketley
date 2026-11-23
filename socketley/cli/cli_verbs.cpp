@@ -126,7 +126,7 @@ constexpr verb verbs[] = {
     {"stream", "records", "stream", shape::name_verb_rest, {}, "records delete <topic>/<partition> --before <offset>"},
     {"stream", "user", "stream", shape::name_verb_rest, {}, "user add <name> | del <name> | list"},
     {"stream", "partitions", "stream", shape::name_verb_rest, {}, "partitions [--offline | --under-replicated]"},
-    {"stream", "nodes", "stream", shape::name_verb_rest, {}, "nodes [promote]"},
+    {"stream", "nodes", "stream", shape::name_verb_rest, {}, "nodes [promote|reload|drain <node> [--throttle <bytes/s>]|undrain <node>|remove <node>|balance [--dry-run] [--throttle <bytes/s>]]"},
     {"stream", "move", "stream", shape::name_verb_rest, {}, "move <topic>/<partition> --to <broker>[,<broker>...]"},
     {"stream", "elect", "stream", shape::name_verb_rest, {}, "elect [<topic>[/<partition>]] [--unclean]"},
     {"stream", "tier", "stream", shape::name_verb_rest, {}, "tier status | restore [<topic>]"},

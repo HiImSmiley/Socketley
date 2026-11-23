@@ -71,6 +71,14 @@ enum class verb : uint8_t
     mirror_list = 57,         // -> a line a mirrored partition led here
     mirror_add = 58,          // topic, source, source topic -> "ok": a mirror made with the source's partitions
     mirror_promote = 59,      // topic -> "ok": a mirror made a topic of its own, writable
+    txn_add = 60,             // id, u64 pid, u32 epoch, n × (topic, partition), n × group -> "ok" or "error <code>":
+                              // KIP-890 part 2, a leader or group coordinator adding to a transaction at its coordinator
+    replica_sizes = 61,       // -> a line each replica the shard holds: topic, partition, bytes, bytes written since open
+    node_sizes = 62,          // -> the same for every shard of the node, at its shard 0
+    nodes_reload = 63,        // flag every node -> a line a node: "<name> ok" or "<name> error: ...": the nodes file read again
+    nodes_drain = 64,         // name, flag undrain, i64 throttle -> "ok ...": at the controller, the node's replicas move off
+    nodes_remove = 65,        // name -> "ok": at the controller, a drained node no longer one of the cluster's
+    nodes_balance = 66,       // flag dry run, i64 throttle -> the moves planned, a line each: replicas spread by bytes
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

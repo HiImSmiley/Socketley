@@ -400,6 +400,11 @@ void db_run::send_event(conn& c, const event& e)
         o += ",\"owner\":";
         socketley::json::quote_into(o, e.owner);
     }
+    if (c.before && !e.before.empty())
+    {
+        o += ",\"before\":";
+        o += e.before;
+    }
     if (e.del)
         o += ",\"deleted\":true}\n\n";
     else
@@ -437,7 +442,7 @@ void db_run::trim_history(size_t cap)
     while (m_history_bytes > cap && !m_history.empty())
     {
         const event& f = m_history.front();
-        m_history_bytes -= f.json.size() + f.coll.size() + f.id.size() + 64;
+        m_history_bytes -= f.json.size() + f.before.size() + f.coll.size() + f.id.size() + 64;
         m_history_from = f.seq + 1;
         m_history.pop_front();
     }
@@ -467,7 +472,7 @@ void db_run::publish()
             send_event(*c, e);
             m_http.flush(c);
         }
-        m_history_bytes += e.json.size() + e.coll.size() + e.id.size() + 64;
+        m_history_bytes += e.json.size() + e.before.size() + e.coll.size() + e.id.size() + 64;
         m_history.push_back(std::move(e));
         trim_history(cap);
     }
@@ -492,12 +497,18 @@ void db_run::open_feed_at(const std::shared_ptr<conn>& c, const request& rq, std
     uint64_t since = m_durable;
     bool named = false;
     std::string_view s = rq.last_event_id;
-    for (std::string_view q = rq.query; s.empty() && !q.empty();)
+    bool before = false;
+    for (std::string_view q = rq.query; !q.empty();)
     {
         const std::string_view kv = take_item(q, '&');
-        if (kv.starts_with("since="))
+        if (kv.starts_with("since=") && s.empty())
             s = kv.substr(6);
+        else if (kv == "before=1" || kv == "before=true")
+            before = true;
     }
+    // From now on every change keeps what it replaced, for this feed and those after it.
+    if (before)
+        m_store.keep_before = true;
     if (!s.empty())
     {
         uint64_t v = 0;
@@ -509,6 +520,7 @@ void db_run::open_feed_at(const std::shared_ptr<conn>& c, const request& rq, std
         }
     }
     c->feed = true;
+    c->before = before;
     m_feeds.push_back(c);
     c->all = all;
     c->replica = replica;
@@ -576,7 +588,7 @@ void db_run::pump_dump(const std::shared_ptr<conn>& c)
             m_http.close_conn(c);
             return;
         }
-        send_event(*c, event{it.seq, it.coll, it.id, it.owner, it.v, false, json});
+        send_event(*c, event{it.seq, it.coll, it.id, it.owner, it.v, false, json, {}});
     }
     if (c->dump.empty() && c->behind)
     {

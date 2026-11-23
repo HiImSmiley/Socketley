@@ -9,6 +9,7 @@
 #include "stream_run.h"
 
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 
 #include <fcntl.h>
@@ -139,7 +140,12 @@ void stream_run::write_marker(partition& p, int64_t pid, int16_t epoch, bool com
     if (first < 0)
         first = e.txn_first;
     e.txn_first = -1;
-    e.epoch = std::max(e.epoch, epoch);
+    // A marker of a raised epoch (KIP-890 part 2, or the coordinator fencing): the producer begins again at it.
+    if (epoch > e.epoch)
+    {
+        e.epoch = epoch;
+        e.recent.clear();
+    }
     if (!commit && first >= 0)
         remember_aborted(p, {pid, first, a.last});
     const int64_t end = a.last + 1;
@@ -181,7 +187,11 @@ void stream_run::track_replicated(partition& p, const char* batch, const seglog:
     if (first < 0)
         first = e.txn_first;
     e.txn_first = -1;
-    e.epoch = std::max(e.epoch, b.producer_epoch);
+    if (b.producer_epoch > e.epoch)
+    {
+        e.epoch = b.producer_epoch;
+        e.recent.clear();
+    }
     if (type == 0 && first >= 0)
         remember_aborted(p, {b.producer_id, first, b.last_offset()});
 }
@@ -360,6 +370,14 @@ void stream_run::write_markers(const std::string& id)
         mm.state = commit ? txn::status::complete_commit : txn::status::complete_abort;
         mm.partitions.clear();
         mm.groups.clear();
+        // An end past the last epoch moves the transactional id to its next producer id, at epoch 0.
+        if (mm.next_producer_id >= 0)
+        {
+            mm.prev_producer_id = mm.producer_id;
+            mm.producer_id = mm.next_producer_id;
+            mm.epoch = 0;
+            mm.next_producer_id = -1;
+        }
         mm.updated_ms = wall::now_ms();
         ++(commit ? m_txn_committed : m_txn_aborted);
         persist_txn(mm, [](bool) {});
@@ -623,7 +641,57 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
         respond(c, 24, v, corr, *resp);
         return true;
     }
-    txn::meta& m = m_txns[id];
+    std::weak_ptr<kconn> weak = c;
+    add_to_txn(id, q.v3_and_below_producer_id, q.v3_and_below_producer_epoch, std::move(wanted), {}, false,
+               [this, alive = m_alive, weak, v, corr, resp, keep](int16_t, const std::map<txn::topic_part, int16_t>& out) {
+                   if (!*alive)
+                       return;
+                   auto cc = weak.lock();
+                   if (!cc || cc->dead)
+                       return;
+                   for (const auto& [tp, e] : out)
+                   {
+                       auto& list = resp->results_by_topic_v3_and_below;
+                       auto at = std::find_if(list.begin(), list.end(), [&](const auto& tr) { return tr.name == tp.first; });
+                       if (at == list.end())
+                       {
+                           list.emplace_back();
+                           at = list.end() - 1;
+                           at->name = keep->emplace_back(tp.first);
+                       }
+                       at->results_by_partition.push_back({tp.second, e});
+                   }
+                   respond(cc, 24, v, corr, *resp);
+                   finish(cc);
+               });
+    return false;
+}
+
+void stream_run::add_to_txn(const std::string& id, int64_t pid, int16_t epoch, std::vector<txn::topic_part> parts,
+                            std::vector<std::string> groups, bool tv2,
+                            std::function<void(int16_t, const std::map<txn::topic_part, int16_t>&)> done)
+{
+    std::map<txn::topic_part, int16_t> outcome;
+    for (const auto& tp : parts)
+        outcome[tp] = err::none;
+    int16_t e = err::none;
+    auto it = m_txns.find(id);
+    if (!coordinates_txn(id))
+        e = err::not_coordinator;
+    else if (it == m_txns.end())
+        e = err::invalid_producer_id_mapping;
+    else if (const int16_t pe = txn::check_producer(it->second, pid, epoch))
+        e = pe;
+    else if (it->second.state == txn::status::prepare_commit || it->second.state == txn::status::prepare_abort ||
+             it->second.state == txn::status::prepare_epoch_fence)
+        e = err::concurrent_transactions;
+    if (e)
+    {
+        for (auto& [tp, pe] : outcome)
+            pe = e;
+        return done(e, outcome);
+    }
+    txn::meta& m = it->second;
     const int64_t now = wall::now_ms();
     if (m.state != txn::status::ongoing)
     {
@@ -632,52 +700,33 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
         m.started_ms = now;
         m.state = txn::status::ongoing;
     }
+    if (tv2)
+        m.client_tv = 2;
+    // A transaction begun after an end that moved to the next producer id leaves the one before behind.
+    m.prev_producer_id = -1;
     std::vector<txn::topic_part> fresh;
-    for (const auto& tp : wanted)
+    for (const auto& tp : parts)
         if (m.partitions.insert(tp).second)
             fresh.push_back(tp);
+    bool new_group = false;
+    for (auto& g : groups)
+        new_group |= m.groups.insert(std::move(g)).second;
     m.updated_ms = now;
-    std::map<txn::topic_part, int16_t> outcome;
-    for (const auto& tp : wanted)
-        outcome[tp] = err::none;
-    std::weak_ptr<kconn> weak = c;
-    const auto answer = [this, alive = m_alive, weak, v, corr, resp, keep](const std::map<txn::topic_part, int16_t>& out) {
-        if (!*alive)
-            return;
-        auto cc = weak.lock();
-        if (!cc || cc->dead)
-            return;
-        for (const auto& [tp, e] : out)
-        {
-            auto& list = resp->results_by_topic_v3_and_below;
-            auto at = std::find_if(list.begin(), list.end(), [&](const auto& tr) { return tr.name == tp.first; });
-            if (at == list.end())
-            {
-                list.emplace_back();
-                at = list.end() - 1;
-                at->name = keep->emplace_back(tp.first);
-            }
-            at->results_by_partition.push_back({tp.second, e});
-        }
-        respond(cc, 24, v, corr, *resp);
-        finish(cc);
-    };
-    const int64_t pid = m.producer_id;
-    const int16_t epoch = m.epoch;
-    persist_txn(m, [this, alive = m_alive, fresh, outcome, answer, pid, epoch](bool ok) mutable {
+    persist_txn(m, [this, alive = m_alive, fresh, outcome, done, pid, epoch](bool ok) mutable {
         if (!*alive)
             return;
         if (!ok)
         {
-            for (auto& [tp, e] : outcome)
-                e = err::coordinator_not_available;
-            return answer(outcome);
+            for (auto& [tp, pe] : outcome)
+                pe = err::coordinator_not_available;
+            return done(err::coordinator_not_available, outcome);
         }
         if (fresh.empty())
-            return answer(outcome);
+            return done(err::none, outcome);
         // Each new partition's leader given the transaction before the client may write there.
         auto left = std::make_shared<size_t>(fresh.size());
         auto out = std::make_shared<std::map<txn::topic_part, int16_t>>(outcome);
+        auto worst = std::make_shared<int16_t>(err::none);
         for (const auto& tp : fresh)
         {
             const topic_meta* t = m_topics.find(tp.first);
@@ -687,11 +736,14 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
             w.u32(static_cast<uint32_t>(tp.second));
             w.u64(static_cast<uint64_t>(pid));
             w.u32(static_cast<uint16_t>(epoch));
-            const auto settle = [left, out, tp, answer](bool done_ok) {
+            const auto settle = [left, out, worst, tp, done](bool done_ok) {
                 if (!done_ok)
+                {
                     (*out)[tp] = err::concurrent_transactions;   // retriable: the client adds it again
+                    *worst = err::concurrent_transactions;
+                }
                 if (--*left == 0)
-                    answer(*out);
+                    done(*worst, *out);
             };
             if (!t)
             {
@@ -705,7 +757,6 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
                        });
         }
     });
-    return false;
 }
 
 bool stream_run::add_offsets_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -774,27 +825,55 @@ bool stream_run::end_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
         resp.error_code = err::not_coordinator;
     else if (it == m_txns.end())
         resp.error_code = err::invalid_producer_id_mapping;
+    // v5 is KIP-890 part 2's: every end raises the epoch, and a retry names the one it raised from.
+    else if (v >= 5)
+        resp.error_code = txn::decide_end_v2(it->second, q.committed, q.producer_id, q.producer_epoch, prepare);
     else if (const int16_t pe = txn::check_producer(it->second, q.producer_id, q.producer_epoch))
         resp.error_code = pe;
     else
         resp.error_code = txn::decide_end(it->second, q.committed, prepare);
+    int64_t next_pid = -1;
+    if (!resp.error_code && prepare && v >= 5 && it->second.epoch >= INT16_MAX - 1)
+    {
+        // The epochs of this producer id run out with this end: the client goes on with the next id.
+        next_pid = next_producer_id();
+        if (next_pid < 0)
+            resp.error_code = next_pid == -2 ? err::coordinator_load_in_progress : err::coordinator_not_available;
+    }
     if (resp.error_code || !prepare)
     {
         if (it != m_txns.end())
         {
-            resp.producer_id = it->second.producer_id;
-            resp.producer_epoch = it->second.epoch;
+            const auto [pid, epoch] = v >= 5 ? txn::after_end(it->second)
+                                             : std::pair<int64_t, int16_t>{it->second.producer_id, it->second.epoch};
+            resp.producer_id = pid;
+            resp.producer_epoch = epoch;
         }
         respond(c, 26, v, corr, resp);
         return true;
     }
     txn::meta& m = it->second;
+    if (v >= 5)
+    {
+        // The markers carry the raised epoch, so a produce of the ended transaction that comes late is fenced at
+        // the partition itself.
+        m.client_tv = 2;
+        m.epoch = static_cast<int16_t>(std::min<int>(m.epoch + 1, INT16_MAX));
+        m.next_producer_id = next_pid;
+        m.prev_producer_id = -1;
+        if (m.state != txn::status::ongoing)
+        {
+            m.partitions.clear();
+            m.groups.clear();
+        }
+    }
     m.state = q.committed ? txn::status::prepare_commit : txn::status::prepare_abort;
     m.markers_due = m.partitions;
     m.groups_due = m.groups;
     m.updated_ms = wall::now_ms();
     std::weak_ptr<kconn> weak = c;
-    persist_txn(m, [this, alive = m_alive, weak, v, corr, id, pid = m.producer_id, epoch = m.epoch](bool ok) {
+    const auto [pid, epoch] = v >= 5 ? txn::after_end(m) : std::pair<int64_t, int16_t>{m.producer_id, m.epoch};
+    persist_txn(m, [this, alive = m_alive, weak, v, corr, id, pid, epoch](bool ok) {
         if (!*alive)
             return;
         if (ok)
@@ -865,6 +944,64 @@ bool stream_run::txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, i
     }
     std::weak_ptr<kconn> weak = c;
     const int64_t pid = q.producer_id;
+    const int16_t epoch = q.producer_epoch;
+    // v5 under KIP-890 part 2 adds the group to the transaction itself, at its coordinator, before the offsets are
+    // held; AddOffsetsToTxn is not sent.
+    if (v >= 5)
+    {
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::txn_add));
+        w.bytes(q.transactional_id);
+        w.u64(static_cast<uint64_t>(pid));
+        w.u32(static_cast<uint16_t>(epoch));
+        w.u32(0);
+        w.u32(1);
+        w.bytes(group);
+        const int32_t coord = coordinator_broker(txn_topic_name, q.transactional_id);
+        if (coord < 0)
+        {
+            for (auto& tr : resp->topics)
+                for (auto& pr : tr.partitions)
+                    if (!pr.error_code)
+                        pr.error_code = err::coordinator_not_available;
+            respond(c, 28, v, corr, *resp);
+            return true;
+        }
+        ++m_c.txn_implicit_adds;
+        ask_broker(coord, w.take(),
+                   [this, alive = m_alive, weak, v, corr, resp, keep, pid, epoch, held,
+                    records = std::move(records)](bool ok, std::string_view a) mutable {
+                       if (!*alive)
+                           return;
+                       auto cc = weak.lock();
+                       if (!cc || cc->dead)
+                           return;
+                       if (!ok || a != "ok")
+                       {
+                           int e = err::coordinator_not_available;
+                           if (ok && a.starts_with("error "))
+                               std::from_chars(a.data() + 6, a.data() + a.size(), e);
+                           for (auto& tr : resp->topics)
+                               for (auto& pr : tr.partitions)
+                                   if (!pr.error_code)
+                                       pr.error_code = static_cast<int16_t>(e);
+                           respond(cc, 28, v, corr, *resp);
+                           return finish(cc);
+                       }
+                       hold_txn_offsets(cc, v, corr, resp, keep, pid, epoch, std::move(records), std::move(held));
+                   });
+        return false;
+    }
+    hold_txn_offsets(c, v, corr, resp, keep, pid, epoch, std::move(records), std::move(held));
+    return false;
+}
+
+void stream_run::hold_txn_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
+                                  std::shared_ptr<k::TxnOffsetCommitResponse> resp,
+                                  std::shared_ptr<std::deque<std::string>> keep, int64_t pid, int16_t epoch,
+                                  std::vector<std::pair<std::string, std::string>> records, std::vector<txn_offset> held)
+{
+    std::weak_ptr<kconn> weak = c;
     persist_offsets(std::move(records),
                     [this, alive = m_alive, weak, v, corr, resp, keep, pid, held](bool ok) {
                         if (!*alive)
@@ -883,8 +1020,7 @@ bool stream_run::txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, i
                         respond(cc, 28, v, corr, *resp);
                         finish(cc);
                     },
-                    q.producer_id, q.producer_epoch);
-    return false;
+                    pid, epoch);
 }
 
 bool stream_run::describe_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -1128,6 +1264,39 @@ void stream_run::txn_verb(uint64_t ticket, std::string_view payload)
                             },
                             static_cast<int64_t>(pid), static_cast<int16_t>(epoch), true);
             return;
+        }
+        case verb::txn_add:
+        {
+            std::string id;
+            uint64_t pid = 0;
+            uint32_t epoch = 0, np = 0, ng = 0;
+            if (!r.bytes(id, 32767) || !r.u64(pid) || !r.u32(epoch) || !r.u32(np) || np > 100000)
+                return answer("error: the command is cut off");
+            std::vector<txn::topic_part> parts;
+            for (uint32_t i = 0; i < np; ++i)
+            {
+                std::string topic;
+                uint32_t part = 0;
+                if (!r.bytes(topic, 255) || !r.u32(part))
+                    return answer("error: the command is cut off");
+                parts.emplace_back(std::move(topic), static_cast<int32_t>(part));
+            }
+            if (!r.u32(ng) || ng > 1000)
+                return answer("error: the command is cut off");
+            std::vector<std::string> groups;
+            for (uint32_t i = 0; i < ng; ++i)
+            {
+                std::string g;
+                if (!r.bytes(g, 32767))
+                    return answer("error: the command is cut off");
+                groups.push_back(std::move(g));
+            }
+            return add_to_txn(id, static_cast<int64_t>(pid), static_cast<int16_t>(epoch), std::move(parts),
+                              std::move(groups), true,
+                              [this, alive = m_alive, ticket](int16_t e, const std::map<txn::topic_part, int16_t>&) {
+                                  if (*alive)
+                                      complete(ticket, e ? "error " + std::to_string(e) : std::string("ok"));
+                              });
         }
         case verb::txn_topic:
             return ensure_txn_topic([this, alive = m_alive, ticket](bool ok) {
