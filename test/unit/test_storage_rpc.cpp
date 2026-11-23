@@ -114,8 +114,8 @@ TEST_CASE("a request of another version, of no op, cut short or over a bound is 
     // A flag that is neither 0 nor 1.
     bad = good;
     // The flag `last`, behind which come length (4), if_match (4 + 6), if_none_match (4 + 1), principal (4 + 3),
-    // to (4 + 3), version_id (4 + 2) and since (8).
-    const size_t last_at = good.size() - 8 - 6 - 7 - 7 - 5 - 10 - 4 - 1;
+    // to (4 + 3) and version_id (4 + 2).
+    const size_t last_at = good.size() - 6 - 7 - 7 - 5 - 10 - 4 - 1;
     REQUIRE((bad[last_at] == 0 || bad[last_at] == 1));
     bad[last_at] = 2;
     CHECK_FALSE(decode(bad, back));
