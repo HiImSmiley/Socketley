@@ -402,7 +402,7 @@ void name_index::open(const std::string& name, bucket_ix& b)
                     std::string key, type;
                     uint64_t size = 0;
                     int64_t mtime = 0;
-                    if (read_doc(v->segs[i]->docs[l], key, &size, &mtime, &type))
+                    if (read_doc(v->segs[i]->doc(l).text, key, &size, &mtime, &type))
                         r->held[name_hash(key)] = stamp_of(key, size, mtime, type);
                 }
         },
