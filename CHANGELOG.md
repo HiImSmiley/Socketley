@@ -301,6 +301,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   much of an index leaves the pages other searches read where they are (`socketley_search_cache_passed_total`).
   `x-socketley-storedAttributes` (and an Elasticsearch mapping's `_source`) stores only the fields named, the others
   indexed alone, as Tantivy's indexed-only fields.
+  An Elasticsearch search sorted by score, of words in one field, finds its best hits by block-max WAND over per-block
+  bounds each segment now keeps, instead of scoring every match.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
   mappings, aliases and templates; `_doc`, `_bulk`, `_mget`, `_update`, `_delete_by_query`; `_search`, `_count`,
   `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),

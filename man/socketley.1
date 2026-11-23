@@ -23231,6 +23231,14 @@ by
 and
 .BR geo_polygon .
 A
+A search sorted by score alone, of words in one field and with no
+aggregation, post_filter, collapse or scroll, reads only as much of each
+word's postings as its best
+.B from + size
+can come from: each segment keeps, for every 128 entries of a word, the most
+times one of them holds it, and every document whose bound cannot reach the
+last of the best so far is passed over (block\-max WAND), as Lucene does. The
+hits, their scores and the total are those of a full search.
 .B keyword
 compares as Meilisearch's facets do, regardless of case, and time zones are
 offsets such as
