@@ -128,6 +128,7 @@ echo 'written while clamd is down' > "$T/later.txt"
 s3 "$BEN" -o /dev/null -X PUT --data-binary @"$T/later.txt" "$U/fotos/later.txt"
 check "a file clamd did not scan is tagged unscanned" "$(wait_tag later.txt)" "unscanned"
 check "and is read" "$(s3 "$BEN" "$U/fotos/later.txt")" "written while clamd is down"
+for _ in $(seq 1 50); do "$BIN" stats clamav | grep -q '^av_unscanned:1' && break; sleep 0.2; done
 check "the metric counts each verdict" \
     "$("$BIN" stats clamav | grep -E '^av_(found|unscanned):' | sort | tr '\n' ' ')" "av_found:1 av_unscanned:1 "
 drive_done

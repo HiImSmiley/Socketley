@@ -53,6 +53,8 @@ s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/big.bin" "$A/fotos/big.bin"
 wait_for there "$B/fotos/big.bin"
 check "the file reached the other node" "$(s3 "$ANN" "$B/fotos/big.bin" | sha256sum | cut -c1-16)" "$(sha "$T/big.bin" | cut -c1-16)"
 
+# The first copy counted before the rename: a runtime's figures reach the daemon a second or so later.
+for _ in $(seq 1 50); do [ "$(stat_of dca cluster_sent_bytes)" -ge $((20 << 20)) ] && break; sleep 0.2; done
 before=$(stat_of dca cluster_sent_bytes)
 smb_on "$SA_" 'rename big.bin moved.bin' >/dev/null
 wait_for there "$B/fotos/moved.bin"
