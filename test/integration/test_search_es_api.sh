@@ -10,7 +10,7 @@
 #   * a mapping not kept, a bad index name or an existing index taken
 #   * a bulk create of an existing id not 409, or one bad item failing the others
 #   * a query of the DSL answered with the wrong documents or order (match, operator, phrase, bool, range on dates
-#     and numbers, fuzziness, query_string, ?q=, index patterns, ids)
+#     and numbers, fuzziness, query_string (* alone every document), ?q=, index patterns, ids)
 #   * highlights, terms/date_histogram/stats/cardinality, collapse or suggest answered wrongly
 #   * _count, _msearch, _mget, a scroll's second page wrong
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
@@ -64,6 +64,7 @@ same "a number range, _source filtered" "$(S '{"query":{"range":{"n":{"gt":3}}},
 same "fuzziness AUTO" "$(S '{"query":{"match":{"msg":{"query":"dsik","fuzziness":"AUTO"}}}}' | ids)" "a/b c,1"
 same "query_string" "$(S '{"query":{"query_string":{"query":"msg:disk AND NOT level:WARN"}}}' | ids)" "1"
 same "?q=" "$(E GET '/logs-a/_search?q=user' | ids)" "2"
+same "query_string * and *:* are every document, as Grafana sends them" "$(S '{"query":{"query_string":{"query":"*","analyze_wildcard":true}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"query_string":{"query":"*:*"}}}' | jq_py 'print(d["hits"]["total"]["value"])')" "$(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])')"
 same "an index pattern" "$(E POST '/logs-*/_search' --data '{"query":{"match":{"msg":"disk"}},"size":5}' | jq_py 'print(sorted((h["_index"],h["_id"]) for h in d["hits"]["hits"]))')" "[('logs-a', '1'), ('logs-a', 'a/b c'), ('logs-b', 'b1')]"
 same "highlight" "$(S '{"query":{"match":{"msg":"disk"}},"highlight":{"fields":{"msg":{}}}}' | jq_py 'print([h.get("highlight") for h in d["hits"]["hits"]][:2])')" "[{'msg': ['<em>disk</em> almost full']}, {'msg': ['<em>disk</em> full on node seven']}]"
 same "ids" "$(S '{"query":{"ids":{"values":["a/b c"]}}}' | ids)" "a/b c"
@@ -112,4 +113,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 43 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 44 ] || exit 1

@@ -1444,6 +1444,17 @@ struct qs_parser
 bool es_query_string(std::string_view text, const std::vector<std::pair<std::string, double>>& fields,
                      bool default_and, bool simple, const es_context& c, query_node& out, es_error& err)
 {
+    // `*` and `*:*` alone are every document, as Kibana and Grafana send them when nothing is typed.
+    std::string_view whole = text;
+    while (!whole.empty() && (whole.front() == ' ' || whole.front() == '\t'))
+        whole.remove_prefix(1);
+    while (!whole.empty() && (whole.back() == ' ' || whole.back() == '\t'))
+        whole.remove_suffix(1);
+    if (whole == "*" || whole == "*:*")
+    {
+        out = kind_node(query_node::kind::all);
+        return true;
+    }
     qs_parser p{text, 0, fields, default_and, simple, c, err};
     if (!p.expression(out))
         return false;
