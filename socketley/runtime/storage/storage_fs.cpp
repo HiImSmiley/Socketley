@@ -237,6 +237,8 @@ public:
     uint64_t size() const override { return m_size; }
     void set_writer(std::string user) { m_writer = std::move(user); }
     // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
+    // Whether the key had a file when this staging began, for the audit.
+    void set_existed(bool e) { m_existed = e; }
     void set_share(const fs::who& w, const fs::share& s)
     {
         m_who = w;
@@ -256,8 +258,7 @@ public:
     // A commit made the object `key` (the file's, or a conflict copy's): its events, the audit's line, `worm`'s hold.
     void committed(const std::string& key, const object_meta& meta)
     {
-        const bool existed = m_under >= 0 || m_decoded || m_committed_meta.size || !m_under_meta.etag().empty() ||
-                             m_committed_once;
+        const bool existed = m_existed || m_committed_once;
         if (m_share && m_share->quota_bytes)
             m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(prior_size()));
         m_committed_once = true;
@@ -2307,6 +2308,7 @@ private:
     fs::who      m_who;
     std::unique_ptr<fs::share> m_share;
     bool         m_committed_once{false};
+    bool         m_existed{false};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     int64_t      m_versions_ms{0};
@@ -4562,13 +4564,14 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
             });
             return;
         }
-        m_run.m_store.open_object(s.bucket, key, 0, [this, w, s, key, c, h, cb, got, found](open_result o) mutable
+        m_run.m_store.open_object(s.bucket, key, 0, [this, w, s, key, c, h, cb, got, found, changes](open_result o) mutable
         {
             if (o.status == st::ok && !is_delete_marker(o.meta))
             {
                 // What clamd found something in is read by an admin alone (share_P76 6.9).
                 const std::string virus = storage_run::av_found(o.meta);
-                if ((!virus.empty() && !storage_run::av_admits(*c)) || m_run.worm_refuses(w, s, key, o.meta, "open"))
+                if ((!virus.empty() && !storage_run::av_admits(*c)) ||
+                    (changes && m_run.worm_refuses(w, s, key, o.meta, "open")))
                 {
                     if (!virus.empty() && s.audit)
                     {
@@ -4680,23 +4683,39 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
             m_run.m_live_stagings[s.bucket + '\0' + key] = stg;
             cb(fs::fs_err::ok, stg);
         };
-        if (!keep)
+        const auto go = [this, alive, c, s, key, keep, stg, cb, made]()
         {
-            made();
+            if (!keep)
+            {
+                made();
+                return;
+            }
+            const auto may_read = [this, c, s, key](const object_meta& m)
+            {
+                return m_run.app_allowed(c, "GET", s.bucket, key, {}, &m);
+            };
+            stg->fill(may_read, [alive, stg, cb, made](fs::fs_err e)
+            {
+                if (alive.expired() || !*alive.lock())
+                    return;
+                if (e != fs::fs_err::ok)
+                    cb(e, nullptr);
+                else
+                    made();
+            });
+        };
+        // Whether the key had a file, which the audit tells a create from a write by; asked only where it audits.
+        if (!s.audit)
+        {
+            go();
             return;
         }
-        const auto may_read = [this, c, s, key](const object_meta& m)
-        {
-            return m_run.app_allowed(c, "GET", s.bucket, key, {}, &m);
-        };
-        stg->fill(may_read, [alive, stg, cb, made](fs::fs_err e)
+        m_run.m_store.stat_object(s.bucket, key, [alive, stg, go](st r, const object_meta& m)
         {
             if (alive.expired() || !*alive.lock())
                 return;
-            if (e != fs::fs_err::ok)
-                cb(e, nullptr);
-            else
-                made();
+            stg->set_existed(r == st::ok && !is_delete_marker(m));
+            go();
         });
     });
 }

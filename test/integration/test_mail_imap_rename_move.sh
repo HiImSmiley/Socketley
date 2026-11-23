@@ -90,9 +90,12 @@ N=400
 before_id=$(python3 "$T/client.py" "$IM" fill "$N" | sed -n 's/^emailid //p')
 reqs_before=$(st st requests)
 python3 "$T/client.py" "$IM" rename "$N" | tally
-reqs=$(( $(st st requests) - reqs_before ))
-if [ "$reqs" -lt 50 ]; then ok "the storage was asked a few times, not once per message ($reqs)"; else bad "the storage was asked a few times" "$reqs requests for $N messages"; fi
+# A runtime's figures are told the daemon every second or so.
+for _ in $(seq 1 50); do [ "$(st m imap_renames_moved)" = 1 ] && break; sleep 0.2; done
 if [ "$(st m imap_renames_moved)" = 1 ]; then ok "the rename was made by move_prefix"; else bad "the rename was made by move_prefix" "moved $(st m imap_renames_moved), copied $(st m imap_renames_copied)"; fi
+reqs=$(( $(st st requests) - reqs_before ))
+# Copying would ask twice per message (a copy, an expunge); the move asks once, beside the index's own listings.
+if [ "$reqs" -lt $((N / 2)) ]; then ok "the storage was asked a few times, not once per message ($reqs)"; else bad "the storage was asked a few times" "$reqs requests for $N messages"; fi
 out=$(python3 "$T/client.py" "$IM" check "$N")
 echo "$out" | grep -v '^emailid' | tally
 after_id=$(echo "$out" | sed -n 's/^emailid //p')

@@ -83,7 +83,8 @@ printf '[ann]\n%s:%s\nadmin = true\n[ben]\n%s:%s\n' "$KA" "$SA" "$KB" "$SB" > "$
     { echo "  FAIL [create]: $(cat "$T/create.out")"; exit 1; }
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
-s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
+# ben's own bucket: he reads and writes it over S3; ann reads anything, being an admin.
+s3 "$BEN" -o /dev/null -X PUT "$U/fotos"
 count() { cat "$T/clamd.count" 2>/dev/null || echo 0; }
 tags() { s3 "$ANN" "$U/fotos/$1?tagging" | grep -o 'socketley-av</Key><Value>[^<]*' | sed 's/.*<Value>//'; }
 wait_tag() { local _; for _ in $(seq 1 50); do [ -n "$(tags "$1")" ] && break; sleep 0.1; done; tags "$1"; }
