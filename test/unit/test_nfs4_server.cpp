@@ -1910,3 +1910,24 @@ TEST_CASE("LOCKU of a part of a lock leaves the rest, a lock over the owner's ow
     CHECK_FALSE(free_for_b(5, 1));
     CHECK(lock_op(a, "l.txt", op_lock, l.sid, false, 0, 0).status == inval);
 }
+
+TEST_CASE("OPEN that creates: the file there before any WRITE (commit_visible), and its CLOSE commits it once more, "
+          "which syncs it with its folder")
+{
+    client a;
+    a.open_session();
+    const size_t at_start = a.store.commits;
+    const std::string sid = a.open_new("made.txt");
+    CHECK(a.store.objects.contains("made.txt"));
+    CHECK(a.store.commits == at_start + 1);
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(at_file(a, "made.txt", n));
+    w.u32(op_close);
+    w.u32(0);
+    w.fixed(sid);
+    result r = a.run(w.out(), n + 1);
+    skip_to_file(r);
+    CHECK(r.next(op_close, ok));
+    CHECK(a.store.commits == at_start + 2);
+}

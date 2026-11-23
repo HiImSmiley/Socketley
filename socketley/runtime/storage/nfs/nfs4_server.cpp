@@ -2262,8 +2262,9 @@ void connection::do_open(const std::shared_ptr<compound>& c)
             done(c, op_open, exist);
             return;
         }
+        // `made`: the staging a create made the file with, which the open keeps so its CLOSE commits it (and syncs).
         const auto opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client,
-                             open_owner](fs::node node)
+                             open_owner](fs::node node, std::shared_ptr<fs::staging> made)
         {
             fs::open_ask ask;
             ask.uses = ((share_access & share_access_read) ? fs::use_read : 0) |
@@ -2271,7 +2272,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
             ask.shares = fs::use_all & ~(((share_deny & 1) ? fs::use_read : 0) | ((share_deny & 2) ? fs::use_write : 0));
             ask.may_wait = false;
             m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client,
-                                                open_owner, node](fs::fs_err e, std::shared_ptr<fs::handle> h,
+                                                open_owner, node, made](fs::fs_err e, std::shared_ptr<fs::handle> h,
                                                                   fs::open_got)
             {
                 if (!*alive)
@@ -2336,6 +2337,8 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 if (share_access & share_access_write)
                     h->written();
                 s.handle = std::move(h);
+                s.staging = made;
+                s.dirty = made != nullptr;
                 uint32_t seqid = 0;
                 std::string other;
                 const std::string sid = new_stateid(std::move(s), seqid, other);
@@ -2359,10 +2362,11 @@ void connection::do_open(const std::shared_ptr<compound>& c)
         };
         if (exists)
         {
-            opened(n);
+            opened(n, nullptr);
             return;
         }
-        // Made empty, committed at once, so a lookup by its name finds it before any WRITE.
+        // Made empty and made visible at once, so a lookup by its name finds it before any WRITE: nothing synced, as
+        // the CLOSE's commit syncs the file and its folder (commit_visible).
         m_store.stage(who, share, key, false, [this, alive, c, who, share, key, opened](fs::fs_err e,
                                                                                      std::shared_ptr<fs::staging> st)
         {
@@ -2373,7 +2377,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 done(c, op_open, status_of(e != fs::fs_err::ok ? e : fs::fs_err::io));
                 return;
             }
-            st->commit([this, alive, c, who, share, key, opened, st](fs::fs_err ce)
+            st->commit_visible([this, alive, c, who, share, key, opened, st](fs::fs_err ce)
             {
                 if (!*alive)
                     return;
@@ -2382,10 +2386,10 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                     done(c, op_open, status_of(ce));
                     return;
                 }
-                m_store.stat(who, share, key, [alive, opened](fs::node n2)
+                m_store.stat(who, share, key, [alive, opened, st](fs::node n2)
                 {
                     if (*alive)
-                        opened(n2);
+                        opened(n2, st);
                 });
             });
         });
