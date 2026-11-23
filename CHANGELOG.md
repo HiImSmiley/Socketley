@@ -327,7 +327,7 @@ file holding one keeps the lines read before it, as any refused file does.
   fetched as Kafka's followers fetch, the in-sync set, `min.insync.replicas`, eligible leaders (KIP-966), leader
   leases and controlled shutdown, partition reassignment under the replication throttle, preferred leaders
   rebalanced, producer-id blocks, `nodes [promote]`, `partitions`, `move`, `elect`; KIP-848 groups migrate online
-  both ways.
+  both ways; `group.max.size` (1000 members a group unless an admin sets it with `kafka-configs.sh`).
 - stream: nodes added and removed while it runs: `nodes reload` (a line appended to every node's file, the voters
   changed one server at a time), `nodes drain|undrain|remove`, `nodes balance [--dry-run]` (replicas spread by bytes
   and write rate), each move under the replication throttle.
