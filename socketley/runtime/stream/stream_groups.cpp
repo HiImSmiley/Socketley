@@ -300,6 +300,8 @@ void group_coordinator::complete_join(group& g)
         g.protocol_name.clear();
         g.leader.clear();
         g.waiting_join.clear();
+        if (on_event)
+            on_event("empty", g.id);
         return;
     }
     // The protocol every member speaks that most members name first among those.
@@ -474,7 +476,9 @@ void group_coordinator::remove_member(group& g, const std::string& id, int64_t n
         fn(r);
     }
     drop_member(g, id);
-    if (on_event && memberless(g))
+    // A group that rebalances now is told empty when the rebalance leaves it so (complete_join), not before.
+    if (on_event && memberless(g) && g.state != group_state::stable && g.state != group_state::completing &&
+        g.state != group_state::preparing)
         on_event("empty", g.id);
     switch (g.state)
     {
