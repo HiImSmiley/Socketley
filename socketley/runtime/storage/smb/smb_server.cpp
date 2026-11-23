@@ -2155,10 +2155,10 @@ std::string connection::aapl_reply(std::string_view req, const fs::share& share,
     {
         const uint64_t asked = le64(req, 8) & 7;
         put64(out, asked);
-        // READ_DIR_ATTR only (no UNIX modes: a mode a Mac reads as its own permissions would say less than the
-        // rights do); a resolvable file ID, a FLUSH that syncs (every commit does), case by the share.
+        // READ_DIR_ATTR and OSX_COPYFILE (no UNIX modes: a mode a Mac reads as its own permissions would say less
+        // than the rights do); a resolvable file ID, a FLUSH that syncs (every commit does), case by the share.
         if (asked & 1)
-            put64(out, 1);
+            put64(out, 1 | 2);
         if (asked & 2)
             put64(out, 1 | 4 | (share.case_sensitive ? 2 : 0));
         if (asked & 4)
@@ -6036,6 +6036,44 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
     if (!(src->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum)))
     {
         r(status::access_denied, {});
+        return;
+    }
+    // Apple's copyfile (kAAPL_SUPPORTS_OSX_COPYFILE): a COPYCHUNK of no chunks from a Mac copies what lies beside
+    // the bytes -- the named streams, AFP_AfpInfo among them, and the extended attributes -- which it then need not
+    // read and write back itself.
+    if (count == 0 && m_aapl)
+    {
+        const fs::share* sh = share_of(*src);
+        if (!sh)
+        {
+            r(status::file_closed, {});
+            return;
+        }
+        const fs::share share = *sh;
+        const fs::who who = who_of(*src);
+        const std::string from = src->key, to = o->key;
+        auto alive = m_alive;
+        m_store.xattrs(who, share, from, [this, alive, who, share, from, to, r, answer](
+                                             fs::fs_err, std::vector<std::pair<std::string, std::string>> eas)
+        {
+            if (!*alive)
+                return;
+            for (auto& [n, v] : eas)
+                m_store.set_xattr(who, share, to, n, v, [](fs::fs_err) {});
+            m_store.stream_names(who, share, from, [this, alive, who, share, from, to, r, answer](
+                                                       fs::fs_err, std::vector<std::string> names)
+            {
+                if (!*alive)
+                    return;
+                for (const std::string& n : names)
+                    m_store.read_stream(who, share, from, n, [this, alive, who, share, to, n](fs::fs_err e, std::string data)
+                    {
+                        if (*alive && e == fs::fs_err::ok)
+                            m_store.write_stream(who, share, to, n, std::move(data), false, [](fs::fs_err) {});
+                    });
+                r(status::success, answer(0, 0, 0));
+            });
+        });
         return;
     }
     uint64_t src_size = src->staging ? src->staging->size() : src->n.size;
