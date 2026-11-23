@@ -253,3 +253,163 @@ TEST_CASE("parse_duration_seconds: a duration past the cap is refused, not wrapp
     CHECK(parse_duration_seconds("3550w", dur_max, s) == duration_parse::ok);
     CHECK(s == 3550u * 604800u);
 }
+
+// ─── --storage targets and the credentials file (S18: shared/storage/storage_target) ───
+
+#include "../../socketley/shared/storage/storage_target.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using socketley::storage::parse_storage_credentials;
+using socketley::storage::parse_storage_target;
+using socketley::storage::read_storage_credentials;
+using socketley::storage::split_storage_targets;
+using socketley::storage::storage_credentials;
+using socketley::storage::storage_target;
+
+TEST_CASE("parse_storage_target: each of the four forms")
+{
+    storage_target t;
+    std::string why;
+    REQUIRE(parse_storage_target("files/photos", t, why));
+    CHECK(t.runtime == "files");
+    CHECK(t.url.empty());
+    CHECK(t.bucket == "photos");
+    CHECK(t.name == "files/photos");
+
+    REQUIRE(parse_storage_target("10.0.0.5:9000/photos", t, why));
+    CHECK(t.runtime.empty());
+    CHECK(t.url == "http://10.0.0.5:9000");
+    CHECK(t.bucket == "photos");
+
+    REQUIRE(parse_storage_target("https://files.example/photos", t, why));
+    CHECK(t.url == "https://files.example");
+    CHECK(t.bucket == "photos");
+    REQUIRE(parse_storage_target("https://files.example:8443/photos", t, why));
+    CHECK(t.url == "https://files.example:8443");
+    CHECK(t.bucket == "photos");
+
+    // A runtime alone, where the bucket may be left out (mail's mailbox, a runtime's default bucket).
+    REQUIRE(parse_storage_target("files", t, why, false));
+    CHECK(t.runtime == "files");
+    CHECK(t.bucket.empty());
+}
+
+TEST_CASE("parse_storage_target: a bucket is required unless the caller says not, and is a bucket name")
+{
+    storage_target t;
+    std::string why;
+    CHECK_FALSE(parse_storage_target("files", t, why));
+    CHECK(why.find("names no bucket") != std::string::npos);
+    // A slash with nothing after it is a bucket left empty, not a bucket left out, even where one may be.
+    CHECK_FALSE(parse_storage_target("files/", t, why, false));
+    // An address names no default bucket, so it needs one either way.
+    CHECK_FALSE(parse_storage_target("10.0.0.5:9000", t, why, false));
+    CHECK_FALSE(parse_storage_target("https://files.example/", t, why, false));
+    for (const char* bad : {"files/Photos", "files/ab", "files/a_b", "10.0.0.5:9000/UP", "https://files.example/-x-"})
+    {
+        INFO(bad);
+        CHECK_FALSE(parse_storage_target(bad, t, why));
+        CHECK(why.find("is not a bucket name") != std::string::npos);
+    }
+    CHECK_FALSE(parse_storage_target("", t, why));
+    CHECK_FALSE(parse_storage_target("/photos", t, why));
+    CHECK_FALSE(parse_storage_target("bad name/photos", t, why));
+    CHECK(why.find("neither a runtime's name nor an address") != std::string::npos);
+}
+
+TEST_CASE("parse_storage_target: a path between the host and the bucket is refused, it would sign another one")
+{
+    storage_target t;
+    std::string why;
+    CHECK_FALSE(parse_storage_target("http://10.0.0.5:9000/base/photos", t, why));
+    CHECK(why.find("path between the host and the bucket") != std::string::npos);
+    CHECK_FALSE(parse_storage_target("https://files.example/s3/photos", t, why));
+}
+
+TEST_CASE("parse_storage_target: runtime_only refuses an address and takes a runtime")
+{
+    storage_target t;
+    std::string why;
+    CHECK_FALSE(parse_storage_target("10.0.0.5:9000/photos", t, why, true, true));
+    CHECK(why.find("is an address") != std::string::npos);
+    CHECK_FALSE(parse_storage_target("https://files.example/photos", t, why, true, true));
+    CHECK(parse_storage_target("files/mail", t, why, true, true));
+    CHECK(t.runtime == "files");
+    CHECK(t.bucket == "mail");
+    CHECK(parse_storage_target("files", t, why, false, true));
+}
+
+TEST_CASE("split_storage_targets: trimmed, the empty ones dropped")
+{
+    CHECK(split_storage_targets(" files/a , ,10.0.0.5:9000/b,\tc ,") ==
+          std::vector<std::string>{"files/a", "10.0.0.5:9000/b", "c"});
+    CHECK(split_storage_targets("").empty());
+    CHECK(split_storage_targets(" , ").empty());
+}
+
+TEST_CASE("parse_storage_credentials: key = value lines, comments, the region's default")
+{
+    storage_credentials c;
+    CHECK(parse_storage_credentials("# the archive's key\naccess_key = AK1\nsecret_key=SEC1 # not part of it\n"
+                                    "session_token = TOK\n",
+                                    c));
+    CHECK(c.access_key == "AK1");
+    CHECK(c.secret == "SEC1");
+    CHECK(c.session_token == "TOK");
+    CHECK(c.region == "us-east-1");
+    storage_credentials r;
+    CHECK(parse_storage_credentials("access_key = AK\r\nsecret_key = S\r\nregion = eu-central-1\r\n", r));
+    CHECK(r.secret == "S");
+    CHECK(r.region == "eu-central-1");
+    storage_credentials half;
+    CHECK_FALSE(parse_storage_credentials("access_key = AK\n", half));
+    storage_credentials none;
+    CHECK_FALSE(parse_storage_credentials("# nothing\n\n", none));
+}
+
+TEST_CASE("parse_storage_credentials: the storage runtime's own form, its first key used")
+{
+    storage_credentials c;
+    CHECK(parse_storage_credentials("[alice]\n# first\nAKFIRST:SECRETFIRST\nAKSECOND:SECRETSECOND\n[bob]\nAKBOB:SB\n", c));
+    CHECK(c.access_key == "AKFIRST");
+    CHECK(c.secret == "SECRETFIRST");
+    // A secret holding ':' or '=' is kept whole after the first ':'.
+    storage_credentials d;
+    CHECK(parse_storage_credentials("[u]\nAK:se:cr=et\n", d));
+    CHECK(d.access_key == "AK");
+    CHECK(d.secret == "se:cr=et");
+}
+
+TEST_CASE("read_storage_credentials: the caller's file alone, a regular one")
+{
+    namespace fs = std::filesystem;
+    std::string tmpl = (fs::temp_directory_path() / "socketley-creds-XXXXXX").string();
+    REQUIRE(::mkdtemp(tmpl.data()) != nullptr);
+    const fs::path dir = tmpl;
+    const std::string p = (dir / "creds").string();
+    {
+        std::ofstream f(p);
+        f << "[u]\nAK:SECRET\n";
+    }
+    storage_credentials c;
+    std::string why;
+    ::chmod(p.c_str(), 0644);
+    CHECK_FALSE(read_storage_credentials(p, c, why));
+    CHECK(why.find("chmod 600") != std::string::npos);
+    ::chmod(p.c_str(), 0640);
+    CHECK_FALSE(read_storage_credentials(p, c, why));
+    ::chmod(p.c_str(), 0600);
+    CHECK(read_storage_credentials(p, c, why));
+    CHECK(c.access_key == "AK");
+    CHECK(c.secret == "SECRET");
+    storage_credentials d;
+    CHECK_FALSE(read_storage_credentials(dir.string(), d, why));
+    CHECK(why.find("not a regular file") != std::string::npos);
+    CHECK_FALSE(read_storage_credentials((dir / "absent").string(), d, why));
+    fs::remove_all(dir);
+}

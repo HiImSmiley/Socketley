@@ -971,8 +971,8 @@ search_unit "test_search_edit"
 
 -- ─── Test: flag value parsers ───
 --
--- Header-only, so nothing links against the daemon: the four parsers are
--- inline in flag_handlers.h and that is the whole dependency.
+-- Nothing links against the daemon: the four parsers are inline in
+-- flag_handlers.h, and S18's --storage parser is two sources of its own.
 
 project "test_flag_parsers"
     kind "ConsoleApp"
@@ -986,7 +986,10 @@ project "test_flag_parsers"
         "socketley"
     }
 
-    files { "test/unit/test_flag_parsers.cpp" }
+    files { "test/unit/test_flag_parsers.cpp",
+            -- S18's --storage parser and credentials file, with what it calls: a URL's parse.
+            "socketley/shared/storage/storage_target.cpp",
+            "socketley/shared/http/http_url.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
