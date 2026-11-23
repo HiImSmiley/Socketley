@@ -66,6 +66,12 @@ constexpr uint32_t cold_chunk = 1u << 20;
 constexpr size_t cold_window = 4;
 constexpr int64_t retain_every_ms = 30000;
 
+// The ACL operations that change what the stream holds or who may do what: their refusals go in the audit.
+bool changes_something(acl_op op)
+{
+    return op == acl_op::create || op == acl_op::del || op == acl_op::alter || op == acl_op::alter_configs;
+}
+
 uint64_t fnv(std::string_view s, uint64_t h = 0xcbf29ce484222325ull)
 {
     for (const char c : s)
@@ -1648,7 +1654,8 @@ bool stream_run::administers(const kconn& c, acl_op op, acl_resource res, std::s
 {
     // With --acl the file's say, as Kafka's authorizer's; without it an admin account's alone, never an address's.
     const bool ok = !m_owner.get_acl().empty() ? may(c, op, res, name) : (c.admin || c.idp_admin);
-    if (!ok)
+    // Under --acl a refused act that changes something is in the audit already, from may_as.
+    if (!ok && (m_owner.get_acl().empty() || !changes_something(op)))
         audit("refused", std::string(res == acl_resource::topic ? "topic:" : res == acl_resource::group ? "group:" : "") +
                              std::string(name), false);
     return ok;
@@ -2891,14 +2898,23 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
         key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4);
     else if (peer.ss_family == AF_INET6)
         key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16);
+    // An administrative act the ACL refuses is in the audit as a refusal, cached decision or not.
+    const auto refused = [&] {
+        ++m_acl_denied;
+        if (changes_something(op))
+            audit("refused", std::string(kind == acl_resource::topic ? "topic:" : kind == acl_resource::group ? "group:"
+                                         : kind == acl_resource::cluster ? "cluster:" : "") + std::string(name), false);
+    };
     if (auto it = m_acl_decisions.find(key); it != m_acl_decisions.end())
     {
-        m_acl_denied += it->second ? 0 : 1;
+        if (!it->second)
+            refused();
         return it->second;
     }
     const bool ok = groups ? m_acl_all.allows(principal, *groups, op, kind, name, reinterpret_cast<const sockaddr*>(&peer))
                            : m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
-    m_acl_denied += ok ? 0 : 1;
+    if (!ok)
+        refused();
     // Bounded: a client naming endless topics fills it, and it starts over.
     if (m_acl_decisions.size() >= 65536)
         m_acl_decisions.clear();
