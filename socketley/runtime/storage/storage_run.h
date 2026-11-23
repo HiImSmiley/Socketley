@@ -1185,6 +1185,9 @@ public:
     void nc_upload(const std::shared_ptr<conn>& c, std::string user, std::string rest);
     // The chunks under `chunks` of `bucket`, in order, made the file `key` by the file layer, then removed.
     void nc_assemble(const std::shared_ptr<conn>& c, std::string bucket, std::string chunks, std::string key);
+    // The chunks of `bucket`'s uploads under `prefix` (one user's, `.socketley-uploads/<user>-`) whose newest chunk is
+    // older than SOCKETLEY_STORAGE_NC_UPLOAD_TTL (a day), but the upload `keep`: removed, as Nextcloud's cleanup does.
+    void nc_expire_uploads(std::string bucket, std::string prefix, std::string keep);
     std::string nc_base(const std::shared_ptr<conn>& c) const;
     std::string nc_login_path(std::string_view token) const;
     // The app kinds of /~dav/ and of Nextcloud's paths, whose bodies app_body hands on.

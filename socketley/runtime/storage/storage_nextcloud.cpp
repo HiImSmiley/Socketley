@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <map>
 #include <cstring>
 
 #include "nextcloud/nc_api.h"
 #include "storage_dav.h"
 #include "storage_fs.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/wall_clock.h"
@@ -346,13 +348,6 @@ void storage_run::nc_upload(const std::shared_ptr<conn>& c, std::string user, st
     c->nc_user = user;
     c->dav_root = "/remote.php/dav/files/" + url_encode_name(user) + "/";
     const std::string_view m = r.method;
-    if (m == "MKCOL" && chunk.empty())
-    {
-        if (!app_login(c, "socketley"))
-            return;
-        app_reply(c, 201, {});
-        return;
-    }
     // The Destination, under the user's files, says where the chunks lie and what they become.
     auto view = std::make_shared<dav_view>();
     view->root = c->dav_root;
@@ -361,6 +356,27 @@ void storage_run::nc_upload(const std::shared_ptr<conn>& c, std::string user, st
                           dest.find('/') != std::string::npos;
     const std::string first = has_dest ? dest.substr(0, dest.find('/')) : std::string();
     const std::string folder = first + "/" + std::string(uploads_folder) + url_encode_name(user) + "-" + url_encode_name(id) + "/";
+    if (m == "MKCOL" && chunk.empty())
+    {
+        if (!app_login(c, "socketley"))
+            return;
+        // The user's uploads left unfinished long ago go as a new one begins (where its Destination says where).
+        if (has_dest && c->user && c->user->id == c->nc_user)
+        {
+            r.key = dest;
+            if (!dav_route(c))
+                return;
+            std::string cbucket, ckey;
+            if (split_dav(folder, cbucket, ckey, c->dav_share.get()) && !cbucket.empty())
+            {
+                const size_t at = ckey.rfind(uploads_folder);
+                if (at != std::string::npos)
+                    nc_expire_uploads(cbucket, ckey.substr(0, at + uploads_folder.size()) + url_encode_name(user) + "-", ckey);
+            }
+        }
+        app_reply(c, 201, {});
+        return;
+    }
     if (m == "DELETE" && chunk.empty())
     {
         // An upload given up: its chunks go with their folder, where a Destination names it; else the next upload
@@ -424,6 +440,40 @@ void storage_run::nc_upload(const std::shared_ptr<conn>& c, std::string user, st
     if (!app_login(c, "socketley"))
         return;
     app_reply(c, 405, "An upload takes MKCOL, PUT of its chunks, MOVE of .file and DELETE.\n");
+}
+
+void storage_run::nc_expire_uploads(std::string bucket, std::string prefix, std::string keep)
+{
+    const uint64_t ttl_ms = socketley::settings::number<uint64_t>("SOCKETLEY_STORAGE_NC_UPLOAD_TTL").value_or(86400) * 1000;
+    list_query q;
+    q.prefix = prefix;
+    q.max_keys = 10000;
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    app_list(bucket, q, [this, alive, bucket, prefix, keep, ttl_ms](st r, list_page page)
+    {
+        if (alive.expired() || r != st::ok)
+            return;
+        // Each upload's folder by its newest chunk.
+        std::map<std::string, uint64_t> newest;
+        for (const list_entry& e : page.objects)
+        {
+            const size_t slash = e.key.find('/', prefix.size());
+            if (slash == std::string::npos)
+                continue;
+            uint64_t& n = newest[e.key.substr(0, slash + 1)];
+            n = std::max<uint64_t>(n, static_cast<uint64_t>(e.meta.mtime_ms));
+        }
+        const uint64_t now = m_store.now_ms();
+        for (const list_entry& e : page.objects)
+        {
+            const size_t slash = e.key.find('/', prefix.size());
+            if (slash == std::string::npos)
+                continue;
+            const std::string folder = e.key.substr(0, slash + 1);
+            if (folder != keep && newest[folder] + ttl_ms < now)
+                m_store.remove_version(bucket, e.key, version_of(e.meta).id, [](remove_result) {});
+        }
+    });
 }
 
 void storage_run::nc_assemble(const std::shared_ptr<conn>& c, std::string bucket, std::string chunks, std::string key)

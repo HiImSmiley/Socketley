@@ -4,8 +4,9 @@
 # user; Login Flow v2 hands the app the credentials a browser signed in with, once, and not before; remote.php's
 # WebDAV of the user's files lists them with Nextcloud's properties, takes a PUT that S3 reads, gives a folder an ETag
 # that moves with a change below it, and refuses another user's files; a chunked upload (v2) becomes the file of its
-# chunks in order when .file is moved, and leaves no chunk behind. With nextcloudcmd installed, it syncs a folder
-# both ways.
+# chunks in order when .file is moved, and leaves no chunk behind; an upload left unfinished goes when the user begins
+# another after its time (SOCKETLEY_STORAGE_NC_UPLOAD_TTL, two seconds here). With nextcloudcmd installed, it syncs a
+# folder both ways.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -15,7 +16,7 @@
 #   * remote.php not the user's files (another user's reachable), without
 #     oc:fileid/oc:permissions, or a folder ETag that never changes (the
 #     desktop client then never looks inside)
-#   * chunks put together out of order, or kept after the file was made
+#   * chunks put together out of order, or kept after the file was made, or an abandoned upload's kept for ever
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -30,7 +31,7 @@ echo "=== Integration: storage, the Nextcloud clients' API ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is not installed"; exit 0; }
 daemon_isolate nextcloud
 trap 'daemon_stop' EXIT
-daemon_start "$BIN"
+SOCKETLEY_STORAGE_NC_UPLOAD_TTL=2 daemon_start "$BIN"
 drive_start nextcloud
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {'d': d}))" "$1" 2>/dev/null; }
@@ -88,6 +89,17 @@ s3 "$ANN" -o "$T/big.s3" "$U/fotos/big.bin"
 check "of the chunks in their order, whatever order they came in" "$(sha "$T/big.s3")" "$(sha "$T/whole")"
 check "and no chunk is left in the bucket" \
     "$(s3 "$ANN" "$U/fotos?list-type=2" | grep -o '<Key>[^<]*</Key>' | grep -c 'socketley-uploads')" 0
+# An upload given up after its first chunk: its chunk stays until the next upload of the user begins past its time.
+UP2="$U/remote.php/dav/uploads/ann/abandoned-1"
+D2="Destination: $F/fotos/never.bin"
+code -u "$ANN" -X MKCOL -H "$D2" "$UP2" >/dev/null
+code -u "$ANN" -X PUT -H "$D2" --data-binary @"$T/c3" "$UP2/00001" >/dev/null
+chunks() { s3 "$ANN" "$U/fotos?list-type=2" | grep -o '<Key>[^<]*</Key>' | grep -c 'socketley-uploads'; }
+check "an unfinished upload's chunk lies in the bucket" "$(chunks)" 1
+sleep 3
+code -u "$ANN" -X MKCOL -H "Destination: $F/fotos/next.bin" "$U/remote.php/dav/uploads/ann/next-1" >/dev/null
+for _ in $(seq 1 50); do [ "$(chunks)" = 0 ] && break; sleep 0.1; done
+check "and goes when the next upload begins after its time" "$(chunks)" 0
 
 if command -v nextcloudcmd >/dev/null 2>&1; then
     mkdir -p "$T/sync"; echo 'made on the desktop' > "$T/sync/desk.txt"

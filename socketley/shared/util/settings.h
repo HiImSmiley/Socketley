@@ -212,6 +212,8 @@ inline constexpr setting table[] = {
      "an event of a key with this prefix kills the worker"},
     {"SOCKETLEY_STORAGE_ORPHAN_SWEEP", kind::text, audience::test, 0, 0, "600:86400",
      "first:age in seconds, when the sweep of streams whose file is gone first runs and how old a stream it takes"},
+    {"SOCKETLEY_STORAGE_NC_UPLOAD_TTL", kind::number, audience::test, 1, no_max, "86400",
+     "seconds after its last chunk that a Nextcloud chunked upload left unfinished is removed"},
     {"SOCKETLEY_STORAGE_HOLD_CONFIRM", kind::text, audience::test, 0, 0, "none",
      "a change of a key with this prefix is never confirmed"},
     {"SOCKETLEY_STREAM_LOSE_ANSWERS", kind::text, audience::test, 0, 0, "none",

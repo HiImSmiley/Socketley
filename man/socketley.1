@@ -33377,6 +33377,11 @@ A test hook for the sweep of named streams whose file is gone:
 in seconds, when it first runs after a start (600) and how long a stream must
 have gone unchanged before it is taken (86400). Unset by default.
 .TP
+.B SOCKETLEY_STORAGE_NC_UPLOAD_TTL
+A test hook: the seconds after its newest chunk that a Nextcloud client's chunked
+upload left unfinished is removed when the same user begins another (86400, as
+Nextcloud's own cleanup). Unset by default.
+.TP
 .B SOCKETLEY_STORAGE_KILL_AFTER_EVENT
 A test hook that kills a storage worker after it records an event and before it
 makes the change.
