@@ -245,7 +245,8 @@ public:
                     hit.push_back(pv.docs[e]);
             }
         }
-        if (m_v.segs.size() > 1)
+        // The segments of an index that only grows hold ascending ordinals: sorted only where they do not.
+        if (m_v.segs.size() > 1 && !std::is_sorted(hit.begin(), hit.end()))
         {
             std::sort(hit.begin(), hit.end());
             hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
