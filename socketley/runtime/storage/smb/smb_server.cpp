@@ -6224,8 +6224,8 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                     std::vector<int64_t> times;
                     for (const fs::version_entry& v : vs)
                         if (!v.deleted && times.size() < 128 &&
-                            (times.empty() || times.back() != v.mtime_ms / 1000 * 1000))
-                            times.push_back(v.mtime_ms / 1000 * 1000);
+                            (times.empty() || times.back() != fs::gmt_second_of(v.mtime_ms)))
+                            times.push_back(fs::gmt_second_of(v.mtime_ms));
                     answer(e, std::move(times));
                 });
             else

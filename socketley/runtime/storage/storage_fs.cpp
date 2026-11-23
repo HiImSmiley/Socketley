@@ -43,6 +43,7 @@
 #include "../../shared/util/hex.h"
 #include "../idp/idp_run.h"
 #include "../../shared/storage/fs_locks.h"
+#include "../../shared/storage/fs_names.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/util/logging.h"
@@ -3661,7 +3662,7 @@ void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max
         cb(fs::fs_err::access, {});
         return;
     }
-    // Every time a version was made under the share (to the second), the newest of a walk bounded so a share of
+    // Every time a version was made under the share (the second after it), the newest of a walk bounded so a share of
     // millions of versions answers in time; then thinned to `max`, spread evenly over the span, the newest always kept.
     auto times = std::make_shared<std::vector<int64_t>>();
     auto wk = std::make_shared<version_walk>();
@@ -3671,7 +3672,7 @@ void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max
     wk->each = [times](const version_item& it)
     {
         if (!it.prefix && !it.latest)
-            times->push_back(it.meta.mtime_ms / 1000 * 1000);
+            times->push_back(fs::gmt_second_of(it.meta.mtime_ms));
         return true;
     };
     // A snapshot of the share is a moment too, which its name stands for in the store (fs_snapshots.h).

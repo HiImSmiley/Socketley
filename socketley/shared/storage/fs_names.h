@@ -77,6 +77,12 @@ inline int64_t ms_of_filetime(uint64_t ft)
 // A snapshot's name as SMB gives it (MS-SMB2 2.2.32.2, "@GMT-YYYY.MM.DD-HH.MM.SS", UTC) for ms since 1970, and back:
 // false for anything not exactly that.
 std::string gmt_token(int64_t ms);
+// The second a snapshot of a version made at `ms` is named by: the next whole one, so its @GMT path (which names the
+// state at the start of that second) holds the version itself, not the one before it.
+inline int64_t gmt_second_of(int64_t ms)
+{
+    return (ms + 999) / 1000 * 1000;
+}
 bool parse_gmt_token(std::string_view s, int64_t& ms);
 // A path's "@GMT-..." component taken out of it (as Samba's and Windows' clients put one anywhere in a path), with the
 // time it names; false, the path as it was, when it has none.

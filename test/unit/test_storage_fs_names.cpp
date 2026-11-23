@@ -167,6 +167,11 @@ TEST_CASE("@GMT tokens: written and read back, impossible ones refused, taken ou
         CAPTURE(bad);
         CHECK_FALSE(parse_gmt_token(bad, ms));
     }
+    // A version's snapshot is the second after it, whose @GMT path then holds it.
+    CHECK(gmt_second_of(0) == 0);
+    CHECK(gmt_second_of(1000) == 1000);
+    CHECK(gmt_second_of(1001) == 2000);
+    CHECK(gmt_second_of(1'795'000'000'111) == 1'795'000'001'000);
     const std::string tok = "@GMT-2026.11.22-10.00.00";
     std::string p = tok + "\\dir\\a.txt";
     REQUIRE(strip_gmt_token(p, '\\', ms));
