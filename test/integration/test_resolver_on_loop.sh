@@ -106,10 +106,9 @@ done
 grep -q 'k.told' "$T/hook.log" 2>/dev/null && ok "a webhook named by a host the loop's resolver answers is told" \
     || bad "a webhook named by a host the loop's resolver answers is told" "$(tail -3 "$T/hook.log" 2>/dev/null)"
 after=$(threads "$WP")
-# The loop's thread, and under TSan the sanitizer's own background thread beside it.
-own=1; [ "$(build_kind)" = tsan ] && own=2
-[ "$before" = "$own" ] && [ "$peak" = "$own" ] && [ "$after" = "$own" ] && ok "and no thread was started to resolve it" \
-    || bad "and no thread was started to resolve it" "the worker had $before thread(s) before and $after after, not its loop's alone"
+# None more than it had before (its loop's, the name index's pool of two, under TSan the sanitizer's own), at no moment.
+[ "$peak" = "$before" ] && [ "$after" = "$before" ] && ok "and no thread was started to resolve it" \
+    || bad "and no thread was started to resolve it" "the worker had $before thread(s) before, $peak at most, $after after"
 
 # ─── a nameserver that does not answer ──────────────────────────────────────
 # Read again once a second, so the runtimes take the new file without a restart.
