@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "cluster.h"
@@ -29,6 +30,8 @@
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/net/unix_listener.h"
 #include "../../shared/persist/paths.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 
@@ -144,9 +147,50 @@ void storage_instance::set_clamav(std::string_view v)
         m_run->set_clamav(m_clamav);
 }
 
+std::string storage_instance::share_file_verb(const std::vector<std::string>& words) const
+{
+    if (m_shares.empty())
+        return "error: this storage has no --shares file\n";
+    if (words.size() == 1)
+    {
+        std::string text, why;
+        socketley::read_options o;
+        o.max_bytes = 1u << 20;
+        if (!socketley::read_file(m_shares, text, o, &why))
+            return "error: " + why + "\n";
+        return text;
+    }
+    if (words.size() != 3 || words[1] != "--set")
+        return "error: share-file [--set <text>]\n";
+    // Taken only whole: what the runtime would refuse is never written, and its line is said.
+    socketley::storage::share_set parsed;
+    std::string why;
+    if (!socketley::storage::parse_shares(words[2], parsed, why))
+        return "error: " + why + "\n";
+    struct stat st{};
+    const mode_t mode = ::stat(m_shares.c_str(), &st) == 0 ? (st.st_mode & 07777) : 0644;
+    if (!socketley::replace_file(m_shares, words[2], socketley::durability::data_and_dir, &why, mode))
+        return "error: " + m_shares + " could not be written: " + why + "\n";
+    return {};
+}
+
 bool storage_instance::drive_verb(uint64_t ticket, const worker_proto::verb_call& call)
 {
     const std::string& v = call.words.front();
+    // The share file read or replaced, by shard 0 alone; the runtime reads a new one within a second.
+    if (v == "share-file")
+    {
+        if (call.pass == worker_proto::verb_pass::join)
+        {
+            std::string out;
+            for (const std::string& p : call.parts)
+                out += p;
+            answer_verb(ticket, out);
+        }
+        else
+            answer_verb(ticket, get_shard_index() == 0 ? share_file_verb(call.words) : std::string());
+        return true;
+    }
     if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect" && v != "audit")
         return false;
     if (call.pass == worker_proto::verb_pass::join)

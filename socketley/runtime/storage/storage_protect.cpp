@@ -331,18 +331,20 @@ std::string storage_run::audit_join(const std::vector<std::string>& words, const
 {
     size_t count = 50;
     std::string user, action;
-    bool as_json = false;
+    bool as_json = false, tsv = false;
     for (size_t i = 1; i < words.size(); ++i)
     {
         const std::string& w = words[i];
         if (w == "--json")
             as_json = true;
+        else if (w == "--tsv")
+            tsv = true;
         else if ((w == "--user" || w == "--action") && i + 1 < words.size())
             (w == "--user" ? user : action) = words[++i];
         else if (!w.empty() && w.find_first_not_of("0123456789") == std::string::npos && w.size() <= 6)
             count = std::clamp<size_t>(std::stoul(w), 1, 100000);
         else
-            return "error: audit [count] [--user <name>] [--action <action>] [--json]\n";
+            return "error: audit [count] [--user <name>] [--action <action>] [--json|--tsv]\n";
     }
     struct row
     {
@@ -378,9 +380,10 @@ std::string storage_run::audit_join(const std::vector<std::string>& words, const
         return out;
     }
     if (rows.empty())
-        return "no audit lines\n";
+        return tsv ? std::string() : std::string("no audit lines\n");
     std::vector<std::vector<std::string>> table;
-    table.push_back({"TIME (UTC)", "ACTION", "RESULT", "USER", "PROTOCOL", "ADDRESS", "SHARE", "PATH", "DETAIL"});
+    if (!tsv)
+        table.push_back({"TIME (UTC)", "ACTION", "RESULT", "USER", "PROTOCOL", "ADDRESS", "SHARE", "PATH", "DETAIL"});
     for (const row& r : rows)
     {
         char when[32] = "-";
@@ -400,6 +403,22 @@ std::string storage_run::audit_join(const std::vector<std::string>& words, const
         if (const std::string d = f("device"); d != "-")
             who += " (" + d + ")";
         table.push_back({when, f("action"), f("result"), who, f("protocol"), f("address"), f("share"), path, f("detail")});
+    }
+    // `--tsv`: the rows tab-separated without a head, for the dashboard.
+    if (tsv)
+    {
+        for (const auto& r : table)
+        {
+            for (size_t c = 0; c < r.size(); ++c)
+            {
+                if (c)
+                    out += '\t';
+                for (const char ch : r[c])
+                    out += ch == '\t' || ch == '\n' ? ' ' : ch;
+            }
+            out += '\n';
+        }
+        return out;
     }
     std::vector<size_t> width;
     for (const auto& r : table)

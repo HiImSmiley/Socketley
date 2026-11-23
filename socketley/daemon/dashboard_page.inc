@@ -1174,6 +1174,33 @@ async function drivesDlg(r) {
       const x = await V('shares');
       body.replaceChildren(table(['Name', 'Bucket', 'Folder', 'Settings'], rows(x.out), x.code ? (x.out || 'The shares could not be read').trim() : 'No share.'));
     },
+    // What protects the files: what clamd found or could not scan, changes a share's worm refused, reads held back,
+    // sign-ins refused -- the audit's lines of those, newest last.
+    async Events() {
+      const x = await V('audit', '1000');
+      const kinds = { virus: 'Virus found', unscanned: 'Not scanned', worm_refused: 'Frozen (worm)', refused: 'Read held back', signin_refused: 'Sign-in refused' };
+      const list = rows(x.out).filter(c => kinds[c[1]]).map(c => [c[0], kinds[c[1]], c[3], c[5], c[6] === '-' ? '' : c[6], c[7], c[8] === '-' ? '' : c[8]]);
+      body.replaceChildren(table(['Time (UTC)', 'Event', 'User', 'Address', 'Share', 'Path', 'Detail'], list.reverse(),
+        x.code ? (x.out || 'The audit could not be read').trim() : 'Nothing found in a file, nothing refused.'));
+    },
+    async Audit() {
+      const x = await V('audit', '300');
+      body.replaceChildren(table(['Time (UTC)', 'Action', 'Result', 'User', 'Protocol', 'Address', 'Share', 'Path', 'Detail'], rows(x.out).reverse(),
+        x.code ? (x.out || 'The audit could not be read').trim() : 'The audit is empty.'));
+    },
+    // The share file itself, checked whole by the runtime before it is written; it takes effect within a second.
+    async 'Share file'() {
+      const x = await run('verb', n, 'share-file');
+      if (x.code || (x.out || '').startsWith('error')) { body.replaceChildren(el('div', { class: 'mut', text: (x.out || 'This storage has no --shares file').trim() })); return; }
+      const ta = el('textarea', { class: 'inp', spellcheck: 'false', style: 'width:100%;min-height:22em;font-family:var(--mono);font-size:12px' });
+      ta.value = x.out || '';
+      const save = btn('check', 'Save', async () => {
+        const r = await run('verb', n, 'share-file', '--set', ta.value);
+        if (r.code || (r.out || '').startsWith('error')) toast((r.out || 'Not saved').trim(), 'bad', 10000);
+        else toast('Saved; the shares change within a second');
+      }, 'pri');
+      body.replaceChildren(ta, el('div', { style: 'display:flex;gap:8px;margin-top:8px' }, save));
+    },
   };
   const show = async k => {
     for (const b of tabs.children) b.classList.toggle('pri', b.dataset.k === k);

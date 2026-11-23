@@ -114,6 +114,9 @@ public:
     // The clamd every object written is streamed to once its write was answered (--clamav), host:port or a unix
     // socket's path; live, given to a running runtime too.
     void set_clamav(std::string_view v);
+    // `socketley <storage> share-file [--set <text>]`: the share file's text, or the file replaced by `text` once it
+    // reads whole; an error line otherwise.
+    std::string share_file_verb(const std::vector<std::string>& words) const;
     std::string_view get_clamav() const { return m_clamav; }
 
     // The file of `name url region access_key secret` lines naming the endpoints buckets replicate to, read at every
