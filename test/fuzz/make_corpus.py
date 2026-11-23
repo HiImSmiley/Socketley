@@ -2758,6 +2758,8 @@ def dnscache_seeds():
         "snap_empty": b"\x00\x00" + struct.pack("<qI", 1_800_000_000, 0),
         "snap_count_only": b"\x00\x01" + struct.pack("<I", 3) + bytes(40),
         "snap_noise": b"\x00\x00" + struct.pack("<qI", 1_799_999_000, 1) + bytes(range(64)),
+        # Written "before 1970" (found by the jetson's fuzz run: now - written overflowed int64).
+        "snap_time_min": b"\x00\x00" + struct.pack("<qI", -(2 ** 63) + 1, 1) + bytes(range(64)),
         "over_zero": b"\x01" + bytes(256),
         "over_ff": b"\x01" + b"\xff" * 512,
         "over_magicish": b"\x01SKDNSCR" + bytes(120),

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 #include <ctime>
 #include <memory>
@@ -677,8 +678,9 @@ long cache::restore(std::string_view data, uint32_t now_s, int64_t wall_s)
     int64_t written = 0;
     if (!take(in, version) || version != snap_version || !take(in, written) || !take(in, count))
         return -1;
-    // A clock set back counts as no time gone; one far ahead leaves nothing.
-    const int64_t gone = wall_s > written ? wall_s - written : 0;
+    // A clock set back counts as no time gone; one far ahead leaves nothing, and so does a time before 1970, which no
+    // snapshot was written at (and whose distance from now may not be representable).
+    const int64_t gone = written < 0 ? std::numeric_limits<int64_t>::max() : wall_s > written ? wall_s - written : 0;
     long kept = 0;
     std::vector<uint16_t> ttl_at;
     for (uint32_t i = 0; i < count; ++i)
