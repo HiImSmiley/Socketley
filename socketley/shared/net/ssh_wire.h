@@ -56,7 +56,13 @@ public:
     }
     void raw(std::string_view s) { m_out.append(s); }
     std::string& out() { return m_out; }
-    std::string take() { return std::move(m_out); }
+    // Swapped out rather than moved: GCC 15's LTO reads the move of a short-string writer as an overread.
+    std::string take()
+    {
+        std::string out;
+        out.swap(m_out);
+        return out;
+    }
     size_t size() const { return m_out.size(); }
 
 private:
