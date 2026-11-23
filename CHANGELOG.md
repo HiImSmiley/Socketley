@@ -117,7 +117,8 @@ file holding one keeps the lines read before it, as any refused file does.
   compressed frames (`share_smb_compressed_in`, `_out`) and bound channels
   (`share_smb_channels_bound`). SMB application instances (APP_INSTANCE_ID and
   _VERSION) close the open a failed-over client's old node held; persistent opens
-  keep their byte-range locks through a worker restart.
+  keep their byte-range locks through a worker restart; a CREATE replayed on another
+  channel (REPLAY_OPERATION) is answered with the open it made.
 - idp: a KDC proxy (MS-KKDCP) at `POST /KdcProxy`.
 
 Three more come with the fleet:

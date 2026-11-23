@@ -9,6 +9,9 @@ other: another client opening p.txt for writing: its status. otherlock: another 
 share mode lets it) and locking bytes 0-9 at once: its status.
 reconnect: the first client again (its GUID), a CREATE with DH2C naming the open: its status, then what the open
 reads, its unlock of bytes 0-9 (the lock is still its own), and a CLOSE.
+replay: a persistent open of r.txt, then its CREATE sent again with SMB2_FLAGS_REPLAY_OPERATION (as a client sends it
+on another channel when the first one failed): its status and whether it names the same file id; then the same CREATE
+without the flag, which is a second open and meets the first one's share mode.
 """
 import json
 import sys
@@ -97,6 +100,45 @@ elif mode == "otherlock":
         f.close()
     except SMBResponseException as e:
         print("otherlock", "open " + hex(e.status))
+    conn.disconnect()
+elif mode == "replay":
+    import smbprotocol.connection as smbconn
+    guid, create_guid = uuid.uuid4(), uuid.uuid4()
+    conn, tree = tree_of(guid)
+
+    def dh2q():
+        dh = SMB2CreateDurableHandleRequestV2()
+        dh["timeout"] = 120000
+        dh["flags"].set_flag(DurableHandleFlags.SMB2_DHANDLE_FLAG_PERSISTENT)
+        dh["create_guid"] = create_guid
+        return [context(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh)]
+
+    def make(replay):
+        f = Open(tree, "r.txt")
+        flags = smbconn.Smb2Flags.SMB2_FLAGS_DFS_OPERATIONS
+        if replay:
+            # smbprotocol sends no replay flag of its own: it goes out with the DFS one on a tree said to be DFS,
+            # which a server of no cluster takes as no DFS at all.
+            smbconn.Smb2Flags.SMB2_FLAGS_DFS_OPERATIONS = 0x10000000 | 0x20000000
+            tree.is_dfs_share = True
+        try:
+            f.create(ImpersonationLevel.Impersonation, RW, FileAttributes.FILE_ATTRIBUTE_NORMAL,
+                     ShareAccess.FILE_SHARE_READ, CreateDisposition.FILE_OVERWRITE_IF, CreateOptions.FILE_NON_DIRECTORY_FILE,
+                     create_contexts=dh2q())
+            return f, "0x0"
+        except SMBResponseException as e:
+            return None, hex(e.status)
+        finally:
+            smbconn.Smb2Flags.SMB2_FLAGS_DFS_OPERATIONS = flags
+            tree.is_dfs_share = False
+
+    first, s = make(False)
+    print("replay_first", s)
+    again, s = make(True)
+    print("replay_again", s)
+    print("replay_same_id", again is not None and first is not None and again.file_id == first.file_id)
+    _, s = make(False)
+    print("replay_unflagged", s)
     conn.disconnect()
 else:
     s = json.load(open(state))

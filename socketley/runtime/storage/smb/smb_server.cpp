@@ -2368,6 +2368,46 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
     }
 }
 
+bool connection::create_replay(const std::shared_ptr<work>& w, const header& h, uint64_t sid, const create_req& q,
+                               reply& r)
+{
+    if (!(h.flags & flag_replay) || m_dialect < dialect_300)
+        return false;
+    std::string guid;
+    for (const create_context& c : q.contexts)
+        if (c.name == "DH2Q" && c.data.size() >= 32)
+            guid.assign(c.data.substr(16, 16));
+    if (guid.empty())
+        return false;
+    for (const auto& [vid, o] : m_opens)
+    {
+        if (!o.durable || o.create_guid != guid || o.session != sid)
+            continue;
+        // The answer the first CREATE had: the open, its lease or oplock, its durable handle.
+        create_resp a;
+        a.action = action_opened;
+        a.basics = basics_of(o.n);
+        a.id = o.id;
+        if (o.leased)
+        {
+            a.oplock = oplock_lease;
+            lease_ctx l = o.lease;
+            l.state = o.cached;
+            a.contexts.emplace_back("RqLs", build_lease_ctx(l));
+        }
+        else if (o.oplock)
+            a.oplock = oplock_of_cached(o.cached);
+        std::string dh;
+        put32(dh, o.durable_ms);
+        put32(dh, o.persistent ? 2 : 0);
+        a.contexts.emplace_back("DH2Q", dh);
+        w->last_id = o.id;
+        r(status::success, build_create(a));
+        return true;
+    }
+    return false;
+}
+
 bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q,
                                    reply& r)
 {
@@ -2736,7 +2776,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
                 q.name = second == std::string_view::npos ? std::string() : std::string(rest.substr(second + 1));
         }
     }
-    if (durable_reconnect(w, sid, tid, q, r))
+    if (create_replay(w, h, sid, q, r) || durable_reconnect(w, sid, tid, q, r))
         return;
     // A file opened by its id: its key looked up first, then the CREATE as if the client had named it, opening only
     // what is there (MS-SMB2 3.3.5.9: no file is made by id).

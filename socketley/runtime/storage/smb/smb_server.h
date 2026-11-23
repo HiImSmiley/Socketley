@@ -530,6 +530,9 @@ private:
     // The sign-in of session `sid` ended, held or not, and answered.
     // A durable open's reconnect (DHnC, DH2C) from this session: the parked open taken back, answered as its CREATE.
     bool durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply& r);
+    // A CREATE replayed on another channel (SMB2_FLAGS_REPLAY_OPERATION, MS-SMB2 3.3.5.9.10): the open its DH2Q's
+    // CreateGuid made in this session is answered again, not made twice; false where there is none.
+    bool create_replay(const std::shared_ptr<work>& w, const header& h, uint64_t sid, const create_req& q, reply& r);
     void kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
                         std::string mech, reply r);
     // A session made for a Kerberos sign-in (none past the limits: 0), its first request hashed in.

@@ -84,6 +84,12 @@ for _ in $(seq 1 100); do [ "$(kept)" = 0 ] && break; sleep 0.1; done
 check "closed, it is no longer kept for the next worker" "$(kept)" 0
 check "on the share without persistent = on nothing is there to reconnect" \
     "$(val "$(lib plain "$T/plain.json" reconnect)" reconnect)" 0xc0000034
-grep -q Traceback <<<"$o$p$r" && { echo "  FAIL [python]: $o $p $r"; FAIL=$((FAIL+1)); }
+# A CREATE replayed on another channel (multichannel's failover, MS-SMB2 3.3.5.9.10) is answered with the open it made.
+rp=$(lib ca "$T/r.json" replay)
+check "a persistent open, then its CREATE replayed (REPLAY_OPERATION): answered" "$(val "$rp" replay_first) $(val "$rp" replay_again)" "0x0 0x0"
+check "with the same open, not a second one" "$(val "$rp" replay_same_id)" True
+check "the same CREATE without the flag is a second open, which meets the first one's share mode" \
+    "$(val "$rp" replay_unflagged)" 0xc0000043
+grep -q Traceback <<<"$o$p$r$rp" && { echo "  FAIL [python]: $o $p $r $rp"; FAIL=$((FAIL+1)); }
 
 drive_done
