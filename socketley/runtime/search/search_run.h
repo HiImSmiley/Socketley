@@ -427,6 +427,8 @@ private:
     // Opens a stream on `c` (the request already checked), replaying what came after Last-Event-ID.
     void open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
     void tell_task_streams(const task& t);
+    // An event written to this shard's streams and kept for their resumption, under shard 0's number.
+    void take_task_event(uint64_t seq, std::string name, std::string json);
     void ping_task_streams();
 
     // ---- replication (search_replicate.cpp): a copy following another search runtime (--replicate) ----

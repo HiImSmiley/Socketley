@@ -1,5 +1,6 @@
 #include "search_run.h"
 
+#include "../../shared/ipc/shard_fanout.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/http/sse.h"
 #include "../../shared/search/dates.h"
@@ -711,7 +712,24 @@ void search_run::open_task_stream(const std::shared_ptr<socketley::http::server_
 
 void search_run::tell_task_streams(const task& t)
 {
-    task_event e{++m_task_event_seq, t.status, task_json(t)};
+    const uint64_t seq = ++m_task_event_seq;
+    std::string json = task_json(t);
+    // Tasks end on shard 0; the streams the other shards hold hear of them from it.
+    if (m_nshards > 1 && m_shard == 0 && m_peers)
+    {
+        const std::string payload = encode_task_event(seq, t.status, json);
+        const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+        socketley::ipc::each_peer(
+            *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+            [](uint32_t, bool, std::string_view) {}, [] {}, m_alive);
+    }
+    take_task_event(seq, t.status, std::move(json));
+}
+
+void search_run::take_task_event(uint64_t seq, std::string name, std::string json)
+{
+    m_task_event_seq = std::max(m_task_event_seq, seq);
+    task_event e{seq, std::move(name), std::move(json)};
     m_task_events.push_back(e);
     if (m_task_events.size() > 10000)
         m_task_events.pop_front();

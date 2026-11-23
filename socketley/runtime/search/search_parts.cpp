@@ -637,6 +637,15 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             mgr->requests().complete_deferred(ticket, request_status::ok, {});
             return;
         }
+        case shard_kind::task_event:
+        {
+            uint64_t seq = 0;
+            std::string name, json;
+            if (decode_task_event(payload, seq, name, json))
+                take_task_event(seq, std::move(name), std::move(json));
+            mgr->requests().complete_deferred(ticket, request_status::ok, {});
+            return;
+        }
         case shard_kind::forward:
         {
             forwarded f;

@@ -19,6 +19,8 @@ enum class shard_kind : uint8_t
     forward = 1,
     apply   = 2,
     refresh = 3,
+    // A task that ended on shard 0, for the task streams the others hold.
+    task_event = 4,
 };
 
 // The kind a sibling's request is, false for none.
@@ -36,6 +38,9 @@ struct forwarded
 std::string encode_forward(const forwarded& f);
 bool decode_forward(std::string_view in, forwarded& out);
 std::string encode_answer(int status, std::string_view extra, std::string_view body);
+// A task event as shard 0 numbered it: its sequence number, its name (the task's status), the task's JSON.
+std::string encode_task_event(uint64_t seq, std::string_view name, std::string_view json);
+bool decode_task_event(std::string_view in, uint64_t& seq, std::string& name, std::string& json);
 bool decode_answer(std::string_view in, int& status, std::string& extra, std::string& body);
 
 // One change to a partition, as shard 0 made it: its kind as write_op::kind numbers it, and a document's JSON, a key,

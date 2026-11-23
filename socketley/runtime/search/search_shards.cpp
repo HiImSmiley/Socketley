@@ -31,7 +31,7 @@ bool shard_kind_of(std::string_view payload, shard_kind& out)
     if (!payload.starts_with(shard_marker) || payload.size() <= shard_marker.size())
         return false;
     const auto k = static_cast<uint8_t>(payload[shard_marker.size()]);
-    if (k < 1 || k > 3)
+    if (k < 1 || k > 4)
         return false;
     out = static_cast<shard_kind>(k);
     return true;
@@ -145,6 +145,22 @@ bool decode_applied(std::string_view in, std::string& code, std::string& error, 
 {
     socketley::bytes::reader r(in);
     return r.bytes(code, name_cap) && r.bytes(error, field_cap) && r.u64(deleted) && r.left() == 0;
+}
+
+std::string encode_task_event(uint64_t seq, std::string_view name, std::string_view json)
+{
+    auto w = opened(shard_kind::task_event);
+    w.u64(seq);
+    w.bytes(name);
+    w.bytes(json);
+    return w.take();
+}
+
+bool decode_task_event(std::string_view in, uint64_t& seq, std::string& name, std::string& json)
+{
+    socketley::bytes::reader r(in);
+    return open_as(r, shard_kind::task_event) && r.u64(seq) && r.bytes(name, name_cap) && r.bytes(json, field_cap) &&
+           r.left() == 0;
 }
 
 std::string encode_refresh(const part_refresh& x)
