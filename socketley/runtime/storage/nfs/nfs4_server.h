@@ -166,9 +166,11 @@ public:
     void take(std::string record);
     bool busy() const { return m_in_flight != 0; }
     // Records taken and not yet answered (those running among them).
-    size_t queued() const { return m_queue.size() + m_in_flight; }
-    // COMPOUNDs of one connection run side by side when they only move a file's bytes (SEQUENCE, PUTFH, READ or WRITE,
-    // perhaps GETATTR, under AUTH_SYS or none), as many as this; any other runs alone, after those before it.
+    size_t queued() const { return m_queue.size() + m_in_flight + (m_held ? 1 : 0); }
+    // COMPOUNDs of a session on one connection (SEQUENCE first) run side by side, as many as this, each on its slot and
+    // answered as it is done, the client taking the replies by XID (RFC 8881 2.10.6). One without a session
+    // (EXCHANGE_ID, CREATE_SESSION, BIND_CONN_TO_SESSION, DESTROY_CLIENTID, a minor 0 one) runs alone, after those
+    // before it, and those behind it wait for it.
     static constexpr uint32_t max_parallel = 16;
     // Told when a record is answered and none waits to run, so a listener that stopped reading reads again.
     void set_idle(std::function<void()> fn) { m_idle = std::move(fn); }
@@ -226,6 +228,8 @@ private:
         krb5::key   gss_key;
         uint32_t    gss_seq{0};
         uint32_t    gss_service{0};
+        // The RPCSEC_GSS user the call is of, which the shares it sees follow.
+        std::string gss_user;
         std::string tag;
         uint32_t    minor{1};
         // A compound its connection lost before it was answered gives its slot back, so the client's retry runs.
@@ -360,8 +364,12 @@ private:
     // Records running, and whether the one running must run alone.
     uint32_t m_in_flight{0};
     bool m_exclusive{false};
-    // Whether a record may run beside others: a COMPOUND of the shape max_parallel names.
-    static bool parallel_kind(std::string_view record);
+    // Whether a COMPOUND may run beside those running: one of a session, of their minor version and principal (which
+    // the attributes and shares the connection keeps follow).
+    bool runs_beside(const compound& c) const;
+    // A COMPOUND taken that runs alone, waiting for those running to be done; nothing behind it runs before it.
+    std::shared_ptr<compound> m_held;
+    void start(std::shared_ptr<compound> c, bool beside);
     // A record answered: the next ones taken, and the listener told when none waits.
     void record_done();
     std::function<void()> m_idle;

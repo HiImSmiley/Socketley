@@ -457,9 +457,11 @@ Three more come with the fleet:
   client then lost the file it kept open across a restart of the drive (EBADF
   after the reclaim), and the earlier states stayed open until the lease ran
   out. A file's first WRITE under a lock's stateid no longer answers
-  BAD_STATEID: the client had retried it forever, and fsync hung. READ and
-  WRITE COMPOUNDs on one connection now run side by side, up to 16, instead of
-  one after another.
+  BAD_STATEID: the client had retried it forever, and fsync hung. The COMPOUNDs
+  of a session on one connection (SEQUENCE first, under any security, Kerberos
+  included) now run side by side, up to 16, each answered when it is done,
+  instead of one after another; one without a session (EXCHANGE_ID,
+  CREATE_SESSION, ...) still runs alone.
 
 - A search runtime answers more as Meilisearch 1.56 does, as the SDKs' own suites found: an embedder's `apiKey`
   hidden as Meilisearch hides one, `GET /search` taking `vector`, `hybridEmbedder` and `hybridSemanticRatio`, a hybrid

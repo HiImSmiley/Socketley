@@ -390,7 +390,7 @@ bool connection::gss_call(std::string_view record, const oncrpc::call& call, com
     c.gss_key = ctx.key;
     c.gss_seq = g.seq;
     c.gss_service = g.service;
-    m_gss_user = ctx.user;
+    c.gss_user = ctx.user;
     args = std::move(body);
     return true;
 }
@@ -490,43 +490,24 @@ bool connection::decode_fh(std::string_view b, fh& out)
 
 void connection::take(std::string record)
 {
-    // A client queues as many as its slots allow; they are run in order, those of parallel_kind side by side, the
+    // A client queues as many as its slots allow; they are run in order, those of a session side by side, the
     // listener reading no more while queued() is high.
     m_queue.push_back(std::move(record));
     next_record();
 }
 
-bool connection::parallel_kind(std::string_view record)
+bool connection::runs_beside(const compound& c) const
 {
-    // SEQUENCE, PUTFH, READ or WRITE, perhaps GETATTR: what a client's parallel reads and writes of a file are. Such
-    // COMPOUNDs of a session's connections already run side by side (nconnect); on one connection they do as well.
-    oncrpc::call call;
-    if (!oncrpc::parse_call(record, call) || call.prog != nfs_program || call.vers != nfs_version ||
-        call.proc != proc_compound || (call.cred_flavor != oncrpc::auth_sys && call.cred_flavor != oncrpc::auth_none))
-        return false;
-    xdr::reader r(call.args);
+    // SEQUENCE first: the slot it names keeps it apart from the session's other COMPOUNDs, whatever runs beside it
+    // (nconnect runs them side by side over a session's connections as well). The ops it carries are not looked at.
+    xdr::reader r = c.args;
     r.opaque(64);
-    r.u32();
+    const uint32_t minor = r.u32();
     const uint32_t n = r.u32();
-    if (!r.ok() || n < 3 || n > 4 || r.u32() != op_sequence)
+    const uint32_t first = n ? r.u32() : 0;
+    if (!r.ok() || minor < 1 || n == 0 || first != op_sequence)
         return false;
-    r.fixed(16);
-    for (int i = 0; i < 4; ++i)
-        r.u32();
-    if (r.u32() != op_putfh)
-        return false;
-    r.opaque(128);
-    const uint32_t op = r.u32();
-    if (op != op_read && op != op_write)
-        return false;
-    r.fixed(16);
-    r.u64();
-    r.u32();
-    if (op == op_write)
-        r.opaque(oncrpc::max_record);
-    if (n == 4 && r.u32() != op_getattr)
-        return false;
-    return r.ok();
+    return m_in_flight == 0 || (minor == m_minor && c.gss_user == m_gss_user);
 }
 
 void connection::record_done()
@@ -544,10 +525,16 @@ void connection::record_done()
 void connection::next_record()
 {
     // In order: a record that must run alone waits for those running, and those behind it for it.
-    while (!m_exclusive && !m_queue.empty())
+    while (!m_exclusive)
     {
-        const bool parallel = parallel_kind(m_queue.front());
-        if (m_in_flight != 0 && (!parallel || m_in_flight >= max_parallel))
+        if (m_held)
+        {
+            if (m_in_flight != 0)
+                return;
+            start(std::move(m_held), false);
+            continue;
+        }
+        if (m_queue.empty() || m_in_flight >= max_parallel)
             return;
         std::string record = std::move(m_queue.front());
         m_queue.pop_front();
@@ -566,6 +553,12 @@ void connection::next_record()
         {
             m_send(oncrpc::accepted(call.xid, oncrpc::prog_mismatch, {}, 4, 4));
             continue;
+        }
+        // The RPC-over-TLS probe turns the connection to TLS: not while replies of those running are still to go out.
+        if (call.proc == proc_null && call.cred_flavor == oncrpc::auth_tls && m_in_flight != 0)
+        {
+            m_queue.push_front(std::move(record));
+            return;
         }
         // RPCSEC_GSS (RFC 2203): a context begun by a NULL with its AP-REQ, then calls signed or sealed under it.
         auto c = std::make_shared<compound>();
@@ -588,15 +581,11 @@ void connection::next_record()
                     continue;
                 }
                 gss_init(call.xid, token);
-                if (m_exclusive)
-                    return;
                 continue;
             }
             if (!gss_call(record, call, *c, opened))
                 continue;
         }
-        else
-            m_gss_user.clear();
         if (call.proc == proc_null)
         {
             // The RPC-over-TLS probe (RFC 9289): STARTTLS and the handshake where the runtime has TLS; else answered
@@ -644,10 +633,22 @@ void connection::next_record()
             c->record = std::move(record);
             c->args = xdr::reader(std::string_view(c->record).substr(args_at));
         }
-        ++m_in_flight;
-        m_exclusive = !parallel;
-        run(std::move(c));
+        const bool beside = runs_beside(*c);
+        if (!beside && m_in_flight != 0)
+        {
+            m_held = std::move(c);
+            return;
+        }
+        start(std::move(c), beside);
     }
+}
+
+void connection::start(std::shared_ptr<compound> c, bool beside)
+{
+    ++m_in_flight;
+    m_exclusive = !beside;
+    m_gss_user = c->gss_user;
+    run(std::move(c));
 }
 
 void connection::run(std::shared_ptr<compound> c)

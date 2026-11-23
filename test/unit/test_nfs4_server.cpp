@@ -832,7 +832,7 @@ TEST_CASE("OPEN: an owner's second OPEN of a file upgrades its first, the same s
     CHECK(r.r->u32() == ok);
 }
 
-TEST_CASE("one connection: WRITEs on two slots run side by side, a COMPOUND of another shape waits for them")
+TEST_CASE("one connection: COMPOUNDs of a session run side by side, one of no session waits for them, and those behind it for it")
 {
     client a;
     a.open_session(4);
@@ -869,7 +869,7 @@ TEST_CASE("one connection: WRITEs on two slots run side by side, a COMPOUND of a
     a.sent.clear();
     a.c->take(write_on(1, 0));
     a.c->take(write_on(2, 4096));
-    // A GETATTR is not of the shape: it waits for both, and does not run beside them.
+    // A GETATTR on a slot of its own runs beside them, answered while they wait.
     xdr::writer q;
     a.sequence(q, 1, 3);
     client::op(q, op_putfh);
@@ -878,13 +878,23 @@ TEST_CASE("one connection: WRITEs on two slots run side by side, a COMPOUND of a
     q.u32(1);
     q.u32(1u << fa_size);
     a.c->take(a.record(q.out(), 3, 1, "q"));
+    // A COMPOUND of no session runs alone: after the writes; a session's one behind it waits for it.
+    xdr::writer z;
+    client::op(z, op_putrootfh);
+    a.c->take(a.record(z.out(), 1, 1, "z"));
+    xdr::writer s;
+    a.sequence(s, ++a.seq);
+    client::op(s, op_putfh);
+    s.opaque(fhb);
+    a.c->take(a.record(s.out(), 2, 1, "s"));
     a.store.wake();
     CHECK(a.store.held_writes.size() == 2);
-    CHECK(a.sent.empty());
-    CHECK(a.c->queued() == 3);
+    CHECK(a.sent.size() == 1);
+    CHECK(a.c->queued() == 4);
     a.store.release_writes();
     a.store.wake();
-    REQUIRE(a.sent.size() == 3);
+    REQUIRE(a.sent.size() == 5);
+    std::string order;
     for (const std::string& rec : a.sent)
     {
         xdr::reader r(rec);
@@ -894,8 +904,12 @@ TEST_CASE("one connection: WRITEs on two slots run side by side, a COMPOUND of a
         r.u32();
         r.opaque(400);
         CHECK(r.u32() == oncrpc::accept_success);
-        CHECK(r.u32() == ok);
+        const uint32_t st = r.u32();
+        const std::string tag(r.opaque(64));
+        order += tag;
+        CHECK(st == (tag == "z" ? op_not_in_session : ok));
     }
+    CHECK(order == "qwwzs");
     CHECK(a.c->queued() == 0);
 }
 
