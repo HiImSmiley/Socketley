@@ -133,6 +133,8 @@ private:
         bool        sequenced{false};
         bool        cache_this{false};
         uint32_t    uid{0}, gid{0};
+        std::string tag;
+        uint32_t    minor{1};
         // A compound its connection lost before it was answered gives its slot back, so the client's retry runs.
         uint32_t     seq{0};
         bool         answered{false};
@@ -181,6 +183,29 @@ private:
     void do_readlink(const std::shared_ptr<compound>& c);
     void do_lock(const std::shared_ptr<compound>& c, uint32_t opnum);
     void do_test_stateid(const std::shared_ptr<compound>& c);
+    void do_open_downgrade(const std::shared_ptr<compound>& c);
+    void do_verify(const std::shared_ptr<compound>& c, bool want_same);
+    // NFSv4.2.
+    void do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum);
+    void do_copy(const std::shared_ptr<compound>& c, bool clone);
+    void do_seek(const std::shared_ptr<compound>& c);
+    void do_read_plus(const std::shared_ptr<compound>& c);
+    void do_xattr(const std::shared_ptr<compound>& c, uint32_t opnum);
+
+    // The attributes `want` asks of `f` as GETATTR gives them: a status and, with ok, the bitmap and values.
+    void with_attrs(const std::shared_ptr<compound>& c, const fh& f, std::vector<uint32_t> want,
+                    std::function<void(uint32_t st, std::string encoded)> cb);
+    // The open a stateid is of (a lock's: its open's), by its "other"; empty for none.
+    std::string open_of(std::string_view stateid) const;
+    // The open's staging, made (holding the file's bytes) when it has none yet.
+    void with_staging(const std::string& open, std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb);
+    // The size of `f` as an open of it sees it (its staging's), or the store's.
+    void size_of(const fh& f, const std::string& open, std::function<void(fs::fs_err, uint64_t)> cb);
+    // The data ranges (offset, length) of [off, off + len) of `f`, all data where they cannot be told.
+    void ranges_of(const fh& f, const std::string& open, uint64_t off, uint64_t len,
+                   std::function<void(std::vector<std::pair<uint64_t, uint64_t>>)> cb);
+    struct copy_job;
+    void copy_chunk(std::shared_ptr<copy_job> j);
 
     // Filehandles: made, sealed and read back.
     std::string encode_fh(const fh& f) const;
@@ -207,6 +232,8 @@ private:
     std::function<void()> m_idle;
     std::vector<fs::share> m_shares;
     int64_t m_shares_at{0};
+    // The minor version of the COMPOUND running, which the attributes offered follow.
+    uint32_t m_minor{1};
 };
 
 }   // namespace socketley::storage::nfs

@@ -6,7 +6,7 @@
 namespace socketley::storage::nfs
 {
 
-inline constexpr uint32_t nfs_program = 100003, nfs_version = 4, minor_version = 1;
+inline constexpr uint32_t nfs_program = 100003, nfs_version = 4, minor_version = 1, minor_version_max = 2;
 inline constexpr uint32_t proc_null = 0, proc_compound = 1;
 
 enum op : uint32_t
@@ -21,7 +21,12 @@ enum op : uint32_t
     op_destroy_session = 44, op_free_stateid = 45, op_get_dir_delegation = 46, op_getdeviceinfo = 47,
     op_getdevicelist = 48, op_layoutcommit = 49, op_layoutget = 50, op_layoutreturn = 51, op_secinfo_no_name = 52,
     op_sequence = 53, op_set_ssv = 54, op_test_stateid = 55, op_want_delegation = 56, op_destroy_clientid = 57,
-    op_reclaim_complete = 58, op_illegal = 10044
+    op_reclaim_complete = 58,
+    // NFSv4.2 (RFC 7862) and its extended attributes (RFC 8276).
+    op_allocate = 59, op_copy = 60, op_copy_notify = 61, op_deallocate = 62, op_io_advise = 63, op_layouterror = 64,
+    op_layoutstats = 65, op_offload_cancel = 66, op_offload_status = 67, op_read_plus = 68, op_seek = 69,
+    op_write_same = 70, op_clone = 71, op_getxattr = 72, op_setxattr = 73, op_listxattrs = 74, op_removexattr = 75,
+    op_illegal = 10044
 };
 
 enum status : uint32_t
@@ -44,7 +49,8 @@ enum status : uint32_t
     unsafe_compound = 10069, too_many_ops = 10070, op_not_in_session = 10071, hash_alg_unsupp = 10072,
     clientid_busy = 10074, pnfs_io_hole = 10075, seq_false_retry = 10076, bad_high_slot = 10077, deadsession = 10078,
     encr_alg_unsupp = 10079, pnfs_no_layout = 10080, not_only_op = 10081, wrong_cred = 10082, wrong_type = 10083,
-    dirdeleg_unavail = 10084, reject_deleg = 10085, returnconflict = 10086, deleg_revoked = 10087
+    dirdeleg_unavail = 10084, reject_deleg = 10085, returnconflict = 10086, deleg_revoked = 10087,
+    partner_notsupp = 10088, offload_denied = 10091, noxattr = 10095, xattr2big = 10096
 };
 
 // File types (nfs_ftype4).
@@ -61,7 +67,8 @@ enum attr : uint32_t
     fa_maxwrite = 31, fa_mode = 33, fa_no_trunc = 34, fa_numlinks = 35, fa_owner = 36, fa_owner_group = 37,
     fa_rawdev = 41, fa_space_avail = 42, fa_space_free = 43, fa_space_total = 44, fa_space_used = 45,
     fa_time_access = 47, fa_time_access_set = 48, fa_time_delta = 51, fa_time_metadata = 52, fa_time_modify = 53,
-    fa_time_modify_set = 54, fa_mounted_on_fileid = 55, fa_suppattr_exclcreat = 75
+    fa_time_modify_set = 54, fa_mounted_on_fileid = 55, fa_suppattr_exclcreat = 75, fa_clone_blksize = 77,
+    fa_xattr_support = 82
 };
 
 // ACCESS bits.
@@ -77,6 +84,9 @@ inline constexpr uint32_t claim_null = 0, claim_previous = 1, claim_delegate_cur
 inline constexpr uint32_t open4_result_locktype_posix = 4, open4_result_preserve_unlinked = 8;
 // WRITE's stability.
 inline constexpr uint32_t unstable4 = 0, data_sync4 = 1, file_sync4 = 2;
+// READ_PLUS and SEEK contents; SETXATTR's options.
+inline constexpr uint32_t content_data = 0, content_hole = 1;
+inline constexpr uint32_t setxattr_either = 0, setxattr_create = 1, setxattr_replace = 2;
 // LOCK types.
 inline constexpr uint32_t read_lt = 1, write_lt = 2, readw_lt = 3, writew_lt = 4;
 

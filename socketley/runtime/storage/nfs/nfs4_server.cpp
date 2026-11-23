@@ -1,6 +1,7 @@
 #include "nfs4_server.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 #include <openssl/rand.h>
@@ -70,7 +71,9 @@ void put_bitmap(xdr::writer& w, const std::vector<uint32_t>& b)
         w.u32(b[i]);
 }
 
-const std::vector<uint32_t>& supported()
+const std::vector<uint32_t>& supported(uint32_t minor);
+
+const std::vector<uint32_t>& supported_41()
 {
     static const std::vector<uint32_t> s = []
     {
@@ -88,6 +91,43 @@ const std::vector<uint32_t>& supported()
         return b;
     }();
     return s;
+}
+
+const std::vector<uint32_t>& supported(uint32_t minor)
+{
+    static const std::vector<uint32_t> s42 = []
+    {
+        std::vector<uint32_t> b = supported_41();
+        set(b, fa_clone_blksize);
+        set(b, fa_xattr_support);
+        return b;
+    }();
+    return minor >= 2 ? s42 : supported_41();
+}
+
+// Zeros a write of them is made from, where a file cannot hold a hole.
+const std::string& zeros()
+{
+    static const std::string z(1u << 20, '\0');
+    return z;
+}
+
+constexpr uint32_t same_status()
+{
+    return status::same;
+}
+
+constexpr uint32_t union_notsupp_status()
+{
+    return 10090;
+}
+
+void put_change_info(xdr::writer& w)
+{
+    // Not atomic: the client looks again.
+    w.boolean(false);
+    w.u64(0);
+    w.u64(1);
 }
 
 std::string parent_key(std::string_view key)
@@ -300,10 +340,9 @@ void connection::next_record()
 void connection::run(std::shared_ptr<compound> c)
 {
     xdr::reader& r = c->args;
-    const std::string_view tag = r.opaque(64);
+    c->tag.assign(r.opaque(64));
     const uint32_t minor = r.u32();
     const uint32_t n = r.u32();
-    (void)tag;
     if (!r.ok())
     {
         m_running = false;
@@ -313,9 +352,12 @@ void connection::run(std::shared_ptr<compound> c)
             m_idle();
         return;
     }
-    if (minor != minor_version || n > max_ops)
+    const bool minor_ok = minor >= minor_version && minor <= minor_version_max;
+    c->minor = minor;
+    m_minor = minor;
+    if (!minor_ok || n > max_ops)
     {
-        c->status = minor != minor_version ? minor_vers_mismatch : too_many_ops;
+        c->status = !minor_ok ? minor_vers_mismatch : too_many_ops;
         c->ops_left = 0;
         finish(std::move(c));
         return;
@@ -363,6 +405,12 @@ void connection::step(std::shared_ptr<compound> c)
     if (c->ops_done > 0 && (opnum == op_sequence || (sessionless && opnum != op_destroy_session)))
     {
         done(c, opnum, c->ops_done && opnum == op_sequence ? sequence_pos : not_only_op);
+        return;
+    }
+    // NFSv4.2's operations are not in 4.1.
+    if (c->minor < 2 && opnum >= op_allocate && opnum <= op_removexattr)
+    {
+        done(c, op_illegal, op_illegal_status);
         return;
     }
     switch (opnum)
@@ -467,6 +515,31 @@ void connection::step(std::shared_ptr<compound> c)
         case op_lockt:
         case op_locku:           do_lock(c, opnum); return;
         case op_test_stateid:    do_test_stateid(c); return;
+        case op_open_downgrade:  do_open_downgrade(c); return;
+        case op_verify:          do_verify(c, true); return;
+        case op_nverify:         do_verify(c, false); return;
+        case op_allocate:
+        case op_deallocate:      do_allocate(c, opnum); return;
+        case op_copy:            do_copy(c, false); return;
+        case op_clone:           do_copy(c, true); return;
+        case op_seek:            do_seek(c); return;
+        case op_read_plus:       do_read_plus(c); return;
+        case op_io_advise:
+        {
+            // Hints taken and none followed: the store's own read-ahead and caching stand.
+            c->args.fixed(16);
+            c->args.u64();
+            c->args.u64();
+            read_bitmap(c->args);
+            xdr::writer w;
+            w.u32(0);
+            done(c, opnum, c->args.ok() ? ok : badxdr, c->args.ok() ? std::string_view(w.out()) : std::string_view{});
+            return;
+        }
+        case op_getxattr:
+        case op_setxattr:
+        case op_listxattrs:
+        case op_removexattr:     do_xattr(c, opnum); return;
         case op_free_stateid:
         {
             const std::string_view sid = c->args.fixed(16);
@@ -487,9 +560,9 @@ void connection::step(std::shared_ptr<compound> c)
             done(c, opnum, ok);
             return;
         default:
-            // Delegations, layouts (pNFS), named attributes, links: not had.
-            done(c, opnum == op_illegal || opnum > op_reclaim_complete ? op_illegal : opnum,
-                 opnum == op_illegal || opnum > op_reclaim_complete ? op_illegal_status : notsupp);
+            // Delegations, layouts (pNFS), named attributes, links, server-to-server copies: not had.
+            done(c, opnum == op_illegal || opnum > op_removexattr ? op_illegal : opnum,
+                 opnum == op_illegal || opnum > op_removexattr ? op_illegal_status : notsupp);
             return;
     }
 }
@@ -498,7 +571,7 @@ void connection::finish(std::shared_ptr<compound> c)
 {
     xdr::writer body;
     body.u32(c->status);
-    body.opaque({});
+    body.opaque(c->tag);
     body.u32(c->ops_done);
     body.raw(c->out.out());
     // The slot keeps the reply, which a retry of its sequence id is given again.
@@ -904,7 +977,7 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
     const uint64_t fsid = f.pseudo_root ? 0 : fs::default_file_id("nfs-share", f.share.name);
     const bool dir = f.directory || n.directory;
     const int64_t mtime = n.mtime_ms ? n.mtime_ms : 0;
-    const auto& sup = supported();
+    const auto& sup = supported(m_minor);
     for (uint32_t a = 0; a < 32 * std::max<size_t>(want.size(), 1); ++a)
     {
         if (!has(want, a) || !has(sup, a))
@@ -955,6 +1028,8 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_time_metadata:   put_time(v, n.changed_ms ? n.changed_ms : mtime); break;
             case fa_time_modify:     put_time(v, mtime); break;
             case fa_mounted_on_fileid: v.u64(fileid); break;
+            case fa_clone_blksize:   v.u32(4096); break;
+            case fa_xattr_support:   v.boolean(true); break;
             case fa_suppattr_exclcreat:
             {
                 std::vector<uint32_t> ex;
@@ -972,9 +1047,45 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
     return w.take();
 }
 
+void connection::with_attrs(const std::shared_ptr<compound>& c, const fh& f, std::vector<uint32_t> want,
+                            std::function<void(uint32_t, std::string)> cb)
+{
+    if (f.pseudo_root)
+    {
+        fs::node n;
+        n.err = fs::fs_err::ok;
+        n.directory = true;
+        cb(ok, attrs(f, n, want, 0, 0, 1));
+        return;
+    }
+    auto alive = m_alive;
+    m_store.stat(who_for(f.share), f.share, f.key, [this, alive, c, f, want, cb](fs::node n)
+    {
+        if (!*alive)
+            return;
+        if (n.err != fs::fs_err::ok)
+        {
+            cb(status_of(n.err), {});
+            return;
+        }
+        // A file's change: its time and size; a folder's: the folder's change count (fs_notify).
+        if (f.directory)
+        {
+            m_store.folder_change(who_for(f.share), f.share, f.key, [this, alive, c, f, n, want, cb](uint64_t ch)
+            {
+                if (*alive)
+                    cb(ok, attrs(f, n, want, c->uid, c->gid, ch));
+            });
+            return;
+        }
+        const uint64_t ch = static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size;
+        cb(ok, attrs(f, n, want, c->uid, c->gid, ch));
+    });
+}
+
 void connection::do_getattr(const std::shared_ptr<compound>& c)
 {
-    const std::vector<uint32_t> want = read_bitmap(c->args);
+    std::vector<uint32_t> want = read_bitmap(c->args);
     if (!c->args.ok())
     {
         done(c, op_getattr, badxdr);
@@ -985,37 +1096,47 @@ void connection::do_getattr(const std::shared_ptr<compound>& c)
         done(c, op_getattr, nofilehandle);
         return;
     }
-    const fh f = c->cur;
-    if (f.pseudo_root)
+    with_attrs(c, c->cur, std::move(want), [this, c](uint32_t st, std::string enc)
     {
-        fs::node n;
-        n.err = fs::fs_err::ok;
-        n.directory = true;
-        done(c, op_getattr, ok, attrs(f, n, want, 0, 0, 1));
+        done(c, op_getattr, st, enc);
+    });
+}
+
+void connection::do_verify(const std::shared_ptr<compound>& c, bool want_same)
+{
+    const uint32_t opnum = want_same ? op_verify : op_nverify;
+    std::vector<uint32_t> want = read_bitmap(c->args);
+    const std::string vals(c->args.opaque(64 * 1024));
+    if (!c->args.ok())
+    {
+        done(c, opnum, badxdr);
         return;
     }
-    auto alive = m_alive;
-    m_store.stat(who_for(f.share), f.share, f.key, [this, alive, c, f, want](fs::node n)
+    if (!c->has_cur)
     {
-        if (!*alive)
-            return;
-        if (n.err != fs::fs_err::ok)
+        done(c, opnum, nofilehandle);
+        return;
+    }
+    // Every attribute asked must be one given, and none only written (RFC 8881 18.31.3); rdattr_error is refused.
+    const auto& sup = supported(m_minor);
+    for (uint32_t a = 0; a < 32 * want.size(); ++a)
+        if (has(want, a) && (!has(sup, a) || a == fa_rdattr_error))
         {
-            done(c, op_getattr, status_of(n.err));
+            done(c, opnum, a == fa_rdattr_error ? inval : attrnotsupp);
             return;
         }
-        // A file's change: its time and size; a folder's: the folder's change count (fs_notify).
-        if (f.directory)
+    xdr::writer theirs;
+    put_bitmap(theirs, want);
+    theirs.opaque(vals);
+    with_attrs(c, c->cur, std::move(want), [this, c, opnum, want_same, theirs = theirs.take()](uint32_t st, std::string enc)
+    {
+        if (st != ok)
         {
-            m_store.folder_change(who_for(f.share), f.share, f.key, [this, alive, c, f, n, want](uint64_t ch)
-            {
-                if (*alive)
-                    done(c, op_getattr, ok, attrs(f, n, want, c->uid, c->gid, ch));
-            });
+            done(c, opnum, st);
             return;
         }
-        const uint64_t ch = static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size;
-        done(c, op_getattr, ok, attrs(f, n, want, c->uid, c->gid, ch));
+        const bool equal = enc == theirs;
+        done(c, opnum, equal == want_same ? ok : want_same ? not_same : same_status());
     });
 }
 
@@ -2136,6 +2257,726 @@ void connection::do_test_stateid(const std::shared_ptr<compound>& c)
         return;
     }
     done(c, op_test_stateid, ok, w.out());
+}
+
+// ─── NFSv4.1: OPEN_DOWNGRADE ────────────────────────────────────────────────
+
+void connection::do_open_downgrade(const std::shared_ptr<compound>& c)
+{
+    const std::string sid(c->args.fixed(16));
+    c->args.u32();
+    const uint32_t access = c->args.u32() & share_access_both;
+    c->args.u32();
+    if (!c->args.ok())
+    {
+        done(c, op_open_downgrade, badxdr);
+        return;
+    }
+    const auto it = m_st.states.find(sid.substr(4));
+    if (it == m_st.states.end() || !it->second.lock_of.empty())
+    {
+        done(c, op_open_downgrade, bad_stateid);
+        return;
+    }
+    if (!access || (access & share_access_write && !it->second.write))
+    {
+        done(c, op_open_downgrade, inval);
+        return;
+    }
+    // The open writes no more when write is dropped; its share modes stay what it opened with until it closes.
+    it->second.write = access & share_access_write;
+    ++it->second.seqid;
+    xdr::writer w;
+    w.u32(it->second.seqid);
+    w.fixed(it->first);
+    done(c, op_open_downgrade, ok, w.out());
+}
+
+// ─── NFSv4.2 (RFC 7862) ─────────────────────────────────────────────────────
+
+std::string connection::open_of(std::string_view stateid) const
+{
+    if (stateid.size() != 16)
+        return {};
+    const auto it = m_st.states.find(std::string(stateid.substr(4)));
+    if (it == m_st.states.end())
+        return {};
+    return it->second.lock_of.empty() ? it->first : it->second.lock_of;
+}
+
+void connection::with_staging(const std::string& open,
+                              std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
+{
+    const auto it = m_st.states.find(open);
+    if (it == m_st.states.end())
+    {
+        cb(fs::fs_err::stale, nullptr);
+        return;
+    }
+    if (it->second.staging)
+    {
+        cb(fs::fs_err::ok, it->second.staging);
+        return;
+    }
+    auto alive = m_alive;
+    m_store.stage(who_for(it->second.share), it->second.share, it->second.key, true,
+                  [this, alive, open, cb](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok || !st)
+        {
+            cb(e != fs::fs_err::ok ? e : fs::fs_err::io, nullptr);
+            return;
+        }
+        const auto again = m_st.states.find(open);
+        if (again == m_st.states.end())
+        {
+            cb(fs::fs_err::stale, nullptr);
+            return;
+        }
+        if (!again->second.staging)
+            again->second.staging = std::move(st);
+        cb(fs::fs_err::ok, again->second.staging);
+    });
+}
+
+void connection::size_of(const fh& f, const std::string& open, std::function<void(fs::fs_err, uint64_t)> cb)
+{
+    if (const auto it = m_st.states.find(open); it != m_st.states.end() && it->second.staging)
+    {
+        cb(fs::fs_err::ok, it->second.staging->size());
+        return;
+    }
+    auto alive = m_alive;
+    m_store.stat(who_for(f.share), f.share, f.key, [alive, cb](fs::node n)
+    {
+        if (*alive)
+            cb(n.err, n.directory ? 0 : n.size);
+    });
+}
+
+void connection::ranges_of(const fh& f, const std::string& open, uint64_t off, uint64_t len,
+                           std::function<void(std::vector<std::pair<uint64_t, uint64_t>>)> cb)
+{
+    auto alive = m_alive;
+    const auto give = [alive, off, len, cb](fs::fs_err e, std::vector<std::pair<uint64_t, uint64_t>> v)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            v.clear();
+            if (len)
+                v.emplace_back(off, len);
+        }
+        std::sort(v.begin(), v.end());
+        cb(std::move(v));
+    };
+    if (!len)
+    {
+        give(fs::fs_err::ok, {});
+        return;
+    }
+    if (const auto it = m_st.states.find(open); it != m_st.states.end() && it->second.staging)
+    {
+        it->second.staging->allocated(off, len, give);
+        return;
+    }
+    m_store.allocated(who_for(f.share), f.share, f.key, off, len, give);
+}
+
+void connection::do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum)
+{
+    const std::string sid(c->args.fixed(16));
+    const uint64_t off = c->args.u64();
+    const uint64_t len = c->args.u64();
+    if (!c->args.ok())
+    {
+        done(c, opnum, badxdr);
+        return;
+    }
+    if (!c->has_cur)
+    {
+        done(c, opnum, nofilehandle);
+        return;
+    }
+    if (c->cur.directory)
+    {
+        done(c, opnum, isdir);
+        return;
+    }
+    if (len == 0 || off + len < off)
+    {
+        done(c, opnum, inval);
+        return;
+    }
+    if (off + len > m_store.max_file_bytes())
+    {
+        done(c, opnum, fbig);
+        return;
+    }
+    const std::string open = open_of(sid);
+    const auto it = m_st.states.find(open);
+    if (it == m_st.states.end())
+    {
+        done(c, opnum, bad_stateid);
+        return;
+    }
+    if (!it->second.write)
+    {
+        done(c, opnum, openmode);
+        return;
+    }
+    auto alive = m_alive;
+    with_staging(open, [this, alive, c, opnum, off, len, open](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            done(c, opnum, status_of(e));
+            return;
+        }
+        if (const auto s = m_st.states.find(open); s != m_st.states.end())
+        {
+            s->second.dirty = true;
+            if (s->second.handle)
+                s->second.handle->written();
+        }
+        const auto answer = [this, alive, c, opnum](fs::fs_err e2)
+        {
+            if (*alive)
+                done(c, opnum, e2 == fs::fs_err::ok ? ok : status_of(e2));
+        };
+        const uint64_t size = st->size();
+        // ALLOCATE: what lies past the end makes the file longer (RFC 7862 15.1.3); the store allocates as it writes.
+        if (opnum == op_allocate)
+        {
+            if (off + len > size)
+                st->truncate(off + len, answer);
+            else
+                answer(fs::fs_err::ok);
+            return;
+        }
+        // DEALLOCATE: a hole within the size, or zeros written where the file holds none; the size stays.
+        if (off >= size)
+        {
+            answer(fs::fs_err::ok);
+            return;
+        }
+        const uint64_t n = std::min(len, size - off);
+        st->zero(off, n, [st, off, n, answer](fs::fs_err ze)
+        {
+            if (ze != fs::fs_err::not_supported)
+            {
+                answer(ze);
+                return;
+            }
+            // Zeros a megabyte at a time.
+            auto at = std::make_shared<uint64_t>(off);
+            auto next = std::make_shared<std::function<void(fs::fs_err)>>();
+            *next = [st, at, end = off + n, answer, weak = std::weak_ptr<std::function<void(fs::fs_err)>>(next)](
+                        fs::fs_err we)
+            {
+                auto self = weak.lock();
+                if (we != fs::fs_err::ok || *at >= end || !self)
+                {
+                    answer(we);
+                    return;
+                }
+                const uint64_t piece = std::min<uint64_t>(end - *at, zeros().size());
+                const uint64_t from = *at;
+                *at += piece;
+                st->write(from, std::string_view(zeros()).substr(0, piece), [self](fs::fs_err e3) { (*self)(e3); });
+            };
+            (*next)(fs::fs_err::ok);
+        });
+    });
+}
+
+struct connection::copy_job
+{
+    std::shared_ptr<compound> c;
+    bool clone{false};
+    fh src;
+    std::string src_open;
+    std::shared_ptr<fs::staging> dst;
+    std::string dst_open;
+    uint64_t from{0}, to{0}, left{0}, total{0};
+    std::string buf;
+};
+
+void connection::do_copy(const std::shared_ptr<compound>& c, bool clone)
+{
+    const uint32_t opnum = clone ? op_clone : op_copy;
+    xdr::reader& r = c->args;
+    const std::string src_sid(r.fixed(16));
+    const std::string dst_sid(r.fixed(16));
+    const uint64_t src_off = r.u64();
+    const uint64_t dst_off = r.u64();
+    const uint64_t count = r.u64();
+    if (!clone)
+    {
+        r.boolean();   // consecutive
+        r.boolean();   // synchronous: every copy here is
+        if (r.count(16, 4) != 0)
+        {
+            // A copy from another server (RFC 7862 4.9): not had.
+            done(c, opnum, notsupp);
+            return;
+        }
+    }
+    if (!r.ok())
+    {
+        done(c, opnum, badxdr);
+        return;
+    }
+    if (!c->has_cur || !c->has_saved)
+    {
+        done(c, opnum, nofilehandle);
+        return;
+    }
+    if (c->cur.directory || c->saved.directory)
+    {
+        done(c, opnum, isdir);
+        return;
+    }
+    if (c->cur.share.name != c->saved.share.name)
+    {
+        done(c, opnum, xdev);
+        return;
+    }
+    const std::string dst_open = open_of(dst_sid);
+    const auto dit = m_st.states.find(dst_open);
+    if (dit == m_st.states.end())
+    {
+        done(c, opnum, bad_stateid);
+        return;
+    }
+    if (!dit->second.write)
+    {
+        done(c, opnum, openmode);
+        return;
+    }
+    auto j = std::make_shared<copy_job>();
+    j->c = c;
+    j->clone = clone;
+    j->src = c->saved;
+    j->src_open = open_of(src_sid);
+    j->dst_open = dst_open;
+    j->from = src_off;
+    j->to = dst_off;
+    auto alive = m_alive;
+    size_of(j->src, j->src_open, [this, alive, j, count, opnum](fs::fs_err e, uint64_t size)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            done(j->c, opnum, status_of(e));
+            return;
+        }
+        if (j->from > size || (j->clone && count && j->from + count > size))
+        {
+            done(j->c, opnum, inval);
+            return;
+        }
+        // A count of 0 is to the end; a COPY past it copies what there is.
+        j->left = count ? std::min(count, size - j->from) : size - j->from;
+        j->total = j->left;
+        if (j->to + j->left < j->to || j->to + j->left > m_store.max_file_bytes())
+        {
+            done(j->c, opnum, fbig);
+            return;
+        }
+        with_staging(j->dst_open, [this, alive, j, opnum](fs::fs_err se, std::shared_ptr<fs::staging> st)
+        {
+            if (se != fs::fs_err::ok)
+            {
+                done(j->c, opnum, status_of(se));
+                return;
+            }
+            j->dst = std::move(st);
+            if (const auto s = m_st.states.find(j->dst_open); s != m_st.states.end())
+            {
+                s->second.dirty = true;
+                if (s->second.handle)
+                    s->second.handle->written();
+            }
+            // The file system's own copy (a clone where extents are shared) from an open source whose bytes are its
+            // pinned ones; through memory otherwise.
+            const auto sit = m_st.states.find(j->src_open);
+            const bool pinned = sit != m_st.states.end() && sit->second.handle &&
+                                (!sit->second.staging || sit->second.staging->settled());
+            if (!pinned || j->left == 0)
+            {
+                copy_chunk(j);
+                return;
+            }
+            j->dst->copy_from(sit->second.handle, j->from, j->left, j->to, [this, alive, j](fs::fs_err ce)
+            {
+                if (!*alive)
+                    return;
+                if (ce == fs::fs_err::not_supported)
+                {
+                    copy_chunk(j);
+                    return;
+                }
+                j->left = ce == fs::fs_err::ok ? 0 : j->left;
+                if (ce != fs::fs_err::ok)
+                {
+                    done(j->c, j->clone ? op_clone : op_copy, status_of(ce));
+                    return;
+                }
+                copy_chunk(j);
+            });
+        });
+    });
+}
+
+void connection::copy_chunk(std::shared_ptr<copy_job> j)
+{
+    const uint32_t opnum = j->clone ? op_clone : op_copy;
+    if (j->left == 0)
+    {
+        if (j->clone)
+        {
+            done(j->c, opnum, ok);
+            return;
+        }
+        // write_response4 (no callback id: done before the answer), then the copy's requirements as met.
+        xdr::writer w;
+        w.u32(0);
+        w.u64(j->total);
+        w.u32(unstable4);
+        w.fixed(m_cfg.write_verifier);
+        w.boolean(true);
+        w.boolean(true);
+        done(j->c, opnum, ok, w.out());
+        return;
+    }
+    const uint32_t piece = static_cast<uint32_t>(std::min<uint64_t>(j->left, max_io));
+    j->buf.resize(piece);
+    auto alive = m_alive;
+    const auto got = [this, alive, j, opnum](fs::fs_err e, uint32_t n)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok || n == 0)
+        {
+            done(j->c, opnum, e != fs::fs_err::ok ? status_of(e) : io);
+            return;
+        }
+        j->dst->write(j->to, std::string_view(j->buf).substr(0, n), [this, alive, j, n, opnum](fs::fs_err we)
+        {
+            if (!*alive)
+                return;
+            if (we != fs::fs_err::ok)
+            {
+                done(j->c, opnum, status_of(we));
+                return;
+            }
+            j->from += n;
+            j->to += n;
+            j->left -= n;
+            copy_chunk(j);
+        });
+    };
+    if (const auto sit = m_st.states.find(j->src_open); sit != m_st.states.end() && sit->second.staging)
+    {
+        sit->second.staging->read_into(j->from, piece, j->buf.data(), got);
+        return;
+    }
+    m_store.read_into(who_for(j->src.share), j->src.share, j->src.key, j->from, piece, j->buf.data(), got);
+}
+
+void connection::do_seek(const std::shared_ptr<compound>& c)
+{
+    const std::string sid(c->args.fixed(16));
+    const uint64_t off = c->args.u64();
+    const uint32_t what = c->args.u32();
+    if (!c->args.ok())
+    {
+        done(c, op_seek, badxdr);
+        return;
+    }
+    if (!c->has_cur)
+    {
+        done(c, op_seek, nofilehandle);
+        return;
+    }
+    if (c->cur.directory)
+    {
+        done(c, op_seek, isdir);
+        return;
+    }
+    if (what != content_data && what != content_hole)
+    {
+        done(c, op_seek, union_notsupp_status());
+        return;
+    }
+    const fh f = c->cur;
+    const std::string open = open_of(sid);
+    auto alive = m_alive;
+    size_of(f, open, [this, alive, c, f, open, off, what](fs::fs_err e, uint64_t size)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            done(c, op_seek, status_of(e));
+            return;
+        }
+        if (off >= size)
+        {
+            done(c, op_seek, nxio);
+            return;
+        }
+        ranges_of(f, open, off, size - off, [this, c, off, what, size](std::vector<std::pair<uint64_t, uint64_t>> v)
+        {
+            uint64_t at = size;
+            if (what == content_data)
+            {
+                for (const auto& [s, l] : v)
+                    if (s + l > off)
+                    {
+                        at = std::max(s, off);
+                        break;
+                    }
+            }
+            else
+            {
+                // A hole at `off`, or where the data `off` is in ends (one at the end of the file at the latest).
+                at = off;
+                for (const auto& [s, l] : v)
+                {
+                    if (s > at)
+                        break;
+                    if (s + l > at)
+                        at = s + l;
+                }
+                at = std::min(at, size);
+            }
+            xdr::writer w;
+            w.boolean(at >= size);
+            w.u64(at);
+            done(c, op_seek, ok, w.out());
+        });
+    });
+}
+
+void connection::do_read_plus(const std::shared_ptr<compound>& c)
+{
+    const std::string sid(c->args.fixed(16));
+    const uint64_t off = c->args.u64();
+    const uint32_t len = std::min<uint32_t>(c->args.u32(), max_io);
+    if (!c->args.ok())
+    {
+        done(c, op_read_plus, badxdr);
+        return;
+    }
+    if (!c->has_cur)
+    {
+        done(c, op_read_plus, nofilehandle);
+        return;
+    }
+    if (c->cur.directory)
+    {
+        done(c, op_read_plus, isdir);
+        return;
+    }
+    const fh f = c->cur;
+    const std::string open = open_of(sid);
+    auto alive = m_alive;
+    // The bytes as READ reads them, then said as data and holes, the holes' zeros not sent (RFC 7862 15.10).
+    size_of(f, open, [this, alive, c, f, open, off, len](fs::fs_err e, uint64_t size)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            done(c, op_read_plus, status_of(e));
+            return;
+        }
+        const uint32_t want = off >= size ? 0 : static_cast<uint32_t>(std::min<uint64_t>(len, size - off));
+        if (want == 0)
+        {
+            xdr::writer w;
+            w.boolean(true);
+            w.u32(0);
+            done(c, op_read_plus, ok, w.out());
+            return;
+        }
+        ranges_of(f, open, off, want, [this, alive, c, f, open, off, want, size](
+                                           std::vector<std::pair<uint64_t, uint64_t>> v)
+        {
+            auto buf = std::make_shared<std::string>(want, '\0');
+            const auto give = [this, alive, c, off, size, buf, v](fs::fs_err re, uint32_t got)
+            {
+                if (!*alive)
+                    return;
+                if (re != fs::fs_err::ok)
+                {
+                    done(c, op_read_plus, status_of(re));
+                    return;
+                }
+                const uint64_t end = off + got;
+                xdr::writer body;
+                uint32_t parts = 0;
+                uint64_t at = off;
+                const auto hole = [&](uint64_t to)
+                {
+                    if (to <= at)
+                        return;
+                    body.u32(content_hole);
+                    body.u64(at);
+                    body.u64(to - at);
+                    ++parts;
+                    at = to;
+                };
+                for (const auto& [s, l] : v)
+                {
+                    const uint64_t ds = std::max(s, at), de = std::min(s + l, end);
+                    if (de <= ds)
+                        continue;
+                    hole(ds);
+                    body.u32(content_data);
+                    body.u64(ds);
+                    body.opaque(std::string_view(*buf).substr(ds - off, de - ds));
+                    ++parts;
+                    at = de;
+                }
+                hole(end);
+                xdr::writer w;
+                w.boolean(end >= size);
+                w.u32(parts);
+                w.raw(body.out());
+                done(c, op_read_plus, ok, w.out());
+            };
+            if (const auto it = m_st.states.find(open); it != m_st.states.end() && it->second.staging)
+                it->second.staging->read_into(off, want, buf->data(), give);
+            else
+                m_store.read_into(who_for(f.share), f.share, f.key, off, want, buf->data(), give);
+        });
+    });
+}
+
+// ─── Extended attributes (RFC 8276) ─────────────────────────────────────────
+
+void connection::do_xattr(const std::shared_ptr<compound>& c, uint32_t opnum)
+{
+    xdr::reader& r = c->args;
+    uint32_t option = setxattr_either;
+    std::string name, value;
+    uint64_t cookie = 0;
+    uint32_t maxcount = 0;
+    if (opnum == op_setxattr)
+        option = r.u32();
+    if (opnum == op_listxattrs)
+    {
+        cookie = r.u64();
+        maxcount = r.u32();
+    }
+    else
+        name.assign(r.opaque(255));
+    if (opnum == op_setxattr)
+        value.assign(r.opaque(64 * 1024));
+    if (!r.ok())
+    {
+        done(c, opnum, badxdr);
+        return;
+    }
+    if (!c->has_cur || c->cur.pseudo_root)
+    {
+        done(c, opnum, !c->has_cur ? nofilehandle : notsupp);
+        return;
+    }
+    if ((opnum == op_setxattr || opnum == op_removexattr) && c->cur.share.read_only)
+    {
+        done(c, opnum, rofs);
+        return;
+    }
+    // The store keeps names as S3 metadata keeps them, in lower case.
+    for (char& ch : name)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const fh f = c->cur;
+    const fs::who who = who_for(f.share);
+    auto alive = m_alive;
+    m_store.xattrs(who, f.share, f.key, [this, alive, c, f, who, opnum, option, name, value, cookie, maxcount](
+                                            fs::fs_err e, std::vector<std::pair<std::string, std::string>> all)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            done(c, opnum, status_of(e));
+            return;
+        }
+        const auto found = std::find_if(all.begin(), all.end(), [&name](const auto& p) { return p.first == name; });
+        if (opnum == op_getxattr)
+        {
+            if (found == all.end())
+            {
+                done(c, opnum, noxattr);
+                return;
+            }
+            xdr::writer w;
+            w.opaque(found->second);
+            done(c, opnum, ok, w.out());
+            return;
+        }
+        if (opnum == op_listxattrs)
+        {
+            // Names from the cookie'th on, as many as the client's room takes.
+            xdr::writer names;
+            uint32_t n = 0;
+            uint64_t at = cookie;
+            for (; at < all.size(); ++at)
+            {
+                const size_t need = 4 + (all[at].first.size() + 3) / 4 * 4;
+                if (names.size() + need + 16 > maxcount)
+                    break;
+                names.opaque(all[at].first);
+                ++n;
+            }
+            if (n == 0 && at < all.size())
+            {
+                done(c, opnum, toosmall);
+                return;
+            }
+            xdr::writer w;
+            w.u64(at);
+            w.u32(n);
+            w.raw(names.out());
+            w.boolean(at >= all.size());
+            done(c, opnum, ok, w.out());
+            return;
+        }
+        if (opnum == op_removexattr && found == all.end())
+        {
+            done(c, opnum, noxattr);
+            return;
+        }
+        if (opnum == op_setxattr && ((option == setxattr_create && found != all.end()) ||
+                                     (option == setxattr_replace && found == all.end())))
+        {
+            done(c, opnum, option == setxattr_create ? exist : noxattr);
+            return;
+        }
+        if (opnum == op_setxattr && value.empty())
+        {
+            // The store keeps no empty value: an empty one is refused rather than taken as a removal.
+            done(c, opnum, inval);
+            return;
+        }
+        m_store.set_xattr(who, f.share, f.key, name, opnum == op_removexattr ? std::string() : value,
+                          [this, alive, c, opnum](fs::fs_err se)
+        {
+            if (!*alive)
+                return;
+            if (se != fs::fs_err::ok)
+            {
+                done(c, opnum, se == fs::fs_err::too_large ? xattr2big : status_of(se));
+                return;
+            }
+            xdr::writer w;
+            put_change_info(w);
+            done(c, opnum, ok, w.out());
+        });
+    });
 }
 
 size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
