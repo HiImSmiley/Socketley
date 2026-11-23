@@ -146,7 +146,7 @@ std::shared_ptr<const std::vector<float>> read_vec_page(const seg_file& f, const
             std::memcpy(&h, bytes.data() + i * 2, 2);
             (*values)[i] = from_f16(h);
         }
-    else
+    else if (!bytes.empty())
         std::memcpy(values->data(), bytes.data(), bytes.size());
     const size_t weight = values->size() * 4 + 64;
     return std::static_pointer_cast<const std::vector<float>>(cache_put(key, std::move(values), weight));
@@ -546,8 +546,8 @@ bool hnsw::read(std::string_view in, std::shared_ptr<const seg_file> file, uint6
             std::memcpy(&h, in.data() + at + i * 2, 2);
             m_vecs[i] = from_f16(h);
         }
-    else
-        std::memcpy(m_vecs.data(), in.data() + at, bytes);
+    else if (bytes)
+        std::memcpy(m_vecs.data(), in.data() + at, bytes);   // an empty vector's data() may be null
     at += bytes;
     if (crcs)
     {
