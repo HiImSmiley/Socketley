@@ -166,6 +166,8 @@ private:
     bool m_was_leader{false};
     int64_t m_last_tick_ms{0};
     int64_t m_last_reconcile_ms{0};
+    // The last tick at which this leader had a quorum of voters answering (has_quorum).
+    int64_t m_quorum_seen_ms{0};
     // Proposals waiting for their index to be applied, and those of other nodes' to answer when they are.
     std::map<raft::index_t, std::function<void(bool)>> m_waiting;
     uint64_t m_next_cookie{1};

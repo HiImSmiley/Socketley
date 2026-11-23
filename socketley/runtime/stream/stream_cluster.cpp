@@ -516,6 +516,8 @@ void stream_cluster::tick(int64_t now_ms)
     {
         m_last_tick_ms = m_last_tick_ms ? m_last_tick_ms + tick_ms : now_ms;
         m_group.tick();
+        if (m_group.is_open() && m_group.core().quorum_active())
+            m_quorum_seen_ms = m_last_tick_ms;
     }
     for (const auto& n : m_nodes.nodes)
         if (n.number != m_self->number && !m_run.node_removed(n.number))
@@ -711,7 +713,10 @@ bool stream_cluster::is_leader() const
 
 bool stream_cluster::has_quorum() const
 {
-    return m_group.is_open() && m_group.core().quorum_active();
+    // Seen within an election timeout and a half: Raft clears what it has heard at each timeout and hears it again a
+    // heartbeat later, so the moment of one look may fall between the two, at the same phase every time.
+    return m_group.is_open() && m_group.core().current_role() == raft::role::leader && m_quorum_seen_ms > 0 &&
+           m_last_tick_ms - m_quorum_seen_ms <= 1500;
 }
 
 int32_t stream_cluster::controller_broker() const
