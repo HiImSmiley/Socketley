@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Integration test: persistent SMB opens on a share with `persistent = on` outlive the worker. The share is
+# continuously available (the tree says CA), a DH2Q asking for a persistent handle is granted one, and after the
+# client's connection is lost and the runtime stopped and started, the open waits in .fs/handles.<shard> with its
+# share modes -- another client's open for writing is a sharing violation -- until the first client reconnects it
+# (DH2C) and reads what it wrote. On a share without the setting the tree is not CA, the handle is not persistent and
+# nothing is there to reconnect after the restart.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * persistent = on not reaching the tree (no CONTINUOUS_AVAILABILITY) or
+#     reaching a share without it
+#   * DH2Q's persistent flag not granted on a CA share, or granted elsewhere
+#   * the open not written to the durable file on stop, or not read back at
+#     the start (the reconnect OBJECT_NAME_NOT_FOUND)
+#   * the restored open without its share modes (the other writer let in)
+#   * the open's writes lost across the restart
+# suite: isolated
+set -uo pipefail
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_drive.sh"
+exec 2>&1
+
+echo "=== Integration: storage SMB drive, persistent opens across a restart ==="
+PY=$(drive_python)
+[ -n "$PY" ] || { echo "  SKIP: no Python with smbprotocol"; exit 0; }
+daemon_isolate smbpersist
+trap 'daemon_stop' EXIT
+daemon_start "$BIN"
+F="$SOCKETLEY_TMPD/shares"
+cat > "$F" <<'SHARES'
+[ca]
+bucket     = fotos
+prefix     = ca/
+persistent = on
+write      = ann
+
+[plain]
+bucket = fotos
+prefix = plain/
+write  = ann
+SHARES
+drive_start smbpersist --shares "$F"
+s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
+lib() { "$PY" "$HERE/lib_smb_persistent.py" "$PS" "$KA" "$SA" "$@" 2>&1; }
+val() { sed -n "s/^$2 //p" <<<"$1"; }
+restart() {
+    "$BIN" stop smbpersist >/dev/null 2>&1
+    "$BIN" start smbpersist >/dev/null 2>&1
+    local _
+    for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
+    sleep 0.5
+}
+
+o=$(lib ca "$T/ca.json" open)
+check "a share with persistent = on is continuously available" "$(val "$o" ca)" True
+check "DH2Q asking for a persistent handle is granted one" "$(val "$o" granted)" 2
+p=$(lib plain "$T/plain.json" open)
+check "a share without it is not" "$(val "$p" ca)" False
+check "and gives no persistent handle (no lease: no durable one either)" "$(val "$p" granted)" none
+restart
+check "the waiting open is in the durable file of the worker that stopped" \
+    "$(cat "$T"/d/.fs/handles.* 2>/dev/null | grep -c .)" 1
+check "after the restart, another client's open for writing is a sharing violation" \
+    "$(val "$(lib ca "$T/x.json" other)" other)" 0xc0000043
+r=$(lib ca "$T/ca.json" reconnect)
+check "the first client reconnects its open" "$(val "$r" reconnect)" 0x0
+check "and reads what it wrote before the restart" "$(val "$r" read)" "persist me"
+check "closed, the file is the object S3 reads" "$(s3 "$ANN" "$U/fotos/ca/p.txt")" "persist me"
+# The file is written again at the listener's next sweep, within a few seconds.
+kept() { cat "$T"/d/.fs/handles.* 2>/dev/null | grep -c .; }
+for _ in $(seq 1 100); do [ "$(kept)" = 0 ] && break; sleep 0.1; done
+check "closed, it is no longer kept for the next worker" "$(kept)" 0
+check "on the share without persistent = on nothing is there to reconnect" \
+    "$(val "$(lib plain "$T/plain.json" reconnect)" reconnect)" 0xc0000034
+grep -q Traceback <<<"$o$p$r" && { echo "  FAIL [python]: $o $p $r"; FAIL=$((FAIL+1)); }
+
+drive_done

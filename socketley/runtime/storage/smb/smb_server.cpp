@@ -2244,7 +2244,8 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     }
     else if (o.oplock)
         a.oplock = oplock_of_cached(o.cached);
-    a.contexts.emplace_back(v2 ? "DH2C" : "DHnC", std::string());
+    // No context answers the DHnC or DH2C itself (MS-SMB2 2.2.14.2 has none, 3.3.5.9.7 and 3.3.5.9.12 give the lease's
+    // alone): an empty one is no structure a client can read, and smbprotocol fails the reconnect on it.
     auto alive = m_alive;
     if (o.handle)
     {
