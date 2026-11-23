@@ -8,7 +8,7 @@
 
 #include "stream_instance.h"
 #include "stream_run.h"
-#include "../../shared/crypto/constant_time.h"
+#include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
