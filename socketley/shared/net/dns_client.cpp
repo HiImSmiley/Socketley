@@ -285,12 +285,17 @@ dns_client::state dns_client::ask(const std::string& host, int family, std::vect
             ++m_c.unsure;
             return state::unsure;
         }
-        m_jobs.emplace(key, std::move(j));
-        return state::pending;
+        it = m_jobs.emplace(key, std::move(j)).first;
+        // Every question answered from daemon.resolver's cache in place: the answer is here now, and given now rather
+        // than at the caller's next ask (a script's lookup slept 2 ms for each one).
+        if (!std::all_of(it->second.qs.begin(), it->second.qs.end(), [](const question& q) { return q.done; }))
+            return state::pending;
+        settle(it->second);
     }
 
     job& j = it->second;
-    pump(j);
+    if (!j.over)
+        pump(j);
     if (!j.over)
         return state::pending;
     const state st = j.result;
@@ -318,6 +323,89 @@ void dns_client::use_cache_reader(cache_reader r)
     g_cache_reader = r;
 }
 
+bool dns_client::from_resolver_cache(job& j, question& q, const std::string& wire)
+{
+    if (!m_mailbox.len || !g_cache_reader || !random_bytes(&q.id, sizeof q.id))
+        return false;
+    // A page of stack, not a message's 64 KB: an answer larger than this is not found here and is asked of the
+    // mailbox, which gives it whole.
+    uint8_t msg[4096];
+    dns::wr16(msg, q.id);
+    msg[2] = 0;
+    msg[3] = 0;
+    dns::wr16(msg + 4, 1);
+    dns::wr16(msg + 6, 0);
+    dns::wr16(msg + 8, 0);
+    dns::wr16(msg + 10, 0);
+    std::memcpy(msg + dns::header_len, wire.data(), wire.size());
+    size_t qend = dns::header_len + wire.size();
+    dns::wr16(msg + qend, q.type);
+    dns::wr16(msg + qend + 2, dns::rclass::IN);
+    qend += 4;
+    uint8_t rc = 0;
+    bool ad = false;
+    const size_t n = g_cache_reader(wire, q.type, msg, qend, sizeof msg, rc, ad);
+    if (n <= qend)
+        return false;
+    msg[2] = 0x81;
+    msg[3] = static_cast<uint8_t>(0x80 | (ad ? 0x20 : 0) | (rc & 0x0F));
+    take(j, q, msg, n);
+    if (!q.done)
+        return false;
+    ++m_c.from_cache;
+    g_resolver_cache_reads.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+dns_client::state dns_client::known(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl)
+{
+    endpoint lit;
+    if (literal_endpoint(host, 0, lit))
+    {
+        if (family != AF_UNSPEC && lit.addr.ss_family != family)
+            return state::unsure;
+        out.assign(1, lit);
+        if (ttl)
+            *ttl = UINT32_MAX;
+        return state::ready;
+    }
+    refresh();
+    if (from_hosts(host, family, out))
+    {
+        ++m_c.from_hosts;
+        if (ttl)
+            *ttl = UINT32_MAX;
+        return state::ready;
+    }
+    // A name given whole has one candidate; a search list's are ask()'s to try in turn.
+    std::string n = lower_copy(host);
+    if (!m_mailbox.len || !g_cache_reader || n.size() < 2 || n.back() != '.')
+        return state::pending;
+    n.pop_back();
+    std::string wire;
+    if (!dns::host_to_wire(n, wire))
+        return state::pending;
+    job j;
+    j.family = family;
+    j.names.push_back(n);
+    if (family != AF_INET6)
+        j.qs.push_back(question{dns::type::A, 0, -1, false, false, {}, {}, false});
+    if (family != AF_INET)
+        j.qs.push_back(question{dns::type::AAAA, 0, -1, false, false, {}, {}, false});
+    for (question& q : j.qs)
+        if (!from_resolver_cache(j, q, wire))
+            return state::pending;
+    // Every question answered: their addresses, or none (the name's next candidate there is not, so no question).
+    settle(j);
+    if (!j.over || j.result != state::ready)
+        return state::pending;
+    out = std::move(j.addrs);
+    if (ttl)
+        *ttl = j.ttl;
+    ++m_c.answered;
+    return state::ready;
+}
+
 bool dns_client::send(job& j)
 {
     std::string wire;
@@ -334,36 +422,8 @@ bool dns_client::send(job& j)
             continue;
         // daemon.resolver's own cache, read in place: an answer there is the one its mailbox would give, without the
         // datagram there and back.
-        if (m_mailbox.len && g_cache_reader && random_bytes(&q.id, sizeof q.id))
-        {
-            uint8_t msg[dns::max_message];
-            dns::wr16(msg, q.id);
-            msg[2] = 0;
-            msg[3] = 0;
-            dns::wr16(msg + 4, 1);
-            dns::wr16(msg + 6, 0);
-            dns::wr16(msg + 8, 0);
-            dns::wr16(msg + 10, 0);
-            std::memcpy(msg + dns::header_len, wire.data(), wire.size());
-            size_t qend = dns::header_len + wire.size();
-            dns::wr16(msg + qend, q.type);
-            dns::wr16(msg + qend + 2, dns::rclass::IN);
-            qend += 4;
-            uint8_t rc = 0;
-            bool ad = false;
-            if (const size_t n = g_cache_reader(wire, q.type, msg, qend, sizeof msg, rc, ad); n > qend)
-            {
-                msg[2] = 0x81;
-                msg[3] = static_cast<uint8_t>(0x80 | (ad ? 0x20 : 0) | (rc & 0x0F));
-                take(j, q, msg, n);
-                if (q.done)
-                {
-                    ++m_c.from_cache;
-                    g_resolver_cache_reads.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-            }
-        }
+        if (from_resolver_cache(j, q, wire))
+            continue;
         if (q.fd >= 0)
             ::close(q.fd);
         q.fd = ::socket(server.addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -567,8 +627,12 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
             return state::unsure;
         }
         j.sent = now;
-        m_jobs.emplace(key, std::move(j));
-        return state::pending;
+        it = m_jobs.emplace(key, std::move(j)).first;
+        // Answered from daemon.resolver's cache in place: given now, as ask() gives an address.
+        if (!it->second.qs.front().done)
+            return state::pending;
+        it->second.over = true;
+        it->second.result = state::ready;
     }
     job& j = it->second;
     if (!j.over)

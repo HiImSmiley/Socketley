@@ -5,7 +5,8 @@
 # ─── WHAT THIS HOLDS DOWN ───────────────────────────────────────────────────
 #
 #   read      a name the resolver has cached, asked five times by another runtime's script: answered each time with
-#             no question in the resolver's query log, counted as resolver_cache_reads in that runtime's stats
+#             no question in the resolver's query log, counted as resolver_cache_reads in that runtime's stats; 500
+#             lookups of it in one call answered at once, on the script's own thread
 #   miss      a name not cached goes to the mailbox: one line in the query log
 #   mapping   the other runtime's worker maps the cache read-only and shared (r--s), never writable
 #
@@ -53,6 +54,17 @@ dig +tries=1 +time=5 @127.0.0.1 www.example.lab A +short >/dev/null 2>&1
 cat > "$T/asker.lua" <<'LUA'
 function on_message(msg)
     local name = msg:gsub("%s+$", "")
+    -- "many <n> <name>": the name resolved n times over, and how many came back NOERROR.
+    local n, many = name:match("^many (%d+) (%S+)$")
+    if n then
+        local ok = 0
+        for _ = 1, tonumber(n) do
+            local _, c = socketley.dns.resolve(many, "A")
+            if c == "NOERROR" then ok = ok + 1 end
+        end
+        self.broadcast("many " .. ok .. "\n")
+        return
+    end
     local recs, code = socketley.dns.resolve(name, "A")
     self.broadcast(code .. " " .. (recs[1] and recs[1].data or "-") .. "\n")
 end
@@ -77,6 +89,14 @@ sleep 1.5
 expect "with no question in the resolver's log" "$(logged www.example.lab)" "$before"
 n=$("$BIN" stats asker 2>/dev/null | awk -F: '$1=="resolver_cache_reads"{s+=$2} END{print s+0}')
 if [ "$n" -ge 5 ]; then ok "counted as resolver_cache_reads ($n)"; else bad "counted as resolver_cache_reads" "$n"; fi
+
+# A cached name is read in place on the script's own thread: answered at once, not after a sleep of the lane's (500
+# lookups took over a second, 2 ms each, when every one went through it).
+t0=$(date +%s%N)
+got=$(ask "many 500 www.example.lab")
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+expect "five hundred lookups of a cached name in one call: all answered" "$got" "many 500"
+if [ "$ms" -lt 500 ]; then ok "and at once, read in place ($ms ms for 500)"; else bad "and at once, read in place" "$ms ms for 500"; fi
 
 # ── miss ────────────────────────────────────────────────────────────────────
 expect "a name not cached is asked of the mailbox" "$(ask mail.example.lab)" "NOERROR 198.18.0.25"

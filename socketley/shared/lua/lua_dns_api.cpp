@@ -1,6 +1,7 @@
 #ifndef SOCKETLEY_NO_LUA
 #include "lua_dns_api.h"
 
+#include <algorithm>
 #include <charconv>
 #include <map>
 
@@ -97,6 +98,24 @@ int lua_dns_client::resolve_thunk(lua_State* L)
     return c ? c->resolve(L) : 0;
 }
 
+// An address question's answer: its addresses as text, each with the answer's TTL.
+static lua_dns_client::answer addresses_answer(const std::string& name, const std::string& type_text,
+                                               const std::vector<socketley::endpoint>& eps, uint32_t ttl)
+{
+    lua_dns_client::answer a;
+    a.rcode = "NOERROR";
+    for (const auto& e : eps)
+    {
+        char text[INET6_ADDRSTRLEN] = "";
+        if (e.addr.ss_family == AF_INET)
+            ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(e.addr).sin_addr, text, sizeof text);
+        else
+            ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(e.addr).sin6_addr, text, sizeof text);
+        a.records.push_back({name, type_text, text, ttl});
+    }
+    return a;
+}
+
 lua_dns_client::answer lua_dns_client::ask(const std::string& name, uint16_t type, int64_t deadline)
 {
     answer a;
@@ -108,7 +127,13 @@ lua_dns_client::answer lua_dns_client::ask(const std::string& name, uint16_t typ
                 return std::string(t.name);
         return std::string("TYPE") + std::to_string(type);
     }();
-    // The client answers when asked again, so it is asked until it has an answer or the time is up.
+    // The client answers when asked again, so it is asked until it has an answer or the time is up: soon at first,
+    // as the mailbox answers a cached name in microseconds, and no more often than every 2 ms once it takes longer.
+    auto pause = std::chrono::microseconds(50);
+    const auto wait = [&pause] {
+        std::this_thread::sleep_for(pause);
+        pause = std::min<std::chrono::microseconds>(pause * 2, std::chrono::milliseconds(2));
+    };
     while (std::chrono::steady_clock::now() < until)
     {
         if (type == 1 || type == 28)
@@ -118,7 +143,7 @@ lua_dns_client::answer lua_dns_client::ask(const std::string& name, uint16_t typ
             const auto st = dc.ask(name, type == 1 ? AF_INET : AF_INET6, eps, &ttl);
             if (st == socketley::dns_client::state::pending)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                wait();
                 continue;
             }
             // For an address, a name that is not there is "unsure" (an NSS module might know it): the record form
@@ -132,30 +157,20 @@ lua_dns_client::answer lua_dns_client::ask(const std::string& name, uint16_t typ
                 {
                     s2 = dc.ask_records(name, type, rr, nx);
                     if (s2 == socketley::dns_client::state::pending)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        wait();
                 }
                 if (s2 == socketley::dns_client::state::ready)
                     a.rcode = nx ? "NXDOMAIN" : "NOERROR";
                 return a;
             }
-            a.rcode = "NOERROR";
-            for (const auto& e : eps)
-            {
-                char text[INET6_ADDRSTRLEN] = "";
-                if (e.addr.ss_family == AF_INET)
-                    ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(e.addr).sin_addr, text, sizeof text);
-                else
-                    ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(e.addr).sin6_addr, text, sizeof text);
-                a.records.push_back({name, type_text, text, ttl});
-            }
-            return a;
+            return addresses_answer(name, type_text, eps, ttl);
         }
         std::vector<socketley::dns_client::record> rr;
         bool nx = false, secure = false;
         const auto st = dc.ask_records(name, type, rr, nx, &secure);
         if (st == socketley::dns_client::state::pending)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            wait();
             continue;
         }
         if (st == socketley::dns_client::state::unsure)
@@ -187,6 +202,16 @@ int lua_dns_client::resolve(lua_State* L)
     if (type == 0)
         return luaL_error(L, "socketley.dns.resolve: type '%s' is not one of A, AAAA, MX, TXT, PTR, TLSA", type_arg);
     const bool with_fn = lua_type(L, 3) == LUA_TFUNCTION;
+    // An address daemon.resolver has cached, read in place on this thread: answered here and now, without the lane's
+    // thread and a resume (a lookup cost 2 ms of sleep and two thread hand-offs for an answer here all along).
+    if (!with_fn && (type == 1 || type == 28))
+    {
+        std::vector<socketley::endpoint> eps;
+        uint32_t ttl = 0;
+        if (socketley::dns_client::here().known(name, type == 1 ? AF_INET : AF_INET6, eps, &ttl) ==
+            socketley::dns_client::state::ready)
+            return push_answer(L, addresses_answer(name, type == 1 ? "A" : "AAAA", eps, ttl));
+    }
 
     event_loop* loop = m_owner.get_event_loop();
     if (loop && !m_lane && !m_ctx.registrations_severed())

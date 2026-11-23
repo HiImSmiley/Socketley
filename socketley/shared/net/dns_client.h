@@ -50,6 +50,10 @@ public:
     // and `out` holds its addresses, the port left 0, once the state is ready; `ttl`, when given, how many seconds
     // the shortest-lived record of the answer may be kept (a name from /etc/hosts or a literal says UINT32_MAX).
     state ask(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl = nullptr);
+    // What is known of `host` without a question: a literal, /etc/hosts, or for a name given whole (with its trailing
+    // dot) daemon.resolver's cache read in place -- ready with `out` as ask() gives it, else pending, and nothing is
+    // sent or kept. A caller that would wait for ask() on another thread answers from this on its own, at once.
+    state known(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl = nullptr);
 
     // A record set, for an absolute name: MX with its preference and exchange, TXT with the strings of a record joined,
     // TLSA with its record data as it came, PTR its target, A and AAAA the address as text (each the answer's TTL).  Ready with none for a name with none of the
@@ -131,6 +135,8 @@ private:
     bool from_hosts(const std::string& host, int family, std::vector<endpoint>& out) const;
     // The current candidate's questions sent to the current server; false when no socket could be made.
     bool send(job& j);
+    // Question `q` of `j` (its name `wire`) answered from daemon.resolver's cache read in place; whether it was.
+    bool from_resolver_cache(job& j, question& q, const std::string& wire);
     // Every answer waiting on the job's sockets taken, and the deadline of the server asked looked at.
     void pump(job& j);
     void take(job& j, question& q, const uint8_t* msg, size_t len);
