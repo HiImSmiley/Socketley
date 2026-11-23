@@ -45,6 +45,8 @@ std::string encode_forward(const forwarded& f)
                                  &f.peer})
         w.bytes(*s);
     w.flag(f.include_metadata);
+    w.flag(f.has_typesense_key);
+    w.bytes(f.typesense_key);
     return w.take();
 }
 
@@ -57,7 +59,8 @@ bool decode_forward(std::string_view in, forwarded& out)
                            &out.origin, &out.peer})
         if (!r.bytes(*s, s == &out.body ? field_cap : name_cap))
             return false;
-    return r.flag(out.include_metadata) && r.left() == 0;
+    return r.flag(out.include_metadata) && r.flag(out.has_typesense_key) && r.bytes(out.typesense_key, name_cap) &&
+           r.left() == 0;
 }
 
 std::string encode_answer(int status, std::string_view extra, std::string_view body)

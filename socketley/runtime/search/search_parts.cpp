@@ -656,11 +656,15 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             r.origin = std::move(f.origin);
             r.forwarded_for = std::move(f.peer);
             r.include_metadata = f.include_metadata;
+            if (f.has_typesense_key)
+                r.typesense_key = f.typesense_key;
             r.parts = path_parts(r.path);
             const int64_t started = now_ns();
-            const bool es = api_of(r, false) == "elasticsearch";
-            const response out = es ? route_es(r) : route(r);
-            count_request(r, es ? "elasticsearch" : "meilisearch", out.status, started);
+            const std::string_view api = api_of(r, f.has_typesense_key);
+            const response out = api == "elasticsearch" ? route_es(r)
+                                 : api == "typesense"   ? route_typesense(r, f.typesense_key)
+                                                        : route(r);
+            count_request(r, api, out.status, started);
             mgr->requests().complete_deferred(ticket, request_status::ok, encode_answer(out.status, out.extra, out.body));
             return;
         }

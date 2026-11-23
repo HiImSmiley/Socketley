@@ -319,6 +319,8 @@ void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server
     f.origin = r.origin;
     f.peer = r.forwarded_for;
     f.include_metadata = r.include_metadata;
+    f.has_typesense_key = r.typesense_key.has_value();
+    f.typesense_key = r.typesense_key.value_or(std::string());
     const auto give = [this, c, origin = r.origin](const response& out) {
         c->waiting = false;
         if (c->dead)
@@ -339,8 +341,9 @@ void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server
     request counted;
     counted.method = r.method;
     counted.parts = r.parts;
+    const std::string api(api_of(r, r.typesense_key.has_value()));
     m_peers->call(0, encode_forward(f),
-                  [this, give, from, counted, started, alive = m_alive](bool ok, std::string_view reply) {
+                  [this, give, from, counted, started, api, alive = m_alive](bool ok, std::string_view reply) {
         if (!*alive)
             return;
         response out;
@@ -357,7 +360,7 @@ void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server
             out.extra = std::move(extra);
             out.body = std::move(body);
         }
-        count_request(counted, "meilisearch", out.status, started);
+        count_request(counted, api, out.status, started);
         if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)
         {
             m_wrong_keys.missed(from);
@@ -1517,6 +1520,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             {
                 typesense_key = true;
                 ts_key.assign(value);
+                r.typesense_key = std::string(value);
             }
             else if (header_name_equals(f, "accept", 6))
                 r.accept.assign(value);

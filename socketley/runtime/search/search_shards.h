@@ -29,6 +29,9 @@ struct forwarded
 {
     std::string method, path, query, body, content_type, authorization, origin, peer;
     bool include_metadata{false};
+    // A Typesense client's X-TYPESENSE-API-KEY, which shard 0 answers it by.
+    bool has_typesense_key{false};
+    std::string typesense_key;
 };
 std::string encode_forward(const forwarded& f);
 bool decode_forward(std::string_view in, forwarded& out);

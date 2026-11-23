@@ -158,6 +158,7 @@ private:
         std::string accept;               // an ES client's media type, answered in kind
         std::string last_event_id;        // a task stream's resumption
         bool local{false};                // from this machine or the entrance, where Basic may go in the clear
+        std::optional<std::string> typesense_key;   // X-TYPESENSE-API-KEY, where the request carried one
     };
     struct response
     {
