@@ -2611,6 +2611,33 @@ static std::string listing_arg_refusal(const char* verb, std::string_view arg)
     return out + "  " + command_usage::line(verb);
 }
 
+namespace
+{
+// A stream's logs and groups as its shards last reported them, for ls --json and ps --json: topics as any shard has
+// them, the rest summed over the shards; empty for every other runtime.
+std::string stream_json_block(const runtime_instance& instance)
+{
+    if (instance.get_type() != runtime_stream)
+        return {};
+    uint64_t topics = 0, parts = 0, bytes = 0, groups = 0, lag = 0, lag_max = 0, relayed = 0;
+    socketley::stats_text::for_each_field(instance.stat_detail_snapshot(), [&](std::string_view k, std::string_view v) {
+        uint64_t n = 0;
+        std::from_chars(v.data(), v.data() + v.size(), n);
+        if (k == "topics") topics = std::max(topics, n);
+        else if (k == "partitions_leader") parts += n;
+        else if (k == "log_bytes") bytes += n;
+        else if (k == "groups") groups += n;
+        else if (k == "consumer_lag_sum") lag += n;
+        else if (k == "consumer_lag_max") lag_max = std::max(lag_max, n);
+        else if (k == "relayed_bytes") relayed += n;
+    });
+    return ",\"stream\":{\"topics\":" + std::to_string(topics) + ",\"partitions\":" + std::to_string(parts) +
+           ",\"log_bytes\":" + std::to_string(bytes) + ",\"groups\":" + std::to_string(groups) + ",\"consumer_lag\":" +
+           std::to_string(lag) + ",\"consumer_lag_max\":" + std::to_string(lag_max) + ",\"relayed_bytes\":" +
+           std::to_string(relayed) + "}";
+}
+}   // namespace
+
 int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
 {
     std::shared_lock lock(m_manager.mutex);
@@ -2720,27 +2747,7 @@ int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
                 << ",\"owner\":\"" << socketley::json::escape(owner)
                 << "\",\"group\":\"" << socketley::json::escape(group)
                 << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false");
-            // A stream's logs and groups as its shards last reported them: topics as any shard has them, the rest
-            // summed over the shards.
-            if (instance->get_type() == runtime_stream)
-            {
-                uint64_t topics = 0, parts = 0, bytes = 0, groups = 0, lag = 0, lag_max = 0, relayed = 0;
-                socketley::stats_text::for_each_field(instance->stat_detail_snapshot(),
-                                                      [&](std::string_view k, std::string_view v) {
-                    uint64_t n = 0;
-                    std::from_chars(v.data(), v.data() + v.size(), n);
-                    if (k == "topics") topics = std::max(topics, n);
-                    else if (k == "partitions_leader") parts += n;
-                    else if (k == "log_bytes") bytes += n;
-                    else if (k == "groups") groups += n;
-                    else if (k == "consumer_lag_sum") lag += n;
-                    else if (k == "consumer_lag_max") lag_max = std::max(lag_max, n);
-                    else if (k == "relayed_bytes") relayed += n;
-                });
-                out << ",\"stream\":{\"topics\":" << topics << ",\"partitions\":" << parts << ",\"log_bytes\":" << bytes
-                    << ",\"groups\":" << groups << ",\"consumer_lag\":" << lag << ",\"consumer_lag_max\":" << lag_max
-                    << ",\"relayed_bytes\":" << relayed << "}";
-            }
+            out << stream_json_block(*instance);
             out << "}";
         }
         out << "]\n";
@@ -2962,7 +2969,7 @@ int daemon_handler::cmd_ps(ipc_connection* conn, const parsed_args& pa)
                 << ",\"owner\":\"" << socketley::json::escape(owner)
                 << "\",\"group\":\"" << socketley::json::escape(group)
                 << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false")
-                << "}";
+                << stream_json_block(*instance) << "}";
         }
         out << "]\n";
         conn->write_buf = out.str();
