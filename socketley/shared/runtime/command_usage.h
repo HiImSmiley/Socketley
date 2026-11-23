@@ -80,11 +80,16 @@ inline constexpr std::string_view for_verb(std::string_view verb)
         return "metrics <metrics> query '<promql>' [--at <time>] | query_range '<promql>' [--start <time>] "
                "[--end <time>] [--step <duration>] | series '<selector>' | targets | rules | alerts [--recent] | logs ['<logql>'] [--since <duration>] [--limit <n>] | stats  [--json]";
     if (verb == "stream")
-        return "stream <stream> topics | topic create <topic> [--partitions <n>] [--keep <duration>|forever] [--compact] "
-               "[--config <key>=<value>]... | topic show|delete <topic> | produce <topic> [--key <key>] [--partition <n>] "
-               "[--header <key>=<value>]... <value> | consume <topic> [--partition <n>] "
-               "[--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json] | groups | "
-               "group show <group> | lag [group]";
+        return "stream <stream> topics | topic create <topic> [--partitions <n>] [--replicas <n>] [--keep <duration>|forever] "
+               "[--compact] [--config <key>=<value>]... | topic alter <topic> [--partitions <n>] [--config <key>=[<value>]]... | "
+               "topic show|delete <topic> | produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... "
+               "[--format raw|json] [<value>] | consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<time>] "
+               "[--to <offset>|<time>|latest] [--group <group>] [--count <n>] [--follow] [--format raw|json] "
+               "[--print key,headers,offset,time] | tail <topic> | groups | group show|delete <group> | group reset <group> "
+               "--topic <topic> --to earliest|latest|<offset>|<time> | --shift <n> | --by <duration> [--execute] | lag [group] | "
+               "acl list|add|remove | user add|del|list | records delete <topic>/<partition> --before <offset> | partitions | "
+               "nodes | move | elect | routes | route retry <n> | dlq <topic> list|replay | replay | export | import | verify "
+               "[topic] | tier status|restore | mirror list|add|promote | checkpoint [--hold <seconds>] | check | passwd";
     if (verb == "stream-check") return "stream-check <stream>";
     if (verb == "mesh")
         return "mesh <mesh> nodes | approve <node> | expire <node> | forget <node> | rename <node> <name> | key create "
