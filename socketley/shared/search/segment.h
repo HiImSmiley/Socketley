@@ -302,6 +302,9 @@ struct segment
     {
         std::mutex mu;
         std::unordered_map<std::string, std::unique_ptr<prefix_summary>> made;
+        // What a search makes of a start and keeps with the segment (the ranks of its documents by field and place,
+        // search.cpp), by a key of its own.
+        std::unordered_map<std::string, std::shared_ptr<const void>> derived;
         size_t bytes{0};
     };
     std::shared_ptr<prefix_cache> prefixes{std::make_shared<prefix_cache>()};

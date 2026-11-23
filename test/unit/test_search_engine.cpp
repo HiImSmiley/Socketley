@@ -1434,3 +1434,41 @@ TEST_CASE("a replaced document ranks by the positions of its new version, not th
     add(*ix, {R"({"id":"a","t":"alpha two three beta"})"});
     CHECK(top2() == v{"b", "a"});
 }
+
+TEST_CASE("one short start, the whole query, ranks by the groups its segments keep as by every document's rank")
+{
+    // 150 words under "co" in title and body at many places, over two segments, one deleted and one replaced: the
+    // query "co" ranks by the kept groups (attribute, then place), and the same query with details by each
+    // document's own rank. Both orders, every document, are the same.
+    auto s = std::make_shared<index_settings>();
+    s->searchable = {"title", "body"};
+    auto ix = memory_index(s);
+    std::mt19937 rng(11);
+    const auto text = [&](int n) {
+        std::string t;
+        for (int k = 0; k < n; ++k)
+            t += (rng() % 3 == 0 ? "co" + std::to_string(rng() % 150) : "word" + std::to_string(rng() % 40)) + " ";
+        return t;
+    };
+    for (int batch = 0; batch < 2; ++batch)
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < 400; ++i)
+            docs.push_back(R"({"id":")" + std::to_string(batch * 300 + i) + R"(","title":")" + text(1 + rng() % 4) +
+                           R"(","body":")" + text(rng() % 30) + R"("})");
+        add(*ix, docs);
+    }
+    remove(*ix, "5");
+    add(*ix, {R"({"id":"7","title":"co","body":"co1"})"});
+    for (int round = 0; round < 2; ++round)
+        for (const std::string query : {"co", "c"})
+        {
+            search_request fast = q(query);
+            fast.limit = 1000;
+            search_request each = fast;
+            each.show_details = true;
+            const auto a = ids(*ix->current(), fast);
+            CHECK(a.size() > 500);
+            CHECK(a == ids(*ix->current(), each));
+        }
+}
