@@ -180,6 +180,11 @@ struct amqp_front::pending_rec
 
 aconn::~aconn() = default;
 
+int64_t amqp_front::deliver_end(const partition& p)
+{
+    return p.hw >= 0 ? stream_run::readable_end(p) : p.log->end();
+}
+
 // ─── names ──────────────────────────────────────────────────────────────────
 
 std::string amqp_front::escape(std::string_view s, bool dots)
@@ -1257,7 +1262,7 @@ void amqp_front::queue_declare(const std::shared_ptr<aconn>& c, achannel& ch, a:
             if (q.stream)
                 ready = p->log->end() - p->log->start();
             else if (share::partition_state* st = state(q, *p))
-                ready = share::ready(*st, stream_run::readable_end(*p));
+                ready = share::ready(*st, deliver_end(*p));
         }
         size_t consumers = 0;
         for (const auto& w : q.consumers)
@@ -2034,6 +2039,7 @@ void amqp_front::flush_pending()
         });
         if (q.max_length >= 0 || q.max_bytes >= 0)
             drop_head(q, *p);
+        pump(q);
     }
     flush_touched();
 }
@@ -2108,7 +2114,7 @@ int64_t amqp_front::ready_count(const std::string& key)
     if (!p || !p->log)
         return -1;
     share::partition_state* st = state(*it->second, *p);
-    return st ? share::ready(*st, stream_run::readable_end(*p)) : -1;
+    return st ? share::ready(*st, deliver_end(*p)) : -1;
 }
 
 std::vector<share::batch_span> amqp_front::spans(queue& q, partition& p, int64_t from, int64_t end, size_t max)
@@ -2118,8 +2124,8 @@ std::vector<share::batch_span> amqp_front::spans(queue& q, partition& p, int64_t
     for (auto it = q.cache.lower_bound(from); it != q.cache.end() && it->first == from && from < end && out.size() < max;
          ++it, ++from)
         out.push_back({from, from, false});
-    if (out.empty() && from < end)
-        out = m_run.share_batches(p, from, end, 64u << 10);
+    if (out.empty() && from < std::min(end, stream_run::readable_end(p)))
+        out = m_run.share_batches(p, from, std::min(end, stream_run::readable_end(p)), 64u << 10);
     return out;
 }
 
@@ -2548,6 +2554,8 @@ void amqp_front::get(const std::shared_ptr<aconn>& c, achannel& ch, a::reader& r
         return close_channel(c, ch, a::code::syntax_error, "SYNTAX_ERROR - basic.get", id);
     if (qname.empty())
         qname = ch.last_queue;
+    // What this connection published before the get is in the queue for it, as on one channel of RabbitMQ.
+    flush_pending();
     auto it = m_queues.find(queue_key(c->vhost, qname));
     if (it == m_queues.end())
         return close_channel(c, ch, a::code::not_found, "NOT_FOUND - no queue '" + qname + "' in vhost '" + c->vhost + "'", id);
@@ -2570,7 +2578,7 @@ void amqp_front::get(const std::shared_ptr<aconn>& c, achannel& ch, a::reader& r
         return empty();
     const std::string member = "amqp-" + std::to_string(c->id) + "-" + std::to_string(ch.id);
     const int64_t now = socketley::wall::now_ms();
-    const int64_t end = stream_run::readable_end(*p);
+    const int64_t end = deliver_end(*p);
     const share::limits& l = m_limits[q.topic];
     while (share::ready(*st, end) > 0)
     {
@@ -2732,7 +2740,7 @@ void amqp_front::pump(queue& q)
             break;   // a single active consumer: the first alone
     }
     const int64_t now = socketley::wall::now_ms();
-    const int64_t end = stream_run::readable_end(*p);
+    const int64_t end = deliver_end(*p);
     const share::limits& l = m_limits[q.topic];
     std::vector<std::pair<int64_t, int8_t>> settle_now;
     std::string auto_member;
@@ -2865,7 +2873,7 @@ std::vector<amqp_front::taken> amqp_front::take(const std::string& key, const st
     if (!st)
         return out;
     const int64_t now = socketley::wall::now_ms();
-    const int64_t end = stream_run::readable_end(*p);
+    const int64_t end = deliver_end(*p);
     const share::limits& l = m_limits[q.topic];
     while (out.size() < n && share::ready(*st, end) > 0)
     {

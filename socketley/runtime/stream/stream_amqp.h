@@ -269,6 +269,9 @@ private:
     void drop_head(queue& q, partition& p);
     void expire_head(queue& q, partition& p, int64_t now_ms);
     void trim(queue& q, partition& p);
+    // Where a queue's consumers read to: on one node the log's end, as RabbitMQ delivers before its fsync and confirms
+    // after it; with replicas the replicated watermark. What lies past the durable end is read from the cache alone.
+    static int64_t deliver_end(const partition& p);
     share::partition_state* state(queue& q, partition& p);
     void save_state(queue& q);
     std::vector<share::batch_span> spans(queue& q, partition& p, int64_t from, int64_t end, size_t max);
