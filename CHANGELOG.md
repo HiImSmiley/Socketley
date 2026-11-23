@@ -53,6 +53,14 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   its users and their password hashes, which `socketley.storage` keeps from
   scripts. Now a runtime known to be of another type is refused by name, and the
   request goes as a client's bytes passed on, which only a cache serves.
+- **A resolver's NSEC3 hashing is bounded a question** (CVE-2023-50868): a signed
+  zone could make it hash a name once for every NSEC3 record of a referral, at up
+  to 65,535 iterations each, or every ancestor of a long name at 50, also for
+  answers its aggressive cache made. A question now gets 1,500 rounds of SHA-1
+  beside its 16 signatures; past them the answer is SERVFAIL with EDE 0, and a
+  record of more than 50 iterations makes its zone insecure without being hashed.
+- **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
+  DoT connection is: an HTTP/2 session that asked nothing was held for ever.
 - **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
   requests and byte-range locks had no limit. Now a session holds 16,384 opens and
   1,024 trees, a connection 64 sessions and 1,024 waiting requests, a LOCK 64 ranges
