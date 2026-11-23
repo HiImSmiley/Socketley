@@ -84,33 +84,57 @@ PY
 
 "$BIN" events topics 2>&1 | grep -q '^missing ' && bad "a rule to a topic the stream lacks does not make it" "it was made" || ok
 
-# A runtime made and started is a record of socketley.events keyed by its topic under socketley/.
+# A runtime's state is a record of socketley.runtimes, compacted and keyed by its name; its removal a tombstone.
 "$BIN" create server watched -p "$PV" -s >/dev/null 2>&1
-tally < <(timeout 60 python3 - "$PS" "$HERE" 2>&1 <<'PY'
+runtimes() {
+    timeout 60 python3 - "$PS" "$HERE" "$1" 2>&1 <<'PY'
 import sys, time, json
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
+phase = sys.argv[3]
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
 c = k.Conn(port)
-seen = {}
-deadline = time.time() + 20
-while time.time() < deadline and b"runtimes/watched/state" not in seen:
-    brokers, topics = k.metadata(c, ["socketley.events"], 1)
-    e, parts = topics.get("socketley.events", (3, []))
+def records():
+    out = []
+    brokers, topics = k.metadata(c, ["socketley.runtimes"], 1)
+    e, parts = topics.get("socketley.runtimes", (3, []))
     for p, _, _ in parts:
-        err, part = k.fetch(c, "socketley.events", p, 0)
+        err, part = k.fetch(c, "socketley.runtimes", p, 0)
         if part[1] == 0:
             for b in k.read_batches(part[4]):
-                for r in b[2]:
-                    seen[r[1]] = r[2]
-    time.sleep(0.3)
-check("the daemon's events are records of socketley.events, made on first use", b"runtimes/watched/state" in seen,
-      sorted(seen)[:8])
-state = json.loads(seen.get(b"runtimes/watched/state") or b"{}")
-check("keyed by what they are about, the value the event's JSON", state.get("name") == "watched", state)
+                out += [(r[1], r[2]) for r in b[2]]
+    return out
+def wait(cond):
+    deadline = time.time() + 20
+    while True:
+        rs = records()
+        if cond(rs) or time.time() > deadline:
+            return rs
+        time.sleep(0.3)
+if phase == "made":
+    rs = wait(lambda rs: any(key == b"watched" and v for key, v in rs))
+    mine = [v for key, v in rs if key == b"watched" and v]
+    check("a runtime's state is a record of socketley.runtimes, made on first use, keyed by its name", mine, rs[:8])
+    state = json.loads(mine[-1]) if mine else {}
+    check("the value is the state's JSON", state.get("name") == "watched" and state.get("state"), state)
+    brokers, topics = k.metadata(c, ["socketley.events"], 1)
+    seen = []
+    for p, _, _ in topics.get("socketley.events", (3, []))[1]:
+        err, part = k.fetch(c, "socketley.events", p, 0)
+        if part[1] == 0:
+            seen += [r[1] for b in k.read_batches(part[4]) for r in b[2]]
+    check("and is no longer written to socketley.events", b"runtimes/watched/state" not in seen, seen[:8])
+else:
+    rs = wait(lambda rs: rs and rs[-1] == (b"watched", None))
+    check("a removed runtime's last record is a tombstone of its name", rs and rs[-1] == (b"watched", None), rs[-3:])
 PY
-)
+}
+tally < <(runtimes made)
+out=$("$BIN" events topic show socketley.runtimes 2>&1)
+grep -qx '  cleanup.policy=compact' <<<"$out" && ok || bad "socketley.runtimes is made compacted" "$out"
+"$BIN" stop watched >/dev/null 2>&1; "$BIN" remove watched >/dev/null 2>&1
+tally < <(runtimes removed)
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

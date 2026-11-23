@@ -42,7 +42,9 @@ daemon_start "$BIN"
 # What a create without who may connect is told, and what is refused outright.
 out=$("$BIN" create stream closed -p "$P" 2>&1) && bad "a stream that says nobody may connect is refused" "it was made" \
     || { grep -q -- "--anonymous" <<<"$out" && ok || bad "the refusal names --anonymous" "$out"; }
-out=$("$BIN" create stream lua -p "$P" --anonymous --lua /dev/null 2>&1) && bad "--lua is refused" "it was made" || ok
+# A stream runs a script of its own (on_auth, on_topic, on_group); test_stream_lua drives its hooks.
+"$BIN" create stream lua -p "$P" --anonymous --lua /dev/null >/dev/null 2>&1 && ok || bad "--lua is taken" "it was refused"
+"$BIN" remove lua >/dev/null 2>&1
 
 printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
 "$BIN" create stream events -p "$P" --anonymous --keys "$T/keys" --dir "$T/data" --partitions 2 -s >/dev/null 2>&1 \
