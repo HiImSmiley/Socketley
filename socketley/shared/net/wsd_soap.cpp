@@ -124,6 +124,9 @@ bool parse(std::string_view soap, asked& out)
     if (action.empty() || slash == std::string::npos)
         return false;
     out.action = action.substr(slash + 1);
+    // An action URI ending in '/' names none.
+    if (out.action.empty())
+        return false;
     out.message_id = element(soap, "MessageID");
     out.address = element(soap, "Address");
     out.types = element(soap, "Types");
