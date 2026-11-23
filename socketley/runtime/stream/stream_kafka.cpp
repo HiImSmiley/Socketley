@@ -80,6 +80,7 @@ constexpr api_range served[] = {
     {24, 0, 3},   // AddPartitionsToTxn (v4 and after are the brokers' own)
     {25, 0, 4},   // AddOffsetsToTxn
     {26, 0, 4},   // EndTxn
+    {27, 1, 2},   // WriteTxnMarkers (kafka-transactions.sh abort)
     {28, 0, 4},   // TxnOffsetCommit
     {44, 0, 1},   // IncrementalAlterConfigs
     {65, 0, 0},   // DescribeTransactions
@@ -302,6 +303,7 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 24: return add_partitions_to_txn(c, v, corr, r);
         case 25: return add_offsets_to_txn(c, v, corr, r);
         case 26: return end_txn(c, v, corr, r);
+        case 27: return write_txn_markers(c, v, corr, r);
         case 28: return txn_offset_commit(c, v, corr, r);
         case 65: return describe_transactions(c, v, corr, r);
         case 66: return list_transactions(c, v, corr, r);

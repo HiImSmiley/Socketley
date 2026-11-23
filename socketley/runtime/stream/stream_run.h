@@ -909,6 +909,8 @@ private:
     bool txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool list_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // WriteTxnMarkers, which kafka-transactions.sh abort sends a partition's leader for a transaction left open.
+    bool write_txn_markers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool init_transactional(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
                             const socketley::kafka::InitProducerIdRequest& q);
     // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.

@@ -977,6 +977,63 @@ bool stream_run::list_transactions(const std::shared_ptr<kconn>& c, int16_t v, i
     return true;
 }
 
+bool stream_run::write_txn_markers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::WriteTxnMarkersRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    auto resp = std::make_shared<k::WriteTxnMarkersResponse>();
+    auto keep = std::make_shared<std::deque<std::string>>();
+    const bool allowed = administers(*c, acl_op::cluster_action, acl_resource::cluster, "kafka-cluster");
+    auto left = std::make_shared<size_t>(1);
+    std::weak_ptr<kconn> weak = c;
+    const auto settle = [this, alive = m_alive, weak, v, corr, resp, left] {
+        if (!*alive || --*left > 0)
+            return;
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        respond(cc, 27, v, corr, *resp);
+        finish(cc);
+    };
+    resp->markers.reserve(q.markers.size());
+    for (size_t mi = 0; mi < q.markers.size(); ++mi)
+    {
+        const auto& m = q.markers[mi];
+        auto& mr = resp->markers.emplace_back();
+        mr.producer_id = m.producer_id;
+        mr.topics.reserve(m.topics.size());
+        for (size_t ti = 0; ti < m.topics.size(); ++ti)
+        {
+            const auto& t = m.topics[ti];
+            auto& tr = mr.topics.emplace_back();
+            tr.name = keep->emplace_back(t.name);
+            tr.partitions.reserve(t.partition_indexes.size());
+            for (size_t pi = 0; pi < t.partition_indexes.size(); ++pi)
+            {
+                const int32_t p = t.partition_indexes[pi];
+                tr.partitions.push_back({p, err::none});
+                partition* part = local(t.name, p);
+                if (!allowed)
+                    tr.partitions.back().error_code = err::cluster_authorization_failed;
+                else if (!part || !part->leader)
+                    tr.partitions.back().error_code = err::not_leader_or_follower;
+                if (tr.partitions.back().error_code)
+                    continue;
+                ++*left;
+                write_marker(*part, m.producer_id, m.producer_epoch, m.transaction_result, m.coordinator_epoch,
+                             [resp, mi, ti, pi, settle](bool ok) {
+                                 if (!ok)
+                                     resp->markers[mi].topics[ti].partitions[pi].error_code = err::kafka_storage_error;
+                                 settle();
+                             });
+            }
+        }
+    }
+    settle();
+    return false;
+}
+
 // ─── the verbs ──────────────────────────────────────────────────────────────
 
 void stream_run::txn_verb(uint64_t ticket, std::string_view payload)
