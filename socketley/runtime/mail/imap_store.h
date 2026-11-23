@@ -208,6 +208,9 @@ public:
     static bool meta_name_ok(std::string_view entry);
     void remove(const std::string& user, const std::string& folder, std::function<void(bool)> done);
     void rename(const std::string& user, const std::string& from, const std::string& to, std::function<void(bool)> done);
+    // Folder renames made by renaming their objects in the storage at once, and those made by copying each message.
+    uint64_t renames_moved() const { return m_renames_moved; }
+    uint64_t renames_copied() const { return m_renames_copied; }
     void set_subscribed(const std::string& user, const std::string& folder, bool on);
     bool subscribed(const std::string& user, const std::string& folder);
     // The bytes of every message the user's index has, and those of APPENDs and COPYs still being written, and the
@@ -386,6 +389,8 @@ private:
     // Those of each user this shard let go, so what came meanwhile is \Recent once it is back.
     std::unordered_map<std::string, seen_marks, string_hash, string_equal> m_let_go;
     uint64_t m_folds{0};
+    uint64_t m_renames_moved{0};
+    uint64_t m_renames_copied{0};
     uint64_t m_folds_lost{0};
     uint64_t m_journal_writes{0};
     uint64_t m_listings{0};

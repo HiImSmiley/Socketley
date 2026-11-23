@@ -4548,6 +4548,8 @@ std::string mail_run::stats() const
         put(out, "imap_folds_lost", m_imap->folds_lost());
         put(out, "imap_journal_writes", m_imap->journal_writes());
         put(out, "imap_listings", m_imap->listings());
+        put(out, "imap_renames_moved", m_imap->renames_moved());
+        put(out, "imap_renames_copied", m_imap->renames_copied());
         put(out, "imap_search_indexed", m_imap->search().indexed());
         put(out, "imap_search_judged", m_imap->search().judged());
     }

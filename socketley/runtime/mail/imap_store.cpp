@@ -3145,15 +3145,43 @@ void imap_store::rename(const std::string& name, const std::string& from, const 
         done(false);
         return;
     }
+    // Its messages' objects renamed in the storage by one request for the folder and all below it (storage_rpc's
+    // move_prefix), the index then pointing at their new names; where that cannot be (INBOX, whose subfolders stay; a
+    // subfolder whose new name is taken; a storage that refuses), each message is copied and expunged as before.
+    size_t below = 0;
+    if (a != "INBOX")
+        for (const auto& [f, _] : user(name).folders)
+            below += f.starts_with(a + "/") ? 1 : 0;
+    auto moved = std::make_shared<int>(a != "INBOX" && below + 1 == moves.size() ? 0 : -1);
     auto step = std::make_shared<std::function<void(size_t)>>();
     std::weak_ptr<std::function<void(size_t)>> weak = step;
-    *step = [this, name, moves, done, weak](size_t at) {
+    *step = [this, name, moves, done, weak, moved, a, b](size_t at) {
         auto self = weak.lock();
         if (!self)
             return;
         if (at == moves.size())
         {
             done(true);
+            return;
+        }
+        // Asked once, before the first folder is made: 1 the objects are under the new names, -1 they are not.
+        if (*moved == 0)
+        {
+            mailboxes* boxes = m_run.boxes();
+            rpc::request rq;
+            rq.kind = rpc::op::move_prefix;
+            rq.bucket = boxes->bucket();
+            rq.key = name + "/" + a + "/";
+            rq.to = name + "/" + b + "/";
+            boxes->ask(boxes->storage(), rpc::encode(rq), [this, moved, self, at, alive = m_alive](request_status st,
+                                                                                                   std::string_view bytes) {
+                if (!*alive)
+                    return;
+                rpc::reply r;
+                *moved = st == request_status::ok && rpc::decode(bytes, rpc::op::move_prefix, r) && r.ok ? 1 : -1;
+                ++(*moved == 1 ? m_renames_moved : m_renames_copied);
+                (*self)(at);
+            });
             return;
         }
         const auto& [from_name, to_name] = moves[at];
@@ -3193,10 +3221,55 @@ void imap_store::rename(const std::string& name, const std::string& from, const 
                     }
                 }
             });
-        open(name, from_name, [this, name, from_name, to_name, done, self, at](std::shared_ptr<imap_folder> f) {
+        open(name, from_name, [this, name, from_name, to_name, done, self, at, moved](std::shared_ptr<imap_folder> f) {
             if (!f)
             {
                 done(false);
+                return;
+            }
+            if (*moved == 1)
+            {
+                // The objects are under the new folder's name: the messages go to it there, and the folder goes.
+                const std::string old_p = name + "/" + from_name + "/", new_p = name + "/" + to_name + "/";
+                user_state& u = user(name);
+                const auto dest = u.folders.find(to_name);
+                if (dest == u.folders.end())
+                {
+                    done(false);
+                    return;
+                }
+                std::vector<imap_message> batch;
+                for (imap_message m : f->msgs)
+                {
+                    if (m.key.starts_with(old_p))
+                        m.key = new_p + m.key.substr(old_p.size());
+                    batch.push_back(std::move(m));
+                }
+                if (!batch.empty() && add_messages(name, dest->second, batch).size() != batch.size())
+                {
+                    done(false);
+                    return;
+                }
+                mutate(name, [&](user_state& us, std::string& lines) {
+                    // As a D line read back drops a folder: its messages' room, its metadata (copied to the new one).
+                    if (const auto it = us.folders.find(from_name); it != us.folders.end() && it->second == f)
+                    {
+                        for (const auto& m : f->msgs)
+                            if (m.size != UINT64_MAX)
+                                us.used -= std::min(us.used, m.size);
+                        us.last_validity = std::max(us.last_validity, f->uidvalidity);
+                        if (const auto md = us.meta.find(from_name); md != us.meta.end())
+                        {
+                            for (const auto& [e, v] : md->second)
+                                us.meta_bytes -= std::min<uint64_t>(us.meta_bytes, v.size());
+                            us.meta_count -= std::min(us.meta_count, md->second.size());
+                            us.meta.erase(md);
+                        }
+                        us.folders.erase(it);
+                        lines += "D " + from_name + "\n";
+                    }
+                });
+                (*self)(at + 1);
                 return;
             }
             empty_out(name, f, from_name, to_name, 4, [done, self, at](bool ok) {
