@@ -19,12 +19,20 @@ namespace
 {
 
 constexpr uint32_t magic_value = 0x534b4c51u;   // 'SKLQ'
-constexpr uint32_t format_version = 1;
+// 2: buckets of one offset each, collisions chained through the entries, 40-byte heads in 8-byte units. A region of
+// another version is not attached, so a runtime of this build starts from a cold cache (a snapshot is read back still,
+// its format being the entries' and not the region's).
+constexpr uint32_t format_version = 2;
 constexpr uint32_t shard_slots = 64;
-constexpr size_t   slots_per_bucket = 7;
-constexpr size_t   align = 64;
-// One bucket for every this many bytes of arena: seven slots for a kilobyte of entries of 150 bytes and up.
-constexpr size_t   arena_per_bucket = 1024;
+constexpr size_t   unit = 8;
+// One bucket for every this many bytes of arena: three entries of a small answer each when the ring is full, so a
+// chain is short, and an index of a sixty-fourth of the arena, which a cache an eighth full touches all of.
+constexpr size_t   arena_per_bucket = 256;
+// The entries a lookup follows down one chain before it gives up: past the buckets' worth of a full ring, only a
+// chain written over and over again is longer.
+constexpr int      max_hops = 64;
+// An older copy of a key a writer looks for to mark gone, once its new one is first in the chain.
+constexpr int      dedupe_hops = 16;
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free,
               "the cache needs lock-free atomics to cross a process boundary");
@@ -48,55 +56,60 @@ struct alignas(4096) cache::header
     // Ring positions in bytes, which only grow; an entry at `pos` is whole while head <= pos + arena_len.
     alignas(64) std::atomic<uint64_t> head;
     alignas(64) counters c;
-    // The bucket each shard is writing, plus one, so the next process at that index can release a dead one's.
-    alignas(64) std::atomic<uint32_t> held[shard_slots];
 };
 
-struct alignas(64) cache::bucket
+// A bucket: the newest entry of its chain, as its offset in the ring in units plus one; 0 for none, so a region of
+// zeroed pages is one of empty buckets and an index no lookup reached costs nothing.
+struct cache::bucket
 {
-    std::atomic<uint64_t> version;
-    uint64_t reserved;
-    struct slot
-    {
-        std::atomic<uint32_t> tag;
-        std::atomic<uint32_t> until;   // when the entry stops being worth anything, stale time included
-        // The entry's ring position in 64-byte units, its hits and whether a shard claimed its refresh: one word, so
-        // a reader counts a hit by compare-and-swap and never writes into an arena a writer may have reused.
-        std::atomic<uint64_t> word;
-    } slots[slots_per_bucket];
+    std::atomic<uint32_t> first;
 };
 
 namespace
 {
 
-constexpr uint64_t word_of(uint64_t pos) { return pos / align << 16; }
-constexpr uint64_t pos_of(uint64_t word) { return (word >> 16) * align; }
-constexpr unsigned hits_of(uint64_t word) { return (word >> 8) & 0xFF; }
-constexpr uint64_t claimed_bit = 1;
+// The word an entry is valid by, stored last: its position plus one, whether it is gone (a flush, a newer copy) and
+// whether a shard claimed its refresh, and its hits. Readers change it by compare-and-swap alone, which an entry
+// written over meanwhile -- another position -- fails, so a reader never writes into another entry.
+constexpr uint64_t word_of(uint64_t pos) { return (pos + 1) << 10; }
+constexpr uint64_t pos_of(uint64_t word) { return (word >> 10) - 1; }
+constexpr uint64_t dead_bit = 1u << 9;
+constexpr uint64_t claimed_bit = 1u << 8;
+constexpr unsigned hits_of(uint64_t word) { return word & 0xFF; }
 
 struct entry_head
 {
-    std::atomic<uint64_t> stamp;   // its position plus one once written whole
-    uint32_t len;                  // the whole entry, this head included
-    uint32_t generation;
+    std::atomic<uint64_t> word;
+    // The next older entry of its bucket (as a bucket names one), 0 for none.
+    std::atomic<uint32_t> next;
     uint32_t inserted;
-    uint32_t fresh_until;
-    uint32_t stale_until;
-    uint32_t ttl;
-    uint32_t data_len;
-    uint8_t  what;
+    uint32_t ttl;        // fresh for this long after `inserted`
+    uint32_t stale;      // and then served stale for this long (RFC 8767)
+    uint16_t units;      // the whole entry, this head included
+    uint16_t generation; // the region's generation when it was written, its low half
+    uint16_t qtype;
+    uint8_t  an, ns, ar;
+    uint8_t  keylen;
+    uint8_t  ttl_count;
     uint8_t  flags;
     uint8_t  view;
     uint8_t  rcode;
-    uint8_t  ad;
-    uint8_t  status;
-    uint8_t  reserved;
-    uint16_t qtype, qclass;
-    uint16_t keylen;
-    uint16_t an, ns, ar;
-    uint16_t ttl_count;
+    // what (bits 0-1), ad (2), status (3-4), the bytes of padding after the data (5-7)
+    uint8_t  bits;
+    // Its bucket's low byte: a chain that leads into an entry written over for another bucket ends there.
+    uint8_t  bucket_check;
 };
-static_assert(sizeof(entry_head) <= 64);
+static_assert(sizeof(entry_head) == 40);
+
+uint8_t what_of(const entry_head& e) { return e.bits & 3; }
+bool ad_of(const entry_head& e) { return (e.bits >> 2) & 1; }
+uint8_t status_of(const entry_head& e) { return (e.bits >> 3) & 3; }
+size_t data_len_of(const entry_head& e)
+{
+    const size_t whole = size_t(e.units) * unit, fixed = sizeof(entry_head) + e.keylen + 2u * e.ttl_count;
+    const size_t pad = e.bits >> 5;
+    return whole >= fixed + pad ? whole - fixed - pad : 0;
+}
 
 }   // namespace
 
@@ -109,16 +122,16 @@ uint32_t cache::now()
 
 size_t cache::region_size(size_t maxmemory)
 {
-    const size_t arena = round_up(std::max<size_t>(maxmemory, 1u << 20), align);
+    const size_t arena = round_up(std::max<size_t>(maxmemory, 1u << 20), unit);
     size_t buckets = 1;
     while (buckets * arena_per_bucket < arena)
         buckets <<= 1;
-    return sizeof(header) + buckets * sizeof(bucket) + arena;
+    return sizeof(header) + round_up(buckets * sizeof(bucket), alignof(entry_head)) + arena;
 }
 
 bool cache::format(void* base, size_t len)
 {
-    static_assert(sizeof(bucket) == 128);
+    static_assert(sizeof(bucket) == 4);
     // A region is a mapping, page-aligned as the header's type says; anything else is not one.
     if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header) ||
         len < sizeof(header) + sizeof(bucket) + (1u << 20))
@@ -128,7 +141,10 @@ bool cache::format(void* base, size_t len)
     while ((sizeof(header) + (size_t(2) << bits) * (sizeof(bucket) + arena_per_bucket)) <= len)
         ++bits;
     const size_t buckets = size_t(1) << bits;
-    const size_t arena = (len - sizeof(header) - buckets * sizeof(bucket)) / align * align;
+    const size_t index = round_up(buckets * sizeof(bucket), alignof(entry_head));
+    size_t arena = (len - sizeof(header) - index) / unit * unit;
+    // An offset in units fits a bucket's word, its zero kept for none.
+    arena = std::min<size_t>(arena, (size_t(UINT32_MAX) - 1) * unit);
     if (arena < (1u << 16))
         return false;
     auto* h = new (base) header{};
@@ -143,10 +159,8 @@ bool cache::format(void* base, size_t len)
         return false;
     h->sip_k0 = k.k0;
     h->sip_k1 = k.k1;
-    auto* b = reinterpret_cast<bucket*>(static_cast<uint8_t*>(base) + sizeof(header));
-    for (size_t i = 0; i < buckets; ++i)
-        new (&b[i]) bucket{};
-    // Positions start one ring in, so a slot's zero is never a position an entry can have.
+    // The buckets are left as the zeroed pages they are: each empty, none of them touched.
+    // Positions start one ring in, so no entry's word is that of a position below the ring.
     h->head.store(arena, std::memory_order_relaxed);
     h->magic.store(magic_value, std::memory_order_release);
     return true;
@@ -154,22 +168,8 @@ bool cache::format(void* base, size_t len)
 
 bool cache::attach_readonly(const void* base, size_t len)
 {
-    m_h = nullptr;
-    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header))
+    if (!attach(const_cast<void*>(base), len, 0))
         return false;
-    auto* h = static_cast<header*>(const_cast<void*>(base));
-    if (len < sizeof(header) || h->magic.load(std::memory_order_acquire) != magic_value ||
-        h->version != format_version || h->total_len != len || h->bucket_bits > 40)
-        return false;
-    const size_t buckets = size_t(1) << h->bucket_bits;
-    if (sizeof(header) + buckets * sizeof(bucket) + h->arena_len > len || h->arena_len % align)
-        return false;
-    m_h = h;
-    m_buckets = reinterpret_cast<bucket*>(static_cast<uint8_t*>(const_cast<void*>(base)) + sizeof(header));
-    m_arena = static_cast<uint8_t*>(const_cast<void*>(base)) + sizeof(header) + buckets * sizeof(bucket);
-    m_arena_len = h->arena_len;
-    m_mask = buckets - 1;
-    m_shard = 0;
     m_readonly = true;
     return true;
 }
@@ -177,36 +177,31 @@ bool cache::attach_readonly(const void* base, size_t len)
 bool cache::attach(void* base, size_t len, uint32_t shard)
 {
     m_h = nullptr;
-    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header))
+    m_readonly = false;
+    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header) || shard >= shard_slots)
         return false;
     auto* h = static_cast<header*>(base);
     if (len < sizeof(header) || h->magic.load(std::memory_order_acquire) != magic_value ||
-        h->version != format_version || h->total_len != len || h->bucket_bits > 40 || shard >= shard_slots)
+        h->version != format_version || h->total_len != len || h->bucket_bits > 34)
         return false;
     const size_t buckets = size_t(1) << h->bucket_bits;
-    if (sizeof(header) + buckets * sizeof(bucket) + h->arena_len > len || h->arena_len % align)
+    const size_t index = round_up(buckets * sizeof(bucket), alignof(entry_head));
+    if (sizeof(header) + index + h->arena_len > len || h->arena_len % unit || h->arena_len < (1u << 16) ||
+        h->arena_len > (size_t(UINT32_MAX) - 1) * unit)
         return false;
     m_h = h;
     m_buckets = reinterpret_cast<bucket*>(static_cast<uint8_t*>(base) + sizeof(header));
-    m_arena = static_cast<uint8_t*>(base) + sizeof(header) + buckets * sizeof(bucket);
+    m_arena = static_cast<uint8_t*>(base) + sizeof(header) + index;
     m_arena_len = h->arena_len;
     m_mask = buckets - 1;
     m_shard = shard;
-    // A process at this index before us died between taking a bucket and giving it back.
-    if (const uint32_t was = h->held[shard].exchange(0); was != 0 && was - 1 <= m_mask)
-    {
-        auto& v = m_buckets[was - 1].version;
-        const uint64_t now = v.load(std::memory_order_relaxed);
-        if (now & 1)
-            v.store(now + 1, std::memory_order_release);
-    }
     return true;
 }
 
 bool cache::claim_restore()
 {
     uint32_t none = 0;
-    return m_h && m_h->restore_claimed.compare_exchange_strong(none, 1, std::memory_order_acq_rel);
+    return m_h && !m_readonly && m_h->restore_claimed.compare_exchange_strong(none, 1, std::memory_order_acq_rel);
 }
 
 const cache::counters* cache::counted() const
@@ -237,28 +232,6 @@ uint64_t cache::hash(const key& k) const
     return siphash24(sip_key{m_h->sip_k0, m_h->sip_k1}, std::string_view(reinterpret_cast<char*>(buf), n + 7));
 }
 
-bool cache::lock(bucket& b)
-{
-    uint64_t v = b.version.load(std::memory_order_relaxed);
-    if (v & 1)
-        return false;
-    m_h->held[m_shard].store(static_cast<uint32_t>(&b - m_buckets) + 1, std::memory_order_relaxed);
-    if (!b.version.compare_exchange_strong(v, v + 1, std::memory_order_acquire, std::memory_order_relaxed))
-    {
-        m_h->held[m_shard].store(0, std::memory_order_relaxed);
-        return false;
-    }
-    // The slots' stores come after the odd word, on a CPU that reorders stores too.
-    std::atomic_thread_fence(std::memory_order_release);
-    return true;
-}
-
-void cache::unlock(bucket& b)
-{
-    b.version.fetch_add(1, std::memory_order_release);
-    m_h->held[m_shard].store(0, std::memory_order_relaxed);
-}
-
 uint64_t cache::take_space(uint32_t len)
 {
     uint64_t h = m_h->head.load(std::memory_order_relaxed);
@@ -276,44 +249,77 @@ uint64_t cache::take_space(uint32_t len)
     }
 }
 
-size_t cache::read_entry(uint64_t pos, uint8_t* scratch, size_t cap, uint32_t* need) const
+size_t cache::read_entry(uint32_t index, uint8_t* scratch, size_t cap, uint64_t& pos, uint64_t& word,
+                         uint32_t* need) const
 {
-    if (pos % align || pos < m_arena_len)
+    pos = 0;
+    word = 0;
+    if (index == 0)
         return 0;
+    const uint64_t off = uint64_t(index - 1) * unit;
+    if (off + sizeof(entry_head) > m_arena_len)
+        return 0;
+    const auto* e = reinterpret_cast<const entry_head*>(m_arena + off);
+    const uint64_t w = e->word.load(std::memory_order_acquire);
+    if ((w >> 10) == 0)
+        return 0;
+    const uint64_t p = pos_of(w);
     const uint64_t head = m_h->head.load(std::memory_order_acquire);
-    if (pos >= head || head > pos + m_arena_len)
+    if (p < m_arena_len || p % m_arena_len != off || p >= head || head > p + m_arena_len)
         return 0;
-    const auto* e = reinterpret_cast<const entry_head*>(m_arena + pos % m_arena_len);
-    if (e->stamp.load(std::memory_order_acquire) != pos + 1)
-        return 0;
-    const uint32_t len = e->len;
-    if (len < sizeof(entry_head) || pos % m_arena_len + len > m_arena_len)
+    const size_t len = size_t(e->units) * unit;
+    if (len < sizeof(entry_head) || off + len > m_arena_len)
         return 0;
     if (len > cap)
     {
         if (need)
-            *need = len;
+            *need = static_cast<uint32_t>(len);
         return 0;
     }
     std::memcpy(scratch, e, len);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (e->stamp.load(std::memory_order_relaxed) != pos + 1 ||
-        m_h->head.load(std::memory_order_relaxed) > pos + m_arena_len)
+    // Whole if it still is the entry of that position and the head has not come round to it meanwhile; a hit or a
+    // mark another shard made between the two reads changes no byte that was copied but the word's low bits.
+    if ((e->word.load(std::memory_order_relaxed) >> 10) != (w >> 10) ||
+        m_h->head.load(std::memory_order_relaxed) > p + m_arena_len)
         return 0;
+    pos = p;
+    word = w;
     return len;
 }
 
-const uint8_t* cache::copy_entry(uint64_t pos, uint8_t* small, size_t small_cap, size_t& len) const
+const uint8_t* cache::copy_entry(uint32_t index, uint8_t* small, size_t small_cap, size_t& len, uint64_t& pos,
+                                 uint64_t& word) const
 {
     uint32_t need = 0;
-    len = read_entry(pos, small, small_cap, &need);
+    len = read_entry(index, small, small_cap, pos, word, &need);
     if (len || need == 0)
         return small;
     thread_local std::unique_ptr<uint8_t[]> big;
     if (!big)
         big = std::make_unique_for_overwrite<uint8_t[]>(max_entry);
-    len = read_entry(pos, big.get(), max_entry);
+    len = read_entry(index, big.get(), max_entry, pos, word);
     return big.get();
+}
+
+bool cache::matches(const uint8_t* scratch, size_t len, const key& k) const
+{
+    const auto* e = reinterpret_cast<const entry_head*>(scratch);
+    return e->generation == static_cast<uint16_t>(m_h->generation.load(std::memory_order_relaxed)) &&
+           static_cast<uint8_t>(k.what) == what_of(*e) && e->flags == k.flags && e->view == k.view &&
+           e->qtype == k.qtype && e->keylen == k.qname.size() &&
+           sizeof(entry_head) + e->keylen + 2u * e->ttl_count <= len &&
+           std::memcmp(scratch + sizeof(entry_head), k.qname.data(), e->keylen) == 0;
+}
+
+bool cache::mark(uint64_t pos, uint64_t set)
+{
+    auto* e = reinterpret_cast<entry_head*>(m_arena + pos % m_arena_len);
+    uint64_t w = e->word.load(std::memory_order_relaxed);
+    while ((w >> 10) == (word_of(pos) >> 10))
+        if (e->word.compare_exchange_weak(w, w | set, std::memory_order_relaxed))
+            return true;
+    return false;
 }
 
 size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap, uint32_t now_s, hit_info& info,
@@ -322,72 +328,60 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
     info = hit_info{};
     if (!m_h || question_end < header_len || question_end > cap)
         return 0;
-    const uint64_t h = hash(k);
-    bucket& b = m_buckets[h & m_mask];
-    const uint32_t tag = static_cast<uint32_t>(h >> 32) | 1u;
-
-    struct candidate
+    if (k.qclass != rclass::IN)
     {
-        bucket::slot* slot;
-        uint64_t word;
-    } candidates[slots_per_bucket];
-    size_t n = 0;
-    for (int attempt = 0; attempt < 3; ++attempt)
-    {
-        n = 0;
-        const uint64_t v1 = b.version.load(std::memory_order_acquire);
-        if (v1 & 1)
-            continue;
-        for (auto& s : b.slots)
-            if (s.tag.load(std::memory_order_relaxed) == tag && s.until.load(std::memory_order_relaxed) >= now_s)
-                candidates[n++] = {&s, s.word.load(std::memory_order_relaxed)};
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (b.version.load(std::memory_order_relaxed) == v1)
-            break;
-        n = 0;
+        if (!m_readonly)
+            m_h->c.misses.fetch_add(1, std::memory_order_relaxed);
+        return 0;
     }
-
+    const uint64_t h = hash(k);
+    const uint64_t bi = h & m_mask;
+    uint32_t index = m_buckets[bi].first.load(std::memory_order_acquire);
+    uint64_t newer = std::numeric_limits<uint64_t>::max();
     alignas(64) uint8_t small[small_entry];
-    for (size_t c = 0; c < n; ++c)
+    for (int hop = 0; index && hop < max_hops; ++hop)
     {
-        const uint64_t pos = pos_of(candidates[c].word);
         size_t len = 0;
-        const uint8_t* scratch = copy_entry(pos, small, sizeof small, len);
+        uint64_t pos = 0, word = 0;
+        const uint8_t* scratch = copy_entry(index, small, sizeof small, len, pos, word);
+        // Written over, or being written: what the chain held past here went before it, and is gone too.
         if (len == 0)
         {
-            if (!m_readonly)
+            if (!m_readonly && hop == 0)
                 m_h->c.torn.fetch_add(1, std::memory_order_relaxed);
-            continue;
+            break;
         }
+        // A chain only goes back in time, and stays in its bucket; anything else is one written over meanwhile.
         const auto* e = reinterpret_cast<const entry_head*>(scratch);
-        const size_t fixed = sizeof(entry_head);
-        if (e->generation != m_h->generation.load(std::memory_order_relaxed) ||
-            static_cast<uint8_t>(k.what) != e->what || e->flags != k.flags || e->view != k.view ||
-            e->qtype != k.qtype || e->qclass != k.qclass || e->keylen != k.qname.size() ||
-            fixed + e->keylen + 2u * e->ttl_count + e->data_len > len ||
-            std::memcmp(scratch + fixed, k.qname.data(), e->keylen) != 0)
+        if (pos >= newer || e->bucket_check != static_cast<uint8_t>(bi))
+            break;
+        newer = pos;
+        index = e->next.load(std::memory_order_relaxed);
+        if ((word & dead_bit) || !matches(scratch, len, k))
             continue;
-        const bool fresh = now_s < e->fresh_until;
-        if (!fresh && (!allow_stale || now_s >= e->stale_until))
+        const size_t data_len = data_len_of(*e);
+        const uint32_t fresh_until = e->inserted + e->ttl, stale_until = fresh_until + e->stale;
+        const bool fresh = now_s < fresh_until;
+        if (!fresh && (!allow_stale || now_s >= stale_until))
             continue;
-        if (question_end + e->data_len > cap)
+        if (question_end + data_len > cap)
         {
             info.too_large = true;
             info.how = fresh ? found::fresh : found::stale;
             info.rcode = e->rcode;
-            info.ad = e->ad != 0;
-            info.status = e->status;
+            info.ad = ad_of(*e);
+            info.status = status_of(*e);
             return 0;
         }
-        const uint8_t* offs = scratch + fixed + e->keylen;
+        const uint8_t* offs = scratch + sizeof(entry_head) + e->keylen;
         const uint8_t* data = offs + 2u * e->ttl_count;
-        std::memcpy(out + question_end, data, e->data_len);
+        std::memcpy(out + question_end, data, data_len);
         const uint32_t elapsed = now_s > e->inserted ? now_s - e->inserted : 0;
         for (uint16_t i = 0; i < e->ttl_count; ++i)
         {
             uint16_t at = 0;
             std::memcpy(&at, offs + 2 * i, 2);
-            if (size_t(at) + 4 > e->data_len)
+            if (size_t(at) + 4 > data_len)
                 return 0;
             uint8_t* t = out + question_end + at;
             const uint32_t orig = rd32(t);
@@ -399,73 +393,111 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         wr16(out + 10, e->ar);
         info.how = fresh ? found::fresh : found::stale;
         info.rcode = e->rcode;
-        info.ad = e->ad != 0;
-        info.status = e->status;
-        info.ttl_left = fresh ? e->fresh_until - now_s : 0;
+        info.ad = ad_of(*e);
+        info.status = status_of(*e);
+        info.ttl_left = fresh ? fresh_until - now_s : 0;
         info.an = e->an;
         info.ns = e->ns;
         info.ar = e->ar;
 
         // A reader of the region alone writes nothing into it.
         if (m_readonly)
-            return question_end + e->data_len;
+            return question_end + data_len;
         // A hit counted and, in the last tenth of an entry worth refreshing, the refresh claimed for one shard alone;
-        // a slot rewritten meanwhile fails the swap and is left as it is.
-        uint64_t w = candidates[c].word;
-        const unsigned hits = hits_of(w) < 255 ? hits_of(w) + 1 : 255;
-        const bool want_refresh = fresh && e->ttl >= 10 && hits >= 2 && e->fresh_until - now_s <= e->ttl / 10 &&
-                                  !(w & claimed_bit);
-        const uint64_t next = (w & ~uint64_t(0xFF00)) | uint64_t(hits) << 8 | (want_refresh ? claimed_bit : 0);
-        if (candidates[c].slot->word.compare_exchange_strong(w, next, std::memory_order_relaxed))
-            info.prefetch = want_refresh;
+        // an entry written over meanwhile fails the swap and is left as it is.
+        auto* live = reinterpret_cast<entry_head*>(m_arena + pos % m_arena_len);
+        uint64_t w = live->word.load(std::memory_order_relaxed);
+        unsigned hits = hits_of(w);
+        if ((w >> 10) == (word >> 10))
+        {
+            hits = hits < 255 ? hits + 1 : 255;
+            const bool want_refresh = fresh && e->ttl >= 10 && hits >= 2 && fresh_until - now_s <= e->ttl / 10 &&
+                                      !(w & claimed_bit);
+            const uint64_t next = (w & ~uint64_t(0xFF)) | hits | (want_refresh ? claimed_bit : 0);
+            if (live->word.compare_exchange_strong(w, next, std::memory_order_relaxed))
+                info.prefetch = want_refresh;
+        }
         if (fresh && hits >= 2 && m_h->head.load(std::memory_order_relaxed) - pos > m_arena_len / 10 * 9)
-            reinsert(pos);
+            reinsert(index_of(pos), hits);
         (fresh ? m_h->c.hits : m_h->c.stale_hits).fetch_add(1, std::memory_order_relaxed);
-        return question_end + e->data_len;
+        return question_end + data_len;
     }
     if (!m_readonly)
         m_h->c.misses.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
+void cache::link(uint64_t pos, uint64_t bi, const key* k)
+{
+    auto* e = reinterpret_cast<entry_head*>(m_arena + pos % m_arena_len);
+    auto& b = m_buckets[bi].first;
+    uint32_t first = b.load(std::memory_order_acquire);
+    e->next.store(first, std::memory_order_relaxed);
+    e->word.store(word_of(pos), std::memory_order_release);
+    // First in its bucket; until then no reader can reach it, so its next is the writer's to change.
+    while (!b.compare_exchange_weak(first, index_of(pos), std::memory_order_release, std::memory_order_acquire))
+        e->next.store(first, std::memory_order_relaxed);
+    if (!k)
+        return;
+    // The copy it replaces marked gone, so a chain, a flush and a snapshot see one entry for a key.
+    alignas(64) uint8_t small[small_entry];
+    uint64_t newer = pos;
+    uint32_t index = first;
+    for (int hop = 0; index && hop < dedupe_hops; ++hop)
+    {
+        size_t len = 0;
+        uint64_t p = 0, word = 0;
+        const uint8_t* scratch = copy_entry(index, small, sizeof small, len, p, word);
+        const auto* o = reinterpret_cast<const entry_head*>(scratch);
+        if (len == 0 || p >= newer || o->bucket_check != static_cast<uint8_t>(bi))
+            break;
+        newer = p;
+        index = o->next.load(std::memory_order_relaxed);
+        if (!(word & dead_bit) && matches(scratch, len, *k))
+        {
+            mark(p, dead_bit);
+            break;
+        }
+    }
+}
+
 bool cache::insert(const key& k, const entry_in& in, uint32_t now_s)
 {
-    if (!m_h || k.qname.empty() || k.qname.size() > max_name)
+    if (!m_h || m_readonly || k.qname.empty() || k.qname.size() > max_name || k.qclass != rclass::IN ||
+        in.ttl_count > 255 || in.an > 255 || in.ns > 255 || in.ar > 255 || in.status > 3)
         return false;
     const size_t body = sizeof(entry_head) + k.qname.size() + 2u * in.ttl_count + in.sections.size();
-    const size_t len = round_up(body, align);
+    const size_t len = round_up(body, unit);
     if (len > max_entry || len > m_arena_len / 8)
         return false;
     for (uint16_t i = 0; i < in.ttl_count; ++i)
         if (size_t(in.ttl_at[i]) + 4 > in.sections.size())
             return false;
 
+    const uint64_t h = hash(k);
+    const uint64_t bi = h & m_mask;
     const uint64_t pos = take_space(static_cast<uint32_t>(len));
     uint8_t* at = m_arena + pos % m_arena_len;
     auto* e = reinterpret_cast<entry_head*>(at);
-    e->stamp.store(0, std::memory_order_relaxed);
+    e->word.store(0, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
-    e->len = static_cast<uint32_t>(len);
-    e->generation = m_h->generation.load(std::memory_order_relaxed);
     e->inserted = now_s;
     e->ttl = in.ttl;
-    e->fresh_until = now_s + in.ttl;
-    e->stale_until = now_s + in.ttl + in.stale;
-    e->data_len = static_cast<uint32_t>(in.sections.size());
-    e->what = static_cast<uint8_t>(k.what);
+    e->stale = in.stale;
+    e->units = static_cast<uint16_t>(len / unit);
+    e->generation = static_cast<uint16_t>(m_h->generation.load(std::memory_order_relaxed));
+    e->qtype = k.qtype;
+    e->an = static_cast<uint8_t>(in.an);
+    e->ns = static_cast<uint8_t>(in.ns);
+    e->ar = static_cast<uint8_t>(in.ar);
+    e->keylen = static_cast<uint8_t>(k.qname.size());
+    e->ttl_count = static_cast<uint8_t>(in.ttl_count);
     e->flags = k.flags;
     e->view = k.view;
     e->rcode = in.rcode;
-    e->ad = in.ad ? 1 : 0;
-    e->status = in.status;
-    e->reserved = 0;
-    e->qtype = k.qtype;
-    e->qclass = k.qclass;
-    e->keylen = static_cast<uint16_t>(k.qname.size());
-    e->an = in.an;
-    e->ns = in.ns;
-    e->ar = in.ar;
-    e->ttl_count = in.ttl_count;
+    e->bits = static_cast<uint8_t>((static_cast<uint8_t>(k.what) & 3) | (in.ad ? 4 : 0) | ((in.status & 3) << 3) |
+                                   ((len - body) << 5));
+    e->bucket_check = static_cast<uint8_t>(bi);
     uint8_t* p = at + sizeof(entry_head);
     std::memcpy(p, k.qname.data(), k.qname.size());
     p += k.qname.size();
@@ -473,86 +505,40 @@ bool cache::insert(const key& k, const entry_in& in, uint32_t now_s)
         std::memcpy(p, in.ttl_at, 2u * in.ttl_count);
     p += 2u * in.ttl_count;
     std::memcpy(p, in.sections.data(), in.sections.size());
-    e->stamp.store(pos + 1, std::memory_order_release);
-
-    const uint64_t h = hash(k);
-    bucket& b = m_buckets[h & m_mask];
-    if (!lock(b))
-    {
-        m_h->c.insert_skipped.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    const uint32_t tag = static_cast<uint32_t>(h >> 32) | 1u;
-    const uint64_t head = m_h->head.load(std::memory_order_relaxed);
-    bucket::slot* pick = nullptr;
-    for (auto& s : b.slots)
-        if (s.tag.load(std::memory_order_relaxed) == tag)
-        {
-            // The same tag is the same key but once in four billion: the newer answer replaces the older.
-            pick = &s;
-            break;
-        }
-    // A slot that holds nothing living, else the one hit least and, among those, written longest ago.
-    if (!pick)
-        for (auto& s : b.slots)
-        {
-            const uint64_t w = s.word.load(std::memory_order_relaxed);
-            if (s.tag.load(std::memory_order_relaxed) == 0 || s.until.load(std::memory_order_relaxed) < now_s ||
-                head > pos_of(w) + m_arena_len)
-            {
-                pick = &s;
-                break;
-            }
-            const uint64_t pw = pick ? pick->word.load(std::memory_order_relaxed) : 0;
-            if (!pick || hits_of(w) < hits_of(pw) || (hits_of(w) == hits_of(pw) && pos_of(w) < pos_of(pw)))
-                pick = &s;
-        }
-    pick->tag.store(tag, std::memory_order_relaxed);
-    pick->until.store(e->stale_until, std::memory_order_relaxed);
-    pick->word.store(word_of(pos), std::memory_order_relaxed);
-    unlock(b);
+    link(pos, bi, &k);
     m_h->c.inserts.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-bool cache::reinsert(uint64_t pos)
+bool cache::reinsert(uint32_t index, unsigned hits)
 {
     alignas(64) uint8_t scratch[max_entry];
-    const size_t len = read_entry(pos, scratch, sizeof scratch);
-    if (len == 0)
+    uint64_t pos = 0, word = 0;
+    const size_t len = read_entry(index, scratch, sizeof scratch, pos, word);
+    if (len == 0 || (word & dead_bit))
         return false;
     const auto* e = reinterpret_cast<const entry_head*>(scratch);
-    if (sizeof(entry_head) + e->keylen + 2u * e->ttl_count + e->data_len > len)
+    if (sizeof(entry_head) + e->keylen + 2u * e->ttl_count > len)
         return false;
-    const uint8_t* name = scratch + sizeof(entry_head);
-    key k{std::string_view(reinterpret_cast<const char*>(name), e->keylen), e->qtype, e->qclass, e->flags, e->view,
-          static_cast<kind>(e->what)};
-    const uint64_t h = hash(k);
-    bucket& b = m_buckets[h & m_mask];
-    if (!lock(b))
+    // Its bucket found again from its key (the entry keeps only the bucket's low byte).
+    const key k{std::string_view(reinterpret_cast<const char*>(scratch + sizeof(entry_head)), e->keylen), e->qtype,
+                rclass::IN, e->flags, e->view, static_cast<kind>(what_of(*e))};
+    const uint64_t b = hash(k) & m_mask;
+    if (static_cast<uint8_t>(b) != e->bucket_check)
         return false;
-    const uint32_t tag = static_cast<uint32_t>(h >> 32) | 1u;
-    bucket::slot* slot = nullptr;
-    for (auto& s : b.slots)
-        if (s.tag.load(std::memory_order_relaxed) == tag && pos_of(s.word.load(std::memory_order_relaxed)) == pos)
-            slot = &s;
-    if (!slot)
-    {
-        unlock(b);
+    // Only the shard that marks the old copy gone writes the new one: two that both found it hot write it once.
+    if (!mark(pos, dead_bit))
         return false;
-    }
     const uint64_t to = take_space(static_cast<uint32_t>(len));
     uint8_t* at = m_arena + to % m_arena_len;
     auto* fresh = reinterpret_cast<entry_head*>(at);
-    fresh->stamp.store(0, std::memory_order_relaxed);
+    fresh->word.store(0, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     std::memcpy(at + sizeof(std::atomic<uint64_t>), scratch + sizeof(std::atomic<uint64_t>),
                 len - sizeof(std::atomic<uint64_t>));
-    fresh->stamp.store(to + 1, std::memory_order_release);
+    link(to, b, nullptr);
     // Half its hits go with it, so an entry hit once long ago does not stay for ever.
-    const uint64_t was = slot->word.load(std::memory_order_relaxed);
-    slot->word.store(word_of(to) | uint64_t(hits_of(was) / 2) << 8, std::memory_order_relaxed);
-    unlock(b);
+    mark(to, hits / 2);
     m_h->c.reinserted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -601,23 +587,32 @@ std::string cache::snapshot(uint32_t now_s, int64_t wall_s) const
     const size_t count_at = out.size();
     put(out, uint32_t{0});
     uint32_t count = 0;
-    const uint32_t generation = m_h->generation.load(std::memory_order_relaxed);
-    alignas(64) uint8_t scratch[max_entry];
+    const auto generation = static_cast<uint16_t>(m_h->generation.load(std::memory_order_relaxed));
+    std::vector<uint8_t> scratch(max_entry);
+    // A chain's records written oldest first, so the restore that inserts them in turn leaves the newest first again.
+    std::vector<std::string> chain;
     for (uint64_t i = 0; i <= m_mask; ++i)
-        for (const auto& s : m_buckets[i].slots)
+    {
+        chain.clear();
+        uint64_t newer = std::numeric_limits<uint64_t>::max();
+        uint32_t index = m_buckets[i].first.load(std::memory_order_acquire);
+        for (int hop = 0; index && hop < max_hops; ++hop)
         {
-            if (s.tag.load(std::memory_order_relaxed) == 0 || s.until.load(std::memory_order_relaxed) <= now_s)
+            uint64_t pos = 0, word = 0;
+            const size_t len = read_entry(index, scratch.data(), scratch.size(), pos, word);
+            const auto* e = reinterpret_cast<const entry_head*>(scratch.data());
+            if (len == 0 || pos >= newer || e->bucket_check != static_cast<uint8_t>(i))
+                break;
+            newer = pos;
+            index = e->next.load(std::memory_order_relaxed);
+            const size_t data_len = data_len_of(*e);
+            const uint32_t fresh_until = e->inserted + e->ttl, stale_until = fresh_until + e->stale;
+            if ((word & dead_bit) || e->generation != generation ||
+                sizeof(entry_head) + e->keylen + 2u * e->ttl_count + data_len > len || stale_until <= now_s)
                 continue;
-            const size_t len = read_entry(pos_of(s.word.load(std::memory_order_relaxed)), scratch, sizeof scratch);
-            if (len == 0)
-                continue;
-            const auto* e = reinterpret_cast<const entry_head*>(scratch);
-            if (e->generation != generation || sizeof(entry_head) + e->keylen + 2u * e->ttl_count + e->data_len > len ||
-                e->stale_until <= now_s)
-                continue;
-            const uint8_t* name = scratch + sizeof(entry_head);
+            const uint8_t* name = scratch.data() + sizeof(entry_head);
             const uint8_t* offs = name + e->keylen;
-            std::string data(reinterpret_cast<const char*>(offs + 2u * e->ttl_count), e->data_len);
+            std::string data(reinterpret_cast<const char*>(offs + 2u * e->ttl_count), data_len);
             // Every TTL as a client would be told it now.
             const uint32_t elapsed = now_s > e->inserted ? now_s - e->inserted : 0;
             bool whole = true;
@@ -637,28 +632,35 @@ std::string cache::snapshot(uint32_t now_s, int64_t wall_s) const
             if (!whole)
                 continue;
             snap_fields f{};
-            f.fresh_left = e->fresh_until > now_s ? e->fresh_until - now_s : 0;
-            f.stale_left = e->stale_until - std::max(now_s, e->fresh_until);
-            f.what = e->what;
+            f.fresh_left = fresh_until > now_s ? fresh_until - now_s : 0;
+            f.stale_left = stale_until - std::max(now_s, fresh_until);
+            f.what = what_of(*e);
             f.flags = e->flags;
             f.view = e->view;
             f.rcode = e->rcode;
-            f.ad = e->ad;
-            f.status = e->status;
+            f.ad = ad_of(*e) ? 1 : 0;
+            f.status = status_of(*e);
             f.qtype = e->qtype;
-            f.qclass = e->qclass;
+            f.qclass = rclass::IN;
             f.keylen = e->keylen;
             f.an = e->an;
             f.ns = e->ns;
             f.ar = e->ar;
             f.ttl_count = e->ttl_count;
-            f.data_len = e->data_len;
-            put(out, f);
-            out.append(reinterpret_cast<const char*>(name), e->keylen);
-            out.append(reinterpret_cast<const char*>(offs), 2u * e->ttl_count);
-            out += data;
+            f.data_len = static_cast<uint32_t>(data_len);
+            std::string rec;
+            put(rec, f);
+            rec.append(reinterpret_cast<const char*>(name), e->keylen);
+            rec.append(reinterpret_cast<const char*>(offs), 2u * e->ttl_count);
+            rec += data;
+            chain.push_back(std::move(rec));
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            out += *it;
             ++count;
         }
+    }
     std::memcpy(out.data() + count_at, &count, sizeof count);
     put(out, crc::crc32c(static_cast<const void*>(out.data()), out.size()));
     return out;
@@ -666,7 +668,7 @@ std::string cache::snapshot(uint32_t now_s, int64_t wall_s) const
 
 long cache::restore(std::string_view data, uint32_t now_s, int64_t wall_s)
 {
-    if (!m_h || data.size() < sizeof snap_magic + 4 + 8 + 4 + 4 ||
+    if (!m_h || m_readonly || data.size() < sizeof snap_magic + 4 + 8 + 4 + 4 ||
         std::memcmp(data.data(), snap_magic, sizeof snap_magic) != 0)
         return -1;
     uint32_t sum = 0;
@@ -735,7 +737,7 @@ long cache::restore(std::string_view data, uint32_t now_s, int64_t wall_s)
 
 void cache::flush_all()
 {
-    if (!m_h)
+    if (!m_h || m_readonly)
         return;
     m_h->generation.fetch_add(1, std::memory_order_acq_rel);
     m_h->c.flushed.fetch_add(1, std::memory_order_relaxed);
@@ -743,28 +745,26 @@ void cache::flush_all()
 
 void cache::flush_name(std::string_view qname)
 {
-    if (!m_h)
+    if (!m_h || m_readonly)
         return;
-    alignas(64) uint8_t scratch[max_entry];
+    std::vector<uint8_t> scratch(max_entry);
     for (uint64_t i = 0; i <= m_mask; ++i)
     {
-        bucket& b = m_buckets[i];
-        if (!lock(b))
-            continue;
-        for (auto& s : b.slots)
+        uint64_t newer = std::numeric_limits<uint64_t>::max();
+        uint32_t index = m_buckets[i].first.load(std::memory_order_acquire);
+        for (int hop = 0; index && hop < max_hops; ++hop)
         {
-            if (s.tag.load(std::memory_order_relaxed) == 0)
-                continue;
-            const size_t len = read_entry(pos_of(s.word.load(std::memory_order_relaxed)), scratch, sizeof scratch);
-            const auto* e = reinterpret_cast<const entry_head*>(scratch);
-            if (len == 0 || (e->keylen == qname.size() && sizeof(entry_head) + e->keylen <= len &&
-                             std::memcmp(scratch + sizeof(entry_head), qname.data(), qname.size()) == 0))
-            {
-                s.tag.store(0, std::memory_order_relaxed);
-                s.until.store(0, std::memory_order_relaxed);
-            }
+            uint64_t pos = 0, word = 0;
+            const size_t len = read_entry(index, scratch.data(), scratch.size(), pos, word);
+            const auto* e = reinterpret_cast<const entry_head*>(scratch.data());
+            if (len == 0 || pos >= newer || e->bucket_check != static_cast<uint8_t>(i))
+                break;
+            newer = pos;
+            index = e->next.load(std::memory_order_relaxed);
+            if (e->keylen == qname.size() && sizeof(entry_head) + e->keylen <= len &&
+                std::memcmp(scratch.data() + sizeof(entry_head), qname.data(), qname.size()) == 0)
+                mark(pos, dead_bit);
         }
-        unlock(b);
     }
     m_h->c.flushed.fetch_add(1, std::memory_order_relaxed);
 }

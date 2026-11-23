@@ -432,6 +432,44 @@ TEST_CASE("cache: an entry larger than a lookup copies on its stack comes back w
     CHECK(out2.b[m - 1] == 3);
 }
 
+TEST_CASE("cache: names that share a bucket are each found down its chain, and a key's newest copy answers")
+{
+    // A 1 MiB region has a bucket for every 256 bytes of arena: 3,000 names in its four thousand buckets put many in
+    // a bucket with others, most of them behind a newer one.
+    region r(1 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    std::vector<std::string> names;
+    for (int i = 0; i < 3000; ++i)
+        names.push_back(wire_of(("c" + std::to_string(i) + ".example.").c_str()));
+    one_answer a(300, 4);
+    for (const auto& n : names)
+        REQUIRE(c.insert(cache::key{n, type::A}, a.in, 1));
+    cache::hit_info info;
+    int found = 0;
+    for (const auto& n : names)
+    {
+        answer_buf out(query("c.example", type::A));
+        found += c.lookup(cache::key{n, type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0;
+    }
+    CHECK(found == 3000);
+    // Written again with another answer: the new one is what comes back, and a snapshot holds the key once.
+    one_answer b(300, 5);
+    REQUIRE(c.insert(cache::key{names[7], type::A}, b.in, 3));
+    answer_buf out(query("c7.example", type::A));
+    const size_t n = c.lookup(cache::key{names[7], type::A}, out.b, out.qend, sizeof out.b, 4, info);
+    REQUIRE(n > 0);
+    CHECK(out.b[n - 1] == 5);
+    region r2(1 << 20);
+    cache d;
+    REQUIRE(d.attach(r2.base, r2.len, 0));
+    CHECK(d.restore(c.snapshot(4, 1700000000), 4, 1700000000) == 3000);
+    answer_buf back(query("c7.example", type::A));
+    const size_t m = d.lookup(cache::key{names[7], type::A}, back.b, back.qend, sizeof back.b, 4, info);
+    REQUIRE(m > 0);
+    CHECK(back.b[m - 1] == 5);
+}
+
 TEST_CASE("cache: a refresh is claimed once, near the end of a hit entry's life")
 {
     region r(4 << 20);
@@ -489,7 +527,7 @@ TEST_CASE("cache: the ring overwrites the oldest, keeps what is hit, and a flush
     CHECK(c.lookup(cache::key{names[19998], type::A}, out.b, out.qend, sizeof out.b, 3, info) > 0);
 }
 
-TEST_CASE("cache: what one process writes another reads, and a shard that died holding a bucket does not keep it")
+TEST_CASE("cache: what one process writes another reads, and a shard killed mid-write holds nothing")
 {
     region r(4 << 20);
     const std::string name = wire_of("shared.example.");
@@ -517,8 +555,8 @@ TEST_CASE("cache: what one process writes another reads, and a shard that died h
     REQUIRE(n > 0);
     CHECK(out.b[n - 1] == 7);
 
-    // A shard killed while it holds a bucket leaves it odd: inserts that land there are skipped, not waited for,
-    // until the next process at that shard's index attaches and gives it back.
+    // Nothing is locked: a shard killed in the middle of inserts and flushes leaves no bucket that refuses another's
+    // insert, and what it wrote whole is found.
     std::vector<std::string> names;
     for (int i = 0; i < 4000; ++i)
         names.push_back(wire_of(("k" + std::to_string(i) + ".example.").c_str()));
@@ -529,8 +567,7 @@ TEST_CASE("cache: what one process writes another reads, and a shard that died h
             f += c.insert(cache::key{nm, type::A}, a.in, 61) ? 0 : 1;
         return f;
     };
-    int held_dead = 0;
-    for (int attempt = 0; attempt < 30 && held_dead == 0; ++attempt)
+    for (int attempt = 0; attempt < 5; ++attempt)
     {
         const pid_t victim = ::fork();
         REQUIRE(victim >= 0);
@@ -539,23 +576,28 @@ TEST_CASE("cache: what one process writes another reads, and a shard that died h
             cache w;
             if (!w.attach(r.base, r.len, 5))
                 ::_exit(1);
-            // Every bucket taken and given back in turn, for ever, until it is killed inside one.
-            for (;;)
-                w.flush_name(name);
+            one_answer v(300, 9);
+            for (unsigned i = 0;; ++i)
+            {
+                w.insert(cache::key{names[i % names.size()], type::A}, v.in, 61);
+                if (i % 512 == 0)
+                    w.flush_name(name);
+            }
         }
         ::usleep(20000);
         ::kill(victim, SIGKILL);
         REQUIRE(::waitpid(victim, &st, 0) == victim);
-        held_dead = failures();
-        if (held_dead == 0)
-            continue;
-        // Not waited for: the failures came back at once, and they stay until the successor attaches.
-        CHECK(failures() == held_dead);
-        cache successor;
-        REQUIRE(successor.attach(r.base, r.len, 5));
         CHECK(failures() == 0);
+        // Each name found, as the last insert of it -- this process's -- left it.
+        int found = 0;
+        for (const auto& nm : names)
+        {
+            answer_buf o(query("k.example", type::A));
+            found += c.lookup(cache::key{nm, type::A}, o.b, o.qend, sizeof o.b, 62, info) > 0 &&
+                     o.b[o.qend + a.sections.size() - 1] == 8;
+        }
+        CHECK(found == static_cast<int>(names.size()));
     }
-    CHECK(held_dead > 0);
 }
 
 TEST_CASE("cache: a base that is not a page's start is no region")

@@ -3,18 +3,21 @@
 // while the runtime runs, the whole of --maxmemory), read without a lock and written without waiting. A shard the
 // daemon handed no region makes one of its own share. Shard 0 alone writes it to cache.snap and reads it back.
 //
-//   header   magic, version, sizes, the hash key, the ring's head, counters, the bucket each shard is writing
-//   buckets  2^k of 128 bytes: a seqlock word and seven slots { tag, expiry, position in the ring }
-//   arena    a ring of 64-byte-aligned entries, written once at the head and never moved
+//   header   magic, version, sizes, the hash key, the ring's head, counters
+//   buckets  2^k words of 4 bytes, one for every 256 bytes of arena: the newest entry of the bucket's chain
+//   arena    a ring of entries in 8-byte units, each a 40-byte head (the next older entry of its bucket among it),
+//            its key and its answer, written once at the head and never moved
 //
-// A reader hashes the key to a bucket, copies its slots between two reads of the bucket's word, and for a slot whose
-// tag matches copies the entry, then checks that the entry still names the position it was written at and that the
-// head has not come round to it meanwhile. Anything torn, stale or out of bounds is a miss, never a fault: the region
-// is shared with other processes and is read as data from strangers.
+// A reader hashes the key to a bucket and walks its chain from the newest entry: it copies each, then checks that the
+// entry still names the position it was written at, that the head has not come round to it meanwhile, that positions
+// only go back in time and that the entry is of this bucket; the first match is the answer, and the first entry that
+// fails a check ends the chain, since what came before it was written over first. Anything torn, stale or out of
+// bounds is a miss, never a fault: the region is shared with other processes and is read as data from strangers.
 //
-// A writer takes space at the head with one atomic add, writes the entry, and then tries the bucket's word: odd from
-// even with a compare-and-swap. A bucket another shard is writing is not waited for; the insert is skipped and
-// counted. A shard that died holding a bucket left its index in the header, and its successor releases it.
+// A writer takes space at the head with one atomic add, writes the entry, and puts it first in its bucket with a
+// compare-and-swap; the copy it replaces is marked gone. Nothing is locked, so a shard that dies mid-write leaves at
+// most an entry no bucket names. The index costs a cache what it holds: zeroed pages are empty buckets, and a bucket
+// no question reached is a page never touched.
 //
 // Eviction is the ring's: the oldest entries are written over. An entry hit at least twice in the last tenth of the
 // ring before it is overwritten is written again at the head, so what is asked for often stays (FIFO with
@@ -99,8 +102,8 @@ public:
     static bool format(void* base, size_t len);
 
     cache() = default;
-    // Attach to a formatted region as shard `shard` (the bucket a predecessor at this index died holding is
-    // released); false when the region is not one, or of another version or size.
+    // Attach to a formatted region as shard `shard`; false when the region is not one, or of another version or
+    // size (a region of an earlier build's format among them: the cache then starts cold).
     bool attach(void* base, size_t len, uint32_t shard);
     bool attached() const { return m_h != nullptr; }
     // Attached to read alone, a region mapped without write (another runtime's view of daemon.resolver's cache):
@@ -113,7 +116,7 @@ public:
     size_t lookup(const key& k, uint8_t* out, size_t question_end, size_t cap, uint32_t now_s, hit_info& info,
                   bool allow_stale = true);
 
-    // `e` kept for `k`; false when it was not (too large, or its bucket was being written by another shard).
+    // `e` kept for `k`; false when it was not (too large, more than 255 records of a section, not of class IN).
     bool insert(const key& k, const entry_in& e, uint32_t now_s);
 
     // The live entries written out (cache.snap): each its key and what it answers, every TTL counted down to what is
@@ -146,19 +149,26 @@ private:
     struct header;
     struct bucket;
 
-    // The bucket a key falls in and the tag that tells it from the bucket's other keys.
+    // The bucket a key falls in.
     uint64_t hash(const key& k) const;
-    bool lock(bucket& b);
-    void unlock(bucket& b);
-    // The entry at ring position `pos` copied to `scratch` when it is still there and whole; its length or 0. One
-    // larger than cap gives 0 too, with its length in *need when that is asked.
-    size_t read_entry(uint64_t pos, uint8_t* scratch, size_t cap, uint32_t* need = nullptr) const;
-    // The entry at `pos` copied to `small` when it fits, else to this thread's buffer of max_entry: where it went, and
-    // its length in len (0: gone or torn). A lookup's frame then holds a page, not 64 KB the stack-clash probes walk
+    // The entry a bucket or a chain names (its offset in units, plus one) copied to `scratch` when it is still there
+    // and whole: its length, with its position and word, or 0. One larger than cap gives 0 too, its length in *need.
+    size_t read_entry(uint32_t index, uint8_t* scratch, size_t cap, uint64_t& pos, uint64_t& word,
+                      uint32_t* need = nullptr) const;
+    // The entry copied to `small` when it fits, else to this thread's buffer of max_entry: where it went, and its
+    // length in len (0: gone or torn). A lookup's frame then holds a page, not 64 KB the stack-clash probes walk
     // through on every question.
-    const uint8_t* copy_entry(uint64_t pos, uint8_t* small, size_t small_cap, size_t& len) const;
+    const uint8_t* copy_entry(uint32_t index, uint8_t* small, size_t small_cap, size_t& len, uint64_t& pos,
+                              uint64_t& word) const;
+    // Whether the copied entry is `k`'s, under this generation.
+    bool matches(const uint8_t* scratch, size_t len, const key& k) const;
+    // Bits set in the word of the entry at `pos`, if it still is that entry; whether they were.
+    bool mark(uint64_t pos, uint64_t bits);
+    // The entry written at `pos` put first in bucket `bi`; with `k`, the older copy of that key marked gone.
+    void link(uint64_t pos, uint64_t bi, const key* k);
+    uint32_t index_of(uint64_t pos) const { return static_cast<uint32_t>(pos % m_arena_len / 8 + 1); }
     // Kept out of lookup, which calls it rarely, so its scratch is not lookup's frame too.
-    [[gnu::noinline]] bool reinsert(uint64_t pos);
+    [[gnu::noinline]] bool reinsert(uint32_t index, unsigned hits);
     uint64_t take_space(uint32_t len);
 
     header*  m_h{nullptr};
