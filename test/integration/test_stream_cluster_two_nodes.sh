@@ -78,15 +78,24 @@ for part in (0, 1):
     c = leader_conn(part)
     for i in range(0, 200, 20):
         vals = [b"%s-p%d-%d" % (tag.encode(), part, i + j) for j in range(20)]
-        try:
-            _, e, base = k.produce(c, "t", part, k.batch([(None, v, []) for v in vals]), acks=-1)
-        except Exception as x:
-            print("produce p%d: %r" % (part, x), file=sys.stderr)
-            e = -1
+        # As a client does: a retriable answer (or a lost connection) asked again of the leader as it is now, for
+        # up to 30 s. An answer lost after its append may write a batch twice; only answered offsets are noted.
+        deadline, e = time.time() + 30, -1
+        while time.time() < deadline:
+            try:
+                _, e, base = k.produce(c, "t", part, k.batch([(None, v, []) for v in vals]), acks=-1)
+            except Exception as x:
+                e = -1
+            if e == 0 or e not in (-1, 3, 5, 6, 7, 19, 20):
+                break
+            time.sleep(0.5)
+            c = leader_conn(part)
         if e == 0:
             for j, v in enumerate(vals):
                 out.write("%d %d %s\n" % (part, base + j, v.decode()))
             n += 20
+        else:
+            print("produce p%d at %d: error %d" % (part, i, e), file=sys.stderr)
 out.flush()
 print(n)
 PY
@@ -167,7 +176,9 @@ for _ in $(seq 1 120); do insync ta tb && "$BIN" ta nodes 2>/dev/null | grep -qE
 insync ta tb && ok || bad "a back in both partitions' in-sync sets" "$(under ta tb)"
 "$BIN" ta nodes 2>/dev/null | grep -qE '^b\b.*controller' && ! "$BIN" ta nodes 2>/dev/null | grep -qE '^a\b.*controller' && ok \
     || bad "a follows b's controller, no second one" "$("$BIN" ta nodes 2>&1)"
-find "$T/a" -maxdepth 4 -name '*before-demote-*' 2>/dev/null | grep -q . && ok || bad "a's old controller state moved aside" "$(ls "$T/a")"
+# <state>/stream/ta/meta/controller.before-demote-<t>, under this daemon's own state directory.
+find "$T" -path '*/ta/meta/controller.before-demote-*' -maxdepth 9 2>/dev/null | grep -q . && ok \
+    || bad "a's old controller state moved aside" "$(find "$T" -path '*/ta/meta/*' -maxdepth 9 2>/dev/null | head -5)"
 topics_of ta | grep -qx made-on-b && ok || bad "a learns the topic made while it was gone" "$("$BIN" ta topics 2>&1)"
 
 echo
