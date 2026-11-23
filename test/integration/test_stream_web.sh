@@ -75,7 +75,9 @@ r = requests.post(V3 + "/topics", json={"topic_name": "orders", "partitions_coun
 check("and again is 409", r.status_code == 409, (r.status_code, r.text))
 time.sleep(0.5)
 r = requests.get(V3 + "/topics")
-check("GET .../topics lists it", r.ok and [t["topic_name"] for t in r.json()["data"]] == ["orders"], r.text)
+# The stream's own socketley.* topics (the audit of that create) are listed beside it, as Kafka lists its internal ones.
+own = lambda names: [n for n in names if not n.startswith("socketley.")]
+check("GET .../topics lists it", r.ok and own(t["topic_name"] for t in r.json()["data"]) == ["orders"], r.text)
 r = requests.get(V3 + "/topics/orders/partitions")
 leaders = [p["leader"]["related"].rsplit("/", 1)[1] for p in r.json().get("data", [])] if r.ok else []
 check("GET .../partitions names four, led by both shards' brokers", len(leaders) == 4 and set(leaders) == {"0", "1"}, r.text)
@@ -118,7 +120,7 @@ check("a Kafka client reads each record at its partition, the JSON value as JSON
 
 # ─── v2 ─────────────────────────────────────────────────────────────────────
 r = requests.get(B + "/topics")
-check("v2 GET /topics", r.ok and r.json() == ["orders"], r.text)
+check("v2 GET /topics", r.ok and own(r.json()) == ["orders"], r.text)
 r = requests.get(B + "/topics/orders")
 check("v2 GET /topics/orders names four partitions with leaders", r.ok and len(r.json()["partitions"]) == 4, r.text)
 r = requests.post(B + "/topics/orders", headers={"Content-Type": "application/vnd.kafka.json.v2+json"},
@@ -136,47 +138,59 @@ r = requests.get(B + "/brokers")
 check("v2 GET /brokers names both shards", r.ok and r.json() == {"brokers": [0, 1]}, r.text)
 
 # ─── server-sent events ─────────────────────────────────────────────────────
-import sseclient
-def events(url, n, timeout=15, headers=None):
-    out = []
-    resp = requests.get(url, stream=True, headers=headers or {}, timeout=(5, timeout))
-    if resp.status_code != 200:
-        return resp.status_code, out
-    # A byte at a time: a stream's body runs to the close, so a larger read waits for bytes that may not come.
-    client = sseclient.SSEClient(resp.iter_content(chunk_size=1))
-    deadline = time.time() + timeout
-    try:
-        for e in client.events():
-            if e.event == "record":
-                out.append((e.id, json.loads(e.data)))
-            if len(out) >= n or time.time() > deadline:
-                break
-    except requests.exceptions.RequestException:
-        pass
-    resp.close()
-    return 200, out
-st, evs = events(B + "/~sse/orders?from=earliest", 11)
-parts = sorted({e[1]["partition"] for e in evs})
-check("an SSE stream from earliest gives every record of all four partitions, both shards'", st == 200 and len(evs) == 11 and parts == [0, 1, 2, 3],
-      (st, len(evs), parts))
-check("a JSON value comes as JSON, a key as a string, other bytes as base64",
-      any(e[1]["value"] == {"order": 1} and e[1]["key"] == "k1" for e in evs) and
-      any(e[1]["value"] == {"base64": base64.b64encode(b"\x00\x01bin").decode()} for e in evs), [e[1] for e in evs][:3])
-last_id = evs[-1][0] if evs else ""
-check("each event's id names every partition's next position", last_id.count("-") == 4, last_id)
-def later():
-    time.sleep(1.0)
-    requests.post(V3 + "/topics/orders/records", data=json.dumps({"partition_id": 0, "value": {"type": "STRING", "data": "after"}}),
-                  headers={"Content-Type": "application/json"})
-    requests.post(V3 + "/topics/orders/records", data=json.dumps({"partition_id": 1, "value": {"type": "STRING", "data": "after1"}}),
-                  headers={"Content-Type": "application/json"})
-threading.Thread(target=later).start()
-st, evs2 = events(B + "/~sse/orders", 2, headers={"Last-Event-ID": last_id})
-check("resumed with Last-Event-ID it gives only what came after, from both shards, as it comes",
-      sorted(e[1]["value"] for e in evs2) == ["after", "after1"], [e[1] for e in evs2])
-# key= is the key's bytes, which for a v2 JSON key are its JSON, the quotes with it.
-st, evs3 = events(B + "/~sse/orders?from=earliest&key=%22same%22", 5)
-check("key= keeps to the records of that key", len(evs3) == 5 and all(e[1]["key"] == "same" for e in evs3), [e[1]["key"] for e in evs3])
+try:
+    import sseclient
+except ImportError:
+    sseclient = None
+SSE_SKIP = "python module sseclient (sseclient-py) is not installed; the stream is read with it"
+if sseclient is None:
+    for name in ("an SSE stream from earliest gives every record of all four partitions, both shards'",
+                 "a JSON value comes as JSON, a key as a string, other bytes as base64",
+                 "each event's id names every partition's next position",
+                 "resumed with Last-Event-ID it gives only what came after, from both shards, as it comes",
+                 "key= keeps to the records of that key"):
+        print("SKIP: %s -- %s" % (name, SSE_SKIP))
+else:
+    def events(url, n, timeout=15, headers=None):
+        out = []
+        resp = requests.get(url, stream=True, headers=headers or {}, timeout=(5, timeout))
+        if resp.status_code != 200:
+            return resp.status_code, out
+        # A byte at a time: a stream's body runs to the close, so a larger read waits for bytes that may not come.
+        client = sseclient.SSEClient(resp.iter_content(chunk_size=1))
+        deadline = time.time() + timeout
+        try:
+            for e in client.events():
+                if e.event == "record":
+                    out.append((e.id, json.loads(e.data)))
+                if len(out) >= n or time.time() > deadline:
+                    break
+        except requests.exceptions.RequestException:
+            pass
+        resp.close()
+        return 200, out
+    st, evs = events(B + "/~sse/orders?from=earliest", 11)
+    parts = sorted({e[1]["partition"] for e in evs})
+    check("an SSE stream from earliest gives every record of all four partitions, both shards'", st == 200 and len(evs) == 11 and parts == [0, 1, 2, 3],
+          (st, len(evs), parts))
+    check("a JSON value comes as JSON, a key as a string, other bytes as base64",
+          any(e[1]["value"] == {"order": 1} and e[1]["key"] == "k1" for e in evs) and
+          any(e[1]["value"] == {"base64": base64.b64encode(b"\x00\x01bin").decode()} for e in evs), [e[1] for e in evs][:3])
+    last_id = evs[-1][0] if evs else ""
+    check("each event's id names every partition's next position", last_id.count("-") == 4, last_id)
+    def later():
+        time.sleep(1.0)
+        requests.post(V3 + "/topics/orders/records", data=json.dumps({"partition_id": 0, "value": {"type": "STRING", "data": "after"}}),
+                      headers={"Content-Type": "application/json"})
+        requests.post(V3 + "/topics/orders/records", data=json.dumps({"partition_id": 1, "value": {"type": "STRING", "data": "after1"}}),
+                      headers={"Content-Type": "application/json"})
+    threading.Thread(target=later).start()
+    st, evs2 = events(B + "/~sse/orders", 2, headers={"Last-Event-ID": last_id})
+    check("resumed with Last-Event-ID it gives only what came after, from both shards, as it comes",
+          sorted(e[1]["value"] for e in evs2) == ["after", "after1"], [e[1] for e in evs2])
+    # key= is the key's bytes, which for a v2 JSON key are its JSON, the quotes with it.
+    st, evs3 = events(B + "/~sse/orders?from=earliest&key=%22same%22", 5)
+    check("key= keeps to the records of that key", len(evs3) == 5 and all(e[1]["key"] == "same" for e in evs3), [e[1]["key"] for e in evs3])
 r = requests.get(B + "/~sse/nosuch")
 check("a stream of an unknown topic is 404", r.status_code == 404)
 r = requests.get(B + "/v3/clusters", headers={"Origin": "https://evil.test"})
@@ -201,8 +215,11 @@ check("reader, whom it lets read only, is refused the write per record", r.ok an
 r = requests.post(S + "/topics/t", auth=("shop", "pencil"), headers={"Content-Type": "application/vnd.kafka.json.v2+json"},
                   data=json.dumps({"records": [{"value": 1}]}))
 check("and shop's is taken", r.ok and r.json()["offsets"][0]["error_code"] is None, r.text)
-st, evs4 = events(S + "/~sse/t?from=earliest", 1, headers={"Authorization": "Basic " + base64.b64encode(b"reader:pencil").decode()})
-check("reader follows it by SSE", st == 200 and [e[1]["value"] for e in evs4] == [1], (st, evs4))
+if sseclient is None:
+    print("SKIP: reader follows it by SSE -- " + SSE_SKIP)
+else:
+    st, evs4 = events(S + "/~sse/t?from=earliest", 1, headers={"Authorization": "Basic " + base64.b64encode(b"reader:pencil").decode()})
+    check("reader follows it by SSE", st == 200 and [e[1]["value"] for e in evs4] == [1], (st, evs4))
 PY
 )
 
