@@ -12,6 +12,8 @@
 #     read_committed reader gets nothing past the transaction
 #   * an aborted transaction's records given to a read_committed reader
 #   * a transaction past its timeout never aborted by its coordinator
+#   * an EndTxn or an offset commit answered only after the internal topic's followers' fetch max wait (a second),
+#     its append not waking them
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -85,6 +87,23 @@ for i in range(12):
         failures.append((tid, "commit", str(e)))
 check("twelve transactional ids, their coordinators on every node, each commits", not failures, failures)
 
+# An end answered once __transaction_state's replicas have it, which they fetch at once, not after their fetch's
+# max wait (a second each before): five commits of one producer, the median well under that.
+p, e = producer("tx-timed", 15)
+took = []
+if p is not None:
+    for n in range(5):
+        p.begin_transaction()
+        p.produce("t", value=b"timed-%d" % n, partition=n % 6)
+        p.flush(10)
+        a = time.time()
+        p.commit_transaction(30)
+        took.append(time.time() - a)
+        committed.add(b"timed-%d" % n)
+took.sort()
+check("a commit is answered within half a second (median of five)", len(took) == 5 and took[2] < 0.5,
+      ["%.0f ms" % (x * 1000) for x in took])
+
 p, e = producer("tx-abort", 15)
 aborted = set()
 if p is not None:
@@ -118,6 +137,16 @@ c = Consumer({"bootstrap.servers": bs, "group.id": "g-rc", "isolation.level": "r
               "auto.offset.reset": "earliest", "enable.auto.commit": False, "log_level": 3})
 c.assign([TopicPartition("t", i, 0) for i in range(6)])
 got = set()
+# A consumer's offset commit in a cluster, answered once __consumer_offsets' replicas have it: as quickly.
+c.commit(offsets=[TopicPartition("t", 0, 1)], asynchronous=False)
+took = []
+for n in range(5):
+    a = time.time()
+    c.commit(offsets=[TopicPartition("t", 0, 2 + n)], asynchronous=False)
+    took.append(time.time() - a)
+took.sort()
+check("an offset commit is answered within half a second (median of five)", took[2] < 0.5,
+      ["%.0f ms" % (x * 1000) for x in took])
 deadline = time.time() + 30
 while time.time() < deadline and not committed <= got:
     m = c.poll(0.5)
@@ -136,7 +165,7 @@ check("nor of the one aborted past its timeout", not (got & stale), sorted(got &
 PY
 )
 # A script killed by its timeout prints nothing more: every check it did not reach is counted as failed.
-[ $((PASS + FAIL - p0)) -ge 6 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 6"
+[ $((PASS + FAIL - p0)) -ge 8 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 8"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

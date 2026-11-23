@@ -2594,6 +2594,8 @@ void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>
                 partition* q = local("__consumer_offsets", pi);
                 if (!q)
                     return one_done(false);
+                // Followers woken, as for a produce: a commit's answer does not wait out their fetches' max wait.
+                wake_fetches(*q);
                 advance_hw(*q);
                 if (q->hw >= 0 && q->hw < end)
                 {

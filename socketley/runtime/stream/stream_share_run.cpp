@@ -1187,6 +1187,8 @@ void stream_run::share_verb(uint64_t ticket, std::string_view payload)
                 partition* q = local(share_topic_name, idx);
                 if (!ok || !q)
                     return complete(ticket, "error: the state could not be written");
+                // Followers woken, as for a produce: the state's answer does not wait out their fetches' max wait.
+                wake_fetches(*q);
                 advance_hw(*q);
                 if (q->hw >= 0 && q->hw < end)
                 {

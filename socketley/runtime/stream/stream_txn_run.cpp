@@ -276,6 +276,9 @@ void stream_run::persist_txn(const txn::meta& m, std::function<void(bool)> done)
         partition* q = local(txn_topic_name, idx);
         if (!ok || !q)
             return done(false);
+        // The followers' parked fetches woken, as a produce wakes them, or the coordinator's answer waits out their
+        // max wait for the high watermark (a second each EndTxn, AddPartitionsToTxn and InitProducerId).
+        wake_fetches(*q);
         advance_hw(*q);
         if (q->hw >= 0 && q->hw < end)
         {
