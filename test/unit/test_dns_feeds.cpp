@@ -305,6 +305,12 @@ TEST_CASE("doh_json: a request taken to its query and an answer written as Googl
     CHECK(j.find("\"name\":\"example.com.\"") != std::string::npos);
     CHECK(j.find("\"TTL\":300") != std::string::npos);
     CHECK(j.find("\"data\":\"192.0.2.1\"") != std::string::npos);
+    // The Status is the answer's rcode: NXDOMAIN is 3.
+    std::string nx = ans.substr(0, header_len + 13 + 4);
+    nx[3] = static_cast<char>(0x83);
+    nx[7] = 0;
+    CHECK(doh_json::answer(reinterpret_cast<const uint8_t*>(nx.data()), nx.size(), name, qtype).find("\"Status\":3") !=
+          std::string::npos);
     // An answer that does not read is SERVFAIL.
     CHECK(doh_json::answer(reinterpret_cast<const uint8_t*>(ans.data()), 5, name, qtype).find("\"Status\":2") !=
           std::string::npos);
