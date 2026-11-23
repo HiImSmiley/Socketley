@@ -4745,6 +4745,11 @@ std::string stream_run::stats() const
     st::put(out, "fsyncs", m_ring.fsyncs);
     st::put(out, "storage_errors", m_ring.write_errors);
     st::put(out, "duplicate_batches", m_c.duplicates);
+    st::put(out, "transactions_open",
+            static_cast<uint64_t>(std::count_if(m_txns.begin(), m_txns.end(),
+                                                [](const auto& kv) { return kv.second.state == txn::status::ongoing; })));
+    st::put(out, "transactions_committed", m_txn_committed);
+    st::put(out, "transactions_aborted", m_txn_aborted);
     st::put(out, "produce_pipelined", m_c.produce_pipelined);
     st::put(out, "auth_failures", m_c.auth_failed);
     st::put(out, "offset_commits", m_c.offset_commits);

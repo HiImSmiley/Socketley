@@ -839,6 +839,9 @@ constexpr field stream_fields[] = {
     counter("fetch_waits", "socketley_stream_fetch_waits_total", "Fetches that waited for records at the end of a log."),
     counter("rebalances", "socketley_stream_group_rebalances_total", "Rebalances of the groups a stream coordinates."),
     counter("recovered_torn_bytes", "socketley_stream_recovered_torn_bytes_total", "Bytes a start cut off a log's torn end, none of them answered."),
+    gauge("transactions_open", "socketley_stream_transactions_open", "Transactions open at the coordinators of a stream's shards."),
+    counter("transactions_committed", "socketley_stream_transactions_committed_total", "Transactions a stream's coordinators committed."),
+    counter("transactions_aborted", "socketley_stream_transactions_aborted_total", "Transactions a stream's coordinators aborted, by their producer or past their timeout."),
 };
 
 constexpr field mesh_fields[] = {

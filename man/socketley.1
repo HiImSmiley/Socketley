@@ -22537,6 +22537,24 @@ with members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group
 that is rebalancing (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member
 comes back to UNKNOWN_MEMBER_ID and joins again, as a classic one does.
 .PP
+Transactions are Kafka's (\fBtransactional.id\fR, exactly-once with
+\fBisolation.level=read_committed\fR): a transactional id's coordinator is the
+broker leading its partition of the internal topic
+.BR __transaction_state ,
+made on first use, its state written there in Kafka's form. When a producer adds
+a partition to its transaction, the coordinator gives that partition's leader the
+transaction before the producer hears back, and the commit or abort marker takes
+it away again, so a write that comes after its transaction ended is refused and
+no transaction hangs open (KIP-890's first part). A read_committed consumer reads
+up to the last stable offset, the first offset of the oldest transaction still
+open, and is told which transactions in what it gets were aborted. Offsets a
+transaction commits (\fBsendOffsetsToTransaction\fR) take effect with its commit.
+A transaction open longer than its \fBtransaction.timeout.ms\fR (at most 15
+minutes) is aborted and its producer fenced; an id unused for 7 days is
+forgotten.
+.B kafka\-transactions.sh
+lists, describes and aborts them.
+.PP
 The broker's address in the metadata is the first name of
 .B \-\-domain
 when it is given, and otherwise the address the client reached it at, so
