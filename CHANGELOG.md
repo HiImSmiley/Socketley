@@ -73,6 +73,16 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - a storage runtime gives its users and their passwords' hashes (storage_rpc's
   `users`) to the daemon and to idp runtimes alone; another runtime's script that
   asked for them is answered `AccessDenied`.
+- over NFS (`--nfs`) a share is offered only to a client whose certificate `--ca`
+  verified (as the user `tls_user` maps its name to) or, from the addresses its
+  `from` names, as its `squash` user: the uid AUTH_SYS claims is shown, never
+  trusted; a share file with `squash` but no `from` is refused, and so is a call
+  of any other flavor than AUTH_SYS or AUTH_NONE (AUTH_TOOWEAK).
+- over SFTP (`--sftp`) there is no shell, terminal, X11, agent or port forwarding:
+  a shell asked for is told so on stderr and ended; neither `ssh-rsa` over SHA-1
+  nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
+  failed sign-ins end the connection. `protocols` names smb, nfs, sftp and webdav;
+  `ftp` is refused as not served yet.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -861,6 +871,14 @@ Three more come with the fleet:
   true while one holds a session that is neither signed out nor expired.
 - **`socketley.search.live`**: a script of any runtime sets live fields as `PATCH x-socketley-live` does, one
   document's field or a batch, so a server or game script says `online` as a client connects and goes.
+- **NFSv4.1 and 4.2 on `--nfs`**: the shares that name `nfs`, beside SMB and S3 on
+  the same files with the same share modes and locks -- sessions with exactly-once
+  slots, filehandles that survive renames and restarts, a grace period in which
+  clients reclaim their opens after a restart, read and write delegations recalled
+  over the back channel, server-side COPY and CLONE, SEEK and READ_PLUS over holes,
+  ALLOCATE/DEALLOCATE, extended attributes (`user.*` as `x-amz-meta-*`), every
+  shard serving each client's connections on one of them (`nconnect`), and RPC over
+  TLS (`xprtsec=tls` and `mtls`).
 - **SFTP and SCP on `--sftp`** for the network drives' shares, as OpenSSH's sftp, scp (old
   and new), rclone and sshfs drive them: keys from the credentials file, the idp's SSH
   certificates under its revocation list, passwords, device passwords and a code; host keys
@@ -888,6 +906,11 @@ Three more come with the fleet:
 - **The dashboard's Drives dialog** shows what clamd found and what `worm` refused,
   the audit, and edits the share file (`socketley <storage> share-file --set`), checked
   whole before it is written.
+- **More of SMB**: directory leases (a folder's listing cached until a name in it
+  changes, not by the changer's own change), SMB3 POSIX extensions (`mount -t cifs
+  -o posix`), quotas on the Quota tab, names checked against the drive's users in
+  the Security dialog, durable handles found again after a reconnect on any shard.
+
 - **The network drives as Windows and macOS expect them**: Previous Versions and
   `@GMT-…` paths open a file or a folder as it was (versioned buckets), a recycle
   view (`#recycle`, `recycle_name`) where a removed file is read, dragged out to
