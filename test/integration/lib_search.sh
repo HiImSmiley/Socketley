@@ -64,3 +64,13 @@ hit_ids() { jq_py 'print(",".join(str(h.get("id")) for h in d.get("hits",[])))';
 
 # A line of `socketley stats` of runtime $1: the value of key $2.
 stat_of() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k {print substr($0, length(k)+2); exit}'; }
+
+# The daemon killed and started again on the same state directory, which daemon_stop deletes; the log emptied
+# first, as daemon_start waits for a line in it.
+daemon_restart() {
+    kill "$SOCKETLEY_DPID" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$SOCKETLEY_DPID" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$SOCKETLEY_DPID" 2>/dev/null || true
+    : > "$SOCKETLEY_DLOG"
+    daemon_start "$BIN"
+}
