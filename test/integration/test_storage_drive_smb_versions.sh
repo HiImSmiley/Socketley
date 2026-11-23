@@ -9,6 +9,7 @@
 #   * an @GMT path that reads the latest version, or another one than was there at that time
 #   * a listing at a time that shows a file made later, or not one deleted later
 #   * a write to an @GMT path taken (it is the past: MEDIA_WRITE_PROTECTED)
+#   * a rename refused in a bucket that keeps versions, or one that loses the old name's versions or the stream
 #   * a deleted file missing from #recycle, its bytes not the last ones, a rename out that does not bring it back
 #     (S3 GET), a delete in #recycle that leaves a version behind
 #   * a #recycle view in a bucket that keeps no versions, or anything written into it
@@ -84,6 +85,16 @@ smb "$ANN" fotos SMB3 'del #recycle\later.txt' >/dev/null
 check "deleted in it, no version of it is left" "$(versions_of later.txt)" 0
 check "a bucket without versions has no #recycle" "$(smb "$ANN" plain SMB3 'ls' | grep -c '#recycle')" 0
 check "recycle_name = off hides it" "$(smb "$ANN" norecycle SMB3 'ls' | grep -c '#recycle')" 0
+
+# A rename in a bucket that keeps versions: the new name is the file, with its stream; the old name's versions stay.
+echo "renamed" > "$T/rn"; echo "its stream" > "$T/rs"
+smb "$ANN" fotos SMB3 "put $T/rn before.txt; put $T/rs before.txt:note" >/dev/null
+rn=$(smb "$ANN" fotos SMB3 'rename before.txt after.txt')
+check "a rename in a bucket that keeps versions is taken" "$(grep -c NT_STATUS_ <<<"$rn")" 0
+check "the new name has the file" "$(s3 "$ANN" "$U/fotos/after.txt")" renamed
+check "the old name is gone over S3" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/before.txt")" 404
+check "and keeps its version behind a delete marker" "$([ "$(versions_of before.txt)" -ge 1 ] && echo kept)" kept
+check "the stream went with the file" "$(rm -f "$T/rs2"; smb "$ANN" fotos SMB3 "get after.txt:note $T/rs2" >/dev/null; cat "$T/rs2" 2>/dev/null)" "its stream"
 
 # A user's saves within the window keep one version; versions = 0 keeps each.
 for i in 1 2 3; do echo "save $i" > "$T/s"; smb "$ANN" fotos SMB3 "put $T/s saved.txt" >/dev/null; done

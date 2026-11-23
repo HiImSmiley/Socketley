@@ -61,8 +61,9 @@ def dh2q(d, name, timeout, guid):
     o, got = d.open(name, access=READ | WRITE, share=0, contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh)])
     flags = -1
     for c in got or []:
-        if c["buffer_name"].get_value() == CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RESPONSE_V2:
-            r = SMB2CreateDurableHandleResponseV2(); r.unpack(c["buffer_data"].get_value()); flags = r["flags"].get_value()
+        if c["buffer_name"].get_value() == b"DH2Q":
+            b = c["buffer_data"].get_value()
+            r = SMB2CreateDurableHandleResponseV2(); r.unpack(b if isinstance(b, bytes) else b.pack()); flags = r["flags"].get_value()
     return o, flags
 def dh2c(client, guid, fid, name):
     d = Drive(P, KA, SA, "vm", client)

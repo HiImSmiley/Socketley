@@ -8,8 +8,8 @@
 #   * a drive read of a sealed or compressed object that gives its stored bytes rather than its plaintext
 #   * a change through the drive to an object of a bucket that seals every object, stored open, or with the old
 #     bytes around it lost (S3 reads the whole new file), or no longer sealed (its header says so)
-#   * an object sealed by its own request in a bucket that seals nothing changed through the drive: it would be
-#     stored open, so it is refused
+#   * an object sealed by its own request in a bucket that seals nothing changed in its middle through the drive: it
+#     would be stored open, so it is refused (a whole new file over it is a new object, as an S3 PUT without the header)
 #   * an SSE-C object read through the drive: only the client has its key
 #   * a compressed object changed through the drive that reads back otherwise
 # suite: isolated
@@ -30,7 +30,11 @@ daemon_start "$BIN"
 KEY="$SOCKETLEY_TMPD/sse.key"
 head -c 32 /dev/urandom > "$KEY"
 chmod 600 "$KEY"
-drive_start smbcoded --sse-key-file "$KEY" --compress 1s
+# Over HTTPS: S3 takes a client's own key (SSE-C) only over TLS.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=127.0.0.1" \
+    -addext "subjectAltName=IP:127.0.0.1" -keyout "$SOCKETLEY_TMPD/tls.key" -out "$SOCKETLEY_TMPD/tls.pem" >/dev/null 2>&1
+DRIVE_CA="$SOCKETLEY_TMPD/tls.pem"
+drive_start smbcoded --sse-key-file "$KEY" --compress 1s --tls --cert "$SOCKETLEY_TMPD/tls.pem" --key "$SOCKETLEY_TMPD/tls.key"
 for b in sealed plain; do s3 "$ANN" -o /dev/null -X PUT "$U/$b"; done
 s3 "$ANN" -o /dev/null -X PUT --data '<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>' "$U/sealed?encryption"
 head -c $((3 << 20)) /dev/urandom > "$T/big.bin"
@@ -68,13 +72,35 @@ check "and the object is sealed still" "$(sse_of sealed/a.bin)" AES256
 smb "$ANN" sealed SMB3 "get a.bin $T/a2.got" >/dev/null
 check "the drive reads the change too" "$(sha "$T/a2.got")" "$(sha "$T/want.bin")"
 
-# Sealed by its own request in a bucket that seals nothing: read, not changed (it would be stored open).
+# Sealed by its own request in a bucket that seals nothing: read, not changed in place (it would be stored open).
 s3 "$ANN" -o /dev/null -X PUT -H 'x-amz-server-side-encryption: AES256' --data-binary 'sealed by request' "$U/plain/req.txt"
 check "an object sealed by its request is sealed" "$(sse_of plain/req.txt)" AES256
 check "the drive reads its plaintext" "$(smb "$ANN" plain SMB3 "get req.txt $T/r.got" >/dev/null; cat "$T/r.got")" "sealed by request"
-echo x > "$T/x"
-check "the drive does not overwrite it, which would store it open" "$(smb "$ANN" plain SMB3 "put $T/x req.txt" | grep -c NT_STATUS_)" 1
+mid=$("$(drive_python)" - "$PS" "$KA" "$SA" <<'PY' 2>&1
+import sys, uuid
+from smbprotocol.connection import Connection
+from smbprotocol.session import Session
+from smbprotocol.tree import TreeConnect
+from smbprotocol.open import Open, CreateDisposition, ImpersonationLevel, FileAttributes, CreateOptions
+c = Connection(uuid.uuid4(), "127.0.0.1", int(sys.argv[1])); c.connect()
+s = Session(c, sys.argv[2], sys.argv[3]); s.connect()
+t = TreeConnect(s, r"\\127.0.0.1\plain"); t.connect()
+o = Open(t, "req.txt")
+try:
+    o.create(ImpersonationLevel.Impersonation, 0x12019F, FileAttributes.FILE_ATTRIBUTE_NORMAL, 7,
+             CreateDisposition.FILE_OPEN, CreateOptions.FILE_NON_DIRECTORY_FILE)
+    o.write(b"CHANGED", 3)
+    o.close()
+    print("taken")
+except Exception as e:
+    print("%x" % getattr(e, "status", 1))
+PY
+)
+check "a change in its middle through the drive is refused (it would be stored open)" "$(tail -1 <<<"$mid")" c00000bb
 check "and it is as it was" "$(s3 "$ANN" "$U/plain/req.txt")" "sealed by request"
+echo x > "$T/x"
+smb "$ANN" plain SMB3 "put $T/x req.txt" >/dev/null
+check "a whole new file over it is that file, stored as S3 stores a PUT without the header" "$(s3 "$ANN" "$U/plain/req.txt")" x
 
 # SSE-C: the client's key, which the drive has not.
 CK=$(head -c 32 /dev/urandom | base64)
@@ -82,7 +108,11 @@ CKM=$(printf %s "$CK" | base64 -d | openssl md5 -binary | base64)
 s3 "$ANN" -o /dev/null -X PUT -H 'x-amz-server-side-encryption-customer-algorithm: AES256' \
     -H "x-amz-server-side-encryption-customer-key: $CK" -H "x-amz-server-side-encryption-customer-key-MD5: $CKM" \
     --data-binary 'only with my key' "$U/plain/ssec.txt"
-check "an SSE-C object is refused to the drive" "$(smb "$ANN" plain SMB3 "get ssec.txt $T/c.got" | grep -c NT_STATUS_ACCESS_DENIED)" 1
+check "the SSE-C object is stored (over TLS)" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' -H 'x-amz-server-side-encryption-customer-algorithm: AES256' \
+    -H "x-amz-server-side-encryption-customer-key: $CK" -H "x-amz-server-side-encryption-customer-key-MD5: $CKM" "$U/plain/ssec.txt")" 200
+got=$(smb "$ANN" plain SMB3 "get ssec.txt $T/c.got")
+check "an SSE-C object is refused to the drive" "$(grep -c NT_STATUS_ACCESS_DENIED <<<"$got")" 1
+grep -q NT_STATUS_ACCESS_DENIED <<<"$got" || { sed 's/^/    | /' <<<"$got" | head -3; echo "    | got $(wc -c < "$T/c.got" 2>/dev/null) bytes"; }
 
 # Compressed where it lies (--compress 1s): read and changed through the drive.
 head -c $((2 << 20)) /dev/zero | tr '\0' 'z' > "$T/z.bin"

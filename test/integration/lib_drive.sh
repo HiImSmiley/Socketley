@@ -4,7 +4,9 @@
 # DRIVE_ANN_ADMIN=1), S3 on $P1 and
 # SMB on $PS (and WebDAV at $U/~dav/); the bucket "fotos" is ann's. Then s3 WHO ..., smb WHO SHARE PROTO CMDS,
 # dav WHO ... and check NAME GOT WANT, and drive_python, which names a Python that has smbprotocol or is empty.
-# The caller has sourced lib_daemon.sh and lib_ports.sh and said daemon_isolate and daemon_start.
+# The caller has sourced lib_daemon.sh and lib_ports.sh and said daemon_isolate and daemon_start. With --tls, set
+# DRIVE_CA to the CA of its certificate: $U is https then, and s3 and dav trust that CA; with --ca as well, DRIVE_CERT
+# and DRIVE_KEY name the client certificate they show.
 
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: got '$2', want '$3'"; fi; }
@@ -20,7 +22,7 @@ drive_start() {
     T="$SOCKETLEY_TMPD"
     P1=$((SL_PORT_BASE + 1931))
     PS=$((SL_PORT_BASE + 1932))
-    U="http://127.0.0.1:$P1"
+    U="http${DRIVE_CA:+s}://127.0.0.1:$P1"
     cat > "$T/creds" <<CREDS
 [ann]
 $KA:$SA
@@ -33,12 +35,12 @@ CREDS
     "$BIN" create storage "$name" -p "$P1" --dir "$T/d" --credentials "$T/creds" --smb "127.0.0.1:$PS" -s "$@" \
         >"$T/create.out" 2>&1 || { echo "  FAIL [create]: the runtime was not created: $(cat "$T/create.out")"; exit 1; }
     local _
-    for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
+    for _ in $(seq 1 100); do [ "$(curl -s ${DRIVE_CA:+--cacert "$DRIVE_CA"} ${DRIVE_CERT:+--cert "$DRIVE_CERT" --key "$DRIVE_KEY"} -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
     for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
 }
 
-s3() { local who=$1; shift; curl -s -m 120 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$who" "$@"; }
-dav() { local who=$1; shift; curl -s -m 120 -u "$who" "$@"; }
+s3() { local who=$1; shift; curl -s -m 120 ${DRIVE_CA:+--cacert "$DRIVE_CA"} ${DRIVE_CERT:+--cert "$DRIVE_CERT" --key "$DRIVE_KEY"} --aws-sigv4 "aws:amz:us-east-1:s3" -u "$who" "$@"; }
+dav() { local who=$1; shift; curl -s -m 120 ${DRIVE_CA:+--cacert "$DRIVE_CA"} ${DRIVE_CERT:+--cert "$DRIVE_CERT" --key "$DRIVE_KEY"} -u "$who" "$@"; }
 # smb WHO SHARE PROTO CMDS [smbclient options...]: WHO as KEY:SECRET.
 smb() {
     local who=$1 share=$2 proto=$3 cmds=$4; shift 4

@@ -35,6 +35,7 @@ daemon_start "$BIN"
 cat > "$SOCKETLEY_TMPD/shares" <<SHARES
 [fotos]
 bucket = fotos
+write  = ben
 
 [slow]
 bucket       = fotos
@@ -126,18 +127,22 @@ client = uuid.uuid4()
 d = Drive(P, KA, SA, "fotos", client)
 guid = uuid.uuid4().bytes
 dh = SMB2CreateDurableHandleRequestV2(); dh["timeout"] = 60000; dh["create_guid"] = guid
-lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16
+lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16; lease["epoch"] = b"\x01\x00"
 o, got = d.open("e.txt", access=READ | WRITE, contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh),
                                                        ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, lease)],
                 oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
-print("durable_granted=%d" % int(any(c["buffer_name"].get_value() == CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RESPONSE_V2 for c in (got or []))))
+print("durable_granted=%d" % int(any(c["buffer_name"].get_value() == b"DH2Q" for c in (got or []))))
 o.write(b"durable!", 0)
 fid = o.file_id
 d.drop()
 def reconnect(user, secret, g):
-    d2 = Drive(P, user, secret, "fotos", client)
+    try:
+        d2 = Drive(P, user, secret, "fotos", client)
+    except Exception as e:
+        # A user the share is not for is refused at TREE_CONNECT already.
+        return "%x" % getattr(e, "status", 1), None
     rc = SMB2CreateDurableHandleReconnectV2(); rc["file_id"] = fid; rc["create_guid"] = g
-    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = lease["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16
+    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = lease["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16; l2["epoch"] = b"\x01\x00"
     try:
         o2, _ = d2.open("e.txt", access=READ | WRITE, contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2, rc),
                                                               ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, l2)],
@@ -190,7 +195,7 @@ def by_id(fid8):
 print("by_id=" + by_id(fileid))
 print("by_unknown_id=" + by_id(b"\x01\x02\x03\x04\x05\x06\x07\x08"))
 # A folder's lease: R and H, never W.
-l3 = SMB2CreateRequestLeaseV2(); l3["lease_key"] = uuid.uuid4().bytes; l3["lease_state"] = 7; l3["parent_lease_key"] = b"\0" * 16
+l3 = SMB2CreateRequestLeaseV2(); l3["lease_key"] = uuid.uuid4().bytes; l3["lease_state"] = 7; l3["parent_lease_key"] = b"\0" * 16; l3["epoch"] = b"\x01\x00"
 from smbprotocol.create_contexts import SMB2CreateResponseLeaseV2
 o, got = d3.open("album", access=READ, options=CreateOptions.FILE_DIRECTORY_FILE,
                  contexts=[ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, l3)], oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
@@ -213,7 +218,7 @@ check "and the open comes back over a new connection" "$(v resilient_back)" "ok:
 check "the rename" "$(v rename)" 0
 check "an open by file id finds the file under its new name" "$(v by_id)" "ok:file g"
 check "and an id no file has is not found" "$(v by_unknown_id)" c0000034
-check "a folder's lease is R and H, never W" "$(v dir_lease)" 5
+check "a folder's lease is R and H (3), never W" "$(v dir_lease)" 3
 [ -n "$(v durable_granted)" ] || echo "$out" | tail -8
 
 # ── WebDAV locks and SMB share modes, the conflict copy, commit_after ──

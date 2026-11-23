@@ -53,7 +53,7 @@ for i in range(20):
     d = Drive(P, KA, SA, "fotos", client)
     g = uuid.uuid4().bytes
     dh = SMB2CreateDurableHandleRequestV2(); dh["timeout"] = 60000; dh["create_guid"] = g
-    ls = SMB2CreateRequestLeaseV2(); ls["lease_key"] = uuid.uuid4().bytes; ls["lease_state"] = 7; ls["parent_lease_key"] = b"\0" * 16
+    ls = SMB2CreateRequestLeaseV2(); ls["lease_key"] = uuid.uuid4().bytes; ls["lease_state"] = 7; ls["parent_lease_key"] = b"\0" * 16; ls["epoch"] = b"\x01\x00"
     o, _ = d.open("d.txt", contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh),
                                      ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, ls)],
                   oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
@@ -61,7 +61,7 @@ for i in range(20):
     d.drop()
     d2 = Drive(P, KA, SA, "fotos", client)
     rc = SMB2CreateDurableHandleReconnectV2(); rc["file_id"] = fid; rc["create_guid"] = g
-    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = ls["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16
+    l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = ls["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16; l2["epoch"] = b"\x01\x00"
     try:
         o2, _ = d2.open("d.txt", contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2, rc),
                                           ctx(CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2, l2)],

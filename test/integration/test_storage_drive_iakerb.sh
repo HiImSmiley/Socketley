@@ -57,6 +57,18 @@ from impacket.krb5.asn1 import KRB_ERROR, AP_REQ, Authenticator, TGS_REP, EncTGS
 from impacket.krb5.types import Principal, KerberosTime, Ticket
 from impacket.krb5.crypto import Key, _enctype_table
 P, PW = int(os.environ["PS"]), os.environ["PW"]
+# impacket's enum of etypes stops before RFC 8009's: a ticket sealed in the krbtgt's aes256-cts-hmac-sha384-192 key is
+# read by its number (the client never opens it).
+import impacket.krb5.types as ktypes
+from impacket.krb5 import asn1 as kasn1
+def enc_from_asn1(self, data):
+    data = ktypes._asn1_decode(data, kasn1.EncryptedData())
+    self.etype = int(data.getComponentByName("etype"))
+    kvno = data.getComponentByName("kvno")
+    self.kvno = False if kvno is None or not kvno.hasValue() else kvno
+    self.ciphertext = str(data.getComponentByName("cipher"))
+    return self
+ktypes.EncryptedData.from_asn1 = enc_from_asn1
 IAKERB = b"\x2b\x06\x01\x05\x02\x05"
 def der(tag, body):
     n = len(body)
@@ -124,7 +136,56 @@ user = Principal("alice", type=constants.PrincipalNameType.NT_PRINCIPAL.value)
 tgt, cipher, old_key, session_key = kv5.getKerberosTGT(user, PW, "EXAMPLE.COM", b"", b"", "", "127.0.0.1")
 print("as_rounds=" + ",".join(log)); log.clear()
 srv = Principal("cifs/example.com", type=constants.PrincipalNameType.NT_SRV_INST.value)
-tgs, cipher2, _, svc_key = kv5.getKerberosTGS(srv, "EXAMPLE.COM", "127.0.0.1", tgt, cipher, session_key)
+# The TGS-REQ as MIT sends it: its authenticator carries the checksum of the request's body (RFC 4120 7.5.1 usage 6),
+# which impacket's getKerberosTGS leaves out and the KDC asks for.
+from impacket.krb5.asn1 import TGS_REQ, AS_REP, EncTGSRepPart, seq_set_iter
+from impacket.krb5.crypto import _checksum_table
+def get_tgs(tgt, cipher, session_key, server):
+    as_rep = decoder.decode(tgt, asn1Spec=AS_REP())[0]
+    tgt_ticket = Ticket(); tgt_ticket.from_asn1(as_rep["ticket"])
+    req = TGS_REQ()
+    req["pvno"] = 5
+    req["msg-type"] = int(constants.ApplicationTagNumbers.TGS_REQ.value)
+    body = seq_set(req, "req-body")
+    body["kdc-options"] = constants.encodeFlags([constants.KDCOptions.forwardable.value, constants.KDCOptions.canonicalize.value])
+    seq_set(body, "sname", server.components_to_asn1)
+    body["realm"] = "EXAMPLE.COM"
+    body["till"] = KerberosTime.to_asn1(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1))
+    body["nonce"] = random.getrandbits(31)
+    seq_set_iter(body, "etype", (int(cipher.enctype),))
+    ck_type = {17: 15, 18: 16}[cipher.enctype]
+    a = Authenticator()
+    a["authenticator-vno"] = 5
+    a["crealm"] = "EXAMPLE.COM"
+    seq_set(a, "cname", user.components_to_asn1)
+    a["cksum"] = noValue
+    a["cksum"]["cksumtype"] = ck_type
+    # Over KDC-REQ-BODY itself, not the [4] that tags it inside the TGS-REQ.
+    body_der = encoder.encode(req["req-body"])
+    if body_der[0] == 0xA4:
+        body_der = undef(body_der)[1]
+    a["cksum"]["checksum"] = _checksum_table[ck_type].checksum(session_key, 6, body_der)
+    t = datetime.datetime.now(datetime.timezone.utc)
+    a["cusec"] = t.microsecond
+    a["ctime"] = KerberosTime.to_asn1(t)
+    ap_ = AP_REQ()
+    ap_["pvno"] = 5
+    ap_["msg-type"] = int(constants.ApplicationTagNumbers.AP_REQ.value)
+    ap_["ap-options"] = constants.encodeFlags([])
+    seq_set(ap_, "ticket", tgt_ticket.to_asn1)
+    ap_["authenticator"] = noValue
+    ap_["authenticator"]["etype"] = cipher.enctype
+    ap_["authenticator"]["cipher"] = cipher.encrypt(session_key, 7, encoder.encode(a), None)
+    req["padata"] = noValue
+    req["padata"][0] = noValue
+    req["padata"][0]["padata-type"] = int(constants.PreAuthenticationDataTypes.PA_TGS_REQ.value)
+    req["padata"][0]["padata-value"] = encoder.encode(ap_)
+    r = send_receive(encoder.encode(req), "EXAMPLE.COM", "127.0.0.1")
+    rep = decoder.decode(r, asn1Spec=TGS_REP())[0]
+    part = decoder.decode(cipher.decrypt(session_key, 8, rep["enc-part"]["cipher"].asOctets()), asn1Spec=EncTGSRepPart())[0]
+    k = int(part["key"]["keytype"])
+    return r, _enctype_table[k], Key(k, part["key"]["keyvalue"].asOctets())
+tgs, cipher2, svc_key = get_tgs(tgt, cipher, session_key, srv)
 print("tgs_rounds=" + ",".join(log))
 # The AP-REQ under the IAKerb OID.
 rep = decoder.decode(tgs, asn1Spec=TGS_REP())[0]

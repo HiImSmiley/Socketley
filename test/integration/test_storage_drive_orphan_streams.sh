@@ -22,8 +22,11 @@ echo "=== Integration: storage drives, streams whose file is gone ==="
 command -v smbclient >/dev/null 2>&1 || { echo "  SKIP: smbclient is not installed"; exit 0; }
 daemon_isolate orphans
 trap daemon_stop EXIT
-SOCKETLEY_STORAGE_ORPHAN_SWEEP=4:3 daemon_start "$BIN"
+# One sweep, 20 s after the runtime's start (a second or two later, as the sweep's tick comes), of streams older than
+# 4 s: the orphan made at once is swept, the young one made a second before it stays.
+SOCKETLEY_STORAGE_ORPHAN_SWEEP=20:4 daemon_start "$BIN"
 drive_start orphans --shards 2
+S=$(date +%s.%N)
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 for i in 1 2 3 4; do s3 "$ANN" -o /dev/null -X PUT --data-binary "file $i" "$U/fotos/live$i.txt"; done
 echo kept > "$T/k"
@@ -33,13 +36,17 @@ n_live=$(find "$SD" -type f 2>/dev/null | wc -l)
 check "four living files have a stream each" "$n_live" 4
 # A stream of an id no file has: a copy of one under another file id.
 one=$(find "$SD" -type f | head -1)
-orphan="$(dirname "$one")/0123456789abcdef.$(basename "$one" | cut -d. -f2)"
+# A stream lies under streams/<the first two hex of its file id>/.
+mkdir -p "$SD/01" "$SD/0f"
+orphan="$SD/01/0123456789abcdef.$(basename "$one" | cut -d. -f2)"
 cp "$one" "$orphan"
-young="$(dirname "$one")/0fedcba987654321.$(basename "$one" | cut -d. -f2)"
-sleep 4
+young="$SD/0f/0fedcba987654321.$(basename "$one" | cut -d. -f2)"
+while [ "$(echo "$(date +%s.%N) < $S + 19" | bc)" = 1 ]; do sleep 0.1; done
 cp "$one" "$young"
 for _ in $(seq 1 30); do [ -e "$orphan" ] || break; sleep 0.5; done
 check "the stream of a file no shard has is swept" "$([ -e "$orphan" ] && echo kept || echo gone)" gone
+[ -e "$orphan" ] && { echo "    | $(date +%T) orphan $(stat -c '%y' "$orphan" | cut -c12-19), runtime up since $(date -d "@${S%.*}" +%T)";
+                      grep -iE 'stream|sweep|orphan' "$SOCKETLEY_DLOG" | tail -4 | sed 's/^/    | /'; }
 check "with a log line" "$([ "$(grep -c 'the streams of a file gone from bucket fotos removed' "$SOCKETLEY_DLOG")" -ge 1 ] && echo yes)" yes
 check "a younger one stays" "$([ -e "$young" ] && echo kept || echo gone)" kept
 check "and the living files' streams stay, whichever shard has the file" "$(find "$SD" -type f -name '*' ! -name '0123456789abcdef.*' ! -name '0fedcba987654321.*' | wc -l)" 4

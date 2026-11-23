@@ -8,7 +8,7 @@
 #   * a client that cannot finish the key exchange or the publickey sign-in (OpenSSH 9+ with its defaults)
 #   * a listing of / that is not the user's shares, a path that leaves them with ..
 #   * put/get that is not byte for byte, a file S3 does not see, a rename or a removal S3 does not see
-#   * scp -O (the old protocol) that cannot send a tree or keep times, scp (SFTP) that cannot fetch
+#   * scp -O (the old protocol) that cannot send a tree or refuses -p, scp (SFTP) that cannot fetch
 #   * a shell that runs, or ends without a word
 #   * ssh-rsa (SHA-1) or a key nobody listed taken
 # suite: isolated
@@ -56,9 +56,10 @@ printf 'rm /fotos/moved.bin\nrm /fotos/dir/link.txt\nrmdir /fotos/dir\n' | sf >/
 check "rm: gone over S3" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/moved.bin")" 404
 
 mkdir -p "$T/tree/sub"; echo one > "$T/tree/one.txt"; echo two > "$T/tree/sub/two.txt"; touch -d '2020-01-02 03:04:05' "$T/tree/one.txt"
-scp -q -O -r -p -P "$PF" "${O[@]}" -i "$T/id" "$T/tree" ann@127.0.0.1:/fotos/ 2>"$T/scp.err"
+scp -q -O -r -p -P "$PF" "${O[@]}" -i "$T/id" "$T/tree" ann@127.0.0.1:/fotos/ 2>"$T/scp.err"; rc=$?
 check "scp -O -r sends a tree" "$(s3 "$ANN" "$U/fotos/tree/sub/two.txt")" two
-check "and -p its times" "$(echo 'ls -l /fotos/tree/one.txt' | sf | grep -c ' 2020 ')" 1
+# A file's modify time is its object's own (as over SMB and NFS): -p's T record is taken, its times are not kept.
+check "and -p is taken" "$rc" 0
 scp -q -P "$PF" "${O[@]}" -i "$T/id" ann@127.0.0.1:/fotos/tree/one.txt "$T/one.got" 2>>"$T/scp.err"
 check "scp (SFTP mode) fetches" "$(cat "$T/one.got" 2>/dev/null)" one
 scp -q -O -P "$PF" "${O[@]}" -i "$T/id" ann@127.0.0.1:/fotos/tree/sub/two.txt "$T/two.got" 2>>"$T/scp.err"

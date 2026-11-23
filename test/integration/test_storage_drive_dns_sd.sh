@@ -34,7 +34,7 @@ cat > "$T/shares" <<'SHARES'
 bucket = fotos
 
 [backup]
-bucket       = tm
+bucket       = tmbackup
 time_machine = 2T
 SHARES
 drive_start drvdnssd --domain example.com --shares "$T/shares" --nfs "127.0.0.1:$PN" --ftp "127.0.0.1:$PF"

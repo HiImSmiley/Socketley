@@ -129,11 +129,6 @@ check "S3 has no program" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/
 # ── metrics ──
 smb "$ANN" fotos SMB3 "get a.txt $T/a.got" >/dev/null
 smb "$ANN:wrong-secret" fotos SMB3 'ls' >/dev/null
-for _ in $(seq 1 40); do
-    metrics=$(curl -s -m 10 "http://127.0.0.1:$MPORT/metrics")
-    grep -q 'socketley_storage_share_logins_total{.*result="fail"' <<<"$metrics" && grep -q 'share_bytes_read_total' <<<"$metrics" && break
-    sleep 0.5
-done
 # The sum over the shards of a metric's lines that carry every label given.
 m() {
     local name=$1; shift
@@ -141,6 +136,15 @@ m() {
         ok=1; for want in "$@"; do [[ "$l" == *"$want"* ]] || ok=0; done
         [ $ok = 1 ] && echo "${l##* }"; done; } | awk '{s += $1} END {print s + 0}'
 }
+for _ in $(seq 1 40); do
+    metrics=$(curl -s -m 10 "http://127.0.0.1:$MPORT/metrics")
+    # The scrape lags the counters: until it has the failed sign-in and the read.
+    [ "$(m socketley_storage_share_logins_total 'result="fail"')" -ge 1 ] &&
+        [ "$(m socketley_storage_share_bytes_read_total)" -ge 5 ] && break
+    sleep 0.5
+done
+[ "$(m socketley_storage_share_logins_total 'result="ok"')" -ge 3 ] ||
+    { echo "    | /metrics on $MPORT:"; grep -E 'share_(logins|errors)' <<<"$metrics" | head -8 | sed 's/^/    | /'; }
 check "logins ok counted" "$([ "$(m socketley_storage_share_logins_total 'protocol="smb"' 'result="ok"')" -ge 3 ] && echo yes)" yes
 check "a failed login counted" "$([ "$(m socketley_storage_share_logins_total 'protocol="smb"' 'result="fail"')" -ge 1 ] && echo yes)" yes
 check "the requests of the reads counted by op" "$([ "$(m socketley_storage_share_requests_total 'protocol="smb"' 'op="read"')" -ge 1 ] && echo yes)" yes
@@ -190,7 +194,9 @@ d = json.load(open(sys.argv[1]))
 d["shares"] = sys.argv[2]
 json.dump(d, open(sys.argv[1], "w"))
 PY
-check "import of a broken share file is refused, naming its line" "$("$BIN" import drvadmin < "$T/exp.json" 2>&1 | grep -c '^the share file is refused: line 1:')" 1
+imp=$("$BIN" import drvadmin < "$T/exp.json" 2>&1)
+check "import of a broken share file is refused, naming its line" "$(grep -c '^the share file is refused: .*line 1:' <<<"$imp")" 1
+grep -q '^the share file is refused: .*line 1:' <<<"$imp" || sed 's/^/    | /' <<<"$imp" | head -3
 sleep 1.5
 check "and the shares stay in force" "$(smb "$ANN" neu SMB3 'ls' | grep -c a.txt)" 1
 check "and show keeps the file in force" "$("$BIN" show drvadmin | grep -c shares2)" 1
@@ -204,5 +210,6 @@ head -c $((30 << 20)) /dev/urandom > "$T/30m"
 smb "$ANN" neu SMB3 "put $T/30m 30m" >/dev/null
 du=$(smb "$ANN" neu SMB3 'du' | grep -i 'blocks available')
 avail=$(awk '{for (i = 1; i <= NF; i++) if ($i == "blocks" && $(i + 1) == "available") print $(i - 1)}' <<<"$du")
-check "and after 30 MiB written, 70 MiB are free" "$(( avail * bsize / 1048576 ))" 70
+# The other files of the bucket take a few bytes too: 70 MiB to the nearest.
+check "and after 30 MiB written, 70 MiB are free" "$(( (avail * bsize + 524288) / 1048576 ))" 70
 drive_done

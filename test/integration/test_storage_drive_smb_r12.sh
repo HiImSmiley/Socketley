@@ -117,7 +117,7 @@ from smbprotocol.create_contexts import CreateContextName, SMB2CreateContextRequ
 from smbprotocol.open import RequestedOplockLevel
 P, KA, SA = (os.environ[k] for k in ("PS", "KA", "SA"))
 holder = Drive(P, KA, SA, "fotos")
-lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16
+lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16; lease["epoch"] = b"\x01\x00"
 ctx = SMB2CreateContextRequest(); ctx["buffer_name"] = CreateContextName.SMB2_CREATE_REQUEST_LEASE_V2; ctx["buffer_data"] = lease
 held, _ = holder.open("held.txt", access=READ | WRITE, contexts=[ctx], oplock=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
 # The holder's connection reads its break and never answers it (smbprotocol does not acknowledge on its own).

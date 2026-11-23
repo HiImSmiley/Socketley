@@ -59,6 +59,8 @@ cat > "$T/krb5.conf" <<CONF
     dns_lookup_realm = false
     rdns = false
     udp_preference_limit = 1
+    # MIT's client would otherwise take the KDC's time from its first error and send a timestamp that fits.
+    kdc_timesync = 0
 [realms]
     EXAMPLE.COM = {
         kdc = 127.0.0.1:$PK
@@ -107,7 +109,13 @@ check "nor a service ticket for the TGT it has" "$(kvno host/example.com@EXAMPLE
 
 # A clock five minutes and more off: the KDC refuses its pre-authentication.
 if command -v faketime >/dev/null 2>&1; then
+    "$BIN" idp-user auth enable alice >/dev/null 2>&1
+    # Disabling revoked the drive passwords issued before it: a new one, which the KDC knows within a few seconds.
+    PW=$("$BIN" idp-user auth drive-password alice add laptop2 2>&1)
+    for _ in $(seq 1 30); do echo "$PW" | kinit alice@EXAMPLE.COM >/dev/null 2>&1 && break; sleep 0.5; done
     kdestroy -q 2>/dev/null
-    check "kinit from a clock six minutes ahead is refused" "$(echo "$PW" | faketime -f '+360s' kinit alice@EXAMPLE.COM 2>&1 | grep -ciE 'skew|clock')" 1
+    sk=$(echo "$PW" | faketime -f '+360s' kinit alice@EXAMPLE.COM 2>&1)
+    check "kinit from a clock six minutes ahead is refused" "$(grep -ciE 'skew|clock' <<<"$sk")" 1
+    grep -qiE 'skew|clock' <<<"$sk" || echo "    | kinit said: ${sk:-nothing}; faketime's date: $(faketime -f '+360s' date -u +%T), now $(date -u +%T)"
 fi
 drive_done
