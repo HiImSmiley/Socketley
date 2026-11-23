@@ -368,4 +368,42 @@ inline bool decode(std::string_view in, op kind, reply& r)
     return false;
 }
 
+// Who asks a version 5 request (move ... disconnect), as the storage judges it before serving it (share_P76 H9b).
+struct v5_asker
+{
+    // The asking runtime by the channel's stamp, empty for the daemon; and the storage runtime's own name.
+    std::string_view from;
+    std::string_view owner;
+    // The request named a principal (an access token), and whether the storage's idp took it, as an admin or not.
+    bool principal{false};
+    bool principal_valid{false};
+    bool principal_admin{false};
+    // The bucket's socketley:runtime tag (the runtime whose make_bucket made it), empty for none.
+    std::string_view bucket_runtime;
+};
+
+// Why a version 5 request may not be served, empty when it may. Without a principal a runtime reaches a bucket of its
+// own (its name, its name and "-...", or one it made); with one it acts as that user, whom the S3 rules judge after.
+// The drives' sessions (op::sessions, op::disconnect) are an admin's: the daemon, the storage's own script, or a
+// principal the idp names an admin.
+inline std::string v5_refusal(op kind, std::string_view bucket, const v5_asker& a)
+{
+    const bool drives_verb = kind == op::sessions || kind == op::disconnect;
+    bool admin = a.from.empty() || a.from == a.owner;
+    if (a.principal)
+    {
+        if (!a.principal_valid)
+            return "the principal is no access token of this storage's --idp runtime";
+        admin = a.principal_admin;
+    }
+    else if (!a.from.empty() && !drives_verb && bucket != a.from &&
+             !(bucket.size() > a.from.size() && bucket.starts_with(a.from) && bucket[a.from.size()] == '-') &&
+             a.bucket_runtime != a.from)
+        return "without a principal the runtime " + std::string(a.from) + " reaches only a bucket of its own: " +
+               std::string(a.from) + ", " + std::string(a.from) + "-..., or one it made";
+    if (drives_verb && !admin)
+        return "only an admin may list or end the network drives' sessions";
+    return {};
+}
+
 }   // namespace socketley::storage_rpc

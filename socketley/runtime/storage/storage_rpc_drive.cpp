@@ -248,34 +248,33 @@ void storage_run::serve_rpc_drive(storage_rpc::request rq, std::string from,
     fs::who w;
     w.protocol = "rpc";
     w.address  = from.empty() ? std::string("daemon") : "runtime " + from;
-    // The daemon, and this storage's own script, are its admins.
-    bool admin = from.empty() || from == m_owner.get_name();
     const bool drives_verb = kind == op::sessions || kind == op::disconnect;
-    if (!rq.principal.empty())
+    storage_rpc::v5_asker asker;
+    asker.from      = from;
+    asker.owner     = m_owner.get_name();
+    asker.principal = !rq.principal.empty();
+    if (asker.principal)
     {
         socketley::idp::session_verifier::who iw;
-        if (!m_idp.enabled() || !m_idp.check_bearer(rq.principal, iw))
+        if (m_idp.enabled() && m_idp.check_bearer(rq.principal, iw))
         {
-            say(refused("AccessDenied", "the principal is no access token of this storage's --idp runtime"));
-            return;
+            asker.principal_valid = true;
+            asker.principal_admin = iw.admin;
+            w.user      = iw.username;
+            w.account   = iw.sub;
+            w.sid       = iw.sid;
+            w.issued_ms = iw.issued_ms;
+            w.principal = iw.sub;
         }
-        w.user      = iw.username;
-        w.account   = iw.sub;
-        w.sid       = iw.sid;
-        w.issued_ms = iw.issued_ms;
-        w.principal = iw.sub;
-        admin       = iw.admin;
     }
-    else if (!from.empty() && !drives_verb && rq.bucket != from && !rq.bucket.starts_with(from + "-") &&
-             rpc_runtime_of(rq.bucket) != from)
+    // The bucket's tag, looked up only where it decides.
+    std::string tagged;
+    if (!asker.principal && !from.empty() && !drives_verb)
+        tagged = rpc_runtime_of(rq.bucket);
+    asker.bucket_runtime = tagged;
+    if (const std::string why = storage_rpc::v5_refusal(kind, rq.bucket, asker); !why.empty())
     {
-        say(refused("AccessDenied", "without a principal the runtime " + from + " reaches only a bucket of its own: " +
-                                        from + ", " + from + "-..., or one it made"));
-        return;
-    }
-    if (drives_verb && !admin)
-    {
-        say(refused("AccessDenied", "only an admin may list or end the network drives' sessions"));
+        say(refused("AccessDenied", why));
         return;
     }
     if (!m_fs_backing)

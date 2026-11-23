@@ -218,3 +218,57 @@ TEST_CASE("a reply cut short, of another version or listing past the bound is re
     many.objects.resize(max_list);
     CHECK(decode(encode(many, op::list), op::list, back));
 }
+
+// ─── version 5: who may ask what ────────────────────────────────────────────
+
+namespace
+{
+
+std::string judged(op kind, std::string_view bucket, std::string_view from, std::string_view tag = {},
+                   int principal = 0)
+{
+    v5_asker a;
+    a.from = from;
+    a.owner = "drive";
+    a.bucket_runtime = tag;
+    // principal: 0 none, 1 one the idp refused, 2 a user's, 3 an admin's.
+    a.principal = principal != 0;
+    a.principal_valid = principal >= 2;
+    a.principal_admin = principal == 3;
+    return v5_refusal(kind, bucket, a);
+}
+
+}   // namespace
+
+TEST_CASE("version 5: without a principal a runtime reaches only a bucket of its own")
+{
+    // The daemon reaches every bucket; the storage's own script is a runtime here like any other (an admin only for
+    // the drives' sessions, below).
+    CHECK(judged(op::move, "fotos", "") == "");
+    CHECK(judged(op::move, "fotos", "drive") != "");
+    CHECK(judged(op::move, "drive-backup", "drive") == "");
+    // A runtime: its name, its name and "-...", or one it made (the socketley:runtime tag).
+    CHECK(judged(op::move_prefix, "mail", "mail") == "");
+    CHECK(judged(op::changes_since, "mail-archive", "mail") == "");
+    CHECK(judged(op::versions, "postfach", "mail", "mail") == "");
+    // Not a user's bucket, not one another runtime made, not one whose name merely begins like its own.
+    CHECK(judged(op::move, "fotos", "mail").starts_with("without a principal the runtime mail"));
+    CHECK(judged(op::restore, "postfach", "mail", "sync") != "");
+    CHECK(judged(op::move, "mailbox", "mail") != "");
+    CHECK(judged(op::move, "mail-", "mail") == "");
+}
+
+TEST_CASE("version 5: a principal is the user it names, and the drives' sessions are an admin's")
+{
+    // A token the idp did not take is refused, whatever bucket.
+    CHECK(judged(op::move, "mail", "mail", {}, 1) == "the principal is no access token of this storage's --idp runtime");
+    // A user's token reaches any bucket here; the S3 rules judge the user after.
+    CHECK(judged(op::move, "fotos", "mail", {}, 2) == "");
+    // sessions and disconnect: the daemon, the storage's own script, an admin's token; no other runtime.
+    CHECK(judged(op::sessions, "", "") == "");
+    CHECK(judged(op::disconnect, "", "drive") == "");
+    CHECK(judged(op::sessions, "", "mail") == "only an admin may list or end the network drives' sessions");
+    CHECK(judged(op::sessions, "mail", "mail") != "");
+    CHECK(judged(op::sessions, "", "mail", {}, 2) != "");
+    CHECK(judged(op::sessions, "", "mail", {}, 3) == "");
+}
