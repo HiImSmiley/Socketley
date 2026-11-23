@@ -1219,6 +1219,14 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         if (auto e = may_index(w, uid, false))
             return fail(*e);
+        // editDocumentsByFunction runs a Rhai function over the documents; the runtime runs no scripts of any kind.
+        if (p.size() == 4 && p[3] == "edit")
+        {
+            api_error e = api_fail("not_implemented", "Editing documents by a function is not done here: socketley runs no "
+                                                      "scripts. Fetch the documents, change them and send them again.");
+            e.status = 501;
+            return fail(e);
+        }
         if (!index_uid_valid(uid))
             return fail(api_fail("invalid_index_uid", "`" + uid + "` is not a valid index uid. Index uid can be an integer or a "
                                                                   "string containing only alphanumeric characters, hyphens (-) "
