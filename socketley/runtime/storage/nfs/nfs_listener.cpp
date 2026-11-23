@@ -167,9 +167,9 @@ bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<st
     m_box_path = std::move(path_of);
     return m_box->open(m_box_path(shard), [this](int fd, std::string backlog)
     {
+        // adopt() closes a descriptor it does not keep: closing it here too would close whatever took its number.
         m_adopting = true;
-        if (!m_server.adopt(fd, backlog))
-            ::close(fd);
+        m_server.adopt(fd, backlog);
         m_adopting = false;
     }, why);
 }

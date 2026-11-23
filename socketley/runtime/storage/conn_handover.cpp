@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "../../shared/loop/event_loop.h"
+#include "../../shared/net/unix_listener.h"
 
 namespace socketley::storage
 {
@@ -54,6 +55,14 @@ bool handover_box::open(const std::string& path, std::function<void(int, std::st
     sockaddr_un a;
     if (!address_of(path, a, why))
         return false;
+    // The daemon's node directory is made only for a runtime that has a node beside its port, which one with --tls
+    // has not: made (or checked as this user's own and private) here, or no shard's mailbox could be bound.
+    if (const std::string dir = socketley::unix_sock::node_dir_of(path);
+        !dir.empty() && !socketley::unix_sock::secure_node_dir(dir))
+    {
+        why = "the node directory " + dir + " is not this user's own and private";
+        return false;
+    }
     const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
     {

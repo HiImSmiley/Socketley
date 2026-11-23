@@ -414,6 +414,10 @@ Three more come with the fleet:
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
 - Network drives (SMB, NFS, SFTP):
+  - A storage with `--tls` and more than one shard now hands each SMB and NFS
+    connection to the shard its client belongs to. Before, the shards' mailbox
+    could not be made without the node directory, which such a storage has
+    not, and every shard served the connections it took.
   - A file renamed onto the name of a folder, or a folder onto the name of a
     file, is now refused, as Windows and Samba refuse it. Before, it left a
     file and a folder of one name side by side.
