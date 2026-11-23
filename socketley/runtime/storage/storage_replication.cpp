@@ -176,6 +176,9 @@ bool storage_run::node_change(const change_note& n, cluster_change& out) const
     // A lifecycle rule's change is every node's own, since each runs the bucket's rules.
     if (!m_repl.has_nodes() || n.who.cluster || n.event == ev_lc_delete || n.event == ev_lc_marker)
         return false;
+    // A renamed file's old name goes with its rename ('v'), which would otherwise race its removal to the other node.
+    if (n.renamed_away && m_store.bucket_versioning(n.bucket) == versioning::off)
+        return false;
     out = cluster_change{};
     out.bucket = n.bucket;
     out.key    = n.key;

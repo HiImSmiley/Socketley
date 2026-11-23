@@ -2286,6 +2286,7 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
             n.key    = rm->key;
             n.who    = rm->who;
             n.event  = rm->cause == change_cause::lifecycle ? ev_lc_delete : ev_delete;
+            n.renamed_away = rm->cause == change_cause::renamed;
             n.mtime_ms = when;
             n.stamp    = cluster_stamp_text({{static_cast<uint64_t>(when) * 1000, "null", false}, when});
             n.absent   = !rm->existed;

@@ -470,6 +470,8 @@ struct change_note
     std::string stamp;
     // A removal of a key this node did not have, which only the other nodes of a cluster are told, since they may.
     bool        absent{false};
+    // The old name of a renamed file, whose removal the rename's own change ('v' to a cluster) carries.
+    bool        renamed_away{false};
     // A write that replaces an object the key had, and the key a rename's new name was the old one of.
     bool        existed{false};
     std::string renamed_from;

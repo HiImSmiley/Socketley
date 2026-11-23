@@ -295,7 +295,11 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
                 };
                 if (s != st::ok || is_delete_marker(m) || m.etag() != etag)
                 {
-                    fetch();
+                    // The old name goes here too, whatever it held, as the rename took it there; then the bytes come.
+                    if (s == st::ok && !is_delete_marker(m))
+                        m_store.remove_version(bucket, from, {}, [fetch](remove_result) { fetch(); }, false, who);
+                    else
+                        fetch();
                     return;
                 }
                 m_store.move(bucket, from, to, true, who, [this, answer, fetch](st r)
