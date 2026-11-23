@@ -1177,6 +1177,19 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 409, "A file's Destination is a file.\n");
                 return;
             }
+            // A share's veto and extensions_denied hold the name a COPY or MOVE makes as they hold a PUT's.
+            if (const dav_view* v = cc->dav_share.get(); v && v->guards() && v->bucket == dst_b)
+            {
+                fs::share sh;
+                sh.prefix = v->prefix;
+                sh.veto = v->veto;
+                sh.denied_ext = v->denied_ext;
+                if (fs::vetoed(sh, dst_k) || fs::ext_denied(sh, dst_k))
+                {
+                    app_reply(cc, 403, "The share does not let a file of that name be made.\n");
+                    return;
+                }
+            }
             if (dst_b == b && dst_k == k)
             {
                 app_reply(cc, 403, "A file is not copied or moved onto itself.\n");
