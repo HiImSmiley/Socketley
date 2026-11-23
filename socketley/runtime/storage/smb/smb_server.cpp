@@ -6093,9 +6093,11 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
             r(status::not_found, {});
             return;
         }
+        // This node first, by the name the client reached it by (an address, a name without --domain), which it can
+        // reach again; then the other nodes.
         std::vector<std::string> targets;
-        for (const std::string& host : m_cfg.dfs_targets)
-            targets.push_back("\\" + host + "\\" + std::string(parts[1]));
+        for (size_t i = 0; i < m_cfg.dfs_targets.size(); ++i)
+            targets.push_back("\\" + (i == 0 ? std::string(parts[0]) : m_cfg.dfs_targets[i]) + "\\" + std::string(parts[1]));
         const std::string consumed = "\\" + std::string(parts[0]) + "\\" + std::string(parts[1]);
         const std::string out = build_dfs_referral(consumed, targets, 300);
         if (out.size() > q.max_output)
