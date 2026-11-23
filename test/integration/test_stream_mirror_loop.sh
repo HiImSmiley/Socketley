@@ -8,6 +8,8 @@
 #   * a mirror whose records sit at other offsets than the source's, or miss some
 #   * a produce to a mirror taken before `mirror promote`, or refused after it
 #   * a site that mirrors back a mirror of its own records (the loop), or one refused for another site's
+#   * a chain (a site mirroring a mirror) taking the middle site for the origin, so the first takes its records back
+#   * a source's mirror.origin of any length taken (a cluster id is 22 characters; one past 64 is no origin)
 #   * mirror.origin not kept, or kept after promote (the promoted topic's records are its own from then on)
 set -uo pipefail
 
@@ -29,13 +31,16 @@ daemon_isolate streammirrorloop
 T=$SOCKETLEY_TMPD
 PA=$((SL_PORT_BASE + 1806))
 PB=$((SL_PORT_BASE + 1807))
+PC=$((SL_PORT_BASE + 1808))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create stream hq -p "$PA" --shards 1 --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB" -s >/dev/null 2>&1 \
+"$BIN" create stream hq -p "$PA" --shards 1 --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB,third=127.0.0.1:$PC" -s >/dev/null 2>&1 \
     || bad "the head office's stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" create stream branch -p "$PB" --shards 1 --anonymous --dir "$T/b" --replicate "hq=127.0.0.1:$PA" -s >/dev/null 2>&1 \
     || bad "the branch's stream is made" ""
-for q in "$PA" "$PB"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
+"$BIN" create stream third -p "$PC" --shards 1 --anonymous --dir "$T/c" --replicate "branch=127.0.0.1:$PB" -s >/dev/null 2>&1 \
+    || bad "a third site's stream is made" ""
+for q in "$PA" "$PB" "$PC"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 "$BIN" hq topic create orders --partitions 2 >/dev/null 2>&1 || bad "hq makes orders" ""
 "$BIN" branch topic create orders --partitions 1 >/dev/null 2>&1 || bad "the branch makes orders of its own" ""
 
@@ -87,6 +92,34 @@ out=$("$BIN" hq mirror add loop --from branch:hq.orders 2>&1); rc=$?
     || bad "a mirror of this site's own records is refused" "rc $rc: $out"
 show=$("$BIN" branch topic show hq.orders 2>&1)
 grep -q 'mirror.origin=' <<<"$show" && ok || bad "the mirror keeps where its records began" "$show"
+
+# A chain: a third site mirrors the branch's copy of hq's records. Its copy keeps hq as their origin, not the
+# branch it copied them from, so hq still refuses to take them back from the third site.
+out=$("$BIN" third mirror add hq.orders --from branch:hq.orders 2>&1)
+grep -q mirroring <<<"$out" && ok || bad "a third site mirrors the branch's mirror (a chain)" "$out"
+o_branch=$(sed -n 's/.*mirror.origin=\([^ ,]*\).*/\1/p' <<<"$show" | head -1)
+o_third=""
+for _ in $(seq 1 40); do
+    o_third=$("$BIN" third topic show hq.orders 2>&1 | sed -n 's/.*mirror.origin=\([^ ,]*\).*/\1/p' | head -1)
+    [ -n "$o_third" ] && break; sleep 0.25
+done
+[ -n "$o_branch" ] && [ "$o_third" = "$o_branch" ] && ok || bad "down the chain the origin stays hq's" "branch '$o_branch', third '$o_third'"
+out=$("$BIN" hq mirror add loop3 --from third:hq.orders 2>&1); rc=$?
+[ $rc -ne 0 ] && grep -q 'mirroring it back would copy them in a loop' <<<"$out" && ok \
+    || bad "hq refuses its own records from the chain's end too" "rc $rc: $out"
+
+# A source's mirror.origin past a cluster id's length (64) is no origin of ours: the mirror takes the source's own.
+long=$(head -c 1000 /dev/zero | tr '\0' x)
+"$BIN" hq topic create longorigin --partitions 1 >/dev/null 2>&1
+"$BIN" hq topic alter longorigin --config "mirror.origin=$long" >/dev/null 2>&1
+out=$("$BIN" branch mirror add hq.longorigin --from hq:longorigin 2>&1)
+o_long=""
+for _ in $(seq 1 40); do
+    o_long=$("$BIN" branch topic show hq.longorigin 2>&1 | sed -n 's/.*mirror.origin=\([^ ,]*\).*/\1/p' | head -1)
+    [ -n "$o_long" ] && break; sleep 0.25
+done
+[ -n "$o_branch" ] && [ "$o_long" = "$o_branch" ] && ok \
+    || bad "a source's 1000-character mirror.origin is ignored, the source's own cluster id taken" "${o_long:0:80} vs $o_branch ($out)"
 
 out=$("$BIN" branch mirror promote hq.orders 2>&1)
 grep -q 'a topic of its own' <<<"$out" && ok || bad "a mirror is promoted" "$out"
