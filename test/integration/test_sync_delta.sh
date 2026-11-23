@@ -10,6 +10,7 @@
 #   * the delta not used: delta_carried stays 0 and the whole file goes again
 #   * the signature, the tokens or the rebuild wrong: the storage's object differs from the file
 #   * literals sent for blocks the storage has: delta_literal_bytes near the file's size
+#   * a file written to while its difference was read sent whole, or carried twice: carried counts it more than once
 #   * a target without the extension sent tokens it cannot read, or nothing: the object there differs or is old
 set -uo pipefail
 
@@ -113,6 +114,17 @@ printf 'XXXX' | dd of="$T/stage.img" bs=1 seek=$((40 << 20)) conv=notrunc 2>/dev
 touch -d '2024-05-06 08:09:10' "$T/stage.img"
 place "$T/src/disk.img"
 until_st 60 up delta_carried 2 || bad "changed again, carried as its difference" "$(st up delta_carried) / $(st up last_error)"
+expect "and the object is the file" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
+
+# Changed in place and touched at once, as a running VM's image is: written to while it is read, it goes again once it
+# is written -- as its difference, once, and not whole.
+lit0=$(st up delta_literal_bytes)
+head -c $((1 << 20)) /dev/urandom | dd of="$T/src/disk.img" bs=1M seek=7 conv=notrunc 2>/dev/null
+touch -d '2024-05-06 09:10:11' "$T/src/disk.img"
+until_st 60 up delta_carried 3 || bad "changed in place, carried as its difference" "$(st up delta_carried) / $(st up last_error)"
+expect "once" "$(st up carried)" 4
+lit=$(( $(st up delta_literal_bytes) - lit0 ))
+expect "its change and not the file" "$([ "$lit" -lt $((2 << 20)) ] && echo yes || echo "no: $lit")" yes
 expect "and the object is the file" "$(remote_sha "$P" vms/disk.img)" "$(sha "$T/src/disk.img")"
 
 # The target that knows no ?x-socketley-delta: the file whole, as before.
