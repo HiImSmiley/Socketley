@@ -2030,8 +2030,9 @@ bool read_toc(std::string_view tail, uint64_t size, std::vector<toc_entry>& out)
 {
     if (tail.size() < 8)
         return false;
-    const uint32_t len = bytes::load32(tail.data() + tail.size() - 8);
-    if (len + 8 > tail.size())
+    // In 64 bits: a length near 4 GiB wrapped past the check in 32 and sent substr past the end.
+    const uint64_t len = bytes::load32(tail.data() + tail.size() - 8);
+    if (len + 8 > tail.size() || len + 8 > size)
         return false;
     std::string_view t = tail.substr(tail.size() - 8 - len, len);
     size_t at = 0;
@@ -2052,7 +2053,7 @@ bool read_toc(std::string_view tail, uint64_t size, std::vector<toc_entry>& out)
             return false;
         e.crc = bytes::load32(t.data() + at);
         at += 4;
-        if (e.at < 8 || e.at + e.len > toc_at || e.count > 0xffffffffu)
+        if (e.at < 8 || e.len > toc_at || e.at > toc_at - e.len || e.count > 0xffffffffu)
             return false;
         out.push_back(std::move(e));
     }
