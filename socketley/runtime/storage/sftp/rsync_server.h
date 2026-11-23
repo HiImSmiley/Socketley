@@ -200,6 +200,8 @@ private:
     std::function<void()> m_gen_done;
     // The client's answers still owed to the ends of lists this side sent, which are no phase's end.
     int m_echoes_owed{0};
+    // The receiver: how many of the lists from the first kept have been told done.
+    size_t m_told{0};
     // A list taken in: the folder entry before it, its entries, its folders numbered; and the first list let go of.
     void start_list(std::vector<entry> items, int32_t parent);
     void add_dirs(size_t from, size_t to, int32_t parent);

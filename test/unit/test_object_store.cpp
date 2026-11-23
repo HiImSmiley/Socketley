@@ -1074,7 +1074,8 @@ TEST_CASE("the ring of changes gives a shard's changes in order, a removal as re
     // A number this shard never gave is not answered as nothing new.
     CHECK_FALSE(r.store->changes_after("bkt", "", mark + 1000, 100, got, more));
 
-    // Past changes_kept changes, what came before the oldest kept is answered "list again", and what is kept still is.
+    // Past changes_kept changes, a number from before the bucket's own changes left the ring is answered "list
+    // again"; the mark it then has stays good while only other buckets' changes go on leaving it.
     for (size_t i = 0; i < object_store::changes_kept; ++i)
         REQUIRE(r.put("other", "k", "v").status == st::ok);
     CHECK_FALSE(r.store->changes_after("bkt", "", start, 100, got, more));

@@ -576,7 +576,8 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
         case op::make_bucket:
         {
             m_rpc[ticket] = std::make_shared<rpc_state>();
-            m_store.create_bucket(rq.bucket, {}, [this, ticket, answer, bucket = rq.bucket, from](st s) {
+            // Made on every shard, as an S3 CreateBucket is: a request after it may land on any of them.
+            m_node.create_bucket(rq.bucket, {}, [this, ticket, answer, bucket = rq.bucket, from](st s) {
                 // Answered by stop_rpc() already when the runtime stopped first.
                 if (!m_rpc.count(ticket))
                     return;

@@ -1031,24 +1031,24 @@ void rsync_server::count_got(size_t ndx)
         }
 }
 
-// The receiver's side of a list's end (generator.c check_for_finished_files): the first list, once generated and
-// all its files have come, is told done -- unless it is the one the client may still add to, which is done only
-// once the client has said no list follows. Each done but the last is answered by the client and is no phase's end.
+// The receiver's side of a list's end (generator.c check_for_finished_files): the first list not yet told done,
+// once generated and all its files have come, is told so -- unless it is the one the client may still add to,
+// which is told only once the client has said no list follows. Each but the last is answered by the client, which
+// is no phase's end and comes after whatever else the client says of that list: the list is let go of then.
 void rsync_server::lists_done()
 {
     if (!m_inc || m_stage == stage::done)
         return;
-    while (!m_flists.empty())
+    while (m_told < m_flists.size())
     {
-        const flist& f = m_flists.front();
+        const flist& f = m_flists[m_told];
         if (!f.generated || f.got < f.asked)
             return;
-        if (m_flists.size() == 1 && !m_flist_eof)
+        if (m_told + 1 == m_flists.size() && !m_flist_eof)
             return;
         m_w.ndx(rsync::ndx_done);
         put(m_w.take());
-        free_front();
-        if (!m_flists.empty())
+        if (++m_told < m_flists.size())
             ++m_echoes_owed;
     }
 }
@@ -1651,10 +1651,12 @@ bool rsync_server::read_files()
         {
             m_in.erase(0, r.used());
             m_rd_ndx = st;
-            // The client's answer to a list told done is no phase's end.
+            // The client's answer to a list told done is no phase's end; the list is let go of.
             if (m_echoes_owed > 0)
             {
                 --m_echoes_owed;
+                free_front();
+                --m_told;
                 continue;
             }
             answer_done();

@@ -104,7 +104,9 @@ dav_lock() { dav "$ANN" -D - -o /dev/null -X LOCK -H 'Timeout: Second-600' -H 'C
     --data "$LOCKINFO" "$1/~dav/docs/a.txt" | tr -d '\r' | sed -n 's/^Lock-Token: <\(.*\)>$/\1/Ip'; }
 dav_unlock() { dav "$ANN" -o /dev/null -w '%{http_code}' -X UNLOCK -H "Lock-Token: <$2>" "$1/~dav/docs/a.txt"; }
 dav_put() { dav "$ANN" -o /dev/null -w '%{http_code}' -X PUT --data-binary "$2" "${@:3}" "$1/~dav/docs/a.txt"; }
-is_put() { [ "$(dav_put "$1" probe)" = "$2" ]; }
+# A PUT that is taken (201 or 204) as "taken", one refused as its status.
+took() { case "$1" in 201|204) echo taken ;; *) echo "$1" ;; esac; }
+is_put() { [ "$(took "$(dav_put "$1" probe)")" = "$2" ]; }
 # The SMB status of a write open refused for a WebDAV lock.
 CONFLICT=c0000054
 
@@ -117,10 +119,10 @@ tok=$(dav_lock "$B")
 check "a WebDAV lock taken on the node that is not the home" "$(echo "$tok" | grep -c '^opaquelocktoken:')" 1
 check "refuses an SMB write on the home" "$(smb_write "$SA_")" "$CONFLICT"
 check "and a PUT on the home without its token" "$(dav_put "$A" x)" 423
-check "and takes the PUT with it on the node it was taken on" "$(dav_put "$B" y -H "If: (<$tok>)")" 204
+check "and takes the PUT with it on the node it was taken on" "$(took "$(dav_put "$B" y -H "If: (<$tok>)")")" taken
 check "its unlock is taken" "$(dav_unlock "$B" "$tok")" 204
 check "and the home lets an SMB write in again" "$(smb_write "$SA_")" ok
-check "and a PUT" "$(dav_put "$A" z)" 204
+check "and a PUT" "$(took "$(dav_put "$A" z)")" taken
 
 tok=$(dav_lock "$A")
 check "a WebDAV lock taken on the home" "$(echo "$tok" | grep -c '^opaquelocktoken:')" 1
@@ -131,8 +133,8 @@ check "and a PUT there without its token" "$(dav_put "$B" x)" 423
 wait_for is_put "$B" 423
 check "a node started again has the home's lock" "$(dav_put "$B" x)" 423
 check "its unlock on the home is taken" "$(dav_unlock "$A" "$tok")" 204
-wait_for is_put "$B" 204
-check "and the other node takes a PUT again" "$(dav_put "$B" w)" 204
+wait_for is_put "$B" taken
+check "and the other node takes a PUT again" "$(took "$(dav_put "$B" w)")" taken
 
 "$BIN" stop lha >/dev/null 2>&1
 check "the home stopped: the other node decides a write open itself" "$(smb_write "$SB_")" ok

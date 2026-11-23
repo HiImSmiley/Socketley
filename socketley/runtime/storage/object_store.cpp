@@ -1273,9 +1273,15 @@ void object_store::note_change(const bucket& b, const std::string& key)
     m_changes.push_back({++m_change_seq, b.name, key, it == b.objects.end() || is_delete_marker(it->second)});
     if (m_changes.size() > changes_kept)
     {
-        m_changes_lost = m_changes.front().seq;
+        m_changes_lost[m_changes.front().bucket] = m_changes.front().seq;
         m_changes.pop_front();
     }
+}
+
+uint64_t object_store::changes_lost(std::string_view bucket_name) const
+{
+    const auto it = m_changes_lost.find(std::string(bucket_name));
+    return it == m_changes_lost.end() ? 0 : it->second;
 }
 
 bool object_store::changes_after(std::string_view bucket_name, std::string_view prefix, uint64_t after, size_t max,
@@ -1283,7 +1289,7 @@ bool object_store::changes_after(std::string_view bucket_name, std::string_view 
 {
     out.clear();
     more = false;
-    if (after < m_changes_lost || after > m_change_seq)
+    if (after < changes_lost(bucket_name) || after > m_change_seq)
         return false;
     // The ring is in order: the first change past `after` is found by its number.
     const auto from = std::lower_bound(m_changes.begin(), m_changes.end(), after + 1,
@@ -1306,7 +1312,7 @@ uint64_t object_store::changes_mark(std::string_view bucket_name, std::string_vi
     for (auto it = m_changes.rbegin(); it != m_changes.rend(); ++it)
         if (it->bucket == bucket_name && std::string_view(it->key).substr(0, prefix.size()) == prefix)
             return it->seq;
-    return m_changes_lost;
+    return changes_lost(bucket_name);
 }
 
 uint64_t object_store::folder_change_count(std::string_view bucket_name, std::string_view folder)
