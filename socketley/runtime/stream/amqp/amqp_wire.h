@@ -77,10 +77,12 @@ struct value
     std::string s;         // S x
     std::vector<field> fields;   // F
     std::vector<value> array;   // A
-    static value str(std::string_view v) { value x; x.type = 'S'; x.s = std::string(v); return x; }
-    static value i64(int64_t v) { value x; x.type = 'l'; x.i = v; return x; }
-    static value boolean(bool v) { value x; x.type = 't'; x.i = v ? 1 : 0; return x; }
-    static value stamp(int64_t secs) { value x; x.type = 'T'; x.i = secs; return x; }
+    // Defined below `field`: a value made here needs `field` whole (clang instantiates vector<field>'s destructor
+    // at the first value constructed, GCC only where it is used).
+    static value str(std::string_view v);
+    static value i64(int64_t v);
+    static value boolean(bool v);
+    static value stamp(int64_t secs);
     static value of(std::vector<field> t);
     // Whether it is a number of any width, and as one.
     bool numeric() const;
@@ -91,6 +93,11 @@ struct field
     value v;
 };
 using table = std::vector<field>;
+
+inline value value::str(std::string_view v) { value x; x.type = 'S'; x.s = std::string(v); return x; }
+inline value value::i64(int64_t v) { value x; x.type = 'l'; x.i = v; return x; }
+inline value value::boolean(bool v) { value x; x.type = 't'; x.i = v ? 1 : 0; return x; }
+inline value value::stamp(int64_t secs) { value x; x.type = 'T'; x.i = secs; return x; }
 
 inline value value::of(table t)
 {
