@@ -84,6 +84,8 @@ struct achannel
 
 struct aconn : socketley::http::server_conn
 {
+    // The connection's own number (an exclusive queue's owner): server_conn's `id` is its conn_server's key.
+    uint64_t serial{0};
     // header, start sent, tune sent (signed in), open, closing (connection.close sent).
     enum class phase : uint8_t { header, start, tune, open, closing } ph{phase::header};
     uint16_t channel_max{2047};

@@ -280,7 +280,7 @@ std::string nats_front::info(const nconn& c) const
                     q(std::string(m_run.m_owner.get_name())) +
                     ",\"version\":\"2.11.0\",\"proto\":1,\"go\":\"socketley\",\"host\":\"0.0.0.0\",\"port\":" +
                     std::to_string(m_run.m_owner.get_nats_port()) + ",\"headers\":true,\"max_payload\":" +
-                    std::to_string(max_payload) + ",\"jetstream\":true,\"client_id\":" + std::to_string(c.id) +
+                    std::to_string(max_payload) + ",\"jetstream\":true,\"client_id\":" + std::to_string(c.serial) +
                     ",\"client_ip\":" + q(c.client);
     if (auth)
         o += ",\"auth_required\":true";
@@ -295,7 +295,7 @@ void nats_front::accepted(const std::shared_ptr<socketley::http::server_conn>& s
 {
     auto c = std::static_pointer_cast<nconn>(sc);
     c->client = socketley::http::key_bar::client(c->peer, {});
-    c->id = m_next_conn++;
+    c->serial = m_next_conn++;
     c->last_ping_ms = socketley::wall::now_ms_coarse();
     m_conns.push_back(c);
     c->queue_out(info(*c));
@@ -320,7 +320,7 @@ void nats_front::bridge_open(uint32_t shard, uint64_t id, const sockaddr_storage
     auto c = std::make_shared<nconn>();
     c->peer = peer;
     c->client = socketley::http::key_bar::client(c->peer, {});
-    c->id = m_next_conn++;
+    c->serial = m_next_conn++;
     c->last_ping_ms = socketley::wall::now_ms_coarse();
     c->bridge = [this, shard, id](nconn& nc) {
         // Whatever it was answered goes to the web port's connection, and its end when it is closed.
@@ -441,6 +441,7 @@ void nats_front::connect(const std::shared_ptr<nconn>& c, std::string_view json)
     if (!rd.document(doc))
         return err(c, "Invalid CONNECT", true);
     c->verbose = bool_of(doc, "verbose", false);
+    c->pedantic = bool_of(doc, "pedantic", false);
     c->headers = bool_of(doc, "headers", false);
     c->no_responders = bool_of(doc, "no_responders", false);
     c->echo = bool_of(doc, "echo", true);
@@ -605,7 +606,10 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
         const std::string reply = f.size() == need + 1 ? std::string(f[2]) : std::string();
         const std::string_view body = in.substr(nl + 2, total);
         in.remove_prefix(nl + 2 + total + 2);
-        if (!valid_subject(subject, false))
+        // A wildcard in a published subject is refused only to a pedantic client, as nats-server does: nats.go
+        // publishes $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter> with the filter's wildcards in it, and closes
+        // its connection on the -ERR.
+        if (!valid_subject(subject, !c->pedantic))
         {
             err(c, "Invalid Publish Subject", false);
             return true;

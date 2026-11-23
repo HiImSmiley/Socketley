@@ -279,7 +279,7 @@ void amqp_front::accepted(const std::shared_ptr<socketley::http::server_conn>& s
 {
     auto c = std::static_pointer_cast<aconn>(sc);
     c->client = socketley::http::key_bar::client(c->peer, {});
-    c->id = m_next_conn++;
+    c->serial = m_next_conn++;
     c->last_in_ms = c->last_out_ms = socketley::wall::now_ms_coarse();
     std::erase_if(m_conns, [](const std::weak_ptr<aconn>& w) { return w.expired(); });
     m_conns.push_back(c);
@@ -311,7 +311,7 @@ void amqp_front::closing(const std::shared_ptr<socketley::http::server_conn>& sc
     // Its exclusive queues go with it.
     std::vector<std::string> mine;
     for (const auto& [k, q] : m_queues)
-        if (q->exclusive && q->owner == c->id)
+        if (q->exclusive && q->owner == c->serial)
             mine.push_back(k);
     for (const auto& k : mine)
         delete_queue(k, false);
@@ -771,7 +771,7 @@ bool amqp_front::ensure_queue(const std::shared_ptr<aconn>& c, const std::string
     q->durable = !exclusive;
     q->exclusive = exclusive;
     q->auto_delete = false;
-    q->owner = exclusive ? c->id : 0;
+    q->owner = exclusive ? c->serial : 0;
     q->last_used_ms = socketley::wall::now_ms_coarse();
     if (q->topic.size() > 249)
     {
@@ -1274,7 +1274,7 @@ void amqp_front::queue_declare(const std::shared_ptr<aconn>& c, achannel& ch, a:
     if (it != m_queues.end())
     {
         queue& q = *it->second;
-        if (q.exclusive && q.owner != c->id)
+        if (q.exclusive && q.owner != c->serial)
             return close_channel(c, ch, a::code::resource_locked,
                                  "RESOURCE_LOCKED - cannot obtain exclusive access to locked " + where, id);
         if (!may_conn(*c, acl_op::describe, q.topic))
@@ -1315,7 +1315,7 @@ void amqp_front::queue_declare(const std::shared_ptr<aconn>& c, achannel& ch, a:
     q->topic = topic_of(c->vhost, name);
     q->durable = durable;
     q->exclusive = exclusive;
-    q->owner = exclusive ? c->id : 0;
+    q->owner = exclusive ? c->serial : 0;
     q->auto_delete = auto_delete;
     const std::string type = a::text_of(args, "x-queue-type");
     if (!type.empty() && type != "classic" && type != "quorum" && type != "stream")
@@ -1391,7 +1391,7 @@ void amqp_front::queue_bind(const std::shared_ptr<aconn>& c, achannel& ch, a::re
     auto q = m_queues.find(queue_key(c->vhost, qname));
     if (q == m_queues.end())
         return close_channel(c, ch, a::code::not_found, "NOT_FOUND - no queue '" + qname + "' in vhost '" + c->vhost + "'", id);
-    if (q->second->exclusive && q->second->owner != c->id)
+    if (q->second->exclusive && q->second->owner != c->serial)
         return close_channel(c, ch, a::code::resource_locked, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '" + qname + "'", id);
     if (!may_conn(*c, acl_op::write, q->second->topic) || !may_conn(*c, acl_op::read, topic_of(c->vhost, ex)))
         return close_channel(c, ch, a::code::access_refused, "ACCESS_REFUSED - access to queue '" + qname + "' refused", id);
@@ -1476,7 +1476,7 @@ void amqp_front::queue_delete(const std::shared_ptr<aconn>& c, achannel& ch, a::
     if (auto it = m_queues.find(key); it != m_queues.end())
     {
         queue& q = *it->second;
-        if (q.exclusive && q.owner != c->id)
+        if (q.exclusive && q.owner != c->serial)
             return close_channel(c, ch, a::code::resource_locked, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '" + qname + "'", id);
         if (!may_conn(*c, acl_op::del, q.topic))
             return close_channel(c, ch, a::code::access_refused, "ACCESS_REFUSED - access to queue '" + qname + "' refused", id);
@@ -2437,7 +2437,7 @@ void amqp_front::consume(const std::shared_ptr<aconn>& c, achannel& ch, a::reade
     k->no_ack = no_ack;
     k->exclusive = exclusive;
     k->prefetch = ch.prefetch_consumer;
-    k->member = "amqp-" + std::to_string(c->id) + "-" + std::to_string(ch.id) + "-" + tag;
+    k->member = "amqp-" + std::to_string(c->serial) + "-" + std::to_string(ch.id) + "-" + tag;
     const auto ok = [&] {
         if (nowait)
             return;
@@ -2461,7 +2461,7 @@ void amqp_front::consume(const std::shared_ptr<aconn>& c, achannel& ch, a::reade
     if (it == m_queues.end())
         return close_channel(c, ch, a::code::not_found, "NOT_FOUND - no queue '" + qname + "' in vhost '" + c->vhost + "'", id);
     queue& q = *it->second;
-    if (q.exclusive && q.owner != c->id)
+    if (q.exclusive && q.owner != c->serial)
         return close_channel(c, ch, a::code::resource_locked, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '" + qname + "'", id);
     if (!may_conn(*c, acl_op::read, q.topic) ||
         (!c->admin && !m_run.may_as(c->principal, c->peer, acl_op::read, acl_resource::group, q.topic, nullptr)))
@@ -2560,7 +2560,7 @@ void amqp_front::get(const std::shared_ptr<aconn>& c, achannel& ch, a::reader& r
     if (it == m_queues.end())
         return close_channel(c, ch, a::code::not_found, "NOT_FOUND - no queue '" + qname + "' in vhost '" + c->vhost + "'", id);
     queue& q = *it->second;
-    if (q.exclusive && q.owner != c->id)
+    if (q.exclusive && q.owner != c->serial)
         return close_channel(c, ch, a::code::resource_locked, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '" + qname + "'", id);
     if (q.stream)
         return close_channel(c, ch, a::code::precondition_failed, "PRECONDITION_FAILED - basic.get is not served by stream queues", id);
@@ -2576,7 +2576,7 @@ void amqp_front::get(const std::shared_ptr<aconn>& c, achannel& ch, a::reader& r
     share::partition_state* st = p && p->log ? state(q, *p) : nullptr;
     if (!st)
         return empty();
-    const std::string member = "amqp-" + std::to_string(c->id) + "-" + std::to_string(ch.id);
+    const std::string member = "amqp-" + std::to_string(c->serial) + "-" + std::to_string(ch.id);
     const int64_t now = socketley::wall::now_ms();
     const int64_t end = deliver_end(*p);
     const share::limits& l = m_limits[q.topic];

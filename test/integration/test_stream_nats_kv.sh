@@ -9,6 +9,11 @@
 #   * a watcher of a bucket missing a put (a push consumer delivering before its subject is subscribed)
 #   * an object of several chunks not read back whole, list or delete wrong
 #   * /~nats not upgrading, or its frames not reaching the NATS front and back
+#   * a published subject with a wildcard in it refused to a client that is not pedantic: nats.go (natscli's
+#     `kv ls`, `object ls`) creates its consumers on $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter> and closes
+#     the connection on that -ERR; a pedantic client still told
+#   * a TCP client not served after a WebSocket client came: the front numbered its clients over conn_server's
+#     own key, and a bridged client's number put every later TCP connection out of its conn_server's reach
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -122,6 +127,32 @@ async def main():
         e = await kvw.get("c")
         check("KV through the WebSocket", e.value == b"see", e.value)
         await wc.close()
+    # A consumer made as nats.go makes an ordered one, its filter in the subject; then a pedantic client's wildcard.
+    async def raw(pedantic, lines, until):
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        await r.readline()
+        w.write(('CONNECT {"verbose":false,"pedantic":%s,"headers":true,"user":"ops","pass":"opsadminkey0123456789"}'
+                 '\r\n' % ("true" if pedantic else "false")).encode() + lines + b"PING\r\n")
+        await w.drain()
+        got = b""
+        try:
+            while until not in got:
+                got += await asyncio.wait_for(r.read(65536), 5)
+        except Exception as e:
+            got += b" [" + repr(e).encode() + b"]"
+        w.close()
+        return got
+    cfg = (b'{"stream_name":"KV_cfg","config":{"deliver_policy":"last_per_subject","ack_policy":"none",'
+           b'"max_deliver":1,"filter_subject":"$KV.cfg.>","replay_policy":"instant","flow_control":true,'
+           b'"idle_heartbeat":5000000000,"headers_only":true,"deliver_subject":"_INBOX.rawd","mem_storage":true}}')
+    got = await raw(False, b"SUB _INBOX.rawr 1\r\nSUB _INBOX.rawd 2\r\nPUB $JS.API.CONSUMER.CREATE.KV_cfg.rawc.$KV.cfg.> "
+                    b"_INBOX.rawr %d\r\n%s\r\n" % (len(cfg), cfg), b"PONG")
+    # Each key's newest, headers only, on the deliver subject's sid 2 under the message's own subject.
+    check("a consumer made on CONSUMER.CREATE.<stream>.<name>.<filter> (nats.go's ordered consumer)",
+          b"-ERR" not in got and b"consumer_create_response" in got and b"HMSG $KV.cfg.c 2 $JS.ACK.KV_cfg.rawc." in got,
+          got[-600:])
+    got = await raw(True, b"PUB wild.> 0\r\n\r\n", b"PONG")
+    check("a pedantic client's wildcard publish refused", b"Invalid Publish Subject" in got, got[:300])
 
 asyncio.run(main())
 PY

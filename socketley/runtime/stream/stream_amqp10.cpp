@@ -707,7 +707,7 @@ void amqp10_session::attach(session& s, const val& p)
                                                       val::ubyte(l.snd_settle), val::ubyte(0), val::null_v(), target})));
             return detach(s, handle, true, "amqp:unauthorized-access", "access to queue '" + queue_name + "' refused");
         }
-        l.member = "amqp10-" + std::to_string(c ? c->id : 0) + "-" + std::to_string(s.channel) + "-" +
+        l.member = "amqp10-" + std::to_string(c ? c->serial : 0) + "-" + std::to_string(s.channel) + "-" +
                    std::to_string(handle);
         val src = source;
         if (source.field(4).truthy())

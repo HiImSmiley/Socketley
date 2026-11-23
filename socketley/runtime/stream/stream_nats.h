@@ -30,7 +30,9 @@ struct partition;
 struct nconn : socketley::http::server_conn
 {
     bool connected{false};
-    bool verbose{false}, headers{false}, no_responders{false}, echo{true};
+    // The client_id INFO names: a number of its own, server_conn's `id` being the key its conn_server finds it by.
+    uint64_t serial{0};
+    bool verbose{false}, pedantic{false}, headers{false}, no_responders{false}, echo{true};
     std::string principal;
     bool admin{false};
     std::string client;
