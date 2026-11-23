@@ -95,6 +95,8 @@ public:
         bool        dirty{false};
         // OPEN's share_access and share_deny, which OPEN_DOWNGRADE lowers.
         uint32_t    access{0}, deny{0};
+        // The open-owner: one open of a file per owner, which a further OPEN of it upgrades (RFC 8881 9.1.4).
+        std::string owner;
         std::string lock_of;
         // A delegation (RFC 8881 10.2): read or write, its lease held by an open of its own, recalled over the back
         // channel of `session` when another client's open breaks it.
@@ -161,10 +163,13 @@ public:
 
     // One record a client sent; its reply goes out through `send`, perhaps later.
     void take(std::string record);
-    bool busy() const { return m_running; }
-    // Records taken and not yet answered (the one running among them).
-    size_t queued() const { return m_queue.size() + (m_running ? 1 : 0); }
-    // Told when a record is answered and none runs, so a listener that stopped reading reads again.
+    bool busy() const { return m_in_flight != 0; }
+    // Records taken and not yet answered (those running among them).
+    size_t queued() const { return m_queue.size() + m_in_flight; }
+    // COMPOUNDs of one connection run side by side when they only move a file's bytes (SEQUENCE, PUTFH, READ or WRITE,
+    // perhaps GETATTR, under AUTH_SYS or none), as many as this; any other runs alone, after those before it.
+    static constexpr uint32_t max_parallel = 16;
+    // Told when a record is answered and none waits to run, so a listener that stopped reading reads again.
     void set_idle(std::function<void()> fn) { m_idle = std::move(fn); }
     // Where a reply that carries a file's bytes goes as they lie on disk: its framed head, the file's runs and its
     // tail; absent (or answering false) where the connection cannot send from a file, and READ answers from memory.
@@ -332,7 +337,13 @@ private:
     send_fn m_send;
     std::shared_ptr<bool> m_alive;
     std::deque<std::string> m_queue;
-    bool m_running{false};
+    // Records running, and whether the one running must run alone.
+    uint32_t m_in_flight{0};
+    bool m_exclusive{false};
+    // Whether a record may run beside others: a COMPOUND of the shape max_parallel names.
+    static bool parallel_kind(std::string_view record);
+    // A record answered: the next ones taken, and the listener told when none waits.
+    void record_done();
     std::function<void()> m_idle;
     send_file_fn m_send_file;
     // A READ that ends its COMPOUND answered from the file: false where it cannot be, and READ reads into memory.

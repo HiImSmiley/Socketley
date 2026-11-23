@@ -250,7 +250,9 @@ void connection::gss_init(uint32_t xid, std::string token)
     fs::who w;
     w.address = m_peer;
     w.protocol = "nfs";
-    m_running = true;
+    // An exclusive record: nothing else runs while the context is made.
+    ++m_in_flight;
+    m_exclusive = true;
     auto alive = m_alive;
     m_store.accept_kerberos(w, std::move(token), [this, alive, xid](fs::kerberos_check k)
     {
@@ -278,10 +280,7 @@ void connection::gss_init(uint32_t xid, std::string token)
                                     oncrpc::gss_init_res(handle, 0, 0, state_table::gss_window, k.answer),
                                     0, 0, oncrpc::rpcsec_gss, verf));
         }
-        m_running = false;
-        next_record();
-        if (!m_running && m_idle)
-            m_idle();
+        record_done();
     });
 }
 
@@ -462,17 +461,65 @@ bool connection::decode_fh(std::string_view b, fh& out)
 
 void connection::take(std::string record)
 {
-    // A client queues as many as its slots allow; they are run one after another, the listener reading no more while
-    // queued() is high.
+    // A client queues as many as its slots allow; they are run in order, those of parallel_kind side by side, the
+    // listener reading no more while queued() is high.
     m_queue.push_back(std::move(record));
-    if (!m_running)
-        next_record();
+    next_record();
+}
+
+bool connection::parallel_kind(std::string_view record)
+{
+    // SEQUENCE, PUTFH, READ or WRITE, perhaps GETATTR: what a client's parallel reads and writes of a file are. Such
+    // COMPOUNDs of a session's connections already run side by side (nconnect); on one connection they do as well.
+    oncrpc::call call;
+    if (!oncrpc::parse_call(record, call) || call.prog != nfs_program || call.vers != nfs_version ||
+        call.proc != proc_compound || (call.cred_flavor != oncrpc::auth_sys && call.cred_flavor != oncrpc::auth_none))
+        return false;
+    xdr::reader r(call.args);
+    r.opaque(64);
+    r.u32();
+    const uint32_t n = r.u32();
+    if (!r.ok() || n < 3 || n > 4 || r.u32() != op_sequence)
+        return false;
+    r.fixed(16);
+    for (int i = 0; i < 4; ++i)
+        r.u32();
+    if (r.u32() != op_putfh)
+        return false;
+    r.opaque(128);
+    const uint32_t op = r.u32();
+    if (op != op_read && op != op_write)
+        return false;
+    r.fixed(16);
+    r.u64();
+    r.u32();
+    if (op == op_write)
+        r.opaque(oncrpc::max_record);
+    if (n == 4 && r.u32() != op_getattr)
+        return false;
+    return r.ok();
+}
+
+void connection::record_done()
+{
+    if (m_in_flight)
+        --m_in_flight;
+    if (m_in_flight == 0)
+        m_exclusive = false;
+    next_record();
+    // Fewer taken: a listener that stopped reading may read again.
+    if (m_idle)
+        m_idle();
 }
 
 void connection::next_record()
 {
-    while (!m_running && !m_queue.empty())
+    // In order: a record that must run alone waits for those running, and those behind it for it.
+    while (!m_exclusive && !m_queue.empty())
     {
+        const bool parallel = parallel_kind(m_queue.front());
+        if (m_in_flight != 0 && (!parallel || m_in_flight >= max_parallel))
+            return;
         std::string record = std::move(m_queue.front());
         m_queue.pop_front();
         // A REPLY is the client's answer to a callback: nothing waits on it, a recall's DELEGRETURN does the work.
@@ -512,7 +559,7 @@ void connection::next_record()
                     continue;
                 }
                 gss_init(call.xid, token);
-                if (m_running)
+                if (m_exclusive)
                     return;
                 continue;
             }
@@ -568,7 +615,8 @@ void connection::next_record()
             c->record = std::move(record);
             c->args = xdr::reader(std::string_view(c->record).substr(args_at));
         }
-        m_running = true;
+        ++m_in_flight;
+        m_exclusive = !parallel;
         run(std::move(c));
     }
 }
@@ -581,11 +629,8 @@ void connection::run(std::shared_ptr<compound> c)
     const uint32_t n = r.u32();
     if (!r.ok())
     {
-        m_running = false;
         m_send(oncrpc::accepted(c->xid, oncrpc::garbage_args));
-        next_record();
-        if (!m_running && m_idle)
-            m_idle();
+        record_done();
         return;
     }
     const bool minor_ok = minor >= minor_version && minor <= minor_version_max;
@@ -869,10 +914,7 @@ void connection::finish(std::shared_ptr<compound> c)
         }
     c->answered = true;
     m_send(c->gss ? gss_reply(*c, body.out()) : oncrpc::accepted(c->xid, oncrpc::accept_success, body.out()));
-    m_running = false;
-    next_record();
-    if (!m_running && m_idle)
-        m_idle();
+    record_done();
 }
 
 // ─── Clients and sessions ───────────────────────────────────────────────────
@@ -1082,10 +1124,7 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     {
         m_send(c->gss ? gss_reply(*c, sl.reply) : oncrpc::accepted(c->xid, oncrpc::accept_success, sl.reply));
         c->ops_left = 0;
-        m_running = false;
-        next_record();
-        if (!m_running && m_idle)
-            m_idle();
+        record_done();
         return;
     }
     if (seq != sl.seq + 1)
@@ -1808,7 +1847,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     const uint32_t share_access = r.u32() & share_access_both;
     const uint32_t share_deny = r.u32() & 3;
     r.u64();   // the owner's client id: the session's, which is taken instead
-    r.opaque(1024);
+    const std::string open_owner(r.opaque(1024));
     const uint32_t opentype = r.u32();
     uint32_t mode = createmode_unchecked;
     bool create = false;
@@ -1911,7 +1950,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     auto alive = m_alive;
     // What the file is, then made where asked, then opened in the open table as SMB's opens are.
     m_store.stat(who, share, key, [this, alive, c, share, who, key, create, mode, share_access, share_deny,
-                                    owner_client](fs::node n)
+                                    owner_client, open_owner](fs::node n)
     {
         if (!*alive)
             return;
@@ -1936,21 +1975,60 @@ void connection::do_open(const std::shared_ptr<compound>& c)
             done(c, op_open, exist);
             return;
         }
-        const auto opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client](fs::node node)
+        const auto opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client,
+                             open_owner](fs::node node)
         {
             fs::open_ask ask;
             ask.uses = ((share_access & share_access_read) ? fs::use_read : 0) |
                        ((share_access & share_access_write) ? fs::use_write : 0);
             ask.shares = fs::use_all & ~(((share_deny & 1) ? fs::use_read : 0) | ((share_deny & 2) ? fs::use_write : 0));
             ask.may_wait = false;
-            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client, node](
-                                                   fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
+            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client,
+                                                open_owner, node](fs::fs_err e, std::shared_ptr<fs::handle> h,
+                                                                  fs::open_got)
             {
                 if (!*alive)
                     return;
                 if (e != fs::fs_err::ok)
                 {
                     done(c, op_open, e == fs::fs_err::sharing ? share_denied : status_of(e));
+                    return;
+                }
+                fh f;
+                f.share = share;
+                f.key = key;
+                f.file_id = node.file_id ? node.file_id : fs::default_file_id(share.bucket, key);
+                // The owner's open of this file already there: the same stateid, its seqid one on, what it may do and
+                // deny the sum of both (RFC 8881 18.16.3). A client keeps one state per owner and file, and one
+                // given beside it is a state it does not know it holds, which its CLOSE never ends.
+                for (auto& [other, st] : m_st.states)
+                {
+                    if (!st.lock_of.empty() || st.deleg || st.client != owner_client || st.owner != open_owner ||
+                        st.share.name != share.name || st.key != key)
+                        continue;
+                    if (share_access & share_access_write)
+                        h->written();
+                    // The handle that may write is the one kept: it is the one the open's writes went through.
+                    if ((share_access & share_access_write) && !st.write)
+                        std::swap(st.handle, h);
+                    if (h)
+                        h->closing([](bool, bool) {});
+                    st.write = st.write || (share_access & share_access_write);
+                    st.access |= share_access;
+                    st.deny |= share_deny;
+                    ++st.seqid;
+                    c->cur = f;
+                    c->has_cur = true;
+                    xdr::writer w;
+                    w.u32(st.seqid);
+                    w.fixed(other);
+                    w.boolean(false);
+                    w.u64(0);
+                    w.u64(1);
+                    w.u32(open4_result_locktype_posix);
+                    w.u32(0);
+                    w.u32(0);   // OPEN_DELEGATE_NONE: an upgrade is given none of its own
+                    done(c, op_open, ok, w.out());
                     return;
                 }
                 if (m_st.states.size() >= state_table::max_states)
@@ -1960,6 +2038,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 }
                 state_table::open_state s;
                 s.client = owner_client;
+                s.owner = open_owner;
                 s.share = share;
                 s.key = key;
                 s.write = share_access & share_access_write;
@@ -1973,10 +2052,6 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 uint32_t seqid = 0;
                 std::string other;
                 const std::string sid = new_stateid(std::move(s), seqid, other);
-                fh f;
-                f.share = share;
-                f.key = key;
-                f.file_id = node.file_id ? node.file_id : fs::default_file_id(share.bucket, key);
                 c->cur = f;
                 c->has_cur = true;
                 const std::string fhb = encode_fh(f);
@@ -2203,10 +2278,7 @@ bool connection::read_from_file(const std::shared_ptr<compound>& c, std::vector<
             sl.reply.clear();
         }
     c->answered = true;
-    m_running = false;
-    next_record();
-    if (!m_running && m_idle)
-        m_idle();
+    record_done();
     return true;
 }
 
@@ -2301,8 +2373,10 @@ void connection::do_write(const std::shared_ptr<compound>& c)
             done(c, op_write, status_of(e != fs::fs_err::ok ? e : fs::fs_err::io));
             return;
         }
-        if (const auto it = m_st.states.find(other); it != m_st.states.end())
-            it->second.staging = std::move(st);
+        // On the open the stateid writes through: a lock's or a delegation's is not the one write() finds. One a
+        // WRITE beside this one attached first is kept.
+        if (state_table::open_state* o = state_of(std::string(4, '\0') + other); o && !o->staging)
+            o->staging = std::move(st);
         write();
     });
 }

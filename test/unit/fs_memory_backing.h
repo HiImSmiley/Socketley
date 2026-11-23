@@ -77,6 +77,18 @@ public:
         return n;
     }
 
+    // A file by the id node_of gives it: the key it is under now.
+    void key_of_id(const who&, const share&, uint64_t fid, std::function<void(fs_err, std::string)> cb) override
+    {
+        for (const auto& [key, bytes] : objects)
+            if (!key.empty() && key.back() != '/' && std::hash<std::string>{}(key) == fid)
+            {
+                cb(fs_err::ok, key);
+                return;
+            }
+        cb(fs_err::not_found, {});
+    }
+
     void stat(const who&, const share&, std::string key, std::function<void(node)> cb) override
     {
         if (!key.empty() && key.back() == '/')

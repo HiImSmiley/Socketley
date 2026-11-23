@@ -498,14 +498,14 @@ void skip_sequence(result& r)
 
 // OPEN's arguments: of `name` in the current folder (claim_null), or of the current file (claim_previous).
 void open_op(xdr::writer& w, uint64_t client_id, uint32_t access, uint32_t deny, uint32_t claim,
-             const std::string& name, bool create)
+             const std::string& name, bool create, const std::string& owner = "owner")
 {
     w.u32(op_open);
     w.u32(0);
     w.u32(access);
     w.u32(deny);
     w.u64(client_id);
-    w.opaque("owner");
+    w.opaque(owner);
     if (create)
     {
         w.u32(1);
@@ -530,12 +530,13 @@ struct opened
 };
 
 // SEQUENCE, the share's folder, OPEN; the OPEN's status, stateid and delegation type.
-opened open_file(client& c, const std::string& name, uint32_t access, uint32_t deny, bool create)
+opened open_file(client& c, const std::string& name, uint32_t access, uint32_t deny, bool create,
+                 const std::string& owner = "owner")
 {
     uint32_t n = 0;
     xdr::writer w;
     w.raw(c.in_share(n));
-    open_op(w, c.client_id, access, deny, claim_null, name, create);
+    open_op(w, c.client_id, access, deny, claim_null, name, create, owner);
     result r = c.run(w.out(), n + 1);
     skip_sequence(r);
     REQUIRE(r.next(op_putrootfh, ok));
@@ -723,6 +724,52 @@ TEST_CASE("LOCKT: another client's lock is in the way, the client's own is not")
     CHECK(lockt(a) == ok);
 }
 
+TEST_CASE("WRITE: an open's first write under its lock's stateid is the open's, as a client holding a lock sends it")
+{
+    client a;
+    a.open_session();
+    const std::string sid = a.open_new("w.txt");
+    std::string lock_sid;
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "w.txt", n));
+        w.u32(op_lock);
+        w.u32(write_lt);
+        w.boolean(false);
+        w.u64(0);
+        w.u64(~0ull);
+        w.boolean(true);
+        w.u32(0);
+        w.fixed(sid);
+        w.u32(0);
+        w.u64(a.client_id);
+        w.opaque("locker");
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        REQUIRE(r.next(op_lock, ok));
+        lock_sid.assign(r.r->fixed(16));
+        REQUIRE(r.r->ok());
+    }
+    // The Linux client writes with the lock's stateid while the lock is held; before any write the open has no copy
+    // being written, which this WRITE makes -- on the open, where the next WRITE and the commit look for it.
+    for (const char* part : {"held ", "and again"})
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "w.txt", n));
+        w.u32(op_write);
+        w.fixed(lock_sid);
+        w.u64(std::string_view(part) == "held " ? 0 : 5);
+        w.u32(file_sync4);
+        w.opaque(part);
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.next(op_write, ok));
+    }
+    CHECK(a.store.objects["w.txt"] == "held and again");
+}
+
 TEST_CASE("OPEN_DOWNGRADE: a deny dropped lets another client in, and nothing is asked past what the open had")
 {
     client a;
@@ -750,6 +797,103 @@ TEST_CASE("OPEN_DOWNGRADE: a deny dropped lets another client in, and nothing is
     CHECK(downgrade(share_access_read, 0) == ok);
     CHECK(open_file(b, "d.txt", share_access_write, 0, false).status == ok);
     CHECK(downgrade(share_access_both, 0) == inval);
+}
+
+TEST_CASE("OPEN: an owner's second OPEN of a file upgrades its first, the same stateid; another owner's has its own")
+{
+    client a;
+    a.open_session();
+    const opened first = open_file(a, "u.txt", share_access_read, 0, true);
+    REQUIRE(first.status == ok);
+    const opened again = open_file(a, "u.txt", share_access_both, 0, false);
+    REQUIRE(again.status == ok);
+    // RFC 8881 18.16.3: the same "other", its seqid one on, and no delegation of its own.
+    CHECK(again.sid.substr(4) == first.sid.substr(4));
+    CHECK(static_cast<uint8_t>(again.sid[3]) == static_cast<uint8_t>(first.sid[3]) + 1);
+    CHECK(again.deleg == 0);
+    const opened other = open_file(a, "u.txt", share_access_read, 0, false, "another owner");
+    REQUIRE(other.status == ok);
+    CHECK(other.sid.substr(4) != first.sid.substr(4));
+    // What the open may do is the sum of both: down to writing only is within it, which reading only was not.
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(at_file(a, "u.txt", n));
+    w.u32(op_open_downgrade);
+    w.fixed(again.sid);
+    w.u32(0);
+    w.u32(share_access_write);
+    w.u32(0);
+    result r = a.run(w.out(), n + 1);
+    skip_to_file(r);
+    CHECK(r.r->u32() == op_open_downgrade);
+    CHECK(r.r->u32() == ok);
+}
+
+TEST_CASE("one connection: WRITEs on two slots run side by side, a COMPOUND of another shape waits for them")
+{
+    client a;
+    a.open_session(4);
+    const std::string sid = a.open_new("p.bin");
+    uint32_t n = 0;
+    xdr::writer g;
+    g.raw(a.in_share(n));
+    client::op(g, op_lookup);
+    g.opaque("p.bin");
+    client::op(g, op_getfh);
+    result gr = a.run(g.out(), n + 2);
+    skip_sequence(gr);
+    REQUIRE(gr.next(op_putrootfh, ok));
+    REQUIRE(gr.next(op_lookup, ok));
+    REQUIRE(gr.next(op_lookup, ok));
+    REQUIRE(gr.next(op_getfh, ok));
+    const std::string fhb(gr.r->opaque(128));
+    REQUIRE(gr.r->ok());
+    // SEQUENCE on a slot of its own, PUTFH, WRITE of a block at `off`.
+    const auto write_on = [&](uint32_t slot, uint64_t off)
+    {
+        xdr::writer w;
+        a.sequence(w, 1, slot);
+        client::op(w, op_putfh);
+        w.opaque(fhb);
+        client::op(w, op_write);
+        w.fixed(sid);
+        w.u64(off);
+        w.u32(0);
+        w.opaque(std::string(4096, static_cast<char>('a' + slot)));
+        return a.record(w.out(), 3, 1, "w");
+    };
+    a.store.hold_writes = true;
+    a.sent.clear();
+    a.c->take(write_on(1, 0));
+    a.c->take(write_on(2, 4096));
+    // A GETATTR is not of the shape: it waits for both, and does not run beside them.
+    xdr::writer q;
+    a.sequence(q, 1, 3);
+    client::op(q, op_putfh);
+    q.opaque(fhb);
+    client::op(q, op_getattr);
+    q.u32(1);
+    q.u32(1u << fa_size);
+    a.c->take(a.record(q.out(), 3, 1, "q"));
+    a.store.wake();
+    CHECK(a.store.held_writes.size() == 2);
+    CHECK(a.sent.empty());
+    CHECK(a.c->queued() == 3);
+    a.store.release_writes();
+    a.store.wake();
+    REQUIRE(a.sent.size() == 3);
+    for (const std::string& rec : a.sent)
+    {
+        xdr::reader r(rec);
+        r.u32();
+        r.u32();
+        r.u32();
+        r.u32();
+        r.opaque(400);
+        CHECK(r.u32() == oncrpc::accept_success);
+        CHECK(r.u32() == ok);
+    }
+    CHECK(a.c->queued() == 0);
 }
 
 TEST_CASE("delegations: a read delegation given over a back channel, recalled when another client opens to write")
