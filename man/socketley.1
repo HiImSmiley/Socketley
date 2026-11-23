@@ -23904,7 +23904,9 @@ Without this flag, nothing is read in the background.
 .BI "\-\-cache " size
 The documents and index pages read from the indexes' files kept in memory,
 the most recently used first, 1M to 1T. Unless given, an eighth of the
-machine's memory, at least 256M and at most 8G: an index of a million
+memory the process may use (the machine's, or its cgroup's
+.BR memory.max ),
+at least 256M and at most 8G: an index of a million
 documents reads more pages a search than 256M hold. It fills only as pages
 are read. Applied when an edit changes it.
 .TP

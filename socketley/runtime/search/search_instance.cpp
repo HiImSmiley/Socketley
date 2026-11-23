@@ -1,6 +1,10 @@
-#include <algorithm>
-#include <unistd.h>
 #include "search_instance.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <fstream>
+#include <string>
 #include "../../shared/persist/sync_mode.h"
 
 #include "search_run.h"
@@ -88,6 +92,29 @@ bool search_instance::runs_drained()
     return m_graveyard.drain();
 }
 
+namespace
+{
+
+// The memory this process may use: the machine's, or less where its cgroup (v2) sets memory.max, as in a container.
+uint64_t memory_limit()
+{
+    const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
+    uint64_t memory = pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0;
+    std::ifstream self("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(self, line))
+        if (line.rfind("0::", 0) == 0)
+        {
+            std::ifstream max("/sys/fs/cgroup" + line.substr(3) + "/memory.max");
+            uint64_t limit = 0;
+            if (max >> limit && limit > 0)
+                memory = memory ? std::min(memory, limit) : limit;
+        }
+    return memory;
+}
+
+}   // namespace
+
 void search_instance::on_loop_turn()
 {
     // --cache, applied when it changes, so an edit takes effect without a restart; unset, the machine's share.
@@ -96,9 +123,7 @@ void search_instance::on_loop_turn()
         uint64_t bytes = m_cache_bytes;
         if (!bytes)
         {
-            const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
-            const uint64_t memory = pages > 0 && page > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0;
-            bytes = std::clamp<uint64_t>(memory / 8, 256ull << 20, 8ull << 30);
+            bytes = std::clamp<uint64_t>(memory_limit() / 8, 256ull << 20, 8ull << 30);
         }
         socketley::search::set_doc_cache_bytes(bytes);
         m_cache_applied = m_cache_bytes;
