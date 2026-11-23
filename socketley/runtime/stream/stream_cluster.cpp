@@ -2,6 +2,9 @@
 
 #include <cerrno>
 #include <cstring>
+#include <ctime>
+
+#include <stdio.h>
 
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -141,6 +144,27 @@ bool stream_cluster::start(const std::string& dir, std::string& why)
     h.on_fatal = [me](const std::string& why) {
         LOG_ERROR((me + "the controller's log could not be written (" + why + "); this node takes no metadata changes").c_str());
     };
+    // A node that was the controller's only voter and that the nodes file no longer makes one (the other node was
+    // promoted while this one was gone): its controller state moved aside, it joins as a learner and is sent the
+    // controller's state by its leader.
+    {
+        raft::storage::recovery rec;
+        std::string ignored;
+        if (raft::storage::recover(dir, rec, ignored) && !rec.segment.empty())
+        {
+            const auto was = raft::raft_group::last_config(rec.state);
+            if (was.voters == std::vector<raft::node_id>{raft_id(m_self->number)} && !m_nodes.is_voter(m_self->name))
+            {
+                const std::string aside = dir + ".before-demote-" + std::to_string(std::time(nullptr));
+                if (::rename(dir.c_str(), aside.c_str()) != 0)
+                    return why = dir + " could not be moved aside: " + std::strerror(errno), false;
+                LOG_WARN((me + "this node was the controller's only voter and the nodes file names another now; it "
+                               "joins as a learner, its old controller state kept in " + aside).c_str());
+            }
+        }
+    }
+    m_dir = dir;
+    m_opts = o;
     std::string data;
     if (!m_group.open(m_loop, dir, o, &fresh, std::move(h), data, why))
         return false;
@@ -578,6 +602,54 @@ uint64_t stream_cluster::links_up() const
         if (l && l->state == link::phase::ready)
             ++n;
     return n;
+}
+
+bool stream_cluster::promote(const nodes_config& file, std::string& why)
+{
+    if (!m_group.is_open())
+        return why = "the controller is not open", false;
+    const raft::node_id me = raft_id(m_self->number);
+    if (m_group.core().is_voter(me))
+        return why = "this node already votes for the controller", false;
+    if (file.voters != std::vector<std::string>{m_self->name})
+        return why = "the nodes file must name this node the only voter first (a line `voters " + m_self->name +
+                     "`), so a restart keeps it one", false;
+    if (const raft::node_id leader = m_group.core().leader(); leader != raft::no_node)
+        return why = "node " + std::to_string(leader - 1) + " leads the controller; promote only when it is gone", false;
+    std::vector<raft::node_id> learners;
+    for (const auto& n : m_nodes.nodes)
+        if (n.number != m_self->number)
+            learners.push_back(raft_id(n.number));
+    if (!m_group.refound(m_loop, m_dir, m_opts, {me}, std::move(learners),
+                         encode_snapshot(records_now ? records_now() : std::vector<std::string>{}), why))
+        return false;
+    m_nodes.voters = file.voters;
+    LOG_WARN(("stream: node " + m_self->name + " was promoted to the controller's only voter at term " +
+              std::to_string(m_group.core().term()) + "; the old controller state stays beside " + m_dir).c_str());
+    return true;
+}
+
+std::string stream_cluster::describe_nodes() const
+{
+    const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
+    std::string out;
+    for (const auto& n : m_nodes.nodes)
+    {
+        const raft::node_id id = raft_id(n.number);
+        const bool voter = m_group.is_open() ? m_group.core().is_voter(id) : m_nodes.is_voter(n.name);
+        std::string link = "self";
+        if (n.number != m_self->number)
+        {
+            const auto it = m_out.find(n.number);
+            link = it != m_out.end() && it->second && it->second->state == socketley::cluster::peer_link::phase::ready
+                       ? "up"
+                       : "down";
+        }
+        out += n.name + "\t" + std::to_string(n.number) + "\t" + n.client_host + ":" + std::to_string(n.client_port) +
+               "\t" + n.node_host + ":" + std::to_string(n.node_port) + "\t" + (n.rack.empty() ? "-" : n.rack) + "\t" +
+               (voter ? "voter" : "learner") + "\t" + link + "\t" + (leader == id ? "controller" : "-") + "\n";
+    }
+    return out;
 }
 
 uint64_t stream_cluster::raft_term() const

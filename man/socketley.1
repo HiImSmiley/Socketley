@@ -23349,6 +23349,54 @@ group its assignor and epoch, and each member's epoch and partitions.
 .BI "socketley " stream " lag " \fR[\fIgroup\fR]
 Every group's committed offset of each partition, the partition's end and how
 far behind it is, the end asked of the shard that leads it.
+.TP
+.BI "socketley " stream " partitions [\-\-offline | \-\-under\-replicated]"
+Every partition this node keeps: its shard, start and end, bytes, whether a
+write error took it offline, whether the shard leads or follows it, its
+leader, replicas and in-sync replicas, and
+.B reassigning
+while its replicas move.
+.B \-\-under\-replicated
+names those whose leader has fewer in sync than replicas.
+.TP
+.BI "socketley " stream " move " topic / partition " \-\-to " broker\fR[,\fIbroker\fR...]
+A partition's replicas moved.
+To another shard of the same node it moves without a copy: the shard that led
+it closes it, and the other opens the same directory.
+To other nodes it is a reassignment: the new replicas fetch until they are in
+sync, then the old ones leave and the leader moves if it was one of them;
+.B leader.replication.throttled.rate
+and
+.B follower.replication.throttled.rate
+(set as broker settings by a Kafka client, as
+.B kafka\-reassign\-partitions.sh \-\-throttle
+does) cap the bytes a second.
+Every five minutes shard 0 also moves a partition from a shard that carries
+half again the mean of the bytes produced, or that leads two more partitions
+than another (after
+.B \-\-shards
+grew), to the idlest.
+.TP
+.BI "socketley " stream " elect " \fR[\fItopic\fR[/\fIpartition\fR]] " [\-\-unclean]"
+Leadership given back to each partition's preferred replica (the first of its
+replicas) where that one is in sync and its node lives; the controller does so
+by itself every five minutes.
+.B \-\-unclean
+gives a partition whose leader's node is gone to any live replica, in sync or
+not, which may lose what only the old leader had.
+.TP
+.BI "socketley " stream " nodes " \fR[\fBpromote\fR]
+The cluster's nodes: addresses, rack, whether each votes for the controller,
+whether its link is up, and which leads the controller.
+Two nodes have one voter: when it is gone, nothing elects a controller.
+.B nodes promote
+on the other makes it the controller's only voter, on the state it holds; first
+write
+.BI "voters " name
+naming it into its nodes file.
+The node that was the voter, given the same file, joins as a learner when it
+starts again, its old controller state moved aside.
+Three nodes, all voters, take over without a command.
 .PP
 A script of any runtime reaches a stream through
 .BR socketley.stream ,

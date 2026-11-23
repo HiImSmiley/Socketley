@@ -3227,7 +3227,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     // that does not lead it, goes there.
     if (m_cluster && m_shard == 0 && !m_cluster->is_leader() &&
         (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
-         static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids))
+         static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids ||
+         static_cast<verb>(v) == verb::elect))
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
@@ -3275,6 +3276,127 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         p->bytes_in = 0;
                     }
             return answer(out);
+        }
+        case verb::nodes_list:
+            return answer(m_cluster ? m_cluster->describe_nodes() : std::string("error: the stream is no cluster (--nodes)"));
+        case verb::nodes_promote:
+        {
+            if (!m_cluster)
+                return answer("error: the stream is no cluster (--nodes)");
+            nodes_config file;
+            std::string why;
+            if (!load_nodes(std::string(m_owner.get_nodes()), file, why))
+                return answer("error: " + why);
+            if (!m_cluster->promote(file, why))
+                return answer("error: " + why);
+            m_nodes.voters = file.voters;
+            return answer("ok");
+        }
+        case verb::elect:
+        {
+            std::string topic;
+            uint32_t part = 0;
+            bool unclean = false;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.flag(unclean))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_admin_may(acl_op::alter, acl_resource::cluster, "kafka-cluster", why))
+                return answer(why);
+            std::string out;
+            bool changed = false;
+            for (const auto& [name, tc] : std::map<std::string, topic_meta>(m_topics.all()))
+            {
+                if (!topic.empty() && name != topic)
+                    continue;
+                topic_meta* t = m_topics.find_mut(name);
+                for (size_t i = 0; i < t->owners.size(); ++i)
+                {
+                    if (part != UINT32_MAX && i != part)
+                        continue;
+                    const int16_t e = elect_partition(*t, i, unclean ? 1 : 0);
+                    changed = changed || e == err::none;
+                    if (e == err::election_not_needed && (topic.empty() || part == UINT32_MAX))
+                        continue;
+                    out += name + "\t" + std::to_string(i) + "\t" +
+                           (e == err::none                              ? "leader " + std::to_string(t->owners[i])
+                            : e == err::election_not_needed             ? std::string("already led by its preferred replica")
+                            : e == err::preferred_leader_not_available  ? std::string("its preferred replica is not in sync or gone")
+                            : e == err::eligible_leaders_not_available  ? std::string("no live replica")
+                                                                        : std::string("refused")) +
+                           "\n";
+                }
+            }
+            if (!topic.empty() && !m_topics.find(topic))
+                return answer("error: no topic " + topic);
+            if (!changed)
+                return answer(out);
+            topics_saved();
+            when_meta_done([this, alive = m_alive, ticket, out](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? out : std::string("error: the controller did not take it"));
+            });
+            return;
+        }
+        case verb::reassign:
+        {
+            std::string topic;
+            uint32_t part = 0, n = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.u32(n) || n == 0 || n > 64)
+                return answer("error: the command is cut off");
+            std::vector<int32_t> target(n);
+            for (auto& b : target)
+            {
+                uint32_t u = 0;
+                if (!r.u32(u))
+                    return answer("error: the command is cut off");
+                b = static_cast<int32_t>(u);
+            }
+            if (std::string why; !runtime_admin_may(acl_op::alter, acl_resource::cluster, "kafka-cluster", why))
+                return answer(why);
+            const topic_meta* t = m_topics.find(topic);
+            if (!t || part >= t->owners.size())
+                return answer("error: no partition " + topic + "/" + std::to_string(part));
+            // The same nodes, one of this node's brokers another shard: a move here, without a copy.
+            const auto now = replicas_of(*t, part);
+            int32_t moved_to = -1;
+            size_t same = 0;
+            if (now.size() == target.size())
+                for (size_t i = 0; i < now.size(); ++i)
+                {
+                    if (leader_broker(now[i]) == leader_broker(target[i]))
+                        ++same;
+                    else if (node_of_broker(now[i]) == node_of_broker(target[i]) && led_on_this_node(now[i]) &&
+                             broker_known(target[i]))
+                        moved_to = target[i];
+                }
+            if (moved_to >= 0 && same + 1 == now.size())
+            {
+                move_partition(topic, static_cast<int32_t>(part), shard_of_broker(moved_to),
+                               [this, alive = m_alive, ticket](bool ok, std::string why) {
+                                   if (*alive)
+                                       complete(ticket, ok ? std::string("ok") : "error: " + why);
+                               });
+                return;
+            }
+            // Otherwise a reassignment, the controller's.
+            if (m_cluster && !m_cluster->is_leader())
+                return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view a) {
+                    if (*alive)
+                        complete(ticket, a);
+                });
+            std::string why;
+            bool changed = false;
+            topic_meta* tm = m_topics.find_mut(topic);
+            const int16_t e = reassign_partition(*tm, part, &target, true, why, changed);
+            if (e != err::none)
+                return answer("error: " + (why.empty() ? "refused (Kafka error " + std::to_string(e) + ")" : why));
+            if (!changed)
+                return answer("ok");
+            topics_saved();
+            when_meta_done([this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok" : "error: the controller did not take it");
+            });
+            return;
         }
         case verb::producer_ids:
         {
@@ -3779,12 +3901,27 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::partitions:
         {
             std::string out;
+            const auto list = [](const std::vector<int32_t>& v) {
+                std::string s;
+                for (const int32_t b : v)
+                    s += (s.empty() ? "" : ",") + std::to_string(b);
+                return s;
+            };
             for (const auto& [tname, parts] : m_parts)
+            {
+                const topic_meta* t = m_topics.find(tname);
                 for (const auto& p : parts)
-                    if (p && p->log)
+                    if (p && p->log && t && static_cast<size_t>(p->index) < t->owners.size())
+                    {
+                        const size_t i = static_cast<size_t>(p->index);
                         out += tname + "\t" + std::to_string(p->index) + "\t" + std::to_string(m_shard) + "\t" +
                                std::to_string(p->log->start()) + "\t" + std::to_string(p->log->high_watermark()) + "\t" +
-                               std::to_string(p->log->bytes()) + "\t" + (p->log->offline() ? "offline" : "online") + "\n";
+                               std::to_string(p->log->bytes()) + "\t" + (p->log->offline() ? "offline" : "online") + "\t" +
+                               (p->leader ? "leader" : "follower") + "\t" + std::to_string(leader_broker(t->owners[i])) +
+                               "\t" + list(replicas_of(*t, i)) + "\t" + list(isr_of(*t, i)) +
+                               (reassigning(*t, i) ? "\treassigning" : "") + "\n";
+                    }
+            }
             return answer(out);
         }
         case verb::export_records:

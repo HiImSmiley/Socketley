@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "raft.h"
 #include "raft_storage.h"
@@ -49,6 +50,14 @@ public:
     const node& core() const { return *m_node; }
     bool is_open() const { return static_cast<bool>(m_node); }
     index_t applied() const { return m_applied; }
+    // The group founded again on this member's state as of what it applied, with `voters` and `learners` (a two-node
+    // cluster whose voter is gone, made whole by an operator's deliberate command: Raft's safety is the operator's
+    // here). The old state is kept beside `dir`; false with `why`, the group as it was, while a write is in flight.
+    bool refound(event_loop& loop, const std::string& dir, const options& o, std::vector<node_id> voters,
+                 std::vector<node_id> learners, std::string data, std::string& why);
+    // The membership a recovered state ends with: its snapshot's, or the last config entry in its log.
+    static membership last_config(const persisted& state);
+
     // Applied entries between snapshots.
     uint64_t compact_every{1000};
     void stop() { m_stopped = true; }
@@ -58,7 +67,9 @@ private:
     void after_persist(bool ok);
 
     std::unique_ptr<node> m_node;
-    storage::wal m_wal;
+    std::unique_ptr<storage::wal> m_wal{std::make_unique<storage::wal>()};
+    // WALs a refound left, retired from the loop, freed with the group.
+    std::vector<std::unique_ptr<storage::wal>> m_old_wals;
     ready m_pending;
     hooks m_hooks;
     soft_state m_soft;

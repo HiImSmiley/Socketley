@@ -4836,11 +4836,17 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = "user add <name> | del <name> | list\n";
         return 1;
     }
-    // Every partition: its leading shard, start, end, bytes and whether a write error took it offline.
+    // Every partition this node keeps: its shard, start, end, bytes, whether a write error took it offline, whether
+    // this shard leads or follows it, its leader, replicas and in-sync replicas (and `reassigning` while one runs).
     if (verb == "partitions" && pa.count <= 4)
     {
-        const bool offline_only = pa.count == 4 && pa.args[3] == "--offline";
-        std::string out = "TOPIC\tPARTITION\tSHARD\tSTART\tEND\tBYTES\tSTATE\n";
+        const std::string_view only = pa.count == 4 ? pa.args[3] : std::string_view();
+        if (!only.empty() && only != "--offline" && only != "--under-replicated")
+        {
+            conn->write_buf = "partitions [--offline | --under-replicated]\n";
+            return 1;
+        }
+        std::string out = "TOPIC\tPARTITION\tSHARD\tSTART\tEND\tBYTES\tSTATE\tROLE\tLEADER\tREPLICAS\tISR\n";
         for (size_t s = 0; s < shards; ++s)
         {
             if (!ask(s, start(sm::verb::partitions).take(), reply))
@@ -4850,12 +4856,109 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 const size_t nl = std::min(reply.find('\n', i), reply.size());
                 const std::string line = reply.substr(i, nl - i);
                 i = nl + 1;
-                if (!line.empty() && (!offline_only || line.ends_with("\toffline")))
-                    out += line + "\n";
+                if (line.empty())
+                    continue;
+                std::vector<std::string_view> f;
+                for (size_t a = 0; a <= line.size();)
+                {
+                    const size_t tab = std::min(line.find('\t', a), line.size());
+                    f.emplace_back(line.data() + a, tab - a);
+                    a = tab + 1;
+                }
+                if (f.size() < 11)
+                    continue;
+                // Under-replicated: fewer in sync than it has replicas, said by its leader.
+                const auto count = [](std::string_view v) { return v.empty() ? 0 : std::count(v.begin(), v.end(), ',') + 1; };
+                if (only == "--offline" && f[6] != "offline")
+                    continue;
+                if (only == "--under-replicated" && (f[7] != "leader" || count(f[10]) >= count(f[9])))
+                    continue;
+                out += line + "\n";
             }
         }
         conn->write_buf = out;
         return 0;
+    }
+    // The cluster's nodes, and `nodes promote`: this node made the controller's only voter (two nodes whose voter
+    // is gone; the nodes file must already name it the voter).
+    if (verb == "nodes" && (pa.count == 3 || (pa.count == 4 && pa.args[3] == "promote")))
+    {
+        if (pa.count == 4)
+        {
+            if (!ask(0, start(sm::verb::nodes_promote).take(), reply))
+                return 2;
+            return told(reply == "ok" ? std::string("this node is the controller's only voter now\n") : reply);
+        }
+        if (!ask(0, start(sm::verb::nodes_list).take(), reply))
+            return 2;
+        if (reply.starts_with("error: "))
+            return told(reply);
+        conn->write_buf = "NODE\tNUMBER\tCLIENT\tNODE_PORT\tRACK\tCONTROLLER\tLINK\tLEADS\n" + reply;
+        return 0;
+    }
+    // A partition's replicas moved to brokers (another shard of the node: moved there without a copy; other nodes:
+    // a reassignment, the new replicas catching up before the old ones leave).
+    if (verb == "move" && pa.count == 6 && pa.args[4] == "--to")
+    {
+        const std::string tp(pa.args[3]);
+        const size_t slash = tp.rfind('/');
+        uint32_t part = 0;
+        if (slash == std::string::npos || slash == 0 ||
+            std::from_chars(tp.data() + slash + 1, tp.data() + tp.size(), part).ec != std::errc())
+            return told("error: move <topic>/<partition> --to <broker>[,<broker>…]");
+        std::vector<uint32_t> brokers;
+        const std::string list(pa.args[5]);
+        for (size_t a = 0; a <= list.size();)
+        {
+            const size_t comma = std::min(list.find(',', a), list.size());
+            uint32_t b = 0;
+            if (std::from_chars(list.data() + a, list.data() + comma, b).ec != std::errc())
+                return told("error: --to takes broker ids split by commas, as `socketley <stream> nodes` and the "
+                            "partitions' LEADER column name them");
+            brokers.push_back(b);
+            a = comma + 1;
+        }
+        auto w = start(sm::verb::reassign);
+        w.bytes(tp.substr(0, slash));
+        w.u32(part);
+        w.u32(static_cast<uint32_t>(brokers.size()));
+        for (const uint32_t b : brokers)
+            w.u32(b);
+        if (!ask(0, w.take(), reply))
+            return 2;
+        return told(reply == "ok" ? std::string("moving; `partitions` shows it reassigning until it is done\n") : reply);
+    }
+    // Leaders given back to the preferred replicas (or, --unclean, to any live replica where none leads).
+    if (verb == "elect" && pa.count <= 5)
+    {
+        std::string topic;
+        uint32_t part = UINT32_MAX;
+        bool unclean = false;
+        for (size_t i = 3; i < pa.count; ++i)
+        {
+            const std::string a(pa.args[i]);
+            if (a == "--unclean")
+                unclean = true;
+            else if (topic.empty())
+            {
+                const size_t slash = a.rfind('/');
+                topic = slash == std::string::npos ? a : a.substr(0, slash);
+                if (slash != std::string::npos &&
+                    std::from_chars(a.data() + slash + 1, a.data() + a.size(), part).ec != std::errc())
+                    return told("error: elect [<topic>[/<partition>]] [--unclean]");
+            }
+            else
+                return told("error: elect [<topic>[/<partition>]] [--unclean]");
+        }
+        auto w = start(sm::verb::elect);
+        w.bytes(topic);
+        w.u32(part);
+        w.flag(unclean);
+        if (!ask(0, w.take(), reply))
+            return 2;
+        if (reply.empty())
+            reply = "every partition is led by its preferred replica\n";
+        return told(reply);
     }
     // A range of a topic copied into another, to process it again: each record with its key and headers.
     if (verb == "replay" && pa.count >= 6)

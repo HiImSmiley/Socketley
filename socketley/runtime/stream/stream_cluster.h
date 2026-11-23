@@ -89,6 +89,13 @@ public:
 
     uint64_t links_up() const;
     uint64_t raft_term() const;
+    // `nodes promote`: this node, a learner of the controller, made its only voter while the voter is gone (two
+    // nodes, 8.5 and 10); `file` the nodes file as it reads now, which must name this node the one voter. The
+    // controller's state as this node applied it is founded again; the old one stays beside it.
+    bool promote(const nodes_config& file, std::string& why);
+    // A line a node: name, number, client and node addresses, rack, voter or learner, link up or down (this one:
+    // self), and whether it leads the controller.
+    std::string describe_nodes() const;
 
 private:
     using link = socketley::cluster::peer_link;
@@ -127,6 +134,8 @@ private:
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_dial_after;
 
     raft::raft_group m_group;
+    std::string m_dir;
+    raft::options m_opts;
     bool m_was_leader{false};
     int64_t m_last_tick_ms{0};
     // Proposals waiting for their index to be applied, and those of other nodes' to answer when they are.

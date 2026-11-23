@@ -1,5 +1,11 @@
 #include "raft_group.h"
 
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+
+#include <stdio.h>
+
 namespace socketley::raft
 {
 
@@ -24,11 +30,59 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
     m_applied = m_snap_index = rec.state.snap.index;
     m_node = std::make_unique<node>(o, std::move(rec.state));
     m_soft = soft_state{m_node->current_role(), m_node->leader(), m_node->term()};
-    if (!m_wal.open(loop, dir, rec, why))
+    if (!m_wal->open(loop, dir, rec, why))
     {
         m_node.reset();
         return false;
     }
+    return true;
+}
+
+membership raft_group::last_config(const persisted& state)
+{
+    membership m{state.snap.voters, state.snap.learners};
+    for (const entry& e : state.log)
+        if (e.type == entry_type::config)
+            m = decode_config(e.data);
+    return m;
+}
+
+bool raft_group::refound(event_loop& loop, const std::string& dir, const options& o, std::vector<node_id> voters,
+                         std::vector<node_id> learners, std::string data, std::string& why)
+{
+    if (!m_node || m_wal->busy() || m_pumping)
+    {
+        why = "the controller's log is being written; ask again";
+        return false;
+    }
+    persisted fresh;
+    fresh.hard.term = m_node->term() + 1;
+    fresh.snap.index = m_applied;
+    fresh.snap.term = m_node->term_at(m_applied).value_or(m_node->current_snapshot().term);
+    fresh.snap.voters = std::move(voters);
+    fresh.snap.learners = std::move(learners);
+    fresh.snap.data = std::move(data);
+    const std::string aside = dir + ".before-promote-" + std::to_string(std::time(nullptr));
+    if (::rename(dir.c_str(), aside.c_str()) != 0)
+    {
+        why = dir + " could not be moved aside: " + std::strerror(errno);
+        return false;
+    }
+    m_wal->retire();
+    m_old_wals.push_back(std::move(m_wal));
+    m_wal = std::make_unique<storage::wal>();
+    m_node.reset();
+    m_pending = ready{};
+    m_pumping = m_again = m_stopped = false;
+    std::string ignored;
+    hooks h = m_hooks;
+    if (!open(loop, dir, o, &fresh, std::move(h), ignored, why))
+    {
+        why += " (the old state is in " + aside + ")";
+        m_stopped = true;
+        return false;
+    }
+    pump();
     return true;
 }
 
@@ -60,7 +114,7 @@ proposal raft_group::propose(std::string data)
 void raft_group::pump()
 {
     // One ready at a time, as the WAL takes one: what comes while one is written waits for its end.
-    if (m_pumping || m_wal.busy())
+    if (m_pumping || m_wal->busy())
     {
         m_again = true;
         return;
@@ -75,15 +129,15 @@ void raft_group::pump()
         if (m_hooks.on_soft)
             m_hooks.on_soft(m_soft);
     }
-    const bool writing = m_wal.persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); });
+    const bool writing = m_wal->persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); });
     m_pumping = false;
     if (writing)
         return;
-    if (m_wal.failed())
+    if (m_wal->failed())
     {
         m_stopped = true;
         if (m_hooks.on_fatal)
-            m_hooks.on_fatal(m_wal.error());
+            m_hooks.on_fatal(m_wal->error());
         return;
     }
     after_persist(true);
@@ -95,7 +149,7 @@ void raft_group::after_persist(bool ok)
     {
         m_stopped = true;
         if (m_hooks.on_fatal)
-            m_hooks.on_fatal(m_wal.error());
+            m_hooks.on_fatal(m_wal->error());
         return;
     }
     if (m_stopped)

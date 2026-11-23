@@ -52,6 +52,10 @@ enum class verb : uint8_t
     partition_release = 38,   // topic, partition -> "ok": the shard lets the partition go for a move (closed clean)
     partition_move = 39,      // topic, partition, to shard -> "ok": at shard 0, the partition moved to another shard
     shard_load = 40,          // -> "<topic>\t<p>\t<bytes>\n" each partition the shard leads, bytes since the last ask
+    nodes_list = 41,          // -> a line a node: name, number, client, node, rack, voter|learner, up|down|self, controller|-
+    nodes_promote = 42,       // -> "ok": this node made the controller's only voter (two nodes whose voter is gone)
+    elect = 43,               // topic ("" every), partition (u32, ~0 every), flag unclean -> a line each "<t>\t<p>\t<result>"
+    reassign = 44,            // topic, partition, n, n brokers -> "ok": its replicas moved (a shard of this node: a move)
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."
