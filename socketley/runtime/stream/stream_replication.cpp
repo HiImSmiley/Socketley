@@ -14,6 +14,7 @@
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/ipc/stream_command.h"
 #include "../../shared/net/endpoint.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -292,6 +293,16 @@ void stream_run::pump_fetchers(int64_t now_ms)
             reinterpret_cast<sockaddr_in*>(&addr)->sin_port = htons(port);
         else
             reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port = htons(port);
+        // A replica signs in with the node's password, which reads past --acl: never in cleartext to a public
+        // address, the rule the node link keeps (its Kafka ports need --tls for that).
+        if (!m_node_client_tls_on && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&addr)))
+        {
+            if (m_cleartext_said.insert(node).second)
+                LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": node " + m_nodes.nodes[node].name + " is at a "
+                           "public address and this stream's Kafka ports have no --tls: its partitions are not followed, "
+                           "since a replica signs in with the node's password").c_str());
+            continue;
+        }
         auto f = std::make_unique<replica_fetcher>(*this, m_loop, leader, addr, a->second.second,
                                                    m_node_client_tls_on ? &m_node_client_tls : nullptr,
                                                    m_nodes.nodes[node].client_host, "__node." + me->name,
