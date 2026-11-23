@@ -742,6 +742,29 @@ bool daemon_handler::setup()
 
     // A fork restarts the sweep that stopped for want of children, before the child has run a line of Lua.
     proxy_supervisor::set_spawn_hook([this] { start_deadline_timer(); });
+    // While one worker is waited for, the others are drained, once at a time (a wait inside that drain does not
+    // drain again): what the waited-for worker asks of another runtime is relayed here until their link exists.
+    proxy_supervisor::set_wait_hook([this](proxy_supervisor* waiting) {
+        if (m_draining_others)
+            return;
+        m_draining_others = true;
+        // Collected first and each looked up again before it is drained: what a drain does may remove a worker.
+        std::vector<proxy_supervisor*> others;
+        for (auto& [name, sups] : m_proxy_workers)
+            for (auto& s : sups)
+                if (s && s.get() != waiting)
+                    others.push_back(s.get());
+        for (proxy_supervisor* s : others)
+        {
+            bool alive = false;
+            for (auto& [name, sups] : m_proxy_workers)
+                for (auto& t : sups)
+                    alive = alive || t.get() == s;
+            if (alive)
+                s->poll();
+        }
+        m_draining_others = false;
+    });
     start_deadline_timer();
 
     return true;
@@ -840,6 +863,7 @@ void daemon_handler::teardown()
     }
     // The deadline sweep the same way and for the same reasons, with the hook that would re-arm it gone first.
     proxy_supervisor::set_spawn_hook(nullptr);
+    proxy_supervisor::set_wait_hook(nullptr);
     if (m_deadline_pending && !m_torn_down)
         if (!m_loop.submit_timeout_remove(&m_deadline_req)) {}
     m_torn_down = true;
@@ -3329,6 +3353,12 @@ bool daemon_handler::ask_worker(ipc_connection* conn, std::string_view runtime, 
     if (it == m_proxy_workers.end() || it->second.size() <= shard || !it->second[shard])
     {
         conn->write_buf = "could not reach the worker holding " + std::string(runtime) + "\n";
+        return false;
+    }
+    // A worker already waited for (a drain during that wait reached a command for it) has its one slot taken.
+    if (it->second[shard]->direct_pending())
+    {
+        conn->write_buf = std::string(runtime) + " is busy with another command; ask again\n";
         return false;
     }
     const uint64_t ticket = proxy_supervisor::direct_ticket_bit | ++m_direct_ticket_seq;

@@ -382,6 +382,13 @@ public:
     // for want of children starts again before the child runs a line of Lua.
     static void set_spawn_hook(std::function<void()> hook);
 
+    // Called on every turn of a wait for one child's direct answer (await_direct), with that child's supervisor:
+    // the daemon drains every other one there, since a crossing the waited-for child makes to another runtime is
+    // relayed by the daemon until their peer link exists, and its answer comes on the other's socket.
+    static void set_wait_hook(std::function<void(proxy_supervisor*)> hook);
+    // A direct answer is being waited for on this supervisor (its one slot is taken).
+    bool direct_pending() const { return m_direct_ticket != 0; }
+
     // True once for each state or route declaration the child reported: the
     // supervisor decides and the caller persists or republishes.
     bool take_routes_change() { const bool c = m_routes_changed; m_routes_changed = false; return c; }

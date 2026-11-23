@@ -82,6 +82,12 @@ std::vector<proxy_supervisor*>& supervisors()
     return all;
 }
 
+std::function<void(proxy_supervisor*)>& wait_hook()
+{
+    static std::function<void(proxy_supervisor*)> h;
+    return h;
+}
+
 std::function<void()>& spawn_hook()
 {
     static std::function<void()> hook;
@@ -1269,6 +1275,9 @@ bool proxy_supervisor::await_direct(uint64_t ticket,
         // The map socket too, for the reason await_startup gives: a child
         // blocked on a map answer would face a daemon blocked here.
         poll_map();
+        // And every other child, whose answers to this one's relayed crossings come on their own sockets.
+        if (wait_hook())
+            wait_hook()(this);
 
         if (m_direct_done && m_direct_ticket == ticket)
         {
@@ -1749,6 +1758,11 @@ bool proxy_supervisor::any_killed()
         if (s->m_pid > 0 && s->m_deadline_killed)
             return true;
     return false;
+}
+
+void proxy_supervisor::set_wait_hook(std::function<void(proxy_supervisor*)> hook)
+{
+    wait_hook() = std::move(hook);
 }
 
 void proxy_supervisor::set_spawn_hook(std::function<void()> hook)

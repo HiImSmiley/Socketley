@@ -686,6 +686,8 @@ private:
     // reconcile_proxy_workers() retires a supervisor rather than destroying
     // one -- and a counter because these nest.
     int                              m_worker_wait_depth{0};
+    // The other workers are being drained inside a wait for one (proxy_supervisor's wait hook).
+    bool                             m_draining_others{false};
 
     // Raises the count for a scope.  Nothing else may set it.
     struct worker_wait_scope
