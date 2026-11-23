@@ -2703,6 +2703,35 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         }
         return;
     }
+    // The typo rule over every candidate of one term: its groups are the term's typo levels, disjoint, fewer typos
+    // first (levels whose cost the bucket's most typos caps alike are one group), taken in turn until the page is full.
+    if (kind == rule_kind::typo && !legacy && m_nodes.size() == 1 && m_q.terms.size() == 1 && m_bucket_docs.size() == 1 &&
+        !m_active.empty() && !m_active[0].empty() && m_active[0][0] && docs.size() == m_universe.size())
+    {
+        const node& nd = m_nodes[0];
+        const bitmap lv[3] = {nd.level[0] & m_bucket_docs[0], nd.level[1] & m_bucket_docs[0], nd.level[2] & m_bucket_docs[0]};
+        if (lv[0].size() + lv[1].size() + lv[2].size() == docs.size())
+        {
+            (void)rank_of(r, kind, docs.front(), false);   // the bucket's most typos, made once
+            const uint64_t most = static_cast<uint64_t>(std::max<int64_t>(0, m_typo_most[0]));
+            const auto cost = [&](size_t l) { return std::min<uint64_t>(nd.base + l, most); };
+            for (size_t l = 0; l < 3 && !m_stop && m_out.size() < m_need;)
+            {
+                bitmap g = lv[l];
+                size_t e = l + 1;
+                while (e < 3 && cost(e) == cost(l))
+                    g |= lv[e++];
+                l = e;
+                if (g.empty())
+                    continue;
+                std::vector<ordinal> group = g.to_vector();
+                stack.push_back(rank_of(r, kind, group.front(), true));
+                bucket_sort(group, rule + 1, stack);
+                stack.pop_back();
+            }
+            return;
+        }
+    }
     struct lite
     {
         ordinal o;
