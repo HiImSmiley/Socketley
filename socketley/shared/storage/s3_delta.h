@@ -1,10 +1,12 @@
 #pragma once
 // A socketley storage's delta upload over S3 (share_P76 P4, "sync mit Delta"), which any other S3 ignores:
 //
-//   HEAD /bucket/key?x-socketley-delta  answered with `x-socketley-delta: 1` and the object's ETag where the storage
-//                                       can give the object's blocks (a plain object: not encrypted, compressed or
-//                                       moved to a tier); any other S3 answers the HEAD of the object without it.
-//   GET  /bucket/key?x-socketley-delta  the object's signature (below), its ETag in the answer's.
+//   HEAD /bucket/key?x-socketley-delta  answered with `x-socketley-delta: 1` where the storage can give the object's
+//                                       blocks (a plain object: not encrypted, compressed or moved to a tier), 0 where
+//                                       it cannot; any other S3 answers the HEAD of the object without it.
+//   GET  /bucket/key?x-socketley-delta  the object's signature (below) with `x-socketley-delta: 1` and the object's
+//                                       ETag; a Range header is not read, so a client asks `bytes=0-0` and an S3
+//                                       that ignores the query sends one byte of the object.
 //   PUT  /bucket/key?x-socketley-delta  a body of tokens (below) with x-socketley-delta-base (the ETag the signature
 //                                       was of: 412 where the object is no longer it), x-socketley-delta-size (the
 //                                       new object's size) and x-socketley-delta-md5 (its MD5, hex); the storage
