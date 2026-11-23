@@ -1915,6 +1915,50 @@ void stream_run::apply_meta_record(std::string_view rec)
         m_meta_lines[t.name] = topic_store::line_of(t);
         m_topics.put(std::move(t));
     }
+    else if (rec.starts_with("I "))
+    {
+        // "I <leader> <partition> <isr,...> <topic>": a partition's in-sync set its leader changed, applied to the
+        // topic as it is now, and only while that broker still leads it.
+        std::string_view rest = rec.substr(2);
+        const auto word = [&]() {
+            const size_t sp = rest.find(' ');
+            const std::string_view w = rest.substr(0, sp);
+            rest = sp == std::string_view::npos ? std::string_view() : rest.substr(sp + 1);
+            return w;
+        };
+        const std::string_view lw = word(), pw = word(), iw = word();
+        const std::string name(rest);
+        int32_t leader = -1;
+        uint32_t part = 0;
+        std::from_chars(lw.data(), lw.data() + lw.size(), leader);
+        std::from_chars(pw.data(), pw.data() + pw.size(), part);
+        std::vector<int32_t> isr;
+        for (std::string_view l = iw; !l.empty();)
+        {
+            const size_t c = std::min(l.find(','), l.size());
+            int32_t b = -1;
+            std::from_chars(l.data(), l.data() + c, b);
+            if (b >= 0)
+                isr.push_back(b);
+            l.remove_prefix(std::min(c + 1, l.size()));
+        }
+        topic_meta* tp = m_topics.find_mut(name);
+        if (!tp || part >= tp->owners.size() || leader_broker(tp->owners[part]) != leader || isr.empty())
+            return;
+        topic_meta next = *tp;
+        next.replicas.resize(next.owners.size());
+        next.isr.resize(next.owners.size());
+        next.epochs.resize(next.owners.size());
+        for (size_t i = 0; i < next.owners.size(); ++i)
+            if (next.replicas[i].empty())
+                next.replicas[i] = replicas_of(*tp, i);
+        update_elr(next, part, isr_of(*tp, part), isr);
+        next.isr[part] = std::move(isr);
+        // A reassignment whose added replicas are now all in sync is made whole with it.
+        finish_reassignment(next, part);
+        m_meta_lines[next.name] = topic_store::line_of(next);
+        m_topics.put(std::move(next));
+    }
     else if (rec.starts_with("P "))
     {
         // The first producer id no block has yet.
@@ -4419,18 +4463,14 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             // Taken only from the partition's leader as the metadata has it now.
             if (!t || part >= t->owners.size() || leader_broker(t->owners[part]) != from_leader || isr.empty())
                 return answer("error: not the leader of " + topic + "/" + std::to_string(part));
-            topic_meta next = *t;
-            next.replicas.resize(next.owners.size());
-            next.isr.resize(next.owners.size());
-            next.epochs.resize(next.owners.size());
-            for (size_t i = 0; i < next.owners.size(); ++i)
-                if (next.replicas[i].empty())
-                    next.replicas[i] = replicas_of(*t, i);
-            update_elr(next, part, isr_of(*t, part), isr);
-            next.isr[part] = isr;
-            // A reassignment whose added replicas are now all in sync is made whole in the same record.
-            finish_reassignment(next, part);
-            m_cluster->propose("T " + topic_store::line_of(next), [this, alive = m_alive, ticket](bool ok) {
+            // One partition's set, applied by every node to the topic as it stands when the record commits: changes of
+            // a topic's partitions from several leaders at once each keep theirs (a whole topic line each would leave
+            // only the last, one partition a second for a topic of fifty).
+            std::string rec = "I " + std::to_string(from_leader) + " " + std::to_string(part) + " ";
+            for (size_t i = 0; i < isr.size(); ++i)
+                rec += (i ? "," : "") + std::to_string(isr[i]);
+            rec += " " + topic;
+            m_cluster->propose(std::move(rec), [this, alive = m_alive, ticket](bool ok) {
                 if (*alive)
                     complete(ticket, ok ? "ok" : "error: the controller did not take it");
             });
