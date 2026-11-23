@@ -214,6 +214,7 @@ public:
         std::string user, create_guid, share, key, fs_lease_key, lease_key;
         bool        writable{false}, lease_v2{false}, leased{false}, oplock{false};
         uint32_t    access{0}, share_access{0}, cached{0}, durable_ms{0};
+        std::vector<fs::range_req> locks;
     };
     // What a sign-in may hold before it is done (audit R12-H1): sessions begun and not finished on a connection, the
     // client's NTLM NEGOTIATE and SPNEGO mechanism list kept for the MIC, and the time to finish it or to negotiate.
@@ -341,6 +342,10 @@ private:
         bool       persistent{false};
         uint32_t   share_access{0};
         std::string fs_lease_key;
+        // A persistent open's user and share as its line in the durable file names them, and the byte-range locks it
+        // holds, which that line keeps for the next worker too (MS-SMB2 3.3.5.9.12: a CA handle keeps its locks).
+        std::string persist_user, persist_share;
+        std::vector<fs::range_req> held;
         // A named stream of the file (`name:stream`, share_P76 8.2.5): its bytes held here whole, written to the
         // stream area at a FLUSH or the CLOSE when changed.
         std::string stream;
@@ -690,6 +695,10 @@ private:
     // The connection in this shard's registry holding session `sid` valid, or null.
     connection* holder_of(uint64_t sid) const;
     void finish_binding();
+    // A persistent open's line in the durable table, written again as it is now (its locks included).
+    void persist(const open& o);
+    // What a LOCK that was granted or an unlock that was done leaves a persistent open holding.
+    void track_locks(open& o, const std::vector<fs::range_req>& ranges, bool unlock);
     std::map<uint64_t, waiting> m_pending;
     // A lease's break as this connection told it (MS-SMB2's Lease.Breaking is the lease's, not an open's): which
     // the next acknowledgment answers, whichever open of the lease the break went through and whether it is still

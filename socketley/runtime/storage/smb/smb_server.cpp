@@ -74,15 +74,19 @@ uint64_t persistent_id()
 
 // A persistent open as the durable table's file keeps it, tab-separated: its persistent id, the user, the CreateGuid,
 // the share, the key, writable, the access and share access, the lease (its key in the table, the client's key, v2,
-// what it caches), whether an oplock, and its timeout; hex where bytes.
+// what it caches), whether an oplock, its timeout, and its byte-range locks (offset:length:x|s, comma-separated; a line
+// written before them has 15 fields and none); hex where bytes.
 std::string persistent_line(const connection::open_record& r)
 {
     const auto hx = [](std::string_view b) { return hex_encode(b); };
+    std::string locks;
+    for (const fs::range_req& l : r.locks)
+        locks += (locks.empty() ? "" : ",") + std::to_string(l.off) + ":" + std::to_string(l.len) + (l.exclusive ? ":x" : ":s");
     return std::to_string(r.id) + "\t" + hx(r.user) + "\t" + hx(r.create_guid) + "\t" + hx(r.share) + "\t" +
            hx(r.key) + "\t" + (r.writable ? "1" : "0") + "\t" + std::to_string(r.access) + "\t" +
            std::to_string(r.share_access) + "\t" + hx(r.fs_lease_key) + "\t" + hx(r.lease_key) + "\t" +
            (r.lease_v2 ? "1" : "0") + "\t" + std::to_string(r.cached) + "\t" + (r.leased ? "1" : "0") +
-           (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\n";
+           (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\t" + locks + "\n";
 }
 
 bool parse_persistent_line(std::string_view line, connection::open_record& r)
@@ -98,7 +102,23 @@ bool parse_persistent_line(std::string_view line, connection::open_record& r)
     {
         return std::from_chars(s.data(), s.data() + s.size(), out).ec == std::errc{};
     };
-    return f.size() == 15 && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
+    r.locks.clear();
+    if (f.size() == 16 && !f[15].empty())
+        for (size_t at = 0; at <= f[15].size();)
+        {
+            const size_t comma = std::min(f[15].find(',', at), f[15].size());
+            const std::string_view one = f[15].substr(at, comma - at);
+            at = comma + 1;
+            const size_t c1 = one.find(':'), c2 = one.rfind(':');
+            fs::range_req l;
+            if (c1 == std::string_view::npos || c2 == c1 || !num(one.substr(0, c1), l.off) ||
+                !num(one.substr(c1 + 1, c2 - c1 - 1), l.len) || (one.substr(c2 + 1) != "x" && one.substr(c2 + 1) != "s") ||
+                r.locks.size() >= 4096)
+                return false;
+            l.exclusive = one.substr(c2 + 1) == "x";
+            r.locks.push_back(l);
+        }
+    return (f.size() == 15 || f.size() == 16) && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
            hex_decode(f[3], r.share) && hex_decode(f[4], r.key) && num(f[6], r.access) && num(f[7], r.share_access) &&
            hex_decode(f[8], r.fs_lease_key) && hex_decode(f[9], r.lease_key) && num(f[11], r.cached) &&
            num(f[14], r.durable_ms) && (r.writable = f[5] == "1", r.lease_v2 = f[10] == "1", r.leased = f[12] == "1",
@@ -717,6 +737,45 @@ connection* connection::holder_of(uint64_t sid) const
         return nullptr;
     const auto s = it->second->m_sessions.find(sid);
     return s != it->second->m_sessions.end() && s->second.valid && !s->second.guest ? it->second : nullptr;
+}
+
+void connection::persist(const open& o)
+{
+    if (!o.persistent || !m_cfg.durable)
+        return;
+    open_record rec;
+    rec.id = o.id.persistent;
+    rec.user = o.persist_user;
+    rec.create_guid = o.create_guid;
+    rec.share = o.persist_share;
+    rec.key = o.key;
+    rec.writable = o.writable;
+    rec.access = o.access;
+    rec.share_access = o.share_access;
+    rec.fs_lease_key = o.fs_lease_key;
+    rec.lease_key.assign(reinterpret_cast<const char*>(o.lease.key.data()), o.leased ? 16 : 0);
+    rec.lease_v2 = o.lease_v2;
+    rec.leased = o.leased;
+    rec.oplock = o.oplock;
+    rec.cached = o.cached;
+    rec.durable_ms = o.durable_ms;
+    rec.locks = o.held;
+    m_cfg.durable->persistent[o.id.persistent] = persistent_line(rec);
+    m_cfg.durable->persistent_dirty = true;
+}
+
+void connection::track_locks(open& o, const std::vector<fs::range_req>& ranges, bool unlock)
+{
+    if (!o.persistent)
+        return;
+    for (const fs::range_req& r : ranges)
+        if (!unlock)
+            o.held.push_back(r);
+        else if (const auto it = std::find_if(o.held.begin(), o.held.end(), [&r](const fs::range_req& h)
+                                              { return h.off == r.off && h.len == r.len; });
+                 it != o.held.end())
+            o.held.erase(it);
+    persist(o);
 }
 
 void connection::finish_binding()
@@ -1418,7 +1477,10 @@ void connection::retry_locks()
             if (e == fs::fs_err::ok)
             {
                 if (open* p = open_of(q->second.vid); p && p->handle)
+                {
                     p->handle->written();
+                    track_locks(*p, q->second.ranges, false);
+                }
                 complete(aid, status::success, build_empty());
             }
             else if (e != fs::fs_err::lock_conflict)
@@ -2183,6 +2245,17 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
                 o->persistent = true;
                 o->share_access = rec.share_access;
                 o->fs_lease_key = rec.fs_lease_key;
+                o->persist_user = rec.user;
+                o->persist_share = rec.share;
+                // Its locks taken again before any other client can reach the file through this worker; where they
+                // cannot be, it holds none.
+                o->held = rec.locks;
+                if (!rec.locks.empty())
+                    o->handle->lock(rec.locks, false, [o](fs::fs_err le)
+                    {
+                        if (le != fs::fs_err::ok)
+                            o->held.clear();
+                    });
                 durable_table::entry pe;
                 pe.user = rec.user;
                 pe.create_guid = rec.create_guid;
@@ -3567,24 +3640,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 a.contexts.emplace_back(durable_ctx_name, durable_ctx);
             if (o.persistent)
             {
-                open_record rec;
-                rec.id = o.id.persistent;
-                rec.user = who.user;
-                rec.create_guid = o.create_guid;
-                rec.share = share.name;
-                rec.key = o.key;
-                rec.writable = o.writable;
-                rec.access = o.access;
-                rec.share_access = o.share_access;
-                rec.fs_lease_key = o.fs_lease_key;
-                rec.lease_key.assign(reinterpret_cast<const char*>(o.lease.key.data()), o.leased ? 16 : 0);
-                rec.lease_v2 = o.lease_v2;
-                rec.leased = o.leased;
-                rec.oplock = o.oplock;
-                rec.cached = o.cached;
-                rec.durable_ms = o.durable_ms;
-                m_cfg.durable->persistent[o.id.persistent] = persistent_line(rec);
-                m_cfg.durable->persistent_dirty = true;
+                o.persist_user = who.user;
+                o.persist_share = share.name;
+                persist(o);
             }
             // AlSi: the room a new file asked for is what it is said to take until it is written (no space is held:
             // a file's bytes go to a staging file that grows as they come).
@@ -4220,9 +4278,14 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
             return;
         if (e == fs::fs_err::ok)
         {
-            // A lock taken ends what other clients cache of the file's bytes (MS-FSA 2.1.5.8, LOCK_CONTROL).
-            if (open* p = open_of(vid); p && p->handle && !unlock)
-                p->handle->written();
+            // A lock taken ends what other clients cache of the file's bytes (MS-FSA 2.1.5.8, LOCK_CONTROL); a
+            // persistent open's line keeps what it holds now.
+            if (open* p = open_of(vid); p && p->handle)
+            {
+                if (!unlock)
+                    p->handle->written();
+                track_locks(*p, ranges, unlock);
+            }
             r(refused, refused == status::success ? build_empty() : std::string{});
             return;
         }

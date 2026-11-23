@@ -2,12 +2,13 @@
 
     lib_smb_persistent.py PORT USER PASSWORD SHARE STATE open|other|reconnect
 
-open: a CREATE of p.txt asking DH2Q with the persistent flag, read and write, sharing only reads; writes "persist me"
-and drops the connection without a CLOSE or a LOGOFF. It prints the tree's CA flag and the flags of the DH2Q answer,
+open: a CREATE of p.txt asking DH2Q with the persistent flag, read and write, sharing only reads; writes "persist me",
+locks bytes 0-9 exclusively and drops the connection without a CLOSE or a LOGOFF. It prints the tree's CA flag and the flags of the DH2Q answer,
 and keeps the client GUID, the CreateGuid and the file id in STATE (JSON).
-other: another client opening p.txt for writing: its status.
+other: another client opening p.txt for writing: its status. otherlock: another client opening it for reading (the
+share mode lets it) and locking bytes 0-9 at once: its status.
 reconnect: the first client again (its GUID), a CREATE with DH2C naming the open: its status, then what the open
-reads, and a CLOSE.
+reads, its unlock of bytes 0-9 (the lock is still its own), and a CLOSE.
 """
 import json
 import sys
@@ -18,7 +19,7 @@ from smbprotocol.create_contexts import (CreateContextName, DurableHandleFlags, 
                                          SMB2CreateDurableHandleReconnectV2, SMB2CreateDurableHandleRequestV2)
 from smbprotocol.exceptions import SMBResponseException
 from smbprotocol.open import (CreateDisposition, CreateOptions, FileAttributes, FilePipePrinterAccessMask,
-                              ImpersonationLevel, Open, ShareAccess)
+                              ImpersonationLevel, LockFlags, Open, ShareAccess, SMB2LockElement)
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
@@ -43,11 +44,23 @@ def context(name, data):
     return c
 
 
-def create(tree, disposition, contexts, share_access=ShareAccess.FILE_SHARE_READ):
+def create(tree, disposition, contexts, share_access=ShareAccess.FILE_SHARE_READ, access=RW):
     f = Open(tree, "p.txt")
-    got = f.create(ImpersonationLevel.Impersonation, RW, FileAttributes.FILE_ATTRIBUTE_NORMAL, share_access,
+    got = f.create(ImpersonationLevel.Impersonation, access, FileAttributes.FILE_ATTRIBUTE_NORMAL, share_access,
                    disposition, CreateOptions.FILE_NON_DIRECTORY_FILE, create_contexts=contexts)
     return f, got or []
+
+
+def lock(f, flags):
+    e = SMB2LockElement()
+    e["offset"] = 0
+    e["length"] = 10
+    e["flags"] = flags
+    try:
+        f.lock([e])
+        return "0x0"
+    except SMBResponseException as ex:
+        return hex(ex.status)
 
 
 if mode == "open":
@@ -63,6 +76,7 @@ if mode == "open":
     flags = [g["flags"].get_value() for g in got if hasattr(g, "fields") and "flags" in g.fields and "timeout" in g.fields]
     print("granted", flags[0] if flags else "none")
     f.write(b"persist me", 0)
+    print("locked", lock(f, LockFlags.SMB2_LOCKFLAG_EXCLUSIVE_LOCK | LockFlags.SMB2_LOCKFLAG_FAIL_IMMEDIATELY))
     json.dump({"guid": str(guid), "create_guid": str(create_guid), "file_id": f.file_id.hex()}, open(state, "w"))
     conn.disconnect(close=False)
 elif mode == "other":
@@ -73,6 +87,16 @@ elif mode == "other":
         f.close()
     except SMBResponseException as e:
         print("other", hex(e.status))
+    conn.disconnect()
+elif mode == "otherlock":
+    conn, tree = tree_of(uuid.uuid4())
+    try:
+        f, _ = create(tree, CreateDisposition.FILE_OPEN, None,
+                      ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE, FilePipePrinterAccessMask.GENERIC_READ)
+        print("otherlock", lock(f, LockFlags.SMB2_LOCKFLAG_SHARED_LOCK | LockFlags.SMB2_LOCKFLAG_FAIL_IMMEDIATELY))
+        f.close()
+    except SMBResponseException as e:
+        print("otherlock", "open " + hex(e.status))
     conn.disconnect()
 else:
     s = json.load(open(state))
@@ -86,6 +110,7 @@ else:
                       [context(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2, dc)])
         print("reconnect", "0x0")
         print("read", f.read(0, 64).decode())
+        print("unlock", lock(f, LockFlags.SMB2_LOCKFLAG_UNLOCK))
         f.close()
     except SMBResponseException as e:
         print("reconnect", hex(e.status))
