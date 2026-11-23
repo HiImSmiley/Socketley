@@ -23485,6 +23485,27 @@ and
 .BR Boot .
 .PP
 The index setting
+.B x\-socketley\-storedAttributes
+names the fields a document is stored with (null or
+.B ["*"]
+for every one, the default). The others are indexed as before, found by a
+search and counted in facets, but not shown by a GET or in a hit, not kept by
+an update that merges, and not cut again: a change of the text rules of an
+index that does not store every field is refused, and its documents are sent
+again instead. The primary key is always stored.
+.B []
+stores the keys alone, as Tantivy's indexed\-only fields do. An
+Elasticsearch mapping's
+.B _source
+takes the same way:
+.B enabled: false
+stores no field,
+.B includes
+and
+.B excludes
+name those stored or left out.
+.PP
+The index setting
 .B x\-socketley\-segmentation
 names a dictionary that runs of Han, kana, Hangul and Thai are cut by instead
 of pairs: a file in the runtime's
