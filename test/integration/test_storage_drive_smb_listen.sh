@@ -29,7 +29,7 @@ T="$SOCKETLEY_TMPD"
 P1=$((SL_PORT_BASE + 1931)); PS=$((SL_PORT_BASE + 1932)); PS2=$((SL_PORT_BASE + 1933)); P3=$((SL_PORT_BASE + 1934))
 PS3=$((SL_PORT_BASE + 1935))
 printf '[ann]\n%s\n' "$KA:$SA" > "$T/creds"
-listening() { ss -ltnH "sport = :$1" 2>/dev/null | awk '{ print $4 }' | sed 's/:[0-9]*$//' | sort | tr '\n' ' ' | sed 's/ $//'; }
+listening() { ss -ltnH "sport = :$1" 2>/dev/null | awk '{ print $4 }' | sed 's/:[0-9]*$//' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
 await() { for _ in $(seq 1 100); do [ -n "$(listening "$1")" ] && return; sleep 0.1; done; }
 # NEGOTIATE's answer from host:port, or how the connection went.
 negotiates() {

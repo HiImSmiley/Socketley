@@ -62,7 +62,7 @@ for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$C/")" = 
 
 # ── negotiation ─────────────────────────────────────────────────────────────
 expect "a client offering h2 by ALPN is given it" \
-    "$(echo | openssl s_client -connect "127.0.0.1:$P1" -alpn h2,http/1.1 2>/dev/null | grep -o 'ALPN protocol: h2')" "ALPN protocol: h2"
+    "$(echo | openssl s_client -connect "127.0.0.1:$P1" -alpn h2,http/1.1 2>/dev/null | grep -ao 'ALPN protocol: h2')" "ALPN protocol: h2"
 expect "curl speaks HTTP/2 over TLS" "$(h2 -o /dev/null -w '%{http_version}' "$U/")" 2
 expect "and HTTP/1.1 when it asks for that" "$(h2 --http1.1 -o /dev/null -w '%{http_version}' "$U/")" 1.1
 expect "in the clear, the preface is HTTP/2" "$(h2c -o /dev/null -w '%{http_version}' "$C/")" 2
