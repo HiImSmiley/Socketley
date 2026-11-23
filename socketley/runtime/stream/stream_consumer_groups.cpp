@@ -299,7 +299,7 @@ void group_coordinator::consumer_reconcile(consumer_group& cg, consumer_member& 
     m.state = all ? member_state::stable : member_state::unreleased;
 }
 
-void group_coordinator::consumer_remove(group& g, const std::string& id)
+void group_coordinator::consumer_remove(group& g, const std::string& id, int64_t now_ms)
 {
     consumer_group& cg = *g.cg;
     std::erase_if(cg.holder, [&](const auto& e) { return e.second == id; });
@@ -312,6 +312,11 @@ void group_coordinator::consumer_remove(group& g, const std::string& id)
         return std::none_of(cg.members.begin(), cg.members.end(),
                             [&](const auto& m) { return m.second.resolved.contains(e.first); });
     });
+    // Its last KIP-848 member gone, a group of classic members only is a classic group again (bidirectional
+    // migration), its members told to join again.
+    if (!cg.members.empty() &&
+        std::all_of(cg.members.begin(), cg.members.end(), [](const auto& m) { return m.second.classic; }))
+        return to_classic(g, now_ms);
     consumer_reassign(g);
 }
 
@@ -388,8 +393,10 @@ consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const cons
                                                         std::to_string(b.epoch) + "; it is at " +
                                                         std::to_string(known->epoch) + ".");
     }
-    else if (gp && gp->kind == group_kind::classic && !memberless(*gp))
-        return refuse(err::group_id_not_found, "Group " + b.group + " is a classic group with members.");
+    else if (gp && gp->kind == group_kind::classic && !memberless(*gp) && !to_consumer(*gp, topics))
+        return refuse(err::group_id_not_found, "Group " + b.group + " is a classic group with members that cannot "
+                                               "move to the consumer protocol now (it rebalances, or a member is no "
+                                               "consumer).");
 
     // What its names and regex reach now, among the topics it may describe; a named one it may not is refused.
     static const std::vector<std::string> no_names;
@@ -476,7 +483,7 @@ consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const cons
             known->last_heard_ms = now_ms;
         }
         else
-            consumer_remove(g, id);
+            consumer_remove(g, id, now_ms);
         out.epoch = b.epoch;
         return out;
     }
@@ -583,17 +590,378 @@ consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const cons
     return out;
 }
 
+// ─── online migration (KIP-848) ─────────────────────────────────────────────
+
+namespace
+{
+// The embedded protocol's fields, big-endian as Kafka's non-flexible messages are.
+struct proto_reader
+{
+    std::string_view b;
+    size_t at{0};
+    bool ok{true};
+    int16_t i16()
+    {
+        if (at + 2 > b.size())
+            return ok = false, 0;
+        const auto v = static_cast<int16_t>((static_cast<uint8_t>(b[at]) << 8) | static_cast<uint8_t>(b[at + 1]));
+        at += 2;
+        return v;
+    }
+    int32_t i32()
+    {
+        if (at + 4 > b.size())
+            return ok = false, 0;
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k)
+            v = (v << 8) | static_cast<uint8_t>(b[at + k]);
+        at += 4;
+        return static_cast<int32_t>(v);
+    }
+    std::string str()
+    {
+        const int16_t n = i16();
+        if (!ok || n < 0 || at + static_cast<size_t>(n) > b.size())
+            return ok = false, std::string();
+        std::string s(b.substr(at, static_cast<size_t>(n)));
+        at += static_cast<size_t>(n);
+        return s;
+    }
+    // An array's count, bounded by what is left so a forged one asks for nothing.
+    int32_t count(size_t least_each)
+    {
+        const int32_t n = i32();
+        if (!ok || n < -1 || (n > 0 && static_cast<size_t>(n) * least_each > b.size() - at))
+            return ok = false, 0;
+        return n;
+    }
+    bool parts(std::map<std::string, std::set<int32_t>>& out)
+    {
+        const int32_t nt = count(6);
+        for (int32_t i = 0; ok && i < nt; ++i)
+        {
+            std::string t = str();
+            const int32_t np = count(4);
+            auto& set = out[t];
+            for (int32_t j = 0; ok && j < np; ++j)
+                set.insert(i32());
+        }
+        return ok;
+    }
+};
+
+void put_i16(std::string& o, int16_t v)
+{
+    o += static_cast<char>((v >> 8) & 0xff);
+    o += static_cast<char>(v & 0xff);
+}
+void put_i32(std::string& o, int32_t v)
+{
+    for (int k = 3; k >= 0; --k)
+        o += static_cast<char>((static_cast<uint32_t>(v) >> (8 * k)) & 0xff);
+}
+
+// Names to the ids a consumer group keeps partitions by, and back.
+tp_set by_id(const std::map<std::string, std::set<int32_t>>& parts, const std::map<std::string, topic_meta>& topics)
+{
+    tp_set out;
+    for (const auto& [name, ps] : parts)
+        if (auto t = topics.find(name); t != topics.end())
+            for (const int32_t p : ps)
+                if (p >= 0 && static_cast<size_t>(p) < t->second.owners.size())
+                    put_in(out, t->second.id, p);
+    return out;
+}
+std::map<std::string, std::set<int32_t>> by_name(const tp_set& parts, const std::map<std::string, topic_meta>& topics)
+{
+    std::map<std::string, std::set<int32_t>> out;
+    for (const auto& [name, t] : topics)
+        if (auto it = parts.find(t.id); it != parts.end())
+            out[name] = it->second;
+    return out;
+}
+}   // namespace
+
+bool decode_subscription(std::string_view b, consumer_subscription& out)
+{
+    proto_reader r{b};
+    const int16_t version = r.i16();
+    if (!r.ok || version < 0)
+        return false;
+    const int32_t n = r.count(2);
+    for (int32_t i = 0; r.ok && i < n; ++i)
+        out.topics.push_back(r.str());
+    const int32_t ud = r.i32();   // user data, skipped
+    if (r.ok && ud > 0)
+    {
+        if (r.at + static_cast<size_t>(ud) > b.size())
+            return false;
+        r.at += static_cast<size_t>(ud);
+    }
+    if (r.ok && version >= 1 && r.at < b.size())
+    {
+        out.owned_given = r.parts(out.owned);
+        if (!out.owned_given)
+            return false;
+    }
+    return r.ok;
+}
+
+bool decode_assignment(std::string_view b, std::map<std::string, std::set<int32_t>>& out)
+{
+    if (b.empty())
+        return true;
+    proto_reader r{b};
+    if (r.i16() < 0 || !r.ok)
+        return false;
+    return r.parts(out);
+}
+
+std::string encode_assignment(const std::map<std::string, std::set<int32_t>>& parts)
+{
+    std::string o;
+    put_i16(o, 0);
+    put_i32(o, static_cast<int32_t>(parts.size()));
+    for (const auto& [name, ps] : parts)
+    {
+        put_i16(o, static_cast<int16_t>(name.size()));
+        o += name;
+        put_i32(o, static_cast<int32_t>(ps.size()));
+        for (const int32_t p : ps)
+            put_i32(o, p);
+    }
+    put_i32(o, -1);   // no user data
+    return o;
+}
+
+bool group_coordinator::to_consumer(group& g, const std::map<std::string, topic_meta>& topics)
+{
+    if (g.state != group_state::stable || g.protocol_type != "consumer" || !g.waiting_join.empty() ||
+        !g.waiting_sync.empty())
+        return false;
+    auto cg = std::make_unique<consumer_group>();
+    cg->epoch = cg->assignment_epoch = g.generation;
+    for (const auto& [id, mi] : g.members)
+    {
+        consumer_subscription sub;
+        const auto proto = std::find_if(mi.protocols.begin(), mi.protocols.end(),
+                                        [&](const protocol_md& q) { return q.name == g.protocol_name; });
+        if (proto == mi.protocols.end() || !decode_subscription(proto->metadata, sub))
+            return false;
+        std::map<std::string, std::set<int32_t>> held;
+        if (!decode_assignment(mi.assignment, held))
+            return false;
+        consumer_member m;
+        m.id = id;
+        m.instance_id = mi.instance_id;
+        m.client_id = mi.client_id;
+        m.client_host = mi.client_host;
+        m.classic = true;
+        m.protocols = mi.protocols;
+        m.session_timeout_ms = mi.session_timeout_ms;
+        m.rebalance_timeout_ms = mi.rebalance_timeout_ms;
+        m.epoch = g.generation;
+        m.topics = sub.topics;
+        for (const auto& name : sub.topics)
+            if (auto t = topics.find(name); t != topics.end() && !t->second.internal)
+                m.resolved.insert(name);
+        m.assigned = by_id(held, topics);
+        m.sent = m.assigned;
+        m.told = true;
+        m.last_heard_ms = mi.last_heard_ms;
+        for (const auto& [t, ps] : m.assigned)
+            for (const int32_t p : ps)
+                cg->holder[{t, p}] = id;
+        cg->target[id] = m.assigned;
+        cg->members.emplace(id, std::move(m));
+    }
+    consumer_refresh(*cg, topics);
+    g.kind = group_kind::consumer;
+    g.cg = std::move(cg);
+    g.members.clear();
+    g.speakers.clear();
+    g.leader.clear();
+    if (on_event)
+        on_event("migrated", g.id);
+    return true;
+}
+
+void group_coordinator::to_classic(group& g, int64_t now_ms)
+{
+    auto cg = std::move(g.cg);
+    g.kind = group_kind::classic;
+    g.protocol_type = "consumer";
+    g.generation = cg->epoch;
+    g.members.clear();
+    g.speakers.clear();
+    for (const auto& [id, m] : cg->members)
+    {
+        member_info mi;
+        mi.id = id;
+        mi.instance_id = m.instance_id;
+        mi.client_id = m.client_id;
+        mi.client_host = m.client_host;
+        mi.session_timeout_ms = m.session_timeout_ms > 0 ? m.session_timeout_ms : 45000;
+        mi.rebalance_timeout_ms = m.rebalance_timeout_ms;
+        mi.protocols = m.protocols;
+        mi.last_heard_ms = now_ms;
+        for (size_t i = 0; i < mi.protocols.size(); ++i)
+            if (std::none_of(mi.protocols.begin(), mi.protocols.begin() + i,
+                             [&](const protocol_md& q) { return q.name == mi.protocols[i].name; }))
+                ++g.speakers[mi.protocols[i].name];
+        g.members.emplace(id, std::move(mi));
+    }
+    g.state = group_state::stable;
+    if (on_event)
+        on_event("migrated", g.id);
+    // Every member joins again, the classic way, and the group's leader assigns.
+    prepare_rebalance(g, now_ms);
+}
+
+void group_coordinator::classic_join(group& g, int64_t now_ms, const join_request& r, join_cb cb)
+{
+    join_reply out;
+    const std::map<std::string, topic_meta>& topics = *topics_now();
+    consumer_group& cg = *g.cg;
+    consumer_subscription sub;
+    if (!decode_subscription(r.protocols.front().metadata, sub))
+    {
+        out.error = err::inconsistent_group_protocol;
+        return cb(out);
+    }
+    std::string id = r.member_id;
+    if (id.empty())
+    {
+        id = new_member_id(r.client_id);
+        if (r.require_known_member)
+        {
+            // KIP-394: told its id first, as in a classic group.
+            g.pending_ids[id] = now_ms;
+            out.error = err::member_id_required;
+            out.member_id = id;
+            return cb(out);
+        }
+    }
+    else if (!cg.members.contains(id) && !g.pending_ids.erase(id))
+    {
+        out.error = err::unknown_member_id;
+        out.member_id = id;
+        return cb(out);
+    }
+    if (max_size && !cg.members.contains(id) && cg.members.size() >= max_size)
+    {
+        out.error = err::group_max_size_reached;
+        return cb(out);
+    }
+    if (auto it = cg.members.find(id); it != cg.members.end() && !it->second.classic)
+    {
+        out.error = err::inconsistent_group_protocol;
+        return cb(out);
+    }
+    const bool fresh = !cg.members.contains(id);
+    consumer_member& m = cg.members[id];
+    m.id = id;
+    m.classic = true;
+    m.protocols = r.protocols;
+    m.session_timeout_ms = r.session_timeout_ms;
+    m.rebalance_timeout_ms = r.rebalance_timeout_ms;
+    m.instance_id = r.instance_id;
+    m.client_id = r.client_id;
+    m.client_host = r.client_host;
+    m.last_heard_ms = now_ms;
+    bool changed = fresh;
+    if (sub.topics != m.topics)
+    {
+        m.topics = sub.topics;
+        changed = true;
+    }
+    std::set<std::string> resolved;
+    for (const auto& name : sub.topics)
+        if (auto t = topics.find(name); t != topics.end() && !t->second.internal)
+            resolved.insert(name);
+    if (resolved != m.resolved)
+    {
+        m.resolved = std::move(resolved);
+        changed = true;
+    }
+    // What it says it still owns (an eager member owns nothing on a join); what it gave up is free for others.
+    const tp_set owned = sub.owned_given ? by_id(sub.owned, topics) : tp_set{};
+    for (const auto& [t, ps] : minus(m.assigned, owned))
+        for (const int32_t p : ps)
+        {
+            take_out(m.assigned, t, p);
+            if (auto h = cg.holder.find({t, p}); h != cg.holder.end() && h->second == id)
+                cg.holder.erase(h);
+        }
+    if (consumer_refresh(cg, topics))
+        changed = true;
+    if (changed)
+        consumer_reassign(g);
+    consumer_reconcile(cg, m, owned, now_ms);
+    if (m.epoch <= 0)
+        m.epoch = cg.assignment_epoch;
+    out.member_id = id;
+    out.generation = m.epoch;
+    out.protocol_type = "consumer";
+    out.protocol_name = r.protocols.front().name;
+    // No leader: the coordinator assigns, and every classic member syncs as a follower.
+    cb(out);
+}
+
+void group_coordinator::classic_sync(group& g, int64_t now_ms, int32_t generation, std::string_view member_id, sync_cb cb)
+{
+    sync_reply out;
+    auto it = g.cg->members.find(std::string(member_id));
+    if (it == g.cg->members.end() || !it->second.classic)
+    {
+        out.error = err::unknown_member_id;
+        return cb(out);
+    }
+    consumer_member& m = it->second;
+    if (generation != m.epoch)
+    {
+        out.error = err::illegal_generation;
+        return cb(out);
+    }
+    m.last_heard_ms = now_ms;
+    out.protocol_type = "consumer";
+    out.protocol_name = m.protocols.empty() ? std::string() : m.protocols.front().name;
+    static const std::map<std::string, topic_meta> none;
+    const auto* topics = topics_now ? topics_now() : nullptr;
+    out.assignment = encode_assignment(by_name(m.assigned, topics ? *topics : none));
+    m.sent = m.assigned;
+    m.told = true;
+    cb(out);
+}
+
+int16_t group_coordinator::classic_heartbeat(group& g, int64_t now_ms, int32_t generation, std::string_view member_id)
+{
+    consumer_group& cg = *g.cg;
+    auto it = cg.members.find(std::string(member_id));
+    if (it == cg.members.end() || !it->second.classic)
+        return err::unknown_member_id;
+    consumer_member& m = it->second;
+    if (generation != m.epoch)
+        return err::illegal_generation;
+    m.last_heard_ms = now_ms;
+    // Partitions to give up, ones now free to take, or a new epoch: it joins again to learn them.
+    if (m.state != member_state::stable || m.epoch != cg.assignment_epoch || cg.target[m.id] != m.assigned)
+        return err::rebalance_in_progress;
+    return err::none;
+}
+
 void group_coordinator::consumer_tick(group& g, int64_t now_ms)
 {
     if (!g.cg)
         return;
     std::vector<std::string> gone;
     for (const auto& [id, m] : g.cg->members)
-        if (now_ms - m.last_heard_ms > consumer_session_ms ||
+        if (now_ms - m.last_heard_ms > (m.classic ? m.session_timeout_ms : consumer_session_ms) ||
             (m.state == member_state::unrevoked && m.revoke_deadline_ms && now_ms > m.revoke_deadline_ms))
             gone.push_back(id);
     for (const auto& id : gone)
-        consumer_remove(g, id);
+        if (g.kind == group_kind::consumer && g.cg && g.cg->members.contains(id))
+            consumer_remove(g, id, now_ms);
 }
 
 int16_t group_coordinator::may_fetch(std::string_view group_id, std::string_view member_id, int32_t epoch) const

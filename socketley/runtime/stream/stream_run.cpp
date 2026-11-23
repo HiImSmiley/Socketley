@@ -169,6 +169,8 @@ bool stream_run::start(std::string& why)
     m_groups.initial_delay_ms = static_cast<int64_t>(m_owner.get_group_delay_secs()) * 1000;
     m_groups.max_size = max_group_members;
     m_groups.on_event = [this](std::string_view event, const std::string& group) { tell_script(false, event, group); };
+    // KIP-848's online migration reads the topics to turn a classic member's subscription into partitions.
+    m_groups.topics_now = [this]() -> const std::map<std::string, topic_meta>* { return &m_topics.all(); };
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;

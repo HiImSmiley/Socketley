@@ -124,7 +124,25 @@ struct consumer_member
     int64_t revoke_deadline_ms{0};
     // A static member that left with epoch -2 and keeps its partitions until its session ends or it is back.
     bool static_left{false};
+    // A classic member in a consumer group (KIP-848's online migration): it speaks JoinGroup, SyncGroup and
+    // Heartbeat, its subscription read from its JoinGroup's ConsumerProtocolSubscription, its partitions given in
+    // SyncGroup as a ConsumerProtocolAssignment; its protocols kept for a group that becomes classic again.
+    bool classic{false};
+    std::vector<protocol_md> protocols;
+    int32_t session_timeout_ms{0};
 };
+
+// The embedded consumer protocol's two messages (ConsumerProtocolSubscription v0-3, ConsumerProtocolAssignment), by
+// topic name; false for bytes that do not read as one.
+struct consumer_subscription
+{
+    std::vector<std::string> topics;
+    std::map<std::string, std::set<int32_t>> owned;
+    bool owned_given{false};
+};
+bool decode_subscription(std::string_view b, consumer_subscription& out);
+bool decode_assignment(std::string_view b, std::map<std::string, std::set<int32_t>>& out);
+std::string encode_assignment(const std::map<std::string, std::set<int32_t>>& parts);
 
 struct consumer_group
 {
@@ -204,6 +222,9 @@ public:
     // Told when a group begins a rebalance, is left without members ("empty") and is let go ("dead"): a stream's
     // on_group callback.
     std::function<void(std::string_view event, const std::string& group)> on_event;
+    // The topics as they are, for a classic member in a consumer group (online migration): without it a classic
+    // member is refused by a consumer group with members, as before KIP-848's migration.
+    std::function<const std::map<std::string, topic_meta>*()> topics_now;
     int32_t min_session_ms{6000};
     int32_t max_session_ms{1800000};
 
@@ -263,7 +284,14 @@ private:
     // and a member removed with its partitions let go.
     void consumer_reassign(group& g);
     void consumer_reconcile(consumer_group& cg, consumer_member& m, const std::optional<tp_set>& owned, int64_t now_ms);
-    void consumer_remove(group& g, const std::string& id);
+    void consumer_remove(group& g, const std::string& id, int64_t now_ms);
+    // Online migration: a classic group whose members all speak the consumer protocol made a consumer group (its
+    // members classic members in it, keeping their partitions), and back when its last KIP-848 member leaves.
+    bool to_consumer(group& g, const std::map<std::string, topic_meta>& topics);
+    void to_classic(group& g, int64_t now_ms);
+    void classic_join(group& g, int64_t now_ms, const join_request& r, join_cb cb);
+    void classic_sync(group& g, int64_t now_ms, int32_t generation, std::string_view member_id, sync_cb cb);
+    int16_t classic_heartbeat(group& g, int64_t now_ms, int32_t generation, std::string_view member_id);
     bool consumer_refresh(consumer_group& cg, const std::map<std::string, topic_meta>& topics);
     void consumer_tick(group& g, int64_t now_ms);
     void prepare_rebalance(group& g, int64_t now_ms, int32_t extra_delay_ms = 0);

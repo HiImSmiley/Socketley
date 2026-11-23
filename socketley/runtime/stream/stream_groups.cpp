@@ -113,9 +113,12 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
     group& g = get_or_make(r.group);
     if (g.kind == group_kind::consumer)
     {
-        // A KIP-848 group with members takes no classic member; one without becomes classic again.
+        // A KIP-848 group with members takes a classic member that speaks the consumer protocol (online
+        // migration); one without members becomes classic again.
         if (!memberless(g))
         {
+            if (r.protocol_type == "consumer" && topics_now && topics_now())
+                return classic_join(g, now_ms, r, std::move(cb));
             out.error = err::inconsistent_group_protocol;
             return cb(out);
         }
@@ -368,6 +371,8 @@ void group_coordinator::sync(int64_t now_ms, std::string_view group_id, int32_t 
 {
     sync_reply out;
     group* g = find(group_id);
+    if (g && g->kind == group_kind::consumer && g->cg)
+        return classic_sync(*g, now_ms, generation, member_id, std::move(cb));
     if (!g || !g->members.contains(std::string(member_id)))
     {
         out.error = err::unknown_member_id;
@@ -434,6 +439,8 @@ void group_coordinator::sync(int64_t now_ms, std::string_view group_id, int32_t 
 int16_t group_coordinator::heartbeat(int64_t now_ms, std::string_view group_id, int32_t generation, std::string_view member_id)
 {
     group* g = find(group_id);
+    if (g && g->kind == group_kind::consumer && g->cg)
+        return classic_heartbeat(*g, now_ms, generation, member_id);
     if (!g || g->state == group_state::empty || g->state == group_state::dead)
         return err::unknown_member_id;
     auto it = g->members.find(std::string(member_id));
@@ -497,6 +504,22 @@ std::vector<int16_t> group_coordinator::leave(int64_t now_ms, std::string_view g
             continue;
         }
         std::string id = members[i];
+        if (g->kind == group_kind::consumer && g->cg)
+        {
+            // A classic member of a consumer group leaving.
+            if (id.empty() && i < instances.size() && !instances[i].empty())
+                for (const auto& [mid, m] : g->cg->members)
+                    if (m.instance_id == instances[i])
+                        id = mid;
+            if (!g->cg->members.contains(id))
+            {
+                out.push_back(err::unknown_member_id);
+                continue;
+            }
+            consumer_remove(*g, id, now_ms);
+            out.push_back(err::none);
+            continue;
+        }
         if (id.empty() && i < instances.size() && !instances[i].empty())
             for (const auto& [mid, m] : g->members)
                 if (m.instance_id == instances[i])
@@ -593,6 +616,9 @@ int16_t group_coordinator::may_commit(std::string_view group_id, int32_t generat
         auto it = g->cg->members.find(std::string(member_id));
         if (it == g->cg->members.end())
             return err::unknown_member_id;
+        // A classic member commits as a classic consumer does, its member epoch its generation.
+        if (it->second.classic)
+            return generation == it->second.epoch ? err::none : err::illegal_generation;
         if (version < 9)
             return err::unsupported_version;
         // A commit sent just before the heartbeat that raised its epoch still counts.
