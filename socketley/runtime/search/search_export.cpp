@@ -11,6 +11,7 @@
 #include "search_json.h"
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/search/block_cache.h"
 #include "../../shared/util/logging.h"
 
 namespace socketley::search
@@ -463,6 +464,8 @@ void search_run::export_documents_found()
     auto fault = std::make_shared<search_error>();
     std::weak_ptr<export_job> alive = m_export;
     m_lane.submit(0, [views, req, uid, found_docs, fault] {
+        // A walk over the whole index keeps none of what it reads, as a dump does.
+        const cache_budget keep_none(0);
         for (size_t k = 0; k < views.size(); ++k)
         {
             auto list = std::make_shared<std::vector<ordinal>>();
@@ -523,6 +526,7 @@ void search_run::export_documents()
     auto upto = std::make_shared<size_t>(from);
     std::weak_ptr<export_job> alive = m_export;
     m_lane.submit(0, [v, list, from, limit, chunk, upto] {
+        const cache_budget keep_none(0);
         const std::vector<ordinal>& docs = *list;
         for (size_t i = from; i < docs.size(); ++i)
         {
