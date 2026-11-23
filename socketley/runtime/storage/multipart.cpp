@@ -913,7 +913,9 @@ void multipart_store::run_part_commit(std::shared_ptr<part_commit> pc)
         return m_io->openat(AT_FDCWD, upload_path(pc->bucket, pc->id), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0,
                             [dir_fd, d](int64_t r) { if (r >= 0) *dir_fd = static_cast<int>(r); d(r < 0 ? r : 0); });
     });
-    ch->then([this, dir_fd](file_io::done d) { return m_io->sync(*dir_fd, false, std::move(d)); });
+    // Held until the sync is done: a close of the descriptor cancels a sync still under way on it.
+    ch->then([this, dir_fd](file_io::done d)
+    { return m_io->sync(*dir_fd, false, [dir_fd, d = std::move(d)](int64_t r) { d(r); }); });
     ch->run([this, alive = m_alive, pc, renamed](int64_t r)
     {
         if (!*alive)
