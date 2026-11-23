@@ -92,4 +92,10 @@ bool verify_cert(const cert& c);
 // sshd's RevokedKeys; `version` grows with each one written, and no serials makes a list revoking nothing.
 std::string krl_of(std::string_view ca_blob, std::vector<uint64_t> serials, uint64_t version);
 
+// Whether the KRL `krl` (PROTOCOL.krl, as sshd's RevokedKeys reads it) revokes the key `key_blob` -- explicitly or by
+// its SHA-1 or SHA-256 fingerprint -- or, with `c`, the certificate: by its authority (a section naming none is any
+// authority's) and its serial, in a list, a range or a bitmap, or its key id. False with `err` for bytes that are no
+// KRL; `revoked` then means nothing. A signature section is passed over, as sshd passes it.
+bool krl_revokes(std::string_view krl, std::string_view key_blob, const cert* c, bool& revoked, std::string& err);
+
 }   // namespace socketley::ssh

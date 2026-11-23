@@ -6,6 +6,8 @@
 
 #include <algorithm>
 
+#include <openssl/sha.h>
+
 namespace socketley::ssh
 {
 
@@ -410,6 +412,148 @@ std::string krl_of(std::string_view ca_blob, std::vector<uint64_t> serials, uint
     out += static_cast<char>(1);
     put_string(out, section);
     return out;
+}
+
+namespace
+{
+
+// A certificate section's subsections (PROTOCOL.krl 2.1): whether one revokes `c`; false for a malformed one.
+bool cert_section_revokes(std::string_view data, const cert& c, bool& revoked)
+{
+    reader r{data};
+    std::string_view ca, reserved;
+    if (!r.string(ca) || !r.string(reserved))
+        return false;
+    // An empty authority is every authority's certificates.
+    const bool ours = ca.empty() || ca == c.signature_key;
+    while (!r.in.empty())
+    {
+        const uint8_t type = static_cast<uint8_t>(r.in[0]);
+        r.in.remove_prefix(1);
+        std::string_view body;
+        if (!r.string(body))
+            return false;
+        reader b{body};
+        switch (type)
+        {
+            case 0x20:   // serial list
+                while (!b.in.empty())
+                {
+                    uint64_t s = 0;
+                    if (!b.u64(s))
+                        return false;
+                    if (ours && s == c.serial)
+                        revoked = true;
+                }
+                break;
+            case 0x21:   // serial range
+            {
+                uint64_t lo = 0, hi = 0;
+                if (!b.u64(lo) || !b.u64(hi) || !b.in.empty() || lo > hi)
+                    return false;
+                if (ours && c.serial >= lo && c.serial <= hi)
+                    revoked = true;
+                break;
+            }
+            case 0x22:   // serial bitmap: bit i (from the least significant) is serial offset + i
+            {
+                uint64_t offset = 0;
+                std::string_view bits;
+                if (!b.u64(offset) || !b.string(bits) || !b.in.empty())
+                    return false;
+                if (ours && c.serial >= offset)
+                {
+                    const uint64_t i = c.serial - offset;
+                    if (i / 8 < bits.size())
+                    {
+                        const uint8_t byte = static_cast<uint8_t>(bits[bits.size() - 1 - i / 8]);
+                        if (byte >> (i % 8) & 1)
+                            revoked = true;
+                    }
+                }
+                break;
+            }
+            case 0x23:   // key ids
+                while (!b.in.empty())
+                {
+                    std::string_view id;
+                    if (!b.string(id))
+                        return false;
+                    if (ours && id == c.key_id)
+                        revoked = true;
+                }
+                break;
+            default:
+                // An unknown subsection is not revocation sshd knows of either: refused, as sshd refuses the list.
+                return false;
+        }
+    }
+    return true;
+}
+
+}   // namespace
+
+bool krl_revokes(std::string_view krl, std::string_view key_blob, const cert* c, bool& revoked, std::string& err)
+{
+    revoked = false;
+    reader r{krl};
+    uint64_t magic = 0, version = 0, date = 0, flags = 0;
+    uint32_t format = 0;
+    std::string_view reserved, comment;
+    if (!r.u64(magic) || magic != 0x5353484b524c0a00ULL || !r.u32(format) || format != 1 || !r.u64(version) ||
+        !r.u64(date) || !r.u64(flags) || !r.string(reserved) || !r.string(comment))
+    {
+        err = "no key revocation list (its header is not SSHKRL format 1)";
+        return false;
+    }
+    unsigned char sha1[SHA_DIGEST_LENGTH], sha256[SHA256_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const unsigned char*>(key_blob.data()), key_blob.size(), sha1);
+    SHA256(reinterpret_cast<const unsigned char*>(key_blob.data()), key_blob.size(), sha256);
+    const std::string_view fp1(reinterpret_cast<const char*>(sha1), sizeof sha1);
+    const std::string_view fp256(reinterpret_cast<const char*>(sha256), sizeof sha256);
+    while (!r.in.empty())
+    {
+        const uint8_t type = static_cast<uint8_t>(r.in[0]);
+        r.in.remove_prefix(1);
+        std::string_view body;
+        if (!r.string(body))
+        {
+            err = "a section of the key revocation list is cut short";
+            return false;
+        }
+        reader b{body};
+        switch (type)
+        {
+            case 1:   // certificates
+                if (c && !cert_section_revokes(body, *c, revoked))
+                {
+                    err = "a certificate section of the key revocation list is malformed";
+                    return false;
+                }
+                break;
+            case 2:   // explicit keys
+            case 3:   // SHA-1 fingerprints
+            case 5:   // SHA-256 fingerprints
+                while (!b.in.empty())
+                {
+                    std::string_view one;
+                    if (!b.string(one))
+                    {
+                        err = "a key section of the key revocation list is malformed";
+                        return false;
+                    }
+                    if ((type == 2 && one == key_blob) || (type == 3 && one == fp1) || (type == 5 && one == fp256))
+                        revoked = true;
+                }
+                break;
+            case 4:   // signature: what follows it is not covered, and sshd reads no further
+                return true;
+            default:
+                err = "the key revocation list has a section of unknown type " + std::to_string(type);
+                return false;
+        }
+    }
+    return true;
 }
 
 }   // namespace socketley::ssh
