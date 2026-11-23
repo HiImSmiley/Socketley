@@ -1311,6 +1311,21 @@ void dns_run::udp_push(udp_ep& ep, size_t n, const sockaddr_storage& src, sockle
 
 void dns_run::udp_flush(udp_ep& ep)
 {
+    // One reply with no source to name, as most are below a full load: sendto copies its address and its bytes, where
+    // sendmmsg copies a header and an iovec from user memory first and writes the count back.
+    if (m_tx_n == 1 && m_tx[0].msg_hdr.msg_controllen == 0)
+    {
+        const msghdr& h = m_tx[0].msg_hdr;
+        ssize_t r;
+        do
+            r = ::sendto(ep.fd, h.msg_iov[0].iov_base, h.msg_iov[0].iov_len, MSG_DONTWAIT,
+                         static_cast<const sockaddr*>(h.msg_name), h.msg_namelen);
+        while (r < 0 && errno == EINTR);
+        if (r < 0)
+            ++m_c.send_failed;
+        m_tx_n = 0;
+        return;
+    }
     unsigned sent = 0;
     while (sent < m_tx_n)
     {

@@ -3,7 +3,10 @@
 // an item not counted takes the smallest counter over, inheriting its count as the error it may be overstated by.
 // Every item more frequent than n/k is in the table, and each count is at most `error` above the true one.
 //
-// A min-heap over the counters, so an update is O(log k) and finding the one to take over is O(1).
+// A min-heap over the counters, so an update is O(log k) and finding the one to take over is O(1). The counters are
+// found by an open-addressed index of their keyed hashes, each hash kept beside its counter: an add hashes its item
+// once, and a takeover never hashes the item it replaces. A resolver adds every question it answers, two tables of
+// it, and a std::unordered_map's three hashings and two divisions a takeover were a share of a cached answer's cost.
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -11,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "transparent_string.h"
+#include "nh_hash.h"
 
 namespace socketley
 {
@@ -26,23 +29,19 @@ public:
         uint64_t    error{0};   // how much of `count` may belong to items it took over from
     };
 
-    explicit top_k(size_t k) : m_k(k ? k : 1) { m_heap.reserve(m_k); }
-    // A copy indexes its own entries: the slots point into the table they were made for.
-    top_k(const top_k& o) : m_k(o.m_k), m_total(o.m_total)
+    explicit top_k(size_t k) : m_k(k ? k : 1)
     {
+        size_t cap = 4;
+        while (cap < 2 * m_k)
+            cap <<= 1;
+        m_index.assign(cap, empty);
+        m_mask = cap - 1;
         m_heap.reserve(m_k);
-        for (const entry& e : o.m_heap)
-            push(e);
+        m_hash.reserve(m_k);
+        m_slot.reserve(m_k);
     }
-    top_k& operator=(const top_k& o)
-    {
-        if (this != &o)
-        {
-            top_k t(o);
-            *this = std::move(t);
-        }
-        return *this;
-    }
+    top_k(const top_k&) = default;
+    top_k& operator=(const top_k&) = default;
     top_k(top_k&&) noexcept = default;
     top_k& operator=(top_k&&) noexcept = default;
 
@@ -50,27 +49,32 @@ public:
     void add(std::string_view item, uint64_t n = 1)
     {
         m_total += n;
-        if (const auto it = m_at.find(item); it != m_at.end())
+        const uint64_t h = nh_hash(item);
+        size_t at = h & m_mask;
+        for (; m_index[at] != empty; at = (at + 1) & m_mask)
         {
-            m_heap[it->second].count += n;
-            down(it->second);
-            return;
+            const uint32_t i = m_index[at];
+            if (m_hash[i] == h && m_heap[i].item == item)
+            {
+                m_heap[i].count += n;
+                down(i);
+                return;
+            }
         }
         if (m_heap.size() < m_k)
         {
-            push({std::string(item), n, 0});
+            push({std::string(item), n, 0}, h);
             return;
         }
-        // The least counted gives its counter up; what it had stays as the newcomer's error. Its node in the index is
-        // renamed rather than freed and made again, so a newcomer allocates nothing.
+        // The least counted gives its counter up; what it had stays as the newcomer's error. Its string is reused, so a
+        // newcomer allocates nothing once the names are no longer than those before them.
+        unlink(m_slot[0]);
         entry& least = m_heap.front();
-        auto node = m_at.extract(least.item);
         least.error = least.count;
         least.count += n;
         least.item.assign(item);
-        node.key().assign(item);
-        node.mapped() = 0;
-        m_slot[0] = &m_at.insert(std::move(node)).position->second;
+        m_hash[0] = h;
+        link(0, h);
         down(0);
     }
 
@@ -116,12 +120,14 @@ public:
         });
         if (v.size() > m_k)
             v.resize(m_k);
-        m_total += other.m_total;
-        m_heap.clear();
-        m_slot.clear();
-        m_at.clear();
+        const uint64_t total = m_total + other.m_total;
+        clear();
+        m_total = total;
         for (entry& e : v)
-            push(std::move(e));
+        {
+            const uint64_t h = nh_hash(e.item);
+            push(std::move(e), h);
+        }
     }
 
     uint64_t total() const { return m_total; }
@@ -131,27 +137,63 @@ public:
     void clear()
     {
         m_heap.clear();
+        m_hash.clear();
         m_slot.clear();
-        m_at.clear();
+        std::fill(m_index.begin(), m_index.end(), empty);
         m_total = 0;
     }
 
 private:
+    static constexpr uint32_t empty = UINT32_MAX;
+
     uint64_t floor() const { return m_heap.size() < m_k || m_heap.empty() ? 0 : m_heap.front().count; }
 
-    void push(entry e)
+    void push(entry e, uint64_t h)
     {
         m_heap.push_back(std::move(e));
-        m_slot.push_back(&m_at.emplace(m_heap.back().item, m_heap.size() - 1).first->second);
-        up(m_heap.size() - 1);
+        m_hash.push_back(h);
+        m_slot.push_back(0);
+        const uint32_t i = static_cast<uint32_t>(m_heap.size() - 1);
+        link(i, h);
+        up(i);
     }
-    // A move in the heap tells the index through the slot each entry keeps, without hashing its name again.
+    // Counter i entered in the index under hash h, at the first free place from its own.
+    void link(uint32_t i, uint64_t h)
+    {
+        size_t at = h & m_mask;
+        while (m_index[at] != empty)
+            at = (at + 1) & m_mask;
+        m_index[at] = i;
+        m_slot[i] = static_cast<uint32_t>(at);
+    }
+    // The index's place `at` emptied, and the run behind it closed up so every counter is still found from its own
+    // place (linear probing's deletion: an entry moves into the hole when the hole lies between its home and it).
+    void unlink(uint32_t at)
+    {
+        size_t hole = at;
+        m_index[hole] = empty;
+        for (size_t j = (hole + 1) & m_mask; m_index[j] != empty; j = (j + 1) & m_mask)
+        {
+            const uint32_t i = m_index[j];
+            const size_t home = m_hash[i] & m_mask;
+            // Whether home lies cyclically in (hole, j]: then this entry stays where it is.
+            const bool stays = hole <= j ? (hole < home && home <= j) : (hole < home || home <= j);
+            if (stays)
+                continue;
+            m_index[hole] = i;
+            m_slot[i] = static_cast<uint32_t>(hole);
+            m_index[j] = empty;
+            hole = j;
+        }
+    }
+    // A move in the heap tells the index through the place each counter keeps, without hashing its name again.
     void swap_at(size_t a, size_t b)
     {
         std::swap(m_heap[a], m_heap[b]);
+        std::swap(m_hash[a], m_hash[b]);
         std::swap(m_slot[a], m_slot[b]);
-        *m_slot[a] = a;
-        *m_slot[b] = b;
+        m_index[m_slot[a]] = static_cast<uint32_t>(a);
+        m_index[m_slot[b]] = static_cast<uint32_t>(b);
     }
     void up(size_t i)
     {
@@ -181,9 +223,12 @@ private:
     size_t m_k;
     uint64_t m_total{0};
     std::vector<entry> m_heap;
-    // Where each heap entry's place is written in m_at, beside it; a node's value stays put when the table grows.
-    std::vector<size_t*> m_slot;
-    std::unordered_map<std::string, size_t, string_hash, string_equal> m_at;
+    // Beside each counter: its item's hash and its place in m_index.
+    std::vector<uint64_t> m_hash;
+    std::vector<uint32_t> m_slot;
+    // Open addressing over at least twice k places: a counter's number in m_heap, or empty.
+    std::vector<uint32_t> m_index;
+    size_t m_mask{0};
 };
 
 }   // namespace socketley
