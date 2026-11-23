@@ -8,7 +8,8 @@
 # What each part would catch:
 #   * an idle partition's follower kept out of the in-sync set for 30-60 s after it came back (seen by stream-h2:
 #     a fetch parked or diverging until the fetcher gives up and dials again)
-#   * the in-sync set never shrinking while c is gone
+#   * the in-sync set never shrinking while c is gone, or only by the lag time after a stop (a controlled shutdown),
+#     or c taken back in while it hands over (its last heartbeats read as "back")
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -45,9 +46,15 @@ under() { local n out=""; for n in "$@"; do out+=$("$BIN" "$n" partitions --unde
 for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 [ -z "$(under ra rb rc)" ] && ok || bad "the topic comes fully in sync" "$(under ra rb rc)"
 
+# A stop is a controlled shutdown: the controller fences c at once, so its replicas leave every in-sync set
+# within seconds, not after the replica lag time (30 s) -- and stay out while c hands over and still fetches.
 "$BIN" stop rc >/dev/null 2>&1
-for _ in $(seq 1 120); do [ -n "$(under ra rb)" ] && break; sleep 0.5; done
-[ -n "$(under ra rb)" ] && ok || bad "with c gone its replicas leave the in-sync sets" "nothing under-replicated after 60 s"
+t0=$(date +%s%N); gone=""
+for _ in $(seq 1 120); do [ "$(under ra rb | wc -l)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
+[ -n "$gone" ] && ok || bad "with c gone its replicas leave the in-sync sets" "$(under ra rb | wc -l) of 6 under-replicated after 30 s"
+[ -n "$gone" ] && [ "$gone" -le 5000 ] && ok || bad "a stopped node leaves all six in-sync sets at once, not by the lag time" "${gone:-not within 30000} ms"
+sleep 6
+[ "$(under ra rb | wc -l)" -ge 6 ] && ok || bad "and is not taken back while it hands over" "$(under ra rb | wc -l) of 6 under-replicated 6 s later"
 
 "$BIN" start rc >/dev/null 2>&1
 t0=$(date +%s%N)

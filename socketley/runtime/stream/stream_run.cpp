@@ -4468,6 +4468,16 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             // Taken only from the partition's leader as the metadata has it now.
             if (!t || part >= t->owners.size() || leader_broker(t->owners[part]) != from_leader || isr.empty())
                 return answer("error: not the leader of " + topic + "/" + std::to_string(part));
+            // A fenced node's replica is not added (a node stopping still fetches while it hands over, a node not heard
+            // from may still be reaching its leaders): it rejoins once the controller hears from it again.
+            {
+                const auto now_in = isr_of(*t, part);
+                std::erase_if(isr, [&](int32_t b) {
+                    return m_fenced.contains(node_of_broker(b)) && std::find(now_in.begin(), now_in.end(), b) == now_in.end();
+                });
+                if (isr.empty() || isr == now_in)
+                    return answer("ok");
+            }
             // One partition's set, applied by every node to the topic as it stands when the record commits: changes of
             // a topic's partitions from several leaders at once each keep theirs (a whole topic line each would leave
             // only the last, one partition a second for a topic of fifty).

@@ -404,7 +404,9 @@ void stream_run::watch_nodes(int64_t now_ms)
     {
         m_last_heartbeat_ms = now_ms;
         const int32_t cb = m_cluster->controller_broker();
-        if (cb >= 0 && node_of_broker(cb) != m_node_number)
+        // Not while leaving: the controller fenced this node when it said so ('S'), and a heartbeat would tell it
+        // the node is back, which puts its replicas into the in-sync sets again until it is gone.
+        if (cb >= 0 && node_of_broker(cb) != m_node_number && !m_leaving)
             m_cluster->send_to(node_of_broker(cb), 'B', std::to_string(m_node_number) + " " + std::to_string(now_ms));
         // The controller's own node holds its lease while a quorum of voters answers it.
         else if (cb >= 0 && m_cluster->is_leader() && m_cluster->has_quorum())
