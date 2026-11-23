@@ -56,6 +56,31 @@ for _ in $(seq 1 240); do [ -z "$(under ra rb rc)" ] && { back=$(( ($(date +%s%N
 [ -n "$back" ] && [ "$back" -le 15000 ] && ok || bad "c back in every in-sync set within 15 s" "${back:-not within 60} ms; $(under ra rb rc | head -3)"
 echo "  (rejoined in ${back:-?} ms)"
 
+# ── stream-h2's shape: a node that also leads, __consumer_offsets' 50 partitions in the set ──────────────────────────
+# A group's coordinator asked for makes __consumer_offsets; every partition of every topic counted from here on.
+timeout 60 python3 - "$CA" "$HERE" <<'PY' >/dev/null 2>&1
+import sys, time; sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(int(sys.argv[1]))
+for _ in range(60):
+    if k.find_coordinator(c, "g-isr")[0] == 0:
+        break
+    time.sleep(0.5)
+PY
+all_under() { local n out=""; for n in "$@"; do out+=$("$BIN" "$n" partitions --under-replicated 2>/dev/null | grep -v '^TOPIC'); done; printf '%s' "$out"; }
+leads() { "$BIN" rb partitions 2>/dev/null | awk -F'\t' '$8=="leader"' | wc -l; }
+for _ in $(seq 1 120); do [ -z "$(all_under ra rb rc)" ] && [ "$("$BIN" ra partitions 2>/dev/null | grep -c '^__consumer_offsets')" -ge 50 ] && break; sleep 0.5; done
+nlead=$(leads)
+[ "$nlead" -ge 10 ] && ok || bad "b leads partitions of __consumer_offsets and the topic" "$nlead"
+"$BIN" stop rb >/dev/null 2>&1
+for _ in $(seq 1 120); do [ -n "$(all_under ra rc)" ] && break; sleep 0.5; done
+"$BIN" start rb >/dev/null 2>&1
+t0=$(date +%s%N)
+back=""
+for _ in $(seq 1 240); do [ -z "$(all_under ra rb rc)" ] && { back=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
+[ -n "$back" ] && [ "$back" -le 15000 ] && ok || bad "b, which led $nlead partitions, back in all 56 in-sync sets within 15 s" "${back:-not within 60} ms; $(all_under ra rb rc | wc -l) still under-replicated"
+echo "  (b rejoined in ${back:-?} ms)"
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
