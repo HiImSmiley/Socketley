@@ -2748,10 +2748,187 @@ def _rr(owner, t, data, ttl=300):
     return owner + struct.pack("!HHIH", t, 1, ttl, len(data)) + data
 
 
+# ─── fuzz_dns_cache ─────────────────────────────────────────────────────────
+# Mode 0: a snapshot's body after its magic and version (a byte: 1 when the harness puts the empty snapshot's time in
+# front), the time it was written (u64), its count (u32) and entries; mode 1: bytes laid over a region's head.
+def dnscache_seeds():
+    return {
+        "snap_empty": b"\x00\x00" + struct.pack("<qI", 1_800_000_000, 0),
+        "snap_count_only": b"\x00\x01" + struct.pack("<I", 3) + bytes(40),
+        "snap_noise": b"\x00\x00" + struct.pack("<qI", 1_799_999_000, 1) + bytes(range(64)),
+        "over_zero": b"\x01" + bytes(256),
+        "over_ff": b"\x01" + b"\xff" * 512,
+        "over_magicish": b"\x01SKDNSCR" + bytes(120),
+    }
+
+
+# ─── fuzz_dns_filter ────────────────────────────────────────────────────────
+# Mode 0: the rest is an image; mode 1: a byte naming where, then bytes written over an image compiled from a small list.
+def dnsfilter_seeds():
+    return {
+        "img_empty": b"\x00\x00",
+        "img_noise": b"\x00\x00" + bytes(range(256)) * 2,
+        "over_head": b"\x01\x00" + b"\xff" * 32,
+        "over_mid": b"\x01\x80" + bytes(64) + _dns_name("ads.example"),
+        "over_tail": b"\x01\xfe" + b"\x01" * 16,
+    }
+
+
+# ─── fuzz_mdns ───────────────────────────────────────────────────────────────
+# Mode 0: a question to the responder (as a multicast and as a legacy querier's); mode 1: an answer a one-shot querier
+# is handed. Class 0x8001 is IN with the cache-flush bit (in an answer) or the unicast-response bit (in a question).
+def _mdns(mode, ident, flags, questions=(), answers=()):
+    m = struct.pack("!HHHHHH", ident, flags, len(questions), len(answers), 0, 0)
+    for name, t, c in questions:
+        m += (name if isinstance(name, bytes) else _dns_name(name)) + struct.pack("!HH", t, c)
+    for owner, t, c, ttl, data in answers:
+        m += (owner if isinstance(owner, bytes) else _dns_name(owner)) + struct.pack("!HHIH", t, c, ttl, len(data)) + data
+    return bytes([mode]) + m
+
+
+def mdns_seeds():
+    ptr = b"\xc0\x0c"
+    return {
+        "q_host_a": _mdns(0, 0, 0, [("nas.local", 1, 1)]),
+        "q_two": _mdns(0, 0, 0, [("nas.local", 1, 1), (ptr, 28, 1)]),
+        "q_services": _mdns(0, 0, 0, [("_services._dns-sd._udp.local", 12, 1)]),
+        "q_webdav_ptr": _mdns(0, 0x1234, 0, [("_webdav._tcp.local", 12, 1)]),
+        "q_instance_any": _mdns(0, 7, 0, [(b"\x0cfiles on nas" + _dns_name("_webdav._tcp.local"), 255, 0x8001)]),
+        "a_printer": _mdns(1, 0, 0x8400, answers=[("printer.local", 1, 0x8001, 120, bytes([10, 0, 0, 9]))]),
+        "a_ptr_compressed": _mdns(1, 0, 0x8400, answers=[("printer.local", 1, 1, 10, bytes([10, 0, 0, 9])),
+                                                          (ptr, 12, 1, 10, ptr)]),
+    }
+
+
+# ─── fuzz_dns_xfr ───────────────────────────────────────────────────────────
+# The mode (0 unsigned, 1 keyed as it is, 2 keyed with the first message signed by the harness unless its length's top
+# bit says not), then messages, each behind a two-byte length: an RPZ zone's AXFR whole, split in two, refused, and
+# one that does not begin with its SOA.
+def dnsxfr_seeds():
+    zone = _dns_name("rpz.lab")
+    soa = _rr(zone, 6, _dns_name("ns.rpz.lab") + _dns_name("hostmaster.rpz.lab") + struct.pack("!IIIII", 1, 60, 60, 604800, 60), 60)
+    body = [_rr(_dns_name("ads.example.rpz.lab"), 5, _dns_name(""), 60),
+            _rr(_dns_name("tracker.example.rpz.lab"), 5, _dns_name("rpz-passthru"), 60),
+            _rr(_dns_name("local.example.rpz.lab"), 1, bytes([192, 0, 2, 7]), 60)]
+
+    def msg(rcode, records, question=True):
+        return (struct.pack("!HHHHHH", 0x5151, 0x8400 | rcode, 1 if question else 0, len(records), 0, 0)
+                + (zone + struct.pack("!HH", 252, 1) if question else b"") + b"".join(records))
+
+    def framed(mode, *msgs, unsigned_last=False):
+        out = bytes([mode])
+        for i, m in enumerate(msgs):
+            out += struct.pack("!H", len(m) | (0x8000 if unsigned_last and i == len(msgs) - 1 else 0)) + m
+        return out
+
+    whole = msg(0, [soa] + body + [soa])
+    first, second = msg(0, [soa, body[0]]), msg(0, body[1:] + [soa], question=False)
+    return {
+        "m0_whole": framed(0, whole),
+        "m1_whole": framed(1, whole),
+        "m2_whole_signed": framed(2, whole),
+        "m0_split": framed(0, first, second),
+        "m2_split_last_unsigned": framed(2, first, second, unsigned_last=True),
+        "m0_refused": framed(0, msg(5, [])),
+        "m0_no_soa_first": framed(0, msg(0, body + [soa])),
+    }
+
+
+# ─── fuzz_doh ───────────────────────────────────────────────────────────────
+# The mode (0 a ClientHello as the entrance reads it, 1 a mailbox message, 2 an HTTP/2 session the resolver answers --
+# bit 2 putting the preface and an empty SETTINGS in front), a byte that cuts the rest into reads, then the client's.
+_DOH_Q = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + _dns_name("www.example.lab") + struct.pack("!HH", 1, 1)
+
+
+def _tls_hello(sni, alpn, rnd, sid, share):
+    # OpenSSL 3's ClientHello as curl sends it, padded to 512 bytes; its random, session id and X25519 share as captured.
+    def ext(t, body):
+        return struct.pack("!HH", t, len(body)) + body
+    ciphers = bytes.fromhex("130213031301c02cc030009fcca9cca8ccaac02bc02f009ec024c028006bc023c0270067c00ac0140039"
+                            "c009c0130033009d009c003d003c0035002f00ff")
+    exts = b""
+    if sni:
+        exts += ext(0, struct.pack("!HBH", len(sni) + 3, 0, len(sni)) + sni.encode())
+    exts += ext(11, b"\x03\x00\x01\x02")
+    exts += ext(10, bytes.fromhex("0014001d0017001e00190018010001010102010301 04".replace(" ", "")))
+    exts += ext(35, b"")
+    protos = b"".join(bytes([len(a)]) + a.encode() for a in alpn)
+    exts += ext(16, struct.pack("!H", len(protos)) + protos)
+    exts += ext(22, b"") + ext(23, b"")
+    exts += ext(13, bytes.fromhex("0028040305030603080708080809080a080b080408050806040105010601030303010302040205020602"))
+    exts += ext(43, b"\x04\x03\x04\x03\x03") + ext(45, b"\x01\x01")
+    exts += ext(51, b"\x00\x24\x00\x1d\x00\x20" + bytes.fromhex(share))
+    head = b"\x03\x03" + bytes.fromhex(rnd) + b"\x20" + bytes.fromhex(sid) + struct.pack("!H", len(ciphers)) + ciphers + b"\x01\x00"
+    pad = 508 - len(head) - 2 - len(exts) - 4
+    exts += ext(21, bytes(pad))
+    body = head + struct.pack("!H", len(exts)) + exts
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+
+
+def _h2_frame(t, flags, sid, payload):
+    return len(payload).to_bytes(3, "big") + bytes([t, flags]) + struct.pack("!I", sid) + payload
+
+
+def _h2_headers(sid, end_stream, fields):
+    block = b"".join(b"\x00" + bytes([len(k)]) + k.encode() + bytes([len(v)]) + v.encode() for k, v in fields)
+    return _h2_frame(1, 0x04 | (0x01 if end_stream else 0), sid, block)
+
+
+def doh_seeds():
+    import base64
+    b64 = base64.urlsafe_b64encode(_DOH_Q).decode().rstrip("=")
+    base = [(":scheme", "https"), (":authority", "doh.home.lab")]
+
+    def get(sid, path="/dns-query", accept=True):
+        f = [(":method", "GET")] + base + [(":path", path + "?dns=" + b64)]
+        return _h2_headers(sid, True, f + ([("accept", "application/dns-message")] if accept else []))
+
+    def post_head(sid, ctype="application/dns-message", length=True):
+        f = [(":method", "POST")] + base + [(":path", "/dns-query"), ("content-type", ctype)]
+        return _h2_headers(sid, False, f + ([("content-length", str(len(_DOH_Q)))] if length else []))
+
+    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + _h2_frame(4, 0, 0, b"")
+    sid_b = "9cf7dd0fd11fc61d954c2874e64f2abf972cd2d3b86d5ea9ba1c66d9c40eaf43"
+    h2 = _tls_hello("doh.home.lab", ["h2"], "bb417812346b901f530edf38122961d2357650041699919440e0536ece541b36", sid_b,
+                    "d52d7e2be97f10220f53c56867558c952732eebec5c45f214321d27857ac4f63")
+    alt = b'h3=":443"; ma=86400'
+    return {
+        "hello_h2": b"\x00\x00" + _tls_hello(
+            "doh.home.lab", ["h2", "http/1.1"], "c8024bb0ee9d13c8ba144cd91445227d872408470b8af91e24c359c865ca7cda",
+            "2502640e072993e5c70952584d77fff4d8c925b88f87259a4e9afc846d815dae",
+            "64823504348e436681b5c0979a8737fec6432d84632dc15c822fc0fde5d16860"),
+        "hello_acme": b"\x00\x00" + _tls_hello(
+            "doh.home.lab", ["acme-tls/1"], "4515d27156f8012aba9a9ea46228ae9adf569be17d6abdda5f3ee6ac5fd21449",
+            "3a4649d3bffd0c72a3380ad30d1f547ec425663ec0c1ca66df13fd52dced5b01",
+            "c6c1060368143961415612b761698621a7d2857a0366f4f48f396e7ff776f40f"),
+        "hello_nosni": b"\x00\x00" + _tls_hello(
+            None, ["h2"], "53a6846eca3a5c517627b8ff70cb8ece460fcd54cd6dc27d6edc510c3874b386",
+            "f07afeaeea2fd81eb1f069fd89c000deaf57b93227b70ab3be36449c3887512c",
+            "797bdfb8a1727cafe453484d754887d9bb4566284c6408204649fbd12cab0758"),
+        "hello_cut": b"\x00\x00" + h2[:258],
+        "box_connection": b"\x01\x00" + b"\x80\x00" + struct.pack("!H", len(alt)) + alt + h2,
+        "box_question0": b"\x01\x00" + struct.pack("!BBBBI", 1, 0, 0, 0, 9) + bytes(16) + _DOH_Q,
+        "box_question4": b"\x01\x00" + struct.pack("!BBBBI", 1, 4, 5, 1, 7) + bytes([192, 0, 2, 7]) + bytes(12) + b"phone" + _DOH_Q,
+        "box_answer": b"\x01\x00" + struct.pack("!IB", 7, 0) + _DOH_Q,
+        "box_word": b"\x01\x00" + struct.pack("!IB", 0, 0x80),
+        "h2_get": b"\x06\x10" + get(1),
+        "h2_with_preface": b"\x02\x08" + preface + get(1),
+        "h2_post": b"\x06\x02" + post_head(1) + _h2_frame(0, 1, 1, _DOH_Q),
+        "h2_post_split": b"\x06\x01" + post_head(1) + _h2_frame(0, 0, 1, _DOH_Q[:10]) + _h2_frame(0, 1, 1, _DOH_Q[10:]),
+        "h2_refused": b"\x06\x03" + _h2_headers(1, True, [(":method", "GET")] + base + [(":path", "/index.html")])
+                      + post_head(3, "text/plain", False) + _h2_frame(0, 1, 3, b"abc"),
+        "h2_reset_mid": b"\x06\x04" + post_head(1) + _h2_frame(3, 0, 1, struct.pack("!I", 8)) + get(3),
+        "h2_three_gets": b"\x06\x05" + get(1) + get(3, "/dns-query/phone", False) + get(5)
+                         + _h2_frame(8, 0, 0, struct.pack("!I", 1 << 20)),
+    }
+
+
 # ─── fuzz_dns_validator ────────────────────────────────────────────────────
 # NSEC3 proofs (flags bit 1): a name, NSEC3 records and their owners' hashes, walked (bit 2) from the name's ancestors;
 # of 0 and of 50 extra iterations, a name of two labels and one of forty (past the question's hashing budget at 50),
-# NODATA, a wildcard's expansion, a parent's NSEC answer, and one record past the bound of iterations.
+# NODATA, a wildcard's expansion, a parent's NSEC answer, and one record past the bound of iterations; and below, the
+# signed sets of the harness's first form.
 def _nsec3_rd(flags, iterations, salt, nxt, bitmap=bytes([0, 1, 0x40])):
     return bytes([1, flags]) + struct.pack("!H", iterations) + bytes([len(salt)]) + salt + bytes([len(nxt)]) + nxt + bitmap
 
@@ -2763,10 +2940,29 @@ def _dnsval_nsec3(flags, name, rds, qtype=1):
     return out + struct.pack("!H", qtype)
 
 
+def _dnsval(flags, rdata, sigs, keys, ds):
+    out = bytes([flags]) + _dns_name("example") + bytes([len(rdata), len(sigs), len(keys), len(ds)])
+    for rd in rdata + sigs + keys + ds:
+        out += struct.pack("!H", len(rd)) + rd
+    return out
+
+
 def dnsval_seeds():
     chain = lambda it, salt=b"": [_nsec3_rd(0, it, salt, bytes([i]) * 20) for i in (0x40, 0x80, 0xc0)]
     deep = ".".join(["a"] * 39) + ".n3"
+    # Sets for validate_rrset and validate_dnskeys (flag bit 0: the harness makes each RRSIG one worth verifying): an
+    # ECDSA P-256 key (13) and an RSA/SHA-256 one (8, exponent 65537), RRSIGs whose fields the harness fills in, a DS.
+    a, odd = bytes([192, 0, 2, 1]), bytes([1, 2, 0, 192])
+    sig_ec, sig_rsa = bytes(18) + _dns_name("example") + bytes(range(64)), bytes(18) + _dns_name("example") + bytes(128)
+    key_ec = b"\x01\x01\x03\x0d" + bytes(range(64))
+    key_rsa = b"\x01\x00\x03\x08" + b"\x03\x01\x00\x01" + bytes(range(128))
+    ds = struct.pack("!HBB", 12345, 13, 2) + bytes(32)
     return {
+        "one_each_0": _dnsval(0, [a], [sig_ec], [key_ec], [ds]),
+        "one_each_1": _dnsval(1, [a], [sig_ec], [key_ec], [ds]),
+        "many_sigs_0": _dnsval(0, [a, odd], [sig_ec] * 8, [key_ec, key_rsa], [ds]),
+        "many_sigs_1": _dnsval(1, [a, odd], [sig_ec] * 8, [key_ec, key_rsa], [ds]),
+        "rsa_key": _dnsval(1, [a], [sig_rsa] * 2, [key_rsa], []),
         "nsec3_nx_0": _dnsval_nsec3(2 | 4, "nope.n3", chain(0)),
         "nsec3_nx_50": _dnsval_nsec3(2 | 4, "nope.n3", chain(50, b"\xaa\xbb")),
         "nsec3_deep_50": _dnsval_nsec3(2 | 4, deep, chain(50)),
@@ -4118,6 +4314,11 @@ def main(argv):
                         ("dns", dns_seeds()),
                         ("dnsresolver", dnsresolver_seeds()),
                         ("dnsval", dnsval_seeds()),
+                        ("dnscache", dnscache_seeds()),
+                        ("dnsfilter", dnsfilter_seeds()),
+                        ("mdns", mdns_seeds()),
+                        ("dnsxfr", dnsxfr_seeds()),
+                        ("doh", doh_seeds()),
                         ("doq", doq_seeds()),
                         ("quic", quic_seeds()),
                         ("mqtt", mqtt_seeds()),
