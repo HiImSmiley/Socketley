@@ -1168,3 +1168,56 @@ TEST_CASE("a view's typo words are walked once and kept with it: asked again the
     CHECK(std::find(got.begin(), got.end(), "3") != got.end());
     CHECK(ids(*v1, q("strawberri")) == v{"1", "2"});   // the first view still its own words
 }
+
+TEST_CASE("facets counted a candidate at a time from a field's column equal the counts a value at a time")
+{
+    // Many values (an author each among 300) and few candidates (a filter), so the column path is taken; and the same
+    // facets over every document, so the bitmap path is taken: both against counts made here from the documents.
+    std::mt19937 rng(6);
+    auto s = std::make_shared<index_settings>();
+    s->filterable = {{"author"}, {"tag"}, {"n"}};
+    s->max_values_per_facet = 1000;
+    auto ix = memory_index(s);
+    std::map<int, std::pair<std::string, std::vector<std::string>>> docs;
+    std::vector<std::string> batch;
+    for (int i = 0; i < 600; ++i)
+    {
+        const std::string author = "a" + std::to_string(rng() % 300);
+        std::vector<std::string> tags{"t" + std::to_string(rng() % 7), "t" + std::to_string(rng() % 7)};
+        docs[i] = {author, tags};
+        batch.push_back("{\"id\":\"" + std::to_string(i) + "\",\"author\":\"" + author + "\",\"tag\":[\"" + tags[0] +
+                        "\",\"" + tags[1] + "\"],\"n\":" + std::to_string(i % 5) + "}");
+    }
+    add(*ix, batch);
+    for (const std::string& f : {std::string("n = 3"), std::string("author = a7 OR author = a9 OR n = 1"), std::string()})
+    {
+        search_request r;
+        r.facets = {"author", "tag"};
+        if (!f.empty())
+        {
+            filter_node fn;
+            filter_error fe;
+            REQUIRE(parse_filter(f, fn, fe));
+            r.filters.push_back(std::move(fn));
+        }
+        search_result res;
+        search_error err;
+        REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+        std::map<std::string, uint64_t> by_author, by_tag;
+        for (const auto& [i, d] : docs)
+        {
+            const bool in = f.empty() || (f == "n = 3" ? i % 5 == 3 : (d.first == "a7" || d.first == "a9" || i % 5 == 1));
+            if (!in)
+                continue;
+            ++by_author[d.first];
+            std::set<std::string> once(d.second.begin(), d.second.end());
+            for (const auto& t : once)
+                ++by_tag[t];
+        }
+        REQUIRE(res.distribution.size() == 2);
+        std::map<std::string, uint64_t> got_author(res.distribution[0].second.begin(), res.distribution[0].second.end());
+        std::map<std::string, uint64_t> got_tag(res.distribution[1].second.begin(), res.distribution[1].second.end());
+        CHECK(got_author == by_author);
+        CHECK(got_tag == by_tag);
+    }
+}

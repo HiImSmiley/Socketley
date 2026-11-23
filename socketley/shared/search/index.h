@@ -127,6 +127,15 @@ struct view
     std::shared_ptr<const field_values> values_ref(std::string_view field, bool with_children = true) const;
     size_t memory() const;
 
+    // A field's values per document, the other way round from values_ref(): for document o, ids[off[o] .. off[o + 1])
+    // are its values, number i as i and string i as numbers.size() + i.  Made once a field and kept like values_ref();
+    // a facet over few candidates is counted from it, a candidate at a time, not a value bitmap at a time.
+    struct value_column
+    {
+        std::vector<uint32_t> off, ids;
+    };
+    std::shared_ptr<const value_column> column_ref(std::string_view field) const;
+
     // What values_ref() made; a copy of the view, which is then changed into the next one, starts with none.
     struct values_memo
     {
@@ -136,10 +145,12 @@ struct view
         {
             std::lock_guard lock(mu);
             made.clear();
+            columns.clear();
             return *this;
         }
         std::mutex mu;
         std::map<std::pair<std::string, bool>, std::shared_ptr<const field_values>> made;
+        std::map<std::string, std::shared_ptr<const value_column>> columns;
     };
     mutable values_memo values_kept;
 

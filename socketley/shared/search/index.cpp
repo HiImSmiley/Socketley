@@ -451,6 +451,53 @@ std::shared_ptr<const view::field_values> view::values_ref(std::string_view fiel
     return made;
 }
 
+std::shared_ptr<const view::value_column> view::column_ref(std::string_view field) const
+{
+    const bool keep = !cache_deferring_now();
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        if (const auto it = values_kept.columns.find(std::string(field)); it != values_kept.columns.end())
+            return it->second;
+    }
+    const auto vals = values_ref(field, false);
+    const size_t n = live.empty() ? 0 : static_cast<size_t>(live.max()) + 1;
+    auto col = std::make_shared<value_column>();
+    col->off.assign(n + 1, 0);
+    const auto count = [&](const bitmap& b) {
+        b.each([&](uint32_t o) {
+            if (o < n)
+                ++col->off[o + 1];
+            return true;
+        });
+    };
+    for (const bitmap& b : vals->number_docs)
+        count(b);
+    for (const bitmap& b : vals->string_docs)
+        count(b);
+    for (size_t o = 0; o < n; ++o)
+        col->off[o + 1] += col->off[o];
+    col->ids.resize(col->off[n]);
+    std::vector<uint32_t> at(col->off.begin(), col->off.end() - 1);
+    const auto place = [&](const bitmap& b, uint32_t id) {
+        b.each([&](uint32_t o) {
+            if (o < n)
+                col->ids[at[o]++] = id;
+            return true;
+        });
+    };
+    for (size_t i = 0; i < vals->number_docs.size(); ++i)
+        place(vals->number_docs[i], static_cast<uint32_t>(i));
+    for (size_t i = 0; i < vals->string_docs.size(); ++i)
+        place(vals->string_docs[i], static_cast<uint32_t>(vals->numbers.size() + i));
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        values_kept.columns.emplace(std::string(field), col);
+    }
+    return col;
+}
+
 namespace
 {
 

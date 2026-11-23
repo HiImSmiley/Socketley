@@ -382,7 +382,8 @@ public:
         {
             auto& v = it->second;
             each_position(w, [&v](ordinal o, uint32_t pos) { v.emplace_back(o, pos); });
-            if (m_v.segs.size() > 1)
+            // Segments of an index that only grows hold ascending ordinals, so the walk is in order already.
+            if (m_v.segs.size() > 1 && !std::is_sorted(v.begin(), v.end()))
                 std::sort(v.begin(), v.end());
         }
         return it->second;
@@ -1096,7 +1097,8 @@ void searcher::build_nodes()
         if (k0 == ws.size())
             return bitmap();
         // Where few documents hold every word, their places are read a document at a time: the pairs of every place
-        // of a common word (a split's "the", "new") are millions, made and sorted for each search.
+        // of a common word (a split's "the", "new") are millions, made and sorted for each search.  A document's places
+        // cost a lookup in each word's entries, so this pays where they are four times fewer than the entries.
         {
             size_t total = 0, words = 0;
             bitmap both;
@@ -1110,7 +1112,7 @@ void searcher::build_nodes()
                 if (both.empty())
                     return bitmap();
             }
-            if (both.size() * words * 16 < total)
+            if (both.size() * words * 4 < total)
             {
                 std::vector<ordinal> keep;
                 std::vector<uint32_t> cand, pk;
@@ -3002,9 +3004,27 @@ void searcher::facets(search_result& out)
         std::vector<std::pair<std::string, uint64_t>> nums, strs;
         double lo = 0, hi = 0;
         bool have = false;
+        // Fewer candidates than values (an author among 100,000): counted a candidate at a time from the field's
+        // column, not by meeting every value's documents with the candidates.
+        std::vector<uint64_t> counted;
+        const size_t nvals = vals.numbers.size() + vals.strings.size();
+        if (cand.size() < nvals)
+        {
+            counted.assign(nvals, 0);
+            const auto col = m_v.column_ref(name);
+            cand.each([&](uint32_t o) {
+                if (o + 1 < col->off.size())
+                    for (uint32_t k = col->off[o]; k < col->off[o + 1]; ++k)
+                        ++counted[col->ids[k]];
+                return true;
+            });
+        }
+        const auto count_of = [&](const bitmap& docs, size_t id) {
+            return counted.empty() ? docs.and_size(cand) : counted[id];
+        };
         for (size_t i = 0; i < vals.numbers.size(); ++i)
         {
-            const uint64_t c = vals.number_docs[i].and_size(cand);
+            const uint64_t c = count_of(vals.number_docs[i], i);
             if (!c)
                 continue;
             nums.push_back({[&] {
@@ -3022,7 +3042,7 @@ void searcher::facets(search_result& out)
         }
         for (size_t i = 0; i < vals.strings.size(); ++i)
         {
-            const uint64_t c = vals.string_docs[i].and_size(cand);
+            const uint64_t c = count_of(vals.string_docs[i], vals.numbers.size() + i);
             if (c)
                 strs.push_back({vals.originals[i], c});
         }
