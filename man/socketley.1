@@ -16261,7 +16261,9 @@ Makes the runtime a resolver for these clients, comma\-separated:
 from which a tunnel hands on its visitors; name such an address to answer it),
 .B lan
 (this machine and its private networks: 10/8, 172.16/12, 192.168/16,
-100.64/10, fc00::/7 and the link\-local blocks),
+100.64/10, fc00::/7 and the link\-local blocks; on a machine whose own address
+is in 100.64/10 from its provider's carrier NAT, the provider's other customers
+are in it too, so name the house's block instead),
 .B mesh
 (the ranges of this machine's mesh networks, a node's and a coordination's,
 which follow them when they change), and addresses or blocks such
