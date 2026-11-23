@@ -294,6 +294,19 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Added
 
+- stream: `--amqp <port>` speaks AMQP 0-9-1 and AMQP 1.0 to queues kept on the log (the topic `amqp.<vhost>.<queue>`
+  and its share group, so Kafka clients and share consumers read the same queue): exchanges of the four types and
+  their bindings, publisher confirms after the disk, prefetch, ack/nack/reject, transactions, dead-letter
+  exchanges with x-death, message and queue TTLs, `x-max-length` with each overflow, stream queues read from an
+  `x-stream-offset`, direct reply-to; AMQP 1.0's `/queues/`, `/exchanges/` and older addresses, dynamic reply
+  queues and link credit. pika, Celery, Spring AMQP and Qpid Proton connect unchanged.
+- stream: Kafka Streams on `group.protocol=streams` (KIP-1071): the coordinator counts the tasks, makes the
+  changelog and repartition topics and assigns tasks sticky over the processes; `kafka-streams-groups.sh` describes
+  them. Delegation tokens (`kafka-delegation-tokens.sh`), signed in by SCRAM with `tokenauth=true`.
+- stream: NATS's key-value buckets and object stores (per-subject limits, rollups, direct get, last-per-subject
+  consumers, filtered purges), and NATS over a WebSocket at `/~nats` on `--web`.
+- stream: `tier replica <cluster id> [<topic>]` serves another cluster's tiered topics from the same bucket,
+  read-only; a mirror carries over the group offsets MirrorMaker 2's checkpoints left on this stream.
 - stream: `--topics <file>` declares topics (partitions, any Kafka setting, `keep=`, `compact`, `delete`), applied
   at start and within a second of each change; `--replicas`, `--dns` (the entrance's certificate under `--tls`),
   `--notify-targets` (topics made, grown, deleted; the logs full and freed), and `--lua` with `on_auth`,

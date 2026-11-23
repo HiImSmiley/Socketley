@@ -23152,6 +23152,17 @@ says what each partition has in the bucket and how many segments wait;
 .RI [ topic ]
 makes the topics the bucket's manifests name and the stream does not have, their
 partitions beginning where the bucket ends.
+.B tier replica
+.I cluster
+.RI [ topic ]
+serves another cluster's tiered topics in the same bucket here, read-only (as
+Redpanda's read replicas): each is made with the origin's topic id and
+partitions and the setting
+.BI remote.readreplica= cluster\fR,\fP
+its records read from the bucket alone, its manifest read again every 10 seconds;
+a produce to it is refused. The origin's cluster id is the one
+.B kafka\-cluster.sh cluster\-id
+or DescribeCluster names.
 .TP
 .BI "\-\-nats " port
 NATS on this port, served by shard 0: the core protocol (PUB, HPUB, SUB with
@@ -23189,6 +23200,98 @@ source). Consumers are push or pull, durable or not, with the deliver policies
 all, last, new, by start sequence or time, filters, ack none, all or explicit
 (+ACK, \-NAK with a delay, +WPI, +NXT, +TERM), ack_wait, backoff, max_deliver,
 max_ack_pending and idle heartbeats; their state is kept beside the partition.
+JetStream's key-value buckets and object stores work as nats.go and nats.py
+make them: a stream keeps each subject's sequences when it limits messages per
+subject, takes rollups or is read directly, so
+.BR max_msgs_per_subject ,
+.B Nats\-Rollup
+(sub, all),
+.BR Nats\-Expected\-Last\-Subject\-Sequence ,
+.BR discard_new_per_subject ,
+.B deny_delete
+and
+.B deny_purge
+hold, a message is got by sequence, as the newest of a subject or as the next
+of a subject (MSG.GET, and DIRECT.GET under
+.BR allow_direct ),
+a purge takes a subject filter and a number to keep, a consumer delivers the
+newest of each subject (last_per_subject) or headers alone (headers_only), and
+the stream's info counts its subjects. With
+.B \-\-web
+a NATS client reaches the same front over a WebSocket at
+.B /~nats
+(nats.ws, nats.js in a browser), through the entrance's TLS; it signs in by its
+CONNECT as on
+.BR \-\-nats .
+.TP
+.BI "\-\-amqp " port
+AMQP 0-9-1 and AMQP 1.0 on this port, served by shard 0, signed in as on
+.B \-\-nats
+(PLAIN or AMQPLAIN, ANONYMOUS under
+.BR \-\-anonymous ).
+A queue is the topic
+.BI amqp. vhost . queue
+of one partition and the share group of the same name, each byte of the vhost
+and of the queue but letters, digits and \- written as _ and two hex digits ('.'
+too in the vhost; the default vhost / is
+.BR _2f );
+so Kafka clients read and write a queue, and a KIP-932 share consumer of that
+group takes from it beside AMQP's consumers. Exchanges (direct, fanout, topic,
+headers, exchange-to-exchange bindings, alternate-exchange, internal) and
+bindings are routing rules kept in
+.BR amqp\-definitions ;
+durable ones last, the others go with the stop. A client gets publisher
+confirms once its message is on the disk of every queue it reached, mandatory
+returns, basic.qos prefetch per consumer and per channel, ack, nack and reject
+with requeue, recover, tx.select/commit/rollback, consumer cancel notify,
+exclusive and auto-delete queues, server-named queues, x-single-active-consumer,
+x-expires, direct reply-to
+.RB ( amq.rabbitmq.reply\-to ),
+and RabbitMQ's 30 minutes of consumer_timeout. Dead letters:
+.BR x\-dead\-letter\-exchange ,
+.BR x\-dead\-letter\-routing\-key ,
+.B x\-message\-ttl
+and a message's expiration (expired at delivery and from the head),
+.B x\-max\-length
+and
+.B x\-max\-length\-bytes
+with
+.B x\-overflow
+drop-head, reject-publish or reject-publish-dlx, and
+.B x\-delivery\-limit
+(20 on a quorum queue), each dead-lettered message carrying x-death.
+.B x\-queue\-type=stream
+is read like a topic, each consumer from its
+.B x\-stream\-offset
+(first, last, next, an offset, a timestamp or an interval such as 1h), its
+messages carrying x-stream-offset;
+.B x\-max\-age
+and
+.B x\-max\-length\-bytes
+are its retention. Priorities are not kept: a queue declared with
+.B x\-max\-priority
+delivers in order.
+.IP
+A client that opens with AMQP 1.0's header (Qpid Proton, RabbitMQ's AMQP 1.0
+clients, Azure's and .NET's) speaks to the same queues and exchanges: a link's
+address is
+.BI /queues/ q\fR,\fP
+.BI /exchanges/ x\fR[\fP/ key\fR],\fP
+the older
+.BI /queue/ q\fR,\fP
+.BI /amq/queue/ q\fR,\fP
+.BI /exchange/ x / key
+and
+.BI /topic/ key\fR,\fP
+or a bare name, a queue made on first use as Qpid's examples expect; a null
+target takes each message's
+.BR to ,
+a dynamic source is a queue of the connection's own, and the hostname
+.BI vhost: name
+picks the vhost. Credit, settled and unsettled links, accepted, released,
+rejected and modified hold as on 0-9-1's acks; a message keeps its AMQP 1.0
+sections for a 1.0 receiver and gives 0-9-1 and Kafka its properties,
+application properties and body.
 .TP
 .BI "\-\-client\-metrics " runtime
 Kafka clients' own metrics (KIP-714) into this metrics runtime, which takes them
@@ -33613,6 +33716,36 @@ no broker plugins (an authorizer, a principal builder or a metrics reporter of
 one's own), and no Kerberos (GSSAPI); SASL is PLAIN, SCRAM and OAUTHBEARER.
 Kafka Connect, Schema Registry and Kafka Streams run against it as Kafka
 clients.
+.PP
+Kafka Streams applications with
+.B group.protocol=streams
+(KIP-1071) are a streams group: the coordinator takes their topology, counts
+each subtopology's tasks, makes the changelog and repartition topics it names,
+assigns the active tasks sticky and even over the processes (and
+.B streams.num.standby.replicas
+standbys, a group setting), hands a task to a member once no other runs it, and
+tells each member's endpoint which partitions it serves (interactive queries);
+.B kafka\-streams\-groups.sh
+lists and describes them.
+.PP
+Delegation tokens (CreateDelegationToken, Renew, Expire, Describe;
+.BR kafka\-delegation\-tokens.sh )
+let a job (Spark, Flink) sign in with SCRAM as the token's id, its HMAC as the
+password and
+.BR tokenauth=true ,
+and act as the token's owner until it expires (a day, renewed by the owner or a
+renewer, at most a week); a connection a token signed in makes and renews no
+token. They are kept in
+.B meta/tokens
+of the stream's state, the HMAC's key in
+.BR meta/token\-secret .
+.PP
+A mirror whose site was copied before by MirrorMaker 2 reads MM2's checkpoints
+topic
+.IB source .checkpoints.internal
+here and commits each group's upstream offset on the mirror (whose offsets are
+the source's) where the group has none there yet, so a move from MM2 takes the
+groups along.
 .SS What can stop the event loop
 A process serves its runtimes on one thread: a worker serves its one runtime,
 and the daemon serves the runtimes that scripts make in it. A call that waits
