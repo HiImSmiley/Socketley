@@ -48,7 +48,10 @@ for n in a b c; do
 done
 for _ in $(seq 1 120); do "$BIN" ra nodes 2>/dev/null | grep -q controller && break; sleep 0.25; done
 "$BIN" ra topic create t --partitions 6 >/dev/null 2>&1 || bad "a topic of six partitions" ""
-leaders=$(for n in ra rb rc; do "$BIN" "$n" partitions 2>/dev/null | awk -F'\t' '$1=="t" && $8=="leader" {print $9}'; done | sort -u | wc -l)
+# A node leads once it has caught up with the controller (its first heartbeat's answer), a second or two after start.
+lead_nodes() { for n in ra rb rc; do "$BIN" "$n" partitions 2>/dev/null | awk -F'\t' '$1=="t" && $8=="leader" {print $9}'; done | sort -u | wc -l; }
+for _ in $(seq 1 120); do [ "$(lead_nodes)" = 3 ] && break; sleep 0.25; done
+leaders=$(lead_nodes)
 [ "$leaders" = 3 ] && ok || bad "its partitions are led on all three nodes" "$leaders leaders"
 
 p0=$((PASS + FAIL))
