@@ -8,7 +8,8 @@
 // Properties checked, beyond "did it crash":
 //   * a query read runs, and finds only documents of the index, each with a finite score;
 //   * a query refused says why, with a status of 400 or more;
-//   * aggregations read run, and their answer is JSON an ES client parses;
+//   * aggregations read run, and their answer is JSON an ES client parses; none makes more than 65,536 buckets
+//     without being refused (a histogram's empty buckets over a wide field were bounded per aggregation only);
 //   * the depths hold: a body nested past the JSON reader's 64 levels never reaches the DSL.
 //
 // WHAT THIS TARGET DOES NOT COVER: the routes around a search (search_es.cpp's request handling, scroll and PIT), knn
@@ -108,9 +109,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         if (es_aggs(*aggs, c, reqs, err))
         {
             const std::vector<agg_part> parts{{c.v, c.v->live}};
+            size_t too_many = 0;
             const std::string out = run_aggs(parts, parts, reqs, [](const std::vector<agg_part>&, const agg_request&) {
                 return std::string("{\"total\":0,\"max_score\":null,\"hits\":[]}");
-            });
+            }, &too_many);
+            FUZZ_CHECK(too_many == 0 || too_many > 65536, "a refused request passed the bucket bound");
             jvalue parsed;
             FUZZ_CHECK(socketley::json::json_reader("{" + out + "}", socketley::json::json_policy{128, true, false, false})
                            .document(parsed),

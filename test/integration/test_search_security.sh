@@ -11,6 +11,7 @@
 #   * a --keys secret shorter than 16 characters taken
 #   * a Basic password taken from another machine (over plain HTTP), or refused from this one
 #   * a filter, an ES query, an aggregation or a JSON body nested past its bound read (a stack the asker chooses)
+#   * a histogram whose interval is small for its field's spread making buckets without bound (CPU and memory)
 #   * a search's words written to the daemon's log
 #   * a task log or key file others may read
 set -uo pipefail
@@ -72,6 +73,10 @@ a={'terms':{'field':'owner'}}
 for _ in range(int(sys.argv[1])): a={'terms':{'field':'owner'},'aggs':{'x':a}}
 print(json.dumps({'size':0,'aggs':{'x':a}}))" "$1"; }
 same "aggregations 4 deep are read, 6 deep refused" "$(es "$(aggs 3)") $(es "$(aggs 5)")" "200 400"
+curl -s -o /dev/null -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/x-ndjson' "http://127.0.0.1:$P/_bulk?refresh=true" \
+    --data-binary $'{"index":{"_index":"wide","_id":"1"}}\n{"n":0}\n{"index":{"_index":"wide","_id":"2"}}\n{"n":1000000000}\n'
+hist() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:$P/wide/_search" --data "{\"size\":0,\"aggs\":{\"h\":{\"histogram\":{\"field\":\"n\",\"interval\":$1,\"min_doc_count\":0}}}}"; }
+same "an aggregation past 65,536 buckets is refused, a coarser one answered" "$(hist 1) $(hist 100000000)" "400 200"
 same "a JSON body nested 70 deep is refused" "$(code "$SKEY" "$(python3 -c "print('{\"q\":\"doc\",\"x\":' + '['*70 + ']'*70 + '}')")")" "400"
 
 code "$SKEY" '{"q":"wordnobodyelseknows"}' >/dev/null
@@ -80,4 +85,4 @@ same "a search's words are in no log" "$(grep -c wordnobodyelseknows "$SOCKETLEY
 same "the task log and the keys are the runtime's alone" "$(stat -c %a "$T/s/tasks.log" "$T/s/keys.json" | tr '\n' ' ')" "600 600 "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 13 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1

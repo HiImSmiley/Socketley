@@ -77,9 +77,10 @@ struct agg_part
 // The hits of a top_hits bucket as JSON (`{"total":...,"max_score":...,"hits":[...]}`), the owner's to render.
 using top_hits_fn = std::function<std::string(const std::vector<agg_part>& parts, const agg_request& r)>;
 
-// `"name":{...}` for each request, comma-separated, as the inside of ES's `aggregations` object.
+// `"name":{...}` for each request, comma-separated, as the inside of ES's `aggregations` object; `too_many` is set to
+// the buckets made where the request passed 65,536 of them (ES's search.max_buckets), its answer then unusable.
 std::string run_aggs(const std::vector<agg_part>& parts, const std::vector<agg_part>& all_docs,
-                     const std::vector<agg_request>& reqs, const top_hits_fn& top_hits);
+                     const std::vector<agg_request>& reqs, const top_hits_fn& top_hits, size_t* too_many = nullptr);
 
 // A double as Java writes one (12.0, 1.5, 1.0E21), which ES's answers show.
 std::string java_double(double d);

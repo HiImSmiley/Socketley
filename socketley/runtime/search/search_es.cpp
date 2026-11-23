@@ -1355,7 +1355,16 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
             return "{\"hits\":{\"total\":{\"value\":" + std::to_string(total) +
                    ",\"relation\":\"eq\"},\"max_score\":1.0,\"hits\":" + hits + "]}}";
         };
-        out.aggregations = run_aggs(agg_parts, agg_all, agg_reqs, tops);
+        size_t too_many = 0;
+        out.aggregations = run_aggs(agg_parts, agg_all, agg_reqs, tops, &too_many);
+        if (too_many)
+        {
+            err = es_error{400, "too_many_buckets_exception",
+                           "Trying to create too many buckets. Must be less than or equal to: [65536] but was [" +
+                               std::to_string(too_many) + "]. This limit can be set by changing the [search.max_buckets] "
+                               "cluster level setting."};
+            return false;
+        }
         out.has_aggs = true;
     }
     return true;

@@ -66,6 +66,10 @@ struct runner
     const std::vector<agg_part>& all;
     const top_hits_fn& top_hits;
     std::map<std::pair<const view*, std::string>, view::field_values> cache;
+    // Buckets of the whole request, nested ones too, at most ES's search.max_buckets; past it the answer is refused.
+    static constexpr size_t most_buckets = 65536;
+    size_t made{0};
+    bool over{false};
 
     const view::field_values& values(const view* v, const std::string& field)
     {
@@ -126,6 +130,11 @@ struct runner
 
     std::string bucket_body(const std::vector<agg_part>& parts, const agg_request& r)
     {
+        if (over || ++made > most_buckets)
+        {
+            over = true;
+            return "\"doc_count\":0";
+        }
         return "\"doc_count\":" + std::to_string(count(parts)) + subs(parts, r);
     }
 
@@ -291,6 +300,12 @@ struct runner
             size_t guard = 0;
             for (double k = lo; k <= hi && guard < 100000; ++guard)
             {
+                // Empty buckets count toward the request's bound too: a wide field and a small interval are refused.
+                if (made + buckets.size() > most_buckets)
+                {
+                    over = true;
+                    break;
+                }
                 buckets.try_emplace(k, std::vector<bitmap>(parts.size()));
                 if (!dated)
                     k += r.interval;
@@ -463,12 +478,15 @@ struct runner
 }   // namespace
 
 std::string run_aggs(const std::vector<agg_part>& parts, const std::vector<agg_part>& all_docs,
-                     const std::vector<agg_request>& reqs, const top_hits_fn& top_hits)
+                     const std::vector<agg_request>& reqs, const top_hits_fn& top_hits, size_t* too_many)
 {
     runner r{all_docs, top_hits, {}};
     std::string out;
-    for (size_t i = 0; i < reqs.size(); ++i)
+    for (size_t i = 0; i < reqs.size() && !r.over; ++i)
         out += (i ? "," : "") + quoted(reqs[i].name) + ":" + r.one(parts, reqs[i]);
+    // The bound can be passed while empty buckets are made, before any is counted: what was asked is more than it.
+    if (too_many)
+        *too_many = r.over ? std::max(r.made, runner::most_buckets + 1) : 0;
     return out;
 }
 
