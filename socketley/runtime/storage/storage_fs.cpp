@@ -3226,6 +3226,35 @@ public:
         m_run.handle_op("N" + w.take(), [](fs::fs_err) {});
     }
 
+    void relock(std::vector<fs::range_req> give_up, std::vector<fs::range_req> take,
+                std::function<void(fs::fs_err)> cb) override
+    {
+        // Held at a lock home, a change is taken there too, as lock() does: given up and taken again in turn.
+        if (m_home_token)
+        {
+            fs::handle::relock(std::move(give_up), std::move(take), std::move(cb));
+            return;
+        }
+        bytes::writer w;
+        w.u64(m_id);
+        for (const auto* list : {&give_up, &take})
+        {
+            w.u32(static_cast<uint32_t>(list->size()));
+            for (const fs::range_req& r : *list)
+            {
+                w.u64(r.off);
+                w.u64(r.len);
+                w.flag(r.exclusive);
+            }
+        }
+        auto alive = m_alive;
+        m_run.handle_op("b" + w.take(), [alive, cb](fs::fs_err e)
+        {
+            if (*alive)
+                cb(e);
+        });
+    }
+
     void lock(std::vector<fs::range_req> ranges, bool unlock, std::function<void(fs::fs_err)> cb) override
     {
         bytes::writer w;

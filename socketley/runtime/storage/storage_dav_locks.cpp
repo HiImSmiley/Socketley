@@ -797,6 +797,38 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told({key}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
+        // A POSIX lock owner's ranges changed at once (handle_table::relock): those given up, those taken.
+        case 'b':
+        {
+            uint64_t id = 0;
+            if (!r.u64(id))
+                break;
+            std::vector<fs::range_req> lists[2];
+            bool read = true;
+            for (auto& list : lists)
+            {
+                uint32_t n = 0;
+                if (!r.u32(n) || n > 4096 || r.left() < 17ull * n)
+                {
+                    read = false;
+                    break;
+                }
+                list.resize(n);
+                for (fs::range_req& q : list)
+                    read = read && r.u64(q.off) && r.u64(q.len) && r.flag(q.exclusive);
+            }
+            if (!read || r.left() != 0)
+                break;
+            std::string key;
+            const fs::fs_err s = m_handles.relock(id, lists[0], lists[1], key);
+            if (key.empty() || s != fs::fs_err::ok)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            state_told({key}, [answer, s]() { answer(err_reply(s)); });
+            return;
+        }
         // A password about to be checked on some shard, counted as failed before it is, so tries made side by side
         // on many shards are no more than the bar lets through; J takes the count back when it held.
         case 'I':

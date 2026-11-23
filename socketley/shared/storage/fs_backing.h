@@ -326,6 +326,28 @@ public:
     // Byte-range locks: every range of `ranges` locked or none (lock_conflict), or with `unlock` each given up in
     // order (not_locked at the first this open does not hold as it names it).
     virtual void lock(std::vector<range_req> ranges, bool unlock, std::function<void(fs_err)> cb) = 0;
+    // `give_up` given up and `take` locked in their place (handle_table::relock): at once where the backing can,
+    // else as an unlock and then a lock, which another lock may come between.
+    virtual void relock(std::vector<range_req> give_up, std::vector<range_req> take, std::function<void(fs_err)> cb)
+    {
+        if (give_up.empty())
+        {
+            if (take.empty())
+                cb(fs_err::ok);
+            else
+                lock(std::move(take), false, std::move(cb));
+            return;
+        }
+        lock(std::move(give_up), true, [this, take = std::move(take), cb = std::move(cb)](fs_err e) mutable
+        {
+            if (e != fs_err::ok || take.empty())
+            {
+                cb(e);
+                return;
+            }
+            lock(std::move(take), false, std::move(cb));
+        });
+    }
     // Whether a read (or a write) of `len` bytes at `off` through this open meets another's lock, as this shard
     // knows them; every shard knows a lock before its LOCK is answered.
     virtual bool blocked(uint64_t off, uint64_t len, bool write) const = 0;

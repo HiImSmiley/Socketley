@@ -1805,3 +1805,108 @@ TEST_CASE("EXCHANGE_ID and CREATE_SESSION as RFC 8881 18.35.5 and 18.36 have the
     c.seq = 1;
     CHECK(sequence_status() == badsession);
 }
+
+namespace
+{
+struct lock_result
+{
+    uint32_t status{~0u};
+    std::string sid;
+};
+// LOCK (`new_owner`: under the open's stateid, as a new lock owner) or LOCKU of `name` in the share's folder.
+lock_result lock_op(client& c, const std::string& name, uint32_t opnum, const std::string& sid, bool new_owner, uint64_t off,
+               uint64_t len, uint32_t type = write_lt)
+{
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(at_file(c, name, n));
+    w.u32(opnum);
+    w.u32(type);
+    if (opnum == op_lock)
+    {
+        w.boolean(false);
+        w.u64(off);
+        w.u64(len);
+        w.boolean(new_owner);
+        if (new_owner)
+        {
+            w.u32(0);
+            w.fixed(sid);
+            w.u32(0);
+            w.u64(c.client_id);
+            w.opaque("posix owner");
+        }
+        else
+        {
+            w.fixed(sid);
+            w.u32(0);
+        }
+    }
+    else
+    {
+        w.u32(0);
+        w.fixed(sid);
+        w.u64(off);
+        w.u64(len);
+    }
+    result r = c.run(w.out(), n + 1);
+    skip_to_file(r);
+    lock_result out;
+    REQUIRE(r.r->u32() == opnum);
+    out.status = r.r->u32();
+    if (out.status == ok)
+        out.sid.assign(r.r->fixed(16));
+    return out;
+}
+}   // namespace
+
+TEST_CASE("LOCKU of a part of a lock leaves the rest, a lock over the owner's own replaces it (POSIX; cthon04 lock "
+          "test 10)")
+{
+    client a;
+    a.open_session();
+    const std::string open_a = a.open_new("l.txt");
+    client b(a, "another client");
+    b.open_session();
+    const opened ob = open_file(b, "l.txt", share_access_both, 0, false);
+    REQUIRE(ob.status == ok);
+    // b's view: whether it may lock [off, off + len) for writing (and lets it go at once).
+    const auto free_for_b = [&b, &ob](uint64_t off, uint64_t len)
+    {
+        const lock_result l = lock_op(b, "l.txt", op_lock, ob.sid, true, off, len);
+        if (l.status == ok)
+            REQUIRE(lock_op(b, "l.txt", op_locku, l.sid, false, off, len).status == ok);
+        return l.status == ok;
+    };
+    // 10.0: [0, 3) locked; 10.1: [1, 2) unlocked -- [0, 1) and [2, 3) still a's, [1, 2) free.
+    lock_result l = lock_op(a, "l.txt", op_lock, open_a, true, 0, 3);
+    REQUIRE(l.status == ok);
+    l = lock_op(a, "l.txt", op_locku, l.sid, false, 1, 1);
+    REQUIRE(l.status == ok);
+    CHECK_FALSE(free_for_b(0, 1));
+    CHECK(free_for_b(1, 1));
+    CHECK_FALSE(free_for_b(2, 1));
+    CHECK(free_for_b(3, 10));
+    // 10.6, 10.7: both pieces unlocked -- nothing held; 10.9: an unlock of what is not held is OK.
+    l = lock_op(a, "l.txt", op_locku, l.sid, false, 0, 1);
+    REQUIRE(l.status == ok);
+    l = lock_op(a, "l.txt", op_locku, l.sid, false, 2, 1);
+    REQUIRE(l.status == ok);
+    CHECK(free_for_b(0, 3));
+    l = lock_op(a, "l.txt", op_locku, l.sid, false, 0, 1);
+    REQUIRE(l.status == ok);
+    // 10.10: [1, 4) locked again (DENIED before: [0, 3) had never been given up); 10.11: [2, 3) unlocked.
+    l = lock_op(a, "l.txt", op_lock, l.sid, false, 1, 3);
+    REQUIRE(l.status == ok);
+    l = lock_op(a, "l.txt", op_locku, l.sid, false, 2, 1);
+    REQUIRE(l.status == ok);
+    CHECK_FALSE(free_for_b(1, 1));
+    CHECK_FALSE(free_for_b(3, 1));
+    CHECK(free_for_b(2, 1));
+    CHECK(free_for_b(0, 1));
+    // A lock over the owner's own: a write lock on [0, 10) takes [1, 2) and [3, 4) into it.
+    l = lock_op(a, "l.txt", op_lock, l.sid, false, 0, 10);
+    REQUIRE(l.status == ok);
+    CHECK_FALSE(free_for_b(5, 1));
+    CHECK(lock_op(a, "l.txt", op_lock, l.sid, false, 0, 0).status == inval);
+}

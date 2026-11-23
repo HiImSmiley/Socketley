@@ -381,6 +381,52 @@ fs_err handle_table::unlock(uint64_t id, const std::vector<range_req>& ranges, s
     return out;
 }
 
+fs_err handle_table::relock(uint64_t id, const std::vector<range_req>& give_up, const std::vector<range_req>& take,
+                            std::string& key)
+{
+    const auto k = m_keys.find(id);
+    if (k == m_keys.end())
+        return fs_err::stale;
+    key = k->second;
+    auto& held = m_ranges[key];
+    const std::vector<range_lock> before = held;
+    const auto restore = [&]()
+    {
+        held = before;
+        if (held.empty())
+            m_ranges.erase(key);
+    };
+    for (const range_req& g : give_up)
+    {
+        const auto l = std::find_if(held.begin(), held.end(),
+                                    [&](const range_lock& h) { return h.id == id && h.off == g.off && h.len == g.len; });
+        if (l == held.end())
+        {
+            restore();
+            return fs_err::not_locked;
+        }
+        held.erase(l);
+    }
+    for (const range_req& t : take)
+    {
+        for (const range_lock& l : held)
+            if (refuses(l, id, t))
+            {
+                restore();
+                return fs_err::lock_conflict;
+            }
+        if (held.size() >= handle_table::max_locks_per_key)
+        {
+            restore();
+            return fs_err::busy;
+        }
+        held.push_back({id, t.off, t.len, t.exclusive});
+    }
+    if (held.empty())
+        m_ranges.erase(key);
+    return fs_err::ok;
+}
+
 const std::vector<range_lock>& handle_table::ranges_of(std::string_view key) const
 {
     const auto it = m_ranges.find(std::string(key));

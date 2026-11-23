@@ -3489,11 +3489,44 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
         done(c, opnum, bad_stateid);
         return;
     }
+    // A range of no bytes is no range (RFC 8881 18.10.4, 18.12.4).
+    if (len == 0)
+    {
+        done(c, opnum, inval);
+        return;
+    }
     // NFS's length of all ones is to the end of the file.
     const uint64_t l = len == ~uint64_t{0} ? ~uint64_t{0} - off : len;
-    std::vector<fs::range_req> ranges{{off, l, type == write_lt || type == writew_lt}};
+    const bool exclusive = type == write_lt || type == writew_lt;
+    // What the lock owner holds changes as POSIX has it: every range of its own that [off, off + l) meets is given
+    // up and what lies outside it taken again, and a LOCK takes [off, off + l) besides, all at once (relock).
+    const std::vector<fs::range_req> mine =
+        it->second.lock_of.empty() ? std::vector<fs::range_req>{} : it->second.ranges;
+    std::vector<fs::range_req> give_up, take, after;
+    const uint64_t end = off + l;
+    for (const fs::range_req& h : mine)
+    {
+        const uint64_t hend = h.off + h.len;
+        if (hend <= off || h.off >= end)
+        {
+            after.push_back(h);
+            continue;
+        }
+        give_up.push_back(h);
+        if (h.off < off)
+            take.push_back({h.off, off - h.off, h.exclusive});
+        if (hend > end)
+            take.push_back({end, hend - end, h.exclusive});
+    }
+    after.insert(after.end(), take.begin(), take.end());
+    if (opnum == op_lock)
+    {
+        take.push_back({off, l, exclusive});
+        after.push_back({off, l, exclusive});
+    }
     auto alive = m_alive;
-    op->second.handle->lock(ranges, opnum == op_locku, [this, alive, c, opnum, other, open_other](fs::fs_err e)
+    op->second.handle->relock(std::move(give_up), std::move(take),
+                              [this, alive, c, opnum, other, open_other, after](fs::fs_err e)
     {
         if (!*alive)
             return;
@@ -3527,12 +3560,14 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
                 ls.key = src->second.key;
             }
             ls.lock_of = open_other;
+            ls.ranges = after;
             uint32_t seqid = 0;
             std::string o2;
             w.raw(new_stateid(std::move(ls), seqid, o2));
         }
         else if (lk != m_st.states.end())
         {
+            lk->second.ranges = after;
             ++lk->second.seqid;
             w.u32(lk->second.seqid);
             w.fixed(other);

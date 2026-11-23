@@ -111,6 +111,9 @@ public:
         std::string fh;
         std::shared_ptr<fs::handle>  handle;
         std::shared_ptr<fs::staging> staging;
+        // A lock state's byte ranges, as POSIX has them for its lock owner: a lock over its own replaces what it
+        // covers, an unlock of a part leaves the rest (the open's handle holds them as handle_table ranges).
+        std::vector<fs::range_req> ranges;
     };
 
     // An RPCSEC_GSS context (RFC 2203): the GSS key its AP-REQ left, the user its principal is, the sequence window

@@ -224,6 +224,12 @@ public:
     // Each of `ranges` given up in order, as it was locked by `id`; not_locked at the first that is not, the ones
     // before it given up.
     fs_err unlock(uint64_t id, const std::vector<range_req>& ranges, std::string& key);
+    // `give_up` (each as `id` locked it) given up and `take` locked in their place, at once or not at all: a POSIX
+    // lock owner's ranges changed (NFS: a part unlocked, a lock over its own), which no other lock can be taken
+    // between. not_locked where one of `give_up` is not held, lock_conflict where `take` meets another lock, the
+    // ranges then as they were.
+    fs_err relock(uint64_t id, const std::vector<range_req>& give_up, const std::vector<range_req>& take,
+                  std::string& key);
 
     // Whether handle caching (H, a batch oplock) is granted; off, the most granted is RW (MS-SMB2 lets a server grant
     // less than asked), which a test of what H changes compares against.

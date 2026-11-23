@@ -487,6 +487,14 @@ public:
             if (!table->rename(id, to).empty() && *alive)
                 owner->locks_changed();
         }
+        void relock(std::vector<range_req> give_up, std::vector<range_req> take, std::function<void(fs_err)> cb) override
+        {
+            std::string k;
+            const fs_err e = table->relock(id, give_up, take, k);
+            if (e == fs_err::ok && *alive)
+                owner->locks_changed();
+            cb(e);
+        }
         void lock(std::vector<range_req> ranges, bool unlock, std::function<void(fs_err)> cb) override
         {
             std::string k;
