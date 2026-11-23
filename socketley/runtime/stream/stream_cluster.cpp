@@ -721,6 +721,16 @@ bool stream_cluster::is_leader() const
     return m_group.is_open() && m_group.core().current_role() == raft::role::leader;
 }
 
+uint64_t stream_cluster::commit_index() const
+{
+    return m_group.is_open() ? m_group.core().commit_index() : 0;
+}
+
+uint64_t stream_cluster::applied_index() const
+{
+    return m_group.is_open() ? m_group.applied() : 0;
+}
+
 bool stream_cluster::has_quorum() const
 {
     // Seen within an election timeout and a half: Raft clears what it has heard at each timeout and hears it again a

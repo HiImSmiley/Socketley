@@ -251,11 +251,14 @@ void frame(std::string_view in)
         {
             int64_t sent = 0;
             bool fenced = false;
-            if (nf::decode_beat_answer(body, sent, fenced))
+            uint64_t commit = 0;
+            if (nf::decode_beat_answer(body, sent, fenced, commit))
             {
                 int64_t s2 = 0;
                 bool f2 = !fenced;
-                FUZZ_CHECK(nf::decode_beat_answer(nf::encode_beat_answer(sent, fenced), s2, f2) && s2 == sent && f2 == fenced,
+                uint64_t c2 = commit + 1;
+                FUZZ_CHECK(nf::decode_beat_answer(nf::encode_beat_answer(sent, fenced, commit), s2, f2, c2) && s2 == sent &&
+                               f2 == fenced && c2 == commit,
                            "a heartbeat's answer written reads to another");
             }
             break;

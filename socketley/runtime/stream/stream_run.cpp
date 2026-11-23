@@ -449,18 +449,25 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
             std::string why;
             save_topics(why);
         }
-        m_cluster->send_to(from, 'b', node_frame::encode_beat_answer(sent, m_fenced.contains(from)));
+        m_cluster->send_to(from, 'b', node_frame::encode_beat_answer(sent, m_fenced.contains(from), m_cluster->commit_index()));
         return true;
     }
     if (tag == 'b')
     {
         int64_t sent = 0;
         bool fenced = false;
-        if (!node_frame::decode_beat_answer(body, sent, fenced))
+        uint64_t commit = 0;
+        if (!node_frame::decode_beat_answer(body, sent, fenced, commit))
             return false;
+        // Taken once this node has applied the controller's log as far as the commit it names: a node whose metadata
+        // is behind (a restart, a long pause) neither leads nor writes on its own stale copy meanwhile.
         if (!fenced && m_cluster && m_cluster->controller_broker() >= 0 &&
             node_of_broker(m_cluster->controller_broker()) == from)
-            renew_lease(sent + lease_ms);
+        {
+            m_lease_commit = std::max(m_lease_commit, commit);
+            m_lease_offered_until = std::max(m_lease_offered_until, sent + lease_ms);
+            take_offered_lease();
+        }
         return true;
     }
     if (tag == 'S')
@@ -3880,6 +3887,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.u64(until))
                 return answer("error: the command is cut off");
             m_lease_until_ms = std::max(m_lease_until_ms, static_cast<int64_t>(until));
+            // Shard 0 hands a lease on only once it has caught up with the controller's metadata: so has this shard.
+            if (!m_meta_caught_up)
+            {
+                m_meta_caught_up = true;
+                refresh_roles();
+            }
             return answer("ok");
         }
         case verb::nodes_list:

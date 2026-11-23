@@ -97,9 +97,13 @@ inline bool decode_kafka_ask(std::string_view body, kafka_ask& k)
            r.left() == 0;
 }
 
-// 'B' "<node> <sent ms>", 'b' "<sent ms> <0|1 fenced>", 'S' "<node>": the heartbeat, its answer, a node stopping.
+// 'B' "<node> <sent ms>", 'b' "<sent ms> <0|1 fenced> [<commit>]", 'S' "<node>": the heartbeat, its answer (with the
+// controller's commit index, which the node must have applied before it takes the lease), a node stopping.
 inline std::string encode_beat(uint32_t node, int64_t sent) { return std::to_string(node) + " " + std::to_string(sent); }
-inline std::string encode_beat_answer(int64_t sent, bool fenced) { return std::to_string(sent) + (fenced ? " 1" : " 0"); }
+inline std::string encode_beat_answer(int64_t sent, bool fenced, uint64_t commit)
+{
+    return std::to_string(sent) + (fenced ? " 1 " : " 0 ") + std::to_string(commit);
+}
 inline std::string encode_stopping(uint32_t node) { return std::to_string(node); }
 
 namespace detail
@@ -121,12 +125,19 @@ inline bool decode_beat(std::string_view body, uint32_t& node, int64_t& sent)
            detail::whole_number(body.substr(sp + 1), sent);
 }
 
-inline bool decode_beat_answer(std::string_view body, int64_t& sent, bool& fenced)
+inline bool decode_beat_answer(std::string_view body, int64_t& sent, bool& fenced, uint64_t& commit)
 {
     const size_t sp = body.find(' ');
     if (sp == std::string_view::npos || !detail::whole_number(body.substr(0, sp), sent))
         return false;
-    const std::string_view f = body.substr(sp + 1);
+    std::string_view f = body.substr(sp + 1);
+    commit = 0;
+    if (const size_t sp2 = f.find(' '); sp2 != std::string_view::npos)
+    {
+        if (!detail::whole_number(f.substr(sp2 + 1), commit))
+            return false;
+        f = f.substr(0, sp2);
+    }
     if (f != "0" && f != "1")
         return false;
     fenced = f == "1";

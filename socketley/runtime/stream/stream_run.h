@@ -872,6 +872,14 @@ private:
     // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
     // stops writing before the controller hands its partitions to others.
     int64_t m_lease_until_ms{0};
+    // A lease the controller offered, taken once this node has applied the controller's log up to the commit it named:
+    // a node whose view of the metadata is behind (a restart, a long pause) leads and writes nothing on it meanwhile.
+    uint64_t m_lease_commit{0};
+    int64_t m_lease_offered_until{0};
+    // Whether this node has caught up with the controller's metadata once since it started: until then it leads no
+    // partition, whatever its own (perhaps stale) copy says, as a Kafka broker stays fenced until it has caught up.
+    bool m_meta_caught_up{false};
+    void take_offered_lease();
     void renew_lease(int64_t until_ms);
     // Where a reader other than a replica stops: the replicated watermark in a cluster, else the log's durable end.
     static int64_t readable_end(const partition& p)

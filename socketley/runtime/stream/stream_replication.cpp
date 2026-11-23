@@ -52,7 +52,7 @@ void stream_run::refresh_roles()
                 const int32_t lb = leader_broker(t->owners[static_cast<size_t>(p->index)]);
                 const bool was = p->role_known && p->leader;
                 p->role_known = true;
-                p->leader = !p->releasing && lb == me;
+                p->leader = !p->releasing && lb == me && (!m_clustered || m_meta_caught_up);
                 p->leader_broker = lb;
                 // The coordinators follow the internal topics' leaders.
                 if (m_clustered && name == "__consumer_offsets" && p->log)
@@ -244,7 +244,7 @@ void stream_run::pump_fetchers(int64_t now_ms)
     if (!m_leaving && !m_stopped)
         for (const auto& [name, parts] : m_parts)
             for (const auto& p : parts)
-                if (p && p->log && !p->leader && p->leader_broker >= 0)
+                if (p && p->log && !p->leader && p->leader_broker >= 0 && p->leader_broker != broker_id(m_shard))
                     leaders.insert(p->leader_broker);
     for (auto it = m_fetchers.begin(); it != m_fetchers.end();)
     {
@@ -430,9 +430,18 @@ void stream_run::watch_nodes(int64_t now_ms)
         if (cb >= 0 && node_of_broker(cb) != m_node_number && !m_leaving)
             m_cluster->send_to(node_of_broker(cb), 'B', node_frame::encode_beat(m_node_number, now_ms));
         // The controller's own node holds its lease while a quorum of voters answers it.
-        else if (cb >= 0 && m_cluster->is_leader() && m_cluster->has_quorum())
+        else if (cb >= 0 && m_cluster->is_leader() && m_cluster->has_quorum() &&
+                 m_cluster->applied_index() >= m_cluster->commit_index())
+        {
             renew_lease(now_ms + lease_ms);
+            if (!m_meta_caught_up)
+            {
+                m_meta_caught_up = true;
+                refresh_roles();
+            }
+        }
     }
+    take_offered_lease();
     if (!m_cluster->is_leader())
     {
         m_node_seen.clear();
@@ -590,6 +599,20 @@ bool stream_run::leads_replicated_here() const
                         return true;
             }
     return false;
+}
+
+void stream_run::take_offered_lease()
+{
+    if (!m_cluster || m_lease_offered_until == 0 || m_cluster->applied_index() < m_lease_commit)
+        return;
+    const int64_t until = m_lease_offered_until;
+    m_lease_offered_until = 0;
+    renew_lease(until);
+    if (!m_meta_caught_up)
+    {
+        m_meta_caught_up = true;
+        refresh_roles();
+    }
 }
 
 void stream_run::renew_lease(int64_t until_ms)
