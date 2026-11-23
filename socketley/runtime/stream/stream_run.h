@@ -1098,6 +1098,8 @@ private:
     std::map<std::pair<std::string, std::string>, share_session> m_share_sessions;
     // At the leader of a __share_group_state partition: each key's latest state.
     std::map<std::string, std::string> m_share_states;
+    // `share-groups`: this shard's share groups and share-partitions, a line each.
+    std::string share_listing(std::string_view group) const;
     int64_t m_last_share_tick_ms{0};
     share_part* share_part_of(const std::string& group, const std::string& topic, int32_t index, partition& p);
     void save_share_part(const std::string& key, std::function<void(bool)> done);

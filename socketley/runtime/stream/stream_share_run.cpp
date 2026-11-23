@@ -1185,4 +1185,32 @@ void stream_run::share_verb(uint64_t ticket, std::string_view payload)
     }
 }
 
+std::string stream_run::share_listing(std::string_view group) const
+{
+    std::string out;
+    for (const auto& [g, sg] : m_share_groups)
+        if (group.empty() || g == group)
+            out += "group " + g + "\t" + std::to_string(sg.members.size()) + "\t" + std::to_string(sg.epoch) + "\n";
+    for (const auto& [key, sp] : m_share_parts)
+    {
+        const size_t z1 = key.find('\0'), z2 = key.find('\0', z1 + 1);
+        if (z1 == std::string::npos || z2 == std::string::npos)
+            continue;
+        const std::string_view k(key);
+        if (!group.empty() && k.substr(0, z1) != group)
+            continue;
+        size_t acquired = 0, archived = 0;
+        for (const auto& [off, e] : sp.st.inflight)
+        {
+            acquired += e.state == share::rec_state::acquired ? 1 : 0;
+            archived += e.state == share::rec_state::archived ? 1 : 0;
+        }
+        out += "part " + std::string(k.substr(0, z1)) + "\t" + std::string(k.substr(z1 + 1, z2 - z1 - 1)) + "/" +
+               std::string(k.substr(z2 + 1)) + "\t" + std::to_string(sp.st.start) + "\t" +
+               std::to_string(sp.st.inflight.size()) + "\t" + std::to_string(acquired) + "\t" +
+               std::to_string(archived) + "\n";
+    }
+    return out;
+}
+
 }   // namespace socketley::stream

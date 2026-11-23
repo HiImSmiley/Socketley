@@ -4277,6 +4277,41 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             return 2;
         return told(reply);
     }
+    // Share groups (KIP-932): each shard's groups it coordinates, and the share-partitions it leads with where they
+    // start, how many records are in flight, held under a lock and archived.
+    if (verb == "share-groups" && (pa.count == 3 || pa.count == 4))
+    {
+        std::string groups, parts;
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::share_groups);
+            w.bytes(pa.count == 4 ? pa.args[3] : std::string_view());
+            if (!ask(s, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+            for (size_t at = 0; at < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', at), reply.size());
+                const std::string_view line = std::string_view(reply).substr(at, nl - at);
+                at = nl + 1;
+                if (line.starts_with("group "))
+                    groups += std::string(line.substr(6)) + "\n";
+                else if (line.starts_with("part "))
+                    parts += std::string(line.substr(5)) + "\n";
+            }
+        }
+        if (groups.empty() && parts.empty())
+        {
+            conn->write_buf = pa.count == 4 ? "no share group called " + std::string(pa.args[3]) + "\n"
+                                            : std::string("no share group\n");
+            return pa.count == 4 ? 1 : 0;
+        }
+        conn->write_buf = "GROUP\tMEMBERS\tEPOCH\n" + groups +
+                          (parts.empty() ? std::string()
+                                         : "\nGROUP\tPARTITION\tSTART\tIN_FLIGHT\tACQUIRED\tARCHIVED\n" + parts);
+        return 0;
+    }
     if (verb == "groups" && pa.count == 3)
     {
         std::string all;

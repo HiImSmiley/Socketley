@@ -140,6 +140,7 @@ constexpr verb verbs[] = {
     {"stream", "dlq", "stream", shape::name_verb_rest, {}, "dlq <topic> list | replay [--to <topic>]"},
     {"stream", "verify", "stream", shape::name_verb_rest, {}, "verify [topic]"},
     {"stream", "groups", "stream", shape::name_verb_rest, {}, "groups"},
+    {"stream", "share-groups", "stream", shape::name_verb_rest, {}, "share-groups [group]"},
     {"stream", "check", "stream-check", shape::name_rest, {}, "check"},
     {"stream", "lag", "stream", shape::name_verb_rest, {}, "lag [group]"},
     {"stream", "group", "stream", shape::name_verb_rest, {},

@@ -23594,9 +23594,10 @@ by itself every five minutes.
 gives a partition whose leader's node is gone to any live replica, in sync or
 not, which may lose what only the old leader had.
 .TP
-.BI "socketley " stream " nodes " \fR[\fBpromote\fR]
+.BI "socketley " stream " nodes " \fR[\fBpromote\fR|\fBreload\fR|\fBdrain\fR|\fBundrain\fR|\fBremove\fR \fInode\fR|\fBbalance\fR]
 The cluster's nodes: addresses, rack, whether each votes for the controller,
-whether its link is up, and which leads the controller.
+whether its link is up, which leads the controller, and whether it serves,
+drains or was removed.
 Two nodes have one voter: when it is gone, nothing elects a controller.
 .B nodes promote
 on the other makes it the controller's only voter, on the state it holds; first
@@ -23606,6 +23607,44 @@ naming it into its nodes file.
 The node that was the voter, given the same file, joins as a learner when it
 starts again, its old controller state moved aside.
 Three nodes, all voters, take over without a command.
+.IP
+A node is added by a line appended to every node's nodes file (after the
+last: a node's number is its place) and
+.BR "nodes reload" ,
+which has every node read its file again and dial the new ones; the new node
+starts with the same file. The controller's leader then makes it a learner,
+sends it the controller's state, and, when the file's
+.B voters
+line names it, makes it a voter once it has caught up; a node the line no
+longer names stops voting (a leader that stops hands the controller on first).
+Each is one change of the membership at a time, a second apart, so the
+controller keeps its quorum throughout.
+.IP
+.BI "nodes drain " node
+places nothing new on the node and moves its replicas to the other nodes, four
+partitions at a time: each new replica fetches until it is in sync, then the
+old one leaves (and the leadership, where it was the leader's). The moves run
+under the replication throttle, the rate
+.BI \-\-throttle " bytes/s"
+gives, or 100 MiB/s where no
+.B leader.replication.throttled.rate
+is set; a throttle a drain set is lifted when its moves are done.
+.BI "nodes undrain " node
+makes it serve again.
+.BI "nodes remove " node ,
+once it holds nothing and no longer votes, takes it out of the cluster: no link
+to it, no broker of it in the metadata, no member of the controller. Its line
+stays in the nodes file, so the nodes after it keep their numbers, and its
+process may be stopped.
+.IP
+.B nodes balance
+asks every node for the bytes of the replicas it holds and what was written to
+them since the last balance, weighs each partition by its bytes and ten minutes
+of that rate, and moves replicas from the most loaded node to the least until
+they are within a tenth of the mean (and 64 MiB), at most 64 moves a plan,
+keeping their racks as spread, under the same throttle as a drain.
+.B \-\-dry\-run
+prints the plan and moves nothing.
 .PP
 A script of any runtime reaches a stream through
 .BR socketley.stream ,

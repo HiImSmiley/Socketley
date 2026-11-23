@@ -4604,6 +4604,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             }
             return answer(out);
         }
+        case verb::share_groups:
+        {
+            if (!r.bytes(name, 255))
+                return answer("error: the command is cut off");
+            return answer(share_listing(name));
+        }
         case verb::groups:
         {
             std::string out;

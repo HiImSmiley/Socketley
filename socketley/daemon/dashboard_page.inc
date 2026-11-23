@@ -520,6 +520,11 @@ function actions(r) {
     r.type === 'stream' && on ? { icon: 'users', label: 'Groups', full: true, fn: () => streamDlg(r, 'groups') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'ACLs', full: true, fn: () => streamText(r, ['acl', 'list'], 'Access rules of ' + r.name, 'No rule: without --acl a signed-in client reads, writes and makes topics, and only admins administer.') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Routes', full: true, fn: () => streamText(r, ['routes'], 'Routes of ' + r.name, 'No --routes rule.') } : null,
+    // P3: where tiered storage, the mirrors and the share groups stand, and the cluster's nodes.
+    r.type === 'stream' && on ? { icon: 'stream', label: 'Tier', full: true, fn: () => streamText(r, ['tier', 'status'], 'Tiered storage of ' + r.name, 'No topic is tiered: --storage names the bucket, remote.storage.enable=true a topic.') } : null,
+    r.type === 'stream' && on ? { icon: 'stream', label: 'Mirrors', full: true, fn: () => streamText(r, ['mirror', 'list'], 'Mirrors of ' + r.name, 'No mirror: --replicate names the sources, mirror add makes one.') } : null,
+    r.type === 'stream' && on ? { icon: 'users', label: 'Share groups', full: true, fn: () => streamText(r, ['share-groups'], 'Share groups of ' + r.name, 'No share group.') } : null,
+    r.type === 'stream' && on ? { icon: 'stream', label: 'Nodes', full: true, fn: () => streamText(r, ['nodes'], 'Nodes of ' + r.name, 'One node: --nodes makes a cluster.') } : null,
     r.type === 'dns' && on && shown && shown.name === n && shown.conf && (shown.conf.recursion || shown.conf.forward)
       ? { icon: 'dns', label: 'Resolver', full: true, fn: () => resolverDlg(r) } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
@@ -1041,7 +1046,7 @@ async function streamDlg(r, what) {
   body.append(T);
 }
 
-// A stream verb's text, read only: its ACL rules or its routes.
+// A stream verb's text, read only: its ACL rules, routes, tier, mirrors, share groups or nodes.
 async function streamText(r, verb, title, empty) {
   const x = await run('stream', r.name, ...verb);
   const pre = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0', text: (x.out || '').trim() || empty });

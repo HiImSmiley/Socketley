@@ -79,6 +79,8 @@ enum class verb : uint8_t
     nodes_drain = 64,         // name, flag undrain, i64 throttle -> "ok ...": at the controller, the node's replicas move off
     nodes_remove = 65,        // name -> "ok": at the controller, a drained node no longer one of the cluster's
     nodes_balance = 66,       // flag dry run, i64 throttle -> the moves planned, a line each: replicas spread by bytes
+    share_groups = 67,        // group ("" all) -> "group <g>\t<members>\t<epoch>" for the groups coordinated here and
+                              // "part <g>\t<topic>/<p>\t<start>\t<in flight>\t<acquired>\t<archived>" for its share-partitions
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."
