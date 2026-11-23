@@ -1,6 +1,7 @@
 #include "smb_server.h"
 
 #include <algorithm>
+#include <ctime>
 #include <cstring>
 
 #include "../../../shared/crypto/mac.h"
@@ -53,6 +54,16 @@ void put64(std::string& out, uint64_t v)
 {
     put32(out, static_cast<uint32_t>(v));
     put32(out, static_cast<uint32_t>(v >> 32));
+}
+
+// A persistent file id no other open of the worker has: random, so the durable table, which every connection of a
+// worker parks its opens in by it, never takes one for another.
+uint64_t persistent_id()
+{
+    uint64_t v = 0;
+    if (!socketley::random_bytes(&v, sizeof v) || v == 0 || v == ~uint64_t{0})
+        v = 0x5c5c5c5c5c5c5c5cull ^ static_cast<uint64_t>(::time(nullptr));
+    return v;
 }
 
 // A symbolic link's target as node::link keeps it, out of a reparse buffer a client set (MS-FSCC 2.1.2): a Windows
@@ -2277,7 +2288,7 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
             }
             (void)made;
             open o;
-            o.id = {m_next_open, m_next_open};
+            o.id = {persistent_id(), m_next_open};
             ++m_next_open;
             o.session = sid;
             o.tree = tid;
@@ -2478,7 +2489,7 @@ void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, u
             return;
         }
         open o;
-        o.id = {m_next_open, m_next_open};
+        o.id = {persistent_id(), m_next_open};
         ++m_next_open;
         o.session = sid;
         o.tree = tid;
@@ -2570,7 +2581,7 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
             return;
         }
         open o;
-        o.id = {m_next_open, m_next_open};
+        o.id = {persistent_id(), m_next_open};
         ++m_next_open;
         o.session = sid;
         o.tree = tid;
@@ -2632,7 +2643,7 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
             return;
         }
         open o;
-        o.id = {m_next_open, m_next_open};
+        o.id = {persistent_id(), m_next_open};
         ++m_next_open;
         o.session = sid;
         o.tree = tid;
@@ -2992,7 +3003,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 now.size = staged;
             open o;
             o.handle = std::move(hd);
-            o.id = {m_next_open, m_next_open};
+            o.id = {persistent_id(), m_next_open};
             ++m_next_open;
             o.session = sid;
             o.tree = tid;
@@ -3045,14 +3056,6 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         durable_ctx.assign(8, '\0');
                         break;
                     }
-            }
-            if (o.durable)
-            {
-                const std::string rnd = random_bytes(8);
-                uint64_t v = 0;
-                for (const char ch : rnd)
-                    v = v << 8 | static_cast<uint8_t>(ch);
-                o.id.persistent = v ? v : 1;
             }
             create_resp a;
             a.action = action;
@@ -3229,7 +3232,7 @@ void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     }
     const session& s = m_sessions.at(sid);
     open o;
-    o.id = {m_next_open, m_next_open};
+    o.id = {persistent_id(), m_next_open};
     ++m_next_open;
     o.session = sid;
     o.tree = tid;
@@ -5420,6 +5423,37 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
     if (q.ctl_code == fsctl_duplicate_extents || q.ctl_code == fsctl_duplicate_extents_ex)
     {
         do_duplicate_extents(o, q, std::move(r));
+        return;
+    }
+    // Resilient (MS-SMB2 3.3.5.15.9): the open is kept through a lost connection for the time asked (at most five
+    // minutes), as a durable one is, whatever it caches; a reconnect takes it back by its file id (DHnC).
+    if (q.ctl_code == fsctl_lmr_request_resiliency)
+    {
+        if (!o || o->pipe || o->directory)
+        {
+            r(o ? status::invalid_parameter : status::file_closed, {});
+            return;
+        }
+        if (q.input.size() < 8)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        if (!m_cfg.durable)
+        {
+            r(status::not_supported, {});
+            return;
+        }
+        const uint32_t ms = le32(q.input, 0);
+        if (ms > 300000)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        o->durable = true;
+        o->durable_ms = ms ? ms : 60000;
+        o->create_guid.clear();
+        r(status::success, build_ioctl(q.ctl_code, q.id, {}));
         return;
     }
     if (do_file_control(o, q, r))

@@ -371,7 +371,7 @@ inline constexpr uint32_t fsctl_validate_negotiate_info = 0x00140204, fsctl_pipe
                           fsctl_file_level_trim = 0x00098208, fsctl_offload_read = 0x00094264,
                           fsctl_offload_write = 0x00098268, fsctl_duplicate_extents = 0x00098344,
                           fsctl_duplicate_extents_ex = 0x000983E8, fsctl_set_reparse_point = 0x000900A4,
-                          fsctl_delete_reparse_point = 0x000900AC;
+                          fsctl_delete_reparse_point = 0x000900AC, fsctl_lmr_request_resiliency = 0x001401D4;
 inline constexpr uint32_t reparse_tag_symlink = 0xA000000C, reparse_tag_nfs = 0x80000014,
                           reparse_tag_lx_symlink = 0xA000001D, attr_reparse_point = 0x400;
 struct ioctl_req
