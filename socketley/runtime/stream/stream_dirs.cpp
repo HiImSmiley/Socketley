@@ -331,6 +331,9 @@ void stream_run::scrub_tick(int64_t now_ms)
 
 bool stream_run::describe_quorum(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
+    // The controller is shard 0's: a sibling passes the request there (and from there, in a cluster, to its leader).
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
     k::DescribeQuorumRequest q;
     if (!q.decode(r, v))
         return bad_request(c);

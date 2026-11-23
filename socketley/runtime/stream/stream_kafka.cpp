@@ -235,9 +235,11 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     m_frame = frame;
     m_actor = c->principal;
     // In a cluster, what changes topics is answered at the controller's node: from shard 0 of any other, the request
-    // goes there whole and its answer comes back as this broker's.
+    // goes there whole and its answer comes back as this broker's. DescribeQuorum too: only the controller's leader
+    // knows every voter's log end, as only Kafka's active controller answers it.
     if (m_cluster && m_shard == 0 && !c->from_node && !m_cluster->is_leader() &&
-        (api == 19 || api == 20 || api == 33 || api == 37 || api == 43 || api == 44 || api == 45 || api == 46))
+        (api == 19 || api == 20 || api == 33 || api == 37 || api == 43 || api == 44 || api == 45 || api == 46 ||
+         api == 55))
     {
         std::weak_ptr<kconn> weak = c;
         m_cluster->ask_controller(*c, std::string(frame), [this, alive = m_alive, weak](bool ok, std::string_view reply) {
