@@ -312,6 +312,13 @@ public:
     // Drain whatever the child has sent and apply it to the placeholder, from
     // the health timer and before any command that reads figures.
     void poll();
+    // poll() and the map socket's asks: what a wait for another worker drains of this one, since a child whose
+    // first runtime-map read is answered only from here blocks on it (5 s a try) while the daemon waits elsewhere.
+    void drain()
+    {
+        poll();
+        poll_map();
+    }
     // Up to `slice` ms on the control and map sockets, the control backlog written as the child takes it.
     void wait_on_sockets(int slice);
 

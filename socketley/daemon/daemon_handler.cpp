@@ -761,7 +761,7 @@ bool daemon_handler::setup()
                 for (auto& t : sups)
                     alive = alive || t.get() == s;
             if (alive)
-                s->poll();
+                s->drain();
         }
         m_draining_others = false;
     });
