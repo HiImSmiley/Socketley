@@ -263,7 +263,8 @@ bool load(std::string_view b, partition_state& s)
         const auto l = static_cast<int64_t>(get(b, at, 8, ok));
         const auto st = static_cast<uint8_t>(get(b, at, 1, ok));
         const auto d = static_cast<int16_t>(get(b, at, 2, ok));
-        if (!ok || l < f || l - f > 100000 || (st != 0 && st != 2 && st != 4))
+        // Offsets are never negative, so the run's length cannot overflow.
+        if (!ok || f < 0 || l < f || l - f > 100000 || (st != 0 && st != 2 && st != 4))
             return false;
         for (int64_t o = f; o <= l; ++o)
         {
