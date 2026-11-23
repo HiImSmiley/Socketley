@@ -40,6 +40,11 @@ constexpr uint32_t access_maximum = 0x02000000;
 constexpr uint32_t access_list_directory = 0x00000001, access_generic_read = 0x80000000, access_generic_all = 0x10000000;
 // DELETE, which a rename needs of the open it is made through (MS-FSA 2.1.5.15.12).
 constexpr uint32_t access_delete = 0x00010000;
+// What READ needs of the open's access (MS-SMB2 3.3.5.12): FILE_READ_DATA or FILE_EXECUTE, or a right that holds one.
+constexpr uint32_t access_reads_data = 0x00000001 | 0x00000020 | 0x80000000 | 0x20000000 | 0x10000000 | 0x02000000;
+// What WRITE needs (3.3.5.13): FILE_WRITE_DATA or FILE_APPEND_DATA, or a right that holds one; writing attributes,
+// EAs or a DACL, or DELETE, does not let it write the bytes.
+constexpr uint32_t access_writes_data = 0x00000002 | 0x00000004 | 0x40000000 | 0x10000000 | 0x02000000;
 // A listing is read from the store a page at a time.
 constexpr size_t list_page = 1000;
 constexpr uint16_t credits_max = 256;
@@ -4839,6 +4844,11 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
         r(status::invalid_device_request, {});
         return;
     }
+    if (!(o->access & access_reads_data))
+    {
+        r(status::access_denied, {});
+        return;
+    }
     if (q.length > max_io)
     {
         r(status::invalid_parameter, {});
@@ -4965,7 +4975,7 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         r(status::success, build_write(static_cast<uint32_t>(q.data.size())));
         return;
     }
-    if (o->directory || !o->writable)
+    if (o->directory || !o->writable || !(o->access & access_writes_data))
     {
         r(status::access_denied, {});
         return;

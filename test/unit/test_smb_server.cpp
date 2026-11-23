@@ -2008,3 +2008,35 @@ TEST_CASE("a read-only file is not deleted: opened to be (delete on close) or ma
     REQUIRE(c.close(g) == status::success);
     CHECK(c.store.objects.count("kept.txt") == 0);
 }
+
+TEST_CASE("READ needs FILE_READ_DATA or FILE_EXECUTE of the open, WRITE FILE_WRITE_DATA or FILE_APPEND_DATA")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const auto opened = [&c](uint32_t access)
+    {
+        file_id id;
+        REQUIRE(c.create("readme.txt", disp_open, 0, id, access) == status::success);
+        return id;
+    };
+    std::string got;
+    // FILE_READ_ATTRIBUTES alone (smbtorture smb2.read.access): no bytes.
+    file_id a = opened(0x00000080);
+    CHECK(c.read(a, 0, 5, got) == status::access_denied);
+    REQUIRE(c.close(a) == status::success);
+    // FILE_EXECUTE reads, as FILE_READ_DATA does.
+    file_id x = opened(0x00000080 | 0x00000020);
+    CHECK(c.read(x, 0, 2, got) == status::success);
+    REQUIRE(c.close(x) == status::success);
+    // FILE_WRITE_ATTRIBUTES (and READ_DATA) writes no bytes, nor does DELETE.
+    file_id w = opened(0x00000100 | 0x00000001 | 0x00010000);
+    CHECK(c.write(w, 0, "changed") == status::access_denied);
+    REQUIRE(c.close(w) == status::success);
+    CHECK(c.store.objects["readme.txt"].rfind("changed", 0) != 0);
+    // FILE_APPEND_DATA writes.
+    file_id p = opened(0x00000004 | 0x00000080);
+    CHECK(c.write(p, 0, "ok") == status::success);
+    REQUIRE(c.close(p) == status::success);
+}

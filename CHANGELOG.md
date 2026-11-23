@@ -691,6 +691,12 @@ Three more come with the fleet:
 - **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
   DoT connection is: a connection to the resolver's DoH port that asked nothing,
   or never finished its TLS handshake, was held for ever.
+- SMB: a handle can no longer read or write bytes it was not opened for. READ
+  needs FILE_READ_DATA or FILE_EXECUTE, and WRITE FILE_WRITE_DATA or
+  FILE_APPEND_DATA (MS-SMB2 3.3.5.12 and 3.3.5.13). Before, any open could
+  read, and an open granted only FILE_WRITE_ATTRIBUTES, an EA or DELETE could
+  write the file's data. Found by smbtorture smb2.read.access.
+
 - **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
   requests and byte-range locks had no limit. Now a session holds 16,384 opens and
   1,024 trees, a connection 64 sessions and 1,024 waiting requests, a LOCK 64 ranges
