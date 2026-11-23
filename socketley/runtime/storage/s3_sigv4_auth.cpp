@@ -24,6 +24,7 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/crypto/mac.h"
+#include "../../shared/crypto/ssh_cert.h"
 
 namespace socketley::storage
 {
@@ -501,9 +502,33 @@ bool parse_credentials(std::string_view text, credential_set& out, std::string& 
                 }
                 user->max_bytes = bytes;
             }
+            else if (name == "ssh_key")
+            {
+                // An authorized_keys line: the key's type, its base64 and a comment.
+                socketley::ssh::public_key pk;
+                std::string why;
+                if (!socketley::ssh::parse_public_key(value, pk, why))
+                {
+                    err = where + ": the ssh_key of user " + user->id + ": " + why;
+                    return false;
+                }
+                user->ssh_keys.push_back(std::move(pk.blob));
+            }
+            else if (name == "uid" || name == "gid")
+            {
+                uint32_t id = 0;
+                const auto r = std::from_chars(value.data(), value.data() + value.size(), id);
+                if (value.empty() || r.ec != std::errc() || r.ptr != value.data() + value.size() || id > 0x7FFFFFFFu)
+                {
+                    err = where + ": " + std::string(name) + " is a number from 0 to 2147483647";
+                    return false;
+                }
+                (name == "uid" ? user->uid : user->gid) = id;
+            }
             else
             {
-                err = where + ": " + std::string(name) + " is not a setting of a user (name, email, admin, policy, max_bytes)";
+                err = where + ": " + std::string(name) +
+                      " is not a setting of a user (name, email, admin, policy, max_bytes, ssh_key, uid, gid)";
                 return false;
             }
             continue;

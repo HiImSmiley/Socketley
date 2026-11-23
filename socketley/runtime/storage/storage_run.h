@@ -329,6 +329,8 @@ class storage_run;
 class storage_backing;
 namespace smb { class listener; struct smb_counters; }
 namespace nfs { class listener; }
+class storage_ssh_users;
+struct sftp_side;
 struct iam_state;
 
 struct response;
@@ -689,6 +691,14 @@ public:
     bool fs_start(std::string& err);
     // --nfs's port and its filehandle key, on shard 0.
     bool nfs_start(std::string& err);
+    // --sftp's port on every shard, its host keys, and its turn, sweep and stop.
+    bool sftp_start(std::string& err);
+    void sftp_sweep(int64_t now, int64_t idle);
+    // The host certificate asked of the idp, and asked again before it runs out.
+    void sftp_host_cert();
+    void sftp_turn();
+    void sftp_stop();
+    size_t sftp_connections() const;
     bool listen_on(int fd);
     // A descriptor accepted somewhere else (the companion node), which becomes a
     // connection exactly as one of this run's own accepts does.
@@ -1672,6 +1682,8 @@ private:
     std::shared_ptr<smb::smb_counters> m_smb_counters;
     // NFS's port, on shard 0 (nfs/nfs_listener.h).
     std::shared_ptr<nfs::listener>   m_nfs;
+    // SFTP's port with its host keys and SSH users (storage_sftp.cpp).
+    std::shared_ptr<sftp_side>       m_sftp;
     // The drive told on the local link (mDNS/DNS-SD), on shard 0.
     std::unique_ptr<socketley::mdns::responder> m_mdns;
     // The drive shown in Windows' "Network" (WS-Discovery), on shard 0.
@@ -2006,6 +2018,7 @@ private:
 
     friend class ::storage_instance;
     friend class storage_backing;
+    friend class storage_ssh_users;
     friend class storage_staging;
     friend class storage_handle;
 };

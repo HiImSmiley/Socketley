@@ -1,8 +1,9 @@
 #pragma once
 // SSH's transport layer (RFC 4253) as a server speaks it, apart from any socket: bytes in, bytes out, and the upper
 // layers' messages between. The version exchange; the key exchange in mlkem768x25519-sha256 (ML-KEM-768 with X25519,
-// draft-ietf-sshm-mlkem-hybrid-kex) or curve25519-sha256 (RFC 8731), signed by an Ed25519 or RSA host key
-// (rsa-sha2-512/256, RFC 8332); the ciphers of ssh_cipher.h; strict key exchange (kex-strict-s-v00@openssh.com,
+// draft-ietf-sshm-mlkem-hybrid-kex), curve25519-sha256 (RFC 8731) or ecdh-sha2-nistp256/384 (RFC 5656), signed by an
+// Ed25519, ECDSA P-256 or RSA host key (rsa-sha2-512/256, RFC 8332), or a certificate of one; the ciphers of
+// ssh_cipher.h; strict key exchange (kex-strict-s-v00@openssh.com,
 // against the Terrapin prefix truncation: sequence numbers reset at each NEWKEYS, nothing but the exchange before the
 // first); EXT_INFO with server-sig-algs for a client that asks (RFC 8308); and a new exchange after a GiB either way
 // or an hour, or whenever the client starts one. The ssh-userauth service is accepted here; every message of 50 and
@@ -22,8 +23,9 @@ typedef struct evp_pkey_st EVP_PKEY;
 namespace socketley::ssh
 {
 
-// A host key as one signature algorithm offers it: "ssh-ed25519", or "rsa-sha2-512" / "rsa-sha2-256" over the same
-// RSA key; the key is the caller's and outlives the transport.
+// A host key as one signature algorithm offers it: "ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512" /
+// "rsa-sha2-256" over the same RSA key, or a certificate's algorithm ("ssh-ed25519-cert-v01@openssh.com") with the
+// certificate as its blob; the key is the caller's and outlives the transport.
 struct host_key
 {
     std::string algo;
@@ -41,7 +43,9 @@ struct transport_config
     // The identification line, without its CR LF.
     std::string ident{"SSH-2.0-socketley"};
     // The user key algorithms the authentication takes, told by server-sig-algs.
-    std::string server_sig_algs{"ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"};
+    std::string server_sig_algs{"ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256,"
+                                "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,"
+                                "rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com"};
     uint64_t rekey_bytes{1ull << 30};
     int64_t  rekey_ms{3600 * 1000};
 };
@@ -73,6 +77,8 @@ public:
     // The first exchange is done: the session's id is known and packets are sealed.
     bool established() const { return !m_session_id.empty() && m_newkeys_in; }
     const std::string& session_id() const { return m_session_id; }
+    // The host key blob the exchange was signed with, which publickey-hostbound binds a signature to.
+    const std::string& host_key_blob() const { return m_host_blob; }
     const std::string& client_ident() const { return m_client_ident; }
 
 private:
@@ -118,7 +124,10 @@ private:
     bool m_skip_guess{false};
     bool m_newkeys_in{false};
     bool m_first_done{false};
-    std::string m_k, m_h, m_session_id;
+    std::string m_k, m_h, m_session_id, m_host_blob;
+    // SHA-384 for ecdh-sha2-nistp384, SHA-256 for the rest.
+    bool m_sha384{false};
+    std::string digest(std::string_view data) const;
     std::deque<std::string> m_held;
     std::deque<std::pair<std::string, uint32_t>> m_upper;
     uint64_t m_bytes{0};

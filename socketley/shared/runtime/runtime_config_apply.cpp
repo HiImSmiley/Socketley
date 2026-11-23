@@ -745,6 +745,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_smb(cfg.storage_smb);
     if (asked("nfs", !cfg.storage_nfs.empty()))
         stg.set_nfs(cfg.storage_nfs);
+    if (asked("sftp", !cfg.storage_sftp.empty()))
+        stg.set_sftp(cfg.storage_sftp);
     if (asked("federation", !cfg.storage_federation.empty()))
         stg.set_federation_file(cfg.storage_federation);
     if (asked("tls_offloaded", !cfg.storage_tls_offloaded.empty()))

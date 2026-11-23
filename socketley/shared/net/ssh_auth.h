@@ -60,7 +60,7 @@ public:
     const std::string& method() const { return m_method; }
 
 private:
-    bool publickey(std::string_view user, std::string_view rest, int64_t now_sec);
+    bool publickey(std::string_view user, std::string_view rest, int64_t now_sec, bool hostbound);
     bool key_allowed(std::string_view user, std::string_view algo, std::string_view blob, int64_t now_sec,
                      std::string& sign_blob, bool& certified);
     void failure(bool partial = false);

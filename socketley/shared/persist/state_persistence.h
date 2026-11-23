@@ -202,6 +202,7 @@ struct runtime_config
     std::string storage_tiers;
     std::string storage_smb;
     std::string storage_nfs;
+    std::string storage_sftp;
     std::string storage_federation;
     std::string storage_tls_offloaded;
     std::string storage_nodes;

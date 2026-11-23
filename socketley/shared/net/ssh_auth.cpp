@@ -151,7 +151,9 @@ bool userauth::take(std::string_view payload, int64_t now_sec)
     }
     m_kbd_user.clear();
     if (method == "publickey")
-        return publickey(user, r.rest(), now_sec);
+        return publickey(user, r.rest(), now_sec, false);
+    if (method == "publickey-hostbound-v00@openssh.com")
+        return publickey(user, r.rest(), now_sec, true);
     if (method == "password" && m_b.passwords())
     {
         const bool change = r.boolean();
@@ -196,13 +198,20 @@ bool userauth::take(std::string_view payload, int64_t now_sec)
     return true;
 }
 
-bool userauth::publickey(std::string_view user, std::string_view rest, int64_t now_sec)
+bool userauth::publickey(std::string_view user, std::string_view rest, int64_t now_sec, bool hostbound)
 {
     wire_reader r(rest);
     const bool signed_ = r.boolean();
     const std::string_view algo = r.string(128);
     const std::string_view blob = r.string(16384);
+    // publickey-hostbound names the host key the exchange was signed with, which must be this server's.
+    const std::string_view host = hostbound ? r.string(16384) : std::string_view{};
     const std::string_view sig = signed_ ? r.string(4096) : std::string_view{};
+    if (hostbound && r.ok() && host != m_t.host_key_blob())
+    {
+        failure();
+        return signed_ ? failed_once() : true;
+    }
     if (!r.done())
     {
         m_t.disconnect(disconnect_protocol_error, "malformed publickey request");
@@ -230,10 +239,12 @@ bool userauth::publickey(std::string_view user, std::string_view rest, int64_t n
     d.byte(msg_userauth_request);
     d.string(user);
     d.string("ssh-connection");
-    d.string("publickey");
+    d.string(hostbound ? "publickey-hostbound-v00@openssh.com" : "publickey");
     d.boolean(true);
     d.string(algo);
     d.string(blob);
+    if (hostbound)
+        d.string(host);
     const std::string base = signature_algo(algo, key_type(blob));
     if (base.empty() || !verify_signature(sign_blob, base, sig, d.out()))
     {

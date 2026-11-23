@@ -41,6 +41,11 @@ struct user_identity
     std::shared_ptr<const bucket_policy> iam_policy;
     // The IAM groups it is a member of, by name, which a drive's share may give rights to (group:<name>).
     std::vector<std::string> groups;
+    // The SSH keys it signs in to SFTP and SCP with (`ssh_key = ...` lines, each a key's wire blob), and the uid and gid
+    // its files are shown to belong to there (`uid`, `gid`).
+    std::vector<std::string> ssh_keys;
+    uint32_t    uid{1000};
+    uint32_t    gid{1000};
 
     // Nothing but a bucket policy's Deny can refuse this user anything.
     bool unrestricted() const { return admin && !has_policy && !session_policy && !iam_policy; }

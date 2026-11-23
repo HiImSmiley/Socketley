@@ -1253,6 +1253,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.storage_tiers = std::string(stg->get_tiers_file());
             cfg.storage_smb = std::string(stg->get_smb());
             cfg.storage_nfs = std::string(stg->get_nfs());
+            cfg.storage_sftp = std::string(stg->get_sftp());
             cfg.storage_federation = std::string(stg->get_federation_file());
             cfg.storage_tls_offloaded = std::string(stg->get_tls_offloaded());
             cfg.storage_nodes = std::string(stg->get_nodes_file());
@@ -1597,6 +1598,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("smb", cfg.storage_smb);
             if (!cfg.storage_nfs.empty())
                 append_str_field("nfs", cfg.storage_nfs);
+            if (!cfg.storage_sftp.empty())
+                append_str_field("sftp", cfg.storage_sftp);
             if (!cfg.storage_federation.empty())
                 append_str_field("federation", cfg.storage_federation);
             if (!cfg.storage_tls_offloaded.empty())
@@ -2308,6 +2311,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.storage_tiers = json_get_string(d, "tiers");
             cfg.storage_smb = json_get_string(d, "smb");
             cfg.storage_nfs = json_get_string(d, "nfs");
+            cfg.storage_sftp = json_get_string(d, "sftp");
             cfg.storage_federation = json_get_string(d, "federation");
             cfg.storage_tls_offloaded = json_get_string(d, "tls_offloaded");
             cfg.storage_nodes = json_get_string(d, "nodes");

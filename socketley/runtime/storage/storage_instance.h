@@ -134,6 +134,11 @@ public:
     std::string_view get_nfs() const { return m_nfs; }
     uint16_t nfs_port() const;
     std::string nfs_host() const;
+    // What --sftp says: a port or address:port as --nfs's; empty for none.
+    void set_sftp(std::string_view v) { m_sftp = std::string(v); }
+    std::string_view get_sftp() const { return m_sftp; }
+    uint16_t sftp_port() const;
+    std::string sftp_host() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }
@@ -202,6 +207,7 @@ private:
     std::string m_idp;
     std::string m_smb;
     std::string m_nfs;
+    std::string m_sftp;
     bool        m_acls{false};
     bool        m_search_index{false};
     std::string m_search_runtime;

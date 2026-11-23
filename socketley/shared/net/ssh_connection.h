@@ -1,0 +1,95 @@
+#pragma once
+// SSH's connection protocol (RFC 4254) as a file server speaks it: session channels and nothing else, each running
+// what its request starts -- `subsystem sftp`, or an `exec` the caller takes (legacy SCP) -- with both windows kept.
+// No shell, terminal, X11, agent or port forwarding: a `shell` request is answered with a line on stderr saying this
+// server offers file transfer only, and the rest are refused.
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "ssh_transport.h"
+
+namespace socketley::ssh
+{
+
+class connection_layer;
+
+// What a channel's program writes to: its client's stdout and stderr, and its end with an exit status.
+class channel_out
+{
+public:
+    channel_out(connection_layer& c, uint32_t id) : m_c(c), m_id(id) {}
+    void send(std::string_view data);
+    void send_stderr(std::string_view data);
+    // The exit status, EOF and CLOSE, once what was sent before has gone.
+    void exit(uint32_t status);
+    // Bytes sent and not yet in the client's window.
+    size_t pending() const;
+
+private:
+    connection_layer& m_c;
+    uint32_t m_id;
+};
+
+// The program a channel runs: the bytes its client sends, and its client's EOF.
+class channel_app
+{
+public:
+    virtual ~channel_app() = default;
+    virtual void data(std::string_view bytes) = 0;
+    virtual void eof() {}
+    // While true the channel's window is not given back, so the client waits.
+    virtual bool busy() const { return false; }
+    // The client's window took what was waiting, down below a MiB: a program that sends a lot sends more now.
+    virtual void drained() {}
+};
+
+class connection_layer
+{
+public:
+    // A program for `kind` ("subsystem" or "exec") and its name or command line; null refuses the request.
+    using app_maker = std::function<std::unique_ptr<channel_app>(std::string_view kind, std::string_view arg,
+                                                                  channel_out& out)>;
+    connection_layer(transport& t, app_maker make);
+    ~connection_layer();
+
+    // A message of 80 and up; false when the connection is to end.
+    bool take(std::string_view payload);
+    // Windows given back where a program has caught up; called when a busy program has done some work.
+    void pump();
+    size_t channels() const { return m_channels.size(); }
+
+private:
+    friend class channel_out;
+    struct channel
+    {
+        uint32_t remote{0};
+        uint32_t remote_window{0};
+        uint32_t remote_max{0};
+        uint32_t local_window{0};
+        // Data taken since the window was last given back.
+        uint32_t consumed{0};
+        std::unique_ptr<channel_out> out;
+        std::unique_ptr<channel_app> app;
+        // Bytes (stdout, or stderr with the flag) waiting for the client's window.
+        std::string waiting;
+        std::string waiting_err;
+        bool exit_pending{false};
+        uint32_t exit_status{0};
+        bool closed_sent{false};
+        bool eof_sent{false};
+    };
+    void flush(uint32_t id, channel& ch);
+    void close(uint32_t id, channel& ch);
+    bool request(uint32_t id, channel& ch, std::string_view rest);
+
+    transport& m_t;
+    app_maker m_make;
+    std::map<uint32_t, channel> m_channels;
+    uint32_t m_next{0};
+};
+
+}   // namespace socketley::ssh

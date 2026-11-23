@@ -262,10 +262,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     cur->protocols |= share_webdav;
                 else if (p == "nfs")
                     cur->protocols |= share_nfs;
-                else if (p == "sftp" || p == "ftp")
-                    return fail(p + " is not served by this socketley yet; protocols names smb, nfs and webdav");
+                else if (p == "sftp")
+                    cur->protocols |= share_sftp;
+                else if (p == "ftp")
+                    return fail(p + " is not served by this socketley yet; protocols names smb, nfs, sftp and webdav");
                 else
-                    return fail("protocols is a list of smb, nfs and webdav, not " + (p.empty() ? std::string("an empty name") : p));
+                    return fail("protocols is a list of smb, nfs, sftp and webdav, not " + (p.empty() ? std::string("an empty name") : p));
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;

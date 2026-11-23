@@ -1,0 +1,78 @@
+#pragma once
+// SFTP's port in the storage worker (share_P76 6.7): the connections conn_server accepts, each an SSH session --
+// transport, user authentication, session channels -- whose `subsystem sftp` runs sftp::session and whose
+// `exec scp -t/-f` runs legacy SCP, both on the file layer as the signed-in user.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "../../../shared/http/conn_server.h"
+#include "../../../shared/net/ssh_auth.h"
+#include "../../../shared/net/ssh_connection.h"
+#include "../../../shared/net/ssh_transport.h"
+#include "../../../shared/storage/fs_backing.h"
+
+namespace socketley::storage::sftp
+{
+
+// Who a signed-in SSH user is on the file layer, beside how it signs in.
+class users : public ssh::auth_backing
+{
+public:
+    virtual fs::who who_of(std::string_view user, std::string_view address) = 0;
+    // The uid and gid its files are shown with.
+    virtual void ids_of(std::string_view user, uint32_t& uid, uint32_t& gid) = 0;
+};
+
+class listener : public http::conn_hooks, public io_handler
+{
+public:
+    // `keys` (the host keys, which outlive the listener) and `users` the runtime's.
+    listener(event_loop& loop, runtime_instance& rt, fs::backing& store, users& u, ssh::transport_config cfg,
+             size_t max_conns);
+    ~listener() override;
+
+    bool listen(const std::string& host, uint16_t port, std::string& why);
+    void stop();
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
+    void on_loop_turn() { m_server.on_loop_turn(); }
+    // Silent connections closed (an SSH client sends keepalives when asked to), and keys renewed that are due.
+    void sweep(int64_t now, int64_t idle_secs);
+    size_t connections() const { return m_server.size(); }
+    // A host key offered first from now on (a certificate the idp signed): new connections take it.
+    void prefer_host_key(ssh::host_key k)
+    {
+        std::erase_if(m_cfg.host_keys, [&k](const ssh::host_key& h) { return h.algo == k.algo; });
+        m_cfg.host_keys.insert(m_cfg.host_keys.begin(), std::move(k));
+    }
+    bool drained() const { return m_server.empty(); }
+
+    std::shared_ptr<http::server_conn> make_conn() override;
+    void serve(const std::shared_ptr<http::server_conn>& c) override;
+    void accepted(const std::shared_ptr<http::server_conn>& c) override;
+    void closing(const std::shared_ptr<http::server_conn>& c) override;
+    bool exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
+
+private:
+    struct session;
+    struct conn : http::server_conn
+    {
+        std::unique_ptr<session> ssh;
+        bool serving{false};
+    };
+    // What the session made sent, and its window given back; the messages it holds taken up.
+    void pump(const std::shared_ptr<http::server_conn>& c);
+    void run(const std::shared_ptr<http::server_conn>& c);
+
+    event_loop&       m_loop;
+    runtime_instance& m_rt;
+    fs::backing&      m_store;
+    users&            m_users;
+    ssh::transport_config m_cfg;
+    std::function<void()> m_on_accept;
+    http::conn_server m_server;
+};
+
+}   // namespace socketley::storage::sftp

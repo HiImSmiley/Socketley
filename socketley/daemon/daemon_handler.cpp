@@ -7408,13 +7408,14 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     break;
                 }
                 case runtime_storage:
-                    // --smb and --nfs are read when the runtime starts, as a stream's settings are (audit S1).
-                    if (pa.hashes[i] == fnv1a("--smb") || pa.hashes[i] == fnv1a("--nfs"))
+                    // --smb, --nfs and --sftp are read when the runtime starts, as a stream's settings are (audit S1).
+                    if (pa.hashes[i] == fnv1a("--smb") || pa.hashes[i] == fnv1a("--nfs") || pa.hashes[i] == fnv1a("--sftp"))
                     {
                         if (is_running)
                         {
                             restore_edit();
-                            const char* flag = pa.hashes[i] == fnv1a("--smb") ? "--smb" : "--nfs";
+                            const char* flag = pa.hashes[i] == fnv1a("--smb") ? "--smb"
+                                               : pa.hashes[i] == fnv1a("--nfs") ? "--nfs" : "--sftp";
                             std::cout << flag << " changes a storage runtime when it starts: socketley edit " << name
                                       << " " << flag << " ... --restart\n";
                             return 1;
@@ -8378,6 +8379,11 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
             if (cfg.has("nfs") && cfg.storage_nfs != std::string(stg->get_nfs()))
             {
                 conn->write_buf = "cannot change the NFS port while running; stop, import, and start\n";
+                return 1;
+            }
+            if (cfg.has("sftp") && cfg.storage_sftp != std::string(stg->get_sftp()))
+            {
+                conn->write_buf = "cannot change the SFTP port while running; stop, import, and start\n";
                 return 1;
             }
             if (cfg.has("nodes") && cfg.storage_nodes != std::string(stg->get_nodes_file()))

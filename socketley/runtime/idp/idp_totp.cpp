@@ -1,5 +1,7 @@
 #include "idp_totp.h"
 
+#include "../../shared/crypto/mac.h"
+
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 
@@ -114,7 +116,8 @@ uint64_t totp_step(std::string_view secret, std::string_view code, int64_t now_s
         return 0;
     const uint64_t now = static_cast<uint64_t>(now_s) / 30;
     for (const uint64_t step : {now, now - 1, now + 1})
-        if (step > last_used && totp_code(secret, step) == digits)
+        // Compared in constant time, so how long a wrong code takes says nothing of how near it came.
+        if (step > last_used && socketley::crypto::secure_equal(totp_code(secret, step), digits))
             return step;
     return 0;
 }

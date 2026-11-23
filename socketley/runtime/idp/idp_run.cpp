@@ -4288,6 +4288,80 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
                                                        : std::string("none"));
         return;
     }
+    // ssh <user> <password hex> [<code>]: a storage's SFTP sign-in. Without a code the password is one of the user's
+    // drive passwords (checked against their NT hashes, which stay here); with one it is the account's own password and
+    // the code its authenticator app shows, the same two steps a web sign-in takes. Counted as ntlm's are. ok <account
+    // id> TAB <ms> TAB <device id, empty for the account's password> TAB TAB <username>.
+    if (action == "ssh")
+    {
+        const account* who = named(user);
+        if (who && (who->disabled() || who->field("reset") == "1"))
+            who = nullptr;
+        std::string password;
+        if (args.size() < 3 || args.size() > 4 || !hex_decode(args[2], password))
+        {
+            answer_command(ticket, "error: idp-user ssh <user> <password hex> [<code>]");
+            return;
+        }
+        std::string acct = "drive:" + (who ? std::string(who->username()) : user);
+        socketley::ascii::lower_in_place(acct);
+        if (const int64_t now = wall::now_sec(); m_limits.wait(acct, now, account_free) > 0)
+        {
+            ++m_c.barred;
+            answer_command(ticket, "error: wait");
+            return;
+        }
+        const auto refused = [this, ticket, acct]()
+        {
+            count_failed({acct}, wall::now_sec(), [this, ticket] { answer_command(ticket, "error: no"); });
+        };
+        if (args.size() == 3)
+        {
+            const std::string nt = hex_encode(ntlm::nt_hash(password));
+            std::string device;
+            if (who)
+                for (const drive_key& k : drive_keys_of(*who))
+                    if (socketley::crypto::secure_equal(k.nt_hash, nt))
+                        device = k.id;
+            if (device.empty())
+            {
+                refused();
+                return;
+            }
+            answer_command(ticket, "ok " + who->id + "\t" + std::to_string(wall::now_ms()) + "\t" + device + "\t\t" +
+                                       std::string(who->username()));
+            return;
+        }
+        // The account's password and its code: an account without a second step signs in here with a drive password.
+        if (!who || who->field("totp").empty())
+        {
+            check_password(nullptr, password, [refused](bool) { refused(); });
+            return;
+        }
+        const std::string id = who->id;
+        const std::string code = args[3];
+        check_password(who, password, [this, ticket, id, code, refused](bool ok)
+        {
+            const account* again = ok ? m_accounts.by_id(id) : nullptr;
+            if (!again)
+            {
+                refused();
+                return;
+            }
+            check_code(*again, code, [this, ticket, id, refused](bool code_ok)
+            {
+                const account* a = code_ok ? m_accounts.by_id(id) : nullptr;
+                if (!a)
+                {
+                    refused();
+                    return;
+                }
+                answer_command(ticket, "ok " + a->id + "\t" + std::to_string(wall::now_ms()) + "\t\t\t" +
+                                           std::string(a->username()));
+            });
+        });
+        return;
+    }
     // ntlm <user> <domain> <server challenge> <NTLMv2 response> <encrypted session key> <flags>, the last four in hex
     // and decimal: a storage's network drive checking an SMB sign-in against the user's drive passwords, whose NT
     // hashes stay here. Counted as a mail app's are, under drive:<user>. ok <account id> TAB <ms> TAB <device id> TAB

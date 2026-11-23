@@ -60,7 +60,7 @@ struct share_rule
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.
 std::string tls_user_of(const share_rule& r, std::string_view cn);
 
-inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4;
+inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4, share_sftp = 8;
 
 // Whether `sa` is this machine's or a private network's (loopback, RFC 1918, CGNAT, link-local, ULA): where a guest
 // share without `from` is offered.

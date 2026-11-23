@@ -2905,7 +2905,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
         // who may list the bucket. Over NFS a client with a verified certificate is the user its name maps to
         // (tls_user); one without, only from `from` and as the `squash` user.
-        if (!(r.protocols & (nfs ? share_nfs : share_smb)) ||
+        const uint8_t bit = nfs ? share_nfs : w.protocol == "sftp" ? share_sftp : share_smb;
+        if (!(r.protocols & bit) ||
             (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
         std::string nfs_user;
@@ -4866,10 +4867,12 @@ bool storage_run::nfs_start(std::string& err)
 bool storage_run::fs_start(std::string& err)
 {
     const uint16_t port = m_owner.smb_port();
-    if (!port && !m_owner.smb_quic() && !m_owner.nfs_port())
+    if (!port && !m_owner.smb_quic() && !m_owner.nfs_port() && !m_owner.sftp_port())
         return true;
     m_fs_backing = std::make_shared<storage_backing>(*this);
     if (m_owner.nfs_port() && !nfs_start(err))
+        return false;
+    if (!sftp_start(err))
         return false;
     if (!port && !m_owner.smb_quic())
         return true;
@@ -5172,7 +5175,7 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 if (r.protocols != 0xFF)
                 {
                     std::string ps;
-                    for (const auto& [bit, name] : {std::pair{share_smb, "smb"}, {share_nfs, "nfs"}, {share_webdav, "webdav"}})
+                    for (const auto& [bit, name] : {std::pair{share_smb, "smb"}, {share_nfs, "nfs"}, {share_sftp, "sftp"}, {share_webdav, "webdav"}})
                         if (r.protocols & bit)
                             ps += (ps.empty() ? "" : ",") + std::string(name);
                     add("protocols=" + ps);
