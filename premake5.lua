@@ -3504,6 +3504,36 @@ project "fuzz_sftp"
 
     fuzz_target_settings()
 
+project "fuzz_rsync"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz", "test/unit" }
+
+    files {
+        "test/fuzz/fuzz_rsync.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/storage/sftp/rsync_server.cpp",
+        "socketley/runtime/storage/sftp/rsync_wire.cpp",
+        "socketley/runtime/storage/sftp/rsync_filter.cpp",
+        "socketley/shared/net/ssh_connection.cpp",
+        "socketley/shared/net/ssh_transport.cpp",
+        "socketley/shared/crypto/ssh_cipher.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/storage/fs_names.cpp",
+        "socketley/shared/storage/fs_handles.cpp",
+        "socketley/shared/crypto/ntlm.cpp",
+        "socketley/shared/util/unicode.cpp"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
 project "fuzz_ssh_cert"
     kind "ConsoleApp"
     language "C++"
