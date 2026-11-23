@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# Integration test: --nodes -- three search runtimes as one cluster whose write tasks go through a Raft log: a leader,
+# writes on every node, a follower's 307, a node down and back, and a loop of kill -9s and stops of any node while a
+# client writes, after which every write the cluster acknowledged is on every node.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * no leader elected, or a write reaching some nodes only
+#   * a follower taking a write itself, or refusing without the leader's Location
+#   * a task uid that means another task on another node
+#   * a node back from a stop not catching up
+#   * a task run before a majority held it: acknowledged, then lost with its leader
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_search.sh"
+
+daemon_isolate search_nodes
+T="$SOCKETLEY_TMPD"
+declare -A PORT=([a]=$((SL_PORT_BASE+1981)) [b]=$((SL_PORT_BASE+1982)) [c]=$((SL_PORT_BASE+1983)))
+trap daemon_stop EXIT
+
+echo "=== Integration: a search cluster over three nodes ==="
+daemon_start "$BIN"
+search_keys "$T/keys"
+for n in a b c; do
+    { echo "self $n"; for m in a b c; do echo "node $m http://127.0.0.1:${PORT[$m]}"; done; echo "key clusterNodeKey0123456789"; } > "$T/nodes-$n"
+    "$BIN" create search s$n -p "${PORT[$n]}" --keys "$T/keys" --dir "$T/$n" --nodes "$T/nodes-$n" -s >/dev/null 2>&1 || bad "create $n" "$(tail -3 "$SOCKETLEY_DLOG")"
+done
+leader() { for n in a b c; do [ "$(stat_of s$n cluster_role)" = leader ] && { echo $n; return; }; done; echo none; }
+L=none; for _ in $(seq 1 100); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
+same "a leader is elected" "$([ "$L" != none ] && echo yes)" "yes"
+
+t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":1,"title":"Dune"},{"id":2,"title":"Emma"}]' | task_of)
+same "the leader's write succeeds" "$(wait_task "${PORT[$L]}" "$t")" "succeeded"
+same "and is on every node" "$(for n in a b c; do wait_docs "${PORT[$n]}" books 2; done | tr '\n' ' ')" "2 2 2 "
+F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
+same "the same task uid is the same task on a follower" "$(api "${PORT[$F]}" GET "/tasks/$t" | jq_py 'print(d["type"], d["status"], d["details"]["receivedDocuments"])')" "documentAdditionOrUpdate succeeded 2"
+h=$(curl -s -D - -o /dev/null -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:${PORT[$F]}/indexes/books/documents" --data '[{"id":3}]' | tr -d '\r')
+same "a follower answers a write 307 to the leader" "$(echo "$h" | head -1 | cut -d' ' -f2) $(echo "$h" | awk -F': ' 'tolower($1)=="location" {print $2}')" "307 http://127.0.0.1:${PORT[$L]}/indexes/books/documents"
+same "which a client follows" "$(curl -s -L --location-trusted -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:${PORT[$F]}/indexes/books/documents" --data '[{"id":3,"title":"Ubik"}]')" "202"
+same "and a follower searches its own copy" "$(wait_docs "${PORT[$F]}" books 3) $(api "${PORT[$F]}" POST /indexes/books/search --data '{"q":"ubik"}' | hit_ids)" "3 3"
+
+"$BIN" stop s$F >/dev/null 2>&1
+t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":4,"title":"Solaris"}]' | task_of)
+same "two nodes of three still commit" "$(wait_task "${PORT[$L]}" "$t")" "succeeded"
+"$BIN" start s$F >/dev/null 2>&1
+same "the stopped node catches up" "$(wait_docs "${PORT[$F]}" books 4)" "4"
+
+# Any node killed or stopped, again and again, while a client writes; the acknowledged ids are written down.
+acked=(1 2 3 4)
+next=10
+for round in $(seq 1 6); do
+    victim=$(printf 'a\nb\nc\n' | shuf -n1)
+    if [ $((round % 2)) = 0 ]; then
+        pid=$(ss -ltnpH "sport = :${PORT[$victim]}" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | head -1)
+        [ -n "$pid" ] && kill -9 "$pid"
+    else
+        "$BIN" stop s$victim >/dev/null 2>&1
+    fi
+    for _ in 1 2 3; do
+        for _ in $(seq 1 40); do Lr=$(leader); [ "$Lr" != none ] && [ "$Lr" != "$victim" ] && break; sleep 0.1; done
+        [ "$Lr" = none ] && continue
+        t=$(api "${PORT[$Lr]}" POST /indexes/books/documents --data "[{\"id\":$next,\"title\":\"round $round\"}]" | task_of)
+        [ -n "$t" ] && [ "$(wait_task "${PORT[$Lr]}" "$t")" = succeeded ] && acked+=("$next")
+        next=$((next+1))
+    done
+    "$BIN" start s$victim >/dev/null 2>&1
+    wait_health "${PORT[$victim]}"
+done
+want=$(printf '%s\n' "${acked[@]}" | sort -n | tr '\n' ',')
+ids_of() { api "$1" GET '/indexes/books/documents?limit=1000&fields=id' | jq_py 'print(",".join(str(i) for i in sorted(r["id"] for r in d["results"])) + ",")'; }
+declare -A GOT
+for n in a b c; do
+    for _ in $(seq 1 100); do
+        GOT[$n]=$(ids_of "${PORT[$n]}")
+        [ "${GOT[$n]}" = "$(ids_of "${PORT[$L]}")" ] && [ -n "${GOT[$n]}" ] && break
+        sleep 0.2
+    done
+    missing=$(python3 -c "w=set('$want'.split(','))-{''}; g=set('${GOT[$n]}'.split(','))-{''}; print(','.join(sorted(w-g, key=int)))")
+    same "node $n holds every acknowledged write" "$missing" ""
+done
+same "and the three nodes hold the same documents" "$([ "${GOT[a]}" = "${GOT[b]}" ] && [ "${GOT[b]}" = "${GOT[c]}" ] && echo same)" "same"
+same "the writes acknowledged in the loop" "$([ ${#acked[@]} -gt 10 ] && echo more-than-six)" "more-than-six"
+
+echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1

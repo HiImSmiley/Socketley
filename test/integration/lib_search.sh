@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# The pieces the search runtime's integration tests share: counting assertions, calling an API with the master key,
+# waiting for tasks and for a count, and reading JSON with python3.  Sourced after lib_ports.sh and lib_daemon.sh.
+
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
+bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+same() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "got $(printf %q "$2") want $(printf %q "$3")"; }
+
+# The master key every test's --keys file holds.
+SKEY=searchTestKey0123456789
+search_keys() { printf 'admin %s admin\n' "$SKEY" > "$1"; }
+
+# A call of the Meilisearch API on port $1: method, path, then curl's arguments.
+api() { local port=$1 m=$2 p=$3; shift 3; curl -s -X "$m" -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:$port$p" "$@"; }
+
+# A Python expression over the JSON on stdin, `d`; prints what it prints, nothing when the input is not JSON.
+jq_py() { python3 -c "import sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+$1" 2>/dev/null; }
+
+# Waits for the runtime on port $1 to answer /health.
+wait_health() { for _ in $(seq 1 100); do curl -s -o /dev/null "http://127.0.0.1:$1/health" && return 0; sleep 0.1; done; return 1; }
+
+# Waits for task $2 on port $1 to end; prints its status.
+wait_task() {
+    local s=""
+    for _ in $(seq 1 200); do
+        s=$(api "$1" GET "/tasks/$2" | jq_py 'print(d.get("status",""))')
+        [ "$s" = succeeded ] || [ "$s" = failed ] || [ "$s" = canceled ] && break
+        sleep 0.05
+    done
+    echo "$s"
+}
+
+# The task uid a write's answer names.
+task_of() { jq_py 'print(d.get("taskUid",""))'; }
+
+# Waits until no task on port $1 is enqueued or processing.
+wait_idle() {
+    for _ in $(seq 1 200); do
+        [ "$(api "$1" GET '/tasks?statuses=enqueued,processing' | jq_py 'print(d.get("total",1))')" = 0 ] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+# Waits up to $4 tenths of a second (100) for index $2 on port $1 to hold $3 documents; prints what it holds.
+wait_docs() {
+    local n="" tries=${4:-100}
+    for _ in $(seq 1 "$tries"); do
+        n=$(api "$1" GET "/indexes/$2/stats" | jq_py 'print(d.get("numberOfDocuments",""))')
+        [ "$n" = "$3" ] && break
+        sleep 0.1
+    done
+    echo "$n"
+}
+
+# The ids of a search's hits, comma-separated, in order.
+hit_ids() { jq_py 'print(",".join(str(h.get("id")) for h in d.get("hits",[])))'; }
+
+# A line of `socketley stats` of runtime $1: the value of key $2.
+stat_of() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k {print substr($0, length(k)+2); exit}'; }
