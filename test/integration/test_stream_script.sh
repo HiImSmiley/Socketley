@@ -19,6 +19,7 @@ BIN=$(readlink -f "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
+. "$HERE/lib_kafka.sh"
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
@@ -142,10 +143,18 @@ p = ck.Producer({"bootstrap.servers": "127.0.0.1:" + sys.argv[1], "security.prot
 errs = []
 p.produce("payments", b"no key", on_delivery=lambda e, m: errs.append(e))
 p.flush(20)
-print(errs[0].str() if errs and errs[0] else "taken")
+print(errs[0].code() if errs and errs[0] else "taken")
 PY
 )
-    grep -q 'a key is required' <<<"$out" && ok || bad "a librdkafka producer is told the script's message" "$out"
+    # librdkafka gives a delivery the error's code alone, never the broker's message (its 2.16 included).
+    [ "$out" = 87 ] && ok || bad "a librdkafka producer is refused with INVALID_RECORD" "$out"
+fi
+# Kafka's Java producer reports the refused record's own message (BatchIndexErrorMessage).
+if [ -x "${KAFKA_HOME:-}/bin/kafka-console-producer.sh" ] && command -v java >/dev/null 2>&1; then
+    printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=SCRAM-SHA-256\nsasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="alice" password="alice-pencil-xxxx";\nretries=0\ndelivery.timeout.ms=10000\nrequest.timeout.ms=5000\n' > "$T/alice.props"
+    out=$(echo "no key" | timeout 60 "$KAFKA_HOME/bin/kafka-console-producer.sh" --bootstrap-server "127.0.0.1:$PO" --topic payments \
+          --producer.config "$T/alice.props" 2>&1)
+    grep -q 'InvalidRecordException: a key is required' <<<"$out" && ok || bad "a Java producer is told the script's message" "$(grep -i exception <<<"$out" | head -2)"
 fi
 # A group joining and leaving: on_group told.
 if command -v kcat >/dev/null 2>&1; then
