@@ -16098,8 +16098,10 @@ long. Each commit gives the version a COMPLIANCE retention that long (never a
 shorter one than it has), and while it holds, an open to change it, a rename and a
 removal through the drives are refused (ACCESS_DENIED) and audited; a folder of
 the share is not renamed at all. Over S3 the retention holds as S3's object lock
-does: an overwrite makes a new version and the held one stays. Give it a bucket
-that keeps versions; in one that does not, only the drives hold it.
+does: an overwrite makes a new version and the held one stays. In a bucket that
+keeps no versions there is no version to keep beside a new one, so a write over a
+held file is refused there as well (a PUT, a copy onto it or a completed upload,
+AccessDenied); its removal is refused as S3's object lock refuses it.
 .TP
 .B veto
 Names or globs, separated by commas (or by slashes, as Samba writes
