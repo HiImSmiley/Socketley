@@ -270,6 +270,17 @@ public:
         const bool existed = m_existed || m_committed_once;
         if (m_share && m_share->quota_bytes)
             m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(prior_size()));
+        // A file made at its CREATE is committed empty at once, so it is there for everyone; the commit after it on
+        // this staging is its first save, and the empty version is no one's: it goes, where no window folds it
+        // (summarize() does under one).
+        if (m_versioned && key == m_key)
+        {
+            const std::string made(version_id_of(meta));
+            const bool folded = m_versions_ms > 0 && !m_writer.empty();
+            if (!m_empty_made.empty() && !made.empty() && made != m_empty_made && !folded)
+                m_run.m_store.remove_version(m_bucket, m_key, m_empty_made, [](remove_result) {});
+            m_empty_made = !existed && meta.size == 0 ? made : std::string();
+        }
         m_committed_once = true;
         m_run.notify_put(m_bucket, key, meta);
         if (!m_share)
@@ -2337,6 +2348,8 @@ private:
     std::unique_ptr<fs::share> m_share;
     bool         m_committed_once{false};
     bool         m_existed{false};
+    // The version this staging's first commit made of a file it created, empty: removed by the next commit.
+    std::string  m_empty_made;
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     int64_t      m_versions_ms{0};
