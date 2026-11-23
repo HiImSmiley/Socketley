@@ -104,10 +104,10 @@ for _ in $(seq 1 40); do [ "$(names)" = "Fotos team verein " ] && break; sleep 0
 check "a share added to the file is offered without a restart" "$(names)" "Fotos team verein "
 
 # A version that is wrong keeps the shares before it, and the log says why.
-printf '[Fotos]\nrecycle = 30d\n' > "$F"
+printf '[Fotos]\nencrypt = required\n' > "$F"
 touch -d '+4 seconds' "$F"
 for _ in $(seq 1 40); do names >/dev/null; grep -q 'shares read before stay' "$SOCKETLEY_DLOG" && break; sleep 0.1; done
 check "a broken version is refused in the log, naming its line" \
-    "$(grep -q 'line 2: recycle is not taken yet.*the shares read before stay' "$SOCKETLEY_DLOG" && echo yes)" yes
+    "$(grep -q 'line 2: encrypt is not taken yet.*the shares read before stay' "$SOCKETLEY_DLOG" && echo yes)" yes
 check "and the shares before it stay" "$(names)" "Fotos team verein "
 drive_done

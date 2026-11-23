@@ -100,8 +100,8 @@ TEST_CASE("every refusal names its line")
 
 TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
 {
-    CHECK(refusal("[okay]\nrecycle = 30d\n") == "line 2: recycle is not taken yet by this socketley's network drives");
-    CHECK(refusal("[okay]\nveto = *.exe\n") == "line 2: veto is not taken yet by this socketley's network drives");
+    CHECK(refusal("[okay]\nencrypt = required\n") == "line 2: encrypt is not taken yet by this socketley's network drives");
+    CHECK(refusal("[okay]\nlock_home = node1\n") == "line 2: lock_home is not taken yet by this socketley's network drives");
     CHECK(refusal("keytab = /etc/k\n") == "line 1: keytab is not taken yet by this socketley's network drives");
 }
 
