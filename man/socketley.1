@@ -10605,6 +10605,37 @@ from anywhere. Changed like
 See
 .BR "Network drives" .
 .TP
+.BI \-\-sftp " port" "\fR|\fP" address:port
+Serves the shares over SFTP (version 3, with OpenSSH's extensions) and SCP (both
+the SFTP-based
+.B scp
+and the old protocol of
+.BR "scp \-O" )
+on this port, such as
+.BR 2222 ,
+on every shard. There is no shell: a session that asks for one is told so and
+ends. A user signs in with a key the credentials file names
+.RB ( "ssh_key = ssh\-ed25519 AAAA..." ),
+with a certificate of the
+.B \-\-idp
+runtime's SSH authority (checked against its revocation list), or with a password:
+a key's secret, a login profile's password, or with
+.B \-\-idp
+a device password, or the account's password and its code (keyboard-interactive).
+The host keys are made at the first start in
+.IR <dir>/.ssh/
+(Ed25519, ECDSA P-256, RSA 3072); with
+.B \-\-idp
+and
+.B \-\-domain
+the idp signs a host certificate for the first domain, renewed before it ends.
+Strict key exchange (no Terrapin), ML-KEM-768 with X25519, X25519, ECDH P-256/384;
+chacha20-poly1305, AES-GCM, AES-CTR with ETM MACs; no SHA-1 and no ssh-rsa.
+Changed like
+.BR \-\-smb .
+See
+.BR "Network drives" .
+.TP
 .BI \-\-clamav " host:port" "\fR|\fP" socket
 The clamd every object written is streamed to (INSTREAM), once its write was
 answered: a PUT, a multipart upload, a copy, a file a drive committed. What clamd
@@ -15751,9 +15782,10 @@ The text the list shows beside it.
 .B protocols
 .BR smb ,
 .B webdav
-.B nfs
+.BR nfs ,
+.B sftp
 or a list of them, the protocols it is offered over; all of them without it.
-SFTP and FTP are refused by name, as this release serves neither. A share over
+FTP is refused by name, as this release does not serve it. A share over
 NFS needs
 .B squash
 and
@@ -16218,6 +16250,38 @@ user from its
 or, over TLS with a certificate, the user
 .B tls_user
 maps its name to.
+.PP
+.B SFTP and SCP.
+With
+.BR \-\-sftp ,
+.B /
+of a session is the list of shares naming
+.B sftp
+the user may reach, each a folder; nothing reaches above it. A file is opened in
+the same table of opens as SMB's and NFS's, written into the same staging and
+committed when it is closed or synced
+.RB ( fsync@openssh.com );
+OpenSSH's
+.BR posix\-rename ,
+.BR statvfs
+(the share's space),
+.BR copy\-data
+(a clone where the disk can),
+.B expand\-path
+and
+.B home\-directory
+are there, hard links are not. Requests of a session are answered in order, at
+most 64 waiting, 256 KiB each.
+.B "sftp \-P 2222 alice@host"
+then
+.BR "put" ,
+.BR "get" ,
+.BR "df \-h" ;
+.BR "scp \-P 2222 file alice@host:/fotos/" ,
+.B rclone
+(sftp) and
+.B sshfs
+work as against OpenSSH.
 .PP
 .B Protection.
 Every share's audit
