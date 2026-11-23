@@ -31,6 +31,8 @@ struct es_context
     const view* v{nullptr};
     std::map<std::string, std::string> types;
     int64_t now_ms{0};
+    // How deep es_query is in the query it reads.
+    mutable int depth{0};
 };
 
 // A document's `_id` as the index keeps it: as given where it is a key Meilisearch takes and does not begin with

@@ -549,6 +549,18 @@ bool score_function(const es_context& c, const jvalue& fn, query_node::function&
 bool es_query(const jvalue& q, const es_context& c, query_node& out, es_error& err)
 {
     out = query_node{};
+    // Queries nest at most 20 deep (plan 9.3), as Elasticsearch bounds bool's nesting.
+    struct deeper
+    {
+        const es_context& c;
+        ~deeper() { --c.depth; }
+    } guard{c};
+    if (++c.depth > 20)
+    {
+        err = fail("The nested depth of the query exceeds the maximum nested depth for queries set in "
+                   "[indices.query.bool.max_nested_depth]");
+        return false;
+    }
     if (q.k != jvalue::kind::object || q.members.size() != 1)
     {
         err = fail(q.k == jvalue::kind::object && q.members.empty() ? "query malformed, empty clause found"
