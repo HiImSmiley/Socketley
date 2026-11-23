@@ -3,6 +3,7 @@
 // values, each its values' differences zigzagged as varints, so ascending runs take a byte or two a value; a page's
 // place and CRC32C stay in memory, the page itself is read through the block cache when a reader asks for a range of
 // it.  A range within one page is read in place, a wider one copied; either way the view keeps what it points at.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,6 +64,28 @@ public:
     // Values [a, b); an empty view where a page cannot be read or does not match its CRC.
     u32_view range(size_t a, size_t b) const;
     uint32_t at(size_t i) const;
+    // fn(value) for the values [a, b) in order, a page at a time, none copied; stops at a page that cannot be read.
+    template <typename F>
+    void each(size_t a, size_t b, F&& fn) const
+    {
+        if (!m_file)
+        {
+            for (size_t i = a; i < b && i < mem.size(); ++i)
+                fn(mem[i]);
+            return;
+        }
+        if (a >= b || b > m_count)
+            return;
+        for (size_t p = a / page_values; p <= (b - 1) / page_values; ++p)
+        {
+            const auto pg = page(p);
+            if (!pg)
+                return;
+            const size_t base = p * page_values;
+            for (size_t i = std::max(a, base) - base, end = std::min(b, base + pg->size()) - base; i < end; ++i)
+                fn((*pg)[i]);
+        }
+    }
     // The first i in [a, b) whose value is not below `v`, the values ascending there, `b` where none is; reads the
     // pages a binary search over them needs and copies none (a range wider than a page would be copied whole).
     size_t lower_bound(size_t a, size_t b, uint32_t v) const;

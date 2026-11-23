@@ -171,6 +171,26 @@ struct view
         std::unordered_map<std::string, std::shared_ptr<const std::vector<std::pair<const std::string*, uint32_t>>>> made;
     };
     mutable typo_memo typos_kept;
+
+    // A word's documents as a search reads them (the fields it searches, typos' reach), made once and kept: the common
+    // words of every search would otherwise be read from all their entries again.  At most 64 MiB of bitmaps, then
+    // begun again; a copy of the view starts with none.
+    struct docs_memo
+    {
+        docs_memo() = default;
+        docs_memo(const docs_memo&) {}
+        docs_memo& operator=(const docs_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            bytes = 0;
+            return *this;
+        }
+        std::mutex mu;
+        std::unordered_map<std::string, std::shared_ptr<const bitmap>> made;
+        size_t bytes{0};
+    };
+    mutable docs_memo docs_kept;
 };
 
 // One change to an index.

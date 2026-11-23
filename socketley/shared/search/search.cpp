@@ -202,6 +202,7 @@ public:
         {
             m_all_plain = m_all_plain && f.searchable[fid];
             m_any_typo_off = m_any_typo_off || (fid < f.typo_off.size() && f.typo_off[fid]);
+            m_mask += static_cast<char>('0' + (f.searchable[fid] ? 1 : 0) + (fid < f.typo_off.size() && f.typo_off[fid] ? 2 : 0));
         }
     }
 
@@ -209,10 +210,25 @@ public:
     {
         auto& slot = (normal_only ? m_normal : m_all)[w];
         if (slot.second)
-            return slot.first;
+            return *slot.first;
         slot.second = true;
+        static const auto none = std::make_shared<const bitmap>();
+        slot.first = none;
         if (normal_only && m_typo_off_numbers && numeric_word(w))
-            return slot.first;
+            return *slot.first;
+        // The view keeps what it made for the same word, typo reach and fields.
+        std::string key = w;
+        key += '\0';
+        key += normal_only ? 'n' : 'a';
+        key += m_mask;
+        {
+            std::lock_guard lock(m_v.docs_kept.mu);
+            if (const auto it = m_v.docs_kept.made.find(key); it != m_v.docs_kept.made.end())
+            {
+                slot.first = it->second;
+                return *slot.first;
+            }
+        }
         std::vector<ordinal> hit;
         // Every field searchable and none out of typos' reach: a word's entries are its documents, in order.
         const bool plain = m_all_plain && !(normal_only && m_any_typo_off);
@@ -226,10 +242,11 @@ public:
             if (plain)
             {
                 const bitmap& gone = *m_v.deleted[i];
-                // The documents alone: no position is read.
-                for (const ordinal o : s.post_doc.range(s.word_post[at], s.word_post[at + 1]))
+                // The documents alone: no position is read, and none of the entries copied.
+                s.post_doc.each(s.word_post[at], s.word_post[at + 1], [&](uint32_t o) {
                     if (gone.empty() || !gone.contains(o))
                         hit.push_back(o);
+                });
                 continue;
             }
             const segment::posting pv = s.posting_of(at);
@@ -251,8 +268,21 @@ public:
             std::sort(hit.begin(), hit.end());
             hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
         }
-        slot.first = bitmap::from_sorted(hit);
-        return slot.first;
+        auto made = std::make_shared<const bitmap>(bitmap::from_sorted(hit));
+        slot.first = made;
+        if (!cache_deferring_now())
+        {
+            std::lock_guard lock(m_v.docs_kept.mu);
+            const size_t bytes = made->memory() + key.size() + 64;
+            if (m_v.docs_kept.bytes + bytes > (size_t{64} << 20))
+            {
+                m_v.docs_kept.made.clear();
+                m_v.docs_kept.bytes = 0;
+            }
+            if (m_v.docs_kept.made.emplace(std::move(key), made).second)
+                m_v.docs_kept.bytes += bytes;
+        }
+        return *slot.first;
     }
 
     // Per segment, the words that start with `prefix` and are not it: [first, end) in its dictionary.
@@ -397,7 +427,7 @@ public:
         if (const auto it = (normal_only ? m_normal : m_all).find(w); it != (normal_only ? m_normal : m_all).end() &&
                                                                        it->second.second)
         {
-            it->second.first.each([&fn](uint32_t o) {
+            it->second.first->each([&fn](uint32_t o) {
                 fn(o);
                 return true;
             });
@@ -547,7 +577,9 @@ private:
     const view& m_v;
     const field_rules& m_f;
     bool m_typo_off_numbers;
-    std::unordered_map<std::string, std::pair<bitmap, bool>> m_all, m_normal;
+    std::unordered_map<std::string, std::pair<std::shared_ptr<const bitmap>, bool>> m_all, m_normal;
+    // The search's fields and typo reach per fid, a part of the key a word's documents are kept under.
+    std::string m_mask;
     std::unordered_map<std::string, std::vector<int64_t>> m_word_at;
     bool m_all_plain{false}, m_any_typo_off{false};
     std::unordered_map<std::string, std::vector<std::pair<ordinal, uint32_t>>> m_pairs;

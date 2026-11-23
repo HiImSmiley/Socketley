@@ -1339,3 +1339,32 @@ TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every wo
     CHECK(topped == 800);
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
+
+TEST_CASE("a word's documents kept with the view are kept per fields searched: attributesToSearchOn answers its own")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","a":"other","b":"xylophone"})", R"({"id":"2","a":"xylophone","b":"other"})",
+              R"({"id":"3","a":"xylophone","b":"xylophone"})"});
+    const auto vw = ix->current();
+    auto on = [&](std::vector<std::string> fields) {
+        search_request r = q("xylophone");
+        r.search_on = std::move(fields);
+        auto got = ids(*vw, r);
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    for (int round = 0; round < 2; ++round)   // the second round answered from what the first kept
+    {
+        CHECK(on({}) == v{"1", "2", "3"});
+        CHECK(on({"a"}) == v{"2", "3"});
+        CHECK(on({"b"}) == v{"1", "3"});
+    }
+    CHECK(!vw->docs_kept.made.empty());
+    add(*ix, {R"({"id":"4","b":"xylophone"})"});
+    CHECK(ix->current()->docs_kept.made.empty());
+    search_request r = q("xylophone");
+    r.search_on = {"b"};
+    auto got = ids(*ix->current(), r);
+    std::sort(got.begin(), got.end());
+    CHECK(got == v{"1", "3", "4"});
+}
