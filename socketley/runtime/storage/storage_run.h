@@ -769,6 +769,13 @@ public:
     // A file-layer action into this shard's audit ring (fs_audit.h), appended on the blocking-call thread, and sent to
     // the share file's audit_targets and the bucket's access log; in storage_protect.cpp.
     void audit(const fs::who& w, fs::audit_record r);
+    // The audit lines not yet appended, written by one blocking-call job at a time, every line queued meanwhile in
+    // the next one: a line each was a stat, an open, a write and a close for each of the two lines a small file's
+    // save makes (10,000 files through SFTP).
+    void audit_flush();
+    std::string audit_ring_path() const;
+    std::string m_audit_queue;
+    bool        m_audit_writing{false};
 
     // --clamav (share_P76 6.9), in storage_protect.cpp: the clamd every object written is streamed to after its write
     // was answered, live; empty for none.

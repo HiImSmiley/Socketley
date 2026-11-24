@@ -37,19 +37,9 @@ void storage_run::audit(const fs::who& w, fs::audit_record r)
 {
     r.ms = static_cast<int64_t>(m_store.now_ms());
     ++m_c.audit_lines;
-    auto line = std::make_shared<std::string>(fs::audit_line(w, r));
-    const std::string dir = m_store.options().dir + "/.fs";
-    const std::string path = dir + "/audit." + std::to_string(m_store.shard());
-    const auto write = [line, dir, path]()
-    {
-        if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
-            return;
-        if (!fs::audit_append(path, *line)) {}
-    };
-    if (hash_pool* p = blocking_pool())
-        p->submit(0, write, [] {});
-    else
-        write();
+    m_audit_queue += fs::audit_line(w, r);
+    if (!m_audit_writing)
+        audit_flush();
     // Through the notifier's outbox, delivered at least once, to every target the share file names that is one.
     if (const share_set* f = current_shares(); f && !f->audit_targets.empty())
     {
@@ -59,6 +49,33 @@ void storage_run::audit(const fs::who& w, fs::audit_record r)
                 m_notify.add(t, json);
     }
     drive_access_log(w, r);
+}
+
+std::string storage_run::audit_ring_path() const
+{
+    return m_store.options().dir + "/.fs/audit." + std::to_string(m_store.shard());
+}
+
+void storage_run::audit_flush()
+{
+    m_audit_writing = false;
+    if (m_audit_queue.empty())
+        return;
+    auto lines = std::make_shared<std::string>(std::exchange(m_audit_queue, {}));
+    const std::string dir = m_store.options().dir + "/.fs";
+    const auto write = [lines, dir, path = audit_ring_path()]()
+    {
+        if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+            return;
+        if (!fs::audit_append(path, *lines)) {}
+    };
+    if (hash_pool* p = blocking_pool())
+    {
+        m_audit_writing = true;
+        p->submit(0, write, [this]() { audit_flush(); });
+    }
+    else
+        write();
 }
 
 // ─── clamd ──────────────────────────────────────────────────────────────────

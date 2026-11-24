@@ -220,7 +220,12 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     m_reads.setup(ring_bufs);
 }
 
-storage_run::~storage_run() = default;
+storage_run::~storage_run()
+{
+    // What the blocking-call thread had not taken yet is written here, as it would have been.
+    if (!m_audit_queue.empty())
+        if (!fs::audit_append(audit_ring_path(), m_audit_queue)) {}
+}
 
 bool storage_run::open(std::string& err)
 {
