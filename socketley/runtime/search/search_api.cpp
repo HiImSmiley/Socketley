@@ -2769,6 +2769,16 @@ search_run::response search_run::search_answer(const jvalue& q, const std::strin
 search_run::response search_run::r_multi_search(request& r, who& w)
 {
     response out;
+    const int64_t t0 = now_ns();
+    // Meili-Include-Metadata: each query's metadata as a single search shows its own.
+    const auto metadata_of = [&](const std::string& uid, const jvalue& q) {
+        api_index* ix = find_index(uid);
+        const auto pk = ix ? ix->current()->primary_key : std::nullopt;
+        const jvalue* qq = value_at(q, "q");
+        return "{\"query\":" + jstr(qq && qq->k == jvalue::kind::string ? qq->s : std::string()) + ",\"queryUid\":" +
+               jstr(uuid_v7()) + ",\"indexUid\":" + jstr(uid) + ",\"primaryKey\":" + (pk ? jstr(*pk) : std::string("null")) +
+               "}";
+    };
     const auto fail = [&](const api_error& e) {
         out.status = e.status;
         out.body = e.json();
@@ -2832,7 +2842,9 @@ search_run::response search_run::r_multi_search(request& r, who& w)
             const size_t ru = one.rfind(",\"requestUid\":");
             one = one.substr(0, ru) + ",\"requestUid\":" + jstr(request_uid);
             if (const jvalue* pd = value_at(q, "showPerformanceDetails"); pd && pd->k == jvalue::kind::boolean && pd->b)
-                one += ",\"performanceDetails\":{}";
+                one += ",\"performanceDetails\":{\"search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
+            if (r.include_metadata)
+                one += ",\"metadata\":" + metadata_of(uid->s, q);
             results += (i ? "," : "") + std::string("{\"indexUid\":") + jstr(uid->s) + "," + one.substr(1) + "}";
         }
         out.body = results + "]}";
@@ -2869,7 +2881,6 @@ search_run::response search_run::r_multi_search(request& r, who& w)
                 slot.push_back(f.s);
         }
     std::map<std::string, search_result> facet_results;
-    const int64_t t0 = now_ns();
     for (size_t i = 0; i < queries->items.size(); ++i)
     {
         const jvalue& q = queries->items[i];
@@ -3061,7 +3072,18 @@ search_run::response search_run::r_multi_search(request& r, who& w)
                std::to_string(limit) + ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
                std::to_string(total) + facets + ",\"requestUid\":" + jstr(request_uid);
     if (const jvalue* pd = value_at(*federation, "showPerformanceDetails"); pd && pd->k == jvalue::kind::boolean && pd->b)
-        out.body += ",\"performanceDetails\":{}";
+        out.body += ",\"performanceDetails\":{\"federated search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
+    // A federated search's metadata: one per query, in the queries' order.
+    if (r.include_metadata && queries && queries->k == jvalue::kind::array)
+    {
+        out.body += ",\"metadata\":[";
+        for (size_t i = 0; i < queries->items.size(); ++i)
+        {
+            const jvalue* u = value_at(queries->items[i], "indexUid");
+            out.body += (i ? "," : "") + metadata_of(u && u->k == jvalue::kind::string ? u->s : std::string(), queries->items[i]);
+        }
+        out.body += "]";
+    }
     out.body += "}";
     return out;
 }
