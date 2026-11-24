@@ -3523,21 +3523,58 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
             }
             else if (all_level0(here, run->nodes))
             {
-                // Per term its documents by cost, disjoint, a last group of the most for those in none.
-                const auto by_cost = [&](const std::vector<std::pair<uint32_t, bitmap>>& sets, const auto& cost, uint64_t most) {
+                // Per term its documents by cost, disjoint, a last group of the most for those in none.  Sets that are
+                // disjoint already (a document's least weight, a pair's least cost) are met with the documents as they
+                // are; others (a word's places, a document at several) take each document at the first that has it.
+                // The remainder is made only where the groups leave documents out.
+                using sets_of = std::vector<const std::pair<uint32_t, bitmap>*>;
+                const auto by_cost = [&](const sets_of& sets, const auto& cost, uint64_t most, bool disjoint) {
                     std::map<uint64_t, bitmap> m;
-                    bitmap rest = here;
-                    for (const auto& [v, b] : sets)
+                    const auto put = [&](uint64_t c, bitmap&& g) {
+                        bitmap& slot = m[std::min(c, most)];
+                        if (slot.empty())
+                            slot = std::move(g);
+                        else
+                            slot |= g;
+                    };
+                    uint64_t covered = 0;
+                    if (disjoint)
                     {
-                        bitmap g = b & rest;
-                        if (g.empty())
-                            continue;
-                        rest -= g;
-                        m[std::min(cost(v), most)] |= g;
+                        for (const auto* p : sets)
+                            if (bitmap g = p->second & here; !g.empty())
+                            {
+                                covered += g.size();
+                                put(cost(p->first), std::move(g));
+                            }
+                        if (covered < here.size())
+                        {
+                            bitmap rest = here;
+                            for (const auto& [c, g] : m)
+                                rest -= g;
+                            if (!rest.empty())
+                                put(most, std::move(rest));
+                        }
                     }
-                    if (!rest.empty())
-                        m[most] |= rest;
-                    return costed(m.begin(), m.end());
+                    else
+                    {
+                        bitmap rest = here;
+                        for (const auto* p : sets)
+                        {
+                            bitmap g = p->second & rest;
+                            if (g.empty())
+                                continue;
+                            rest -= g;
+                            put(cost(p->first), std::move(g));
+                            if (rest.empty())
+                                break;
+                        }
+                        if (!rest.empty())
+                            put(most, std::move(rest));
+                    }
+                    costed out;
+                    for (auto& [c, g] : m)
+                        out.emplace_back(c, std::move(g));
+                    return out;
                 };
                 std::vector<costed> terms;
                 uint64_t max = 0;
@@ -3546,17 +3583,22 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                     for (size_t t = 0; t + 1 < run->t.size(); ++t)
                     {
                         const pair_sets& ps = m_words.pair_costs(run->t[t].word, run->t[t + 1].word, run->t[t + 1].range);
+                        // The costs' sets are disjoint: met with the documents as they are, cost 3 for the rest.
                         costed c;
-                        bitmap rest = here;
+                        uint64_t covered = 0;
                         for (uint64_t k = 0; k < 3; ++k)
-                        {
-                            bitmap g = ps.cost[k] & rest;
-                            rest -= g;
-                            if (!g.empty())
+                            if (bitmap g = ps.cost[k] & here; !g.empty())
+                            {
+                                covered += g.size();
                                 c.emplace_back(k, std::move(g));
-                        }
-                        if (!rest.empty())
+                            }
+                        if (covered < here.size())
+                        {
+                            bitmap rest = here;
+                            for (const auto& [k, g] : c)
+                                rest -= g;
                             c.emplace_back(3, std::move(rest));
+                        }
                         terms.push_back(std::move(c));
                         max += 3;
                     }
@@ -3566,9 +3608,11 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                     for (const lone_term& one : run->t)
                     {
                         const lone_term* t = &one;
-                        const auto& sets = m_words.prefix_ranks(t->word, t->range).weight;
+                        sets_of sets;
+                        for (const auto& p : m_words.prefix_ranks(t->word, t->range).weight)
+                            sets.push_back(&p);
                         terms.push_back(by_cost(sets, [&](uint32_t w) { return uint64_t{std::min(w, m_f.max_weight)}; },
-                                                m_f.max_weight));
+                                                m_f.max_weight, true));
                         max += m_f.max_weight;
                     }
                 }
@@ -3579,15 +3623,17 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                         const lone_term* t = &run->t[qpos];
                         // A document's place cost is that of its nearest place to the term's in the query: its places
                         // taken nearest first, each document at the first it has.
-                        std::vector<std::pair<uint32_t, bitmap>> near(m_words.term_places(t->word, t->range).at);
-                        std::stable_sort(near.begin(), near.end(), [&](const auto& x, const auto& y) {
-                            const uint32_t dx = x.first > qpos ? x.first - qpos : qpos - x.first;
-                            const uint32_t dy = y.first > qpos ? y.first - qpos : qpos - y.first;
+                        sets_of near;
+                        for (const auto& p : m_words.term_places(t->word, t->range).at)
+                            near.push_back(&p);
+                        std::stable_sort(near.begin(), near.end(), [&](const auto* x, const auto* y) {
+                            const uint32_t dx = x->first > qpos ? x->first - qpos : qpos - x->first;
+                            const uint32_t dy = y->first > qpos ? y->first - qpos : qpos - y->first;
                             return dx < dy;
                         });
                         terms.push_back(by_cost(near, [qpos](uint32_t b) {
                             return uint64_t{distance_cost(b > qpos ? b - qpos : qpos - b)};
-                        }, 10));
+                        }, 10, false));
                         max += 10;
                     }
                 }
@@ -3750,7 +3796,6 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                     sum += distance_cost(v - 1 + i);
                 return std::min(sum, max);
             };
-            bitmap rest = here;
             const auto take = [&](const bitmap& g, uint64_t c) {
                 if (g.empty() || m_stop || m_out.size() >= m_need)
                     return;
@@ -3760,20 +3805,29 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                 part.rank = part.max_rank - c;
                 descend(g, std::move(part), rule, stack);
             };
+            // The groups are disjoint (a document's least weight, its least place): each met with the documents as
+            // they are, no copy of them made to take the groups out of.
+            uint64_t covered = 0;
             for (size_t k = 0; k < by.size() && !m_stop && m_out.size() < m_need;)
             {
                 // Values of one cost are one group.
                 const uint64_t c = cost(by[k].first);
-                bitmap g = by[k].second & rest;
+                bitmap g = by[k].second & here;
                 size_t e = k + 1;
                 while (e < by.size() && cost(by[e].first) == c)
-                    g |= by[e++].second & rest;
+                    g |= by[e++].second & here;
                 k = e;
-                rest -= g;
+                covered += g.size();
                 take(g, c);
             }
             // A candidate with no searchable place under the start (none, as candidates go) ranks last.
-            take(rest, max);
+            if (covered < here.size() && !m_stop && m_out.size() < m_need)
+            {
+                bitmap rest = here;
+                for (const auto& [v, b] : by)
+                    rest -= b;
+                take(rest, max);
+            }
             return true;
         }
     // The words rule over every candidate: its groups are the words buckets, disjoint and best first, so they are
