@@ -133,9 +133,13 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view s
     name += collection;
     key = "{\"schema\":{\"type\":\"struct\",\"optional\":false,\"name\":";
     json::quote_into(key, name + ".Key");
-    key += ",\"fields\":[{\"field\":\"id\",\"type\":\"string\",\"optional\":false}]},\"payload\":";
-    key += id;
-    key += "}";
+    // The id as JSON text, as Debezium's MongoDB connector writes a document's _id in its key ("\"o5\""), which its
+    // ExtractNewDocumentState parses back.
+    std::string id_json;
+    json::quote_into(id_json, c.id);
+    key += ",\"fields\":[{\"field\":\"id\",\"type\":\"string\",\"optional\":false}]},\"payload\":{\"id\":";
+    json::quote_into(key, id_json);
+    key += "}}";
     value = "{\"schema\":";
     envelope_schema(value, logical, collection);
     value += ",\"payload\":";

@@ -23685,7 +23685,10 @@ key and value are written as Kafka Connect's JsonConverter writes them with
 the value's schema a struct named
 .B <db>.<collection>.Envelope
 and the key's
-.BR <db>.<collection>.Key .
+.BR <db>.<collection>.Key ,
+its id the document's id as JSON text
+.RB ( \(dq\e\(dqo5\e\(dq\(dq ),
+as the MongoDB connector writes a key.
 The db is named by
 .B source.name
 where it is set, as Debezium's

@@ -133,9 +133,11 @@ void events(uint8_t cut, std::string_view text)
             std::string skey, svalue;
             st::debezium_record(c, "http://db", "", "orders", 1, true, skey, svalue);
             json::jvalue sk, sv;
+            std::string id_json;
+            json::quote_into(id_json, c.id);
             FUZZ_CHECK(json::json_reader(skey).document(sk) && json::member(sk, "schema") && json::member(sk, "payload") &&
-                           json::string_of(*json::member(sk, "payload"), "id") == c.id,
-                       "a schema'd key is not {\"schema\", \"payload\": {\"id\": ...}}");
+                           json::string_of(*json::member(sk, "payload"), "id") == id_json,
+                       "a schema'd key is not {\"schema\", \"payload\": {\"id\": the id as JSON text}}");
             FUZZ_CHECK(json::json_reader(svalue).document(sv), "a schema'd envelope does not read as JSON");
             const json::jvalue* pay = json::member(sv, "payload");
             const json::jvalue* sch = json::member(sv, "schema");

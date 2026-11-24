@@ -241,7 +241,8 @@ for p, o, key, v in recs:
     good = good and k.get("schema", {}).get("name") == "shop.orders.Key" and v["schema"]["name"] == "shop.orders.Envelope" \
         and pay.get("op") == "r" and isinstance(after, str) and isinstance(json.loads(after), dict) \
         and [f["field"] for f in v["schema"]["fields"]] == ["before", "after", "source", "op", "ts_ms"]
-    ids.append(k.get("payload", {}).get("id"))
+    # The id as JSON text, as Debezium MongoDB connector writes a key: "\"o1\"".
+    ids.append(json.loads(k.get("payload", {}).get("id") or "null"))
 sys.exit(0 if good and sorted(ids) == ["o1", "o3", "o4", "o5"] else 1)' "$got" \
     && ok || bad "with source.schemas the snapshot comes as schema and payload, the documents strings of JSON" "$got"
 # source.name: the db's logical name (Debezium's topic.prefix) in the schemas' names and the envelope's source.name.
