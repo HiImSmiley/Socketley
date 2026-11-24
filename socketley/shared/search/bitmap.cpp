@@ -381,13 +381,147 @@ bitmap bitmap::operator|(const bitmap& o) const
     return r;
 }
 
+void bitmap::or_into(container& a, const container& b)
+{
+    if (a.bits.empty() && b.bits.empty() && a.card + b.card <= array_max)
+    {
+        std::vector<uint16_t> r;
+        r.reserve(a.arr.size() + b.arr.size());
+        std::set_union(a.arr.begin(), a.arr.end(), b.arr.begin(), b.arr.end(), std::back_inserter(r));
+        a.arr.swap(r);
+        a.card = static_cast<uint32_t>(a.arr.size());
+        return;
+    }
+    to_bits(a);
+    if (!b.bits.empty())
+        for (size_t w = 0; w < 1024; ++w)
+            a.bits[w] |= b.bits[w];
+    else
+        for (const uint16_t lo : b.arr)
+            a.bits[lo >> 6] |= uint64_t{1} << (lo & 63);
+    settle(a);
+}
+
+void bitmap::andnot_into(container& a, const container& b)
+{
+    if (!a.bits.empty())
+    {
+        if (!b.bits.empty())
+            for (size_t w = 0; w < 1024; ++w)
+                a.bits[w] &= ~b.bits[w];
+        else
+            for (const uint16_t lo : b.arr)
+                a.bits[lo >> 6] &= ~(uint64_t{1} << (lo & 63));
+    }
+    else if (!b.bits.empty())
+        std::erase_if(a.arr, [&b](uint16_t lo) { return (b.bits[lo >> 6] >> (lo & 63)) & 1; });
+    else
+    {
+        // Both sorted: one pass over each, the kept low halves written over the front of a.
+        size_t keep = 0, j = 0;
+        for (size_t i = 0; i < a.arr.size(); ++i)
+        {
+            while (j < b.arr.size() && b.arr[j] < a.arr[i])
+                ++j;
+            if (j < b.arr.size() && b.arr[j] == a.arr[i])
+                continue;
+            a.arr[keep++] = a.arr[i];
+        }
+        a.arr.resize(keep);
+    }
+    settle(a);
+}
+
 bitmap& bitmap::operator|=(const bitmap& o)
 {
     if (o.m_c.empty())
         return *this;
     if (m_c.empty())
         return *this = o;
-    return *this = *this | o;
+    // Where every key of o is one of ours, each container is joined where it is; else they are merged in order, ours
+    // moved and o's copied.
+    size_t new_keys = 0;
+    for (size_t i = 0, j = 0; j < o.m_c.size();)
+    {
+        if (i < m_c.size() && m_c[i].key < o.m_c[j].key)
+            ++i;
+        else if (i < m_c.size() && m_c[i].key == o.m_c[j].key)
+            ++i, ++j;
+        else
+            ++new_keys, ++j;
+    }
+    if (new_keys == 0)
+    {
+        for (size_t i = 0, j = 0; j < o.m_c.size(); ++i)
+            if (m_c[i].key == o.m_c[j].key)
+                or_into(m_c[i], o.m_c[j++]);
+        return *this;
+    }
+    std::vector<container> r;
+    r.reserve(m_c.size() + new_keys);
+    size_t i = 0, j = 0;
+    while (i < m_c.size() || j < o.m_c.size())
+    {
+        if (j == o.m_c.size() || (i < m_c.size() && m_c[i].key < o.m_c[j].key))
+            r.push_back(std::move(m_c[i++]));
+        else if (i == m_c.size() || o.m_c[j].key < m_c[i].key)
+            r.push_back(o.m_c[j++]);
+        else
+        {
+            or_into(m_c[i], o.m_c[j++]);
+            r.push_back(std::move(m_c[i++]));
+        }
+    }
+    m_c = std::move(r);
+    return *this;
+}
+
+bitmap& bitmap::operator-=(const bitmap& o)
+{
+    if (m_c.empty() || o.m_c.empty())
+        return *this;
+    size_t j = 0;
+    for (container& c : m_c)
+    {
+        while (j < o.m_c.size() && o.m_c[j].key < c.key)
+            ++j;
+        if (j < o.m_c.size() && o.m_c[j].key == c.key)
+            andnot_into(c, o.m_c[j]);
+    }
+    std::erase_if(m_c, [](const container& c) { return c.card == 0; });
+    return *this;
+}
+
+bitmap bitmap::from_words(const std::vector<uint64_t>& words)
+{
+    bitmap out;
+    for (size_t at = 0; at < words.size(); at += 1024)
+    {
+        const size_t n = std::min<size_t>(1024, words.size() - at);
+        uint32_t card = 0;
+        for (size_t w = 0; w < n; ++w)
+            card += static_cast<uint32_t>(__builtin_popcountll(words[at + w]));
+        if (card == 0)
+            continue;
+        container c;
+        c.key = static_cast<uint16_t>(at / 1024);
+        c.card = card;
+        if (card > array_max)
+        {
+            c.bits.assign(1024, 0);
+            std::copy(words.begin() + static_cast<std::ptrdiff_t>(at), words.begin() + static_cast<std::ptrdiff_t>(at + n),
+                      c.bits.begin());
+        }
+        else
+        {
+            c.arr.reserve(card);
+            for (size_t w = 0; w < n; ++w)
+                for (uint64_t word = words[at + w]; word; word &= word - 1)
+                    c.arr.push_back(static_cast<uint16_t>(w * 64 + static_cast<unsigned>(__builtin_ctzll(word))));
+        }
+        out.m_c.push_back(std::move(c));
+    }
+    return out;
 }
 
 bitmap bitmap::operator-(const bitmap& o) const

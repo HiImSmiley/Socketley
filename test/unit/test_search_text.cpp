@@ -82,6 +82,21 @@ TEST_CASE("a bitmap holds what a set holds through adds, removes and the set ope
         want.clear();
         std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(want));
         REQUIRE((ba - bb).to_vector() == want);
+        // The in-place forms make the same sets, in the same containers.
+        bitmap in = ba;
+        in |= bb;
+        REQUIRE(in == (ba | bb));
+        in = ba;
+        in -= bb;
+        REQUIRE(in == (ba - bb));
+        in = bb;
+        in -= ba;
+        REQUIRE(in == (bb - ba));
+        // And from a word per 64 numbers, as a search's levels are gathered.
+        std::vector<uint64_t> words((span + 63) / 64, 0);
+        for (const uint32_t x : a)
+            words[x >> 6] |= uint64_t{1} << (x & 63);
+        REQUIRE(bitmap::from_words(words) == ba);
         if (!a.empty())
         {
             CHECK(ba.min() == *a.begin());

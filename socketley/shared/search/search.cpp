@@ -2318,15 +2318,9 @@ void searcher::build_nodes()
                 else
                     m_words.each_doc(d.words[0], d.normal_only, [&b](ordinal o) { b[o >> 6] |= uint64_t{1} << (o & 63); });
             }
-            std::vector<ordinal> list;
+            // Each level's containers straight from its words, no list of its ordinals made first.
             for (int l = 0; l < 3; ++l)
-            {
-                list.clear();
-                for (size_t k = 0; k < bits[l].size(); ++k)
-                    for (uint64_t x = bits[l][k]; x; x &= x - 1)
-                        list.push_back(static_cast<ordinal>(k * 64 + static_cast<size_t>(__builtin_ctzll(x))));
-                n.level[l] = bitmap::from_sorted(list);
-            }
+                n.level[l] = bitmap::from_words(bits[l]);
         }
         else
             for (const deriv& d : n.derivs)
@@ -2342,9 +2336,13 @@ void searcher::build_nodes()
                 else
                     level |= m_words.docs(d.words[0], d.normal_only);
             }
+        // In place, with no union made to take away or to copy: each level less the ones before it, then all three.
         n.level[1] -= n.level[0];
-        n.level[2] -= n.level[0] | n.level[1];
-        n.any = n.level[0] | n.level[1] | n.level[2];
+        n.level[2] -= n.level[0];
+        n.level[2] -= n.level[1];
+        n.any = n.level[0];
+        n.any |= n.level[1];
+        n.any |= n.level[2];
     };
     // The derivations of a word: itself, its completions, its typos, its split, its synonyms.
     const auto derive = [&](node& n, const std::string& w, bool prefix, uint8_t max_typo) {

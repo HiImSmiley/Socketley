@@ -21,6 +21,8 @@ public:
     static bitmap from_sorted(const std::vector<uint32_t>& v) { return from_sorted(v.data(), v.size()); }
     // Every number in [lo, hi).
     static bitmap range(uint32_t lo, uint32_t hi);
+    // The numbers whose bits are set in `words` (number k at bit k % 64 of word k / 64), with no list of them made.
+    static bitmap from_words(const std::vector<uint64_t>& words);
 
     void add(uint32_t x);
     void remove(uint32_t x);
@@ -35,8 +37,9 @@ public:
     bitmap operator|(const bitmap& o) const;
     bitmap operator-(const bitmap& o) const;
     bitmap& operator&=(const bitmap& o) { return *this = *this & o; }
+    // In place: this set's containers are kept, or moved where o adds keys, never copied.
     bitmap& operator|=(const bitmap& o);
-    bitmap& operator-=(const bitmap& o) { return *this = *this - o; }
+    bitmap& operator-=(const bitmap& o);
     bool operator==(const bitmap& o) const;
     // How many numbers this and `o` share, without making the set.
     uint64_t and_size(const bitmap& o) const;
@@ -85,6 +88,9 @@ private:
     static container and_of(const container& a, const container& b);
     static container or_of(const container& a, const container& b);
     static container andnot_of(const container& a, const container& b);
+    // `a` made a | b, a - b, where it is.
+    static void or_into(container& a, const container& b);
+    static void andnot_into(container& a, const container& b);
     static void settle(container& c);
     container* find(uint16_t key);
     const container* find(uint16_t key) const;
