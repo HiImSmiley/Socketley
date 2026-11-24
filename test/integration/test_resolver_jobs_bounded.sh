@@ -92,10 +92,14 @@ for i in range(600):
     name = b"".join(bytes([len(l)]) + l for l in [os.urandom(6).hex().encode(), b"silent", b"lab"]) + b"\0"
     q = struct.pack("!HHHHHH", i, 0x0100, 1, 0, 0, 1) + name + struct.pack("!HH", 1, 1)
     s.sendto(q + b"\0" + struct.pack("!HHIH", 41, 1232, 0, 0), ("127.0.0.1", port))
-    # Read after every question: the refusals come back as fast as the questions go, and a reading only every 25
-    # (with a listing of /proc between) let the buffer overrun and lose replies that were sent.
+    # The questions in bursts of 25, the replies read after each: the resolver answers a batch it read with one
+    # batch of sends, and 536 refusals at once overrun a socket buffer of net.core.rmem_max (about 90 datagrams),
+    # which lost up to 200 of them (RcvbufErrors). The 64 questions under way never end, so every burst past them
+    # is still refused.
     drain()
     if i % 25 == 24:
+        time.sleep(0.005)
+        drain()
         peak_sending.append(len(os.listdir("/proc/%s/fd" % worker)))
 def ede(m):
     # The info code of the EDE option of the message's OPT record, -1 when it has none.
