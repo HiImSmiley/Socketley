@@ -3,7 +3,7 @@
 -- =============================================================================
 --
 -- USAGE:
---   socketley create mqtt broker --anonymous --persistent on \
+--   socketley create mqtt broker --anonymous --persistent \
 --       --lua examples/mqtt/presence.lua -s
 --   mosquitto_sub -t 'presence/#' -v                   # online / offline, retained
 --   mosquitto_sub -i phone-1 -t 'chat/#'                # phone-1 goes online

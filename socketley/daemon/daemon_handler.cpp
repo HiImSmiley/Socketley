@@ -2531,7 +2531,8 @@ int daemon_handler::cmd_remove(ipc_connection* conn, const parsed_args& pa)
         // A broker's sessions under the state directory go with it; a file of its own naming is the operator's.
         // And a resolver's cache snapshot, which a runtime made again under the name would otherwise start from.
         const bool broker_state = gone && ((gone->get_type() == runtime_mqtt &&
-                                            static_cast<const mqtt_instance*>(gone)->get_persistent() == "on") ||
+                                            static_cast<const mqtt_instance*>(gone)->get_persistent() ==
+                                                mqtt_default_snapshot(n)) ||
                                            gone->get_type() == runtime_mail || gone->get_type() == runtime_dns);
         const runtime_type gone_type = gone ? gone->get_type() : runtime_server;
         if (m_manager.remove(n))
@@ -7011,6 +7012,10 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
             LOG_WARN(("mail " + cfg.name + ": its state stayed under " + old_name + ": " + why).c_str());
         if (std::string why; !rename_named_state(was, old_name, cfg.name, why))
             LOG_WARN((cfg.name + ": its state stayed under " + old_name + ": " + why).c_str());
+        // A broker's snapshot under the state directory moved to its new name, and the path it is kept at with it.
+        else if (auto* mq = was == runtime_mqtt ? static_cast<mqtt_instance*>(m_manager.get(cfg.name)) : nullptr;
+                 mq && mq->get_persistent() == mqtt_default_snapshot(old_name))
+            mq->set_persistent(mqtt_default_snapshot(cfg.name));
         instance = m_manager.get(cfg.name);
         // The children it took along name it on disk too.
         for (const auto& child : m_manager.get_children(cfg.name))

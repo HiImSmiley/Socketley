@@ -585,6 +585,11 @@ static void restore_runtimes(state_persistence& persistence,
         // Its type's own fields, the same function a worker rebuilds the runtime with; the manager every one
         // reaches is set above.
         apply_typed_config(*instance, cfg);
+
+        // A broker's "on", which a state made before kept for its file under the state directory, was read as that
+        // file's path; written so now, so the file says it and no later build is asked to read the word.
+        if (cfg.type == runtime_mqtt && cfg.persistent_path == "on")
+            persistence.save_runtime(instance);
     }
 
     // Pass 2: Start runtimes that were running

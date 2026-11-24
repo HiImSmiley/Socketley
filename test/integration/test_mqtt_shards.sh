@@ -47,7 +47,7 @@ P=$((SL_PORT_BASE + 1950))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
-"$BIN" create mqtt sh -p "$P" --anonymous --shards 3 --persistent on -s >/dev/null 2>&1 \
+"$BIN" create mqtt sh -p "$P" --anonymous --shards 3 --persistent -s >/dev/null 2>&1 \
     && ok || bad "a broker of three shards is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$P" || bad "it listens" "$(tail -5 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 50); do
@@ -875,7 +875,7 @@ for _ in $(seq 1 50); do
 done
 tally < <(run large)
 "$BIN" remove sh >/dev/null 2>&1
-"$BIN" create mqtt sh -p "$P" --anonymous --shards 3 --persistent on -s >/dev/null 2>&1 \
+"$BIN" create mqtt sh -p "$P" --anonymous --shards 3 --persistent -s >/dev/null 2>&1 \
     && ok || bad "a persistent broker of three shards is made with no mesh" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$P" || bad "it listens" "$(tail -5 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 50); do

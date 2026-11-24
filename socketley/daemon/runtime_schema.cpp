@@ -288,7 +288,7 @@ constexpr row rows[] = {
     {"--anonymous", "M", "switch", "Anonymous", "Let clients in without credentials, as the access rules allow.", "MQTT"},
     {"--routes", "M", "path", "Topic rules", "Where messages go besides their subscribers: a cache, a db, a storage, a server or another broker.", "MQTT", {}, "/etc/socketley/mqtt.routes"},
     {"--ws", "M", "int", "WebSocket port", "A port browsers reach the broker on over WebSocket.", "MQTT", {}, "8083"},
-    {"--persistent", "M", "path", "Persist to", "The file sessions and retained messages are kept in across restarts; on puts it in the state directory.", "MQTT", {}, "on"},
+    {"--persistent", "M", "path", "Persist to", "The file sessions and retained messages are kept in across restarts, an absolute path; --persistent alone keeps it under the state directory.", "MQTT", {}, "/var/lib/socketley/mqtt/broker.snapshot"},
     {"--persistent-interval", "M", "duration", "Write every", "How often what changed reaches that file.", "MQTT", {}, "1s"},
     {"--max-packet", "M", "size", "Max packet", "The largest packet a client may send; 256K unless given.", "MQTT limits", {}, "256K"},
     {"--session-expiry", "M", "duration", "Session expiry", "The longest a session outlives its connection; 1d unless given.", "MQTT limits", {}, "1d"},

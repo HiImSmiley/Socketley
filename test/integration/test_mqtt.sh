@@ -51,7 +51,7 @@ out=$("$BIN" create mqtt x5 -p "$P" --anonymous --listen unix:/tmp/x.sock 2>&1);
 [ "$rc" -eq 1 ] && ok || bad "--listen unix: is refused" "rc $rc: $out"
 "$BIN" remove x5 >/dev/null 2>&1
 
-"$BIN" create mqtt m -p "$P" --anonymous --persistent on --max-packet 64K --session-expiry 1h -s >/dev/null 2>&1 \
+"$BIN" create mqtt m -p "$P" --anonymous --persistent --max-packet 64K --session-expiry 1h -s >/dev/null 2>&1 \
     && ok || bad "a broker is made and started" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$P" || bad "the broker listens" "$(tail -5 "$SOCKETLEY_DLOG")"
 
@@ -598,13 +598,13 @@ tally < <(run main)
 st=$("$BIN" stats m 2>&1)
 case "$st" in *"sessions:"*"retained:"*"received_qos1:"*"sent_qos2:"*"connects:"*) ok ;; *) bad "stats name the sessions, the retained messages and the flows" "$st" ;; esac
 cfg=$("$BIN" show m 2>&1)
-case "$cfg" in *'"anonymous": true'*'"max_packet": 65536'*'"session_expiry": 3600'*'"persistent_path": "on"'*) ok ;;
+case "$cfg" in *'"anonymous": true'*'"max_packet": 65536'*'"session_expiry": 3600'*'"persistent_path": "'*'/mqtt/m.snapshot"'*) ok ;;
     *) bad "show carries the broker's settings" "$cfg" ;; esac
 out=$("$BIN" edit m --max-sessions 5 2>&1); rc=$?
 case "$out" in *"cannot be changed with \`edit\`"*"import"*"--restart"*) [ "$rc" -eq 1 ] && ok || bad "edit refuses a broker's own flag with exit 1" "rc $rc" ;;
     *) bad "edit sends a broker's own flag to import" "rc $rc: $out" ;; esac
 [ -s "$HOME/.local/share/socketley/mqtt/m.snapshot" ] || [ -n "$(find "$HOME" -name m.snapshot -size +0 2>/dev/null)" ] \
-    && ok || bad "--persistent on keeps the snapshot under the state directory" "$(find "$HOME" -name '*.snapshot')"
+    && ok || bad "a bare --persistent keeps the snapshot under the state directory" "$(find "$HOME" -name '*.snapshot')"
 
 # Stopped and started: sessions, queues and retained messages come back from the snapshot.
 "$BIN" stop m >/dev/null 2>&1 && "$BIN" start m >/dev/null 2>&1
@@ -656,7 +656,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 [ -z "$left" ] && ok || bad "remove takes the broker's snapshot under the state directory with it" "$left"
-"$BIN" create mqtt m -p "$P" --anonymous --persistent on -s >/dev/null 2>&1
+"$BIN" create mqtt m -p "$P" --anonymous --persistent -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$P" || bad "a broker of the same name is made again" "$(tail -3 "$SOCKETLEY_DLOG")"
 got=$(PYTHONPATH="$HERE" python3 - "$P" <<'PY' 2>&1
 import sys

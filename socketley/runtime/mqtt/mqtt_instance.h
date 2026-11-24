@@ -58,8 +58,12 @@ public:
     uint32_t get_max_sessions() const { return m_max_sessions; }
     void set_keepalive_max(uint16_t s) { m_keepalive_max = s; }
     uint16_t get_keepalive_max() const { return m_keepalive_max; }
-    // --persistent: the snapshot file, "on" for the default one under the state directory.
-    void set_persistent(std::string_view path) { m_persistent = std::string(path); }
+    // --persistent: the snapshot file, mqtt_default_snapshot() for a bare --persistent. "on", which the state of a
+    // broker made before kept for that file, is read as its path, and the next save writes the path.
+    void set_persistent(std::string_view path)
+    {
+        m_persistent = path == "on" ? mqtt_default_snapshot(get_name()) : std::string(path);
+    }
     std::string_view get_persistent() const { return m_persistent; }
     std::string snapshot_path() const;
     void set_persist_interval(uint32_t secs) { m_persist_interval = secs; }

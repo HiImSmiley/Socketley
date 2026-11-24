@@ -41,7 +41,7 @@ std::string mqtt_instance::snapshot_path() const
     if (m_persistent.empty())
         return {};
     // A shard of several keeps its own file, since each holds the sessions of the clients connected to it.
-    std::string path = m_persistent == "on" ? mqtt_default_snapshot(get_name()) : m_persistent;
+    std::string path = m_persistent;
     if (get_shards() > 1)
         path += "." + std::to_string(get_shard_index());
     return path;

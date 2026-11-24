@@ -28,7 +28,7 @@ EOF
 
 socketley create cache telemetry -p 6390 -s
 socketley create mqtt broker --users "$DIR/users" --acl "$DIR/acl" --routes "$DIR/routes" \
-    --ws 8083 --persistent on -s
+    --ws 8083 --persistent -s
 sleep 0.5
 
 # What a device sends, and what an app hears.

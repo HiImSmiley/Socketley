@@ -3,7 +3,7 @@
 -- =============================================================================
 --
 -- USAGE:
---   socketley create mqtt games --anonymous --persistent on -s
+--   socketley create mqtt games --anonymous --persistent -s
 --   socketley create server referee -p 9000 --lua examples/mqtt/game-moves.lua -s
 --   mosquitto_sub -i alice -c -q 1 -t 'game/42/#' -v    # a player's session
 --   echo 'move 42 e2e4' | nc -q2 localhost 9000          # the referee takes a move

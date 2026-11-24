@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Three refusals are new, and a setup that relied on what they refuse needs a change:
+Four refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -15,7 +15,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   object that only its own ACL would let a user read, unless they can read that ACL;
 - a storage runtime's SMB port closes a connection from an address on the Internet
   before it negotiates; only this machine, private networks and carrier or mesh
-  addresses (100.64.0.0/10) are served.
+  addresses (100.64.0.0/10) are served;
+- a broker's `--persistent on` is refused: `--persistent` alone keeps its snapshot
+  under the state directory, and `--persistent /path` names a file of its own
+  (in a setup's Lua, `persistent = true` and `persistent = "/path"`).
 
 ### Fixed
 

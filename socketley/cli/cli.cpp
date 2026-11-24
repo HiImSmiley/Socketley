@@ -848,8 +848,9 @@ std::string cli_caller_path(std::string_view flag, std::string_view value)
         if (!std::filesystem::exists(value, ec))
             return std::string(value);
     }
-    // A broker's --persistent on asks for the file under the state directory, which the daemon names.
-    if (flag == "--persistent" && value == "on")
+    // A bare --persistent (a broker's file under the state directory) is followed by the next flag, which is no
+    // path; and an on after it goes as typed, for the daemon to refuse with what to write instead.
+    if (flag == "--persistent" && (value == "on" || value.starts_with('-')))
         return std::string(value);
     std::string_view prefix;
     bool is_path = false;

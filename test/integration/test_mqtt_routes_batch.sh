@@ -37,7 +37,7 @@ cat > "$T/routes" <<'EOF'
 log/#             storage://raw/logs/%Y/
 chat/#            server://chat
 EOF
-"$BIN" create mqtt edge -p "$PE" --anonymous --routes "$T/routes" --persistent on -s >/dev/null 2>&1 \
+"$BIN" create mqtt edge -p "$PE" --anonymous --routes "$T/routes" --persistent -s >/dev/null 2>&1 \
     && ok || bad "a broker with topic rules is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for p in "$PT" "$PV" "$PE"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -5 "$SOCKETLEY_DLOG")"; done
 curl -s -o /dev/null -X PUT "http://127.0.0.1:$PT/logs"

@@ -76,7 +76,7 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 HOOK_PID=$!
 export HOOKLOG="$T/hook.log"
-"$BIN" create mqtt edge -p "$PE" --anonymous --routes "$T/routes" --persistent on -s >/dev/null 2>&1 \
+"$BIN" create mqtt edge -p "$PE" --anonymous --routes "$T/routes" --persistent -s >/dev/null 2>&1 \
     && ok || bad "a broker with topic rules is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for p in "$PK" "$PD" "$PE"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -5 "$SOCKETLEY_DLOG")"; done
 

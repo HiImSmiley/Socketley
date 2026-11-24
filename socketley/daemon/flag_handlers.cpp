@@ -1520,7 +1520,8 @@ int parse_cache_flags(cache_instance* cache, const parsed_args& pa, size_t& i,
     {
         case fnv1a("--persistent"):
         {
-            if (i + 1 >= pa.count)
+            // The next flag is no path, which the CLI now passes as typed after a --persistent (a broker's is bare).
+            if (i + 1 >= pa.count || pa.args[i + 1].starts_with('-'))
             {
                 flag_out() << "--persistent requires a file path\n";
                 return 1;
@@ -3265,15 +3266,20 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
             mq->set_ws_port(static_cast<uint16_t>(port));
             return 0;
         }
-        // The snapshot file, `on` for one under the state directory.
+        // The snapshot file: alone, the one under the state directory; with a value that begins with a slash,
+        // that file. Any other word after it is the next argument, as the value of a bare switch would be; `on`,
+        // the word this was once asked for with, is refused rather than taken for one.
         case fnv1a("--persistent"):
-            if (next != "on" && (next.empty() || next.front() != '/'))
+            if (next == "on")
             {
-                flag_out() << "--persistent requires the absolute path of a file, or on for one under the state "
-                             "directory\n";
+                flag_out() << "--persistent takes no on: write --persistent without a value for the file under the "
+                             "state directory, or --persistent /path for a file of its own\n";
                 return 1;
             }
-            mq->set_persistent(pa.args[++i]);
+            if (!next.empty() && next.front() == '/')
+                mq->set_persistent(pa.args[++i]);
+            else
+                mq->set_persistent(mqtt_default_snapshot(mq->get_name()));
             return 0;
         case fnv1a("--persistent-interval"):
         {

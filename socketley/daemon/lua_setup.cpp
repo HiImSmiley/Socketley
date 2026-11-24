@@ -9,6 +9,7 @@
 #include "type_manifest.h"
 #include "../cli/command_hashing.h"
 #include "../cli/runtime_type_parser.h"
+#include "../runtime/mqtt/mqtt_instance.h"
 
 namespace lua_setup
 {
@@ -24,6 +25,8 @@ enum class key_kind : uint8_t
     number,     // --flag <number>
     scalar,     // --flag <string or number>, for values like 256M and 0-3
     boolean,    // --flag, emitted only when the value is true
+    // --flag <path>, or --flag alone for true: a broker's --persistent, whose file is then under the state directory
+    path_or_switch,
     list,       // --flag a,b,c
     list_semi,  // --flag a;b;c
 };
@@ -98,7 +101,7 @@ constexpr config_key config_keys[] = {
     { "redirect_https",     "--redirect-https",     key_kind::integer },
 
     // ── Cache ───────────────────────────────────────────────────────────────
-    { "persistent",         "--persistent",         key_kind::text    },
+    { "persistent",         "--persistent",         key_kind::path_or_switch },
     { "persistent_interval","--persistent-interval",key_kind::scalar  },
     { "maxmemory",          "--maxmemory",          key_kind::scalar  },
     { "eviction",           "--eviction",           key_kind::text    },
@@ -237,6 +240,8 @@ std::vector<std::pair<std::string, socketley::json::jvalue>> settings_of(const s
     using socketley::json::jvalue;
     std::vector<std::pair<std::string, jvalue>> out;
     const auto flags = runtime_schema::flags_for(type);
+    const jvalue* name_v = socketley::json::member(state, "name");
+    const std::string runtime_name = name_v && name_v->k == jvalue::kind::string ? name_v->s : std::string();
     std::string bash;
     for (const auto& [key, v] : state.members)
     {
@@ -273,6 +278,14 @@ std::vector<std::pair<std::string, socketley::json::jvalue>> settings_of(const s
             (v.k == jvalue::kind::string && v.s.empty()) || (v.k == jvalue::kind::array && v.items.empty()))
             continue;
         jvalue value = v;
+        // A broker's file under the state directory is the key's true, which says it on another machine too.
+        if (kind == key_kind::path_or_switch && type == runtime_mqtt && v.k == jvalue::kind::string &&
+            v.s == mqtt_default_snapshot(runtime_name))
+        {
+            value   = jvalue{};
+            value.k = jvalue::kind::boolean;
+            value.b = true;
+        }
         // A list the state keeps as one string of its entries is a table of them.
         if ((kind == key_kind::list || kind == key_kind::list_semi) && v.k == jvalue::kind::string)
         {
@@ -462,6 +475,14 @@ std::string emit_key(const config_key& key, const sol::table& entry, const std::
             return {};
         }
 
+        case key_kind::path_or_switch:
+            if (obj.get_type() == sol::type::boolean)
+            {
+                if (obj.as<bool>())
+                    words.emplace_back(key.flag);
+                return {};
+            }
+            [[fallthrough]];
         case key_kind::text:
         case key_kind::scalar:
         {
@@ -472,11 +493,16 @@ std::string emit_key(const config_key& key, const sol::table& entry, const std::
                 value = number_to_text(obj.as<double>());
             else if (key.kind == key_kind::scalar)
                 return name + ": expected a string or a number\n";
+            else if (key.kind == key_kind::path_or_switch)
+                return name + ": expected a path, or true\n";
             else
                 return name + ": expected a string\n";
 
             if (value.empty())
                 return name + ": the value is empty\n";
+            // Which a path beside the setup would make a file called on.
+            if (key.kind == key_kind::path_or_switch && value == "on")
+                return name + ": takes no \"on\": write " + name + " = true for the file under the state directory\n";
             std::string resolved = beside(base, key.flag, value);
             if (std::string why = refuse_whitespace(key.name, resolved); !why.empty())
                 return why;

@@ -17971,7 +17971,7 @@ A storage's events and a script's messages reach its subscribers.
 .nf
 socketley mqtt passwd /etc/socketley/mqtt.users sensor\-17
 socketley create mqtt broker \-\-users /etc/socketley/mqtt.users \e
-    \-\-acl /etc/socketley/mqtt.acl \-\-ws 8083 \-\-persistent on \-s
+    \-\-acl /etc/socketley/mqtt.acl \-\-ws 8083 \-\-persistent \-s
 socketley create mqtt devices \-p 8883 \-\-tls \-\-cert dev.pem \-\-key dev.key \e
     \-\-ca devices\-ca.pem \-\-routes /etc/socketley/mqtt.routes \-s
 .fi
@@ -18448,12 +18448,19 @@ above).
 .BI "\-\-ws " port
 A second port, which serves MQTT over WebSocket.
 .TP
-.BI "\-\-persistent " file \fR|\fBon
-The snapshot file that sessions and retained messages are kept in.
-.B on
-means
+.BR \-\-persistent " [\fIfile\fR]"
+The snapshot that sessions and retained messages are kept in. Alone, it is
 .IB state /mqtt/ name .snapshot
-under the state directory.
+under the state directory, which
+.B remove
+takes with the broker; with an absolute path, that file. A word after it that
+does not begin with a slash is the next argument, and
+.B "\-\-persistent on"
+is refused: write
+.B \-\-persistent
+without a value. In a setup's Lua,
+.B "persistent = true"
+is the flag alone.
 .TP
 .BI "\-\-persistent\-interval " duration
 How often changes are written to the snapshot. Default: 1s.
@@ -22877,7 +22884,7 @@ client_cert                \-\-client\-cert
 client_key                 \-\-client\-key
 sidecar (bool)             \-\-sidecar
 \(em\(em cache \(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em\(em
-persistent                 \-\-persistent
+persistent                 \-\-persistent     a path; a broker's true is the flag alone
 persistent_interval        \-\-persistent\-interval     5m, 30s, 1h
 maxmemory                  \-\-maxmemory     256M, or a byte count
 eviction                   \-\-eviction
