@@ -17,12 +17,12 @@ inline constexpr uint8_t fi_directory = 1, fi_full_directory = 2, fi_both_direct
                          fi_names = 12, fi_disposition = 13, fi_position = 14, fi_mode = 16, fi_alignment = 17,
                          fi_all = 18, fi_allocation = 19, fi_end_of_file = 20, fi_alternate_name = 21,
                          fi_stream = 22, fi_network_open = 34, fi_attribute_tag = 35, fi_id_both_directory = 37,
-                         fi_id_full_directory = 38, fi_disposition_ex = 64, fi_posix = 100,
+                         fi_id_full_directory = 38, fi_normalized_name = 48, fi_disposition_ex = 64, fi_posix = 100,
                          // A file's extended attributes, as a list of FILE_FULL_EA_INFORMATION (MS-FSCC 2.4.15).
                          fi_full_ea = 15;
 // File system information classes.
-inline constexpr uint8_t fs_volume = 1, fs_size = 3, fs_device = 4, fs_attribute = 5, fs_full_size = 7,
-                         fs_object_id = 8, fs_sector_size = 11;
+inline constexpr uint8_t fs_volume = 1, fs_size = 3, fs_device = 4, fs_attribute = 5, fs_control = 6,
+                         fs_full_size = 7, fs_object_id = 8, fs_sector_size = 11;
 
 // One name of a listing, or the file a QUERY_INFO asks of.
 struct info_entry

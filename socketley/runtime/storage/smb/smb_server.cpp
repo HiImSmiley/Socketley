@@ -370,6 +370,28 @@ bool parse_full_ea_list(std::string_view in, std::vector<std::pair<std::string, 
     }
 }
 
+// The part of an information class's answer before its variable name or list, the whole answer where it has none.
+size_t fixed_part(uint8_t type, uint8_t info_class, size_t whole)
+{
+    if (type == info_file)
+        switch (info_class)
+        {
+            case fi_name: case fi_alternate_name: case fi_normalized_name: return 4;
+            case fi_all:                          return 100;
+            case fi_stream:                       return 24;
+            case fi_full_ea:                      return 0;
+            default:                              return whole;
+        }
+    if (type == info_filesystem)
+        switch (info_class)
+        {
+            case fs_volume:    return 18;
+            case fs_attribute: return 12;
+            default:           return whole;
+        }
+    return 0;
+}
+
 bool same_name(std::string_view a, std::string_view b)
 {
     std::string fa, fb;
@@ -497,7 +519,20 @@ info_entry connection::entry_of(const open& o) const
     e.uid            = o.n.has_posix ? o.n.uid : o.posix_uid;
     e.gid            = o.n.has_posix ? o.n.gid : o.posix_gid;
     e.delete_pending = o.delete_on_close;
-    e.access         = o.writable ? access_all : access_read;
+    // The access the open was granted (FileAccessInformation, MS-FSCC 2.4.1): what it asked, generic rights as the
+    // file rights they stand for, MAXIMUM_ALLOWED as what the share lets it do (smbtorture smb2.getinfo.granted).
+    uint32_t granted = o.access & 0x01FF01FFu;
+    if (o.access & 0x80000000u)
+        granted |= 0x00120089u;   // GENERIC_READ
+    if (o.access & 0x40000000u)
+        granted |= 0x00120116u;   // GENERIC_WRITE
+    if (o.access & 0x20000000u)
+        granted |= 0x001200A0u;   // GENERIC_EXECUTE
+    if (o.access & 0x10000000u)
+        granted |= 0x001F01FFu;   // GENERIC_ALL
+    if (o.access & access_maximum)
+        granted |= o.writable ? access_all : access_read;
+    e.access         = granted;
     return e;
 }
 
@@ -3873,6 +3908,16 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 r(status::cannot_delete, {});
                 return;
             }
+            // A hidden or system file is overwritten only by a CREATE that asks it to stay so (MS-FSA 2.1.5.1.2.1,
+            // smbtorture smb2.dosmode).
+            if (!dir && n2.err == fs::fs_err::ok &&
+                (q.disposition == disp_supersede || q.disposition == disp_overwrite || q.disposition == disp_overwrite_if))
+                if (const uint32_t had = basics_of(n2).attributes & (attr_hidden | attr_system);
+                    had & ~q.attributes)
+                {
+                    r(status::access_denied, {});
+                    return;
+                }
             // The share modes first: what another open refuses, or refuses it, is a sharing violation.
             const std::string held = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
             fs::open_ask ask;
@@ -5206,6 +5251,12 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
         r(status::invalid_parameter, {});
         return;
     }
+    // Nothing asked is nothing read, at whatever offset (smbtorture smb2.rw.invalid, as Windows answers).
+    if (q.length == 0 && q.minimum == 0)
+    {
+        r(status::success, build_read_head(0));
+        return;
+    }
     // A named stream's bytes are held by the open.
     if (!o->stream.empty())
     {
@@ -5670,6 +5721,13 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         }
         if (data.size() > q.output_length)
         {
+            // Less than a class's fixed part is no answer at all (INFO_LENGTH_MISMATCH); of a name or list after
+            // it, as much as there is room for (BUFFER_OVERFLOW) (MS-SMB2 3.3.5.20, smbtorture getinfo buffercheck).
+            if (q.output_length < fixed_part(q.type, q.info_class, data.size()))
+            {
+                r(status::info_length_mismatch, {});
+                return;
+            }
             data.resize(q.output_length);
             r(status::buffer_overflow, build_buffer_resp(data));
             return;
@@ -6233,8 +6291,8 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             const int64_t created = ns_of(le64(q.buffer, 0)), accessed = ns_of(le64(q.buffer, 8)),
                           written = ns_of(le64(q.buffer, 16)), changed = ns_of(le64(q.buffer, 24));
             const uint32_t attrs = le32(q.buffer, 32);
-            // A folder is never temporary (MS-FSA 2.1.5.14.2).
-            if (o->directory && (attrs & attr_temporary))
+            // A folder is never temporary, nor a file a folder (MS-FSA 2.1.5.14.2).
+            if ((o->directory && (attrs & attr_temporary)) || (!o->directory && (attrs & attr_directory)))
             {
                 r(status::invalid_parameter, {});
                 return;

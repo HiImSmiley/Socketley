@@ -605,13 +605,13 @@ struct client
         return h.status;
     }
 
-    uint32_t query_info(const file_id& id, uint8_t type, uint8_t cls, std::string& out)
+    uint32_t query_info(const file_id& id, uint8_t type, uint8_t cls, std::string& out, uint32_t room = 4096)
     {
         std::string b;
         p16(b, 41);
         b += static_cast<char>(type);
         b += static_cast<char>(cls);
-        p32(b, 4096);
+        p32(b, room);
         p16(b, 0);
         p16(b, 0);
         p32(b, 0);
@@ -620,7 +620,7 @@ struct client
         b += id_bytes(id);
         header h;
         const std::string body = send(cmd::query_info, b, h);
-        if (h.status == status::success)
+        if (h.status == status::success || h.status == status::buffer_overflow)
             out = body.substr(8, g32(body, 4));
         return h.status;
     }
@@ -2418,4 +2418,70 @@ TEST_CASE("a rename breaks the other leases' handles as it is taken, before its 
     CHECK(breaks[0].first == key2);
     CHECK(breaks[0].second == R);
     a.store.release_commits();
+}
+
+TEST_CASE("QUERY_INFO and READ as Windows answers them (smbtorture getinfo, rw, setinfo, dosmode)")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    // getinfo.granted: the access granted, not the share's most -- FILE_EXECUTE | FILE_READ_ATTRIBUTES.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000020 | 0x00000080) == status::success);
+    std::string out;
+    REQUIRE(c.query_info(f, info_file, fi_access, out) == status::success);
+    CHECK(g32(out, 0) == (0x00000020u | 0x00000080u));
+    // getinfo buffercheck: short of a fixed class is INFO_LENGTH_MISMATCH; of a name after the fixed part, the part.
+    CHECK(c.query_info(f, info_file, fi_basic, out, 39) == status::info_length_mismatch);
+    CHECK(c.query_info(f, info_file, fi_name, out, 3) == status::info_length_mismatch);
+    CHECK(c.query_info(f, info_file, fi_name, out, 6) == status::buffer_overflow);
+    CHECK(out.size() == 6);
+    // getinfo.normalized, fsinfo: FileNormalizedNameInformation and FileFsControlInformation are answered.
+    CHECK(c.query_info(f, info_file, fi_normalized_name, out) == status::success);
+    CHECK(c.query_info(f, info_filesystem, fs_control, out) == status::success);
+    CHECK(out.size() == 48);
+    REQUIRE(c.close(f) == status::success);
+    // rw.invalid: nothing asked at the end, or far past it, is nothing read, and a success.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f) == status::success);
+    std::string got = "x";
+    CHECK(c.read(f, 20, 0, got) == status::success);
+    CHECK(got.empty());
+    CHECK(c.read(f, 0x7FFFFFFFFFFFFFFFull, 0, got) == status::success);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("a file is never set a folder, and a hidden file is overwritten only by a CREATE that keeps it hidden")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const auto set_attributes = [&c](const file_id& id, uint32_t attributes)
+    {
+        std::string info(32, '\0');
+        p32(info, attributes);
+        p32(info, 0);
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_basic);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += client::id_bytes(id);
+        header h;
+        c.send(cmd::set_info, b + info, h);
+        return h.status;
+    };
+    file_id f;
+    REQUIRE(c.create("hid.txt", disp_create, 0, f) == status::success);
+    CHECK(set_attributes(f, attr_directory) == status::invalid_parameter);   // smbtorture smb2.setinfo
+    REQUIRE(set_attributes(f, attr_hidden) == status::success);
+    REQUIRE(c.close(f) == status::success);
+    // smbtorture smb2.dosmode: OVERWRITE_IF asking NORMAL of a hidden file, ACCESS_DENIED; asking HIDDEN, it goes.
+    CHECK(c.create("hid.txt", disp_overwrite_if, 0, f, 0x0012019f, 7, attr_normal) == status::access_denied);
+    REQUIRE(c.create("hid.txt", disp_overwrite_if, 0, f, 0x0012019f, 7, attr_hidden) == status::success);
+    REQUIRE(c.close(f) == status::success);
 }

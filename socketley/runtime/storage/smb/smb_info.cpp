@@ -200,6 +200,8 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
         case fi_mode:        put32(out, 0); break;
         case fi_alignment:   put32(out, 0); break;
         case fi_name:        name(); break;
+        // The name as the share has it, which is the name it was opened by (MS-FSCC 2.4.30): no 8.3 names to expand.
+        case fi_normalized_name: name(); break;
         case fi_all:
             basic();
             standard();
@@ -288,6 +290,17 @@ std::string fs_info(uint8_t c, const volume& v)
             put64(out, v.free_units);
             put32(out, 8);
             put32(out, 512);
+            break;
+        // FileFsControlInformation (MS-FSCC 2.5.2): no content-indexing filters and no default quota -- the space a
+        // share shows is its own (Quota tab), not a per-user one this asks for.
+        case fs_control:
+            put64(out, 0);
+            put64(out, 0);
+            put64(out, 0);
+            put64(out, ~uint64_t{0});
+            put64(out, ~uint64_t{0});
+            put32(out, 0);
+            put32(out, 0);
             break;
         case fs_object_id:
             out.append(64, '\0');

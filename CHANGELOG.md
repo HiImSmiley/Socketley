@@ -422,6 +422,14 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB: FileAccessInformation gives the access an open was granted, not the
+  share's most. A too-small buffer for a fixed-size information class answers
+  INFO_LENGTH_MISMATCH. FileNormalizedNameInformation and
+  FileFsControlInformation are answered. A READ of length 0 succeeds at any
+  offset. Setting DIRECTORY on a file is refused, and so is overwriting a
+  hidden or system file without asking to keep those attributes, as Windows
+  refuses both.
+
 - SMB: re-authentication on a session works. A client signing in again on its
   session (as Windows does when its Kerberos ticket is renewed) keeps the
   session, its keys and its open files; a re-authentication that fails ends
