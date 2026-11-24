@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -308,6 +309,9 @@ struct segment
         // What a search makes of a start and keeps with the segment (the ranks of its documents by field and place,
         // search.cpp), by a key of its own.
         std::unordered_map<std::string, std::shared_ptr<const void>> derived;
+        // The derived entries in the order they were kept, and their bytes: the oldest let go past a bound.
+        std::deque<std::pair<std::string, size_t>> derived_order;
+        size_t derived_bytes{0};
         size_t bytes{0};
     };
     std::shared_ptr<prefix_cache> prefixes{std::make_shared<prefix_cache>()};

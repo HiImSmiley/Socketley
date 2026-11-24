@@ -492,11 +492,7 @@ public:
             made->place.emplace_back(d, bitmap::from_sorted(docs));
             bytes += made->place.back().second.memory();
         }
-        std::lock_guard lock(s.prefixes->mu);
-        auto [it, fresh] = s.prefixes->derived.try_emplace(key, made);
-        if (fresh)
-            s.prefixes->bytes += bytes;
-        return std::static_pointer_cast<const prefix_rank_sets>(it->second);
+        return keep_derived(s, key, std::move(made), bytes);
     }
     // The words of a term in segment i: the word itself where it is there, and the words under it where `range`.
     template <typename F>
@@ -512,17 +508,28 @@ public:
                 fn(at);
         }
     }
-    // Kept with the segment unless its derived ranks already hold 256 MiB; made either way.
+    // Kept with the segment, the oldest kept let go once they hold more than 512 MiB.  (Kept no more past a bound, a
+    // segment merged whole from ten filled it at once and every search after made its groups again: 4x the CPU.)
     template <typename T>
     std::shared_ptr<const T> keep_derived(const segment& s, const std::string& key, std::shared_ptr<T> made, size_t bytes)
     {
-        std::lock_guard lock(s.prefixes->mu);
-        if (s.prefixes->bytes > (size_t{256} << 20))
-            return made;
-        auto [it, fresh] = s.prefixes->derived.try_emplace(key, made);
-        if (fresh)
-            s.prefixes->bytes += bytes;
-        return std::static_pointer_cast<const T>(it->second);
+        auto& c = *s.prefixes;
+        std::lock_guard lock(c.mu);
+        auto [it, fresh] = c.derived.try_emplace(key, made);
+        if (!fresh)
+            return std::static_pointer_cast<const T>(it->second);
+        c.derived_order.emplace_back(key, bytes);
+        c.derived_bytes += bytes;
+        c.bytes += bytes;
+        while (c.derived_bytes > (size_t{512} << 20) && c.derived_order.size() > 1)
+        {
+            const auto& [old, n] = c.derived_order.front();
+            c.derived.erase(old);
+            c.derived_bytes -= n;
+            c.bytes -= std::min(c.bytes, n);
+            c.derived_order.pop_front();
+        }
+        return made;
     }
     template <typename T>
     std::shared_ptr<const T> kept_derived(const segment& s, const std::string& key)
