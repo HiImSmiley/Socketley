@@ -84,12 +84,14 @@ inst=$(awk '$2=="PTR" && $1=="_mqtt._tcp.local." {$1=$2=$3=""; sub(/^ +/, ""); p
 has "its SRV names the port and the host" "$(ask "${inst%.}" SRV)" "0 0 18830 $H.local."
 has "listed among the service types" "$(ask _services._dns-sd._udp.local PTR)" "_mqtt._tcp.local."
 "$BIN" stop broker >/dev/null 2>&1
-sleep 3
+# The machine's service list is rewritten by the daemon and read again by the resolver's tick: up to 10 s.
+for _ in $(seq 1 10); do sleep 1; case "$(ask _mqtt._tcp.local PTR)" in *"broker on $H"*) ;; *) break ;; esac; done
 lacks "gone once it stops" "$(ask _mqtt._tcp.local PTR)" "broker on $H"
 
 # ── guard ───────────────────────────────────────────────────────────────────
 python3 "$HERE/lib_mdns.py" ttl64 10.250.0.1 "$H.local" 2>/dev/null
-sleep 0.6
+# The responder's thread reads it between its own sends, which the goodbyes above can hold for a while: up to 3 s.
+for _ in $(seq 1 30); do [ "$(st mdns_refused_ttl)" -ge 1 ] 2>/dev/null && break; sleep 0.1; done
 if [ "$(st mdns_refused_ttl)" -ge 1 ] 2>/dev/null; then ok "a TTL-64 packet ignored and counted"; else
     bad "a TTL-64 packet ignored and counted" "$(st mdns_refused_ttl)"; fi
 
