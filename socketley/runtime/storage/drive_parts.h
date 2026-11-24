@@ -62,6 +62,37 @@ inline constexpr std::string_view apply_magic     = std::string_view("SKLAPJ\x01
 inline constexpr std::string_view apply_end_magic = std::string_view("SKLAPJ\xff\x00", 8);
 // The infix of an apply journal's name in tmp/, after the owner's "<shard>".
 inline constexpr std::string_view apply_infix     = ".apply-";
+
+// ─── THE DURABLE JOURNAL ────────────────────────────────────────────────────
+// What an NFS COMMIT or a FILE_SYNC WRITE makes durable without a version (fs::staging::make_durable), in the bucket's
+// tmp/ as `<owner shard>.durable-<random>`:
+//   head     magic, its length, then the key, the inode and device of the object's file it was written over, the
+//            version that file is (a journal record), the offset of the bytes in that file; the CRC32C of it all
+//   records  appended as the commits come: 'W' an offset into the bytes, a length and the bytes, or 'S' the size the
+//            bytes are then (one that grew without a write); each kind, offset, length, bytes and the CRC32C of them
+// Synced after each append. A record a crash cut short, or one whose CRC fails, ends it. The commit of the version
+// removes it; a reader or opener of the key, or the next start, first makes the version of the object it was written
+// over and the records in it, and removes it then. One over a file that is no longer that version is stale and goes.
+inline constexpr std::string_view durable_infix = ".durable-";
+struct durable_record
+{
+    char     kind{'W'};
+    uint64_t off{0};
+    uint64_t len{0};
+    uint64_t at{0};   // where its bytes start in the journal
+};
+struct durable_journal
+{
+    std::string key;
+    uint64_t    ino{0}, dev{0}, data_off{0};
+    object_meta base;
+    std::vector<durable_record> records;
+    uint64_t    end{0};   // the length of the journal's sound part
+};
+std::string encode_durable_head(std::string_view key, uint64_t ino, uint64_t dev, uint64_t data_off, const object_meta& base);
+std::string encode_durable_record(char kind, uint64_t off, std::string_view bytes);
+// The journal open on `fd`, its sound records; false where its head is not sound.
+bool read_durable_journal(int fd, durable_journal& out);
 inline constexpr size_t           apply_trailer_len = 16;
 
 struct apply_range

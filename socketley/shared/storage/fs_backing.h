@@ -269,6 +269,12 @@ public:
     // A file made by this open and not yet written, seen by the drives' stat and listings from now on as it grows,
     // and by S3 once it is committed; by default commit_visible(), whose object every protocol sees.
     virtual void show_open(std::function<void(fs_err)> cb) { commit_visible(std::move(cb)); }
+    // The bytes written so far made durable, no new version made of them (an NFS COMMIT, a FILE_SYNC WRITE): the
+    // ranges written since the last such call into a journal beside the object, synced once, no digest taken. The
+    // version comes with the next commit() (a CLOSE, a quiet spell) or, should another reader or opener come first, the
+    // store's own (the key is materialized before it is served); a start makes it from the journal. A backing that
+    // cannot keep such a journal commits as commit() does.
+    virtual void make_durable(std::function<void(fs_err)> cb) { commit(std::move(cb)); }
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
     virtual bool settled() const { return false; }
     // [off, off + len), within the size, made a hole that reads zeros (FSCTL_SET_ZERO_DATA, NFS DEALLOCATE);

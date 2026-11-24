@@ -239,6 +239,11 @@ public:
         *m_alive = false;
         upload_over();
         charge(0);
+        // Bytes made durable and no version made of them: the store makes it, before anyone reads the key.
+        if (m_dfd >= 0)
+            m_run.m_loop.close_fd(m_dfd);
+        if (!m_dname.empty())
+            m_run.m_store.durable_orphan(m_bucket, m_key);
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
         if (m_under >= 0)
@@ -1095,6 +1100,159 @@ public:
         commit(std::move(cb));
     }
 
+    // The bytes written since the last call made durable in this staging's durable journal, synced once: no digest, no
+    // version (N3: an NFS COMMIT hashed its whole 8 MiB part again). Only where the store can make the version before
+    // anyone else reads or opens the key (one shard), over a plain object written in place, grown and not shrunk, and
+    // while the journal is under its bound; anything else commits.
+    void make_durable(std::function<void(fs::fs_err)> cb) override
+    {
+        if (!m_run.m_store.durable_defers() || m_under < 0 || !m_hdr || m_versioned || m_shrunk || m_consumed || m_pump ||
+            m_committing || m_renewing || m_doff > durable_bound || m_size < m_under_size)
+        {
+            commit(std::move(cb));
+            return;
+        }
+        if (m_since_durable.empty() && m_size == m_durable_size && !m_dname.empty())
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        // Writes wait while their ranges are taken, as for a commit.
+        m_committing = true;
+        auto self = shared_from_this();
+        auto ranges = std::make_shared<std::vector<std::pair<uint64_t, uint64_t>>>();
+        for (const auto& [a, b] : m_since_durable)
+            if (a < m_size)
+                ranges->push_back({a, std::min(b, m_size)});
+        const uint64_t size = m_size;
+        const bool fresh = m_dname.empty();
+        auto go = [this, self, cb, ranges, size, fresh](int jfd, std::string jname) mutable
+        {
+            if (!*m_alive)
+            {
+                if (fresh && jfd >= 0)
+                    ::close(jfd);
+                return;
+            }
+            const int tmpdir = m_run.m_store.tmp_dir_fd(m_bucket);
+            struct stat st{};
+            if ((fresh && (jfd < 0 || ::fstat(m_under, &st) != 0)) || tmpdir < 0)
+            {
+                if (fresh && jfd >= 0)
+                {
+                    ::close(jfd);
+                    m_run.m_store.drop_tmp(m_bucket, jname);
+                }
+                m_committing = false;
+                commit(std::move(cb));
+                return;
+            }
+            std::string head;
+            if (fresh)
+            {
+                m_dfd = jfd;
+                m_dname = jname;
+                m_doff = 0;
+                head = encode_durable_head(m_key, static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_dev),
+                                           m_under_off, m_under_meta);
+                // The name is this staging's from here; the store's count of tmp/ names in flight lets go of it.
+                m_run.m_store.drop_tmp(m_bucket, {});
+            }
+            auto ok = std::make_shared<bool>(false);
+            auto end = std::make_shared<uint64_t>(m_doff);
+            const int dfd = m_dfd, src = m_fd;
+            const uint64_t hdr = m_hdr;
+            const bool grew = size != m_durable_size;
+            m_run.m_hash.submit(m_lane, [=]()
+            {
+                uint64_t at = *end;
+                const auto put = [&](const std::string& s)
+                {
+                    size_t done = 0;
+                    while (done < s.size())
+                    {
+                        const ssize_t w = ::pwrite(dfd, s.data() + done, s.size() - done, static_cast<off_t>(at));
+                        if (w <= 0)
+                            return false;
+                        done += static_cast<size_t>(w);
+                        at += static_cast<uint64_t>(w);
+                    }
+                    return true;
+                };
+                bool good = head.empty() || put(head);
+                std::string buf;
+                for (auto [a, b] : *ranges)
+                    while (good && a < b)
+                    {
+                        const size_t n = static_cast<size_t>(std::min<uint64_t>(b - a, 1u << 20));
+                        buf.resize(n);
+                        good = ::pread(src, buf.data(), n, static_cast<off_t>(hdr + a)) == static_cast<ssize_t>(n) &&
+                               put(encode_durable_record('W', a, buf));
+                        a += n;
+                    }
+                if (good && grew)
+                    good = put(encode_durable_record('S', size, {}));
+                *ok = good && ::fdatasync(dfd) == 0 && (!fresh || ::fsync(tmpdir) == 0);
+                *end = at;
+            }, [this, self, cb, ok, end, size, fresh]() mutable
+            {
+                if (!*m_alive)
+                    return;
+                m_committing = false;
+                if (!*ok)
+                {
+                    // A record cut short ends the journal where it is read; the version is made now instead.
+                    commit(std::move(cb));
+                    return;
+                }
+                m_doff = *end;
+                m_since_durable.clear();
+                m_durable_size = size;
+                ++m_run.m_c.drive_durable_journaled;
+                if (fresh)
+                {
+                    std::weak_ptr<storage_staging> weak = std::static_pointer_cast<storage_staging>(self);
+                    m_run.m_store.durable_mark(m_bucket, m_key, m_dname, [weak](std::function<void()> done)
+                    {
+                        if (auto s = weak.lock())
+                            s->commit([done](fs::fs_err) { done(); });
+                        else
+                            done();
+                    });
+                }
+                auto queued = std::move(m_queued);
+                m_queued.clear();
+                auto held = std::move(m_held);
+                m_held.clear();
+                for (auto& h : held)
+                    h();
+                answered(std::move(cb), fs::fs_err::ok, std::move(queued));
+            });
+        };
+        if (fresh)
+            m_run.m_store.open_durable_journal(m_bucket, m_key, std::move(go));
+        else
+            go(m_dfd, m_dname);
+    }
+
+    // A version was committed: the durable journal is not needed, the store told so.
+    void retire_durable()
+    {
+        m_since_durable.clear();
+        m_durable_size = m_size;
+        if (m_dname.empty())
+            return;
+        if (m_dfd >= 0)
+        {
+            m_run.m_loop.close_fd(m_dfd);
+            m_dfd = -1;
+        }
+        if (const int td = m_run.m_store.tmp_dir_fd(m_bucket); td >= 0 && ::unlinkat(td, m_dname.c_str(), 0) != 0) {}
+        m_dname.clear();
+        m_doff = 0;
+        m_run.m_store.durable_unmark(m_bucket, m_key);
+    }
+
     void commit(std::function<void(fs::fs_err)> cb) override
     {
         // Asked by commit_visible() for this commit alone: a later one syncs.
@@ -1129,6 +1287,7 @@ public:
                                                : m_run.m_c.drive_commits_failed);
             if (e == fs::fs_err::ok && *alive)
             {
+                retire_durable();
                 charge(0);
                 if (m_versioned && m_versions_ms > 0 && !m_writer.empty())
                     summarize();
@@ -1924,7 +2083,8 @@ private:
             }
             // The key as it is now: another client's version since this staging began from it (an S3 PUT over an open
             // file) is kept, and this one goes beside it as a conflict copy (share_P76 6.4): nothing is lost.
-            m_run.m_store.stat_object(m_bucket, m_key, [this, self, meta, parts, part, cb](st sr,
+            // Its own key, which a durable journal of this staging may hold: not waited for.
+            m_run.m_store.stat_object_own(m_bucket, m_key, [this, self, meta, parts, part, cb](st sr,
                                                                                          const object_meta& now) mutable
             {
                 if (!*m_alive)
@@ -2495,11 +2655,31 @@ private:
         m_failing = false;
     }
 
+    // [a, b) into a set of ranges kept merged with the ones beside it.
+    static void merge_range(std::map<uint64_t, uint64_t>& m, uint64_t a, uint64_t b)
+    {
+        auto it = m.upper_bound(a);
+        if (it != m.begin() && std::prev(it)->second >= a)
+        {
+            --it;
+            a = it->first;
+            b = std::max(b, it->second);
+            it = m.erase(it);
+        }
+        while (it != m.end() && it->first <= b)
+        {
+            b = std::max(b, it->second);
+            it = m.erase(it);
+        }
+        m.emplace(a, b);
+    }
+
     // A range written through this staging, kept merged with the ones beside it.
     void written_range(uint64_t a, uint64_t b)
     {
         if (a >= b)
             return;
+        merge_range(m_since_durable, a, b);
         ++m_write_seq;
         if (m_tail && a < m_tail->start + m_tail->len && b > m_tail->start)
             m_tail.reset();
@@ -2693,6 +2873,16 @@ private:
     std::string  m_jnames[2];
     unsigned     m_jslot{0};
     bool         m_apply_unsynced{false};
+    // The durable journal make_durable() appends to (drive_parts.h), its descriptor and length; the ranges written
+    // since its last append, and the size it last said. Removed by the next commit of a version; left to the store
+    // (durable_orphan) when this staging ends without one.
+    std::string  m_dname;
+    int          m_dfd{-1};
+    uint64_t     m_doff{0};
+    std::map<uint64_t, uint64_t> m_since_durable;
+    uint64_t     m_durable_size{0};
+    // Past this a make_durable() commits a version instead, so a file kept open does not grow a journal without end.
+    static constexpr uint64_t durable_bound = 256ull << 20;
     uint64_t     m_size{0};
     // The room before the bytes, and the meta the commit writes into it.
     uint64_t     m_hdr{0};
@@ -2807,11 +2997,12 @@ public:
         };
         m_run.m_break_sinks[m_id] = m_sink;
         m_run.m_flush_sinks[m_id] = m_flush;
-        // A staging of the key committed: the handle reads the object it made, even once the key is renamed.
+        // A staging of the key committed: the handle reads the object it made, even once the key is renamed; past a
+        // durable journal's hold, which that commit lifts only once every handle is pinned again.
         *m_repin = [this](std::function<void()> done)
         {
             auto alive = m_alive;
-            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, done](open_result o)
+            m_run.m_store.open_object_own(m_bucket, m_key, 0, [this, alive, done](open_result o)
             {
                 if (!*alive)
                 {
@@ -6791,6 +6982,8 @@ std::string storage_run::drive_stats()
     line("share_rename_shape", m_c.drive_rename_shape);
     line("share_rename_journal", m_c.drive_rename_journal);
     line("share_rename_refused", m_c.drive_rename_refused);
+    line("share_durable_journaled", m_c.drive_durable_journaled);
+    line("share_durable_held", m_store.durable_held());
     const auto t = m_store.totals();
     line("av_clean", m_c.av_clean);
     line("av_found", m_c.av_found);

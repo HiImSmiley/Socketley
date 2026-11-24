@@ -144,6 +144,8 @@ struct storage_counters
     uint64_t drive_rename_shape{0};
     uint64_t drive_rename_journal{0};
     uint64_t drive_rename_refused{0};
+    // Appends to a durable journal (make_durable: an NFS COMMIT or FILE_SYNC WRITE made durable, no version made).
+    uint64_t drive_durable_journaled{0};
     uint64_t drive_moves_file{0};
     uint64_t drive_moves_dir{0};
     // Objects streamed to clamd after they were written (--clamav), by what it said; files waiting past the queue.
@@ -1792,6 +1794,7 @@ public:
     void lifecycle_done(uint64_t pass_id);
     // A HEAD finds the object as GetObjectAttributes does, which `attributes` answers instead.
     void op_get_object(const std::shared_ptr<conn>& c, bool head, bool attributes = false);
+    void op_get_object_now(const std::shared_ptr<conn>& c, bool head, bool attributes);
     // x-amz-expiration for the latest object `key`, when a lifecycle rule of its bucket will expire it.
     void expiration_header(std::string_view bucket, std::string_view key, const object_meta& m,
                            std::vector<std::pair<std::string, std::string>>& headers) const;

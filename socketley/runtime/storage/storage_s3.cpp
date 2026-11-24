@@ -2197,6 +2197,19 @@ void storage_run::read_part_list(const std::shared_ptr<conn>& c, const object_me
 
 void storage_run::op_get_object(const std::shared_ptr<conn>& c, bool head, bool attributes)
 {
+    // A key a drive made durable without a version is made first, then read (object_store::durable_hold).
+    std::weak_ptr<conn> weak = c;
+    if (m_store.durable_hold(c->req.bucket, c->req.key, [this, weak, head, attributes]()
+        {
+            if (auto cc = weak.lock(); cc && !cc->dead)
+                op_get_object_now(cc, head, attributes);
+        }))
+        return;
+    op_get_object_now(c, head, attributes);
+}
+
+void storage_run::op_get_object_now(const std::shared_ptr<conn>& c, bool head, bool attributes)
+{
     s3_request& q = c->req;
     if (head)
         ++m_c.heads;

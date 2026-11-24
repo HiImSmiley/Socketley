@@ -232,6 +232,8 @@ bool storage_run::open(std::string& err)
     recovery_report rep;
     if (!m_store.open(err, &rep))
         return false;
+    // Bytes a drive made durable before the stop, with no version made of them: made now (object_store.h).
+    m_store.durable_settle();
     if (m_store.mirror() && !m_store.open_removed(err))
         return false;
     if (!m_mpu.open(err))

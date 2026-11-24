@@ -2575,12 +2575,13 @@ void connection::do_write(const std::shared_ptr<compound>& c)
                 w.fixed(m_cfg.write_verifier);
                 done(c, op_write, ok, w.out());
             };
-            // FILE_SYNC and DATA_SYNC are committed before the answer; UNSTABLE by COMMIT or CLOSE.
+            // FILE_SYNC and DATA_SYNC are durable before the answer, UNSTABLE by COMMIT or CLOSE: durable, which is all
+            // they promise, with the version (its digest) made at CLOSE, or first for any other reader of the key.
             state_table::open_state* st2 = state_of(std::string(4, '\0') + other);
+            // Still dirty: the CLOSE makes the version.
             if (stable != unstable4 && st2 && st2->staging)
             {
-                st2->dirty = false;
-                st2->staging->commit([this, alive, answer, st = st2->staging](fs::fs_err ce)
+                st2->staging->make_durable([this, alive, answer, st = st2->staging](fs::fs_err ce)
                 {
                     if (!*alive)
                         return;
@@ -2629,11 +2630,9 @@ void connection::do_commit(const std::shared_ptr<compound>& c)
     // Every open of this file that wrote, committed.
     std::vector<std::shared_ptr<fs::staging>> todo;
     for (auto& [other, s] : m_st.states)
+        // Left dirty: what COMMIT makes durable, the CLOSE makes a version of.
         if (s.lock_of.empty() && s.key == c->cur.key && s.staging && s.dirty)
-        {
-            s.dirty = false;
             todo.push_back(s.staging);
-        }
     auto left = std::make_shared<size_t>(todo.size());
     auto failed = std::make_shared<fs::fs_err>(fs::fs_err::ok);
     auto alive = m_alive;
@@ -2654,8 +2653,9 @@ void connection::do_commit(const std::shared_ptr<compound>& c)
         answer();
         return;
     }
+    // Durable, as COMMIT promises; the version comes at CLOSE, or first for any other reader of the key.
     for (auto& st : todo)
-        st->commit([this, alive, left, failed, answer, st](fs::fs_err e)
+        st->make_durable([this, alive, left, failed, answer, st](fs::fs_err e)
         {
             if (!*alive)
                 return;

@@ -1065,6 +1065,34 @@ public:
     // again if it is still there.
     void open_apply_journal(std::string_view bucket, std::string_view key,
                             std::function<void(int fd, std::string name)> cb);
+    // The same for the durable journal of a drive's bytes made durable without a version (drive_parts.h).
+    void open_durable_journal(std::string_view bucket, std::string_view key,
+                              std::function<void(int fd, std::string name)> cb);
+
+    // ── Durable journals: bytes made durable, their version still to make ──────
+    // A key a drive's staging made bytes of durable without a version (fs::staging::make_durable) is held: a stat or an
+    // open of it first has its version made -- by the staging (`live`, which commits), or by the store from the journal
+    // where the staging is gone (durable_orphan) or a start found it -- and is served then. Only with one shard
+    // (durable_defers), where every read of the key comes through this store.
+    using durable_maker = std::function<void(std::function<void()> done)>;
+    bool durable_defers() const { return m_opts.nshards == 1; }
+    void durable_mark(std::string_view bucket, std::string_view key, std::string journal, durable_maker live);
+    // Its version was made: the key is served as the store has it, and whoever waited goes on.
+    void durable_unmark(std::string_view bucket, std::string_view key);
+    // Its staging ended without a version: the store makes it from the journal when the key is read, or at once.
+    void durable_orphan(std::string_view bucket, std::string_view key);
+    // A start's: the versions of the durable journals it found made now, not at their keys' first reads.
+    void durable_settle();
+    // The reads and opens held until a key's version was made.
+    uint64_t durable_held() const { return m_durable_held; }
+    // The stat a staging takes of its own key while it makes the version: not held.
+    void stat_object_own(std::string_view bucket, std::string_view key, std::function<void(st, const object_meta&)> cb);
+    // The open a handle takes of its key once a staging's commit made the version, before that commit is over: not held.
+    void open_object_own(std::string_view bucket, std::string_view key, size_t prefetch, std::function<void(open_result)> cb);
+    // Holds `then` until the key's version is made, where a durable journal of it is open; false where nothing holds
+    // it (then the caller goes on at once). stat_object and open_object hold themselves; S3's GET and HEAD, which
+    // answer from the index, ask it first.
+    bool durable_hold(std::string_view bucket, std::string_view key, std::function<void()> then);
     // The bucket's own directory and its tmp/, for what a drive keeps beside its objects and the names it makes
     // there; -1 when there is no such bucket.
     int bucket_dir_fd(std::string_view bucket) const;
@@ -1594,6 +1622,25 @@ private:
     // A test's: the worker dies after the first range of a commit in place of a key under this prefix is written.
     std::string m_kill_mid_apply;
     bool        m_apply_no_lease{false};
+    struct durable_entry
+    {
+        std::string journal;
+        durable_maker live;
+        bool making{false};
+        std::vector<std::function<void()>> waiters;
+    };
+    // bucket \0 key
+    std::unordered_map<std::string, durable_entry> m_durable;
+    uint64_t m_durable_held{0};
+    void durable_made(const std::string& k);
+    // A start's: the durable journals of the bucket's tmp/ this shard owns, each a key held until its version is made.
+    void find_durable_journals(bucket& b, const std::string& tmp_path);
+    // The version a durable journal says, made by the store: the object's file it was written over, the records in it,
+    // digested, committed as the key's object; a journal over another version is stale and goes.
+    void durable_rebuild(const std::string& bucket, const std::string& key, const std::string& journal,
+                         std::function<void()> done);
+    void stat_object_now(std::string_view bucket, std::string_view key, std::function<void(st, const object_meta&)> cb);
+    void open_object_now(std::string_view bucket, std::string_view key, size_t prefetch, std::function<void(open_result)> cb);
     // Test hooks for a change of a key with these prefixes: killed once its events are durable, and never confirmed.
     std::string m_kill_after_event;
     std::string m_hold_confirm;

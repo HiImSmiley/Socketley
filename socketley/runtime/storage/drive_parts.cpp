@@ -279,6 +279,105 @@ int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, b
     return !sync || ::fdatasync(ffd) == 0 ? 0 : -errno;
 }
 
+namespace
+{
+
+constexpr std::string_view durable_magic = std::string_view("SKLDUR\x01\x00", 8);
+constexpr size_t           durable_head_cap = 64 * 1024 * 2 + 4096;
+
+uint32_t le32_at(const char* p)
+{
+    return uint32_t(uint8_t(p[0])) | uint32_t(uint8_t(p[1])) << 8 | uint32_t(uint8_t(p[2])) << 16 |
+           uint32_t(uint8_t(p[3])) << 24;
+}
+
+uint64_t le64_at(const char* p)
+{
+    return uint64_t(le32_at(p)) | uint64_t(le32_at(p + 4)) << 32;
+}
+
+}   // namespace
+
+std::string encode_durable_head(std::string_view key, uint64_t ino, uint64_t dev, uint64_t data_off, const object_meta& base)
+{
+    bytes::writer w;
+    w.bytes(key);
+    w.u64(ino);
+    w.u64(dev);
+    std::string rec;
+    encode_put_record(rec, key, base);
+    w.bytes(rec);
+    w.u64(data_off);
+    const std::string payload = w.take();
+    std::string out(durable_magic);
+    bytes::append32(out, static_cast<uint32_t>(payload.size()));
+    out += payload;
+    bytes::append32(out, crc::crc32c(payload));
+    return out;
+}
+
+std::string encode_durable_record(char kind, uint64_t off, std::string_view bytes)
+{
+    std::string out(1, kind);
+    bytes::append64(out, off);
+    bytes::append32(out, static_cast<uint32_t>(bytes.size()));
+    out.append(bytes);
+    bytes::append32(out, crc::crc32c(out));
+    return out;
+}
+
+bool read_durable_journal(int fd, durable_journal& out)
+{
+    struct stat st{};
+    if (::fstat(fd, &st) != 0)
+        return false;
+    const uint64_t total = static_cast<uint64_t>(st.st_size);
+    std::string head(static_cast<size_t>(std::min<uint64_t>(total, durable_head_cap)), '\0');
+    const ssize_t n = head.empty() ? 0 : ::pread(fd, head.data(), head.size(), 0);
+    if (n < static_cast<ssize_t>(durable_magic.size() + 8) || std::string_view(head).substr(0, durable_magic.size()) != durable_magic)
+        return false;
+    head.resize(static_cast<size_t>(n));
+    const uint32_t len = le32_at(head.data() + durable_magic.size());
+    const size_t at = durable_magic.size() + 4;
+    if (len > head.size() - at - 4)
+        return false;
+    const std::string_view payload(head.data() + at, len);
+    if (le32_at(head.data() + at + len) != crc::crc32c(payload))
+        return false;
+    bytes::reader r(payload);
+    std::string_view rec;
+    if (!r.bytes(out.key, max_key_bytes) || !r.u64(out.ino) || !r.u64(out.dev) || !r.view(rec, record_cap) ||
+        !r.u64(out.data_off) || r.left() != 0 || !meta_of(rec, out.key, out.base))
+        return false;
+    // Each record whole and checked; the first that is not ends the journal.
+    out.records.clear();
+    uint64_t pos = at + len + 4;
+    std::string buf;
+    for (;;)
+    {
+        char rh[13];
+        if (total - pos < sizeof rh + 4 || ::pread(fd, rh, sizeof rh, static_cast<off_t>(pos)) != static_cast<ssize_t>(sizeof rh))
+            break;
+        durable_record d;
+        d.kind = rh[0];
+        d.off = le64_at(rh + 1);
+        d.len = le32_at(rh + 9);
+        if ((d.kind != 'W' && d.kind != 'S') || (d.kind == 'S' && d.len != 0) || d.len > total - pos - sizeof rh - 4)
+            break;
+        buf.assign(rh, sizeof rh);
+        buf.resize(sizeof rh + d.len + 4);
+        if (::pread(fd, buf.data() + sizeof rh, d.len + 4, static_cast<off_t>(pos + sizeof rh)) != static_cast<ssize_t>(d.len + 4))
+            break;
+        if (le32_at(buf.data() + sizeof rh + d.len) != crc::crc32c(buf.data(), sizeof rh + d.len))
+            break;
+        d.at = pos + sizeof rh;
+        out.records.push_back(d);
+        pos += sizeof rh + d.len + 4;
+    }
+    out.end = pos;
+    return true;
+}
+
 bool apply_matches(const apply_plan& p, const object_meta& now)
 {
     return same_bytes(now, p.from) || same_bytes(now, p.to);

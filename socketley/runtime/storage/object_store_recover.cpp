@@ -122,8 +122,10 @@ uint64_t clean_tmp(const std::string& path, uint32_t shard, uint32_t nshards,
     {
         if (keep.contains(e.path().filename().string()))
             continue;
-        // An apply journal is the owner of its key's to apply, which removes it then.
-        if (e.path().filename().string().find(apply_infix) != std::string::npos)
+        // An apply journal is the owner of its key's to apply, which removes it then; a durable journal its to make the
+        // version of (durable_rebuild), which removes it then.
+        if (e.path().filename().string().find(apply_infix) != std::string::npos ||
+            e.path().filename().string().find(durable_infix) != std::string::npos)
             continue;
         uint32_t who = 0;
         const bool named  = tmp_owner(e.path().filename().string(), who);
@@ -933,6 +935,7 @@ bool object_store::recover_bucket(const std::string& name, recovery_report& rep,
     const uint64_t rolled = roll_forward_pooled(*b, keep, versioned_dir);
     rep.rolled_forward += rolled;
     rep.applied += replay_apply_journals(*b, base + "/tmp");
+    find_durable_journals(*b, base + "/tmp");
     rep.tmp_removed += clean_tmp(base + "/tmp", m_opts.shard, m_opts.nshards, {});
     // What is left in pool/ is empty, cut short or another shard's, and the last two are no refill's.
     clean_tmp(base + "/pool", m_opts.shard, m_opts.nshards, keep);
@@ -1797,6 +1800,37 @@ uint64_t object_store::replay_apply_journals(bucket& b, const std::string& tmp_p
         ::close(f.jfd);
     }
     return applied;
+}
+
+void object_store::find_durable_journals(bucket& b, const std::string& tmp_path)
+{
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(tmp_path, ec))
+    {
+        const std::string name = e.path().filename().string();
+        if (name.find(durable_infix) == std::string::npos)
+            continue;
+        uint32_t who = 0;
+        if (!tmp_owner(name, who) || who != m_opts.shard)
+            continue;
+        const int fd = ::openat(b.tmp_fd, name.c_str(), O_RDONLY | O_CLOEXEC);
+        durable_journal j;
+        const bool sound = fd >= 0 && read_durable_journal(fd, j);
+        if (fd >= 0)
+            ::close(fd);
+        // A head never synced was no commit's: nothing it holds was answered.
+        if (!sound)
+        {
+            if (::unlinkat(b.tmp_fd, name.c_str(), 0) != 0) {}
+            continue;
+        }
+        // Made once the runtime is up (durable_settle), or when the key is read before.
+        durable_entry& d = m_durable[b.name + '\0' + j.key];
+        d.journal = name;
+        d.live = nullptr;
+        LOG_INFO(("storage: " + b.name + "/" + j.key + " has bytes made durable and no version of them; "
+                  "it is made before it is read").c_str());
+    }
 }
 
 }   // namespace socketley::storage

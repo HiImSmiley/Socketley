@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/crc.h"
 #include "bucket_policy.h"
 #include "disk_chain.h"
 #include "drive_parts.h"
@@ -837,6 +838,24 @@ const object_meta* object_store::find_upload(std::string_view bucket_name, std::
 
 void object_store::stat_object(std::string_view bucket_name, std::string_view key,
                                std::function<void(st, const object_meta&)> cb)
+{
+    if (!m_durable.empty() &&
+        durable_hold(bucket_name, key, [this, b = std::string(bucket_name), k = std::string(key), cb]() mutable
+        {
+            stat_object_now(b, k, std::move(cb));
+        }))
+        return;
+    stat_object_now(bucket_name, key, std::move(cb));
+}
+
+void object_store::stat_object_own(std::string_view bucket_name, std::string_view key,
+                                   std::function<void(st, const object_meta&)> cb)
+{
+    stat_object_now(bucket_name, key, std::move(cb));
+}
+
+void object_store::stat_object_now(std::string_view bucket_name, std::string_view key,
+                                   std::function<void(st, const object_meta&)> cb)
 {
     const bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
@@ -3156,6 +3175,310 @@ void object_store::open_apply_journal(std::string_view bucket_name, std::string_
                    std::move(cb));
 }
 
+void object_store::open_durable_journal(std::string_view bucket_name, std::string_view key,
+                                        std::function<void(int, std::string)> cb)
+{
+    const std::string name = tmp_name();
+    open_tmp_named(bucket_name,
+                   std::to_string(owner_of(bucket_name, key)) + std::string(durable_infix) + name.substr(name.find('.') + 1),
+                   std::move(cb));
+}
+
+// ─── Durable journals ───────────────────────────────────────────────────────
+
+void object_store::durable_mark(std::string_view bucket, std::string_view key, std::string journal, durable_maker live)
+{
+    const std::string k = std::string(bucket) + '\0' + std::string(key);
+    durable_entry& e = m_durable[k];
+    e.journal = std::move(journal);
+    e.live = std::move(live);
+    // A descriptor kept for the next GET reads the version before.
+    kept_drop(bucket, key);
+    hot_drop(bucket, key);
+}
+
+void object_store::durable_unmark(std::string_view bucket, std::string_view key)
+{
+    const auto it = m_durable.find(std::string(bucket) + '\0' + std::string(key));
+    if (it == m_durable.end())
+        return;
+    auto waiters = std::move(it->second.waiters);
+    m_durable.erase(it);
+    kept_drop(bucket, key);
+    hot_drop(bucket, key);
+    for (auto& w : waiters)
+        w();
+}
+
+void object_store::durable_orphan(std::string_view bucket, std::string_view key)
+{
+    const auto it = m_durable.find(std::string(bucket) + '\0' + std::string(key));
+    if (it == m_durable.end())
+        return;
+    it->second.live = nullptr;
+    // Made now, not at the next read: whoever lists or reads the key meanwhile is held, not told the old size.
+    if (!it->second.making)
+        durable_hold(bucket, key, [] {});
+}
+
+void object_store::durable_settle()
+{
+    std::vector<std::string> keys;
+    for (const auto& [k, e] : m_durable)
+        if (!e.live && !e.making)
+            keys.push_back(k);
+    for (const std::string& k : keys)
+    {
+        const size_t z = k.find('\0');
+        durable_hold(std::string_view(k).substr(0, z), std::string_view(k).substr(z + 1), [] {});
+    }
+}
+
+bool object_store::durable_hold(std::string_view bucket, std::string_view key, std::function<void()> then)
+{
+    if (m_durable.empty())
+        return false;
+    const std::string k = std::string(bucket) + '\0' + std::string(key);
+    const auto it = m_durable.find(k);
+    if (it == m_durable.end())
+        return false;
+    durable_entry& e = it->second;
+    ++m_durable_held;
+    e.waiters.push_back(std::move(then));
+    if (e.making)
+        return true;
+    e.making = true;
+    if (e.live)
+    {
+        auto live = e.live;
+        live([this, k]() { durable_made(k); });
+    }
+    else
+        durable_rebuild(std::string(bucket), std::string(key), e.journal, [this, k]() { durable_made(k); });
+    return true;
+}
+
+void object_store::durable_made(const std::string& k)
+{
+    // Unmarked once the version was committed, whoever waited already gone on; still here, it was not made (a failed
+    // commit): they go on with the version there is, and the next read asks again.
+    const auto it = m_durable.find(k);
+    if (it == m_durable.end())
+        return;
+    it->second.making = false;
+    auto waiters = std::move(it->second.waiters);
+    it->second.waiters.clear();
+    for (auto& w : waiters)
+        w();
+}
+
+namespace
+{
+
+struct durable_work
+{
+    int data_fd{-1}, tmp_fd{-1}, fd{-1};
+    std::string rel, journal, key;
+    uint64_t now_ms{0};
+    object_meta meta;
+    std::string base_etag;
+    bool stale{false};
+    int64_t result{0};
+};
+
+// The version the journal says, built in `w.fd` (a file of the bucket's tmp/): the object's bytes it was written over,
+// its records in their order, the parts digested, the header with the slot fields the file had; synced. `stale` where
+// the journal is not sound or the file is no longer the version it was written over.
+void durable_build(durable_work& w)
+{
+    const int jfd = ::openat(w.tmp_fd, w.journal.c_str(), O_RDONLY | O_CLOEXEC);
+    durable_journal j;
+    if (jfd < 0 || !read_durable_journal(jfd, j) || j.key != w.key)
+    {
+        if (jfd >= 0)
+            ::close(jfd);
+        w.stale = true;
+        return;
+    }
+    const int ofd = ::openat(w.data_fd, w.rel.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st{};
+    std::string head(64 * 1024, '\0');
+    const ssize_t hn = ofd >= 0 ? ::pread(ofd, head.data(), head.size(), 0) : -1;
+    decoded_header d;
+    if (hn > 0)
+    {
+        head.resize(static_cast<size_t>(hn));
+        d = decode_object_header(head);
+    }
+    if (ofd < 0 || ::fstat(ofd, &st) != 0 || static_cast<uint64_t>(st.st_ino) != j.ino ||
+        static_cast<uint64_t>(st.st_dev) != j.dev || d.status != header_status::ok || d.key != w.key ||
+        !same_version(d.meta, j.base) || d.header_len != j.data_off)
+    {
+        if (ofd >= 0)
+            ::close(ofd);
+        ::close(jfd);
+        w.stale = true;
+        return;
+    }
+    const uint64_t at = j.data_off;
+    w.base_etag = j.base.etag();
+    uint64_t size = j.base.size;
+    for (const durable_record& r : j.records)
+        size = std::max(size, r.kind == 'S' ? r.off : r.off + r.len);
+    const auto copy = [](int from, uint64_t src, int to, uint64_t dst, uint64_t len)
+    {
+        loff_t in = static_cast<loff_t>(src), out = static_cast<loff_t>(dst);
+        while (len > 0)
+        {
+            const ssize_t n = ::copy_file_range(from, &in, to, &out, static_cast<size_t>(std::min<uint64_t>(len, 1u << 30)), 0);
+            if (n > 0)
+            {
+                len -= static_cast<uint64_t>(n);
+                continue;
+            }
+            std::string b(static_cast<size_t>(std::min<uint64_t>(len, 1u << 20)), '\0');
+            const ssize_t r = ::pread(from, b.data(), b.size(), in);
+            if (r <= 0 || ::pwrite(to, b.data(), static_cast<size_t>(r), out) != r)
+                return false;
+            in += r;
+            out += r;
+            len -= static_cast<uint64_t>(r);
+        }
+        return true;
+    };
+    bool good = copy(ofd, at, w.fd, at, j.base.size);
+    for (const durable_record& r : j.records)
+        if (good && r.kind == 'W')
+            good = copy(jfd, r.at, w.fd, at + r.off, r.len);
+    good = good && ::ftruncate(w.fd, static_cast<off_t>(at + size)) == 0;
+    ::close(ofd);
+    ::close(jfd);
+    if (!good)
+    {
+        w.result = -EIO;
+        return;
+    }
+    // The drive's ETag of the bytes as they are now: each part's MD5 and CRC64NVME.
+    const uint64_t part = drive_part_size(size);
+    std::vector<part_digest> parts;
+    std::string buf(1u << 20, '\0');
+    for (uint64_t p = 0; p < drive_part_count(size, part); ++p)
+    {
+        md5_stream m;
+        uint64_t c64 = 0;
+        for (uint64_t off = p * part, end = std::min(size, (p + 1) * part); off < end;)
+        {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), end - off));
+            if (::pread(w.fd, buf.data(), n, static_cast<off_t>(at + off)) != static_cast<ssize_t>(n))
+            {
+                w.result = -EIO;
+                return;
+            }
+            m.update(buf.data(), n);
+            c64 = crc::crc64nvme(buf.data(), n, c64);
+            off += n;
+        }
+        parts.push_back({m.finish(), c64});
+    }
+    w.meta = j.base;
+    set_drive_meta(w.meta, size, part, parts);
+    w.meta.mtime_ms = static_cast<int64_t>(w.now_ms);
+    erase_if(w.meta.extra, [](const auto& e) { return e.first == mtime_extra; });
+    bool carried = true;
+    const std::string header = encode_object_header_carrying(w.key, w.meta, slot_fields_to_carry(d), carried, at);
+    if (header.size() != at)
+    {
+        w.result = -E2BIG;
+        return;
+    }
+    w.result = ::pwrite(w.fd, header.data(), header.size(), 0) == static_cast<ssize_t>(header.size()) && ::fdatasync(w.fd) == 0
+                   ? 0
+                   : -errno;
+}
+
+}   // namespace
+
+void object_store::durable_rebuild(const std::string& bucket_name, const std::string& key, const std::string& journal,
+                                   std::function<void()> done)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b || b->closing || !m_hash)
+    {
+        done();
+        return;
+    }
+    open_tmp(bucket_name, [this, bucket_name, key, journal, done](int fd, std::string name)
+    {
+        bucket* bp = find_bucket(bucket_name);
+        if (fd < 0 || !bp)
+        {
+            if (fd >= 0)
+            {
+                ::close(fd);
+                drop_tmp(bucket_name, name);
+            }
+            done();
+            return;
+        }
+        auto w = std::make_shared<durable_work>();
+        w->data_fd = bp->data_fd;
+        w->tmp_fd = bp->tmp_fd;
+        w->fd = fd;
+        w->rel = object_rel_path(key);
+        w->journal = journal;
+        w->key = key;
+        w->now_ms = now_ms();
+        const uint32_t lane = m_hash->next_lane();
+        auto alive = m_alive;
+        m_hash->submit(lane, [w]() { durable_build(*w); }, [this, alive, w, bucket_name, key, name, done]()
+        {
+            if (!*alive)
+                return;
+            ::close(w->fd);
+            const int tmpdir = tmp_dir_fd(bucket_name);
+            if (w->stale)
+            {
+                drop_tmp(bucket_name, name);
+                if (tmpdir >= 0 && ::unlinkat(tmpdir, w->journal.c_str(), 0) != 0) {}
+                LOG_INFO(("storage: the durable journal of " + bucket_name + "/" + key +
+                          " is not of the version there; removed").c_str());
+                durable_unmark(bucket_name, key);
+                done();
+                return;
+            }
+            if (w->result < 0)
+            {
+                drop_tmp(bucket_name, name);
+                LOG_WARN(("storage: the version of " + bucket_name + "/" + key + " its durable journal says could not be made (" +
+                          std::string(std::strerror(static_cast<int>(-w->result))) + "); it is tried again at its next read").c_str());
+                done();
+                return;
+            }
+            commit_request rq;
+            rq.bucket   = bucket_name;
+            rq.key      = key;
+            rq.tmp_name = name;
+            rq.meta     = w->meta;
+            // Over the version the journal was written over alone: a PUT of the key since is not written over.
+            rq.cond.if_match = w->base_etag;
+            commit(std::move(rq), [this, bucket_name, key, w, done](put_result pr)
+            {
+                if (pr.status == st::ok || pr.status == st::precondition_failed || pr.status == st::no_such_key)
+                {
+                    if (const int td = tmp_dir_fd(bucket_name); td >= 0 && ::unlinkat(td, w->journal.c_str(), 0) != 0) {}
+                    LOG_INFO(("storage: " + bucket_name + "/" + key + (pr.status == st::ok ? " made from its durable journal"
+                              : ": its durable journal is of a version a later put replaced; removed")).c_str());
+                    durable_unmark(bucket_name, key);
+                }
+                else
+                    LOG_WARN(("storage: the version of " + bucket_name + "/" + key +
+                              " its durable journal says was not committed; it is tried again at its next read").c_str());
+                done();
+            });
+        });
+    });
+}
+
 int object_store::bucket_dir_fd(std::string_view bucket_name) const
 {
     const bucket* b = find_bucket(bucket_name);
@@ -3294,6 +3617,24 @@ void object_store::replace_body(std::string bucket_name, std::string key, std::s
 
 void object_store::open_object(std::string_view bucket_name, std::string_view key_sv,
                                size_t prefetch, std::function<void(open_result)> cb)
+{
+    if (!m_durable.empty() &&
+        durable_hold(bucket_name, key_sv, [this, b = std::string(bucket_name), k = std::string(key_sv), prefetch, cb]() mutable
+        {
+            open_object_now(b, k, prefetch, std::move(cb));
+        }))
+        return;
+    open_object_now(bucket_name, key_sv, prefetch, std::move(cb));
+}
+
+void object_store::open_object_own(std::string_view bucket_name, std::string_view key_sv, size_t prefetch,
+                                   std::function<void(open_result)> cb)
+{
+    open_object_now(bucket_name, key_sv, prefetch, std::move(cb));
+}
+
+void object_store::open_object_now(std::string_view bucket_name, std::string_view key_sv, size_t prefetch,
+                                   std::function<void(open_result)> cb)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
