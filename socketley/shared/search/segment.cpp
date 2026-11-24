@@ -20,6 +20,7 @@
 #include "../util/crc.h"
 #include "block_cache.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 
 namespace socketley::search
@@ -2328,6 +2329,11 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
     if (::fstat(file->fd, &st) != 0 || st.st_size < 16)
         return why = path + " is no segment", nullptr;
     const uint64_t size = static_cast<uint64_t>(st.st_size);
+    // Its pages asked of the kernel now, read ahead while the segment is opened and the first searches start: a
+    // runtime started again found its files evicted by whatever ran meanwhile, and read each page cold on a search.
+    // Advice only -- the kernel reads what it can spare; a file past 4 GiB is left to be read as searches ask.
+    if (size <= (uint64_t{4} << 30))
+        (void)::posix_fadvise(file->fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
     std::string head;
     if (!read_at(file->fd, 0, 8, head))
         return why = path + " cannot be read", nullptr;
