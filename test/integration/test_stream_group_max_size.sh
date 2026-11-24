@@ -17,6 +17,7 @@ BIN=$(readlink -f "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
+. "$HERE/lib_kafka.sh"   # KAFKA_HOME (the compat directory's kafka/ when unset)
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
