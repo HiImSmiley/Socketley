@@ -12,6 +12,7 @@
 
 #include "runtime/stream/kafka/kafka_errors.h"
 #include "runtime/stream/kafka/kafka_messages.h"
+#include "runtime/stream/stream_disk.h"
 #include "runtime/stream/stream_groups.h"
 #include "runtime/stream/stream_partitioner.h"
 #include "runtime/stream/stream_quota.h"
@@ -941,4 +942,21 @@ TEST_CASE("a request may decode no more array elements in all than its budget, w
     k::DeleteGroupsRequest q2;
     CHECK(q2.decode(r2, 0));
     CHECK(q2.groups_names.size() == static_cast<size_t>(m));
+}
+
+TEST_CASE("the disk guard takes a filesystem that reports no size for one it knows nothing of, not for a full one")
+{
+    namespace ss = socketley::stream;
+    struct statvfs fs{};
+    // A FUSE filesystem without a statfs of its own (LazyFS): all zeros.
+    CHECK_FALSE(ss::disk_sized(fs));
+    CHECK_FALSE(ss::disk_low(fs, 256u << 20));
+    // A disk of 4 KiB blocks with 40 KiB free: low.
+    fs.f_blocks = 1000;
+    fs.f_frsize = 4096;
+    fs.f_bavail = 10;
+    CHECK(ss::disk_low(fs, 256u << 20));
+    // With 1 GiB free: not low.
+    fs.f_bavail = (1u << 30) / 4096;
+    CHECK_FALSE(ss::disk_low(fs, 256u << 20));
 }

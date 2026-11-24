@@ -995,6 +995,8 @@ private:
     std::unordered_map<std::string, std::pair<int64_t, uint32_t>> m_pid_rate, m_conn_rate;
     // The disk under --dir has less than min_free_disk_bytes free, as last looked at.
     bool m_disk_low{false};
+    // Its filesystem reports no size (stream_disk.h), said once.
+    bool m_disk_unsized_said{false};
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     // The lag of each (group, topic) this shard coordinates, as of the last gather, for the labelled family.
     std::map<std::pair<std::string, std::string>, uint64_t> m_lag_by;

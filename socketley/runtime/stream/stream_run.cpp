@@ -1,4 +1,5 @@
 #include "stream_run.h"
+#include "stream_disk.h"
 #include "stream_node_frames.h"
 
 #include <algorithm>
@@ -778,7 +779,14 @@ void stream_run::tick()
         if (struct statvfs fs{}; ::statvfs(m_data_dir.c_str(), &fs) == 0)
         {
             m_disk_free = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
-            const bool low = m_disk_free < min_free_disk_bytes;
+            const bool low = disk_low(fs, min_free_disk_bytes);
+            if (!disk_sized(fs) && !m_disk_unsized_said)
+            {
+                m_disk_unsized_said = true;
+                LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the filesystem under " + m_data_dir +
+                          " reports no size (statvfs gives 0 blocks), so its room is not looked at; a full disk "
+                          "takes its logs offline").c_str());
+            }
             if (low && !m_disk_low)
                 notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"disk_free\":" +
                                                   std::to_string(static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize));
