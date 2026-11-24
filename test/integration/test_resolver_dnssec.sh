@@ -4,7 +4,8 @@
 #
 # ─── WHAT THIS HOLDS DOWN ───────────────────────────────────────────────────
 #
-#   secure     an address signed down a chain root -> lab. -> example.lab. carries AD; with DO its RRSIG comes too
+#   secure     an address signed down a chain root -> lab. -> example.lab. carries AD; with DO its RRSIG comes too;
+#              a CNAME chain the server gives whole in one answer carries AD too (it was SERVFAIL, EDE 12)
 #   negative   NXDOMAIN and NODATA in the signed zone carry AD (their NSEC proof checked)
 #   insecure   a delegation the parent proves has no DS is answered without AD
 #   bogus      a zone whose parent holds a DS of another key is SERVFAIL with an EDE
@@ -65,6 +66,9 @@ $TTL 600
            IN NS  ns1
 ns1        IN A   127.0.0.32
 www        IN A   192.0.2.1
+alias      IN CNAME www
+hop1       IN CNAME hop2
+hop2       IN CNAME www
 EOF
 cat > "$T/broken.zone" <<'EOF'
 $ORIGIN broken.lab.
@@ -121,6 +125,12 @@ lacks "and without its RRSIG to a client without DO" "$out" "RRSIG"
 out=$(q +dnssec www.example.lab A)
 has "a client with DO gets the RRSIG" "$out" "RRSIG"
 has "and AD" "$out" " ad"
+# A chain the zone's server gives whole in one answer: each link and the address validated, AD.
+out=$(q +adflag alias.example.lab A)
+has "a signed CNAME and its target in one answer" "$out" "192.0.2.1"
+has "with AD (not taken for a negative answer without its NSEC)" "$out" " ad"
+out=$(q +adflag hop1.example.lab A)
+has "a chain of two in one answer, with AD" "$out" " ad"
 out=$(q +adflag missing.example.lab A)
 has "a signed NXDOMAIN" "$out" "status: NXDOMAIN"
 has "is proven, with AD" "$out" " ad"

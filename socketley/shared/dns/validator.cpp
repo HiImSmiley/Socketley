@@ -359,7 +359,7 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
                          const std::vector<std::string>& ds, uint32_t now, validation_budget& budget)
 {
     verdict v;
-    bool any_supported = false, any_digest = false;
+    bool any_supported = false, any_digest = false, no_zone_bit = false;
     const rrset_view set{zone, type::DNSKEY, rclass::IN, &keys};
     for (const std::string& d : ds)
     {
@@ -377,7 +377,12 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
                 continue;
             dnskey_fields f;
             if (!parse_dnskey(k, f) || !f.zone_key() || f.revoked() || f.protocol != 3)
+            {
+                // The key the DS names is there but is no zone key: RFC 8914's own code for it.
+                if (parse_dnskey(k, f) && !f.zone_key())
+                    no_zone_bit = true;
                 continue;
+            }
             // The key the parent vouches for must sign the set it is in.
             const std::vector<std::string> one{k};
             const verdict r = validate_rrset(set, sigs, one, zone, now, budget);
@@ -403,7 +408,7 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
     if (v.state != security::bogus)
     {
         v.state = security::bogus;
-        v.ede = ede::dnskey_missing;
+        v.ede = no_zone_bit ? ede::no_zone_key_bit : ede::dnskey_missing;
     }
     return v;
 }

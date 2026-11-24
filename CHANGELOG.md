@@ -25,6 +25,23 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A validating resolver answers a signed CNAME chain that a zone's server gives whole in one
+  answer. Such an answer was taken for a negative one with no proof, and came back SERVFAIL
+  with Extended DNS Error 12.
+
+- A client that sets CD gets a bogus answer's own records, unvalidated and without AD
+  (RFC 4035 3.2.2), instead of SERVFAIL. delv and other validating stubs check them themselves.
+
+- A DNSKEY that the parent's DS names but that lacks the Zone Key flag is reported as
+  Extended DNS Error 11 (No Zone Key Bit Set), not 9.
+
+- A zone below one already known to be insecure is insecure without a DS question, and so is
+  the root when no anchor of it has an algorithm and digest the validator knows (RFC 4035 4.3).
+
+- The query log of `daemon.resolver` names the runtime that asked (`client=runtime:<name>`).
+  Every runtime runs in a worker process, and no worker named itself, so the log said
+  `client=unix` for all of them.
+
 - A validating resolver answers a signed wildcard's NODATA: a question for a type a
   zone's wildcard does not have, of a name the wildcard stands for, was SERVFAIL
   (bogus) with NSEC and NSEC3 alike, as RFC 4035's and RFC 5155's own examples were.

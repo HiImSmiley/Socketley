@@ -1134,6 +1134,9 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         const std::vector<rr> l = with_sigs(links), f = with_sigs(final_set);
         all.insert(all.end(), l.begin(), l.end());
         all.insert(all.end(), f.begin(), f.end());
+        // The chain's end is the name the answer is of, as for one a later answer finishes: validation looks for the
+        // set asked for there, and a chain within one answer was taken for a negative one with no proof (EDE 12).
+        j.target = cur;
         // A set expanded from a wildcard comes with the proof that no closer name exists.
         settle(j, rcode::NOERROR, std::move(all), proof_of(au), now_ms);
         return;
@@ -1188,7 +1191,9 @@ void resolver::fail(job& j, uint16_t code, std::string_view why, int64_t now_ms)
 }
 
 void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const std::vector<rr>& authority,
-                      uint16_t code, std::string_view text, bool cache_it, int64_t now_ms, security sec)
+                      uint16_t code, std::string_view text, bool cache_it, int64_t now_ms, security sec,
+                      const std::vector<rr>* unchecked_answer, const std::vector<rr>* unchecked_auth,
+                      uint8_t unchecked_rc)
 {
     // What a script's forwarder said is the script's client's, and an answer for a client's network is that network's:
     // neither is anyone else's from the cache.
@@ -1204,8 +1209,9 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     // The sections written after a question for the name asked at offset 12, with the DNSSEC records or without.
     if (!m_write_buf)
         m_write_buf = std::make_unique_for_overwrite<uint8_t[]>(answer_cap);
-    const auto write = [&](bool dnssec, std::string& out, std::vector<uint16_t>& ttl_at, uint16_t& an, uint16_t& ns,
-                           uint32_t& ttl) {
+    const auto write_of = [&](const std::vector<rr>& answer, const std::vector<rr>& authority, bool dnssec,
+                              std::string& out, std::vector<uint16_t>& ttl_at, uint16_t& an, uint16_t& ns,
+                              uint32_t& ttl) {
         uint8_t* const buf = m_write_buf.get();
         writer w(buf, answer_cap);
         w.put16(0);
@@ -1252,6 +1258,8 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
         out.assign(reinterpret_cast<const char*>(buf) + qend, w.size() - qend);
         return true;
     };
+    const auto write = [&](bool dnssec, std::string& out, std::vector<uint16_t>& ttl_at, uint16_t& an, uint16_t& ns,
+                           uint32_t& ttl) { return write_of(answer, authority, dnssec, out, ttl_at, an, ns, ttl); };
     uint32_t ttl = 0, ttl_do = 0;
     if (!write(false, r.sections, r.ttl_at, r.an, r.ns, ttl) ||
         !write(true, r.sections_do, r.ttl_at_do, r.an_do, r.ns_do, ttl_do))
@@ -1269,6 +1277,21 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
         for (const rr& x : answer)
             if (x.type == type::CNAME)
                 r.chain.push_back(x.rdata);
+        // A bogus answer's own records, for a client that asked with CD; too large ones are not kept.
+        if (unchecked_answer && unchecked_auth)
+        {
+            std::vector<uint16_t> at, at_do;
+            uint32_t t = 0, t_do = 0;
+            if (write_of(*unchecked_answer, *unchecked_auth, false, r.sections_cd, at, r.an_cd, r.ns_cd, t) &&
+                write_of(*unchecked_answer, *unchecked_auth, true, r.sections_cd_do, at_do, r.an_cd_do, r.ns_cd_do,
+                         t_do))
+                r.rcode_cd = unchecked_rc;
+            else
+            {
+                r.sections_cd.clear();
+                r.sections_cd_do.clear();
+            }
+        }
     }
     if (cache_it && m_cache && r.ttl > 0)
     {

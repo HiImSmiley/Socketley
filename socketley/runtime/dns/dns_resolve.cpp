@@ -416,6 +416,10 @@ bool resolve_role::start(std::string& why)
     else
         o.anchors = root_anchors();
     m_base_anchors = o.anchors;
+    // Test aids for recorded scenarios (Deckard): signatures judged at the recording's time, whole names asked.
+    if (const auto at = settings::number<uint32_t>("SOCKETLEY_DNS_VALIDATE_AT"))
+        o.fixed_time = *at;
+    o.minimise = !settings::flag("SOCKETLEY_DNS_NO_MINIMISE", false);
     if (!load_trust_anchor(why))
         return false;
 
@@ -1455,17 +1459,21 @@ size_t resolve_role::compose(const query_view& q, const uint8_t* query, const re
                              size_t cap, bool tcp, uint16_t ede_code, std::string_view ede_text) const
 {
     std::memcpy(out, query, q.question_end);
-    finish_header(q, out, r.rcode, r.ad);
+    // A client that set CD is given a bogus answer's own records, unvalidated and without AD (RFC 4035 3.2.2): it
+    // validates them itself.
+    const bool unchecked = q.cd && r.sec == security::bogus && !r.sections_cd_do.empty();
+    finish_header(q, out, unchecked ? r.rcode_cd : r.rcode, unchecked ? false : r.ad);
     size_t n = q.question_end;
-    const bool dnssec = q.do_bit && !r.sections_do.empty();
-    const std::string& sections = dnssec ? r.sections_do : r.sections;
+    const bool dnssec = q.do_bit && !(unchecked ? r.sections_cd_do : r.sections_do).empty();
+    const std::string& sections = unchecked ? (dnssec ? r.sections_cd_do : r.sections_cd)
+                                            : dnssec ? r.sections_do : r.sections;
     const bool fits = n + sections.size() <= cap;
     if (fits)
     {
         std::memcpy(out + n, sections.data(), sections.size());
         n += sections.size();
-        wr16(out + 6, dnssec ? r.an_do : r.an);
-        wr16(out + 8, dnssec ? r.ns_do : r.ns);
+        wr16(out + 6, unchecked ? (dnssec ? r.an_cd_do : r.an_cd) : dnssec ? r.an_do : r.an);
+        wr16(out + 8, unchecked ? (dnssec ? r.ns_cd_do : r.ns_cd) : dnssec ? r.ns_do : r.ns);
     }
     else
     {

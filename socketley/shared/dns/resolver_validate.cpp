@@ -151,6 +151,45 @@ const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id
             return want_trust(t->signer, id, now_ms);
         return t;
     }
+    // Insecure without a question asked (RFC 4035 4.3): the root when no anchor of it is of an algorithm and digest
+    // this validator knows, and a zone below one already known insecure -- its DS would be proven by an unsigned
+    // parent, which proves nothing. A zone of --trust-anchor is its own island and is always fetched.
+    if (!t->fetching && !m_o.zone_anchors.contains(zone))
+    {
+        int64_t until = 0;
+        if (zone.size() == 1)
+        {
+            const bool any = std::any_of(m_o.anchors.begin(), m_o.anchors.end(), [](const std::string& d) {
+                return d.size() >= 4 && algorithm_supported(static_cast<uint8_t>(d[2])) &&
+                       digest_supported(static_cast<uint8_t>(d[3]));
+            });
+            if (!any)
+                until = now_ms + 3600000;
+        }
+        else
+            for (std::string_view up = parent(zone);; up = parent(up))
+            {
+                const auto a = m_trust.find(std::string(up));
+                if (a != m_trust.end() && a->second && !a->second->fetching &&
+                    a->second->state != security::indeterminate && now_ms < a->second->expires_ms &&
+                    (a->second->signer.empty() || a->second->signer == up))
+                {
+                    if (a->second->state == security::insecure)
+                        until = a->second->expires_ms;
+                    break;
+                }
+                if (up.size() <= 1)
+                    break;
+            }
+        if (until)
+        {
+            t->state = security::insecure;
+            t->ede = zone.size() == 1 ? ede::unsupported_dnskey_algorithm : ede::none;
+            t->signer = zone;
+            t->expires_ms = until;
+            return t;
+        }
+    }
     t->waiting.push_back(id);
     if (job* j = find(id))
         ++j->awaiting;
@@ -521,8 +560,9 @@ void resolver::evaluate(job& j, int64_t now_ms)
     j.settling = false;
     if (overall == security::bogus)
     {
+        const std::vector<rr> answer = std::move(j.final_answer), authority = std::move(j.final_auth);
         finish(j, rcode::SERVFAIL, {}, {}, why == ede::none ? ede::bogus : why, why_text, false,
-               now_ms, security::bogus);
+               now_ms, security::bogus, &answer, &authority, j.final_rc);
         return;
     }
     const std::vector<rr> answer = std::move(j.final_answer), authority = std::move(j.final_auth);

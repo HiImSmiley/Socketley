@@ -16442,9 +16442,12 @@ answered from it by every other. Read at start.
 Keeps a line for every question a resolving client asks, the default for a
 resolver:
 .BI client= address
-.BI proto= udp|tcp|dot|doh|unix
-(unix: through the mailbox of
+(or
+.BI runtime: name
+for a question a runtime asked through the mailbox of
 .BR daemon.resolver )
+.BI proto= udp|tcp|dot|doh|unix
+(unix: through that mailbox)
 .BI q= name
 .BI t= type
 .BI rc= rcode
@@ -28814,6 +28817,20 @@ own keys; or
 .BR none ,
 which turns validation off so that every answer is insecure.
 Default: the root's KSK\-2017 (20326) and KSK\-2024 (38696) (see Resolving).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_VALIDATE_AT
+A test aid: the time, in seconds since 1970, a dns runtime's resolver judges
+signatures' validity periods at, so a recorded scenario signed years ago
+validates as it did then. Default: the clock's.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_NO_MINIMISE
+A test aid: set (to anything but 0), a dns runtime's resolver asks each server
+the whole name, as a resolver without QNAME minimisation (RFC 9156) does.
+Default: minimised.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

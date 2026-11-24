@@ -132,6 +132,11 @@ struct resolution
     std::string sections_do;
     std::vector<uint16_t> ttl_at_do;
     uint16_t an_do{0}, ns_do{0};
+    // For a bogus answer, what the servers said, unvalidated, for a client that set CD (RFC 4035 3.2.2): its rcode
+    // and its sections without and with the DNSSEC records. Empty for every other answer; never cached.
+    uint8_t rcode_cd{0};
+    std::string sections_cd, sections_cd_do;
+    uint16_t an_cd{0}, ns_cd{0}, an_cd_do{0}, ns_cd_do{0};
 };
 
 class resolver_transport
@@ -250,9 +255,11 @@ private:
     void next(job& j, int64_t now_ms);
     bool send(job& j, size_t server_index, size_t addr_index, bool tcp, int64_t now_ms);
     void take(job& j, const uint8_t* msg, size_t len, int64_t now_ms);
+    // `unchecked_rc` with `unchecked_answer`/`unchecked_auth`: a bogus answer's own records, kept for a CD client.
     void finish(job& j, uint8_t rcode, const std::vector<rr>& answer, const std::vector<rr>& authority,
                 uint16_t ede, std::string_view ede_text, bool cache_it, int64_t now_ms,
-                security sec = security::indeterminate);
+                security sec = security::indeterminate, const std::vector<rr>* unchecked_answer = nullptr,
+                const std::vector<rr>* unchecked_auth = nullptr, uint8_t unchecked_rc = 0);
     // A job's answer judged before it is given: validated where the chain of trust reaches, else given as it is.
     void settle(job& j, uint8_t rcode, std::vector<rr> answer, std::vector<rr> authority, int64_t now_ms);
     void evaluate(job& j, int64_t now_ms);
