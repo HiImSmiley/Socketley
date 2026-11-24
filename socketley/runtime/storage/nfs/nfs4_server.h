@@ -104,6 +104,8 @@ public:
         uint32_t    seqid{1};
         fs::share   share;
         std::string key;
+        // The file's id (its filehandle's), by which PUTFH finds the open once the file is removed under it.
+        uint64_t    file_id{0};
         bool        write{false};
         bool        dirty{false};
         // OPEN's share_access and share_deny, which OPEN_DOWNGRADE lowers.
@@ -218,6 +220,9 @@ private:
         std::string key;        // the file's or the folder's key ("" the share's root folder)
         bool        directory{false};
         uint64_t    file_id{0};
+        // A file removed while the client holds it open (a RENAME over it): the handle ends what is held of it --
+        // CLOSE, LOCKU, DELEGRETURN -- and is stale to everything else. Never part of the filehandle's bytes.
+        bool        gone{false};
         // The COMPOUND's current stateid while this is its current filehandle (RFC 8881 16.2.3.1.2): what OPEN,
         // LOCK, LOCKU and OPEN_DOWNGRADE gave last, empty for none (the invalid one). A new current filehandle comes
         // without one; SAVEFH and RESTOREFH carry it along. Never part of the filehandle's bytes.

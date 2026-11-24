@@ -1147,6 +1147,63 @@ TEST_CASE("delegations: one not returned within a lease of its recall is revoked
     CHECK(sequence_flags(a) == 0);
 }
 
+TEST_CASE("a file removed while open (as a RENAME over it removes it): its filehandle still ends the open by CLOSE, "
+          "and is stale to the rest and once closed (pynfs RNM21)")
+{
+    client a;
+    a.store.objects["gone.txt"] = "g";
+    a.open_session();
+    const opened o = open_file(a, "gone.txt", share_access_read, 0, false);
+    REQUIRE(o.status == ok);
+    std::string fhb;
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "gone.txt", n));
+        client::op(w, op_getfh);
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        REQUIRE(r.next(op_getfh, ok));
+        fhb.assign(r.r->opaque(128));
+    }
+    a.store.objects.erase("gone.txt");
+    const auto at_gone = [&](xdr::writer& w)
+    {
+        a.sequence(w, ++a.seq);
+        client::op(w, op_putfh);
+        w.opaque(fhb);
+    };
+    {
+        xdr::writer w;
+        at_gone(w);
+        client::op(w, op_getattr);
+        w.u32(1);
+        w.u32(1u << 1);
+        result r = a.run(w.out(), 3);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putfh, ok));
+        CHECK(r.next(op_getattr, stale));
+    }
+    {
+        xdr::writer w;
+        at_gone(w);
+        client::op(w, op_close);
+        w.u32(0);
+        w.fixed(o.sid);
+        result r = a.run(w.out(), 3);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putfh, ok));
+        CHECK(r.next(op_close, ok));
+    }
+    {
+        xdr::writer w;
+        at_gone(w);
+        result r = a.run(w.out(), 2);
+        skip_sequence(r);
+        CHECK(r.next(op_putfh, stale));
+    }
+}
+
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
 {
     client c;

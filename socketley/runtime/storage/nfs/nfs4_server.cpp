@@ -814,6 +814,14 @@ void connection::step(std::shared_ptr<compound> c)
         done(c, op_illegal, op_illegal_status);
         return;
     }
+    // A filehandle of a file removed while open is good for ending that open and its locks, stale to the rest.
+    if (c->has_cur && c->cur.gone && opnum != op_close && opnum != op_locku && opnum != op_delegreturn &&
+        opnum != op_putfh && opnum != op_putrootfh && opnum != op_putpubfh && opnum != op_savefh &&
+        opnum != op_restorefh && opnum != op_getfh && opnum != op_free_stateid && opnum != op_test_stateid)
+    {
+        done(c, opnum, stale);
+        return;
+    }
     switch (opnum)
     {
         case op_exchange_id:     do_exchange_id(c); return;
@@ -1523,6 +1531,22 @@ void connection::do_putfh(const std::shared_ptr<compound>& c)
             return;
         if (e != fs::fs_err::ok)
         {
+            // Removed while this client holds it open (a RENAME over it, RFC 8881 18.26.3): its CLOSE still ends the
+            // open (pynfs RNM21), by the key it was opened at; its staging's commit then finds the key changed and
+            // leaves what the RENAME put there.
+            const auto s = m_st.sessions.find(c->session);
+            if (s != m_st.sessions.end())
+                for (const auto& [o, st] : m_st.states)
+                    if (st.client == s->second.client && !st.deleg && st.lock_of.empty() && st.file_id == f.file_id &&
+                        st.share.name == f.share.name)
+                    {
+                        f.key = st.key;
+                        f.gone = true;
+                        c->cur = f;
+                        c->has_cur = true;
+                        done(c, op_putfh, ok);
+                        return;
+                    }
             done(c, op_putfh, stale);
             return;
         }
@@ -2442,6 +2466,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 s.owner = open_owner;
                 s.share = share;
                 s.key = key;
+                s.file_id = f.file_id;
                 s.write = share_access & share_access_write;
                 s.access = share_access;
                 s.deny = share_deny;
