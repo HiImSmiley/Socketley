@@ -312,6 +312,20 @@ std::string log::path_of(int64_t base, const char* ext) const
     return m_dir + "/" + name;
 }
 
+const std::string& log::index_path(segment& s) const
+{
+    if (s.index_path.empty())
+        s.index_path = path_of(s.base, ".index");
+    return s.index_path;
+}
+
+const std::string& log::tindex_path(segment& s) const
+{
+    if (s.tindex_path.empty())
+        s.tindex_path = path_of(s.base, ".timeindex");
+    return s.tindex_path;
+}
+
 std::unique_ptr<log> log::open(ring_owner& ring, const std::string& dir, const options& o, recovered& out,
                                std::string& why, const header_fn& headers)
 {
@@ -1630,12 +1644,12 @@ read_status log::read(int64_t offset, uint32_t max_bytes, span& out)
     batch_view b;
     for (;;)
     {
-        const segment& s = m_segs[si];
+        segment& s = m_segs[si];
         const uint64_t limit = readable(si);
         if (!found)
         {
             pos = s.ix.position_for(static_cast<uint32_t>(std::max<int64_t>(0, offset - s.base)), m_ring.pages,
-                                    path_of(s.base, ".index"));
+                                    index_path(s));
         }
         // Forward over the batch headers to the one holding `offset`.
         bool here = false;
@@ -1725,13 +1739,13 @@ int64_t log::offset_for_time(int64_t ts)
 {
     for (size_t si = 0; si < m_segs.size(); ++si)
     {
-        const segment& s = m_segs[si];
+        segment& s = m_segs[si];
         if (s.max_ts < ts)
             continue;
         uint64_t pos = 0;
         uint32_t rel = 0;
-        if (s.ix.before_time(ts, m_ring.pages, path_of(s.base, ".timeindex"), rel))
-            pos = s.ix.position_for(rel, m_ring.pages, path_of(s.base, ".index"));
+        if (s.ix.before_time(ts, m_ring.pages, tindex_path(s), rel))
+            pos = s.ix.position_for(rel, m_ring.pages, index_path(s));
         const uint64_t limit = readable(si);
         char h[43];
         while (pos + batch_prefix <= limit)

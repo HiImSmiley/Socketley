@@ -148,6 +148,8 @@ struct segment
     bool index_files_ok{false};
     uint64_t since_index{0};
     bool sealed{false};
+    // Its index files' paths, made the first time a read needs them rather than formatted at every read.
+    std::string index_path, tindex_path;
 };
 
 // A compaction of a log's sealed segments, made on the loop, run on a thread, applied on the loop: every segment is
@@ -382,6 +384,9 @@ private:
     // Header bytes at `pos` of `fd`, read without blocking on the disk where the page cache has them.
     bool read_at(int fd, char* buf, size_t n, uint64_t pos);
     std::string path_of(int64_t base, const char* ext) const;
+    // A segment's .index or .timeindex path, kept with it once made.
+    const std::string& index_path(segment& s) const;
+    const std::string& tindex_path(segment& s) const;
     bool in_flight() const { return m_flight != nullptr; }
     friend class ring_owner;
     bool m_in_turn{false};
