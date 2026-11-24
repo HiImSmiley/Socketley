@@ -12,6 +12,8 @@ Sets the listener port of a server, proxy, cache, storage or dns runtime, or the
 
 The IPv4 address that the listener port binds to. Default: every address, which **0.0.0.0** also means. For example, **127.0.0.1** limits a runtime to clients on the same host, such as a reverse proxy there. The address can be changed while the runtime is stopped, with **edit** or with the **bind** field of **import**, and **ls --json** shows it. A value that is not an IPv4 address is refused when it is given. An address the host does not have makes the start fail.
 
+Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP services, listen on every IPv6 address as well, on a socket of their own; a web or metrics runtime and a tunnel edge's front, which listen on 127.0.0.1 unless given an address, listen on ::1 beside it. A host without IPv6 is served over IPv4 alone, with a warning in the log. Given an address, a runtime listens on that one alone.
+
 ### `-s`
 
 Starts the runtime immediately after creation.

@@ -113,7 +113,7 @@ client_cert                --client-cert
 client_key                 --client-key
 sidecar (bool)             --sidecar
 —— cache ————————————————————————
-persistent                 --persistent
+persistent                 --persistent     a path; a broker's true is the flag alone
 persistent_interval        --persistent-interval     5m, 30s, 1h
 maxmemory                  --maxmemory     256M, or a byte count
 eviction                   --eviction

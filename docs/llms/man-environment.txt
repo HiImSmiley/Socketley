@@ -36,6 +36,10 @@ Sets the number of buffers in that ring. Default: **64**. Together with the buff
 
 A test hook that kills a sharded storage worker in the middle of a commit. When a commit's key begins with this string, the worker is killed with **SIGKILL** after it renames the body into place and before it writes the journal record. A test can thus put a crash at the one step that leaves a file the journal does not name. Unset by default.
 
+### `SOCKETLEY_STORAGE_KILL_MID_APPLY`
+
+A test hook that kills a storage worker in the middle of a network drive's commit in place. When the key begins with this string, the worker is killed with **SIGKILL** after the first changed range is written into the object's file and before its header, so the next start must apply the commit's journal again. Unset by default.
+
 ### `SOCKETLEY_STORAGE_KILL_AFTER_EVENT`
 
 A test hook that kills a storage worker after it records an event and before it makes the change. It applies to a change of a key that begins with this string, in a bucket that sends events for that change. The worker is killed with **SIGKILL** once the change's event record is durable and before the change itself is made. A test can then show that the restarted worker sends no event for the change. Unset by default.
@@ -45,6 +49,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_STORAGE_HOLD_CONFIRM`
 
 A test hook that makes a storage worker answer a change but never confirm it. For a key that begins with this string, the worker makes the change and answers it. It never writes the record that says the change was made, and never sends the change's events. This is the state a crash right after the answer would leave. A test can then kill the worker and show that the restarted worker sends the events. Unset by default.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_STREAM_LOSE_ANSWERS`
+
+A test hook that makes a stream drop every second answer to a produce to a topic whose name begins with this string. The batches are written and durable, but the answer is not sent and the connection is closed, so the client sends the same batches again. A test can then show that an idempotent producer's retry is not written twice. Unset by default.
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -86,11 +96,11 @@ Sets the port that the **Alt-Svc** header names for HTTP/3. Use it when a proxy 
 
 ### `SOCKETLEY_STORAGE_HTTP3_CC`
 
-Selects the congestion controller that HTTP/3 sends with: **bbr**, **cubic** or **reno**. Default: **bbr**.
+The older name of **SOCKETLEY_QUIC_CC**, read when that is not set.
 
 ### `SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER`
 
-Sets how many QUIC handshakes may be under way before a new client is sent a Retry. A client that is sent a Retry must prove its address first. 0 sends a Retry to every client. Default: 64.
+The older name of **SOCKETLEY_QUIC_RETRY_AFTER**, read when that is not set.
 
 ### `SOCKETLEY_STORAGE_SPLICE_MIN`
 
@@ -142,9 +152,57 @@ A test aid that sets how many seconds a burning share link's files outlive its l
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_PUBLIC_SUFFIX_LIST`
+
+The Public Suffix List file that mail's DMARC alignment, and the tunnel's own host check, take in place of the copy built into socketley when the file is newer: by the list's own VERSION line, or by when the file was last written for a list without one. Default: /usr/share/publicsuffix/public_suffix_list.dat, as the publicsuffix package keeps it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_REQUEST_PARKED_MAX`
+
+A test aid that lowers how many requests a worker may have awaiting an answer from another worker (a storage shard's from its siblings) from 4096, so a test can fill the table. A request past it waits for an answer to come back and is then sent; it is not refused. The range is 4 to 4096.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_RESOLV_CONF`
 
-A test aid that names the file from which the resolver on a runtime's loop reads its nameservers, search list and options. The file uses the **resolv.conf**(5) format, so a test can point the resolver at a nameserver of its own. Default: /etc/resolv.conf (see What can stop the event loop). A mail runtime's SPF, DKIM and DMARC lookups also ask these nameservers.
+A test aid that names the file from which the resolver on a runtime's loop reads its nameservers, search list and options. The file uses the **resolv.conf**(5) format, so a test can point the resolver at a nameserver of its own. Default: /etc/resolv.conf (see What can stop the event loop). A mail runtime's SPF, DKIM and DMARC lookups ask the same resolver, and for an answer too long for UDP the system's resolver over TCP, from these nameservers, IPv4 and IPv6 alike.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_ROOT_HINTS`
+
+A test aid that names the servers a dns runtime's resolver starts from instead of the root servers: addresses with an optional :port, comma-separated, so a test can build a namespace of its own from dns runtimes. Default: the root servers' own addresses (see Resolving).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_LIST_REFRESH`
+
+A test aid: how many seconds a dns runtime keeps a list it fetched from a URL before it asks for it again. Default: 86400 (see **--blocklist**).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_UPSTREAM_PORT`
+
+A test aid that sets the port on which a dns runtime's resolver asks the servers a referral names, which a referral gives no port for. Default: 53 (see Resolving).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_TRUST_ANCHOR`
+
+A test aid that names a file of DS records for the root, in the form **socketley dnssec** prints them, that a dns runtime's resolver validates from instead of the root's own keys; or **none**, which turns validation off so that every answer is insecure. Default: the root's KSK-2017 (20326) and KSK-2024 (38696) (see Resolving).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_UPSTREAM_CA`
+
+A test aid: the CA file a resolver checks the certificates of its **tls://**, **https://**, **quic://** and **h3://** forwarders against, and the servers its **--blocklist** and **--allowlist** URLs are fetched from. Default: the system's roots.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_RESOLVER`
+
+The directory of the mailbox of the dns runtime that **daemon.resolver** names, which the daemon sets for itself and its workers; set by hand, it points one process at a resolver's mailbox the same way. Default: none, and names are asked of /etc/resolv.conf (see Daemon Configuration).
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -202,6 +260,12 @@ A test aid that sets the *host*:*port* to which every JMAP push is posted. The c
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_STREAM_CDC_CONNECT`
+
+A test aid that sets the host, or *host*:*port*, at which a stream topic's **http://** or **https://** source is dialled, which is otherwise refused unless the address is public. A test can thus follow a db of its own machine by address. Default: the source's own host.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_MAIL_PUSH_CA`
 
 A test aid that names a file of CA certificates for checking a JMAP push URL's certificate. Default: the system's CA certificates.
@@ -229,6 +293,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_MAIL_LET_GO_MS`
 
 A test aid that sets how many milliseconds a shard of a mail runtime, other than the first, keeps a user's index in memory after nothing on that shard asked for it. The index is read again from its files when it is next asked for. Default: ten minutes.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MAIL_SEARCH_INDEX`
+
+A test aid: 0 keeps a mail runtime from making and reading its users' search indexes, so every IMAP SEARCH and JMAP Email/query reads the messages it judges from the storage, as it did before the index. Default: 1, the index on.
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -548,11 +618,29 @@ Sets where that editor's temporary file is written. While the editor is open, th
 
 ### `SOCKETLEY_DNS_CACHE_MS`
 
-Sets how long, in milliseconds, **socketley.http()** reuses a resolved address before it asks the resolver again. Default: **60000**. **0** disables reuse and makes every call resolve.
+Sets how long at most, in milliseconds, **socketley.http()** reuses a resolved address before it asks the resolver again; an answer whose records live shorter is kept as long as they do. Default: **60000**. **0** disables reuse and makes every call resolve.
 
 This is a ceiling, not a promise. If a connect to the cached address is refused or times out, the entry is dropped at once. An endpoint that moved is then followed on the next call. So this value only decides how long the cache stays wrong about an endpoint that moved *without* refusing, which is when something else answers on the old address.
 
-The cache exists because **getaddrinfo**(3) blocks the thread that calls it, glibc caches nothing of its own, and in a worker that thread is the event loop. Every other resolver in this daemon is bounded by something. A client and a server re-resolve at most once per second of reconnect backoff, a proxy once per thirty-second sweep, and the rest once at start. Without the cache, **socketley.http()** would resolve on every call. It resolves on a thread of its own and gives up at the call's deadline. A resolver that does not answer therefore costs a call its timeout, rather than costing the loop every retry the resolver makes.
+The cache exists because **getaddrinfo**(3) blocks the thread that calls it, glibc caches nothing of its own, and in a worker that thread is the event loop. Every other resolver in this daemon is bounded by something. A client and a server re-resolve at most once per second of reconnect backoff, a proxy once per thirty-second sweep, and the rest once at start. Without the cache, **socketley.http()** would resolve on every call. It asks the loop's own resolver (the mailbox of **daemon.resolver** when the daemon names one), and a name that resolver cannot say goes to the system's on a thread, as a client's reconnect does; either way it gives up at the call's deadline. A resolver that does not answer therefore costs a call its timeout, rather than costing the loop every retry the resolver makes.
+
+### `SOCKETLEY_DNS_MAX_JOBS`
+
+How many client questions a dns runtime's resolver has under way at once, a shard's. A question past them is not queued: it is answered at once from what the cache kept, stale, or SERVFAIL with EDE 14 (not ready), and counted as **jobs_refused**, since each question under way holds a socket or two while it waits, and a flood of names at a slow zone would otherwise hold a socket each. A question that joins one already under way, and one the cache or a validated denial answers, is never refused. 0 means no bound. Default: 4096, or a quarter of the open-file limit when that is less.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_QUIC_CC`
+
+Selects the congestion controller every QUIC endpoint sends with -- a storage runtime's and a proxy's HTTP/3, a dns runtime's **--doq**, a resolver's **quic://** and **h3://** forwarders: **bbr**, **cubic** or **reno**. A value that is none of them is said in the log under the runtime's name, and BBR is used. Default: **bbr**.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_QUIC_RETRY_AFTER`
+
+Sets how many QUIC handshakes may be under way on one of a runtime's endpoints before a new client is sent a Retry, which it answers from its address before any state is kept for it (RFC 9000 8.1.2). 0 sends a Retry to every client. Default: 64.
+
+Inherited by worker processes, which have no command line of their own.
 
 ### `SOCKETLEY_RAFT_TICK_MS`
 

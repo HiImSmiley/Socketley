@@ -68,7 +68,7 @@ Every flag a proxy runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |

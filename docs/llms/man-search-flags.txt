@@ -1,0 +1,65 @@
+# Search flags
+
+From the manual page socketley(1).
+
+A **search** runtime is a search engine for applications: indexes of JSON documents found by their words, with typos forgiven, the last word taken as a prefix, filters, facets, sorting and highlighted excerpts, over the Meilisearch API (1.56), so the Meilisearch SDKs, InstantSearch through instant-meilisearch and Laravel Scout work against it unchanged. Its port is 7700 unless **-p** says otherwise.
+
+```
+printf 'admin 0123456789abcdef0123 admin\n' > /etc/socketley/search.keys
+socketley create search find --keys /etc/socketley/search.keys -s
+curl -H 'Authorization: Bearer 0123456789abcdef0123' -H 'Content-Type: application/json' \
+    -T movies.json -X POST localhost:7700/indexes/movies/documents
+curl -H 'Authorization: Bearer 0123456789abcdef0123' 'localhost:7700/indexes/movies/search?q=wonder'
+```
+
+Documents are split into words as Meilisearch splits them: at its separators, a hard one (a full stop, a semicolon, a question mark) putting the next word eight positions on; each word is folded to lower case and loses its accents by the rules of its script. A run of Han or kana is taken in overlapping pairs of characters rather than by a dictionary, so Chinese and Japanese text is found by any two characters it holds. Results are ranked by Meilisearch's rules — the words matched, typos, how near the words stand, the attribute and position they stand in, sort, exactness — with its scores and score details, and ties fall in the order the documents were added.
+
+Each index is a directory of segment files under **--dir**: each batch of writes is a new segment, written and synced on a thread of its own before its task succeeds, and the smallest neighbours are merged once an index has more than ten. Writes are tasks as in Meilisearch, kept in a log that a restart finishes from; the next document writes to the same index are applied with the first in one segment. Dumps are written as the directory layout of a version 6 dump under **<dir>/dumps**.
+
+The keys of **--keys** are the master key: an admin key may do everything, **/keys** included, and the keys made there are derived from the first admin key as Meilisearch derives them from its master key, so the SDKs' default search and admin keys and their tenant tokens work. A key of the file that is not admin searches and reads every index. Semantic and hybrid search, embedders and the Elasticsearch API come later; an embedder is refused with a message.
+
+### `--keys file`
+
+The keys that may call it, absolute, one a line: name, secret of at least 16 characters, and admin for a master key. Read again when it changes.
+
+### `--anonymous`
+
+Anyone may call it without a key, as Meilisearch without a master key: **/keys** then answers **missing_master_key**. Only for a port no other machine reaches; not with **--keys**.
+
+### `--origins list`
+
+The web origins a browser may call it from, comma-separated, or * (any), which is what it answers unless given, as Meilisearch does.
+
+### `--dir directory`
+
+Where the indexes, the task log and the keys made through the API are kept, absolute; **<state>/search/<name>** unless given.
+
+### `--fsync always|interval|never`
+
+When a write is on the disk before its task succeeds: synced before (**always**, the default), or left to the page cache (**interval**, **never**).
+
+### `--max-packet size`
+
+The largest request body, 100M unless given, Meilisearch's limit; a larger one is **payload_too_large**.
+
+### `--query-timeout duration`
+
+The longest one search may take, 1s to 2m, 5s unless given.
+
+**--shards** and **--lua** are refused for now: one process holds every index.
+
+A script of any runtime reaches a search runtime's indexes:
+
+```
+local r, code, why = socketley.search.search("find", "movies", { q = "wonder", filter = "genre = Drama" })
+socketley.search.add("find", "movies", { { id = 1, title = "Wonder" } }, { pk = "id", wait = true })
+socketley.search.update("find", "movies", { { id = 1, year = 2017 } })
+socketley.search.delete("find", "movies", { 1, 2 })
+socketley.search.get("find", "movies", 1)
+socketley.search.facet_search("find", "movies", "genre", "dra")
+socketley.search.multi("find", { { indexUid = "movies", q = "x" } }, { federation = true })
+socketley.search.settings("find", "movies", { filterableAttributes = { "genre" } }, { wait = true })
+socketley.search.task("find", uid)
+```
+
+Each is the Meilisearch API's request, its parameters named as there, and answers its result as a table, or nil, Meilisearch's error code and its message. **delete** takes ids, or **{ filter = ... }** for the documents a filter matches. A write answers its task once it is enqueued, or, with **wait = true**, once the task is done. A script is the operator's own code and needs no key. Inside a callback that can wait, the call waits; anywhere else the last argument is a function that is called with the answer.

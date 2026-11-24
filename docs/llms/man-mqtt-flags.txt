@@ -7,7 +7,7 @@ An **mqtt** runtime is an MQTT broker for versions 3.1, 3.1.1 and 5.0, over TCP,
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
 socketley create mqtt broker --users /etc/socketley/mqtt.users \
-    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent on -s
+    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
 socketley create mqtt devices -p 8883 --tls --cert dev.pem --key dev.key \
     --ca devices-ca.pem --routes /etc/socketley/mqtt.routes -s
 ```
@@ -70,6 +70,7 @@ door/#            https://hooks.example.com/door
 - **storage://***runtime***/***bucket*[**/***prefix*] gathers the messages as JSON lines, **{"at":..,"topic":..,"payload":..,"qos":..,"client":..}**, into one **.ndjson** object a minute (or a megabyte, or at stop) under the prefix.
 - **server://***runtime* sends every client of the server **{"topic":..,"payload":..}** as a line.
 - **mqtt://***runtime***/***topic* publishes on that broker, at the message's QoS and retained as it was. A message that has passed eight such rules on its way is passed on by no more of them, so rules that lead to each other end.
+- **stream://***runtime***/***topic*[**?key=***key*] appends the message to that stream's topic as a record, durable for as long as the topic keeps records, in the partition its key picks (with no key, each in turn). The key and the topic take the placeholders. Its headers say where it came from (**mqtt.topic**, **mqtt.qos**, **mqtt.client**) and carry the CloudEvents attributes of Kafka's binding (**ce_specversion**, **ce_type**, **ce_source**, **ce_id**). **sensor/+/temp stream://events/sensors?key=%1** keeps every reading a year when the topic does. A topic that does not exist is refused, unless the stream has **--auto-create**.
 - **http://** or **https://** URL POSTs **{"topic":..,"payload":..,"qos":..,"retain":..,"client":..}** to the URL, one at a time and in order, on a connection it keeps. The host is resolved on the broker's loop (see What can stop the event loop). A 2xx counts as delivered. A 400 or another refusal is counted as failed and not sent again. No answer, a 408, a 429 or a 5xx is tried again, as for a stopped runtime.
 
    **%1** to **%9** stand for the levels the filter's **+** matched, **%t** for the whole topic and **%c** for the client that published. A storage prefix also takes **%Y**, **%m**, **%d**, **%H** and **%M**. A line beginning with **#** is a comment, and so is a **#** after a target. The file is read at start. A file that does not read stops the runtime, and the error names the line.
@@ -135,9 +136,9 @@ Where messages go besides their subscribers (see **Topic rules** above).
 
 A second port, which serves MQTT over WebSocket.
 
-### `--persistent file|on`
+### `--persistent [file]`
 
-The snapshot file that sessions and retained messages are kept in. **on** means *state***/mqtt/***name***.snapshot** under the state directory.
+The snapshot that sessions and retained messages are kept in. Alone, it is *state***/mqtt/***name***.snapshot** under the state directory, which **remove** takes with the broker; with an absolute path, that file. A word after it that does not begin with a slash is the next argument, and **--persistent on** is refused: write **--persistent** without a value. In a setup's Lua, **persistent = true** is the flag alone.
 
 ### `--persistent-interval duration`
 

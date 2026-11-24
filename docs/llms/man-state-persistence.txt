@@ -8,6 +8,8 @@ Runtimes therefore survive daemon restarts and system reboots, like Docker conta
 
 State is saved after the create, start, stop, remove and edit commands. The **was_running** field records whether a runtime should be started automatically when the daemon starts.
 
+A stream keeps, besides its state file, **<state>/stream/<name>/**, mode 0700: **meta/topics** (every topic, its id, the shard leading each partition and the settings given it, written by shard 0 and synced with its directory before it answers) and **meta/producer-ids.<shard>** (the next block of producer ids, so none is handed out twice across a restart), and without **--dir** its data under **data/**: a directory per partition, **<topic>-<partition>/**, of Kafka's segment files, and one per shard, **__consumer_offsets-<shard>/**, of the offsets its groups committed. **socketley export --full** takes all of it with the state directory, and a **--dir** outside it as the absolute path of the state file; a segment copied while it was written is cut at its last whole batch when the archive is restored.
+
 ## A State File Is A Secret
 
 A runtime's state file is not a note about the runtime: it *is* the runtime. The file holds these fields in plaintext:

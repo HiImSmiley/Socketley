@@ -81,8 +81,8 @@ Every flag a metrics runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--logs` |  | Logs: Keep every line the daemon and its runtimes log, queried with LogQL as Grafana queries Loki. |
-| `--logs-keep` | duration | Keep logs: How long the log lines are kept. |
+| `--logs` |  | Logs: Keep every line the daemon and its runtimes log, queried with LogQL as Grafana queries Loki; a resolver's, a line each question (its default). |
+| `--logs-keep` | duration | Keep logs: How long the log lines are kept (a resolver's: 7d). |
 
 **Metrics**
 

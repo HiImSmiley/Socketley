@@ -19,6 +19,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
 - **Copies**: [Replication](man-storage-flags.txt) to other S3 endpoints, or a [cluster](man-storage-flags.txt) of nodes.
 - **On disk**: [Compression](man-storage-flags.txt), [encryption](man-storage-flags.txt), and `--fsync` for [durability](man-storage-flags.txt).
 - **Around the data**: [Webhooks](man-storage-flags.txt), [bucket websites](man-storage-flags.txt), [quotas](man-storage-flags.txt).
+- **Network drives**: [SMB](man-storage-flags.txt) for Windows, macOS and Linux, and a share file for which buckets and folders each user sees.
 - **Web interface**: A [drive](man-storage-flags.txt), [git repositories](man-storage-flags.txt), sign-in through an [idp](rt-idp.txt).
 
 ## Works with
@@ -110,6 +111,18 @@ Every flag a storage runtime takes, by group.
 | `--notify-targets` | path | Webhooks: The webhooks event notifications may go to. |
 | `--replication-targets` | path | Replication targets: The S3 endpoints buckets may replicate to; only an admin may name one. |
 | `--tiers` | path | Tiers: The S3 endpoints lifecycle may move versions to. |
+
+**Network drives**
+
+| flag | value | what it does |
+|---|---|---|
+| `--smb` | text | SMB port: Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain. |
+| `--shares` | path | Share file: Which buckets and folders the network drives offer as shares, read again whenever it changes; without it every bucket is a share of its name. |
+
+**Storage extras**
+
+| flag | value | what it does |
+|---|---|---|
 | `--federation` | path | Federation: The OIDC provider and LDAP directory STS trusts. |
 | `--nodes` | path | Cluster nodes: Make it a node of a storage cluster. |
 
@@ -140,4 +153,4 @@ How it was measured: s3gen (Go, one process, a request in flight per connection)
 
 ## In the manual
 
-Every flag in full, and What it shares with the other runtimes, Supported S3 operations, Uploads by form, Virtual-hosted-style addressing, Authentication, Users, Temporary credentials, Federated identities, IAM, CORS, Checksums, Object tags, Multipart uploads, Reading by part number, Versioning, Object lock, Event notifications, Replication, Cluster, Scrub, Compression, S3 Select, Tiers, Server-side encryption, Bucket lifecycle, Bucket policy, Server access logging, Public access block, How objects are stored, Performance, HTTP/2, HTTP/3, Quotas, Website hosting, Drive, links, media and the web interface, Git repositories, Durability, Sharding, Metrics, Lua, socketley.storage: man-storage-flags.txt
+Every flag in full, and What it shares with the other runtimes, Supported S3 operations, Uploads by form, Virtual-hosted-style addressing, Authentication, Users, Temporary credentials, Federated identities, IAM, CORS, Checksums, Object tags, Multipart uploads, Reading by part number, Versioning, Object lock, Event notifications, Replication, Cluster, Scrub, Compression, S3 Select, Tiers, Server-side encryption, Bucket lifecycle, Bucket policy, Server access logging, Public access block, How objects are stored, Performance, HTTP/2, HTTP/3, Quotas, Website hosting, Drive, links, media and the web interface, Network drives, Git repositories, Durability, Sharding, Metrics, Lua, socketley.storage: man-storage-flags.txt

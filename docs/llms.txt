@@ -72,6 +72,9 @@ Every page below is plain Markdown. llms-full.txt is all of them in one file (la
 - [Manual: Metrics flags](llms/man-metrics-flags.txt): The manual page's Metrics flags section.
 - [Manual: MCP flags](llms/man-mcp-flags.txt): The manual page's MCP flags section.
 - [Manual: Web flags](llms/man-web-flags.txt): The manual page's Web flags section.
+- [Manual: Stream flags](llms/man-stream-flags.txt): The manual page's Stream flags section.
+- [Manual: Search flags](llms/man-search-flags.txt): The manual page's Search flags section.
+- [Manual: Mesh flags](llms/man-mesh-flags.txt): The manual page's Mesh flags section.
 - [Manual: Registered types](llms/man-registered-types.txt): The manual page's Registered types section.
 - [Manual: Lua configuration](llms/man-lua-configuration.txt): The manual page's Lua configuration section.
 - [Manual: Dashboard](llms/man-dashboard.txt): The manual page's Dashboard section.

@@ -192,7 +192,7 @@ Returns a table of currently connected upstream conn_ids.
 
 ### `--cache name`
 
-Link this server to an existing cache runtime. Clients can then send "cache <command>" messages, such as "cache set foo bar" or "cache get foo". The server runs them against the linked cache and returns the response to the sender only. The server's mode still handles normal messages.
+Link this server to an existing cache runtime. Clients can then send "cache <command>" messages, such as "cache set foo bar" or "cache get foo". The server runs them against the linked cache and returns the response to the sender only. The server's mode still handles normal messages. Only a cache takes what the link carries, since it is the clients' bytes: a name that is another kind of runtime is answered as if nothing held it.
 
 **The link also archives: every ordinary message is written to that cache.** Every message that is not a **cache** command is stored under an auto-incrementing integer key (**1**, **2**, **3** and so on). The server's mode also handles it as usual. For example, if two clients send **hello** and **world** to a linked server, **get 1** then answers **hello** and **get 2** answers **world**. The counter is per server and starts again when the server restarts. A **--persistent** cache therefore keeps growing across restarts, while keys from **1** upward are overwritten. Link a cache to a server only when you want that archive. A server that only wants its clients to reach a cache pays for one write per message.
 

@@ -42,6 +42,7 @@ Every flag a dns runtime takes, by group.
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
@@ -49,13 +50,35 @@ Every flag a dns runtime takes, by group.
 |---|---|---|
 | `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**TLS**
+
+| flag | value | what it does |
+|---|---|---|
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
+| `--key` | path | Key: The PEM key of the certificate. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 
 **Output**
 
 | flag | value | what it does |
 |---|---|---|
 | `--log` | path | State log: A file it appends each state change to. |
+
+**Cache**
+
+| flag | value | what it does |
+|---|---|---|
+| `--maxmemory` | size | Max memory: The most memory its data may take: a cache's keys, a resolver's answers (64M unless given). |
 
 **DNS**
 
@@ -69,6 +92,32 @@ Every flag a dns runtime takes, by group.
 | `--notify` | list | Notify: Secondaries told of each change. |
 | `--rrl` | int | Rate limit: Response rate limit: answers a second to one network; 0 turns it off. |
 | `--dnssec` |  | DNSSEC: Signs its zones; the parent takes the DS that socketley <name> dnssec prints. |
+
+**Resolver**
+
+| flag | value | what it does |
+|---|---|---|
+| `--recursion` | list | Resolve for: Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing. |
+| `--blocklist` | list | Block lists: Files of names it answers 0.0.0.0 for: hosts, one domain a line, //name^. |
+| `--allowlist` | list | Allow lists: Files of names never blocked, whatever a block list says. |
+| `--policy` | path | Policy: Its groups, clients and the names it answers itself (default: in its state). |
+| `--dot` | int | DNS over TLS: A port where it answers over TLS (RFC 7858), under --tls's certificate. |
+| `--doq` | int | DNS over QUIC: A UDP port where it answers over QUIC (RFC 9250), under --tls's certificate. |
+| `--doh` | int | DNS over HTTPS: A port on 127.0.0.1 for /dns-query (RFC 8484), reached through the entrance by --domain. |
+| `--block-answer` | one of null, nxdomain, nodata, refused | Block answer: What a blocked name is answered with: null (0.0.0.0 and ::), nxdomain, nodata, refused, or an address. |
+
+**Tunnel**
+
+| flag | value | what it does |
+|---|---|---|
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). |
+
+**Logs**
+
+| flag | value | what it does |
+|---|---|---|
+| `--logs` |  | Logs: Keep every line the daemon and its runtimes log, queried with LogQL as Grafana queries Loki; a resolver's, a line each question (its default). |
+| `--logs-keep` | duration | Keep logs: How long the log lines are kept (a resolver's: 7d). |
 
 ## Benchmarks
 
@@ -87,4 +136,4 @@ How it was measured: dnsperf 8 threads, 32 sockets, 4 s a run, zone of 10000 nam
 
 ## In the manual
 
-Every flag in full, and Names runtimes are reached by, What it answers, TCP, Stats: man-dns-flags.txt
+Every flag in full, and Resolving, A resolver's script, A resolver's policy, A resolver's verbs, Names runtimes are reached by, What it answers, TCP, Stats: man-dns-flags.txt

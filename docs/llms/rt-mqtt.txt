@@ -7,7 +7,7 @@ An **mqtt** runtime is an MQTT broker (3.1, 3.1.1 and 5.0) for devices, apps and
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
 socketley create mqtt broker --users /etc/socketley/mqtt.users \
-    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent on -s
+    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
 mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
 ```
 
@@ -80,7 +80,7 @@ Every flag a mqtt runtime takes, by group.
 | `--anonymous` |  | Anonymous: Let clients in without credentials, as the access rules allow. |
 | `--routes` | path | Topic rules: Where messages go besides their subscribers: a cache, a db, a storage, a server or another broker. |
 | `--ws` | int | WebSocket port: A port browsers reach the broker on over WebSocket. |
-| `--persistent` | path | Persist to: The file sessions and retained messages are kept in across restarts; on puts it in the state directory. |
+| `--persistent` | path | Persist to: The file sessions and retained messages are kept in across restarts, an absolute path; --persistent alone keeps it under the state directory. |
 | `--persistent-interval` | duration | Write every: How often what changed reaches that file. |
 
 **MQTT limits**

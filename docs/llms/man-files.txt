@@ -129,6 +129,8 @@ daemon = {
                              -- and mailed, by this mail runtime
     events = "bus",          -- an mqtt runtime the runtimes' states and
                              -- the alerts are published on
+    resolver = "resolve",    -- a dns runtime with --recursion every
+                             -- name this daemon resolves is asked of
     cpus = "0-3",            -- where this daemon's I/O runs
     settings = {             -- any SOCKETLEY_* knob, by its short name
         storage_hash_threads = 4,
@@ -137,6 +139,8 @@ daemon = {
     }
 }
 ```
+
+**resolver** names a dns runtime with **--recursion** or **--forward**: every name the daemon and its runtimes resolve — MX, SPF, DKIM, DMARC, DNSBL, TLSA for DANE, ACME, proxy backends, webhooks, Lua's HTTP — is then asked of its mailbox, a unix datagram socket per shard under *daemon-socket*.rt/*name*.resolver/ (beside the daemon's socket, since a unix socket's path is short), which takes questions only from this user, root and the packaged daemon's account. An answer's AD bit is then that runtime's own validation, so a mail runtime's DANE holds without a validating resolver of another program. While the runtime is not running, its mailbox is not there, and names are asked of **/etc/resolv.conf** as without the key. When the daemon starts, it says so in its log if the key names no dns runtime that resolves.
 
 **config** is the older name of the same table and still works. A file that sets both is refused rather than merged. **name** and **cluster** are the two keys that **socketley --lua** can also set on a daemon that is already running. Every other key is read only from this file, when the daemon starts. A **--cpus** typed on **socketley daemon** outranks the file.
 
@@ -159,7 +163,8 @@ Each running runtime also exports the figures of its own **stats**. Each figure 
 - **socketley_proxy_***, among them **_backends**, **_healthy_backends**, **_backend_responses_total** and **_backend_failures_total**
 - **socketley_cache_***, among them **_keys**, **_get_hits_total** and **_get_misses_total**
 - **socketley_db_***
-- **socketley_dns_***, with **socketley_dns_queries_total** by **transport** and **socketley_dns_responses_total** by **rcode**
+- **socketley_dns_***, with **socketley_dns_queries_total** by **transport** and **socketley_dns_responses_total** by **rcode**; a resolver adds the histograms **socketley_dns_upstream_rtt_seconds** (each upstream exchange) and **socketley_dns_resolve_duration_seconds** (each question its cache did not hold; a hit is not timed), and **socketley_dns_ede_total** by **code** (the answers given with an Extended DNS Error), and **socketley_dns_synthesized_total** (answers made from a secure zone's validated NSEC, NSEC3 and wildcard records) with **socketley_dns_denial_records** (what is kept of them)
+- **socketley_quic_***, of every runtime with a QUIC endpoint — a storage runtime's and an entrance's HTTP/3, a dns runtime's **--doq** and the **quic://** and **h3://** forwarders it dials — each family for all of them: **_connections_total**, **_handshakes_total**, **_retries_total**, **_lost_packets_total**, **_received_bytes_total** and **_sent_bytes_total**, and the histogram **socketley_quic_rtt_seconds** (each connection's smoothed round trip, once it ended)
 - **socketley_idp_***, among them **_sign_ins_barred_total** (sign-ins refused for too many failures)
 - **socketley_mqtt_*** (messages by **qos**, drops by **reason**)
 - **socketley_sync_***, among them **_failing**

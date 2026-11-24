@@ -2,7 +2,7 @@
 
 From the manual page socketley(1).
 
-A **dns** runtime is an authoritative name server. It answers queries over UDP and TCP on one port, and only for the zones in the files it is given.
+A **dns** runtime is an authoritative name server. It answers queries over UDP and TCP on one port, and only for the zones in the files it is given. With **--recursion** or **--forward** it is also a resolver for the clients those flags name (see Resolving).
 
 ```
 socketley create dns ns --zone example.com --publish 203.0.113.7 -s
@@ -11,11 +11,11 @@ dig @127.0.0.1 example.com SOA
 
 When a zone is given by its name, the runtime writes it with this machine's public address for its name servers. **--publish** gives that address. It may be left out only where a network interface has a public address, and behind NAT none has one. **create** also makes an entrance: a proxy of the runtime's own (see **--proxy**). As soon as the entrance starts, it asks Let's Encrypt for a certificate for each zone and its wildcard. It does so for every name except those reserved for examples and tests, such as **example.com**, **.test** and **.internal**, because no public CA issues certificates for them. For a lab or a test that uses real names, give **--proxy none**. The runtime also answers one client network at most 100 times a second (**--rrl**). A load test from a single host therefore sees most answers dropped unless it gives **--rrl 0**.
 
-The runtime asks no other server and caches nothing. A name that is in none of its zones is answered REFUSED and is never looked up. So the runtime cannot be used as an open resolver, and every answer it gives is its own. Like every other runtime, it runs in a worker process of its own. It may run as **--shards** processes that share the port. Each UDP query goes to a shard drawn at random, so a resolver that asks from one port, or with one ID, is still spread over every shard. It binds IPv4, and also IPv6 when the host has it and no **--bind** address is given. The default port is 53. A port below 1024 needs root or **CAP_NET_BIND_SERVICE**, which the packaged service grants. **-p**, **--bind**, **--cpus**, **--max-connections** (TCP connections; default 256) and the common flags apply as documented under **COMMON FLAGS**. **--listen** and **--tls** are refused.
+Without **--recursion** or **--forward**, the runtime asks no other server and caches nothing. A name that is in none of its zones is answered REFUSED and is never looked up. So the runtime cannot be used as an open resolver, and every answer it gives is its own. Like every other runtime, it runs in a worker process of its own. It may run as **--shards** processes that share the port. Each UDP query goes to a shard drawn at random, so a resolver that asks from one port, or with one ID, is still spread over every shard. It binds IPv4, and also IPv6 when the host has it and no **--bind** address is given. The default port is 53. A port below 1024 needs root or **CAP_NET_BIND_SERVICE**, which the packaged service grants. **-p**, **--bind**, **--cpus**, **--max-connections** (TCP connections; default 256) and the common flags apply as documented under **COMMON FLAGS**. **--listen** is refused, and **--tls** secures **--dot** alone: port 53 never speaks TLS.
 
 ### `--zone name|file`
 
-A zone to serve, given by its name or as a zone file. Required. Give the flag once for each zone, or give several zones separated by commas.
+A zone to serve, given by its name or as a zone file. Required unless **--recursion** or **--forward** is given. Give the flag once for each zone, or give several zones separated by commas.
 
 A name, such as **example.com**, needs no file. The first time, the runtime writes one under *state-dir*/zones/*name*.zone and serves it from then on. The file has an SOA record and names ns1 and ns2 as the zone's name servers. The addresses of **--publish** (or this machine's public addresses) become the addresses of ns1 and ns2, and of the zone's own name, which is the entrance's. You tell the registrar these two names and addresses as the domain's name servers and their glue. The file is yours to edit; the runtime never writes it again while it exists.
 
@@ -63,6 +63,169 @@ Response rate limiting: the most answers a second the runtime gives one client n
 
 Signs every zone as it is loaded (RFC 4033 to 4035). Each zone gets one key of ECDSA P-256 with SHA-256 (algorithm 13). The key is made at the first start and kept in *state-dir*/dns/*name*.dnssec/ for every shard. The runtime adds the key's DNSKEY at the apex, an NSEC chain through the names, and an RRSIG over every record set the zone holds. A signature's nonce is derived from the key and what it signs (RFC 6979), so every shard serves one set with the same signature, and a reload signs again only the sets whose bytes changed (the SOA at least, whose serial moves). The signatures last three weeks and are made again a week before they end. A query with the DO bit is answered with the signatures. A name or type that does not exist is answered with the NSEC records that prove it. A zone transfer carries them too. Give the parent zone the DS record that **socketley dnssec** prints.
 
+### `--recursion list`
+
+Makes the runtime a resolver for these clients, comma-separated: **local** (this machine: 127.0.0.1, ::1 and its unix sockets, not the rest of 127/8, from which a tunnel hands on its visitors; name such an address to answer it), **lan** (this machine and its private networks: 10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7 and the link-local blocks), and addresses or blocks such as 192.168.1.0/24. A policy view's **local** and **lan** mean the same. A block wider than /8 (IPv4) or /16 (IPv6), and every address at once, is refused: a resolver anyone may ask answers forged sources too and is a weapon against others. Everyone else is answered as without the flag. Read at start.
+
+### `--forward list`
+
+Where questions go instead of down from the root, comma-separated: *host***[:***port***]** for a forwarder, which is asked with RD set and whose answer is taken as it stands, or **ns://***host***[:***port***]** for an authoritative server, asked as one, **tls://***host***[:***port***]#***name* for a forwarder asked over DNS over TLS (port 853 unless given), or **https://***host***[:***port***][/***path***]#***name* for one asked over DNS over HTTPS (port 443, path /dns-query unless given), over HTTP/2 where it offers it and HTTP/1.1 where it does not, **quic://***host***[:***port***]#***name* for one asked over DNS over QUIC (RFC 9250, ALPN doq, port 853 unless given), a stream a question, or **h3://***host***[:***port***][/***path***]#***name* for one asked over DNS over HTTPS on HTTP/3 (port 443, path /dns-query unless given). The certificate of an encrypted forwarder is checked against the system's roots for *name*; one that is not for it is not asked, and its questions fail over to the next target or are answered SERVFAIL. One connection to each is kept while questions go to it, and closed after 30 seconds without one. A target given as *zone***=***target* holds for the names in that zone, and the targets after it without a zone go with it; a target before any zone holds for every name. The longest zone that holds a name wins: **--forward tls://9.9.9.9#dns.quad9.net,fritz.box=192.168.1.1,168.192.in-addr.arpa=192.168.1.1** asks the router about its own names and addresses and Quad9 about the rest, encrypted. A private block's reverse zone that a target is given for is asked of it rather than answered here. Targets are addresses. Without **--recursion**, the forwarder answers this machine alone. Read at start.
+
+### `--blocklist files`
+
+Files of names that a resolving client is answered for with **--block-answer** instead of their records, comma-separated. A source that begins with **https://** is a URL (one of **http://** is refused, since a list fetched in the clear is anyone's on the path to rewrite, and one allow rule unblocks everything): shard 0 fetches it into *state-dir*/dns/*name*.resolver/lists/ and asks for it again a day after it last did, with the ETag it was given, so a list that did not change is answered 304 and not sent again; a fetch that fails is tried again within the hour, and the copy before it stays in force. The list is compiled from the copy as from a file. **lists --update** fetches every URL now. A line is a hosts line (an address, then names; each name itself), a name (itself), *.*name* (every name below it), or **||***name***^** (the name and every name below it). Lines that begin with # or ! are comments. Lines with modifiers (**$**), regular expressions and element hiding are skipped and counted. The lists are read and compiled away from the queries when the runtime starts, and again once a second finds a file edited, replaced or removed; until the first are in place nothing is blocked, and the old lists answer until the new ones are. With **--shards**, shard 0 compiles them and the other shards read what it made, so a list is compiled once however many shards there are. A name an answer's CNAME chain leads through is checked too, so a tracker behind an alias is blocked as itself. While a list is in place, **use-application-dns.net** is answered NXDOMAIN, the signal that keeps Firefox from turning on DNS over HTTPS by itself.
+
+### `--allowlist files`
+
+Files of names never blocked, in the same format; a line without **@@** allows here. An allowing rule wins over any blocking one, wherever each sits.
+
+### `--block-answer answer`
+
+What a blocked name is answered with: **null** (the default: 0.0.0.0 for A, :: for AAAA, no records for other types), **nxdomain**, **nodata**, **refused**, or an address, given for its own type and no records for the other. Each such answer carries Extended DNS Error 15 (Blocked) naming the list and its line, and lives 10 seconds.
+
+### `--maxmemory size`
+
+The resolver's cache (K, M, G), all of it. Default: 64M. With **--shards**, the shards share the one cache of this size, so a name one shard resolved is answered from it by every other. Read at start.
+
+### `--logs`
+
+Keeps a line for every question a resolving client asks, the default for a resolver: **client=***address* **proto=***udp|tcp|dot|doh|unix* (unix: through the mailbox of **daemon.resolver**) **q=***name* **t=***type* **rc=***rcode* **st=***how* (hit, miss, stale, local, blocked, limited, refused, servfail, error) **ms=***time***.** The lines are kept a file a day under *state-dir*/dns/*name*.resolver/querylog-*shard*/, in the record format of a metrics runtime's logs, readable by this user alone. They are written through the event loop's ring once a second, never with a write that waits. A file a crash cut short is cut back to its last whole line before more are added. **--no-logs** keeps none. What a household asks is personal data; keep it no longer than it is needed.
+
+### `--logs-keep duration`
+
+How long a day's file is kept after the day, at least 1h. Default: 7d.
+
+### `--policy file`
+
+The resolver's policy: groups of clients, the names it answers itself, and how each group is logged (see A resolver's policy).
+
+### `--dot port`
+
+DNS over TLS (RFC 7858) on this port, usually 853: the same questions as port 53 over TCP, under TLS 1.2 or 1.3, with ALPN **dot**. Requires **--tls**, and **--cert** and **--key**, or, without them, the certificate of the runtime's entrance: the one **--proxy** names, or the one made with its zones. A certificate the entrance has still to write is waited for, and DoT opens within a second of it being there. Answers come in the order they are found, each under its question's ID. A connection that has asked nothing for **--idle-timeout** (default 30s) is closed. A query that is padded (RFC 7830) is answered padded to a multiple of 468 bytes (RFC 8467); one that offers keepalive (RFC 7828) is told the idle time, over DoT and TCP and never over UDP. On every transport a client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form.
+
+### `--doq port`
+
+DNS over QUIC (RFC 9250) on this UDP port, usually 853: ALPN **doq**, a question a stream with its ID 0, on every shard, over IPv4 and IPv6 (or on **--bind**'s address), under **--tls** as **--dot** is and waiting for the entrance's certificate as it does. A client **--recursion** admits, or one naming a device's id as the first label of its SNI, is given the resolver's answer, and everyone else the zones'. A stream of another kind, a query past its length or an ID other than 0 ends the connection with DOQ_PROTOCOL_ERROR. Counted as **doq_conns** and **doq_queries**.
+
+### `--doh port|unix`
+
+DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, or with **unix** on a socket beside the daemon's (*daemon-socket*.rt/*name*.doh.sock, mode 0660), shard 0's alone, which takes no port at all. Either way, it answers **GET /dns-query?dns=** (the query in base64url, unpadded) and **POST /dns-query** with a body of **application/dns-message**, with the answer of that type and **Cache-Control: max-age** of its records' smallest TTL. With **--domain**, the entrance routes those names to it and serves them over TLS, HTTP/2 and HTTP/3, so **https://***name***/dns-query** is the resolver's address for browsers and phones. The entrance takes a request's DNS message out itself and hands it to the resolver as one message, on a connection to the DoH mailbox each shard serving DoH opens beside the resolver's own (*daemon-socket*.rt/*name*.resolver/doh-*shard*.sock), naming the client it saw, and writes the answer as the listener would; a request it cannot take apart (another method, a body of another type or of no stated length) goes to the listener, and so does every request while no mailbox is there to take it. **socketley stats** counts those handed over as **doh_direct**. With a certificate of its own (**--tls** with **--cert** and **--key**, or the entrance's for its names) the resolver takes its clients' connections whole: a TLS connection whose ClientHello asks for one of the resolver's names is handed by the entrance, before it answers anything, to a shard's DoH mailbox, and from there its TLS, its HTTP/2 or HTTP/1.1 and every answer are the resolver's own, and the client is the address the connection comes from. A CA's TLS-ALPN-01 validation stays with the entrance, and so does every connection while no mailbox that takes them is there; HTTP/3 is answered by the entrance as above. **socketley stats** counts the connections as **doh_handed** on both runtimes, and the resolver the HTTP/2 streams on them as **doh_h2_streams**. The client is the address the entrance forwards in X-Forwarded-For, taken only from a connection of this machine (127.0.0.1, ::1 or the socket) whose process runs as this user, root or the daemon's account, which the kernel says of the peer's own socket: another user of the machine is answered as the address it connects from, whatever it names; a request to **/dns-query/***id* names a device of the policy (see A resolver's policy); one **--recursion** does not name is answered 403. A request that is not one is answered 400, 405, 413 or 415, another path 404. Requires **--recursion** or **--forward**; **--domain** on a dns runtime requires **--doh**.
+
+**--rate-limit** *n* limits each resolving client (an IPv4 address, an IPv6 /64) to *n* questions a second, a share of it on each shard. Over UDP the rest are dropped; over TCP they are answered REFUSED with Extended DNS Error 18.
+
+## Resolving
+
+With **--recursion** or **--forward**, a query from a client they name for a name outside the runtime's zones is resolved: from the cache, else from a forwarder, else from the root down. The runtime's own zones are answered first, to anyone, and never from or into the cache. **edit** changes **--recursion**, **--forward**, the lists, **--block-answer**, **--maxmemory** and the log flags of a stopped runtime, or of a running one with **--restart**; a list's file may be edited at any time (see **--blocklist**). A runtime that serves zones and resolves too is refused on a public address, since one rule wrong opens the resolver to the world; there, make one runtime for the zones and another, with **--bind** on a private address, for resolving. The zones that this machine's other **dns** runtimes serve are asked of them directly, as their authority, and never through the root.
+
+```
+socketley create dns home --recursion lan --blocklist /etc/socketley/ads.txt -s
+socketley create dns resolve -p 5353 --forward 9.9.9.9,1.1.1.1 -s
+dig @127.0.0.1 -p 5353 example.org
+```
+
+From the root, each referral is followed with the addresses of its servers taken only from the server that may give them, and a server's name without an address is resolved as a question of its own. The name asked is revealed one label at a time (RFC 9156). Every question goes out from a port of its own, under a random ID, with its letters in random case; an answer counts only when it gives all three back. A truncated answer is asked again over TCP. A server that refuses, fails or stays silent for 800 milliseconds is passed over. One question may cost at most 32 questions upstream, 30 delegations and 10 seconds; past them it is answered SERVFAIL with Extended DNS Error 22. Questions for the same name and type are asked once while one is out.
+
+An answer is cached for its records' shortest TTL, at most a day; NXDOMAIN and NODATA for the lesser of their SOA's TTL and its minimum, at most an hour (RFC 2308). An answer from the cache counts its TTLs down. When no server answers, an answer up to a day past its TTL is given with TTL 30 and Extended DNS Error 3 (RFC 8767). An answer asked for twice in the last tenth of its life is asked again before it expires. When the runtime stops, the cache is written to *state-dir*/dns/*name*.resolver/cache.snap, readable by this user alone, and read back when it starts: a restart answers what it had at once, each TTL counted down by the time it was down, and what ran out meanwhile, stale time and all, is left out. A file that was cut short or changed is not read, and the cache starts empty. A shard that dies and is started again comes back to the cache the other shards kept. The names of RFC 6761 and its successors are answered here and never asked about: **localhost** (127.0.0.1 and ::1), and **invalid**, **test**, **onion**, **local**, **alt**, **internal**, **home.arpa** and the reverse zones of the private, loopback, link-local, shared and documentation blocks (RFC 6303) as names that do not exist.
+
+Every answer is validated (DNSSEC, RFC 4033 to 4035): each set checked with the keys of the zone that signs it, each zone's keys with the DS records its parent signed, from the root's KSK-2017 and KSK-2024 down; a negative answer by the NSEC or NSEC3 records that prove it. RSA (algorithms 5, 7, 8, 10), ECDSA (13, 14) and EdDSA (15, 16) are checked, DS digests 1, 2 and 4; a zone signed with anything else, or with NSEC3 of more than 50 iterations, counts as unsigned. An answer that validates carries AD to a client that sets AD or DO; one that does not is answered SERVFAIL with the Extended DNS Error that says why (6 to 12). A client with DO is given the RRSIG, NSEC and NSEC3 records too. At most 16 signatures are checked for one question.
+
+The NSEC and NSEC3 records a secure zone's answers proved with, its SOA, and a wildcard's records an answer was expanded from are kept, and a later question they already answer is answered from them, with AD, and not asked again (RFC 8198): a name in a span no name is in (NXDOMAIN), a type a name has not (NODATA), a name a wildcard stands for. Such an answer's SOA, NSEC and NSEC3 records live no longer than the SOA's minimum. Nothing of an insecure zone is kept, and an NSEC3 span with opt-out, a delegation point or a DNAME answers nothing this way. Each shard keeps its own, at most 8192 records of a zone and 4096 zones; **synthesized** in **stats** counts the questions answered so, and **denial_records** what is kept.
+
+## A resolver's script
+
+A dns runtime with **--lua** calls the script's **on_query(q)** before it answers a client's question and **on_answer(q, a)** after, each only when the script defines it. **q** holds **name**, **type** (A, AAAA, MX, ...), **class**, **client** (the address), **proto** (udp, tcp, dot, doh or unix), **do** and **cd**; **a** holds **rcode**, **records** (each with **name**, **type**, **ttl** and **data**), **secure**, **source** (cache, upstream, stale, local, blocked) and **ms**. Either may return a table that answers in the runtime's place: **{ answer = { { type = "A", data = "192.0.2.1", ttl = 5 } } }** (A, AAAA, TXT, CNAME, PTR and NS records), **{ block = true }** (the block answer, with Extended DNS Error 15 naming the callback), **{ refuse = true }** (REFUSED) or **{ drop = true }** (no answer); nil lets the question go on. **on_query** may also send it on: **{ rewrite = "name" }** answers it as an alias of that name (a CNAME, then the name's records), and **{ forward = "address[:port]" }** (or a **tls://** or **https://** target as **--forward** takes) asks that server for it alone: what it says is the script's client's and goes into no cache, and its referrals into no delegation, anyone else is answered from. A callback that raises, or a rewrite or forward that does not read, is said in the log and the question answered as without it.
+
+Every runtime's script asks names with **socketley.dns.resolve(name, type [, fn])**, of the resolver this daemon asks (**daemon.resolver**, else **/etc/resolv.conf**): it returns the records (each **name**, **type**, **ttl**, **data**), the rcode (NOERROR, NXDOMAIN or SERVFAIL) and whether DNSSEC validated the answer (for MX, TXT and TLSA through a validating resolver of this machine). Types are A, AAAA, MX, TXT, PTR and TLSA. In a callback that may wait, the callback waits and the runtime goes on serving; with *fn* the call returns at once and *fn* is given the three when the answer comes; at a script's top level it is answered there and then.
+
+And every runtime's script reaches a resolving dns runtime's verbs, as *dns* **verb** runs them, on the shard of it that the request reaches (the policy is in force on every shard within a second, and a flush empties the cache every shard shares): **socketley.dns.block(runtime, name [, {for=, group=, remove=}])**, **allow(...)**, **record(runtime, name, type, value [, {ttl=, clients=}])**, **flush(runtime [, name])** (each true, or nil and why), **device(runtime, name [, {group=}])** (a table of **id**, **dot** and **doh**) and **top(runtime [, {blocked=, clients=, count=}])** (a list of **name** and **count**), each with a callback last or waiting where a callback may, as **socketley.db** does.
+
+```
+function on_query(q)
+    if q.name == "printer.lan" then return { answer = { { type = "A", data = "192.168.1.40" } } } end
+end
+local recs, rcode = socketley.dns.resolve("example.com", "MX")
+```
+
+## A resolver's policy
+
+**--policy** *file* (default: *state-dir*/dns/*name*.resolver/policy) says who the resolver's clients are and which names it answers itself. It is read again within a second of being edited; a file that does not read is said in the log with its line, and the policy before it stays. A line is one of:
+
+#### `group name [log=full|hash|none] [block-answer=answer]`
+
+A group of clients: **log=hash** logs a keyed hash of a client's address in its place, under a new key every day (the day's key is a file of this user's alone, and yesterday's is removed, so a day's hashes cannot be matched to addresses later); **log=none** logs no line; **block-answer** is what its blocked names are answered with, as **--block-answer**. A client no line names is in the group **default**.
+
+#### `client address|block group`
+
+Clients in a group: the longest block that holds a client wins.
+
+#### `record name type value [ttl=seconds] [clients=list]`
+
+A name answered here: A, AAAA, CNAME, PTR or TXT (a quoted value may hold spaces), 300 seconds unless **ttl** says. A name beginning with *. holds every name below it; an A or AAAA record gives its PTR too. A name the policy holds is answered from it alone, a type it does not hold NODATA, and before the special names, so names under **home.arpa** are its own. **clients=** (groups, **local**, **lan** or blocks, comma-separated; a group's name before the word) answers the record to those clients alone, which is split horizon: inside, a name of a zone another server holds is given the inside address, and everyone else the zone's own.
+
+#### `hosts file`
+
+Every line of a hosts file as A and AAAA records, relative to the policy's directory unless absolute.
+
+#### `allow name [group=g] [until=time]` / `deny name [group=g] [until=time]`
+
+The name and every name below it never blocked, or always blocked, for the group's clients or, without **group=**, for every client, until the unix time **until=** gives or for ever. Of the lines that hold a question, the longest name decides, **allow** when both name it; either decides before the lists. A denied name is answered as a listed one, with Extended DNS Error 15 naming the line.
+
+#### `rewrite name address|target [group=g]`
+
+The name, or with *. every name below it, answered with the address (A or AAAA, the other type NODATA, no PTR of its own), or as an alias of *target*: a CNAME to it, then the target's records as the resolver finds them. With **group=**, for the group's clients alone.
+
+#### `pause [group=g] [until=time]`
+
+Nothing blocked for the group, or for every client, until then or until the line goes; neither the lists nor a **deny** line.
+
+#### `device name id [group=g]`
+
+A client that names *id* is this device, in its group whatever its address: a DoT client as the first label of the name it asks for (its SNI, as *id***.dns.example** under a certificate for *.dns.example), a DoH client as the last segment of its path (**/dns-query/***id*). A device is answered from wherever it asks, inside **--recursion** or not, which is what gives a phone its own resolver on every network; anyone else from outside it is refused. Ids are compared in a time that says nothing of how much of one matched; one that leaked lets its holder use the device's filter, and read nothing. The device's name is in its query log lines as **device=**, and the id itself in no log: not the daemon's, not the entrance's, not the query log. The policy file, this user's alone, is the one place it is kept.
+
+## A resolver's verbs
+
+*dns* **verb** ... for a runtime with **--recursion** or **--forward**; an authoritative runtime alone refuses them. The cache and the tops are each shard's, so every shard is asked and the answers summed; what lives in the resolver's files (the logs of every shard, the lists, the policy) is shard 0's to read and change. The policy is edited a line at a time and in force at once, each edit checked as the whole file before it is written; comments and other lines stay as they were.
+
+#### `lookup name [type] [--client address] [--trace]`
+
+What a client (this machine unless **--client** says) is answered for the name and why: resolved, from the cache, answered here, blocked (with the list or policy line), refused; whether it was validated, how long it took, any Extended DNS Error, and the records. A client **--recursion** does not admit is said to be refused. **--trace** names each server asked while it was resolved.
+
+#### `flush [name]`
+
+The name, every type of it, or the whole cache emptied on every shard.
+
+#### `top [--clients] [--blocked] [--count n] [--since duration]`
+
+The names asked most since the runtime started, the blocked or the clients, ten unless **--count** says, each with its count; **--since** counts from the query log instead.
+
+#### `lists [--update]`
+
+Each list with its kind, its rules, what it skipped, when it was compiled, and for a URL when it was last fetched and how; **--update** fetches every URL now and answers once the lists are compiled again.
+
+#### `log [--follow] [--client address] [--blocked] [--name glob] [--since duration] [--limit n]`
+
+The query log of every shard in time order, the last 100 lines of the last hour unless **--limit** and **--since** say; **--follow** prints them, then every second what came after.
+
+#### `block [name [--for duration] [--group g]]` / `allow [name [--for duration] [--group g]]`
+
+A **deny** or **allow** line for the name, replacing one for the same name and group; with **--remove** *name*, that line taken away. Alone, the lines there are, with the time left on each.
+
+#### `pause [--for duration] [--group g] | pause off [--group g]`
+
+Blocking paused, for a while or until **off**.
+
+#### `group add|set name key=value ... | group del name | group list`
+
+A group made or its settings changed (**log=**, **block-answer=**), or taken away once no line names it.
+
+#### `client set address|block group | client del address|block | client list`
+
+#### `record add name type value [--ttl s] [--clients list] | record del name [type [value]] | record list`
+
+#### `device add name [--group g] | device del name | device show name | device list`
+
+A device given an id of 128 random bits, as 26 letters and digits, and shown with the name its DoT client asks for and its DoH URL under the runtime's first **--domain**, and the URL as a QR code in the terminal (light modules drawn, for a dark background). **show** says it again.
+
 ## Names runtimes are reached by
 
 Whenever the names of its runtimes change, the daemon writes them into *state-dir*/.dns/names*.* While a CA checks a DNS-01 answer, **acme issue** writes the answer there as **acme-***token***.** A **dns** runtime checks that directory once a second, as it checks its zone files. It adds to each zone the names that fall within it, with the addresses of **--publish** and TTL 300. It adds the DNS-01 answers as TXT records of **_acme-challenge.***name***,** with TTL 10. What the zone file says about a name wins: a name with addresses of its own, or an alias, keeps them, and nothing is added below a delegation.
@@ -85,8 +248,8 @@ ANY is answered with one HINFO record, as RFC 8482 allows, rather than with ever
 
 ## TCP
 
-A connection may carry several queries one after another, and they are answered in order (RFC 7766). A connection that is quiet for 10 seconds, with nothing left to write, is closed. Only a whole query or a write counts as activity, so a query begun and not finished leaves the connection quiet. A shard holds at most **--max-connections** connections (default 256). One more connection closes the quietest connection that has nothing left to write, to make room. When a peer has not read 64 KiB of answers, its connection's further queries wait unread until it has. A connection whose answers have not moved for 30 seconds is closed.
+A connection may carry several queries one after another, and they are answered in order (RFC 7766); a resolver answers each as it is found, so a cached answer does not wait behind one being resolved. A connection that is quiet for 10 seconds, with nothing left to write, is closed. Only a whole query or a write counts as activity, so a query begun and not finished leaves the connection quiet. A shard holds at most **--max-connections** connections (default 256). One more connection closes the quietest connection that has nothing left to write, to make room. When a peer has not read 64 KiB of answers, its connection's further queries wait unread until it has. A connection whose answers have not moved for 30 seconds is closed.
 
 ## Stats
 
-**stats** adds these figures for each shard: **zones**, **records**, **udp_queries**, **tcp_queries**, the answers by rcode (**noerror**, **nxdomain**, **refused**, **formerr**, **notimp**, **other_rcode**), **truncated**, **referrals**, **dropped** (packets that were not queries), **rrl_dropped** and **rrl_slipped**, **send_failed** (answers the socket would not take), **tcp_conns**, **tcp_refused**, **tcp_evicted** (connections closed to make room for a new one), **transfers**, **transfers_refused**, **notify_sent**, **notify_acked**, **notify_given_up**, **zone_reloads**, **zone_reload_failures** and, with **--dnssec**, **signatures_made** and **signatures_kept** (taken unchanged from the signing before).
+**stats** adds these figures for each shard: **zones**, **records**, **udp_queries**, **tcp_queries**, the answers by rcode (**noerror**, **nxdomain**, **refused**, **formerr**, **notimp**, **other_rcode**), **truncated**, **referrals**, **dropped** (packets that were not queries), **rrl_dropped** and **rrl_slipped**, **send_failed** (answers the socket would not take), **tcp_conns**, **tcp_refused**, **tcp_evicted** (connections closed to make room for a new one), **transfers**, **transfers_refused**, **notify_sent**, **notify_acked**, **notify_given_up**, **zone_reloads**, **zone_reload_failures** and, with **--dnssec**, **signatures_made** and **signatures_kept** (taken unchanged from the signing before). A resolver adds **resolver_queries**, **cache_hits**, **cache_misses**, **cache_stale**, **cache_prefetch**, **cache_bytes** (of the cache the shards share, so the same in each), **local_answers** (names answered here), **blocked**, **rate_limited**, **resolver_servfail**, **upstream_queries**, **upstream_failed**, **upstream_timeouts**, **upstream_tcp**, **upstream_mismatched**, **referrals_followed**, **lame_answers**, **questions_joined**, **validated_secure**, **validated_insecure**, **validated_bogus**, **trust_fetches**, **synthesized**, **denial_records**, **jobs_busy**, **jobs_refused**, **list_rules** and the ten names asked most and blocked most (**top_name**, **top_blocked**).

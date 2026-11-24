@@ -13,7 +13,7 @@ Like every other runtime, it runs in a worker process of its own. It speaks HTTP
 
 ### `--dir path`
 
-Sets the directory that holds the buckets. It is required, is created if it does not exist, and is made absolute against the caller's directory. A runtime is one process on one directory or, with **--shards**, several processes that share it. Two runtimes on one path would append to each other's journals. What the runtime keeps there is readable by its own account alone: a directory it creates is mode 0700, every bucket's folder is 0700 (a bucket made by an older version is narrowed when the runtime starts), and its files — objects, indexes naming every key with its metadata and tags, policies and other bucket configuration — are 0600. A directory that already existed keeps its own mode.
+Sets the directory that holds the buckets. It is required, is created if it does not exist, and is made absolute against the caller's directory. Under the systemd unit, which lets the daemon write only under **/var/lib/socketley** and **/run/socketley**, a directory elsewhere needs **ReadWritePaths=** in a drop-in. A runtime is one process on one directory or, with **--shards**, several processes that share it. Two runtimes on one path would append to each other's journals. What the runtime keeps there is readable by its own account alone: a directory it creates is mode 0700, every bucket's folder is 0700 (a bucket made by an older version is narrowed when the runtime starts), and its files — objects, indexes naming every key with its metadata and tags, policies and other bucket configuration — are 0600. A directory that already existed keeps its own mode.
 
 ### `--access-key key` / `--secret-key secret`
 
@@ -90,6 +90,7 @@ A url may also name another runtime of the daemon:
 - **cache://***runtime***/channel/***channel* publishes each event on that channel.
 - **server://***runtime* broadcasts each event to the server's clients.
 - **mqtt://***runtime***/***topic* publishes each event on that broker's topic at QoS 1. The delivery counts as answered once the broker holds the event.
+- **stream://***runtime***/***topic* appends each event to that stream's topic as a record whose value is the event's JSON and whose key is what it is about (the object, the mailbox, the alert), so a compacted topic keeps the latest of each. The delivery counts as answered once the record is durable. A topic named **socketley.*** is made on first use.
 - **mail://***runtime***/***address*[,*address*...] mails each event to those addresses through that mail runtime, with a subject that says what the event is. The delivery counts as answered once the message is in the spool.
 
    Such a line takes no **ca=**. An event that a cache refuses, or one for a runtime that is not running, is retried like a webhook that does not answer. A configuration names a target as **arn:socketley:webhook:::***name*.
@@ -126,6 +127,20 @@ Lists the proxies that terminate TLS in front of the runtime. The entries are co
 ### `--federation file`
 
 Names the file with the OIDC provider and LDAP directory whose identities STS gives temporary credentials to. The file also names the users those identities sign as. It is read at every start. See **Federated identities**.
+
+### `--smb port|address:port[,quic][,seal]`
+
+Serves the buckets as network drives over SMB 2.0.2 to 3.1.1 on this port of every address of **--bind** (every IPv4 and IPv6 address without it), or of the one address given, IPv6 in brackets, such as **445**, **192.168.1.10:445** or **[fd00::10]:445**. Each bucket the user may list is a share of its name, and **IPC$** is answered. A user signs in with NTLMv2: the access key is the user name and its secret the password, as for **/~dav/**. Every request of a session is signed. A session is sealed with AES-GCM or AES-CCM when its client asks for it (the cifs mount option **seal**, smbclient's **client smb encrypt = required**), and every session is when the value ends in **,seal**, such as **445,seal**, which then refuses a client that cannot seal (SMB 2.x). Before this release every session of a client that could seal was sealed; sealing costs a pass of AES over everything read and written, which most LANs do not need. Port 445 needs root or CAP_NET_BIND_SERVICE, which the package's unit gives. A client on an address of the Internet is refused over TCP, whatever it listens on; SMB over TCP belongs on a LAN or a mesh. Each shard listens with SO_REUSEPORT.
+
+With **quic** in the list, such as **445,quic** or **quic** alone (no TCP port), SMB is served over QUIC too (MS-SMB2 2.1), on the runtime's own QUIC endpoint: the UDP port of **-p**, with the certificate of **--tls**, beside HTTP/3, by the ALPN **smb**. It needs **--tls**. TLS 1.3 proves the server's name to the client and hides the sign-in from whoever records it, so over QUIC a client on the Internet is served; a share's **from** still holds. Windows 11 connects with **net use Z: \\files.example.com\fotos /TRANSPORT:QUIC**, Samba 4.23's smbclient with its option **client smb transports = quic**; neither connects to a self-signed certificate. A client opens one stream and sends on it what it would on TCP; any other stream it opens is stopped. No 0-RTT data is taken, since an SMB request is not safe to replay. Sessions are signed, and sealed when asked, over QUIC as over TCP.
+
+Without **--tls**, a runtime with **--domain** is reached over QUIC through the entrance (a proxy with **--tls** and no backend): the entrance terminates QUIC on its own port with its certificate, and hands the one stream of a connection whose ALPN is **smb** and whose server name is this runtime's to a node beside the daemon's socket, which only the daemon's user can open, behind a line naming the client's address. That address is the one a share's **from** and the count of failed sign-ins see. **--smb quic** with neither **--tls** nor **--domain** is refused.
+
+**edit** changes it while the runtime is stopped, or with **--restart**; so does **import**.**See** **Network drives**.
+
+### `--shares file`
+
+Names the share file of the network drives, an absolute path: which buckets, or folders of them, the drives offer as shares, under which names, and to whom. Without it, every bucket the user may list is a share of its name. **create** and every start refuse a file that is wrong, naming the line; the running runtime reads the file again within a second of a change, and a version it refuses leaves the shares before it in force, which the log says once. **import** sets it; a running runtime keeps the file it started with. See **Network drives**.
 
 ### `--tiers file`
 
@@ -596,7 +611,7 @@ The runtime accepts every storage class S3 has, and keeps the bytes the same way
 - A copy takes the class it names, or STANDARD when it names none. A copy may name a class to change an object's class in place.
 - A version that a lifecycle rule moved to a tier is listed and read with the tier's name as its class.
 
-A class S3 does not have is **400 InvalidStorageClass**. **x-amz-website-redirect-location** is kept and returned like the other stored headers. Any other feature, such as analytics or inventory, is answered **501 NotImplemented** and is never mistaken for the plain operation. A single put is at most 5 GiB, and a key is at most 1024 bytes.
+A class S3 does not have is **400 InvalidStorageClass**. **x-amz-website-redirect-location** is kept and returned like the other stored headers. Any other feature, such as analytics or inventory, is answered **501 NotImplemented** and is never mistaken for the plain operation. A single put, a part and a CopyObject each carry at most 5 GiB, as in S3: a larger copy is **400 InvalidRequest**, and is made with UploadPartCopy. An object of parts is at most 5 TiB, and so is an object another node of the cluster or a replication sends in one request. A key is at most 1024 bytes.
 
 ## Uploads by form
 
@@ -1572,7 +1587,7 @@ Over HTTP/2 a stream's file is read through the process rather than spliced, as 
 
 ## HTTP/3
 
-With **--tls** a storage runtime also speaks HTTP/3 (RFC 9114) over QUIC (RFC 9000), on the same port number over UDP. This requires a build with HTTP/3, which **stats** shows as **h3:1**. **scripts/build-thirdparty.sh http3** builds the static OpenSSL 3.5, ngtcp2 and nghttp3 that HTTP/3 needs, and the install script runs it.
+With **--tls** a storage runtime also speaks HTTP/3 (RFC 9114) over QUIC (RFC 9000), on the same port number over UDP, over IPv4 and IPv6 alike (each a socket of its own), or on the one address **--bind** gives. QUIC v1 and v2 (RFC 9369) are spoken, as by every QUIC endpoint of socketley's (an entrance's HTTP/3, **--doq**, the **quic://** and **h3://** forwarders): a client that offers v2 is moved to it without a round trip more (RFC 9368), and a forwarder begins in v1 and offers v2 first. Every endpoint reads the ECN bits of each datagram and marks its own while the path keeps them (RFC 9000 13.4), so a congested router that marks rather than drops slows a connection without a loss. This requires a build with HTTP/3, which **stats** shows as **h3:1**. **scripts/build-thirdparty.sh http3** builds the static OpenSSL 3.5, ngtcp2 and nghttp3 that HTTP/3 needs, and the install script runs it.
 
 Every answer over TCP carries **Alt-Svc: h3=":PORT"**. A browser then tries QUIC on its next request, and stays on TCP if UDP does not get through. Each request is a stream and runs exactly as over HTTP/1.1 and HTTP/2. A connection survives a client's change of address or network, and a lost packet holds up only its own stream. These are the reasons to use HTTP/3 on mobile and lossy links; on a clean wire, HTTP/2 costs less CPU per byte.
 
@@ -1586,9 +1601,9 @@ The limits are:
 - A handshake not done in 10 seconds is dropped.
 - A connection is closed after 30 seconds without a packet, or after the client's own idle timeout when that is shorter. While a request is open on it the server sends a PING at half that time, so a request whose body pauses is bounded by the runtime's own timeouts, not by QUIC's.
 
-The runtime paces what it sends with BBR. BBR follows the path's measured rate and round trip rather than backing off at each lost packet. Over a 50 ms path that loses one packet in a hundred, as Wi-Fi and mobile links do, a download ran ten to twenty times faster than with CUBIC. On a clean path it was as fast. **SOCKETLEY_STORAGE_HTTP3_CC=cubic** (or **reno**) chooses another congestion control. AES-128-GCM is offered first, because every packet is sealed on its own and AES-128-GCM costs a quarter less than AES-256.
+The runtime paces what it sends with BBR. BBR follows the path's measured rate and round trip rather than backing off at each lost packet. Over a 50 ms path that loses one packet in a hundred, as Wi-Fi and mobile links do, a download ran ten to twenty times faster than with CUBIC. On a clean path it was as fast. **SOCKETLEY_QUIC_CC=cubic** (or **reno**) chooses another congestion control. AES-128-GCM is offered first, because every packet is sealed on its own and AES-128-GCM costs a quarter less than AES-256.
 
-While more than **SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER** handshakes are under way (default 64; 0 means always), a new client is sent a Retry. The client must prove its address before the runtime keeps any state for it (RFC 9000 8.1.2), so datagrams with forged sources cannot fill the table. Each shard holds at most 4096 QUIC connections, 256 of them from any one client address; a new connection past either is not answered. A connection counts against its address only once the address is proven, by a Retry or a finished handshake, so handshakes sent with a forged source never shut that address out. QUIC uses the same TLS setup as TCP: a certificate renewed on disk is picked up the same way, and **--ca** asks for a client certificate here too.
+While more than **SOCKETLEY_QUIC_RETRY_AFTER** handshakes are under way (default 64; 0 means always), a new client is sent a Retry. The client must prove its address before the runtime keeps any state for it (RFC 9000 8.1.2), so datagrams with forged sources cannot fill the table. Each shard holds at most 4096 QUIC connections, 256 of them from any one client address; a new connection past either is not answered. A connection counts against its address only once the address is proven, by a Retry or a finished handshake, so handshakes sent with a forged source never shut that address out. QUIC uses the same TLS setup as TCP: a certificate renewed on disk is picked up the same way, and **--ca** asks for a client certificate here too.
 
 A reverse proxy forwards only TCP, and it passes the Alt-Svc header on unchanged, still naming the runtime's port. To use HTTP/3 behind such a proxy:
 
@@ -1660,7 +1675,9 @@ A WebDAV drive (classes 1 and 2) for Windows, macOS, Linux file managers, rclone
 
 The drive's root lists every bucket the user owns or that a bucket policy lets the user list; an admin sees every bucket. A bucket's keys appear as files, and the slashes in a key are folders. A file's GET, PUT, DELETE, COPY and MOVE are the S3 operations, judged by the same policies. MKCOL at the root creates a bucket. Inside a bucket, MKCOL creates an empty *folder/* marker object, as S3 browsers do.
 
-A folder's COPY, MOVE and DELETE apply to every key under the folder. A copy reads each object whole, so an object larger than 256 MiB, or one stored under a client's own key, is not copied, and the answer is **500**. A COPY or MOVE with **Overwrite: F** is answered **412** when its Destination holds a file, or, for a folder, any object under it. Otherwise the COPY or MOVE replaces the destination. Locks are granted but not enforced, and properties are not kept.
+A folder's COPY, MOVE and DELETE apply to every key under the folder. A MOVE within a bucket that has never kept versions renames each key in the store: its file takes the new key in a slot of its header and is linked to its new path, so no byte is copied, whatever the size, and the object keeps its ETag, time, tags and encryption. The rename is judged as the copy and removal it stands for. A crash during it leaves the object under exactly one of the two keys, which the next start settles. While a folder is being moved, an S3 listing may show some keys under the old folder and some under the new. Every other COPY or MOVE copies: it reads each object whole, so an object larger than 256 MiB, or one stored under a client's own key, is not copied, and the answer is **500**. A COPY or MOVE with **Overwrite: F** is answered **412** when its Destination holds a file, or, for a folder, any object under it. Otherwise the COPY or MOVE replaces the destination.
+
+Locks are enforced (RFC 4918 classes 1 and 2): LOCK takes an exclusive or a shared write lock on a file, on a folder at depth 0, or on a folder and everything under it at depth infinity, and answers its token. A PUT, DELETE, MOVE, COPY onto it, MKCOL or PROPPATCH of what a lock covers is answered **423 Locked** unless the request comes from the lock's holder and names the token in its **If** header, and an **If** header that does not hold is **412**. Making or removing a name in a folder changes the folder too, so its depth-0 lock counts, and a folder is removed or moved only with the tokens of every lock under it. A new lock that overlaps an exclusive one, or an exclusive one that overlaps any, is **423**. A LOCK of a name that is not there makes it an empty file. A lock lasts the Timeout it asks for, 10 minutes when it asks none and at most an hour, and is refreshed by a LOCK with no body that names it in **If**; UNLOCK and a refresh are its holder's alone. A lock goes with the file or folder it is on when that is deleted or moved away. PROPFIND reports **lockdiscovery** and **supportedlock**. Locks are held in memory on every shard alike, so they are gone after a restart of the runtime, and they bind WebDAV clients only: S3 requests do not take or honour them. Properties are not kept.
 
 Failed sign-ins are rate-limited per address. The count covers Basic sign-ins here, at **/~ui/** and at **/~media/**, and passwords of share links. After ten failures within a quarter hour, the address is answered **429** with a **Retry-After** until that quarter hour ends, even when it then sends the right secret. Sessions already signed in from the address go on working. An IPv6 address is counted by its /64. Each shard counts on its own, so an address has ten tries per shard. Behind a proxy every client has the proxy's address, so one client guessing there also keeps the others from signing in.
 
@@ -1778,6 +1795,99 @@ An admin can also invite people. An invitation is a link, **/~ui/#invite=***toke
 A film's share link is a page that plays the film. A chat embeds the page as a player once the film's web copy, **/~media/web/***bucket***/***key*, is made. The web copy is H.264 in an MP4 of at most 46 MiB and 1440 lines. It is made when a link asks for it, or when the film is put into a library tagged **socketley:web-copies=on**. **GET /~ui/library?bucket=***name* says whether a library has that tag. **POST /~ui/library** with **{"bucket", "web_copies"}** sets or removes the tag, for whoever may change the bucket's tags.
 
 The interface plays films and music, with their subtitles. Where the browser plays the file itself, it plays the file, which costs the server nothing. Otherwise it plays the master playlist's streams through Media Source Extensions. It uses the copied stream where the browser supports its codec and the connection can carry it, and otherwise renditions chosen by measured bandwidth. Where the browser has no Media Source at all, it uses the browser's own HLS. The player's quality menu offers Original (the file, or the copied stream where the browser does not play the file), Auto and each rendition. A change of quality is made on the same media source. It keeps the next six seconds already buffered while the new stream's first segment is made.
+
+## Network drives
+
+With **--smb**, the buckets are network drives for Windows, macOS, Linux and phones, over SMB 2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1 on TCP. Without **--shares**, each bucket the user may list is a share of its name, so **\\server\fotos** is the bucket **fotos**, and a key's slashes are its folders, which S3 and **/~dav/** see as the same keys:
+
+```
+socketley create storage files -p 9000 --dir /var/lib/socketley/files \
+    --credentials /etc/socketley/files.creds --smb 445 -s
+smbclient //127.0.0.1/fotos -U AKIA...           # the secret is the password
+sudo mount -t cifs //nas/fotos /mnt/fotos -o username=AKIA...,vers=3.1.1
+```
+
+With **--shares**, the shares are those its file names, in the grammar of the credentials file: **[name]** begins a share, then **setting = value** lines; **#** begins a comment. A share is offered to a user who may list its bucket, as a bucket is without the file, or whom it gives a right:
+
+```
+[Fotos]                       # \\server\Fotos, the bucket fotos
+comment    = Family photos
+from       = 192.168.1.0/24, 10.0.0.5
+
+[eingang]
+bucket     = verein           # a folder of the bucket verein
+prefix     = scans/
+read_only  = on
+browseable = off              # not listed; reached by its name
+
+[team]
+bucket     = fotos
+prefix     = team/
+read       = ben              # beside what IAM and policies give
+write      = cid, dora
+```
+
+#### `bucket`
+
+The bucket; the share's name in lower case without it.
+
+#### `prefix`
+
+A folder of the bucket, such as **scans/**, which is the share's root.
+
+#### `read_only`
+
+**on**: nothing is written through the share.
+
+#### `guest`
+
+**on**: a guest (**--anonymous**) reaches it, reading what an anonymous S3 request may.
+
+#### `browseable`
+
+**off**: left out of the list a client asks for (NetShareEnum), and still reached by its name.
+
+#### `comment`
+
+The text the list shows beside it.
+
+#### `protocols`
+
+**smb**, **webdav** or both, the protocols it is offered over; both without it. NFS, SFTP and FTP are refused by name, as this release serves none.
+
+#### `read, write, admin`
+
+Users, by the names their credentials have, **group:***name* for the members of an IAM group (AddUserToGroup), or * for every signed-in user, whom the share lets read and list its files, also write and remove them, or do anything to them. A right is given beside what IAM and the bucket's policy let the user do, through this share only, and never past a Deny: a policy's Deny refuses what a share would give, and S3 is not changed by it. **write** includes **read**, **admin** both.
+
+#### `from`
+
+The addresses and blocks it is offered to, such as **192.168.1.0/24**; this machine and private networks only, since SMB is served to no one on the Internet.
+
+A share name is up to 80 characters, none of **\ / : * ? " < > | [ ]**, and the same in any case. Settings the drives do not act on yet (recycle bins, versions, Time Machine and others) are refused by name, so a file never seems to do what it does not.
+
+Over WebDAV, a path under **/~dav/** that begins with a share's name is in the share: its folder, by its settings, the names in what it answers its own (**/~dav/team/doc.txt**, not the bucket's path); its rights reach nothing outside it, a COPY or MOVE into another share is refused, and a share not offered to the request, over WebDAV or from its address, is no share and not the bucket of its name either. The root of **/~dav/** lists the shares offered to the user, then the buckets no share is named after; a name that is no share is the bucket of that name, as without the file, which the web interface goes on reading.
+
+A user signs in with NTLMv2 inside SPNEGO: the access key is the user name and its secret, of at least 20 characters, is the password; NTLMv1 and LM are refused. With **--idp**, a user may also sign in by the username of an account there and one of its device passwords (**idp-user ... drive-password**), which the idp checks; the session is this storage's user of that name, and ends when the device is revoked or the account disabled or signed out everywhere. A connection that has not negotiated within 10 seconds is closed; at most four sign-ins may be under way on one connection, the oldest given up for a fifth, each finished within 10 seconds, and an NTLM NEGOTIATE or SPNEGO mechanism list of more than 1 KiB is refused, so a client that has not signed in holds next to nothing. With **--anonymous**, a client that signs in with no name is a guest, which reads what an anonymous S3 request may read and writes nothing. Every request of a session must be signed (HMAC-SHA256 for 2.x, AES-CMAC for 3.0, AES-GMAC or AES-CMAC for 3.1.1), so nothing it says is changed on the wire, a CANCEL included, and each is taken once: a message id outside the credits granted, or one used before, ends the connection, so a recorded request cannot be played again. A client holds at most 8,192 credits; a READ or WRITE of more than 64 KiB pays one per 64 KiB. A session holds at most 16,384 open files and 1,024 trees, a connection 64 sessions and 1,024 requests that wait (locks, CHANGE_NOTIFY, a CREATE waiting for a lease's break), a LOCK names at most 64 ranges and a file holds at most 4,096 byte-range locks; past each, STATUS_INSUFFICIENT_RESOURCES. A 3.0 client's VALIDATE_NEGOTIATE_INFO that differs from what it negotiated ends the connection. A 3.x session is sealed with AES-128-GCM, AES-256-GCM or AES-CCM, so nothing it says or reads goes over the wire in the clear, when its client asks for it, and every session is with **--smb ...,seal**, as Windows Server and Samba seal only a share or a client that asks; a server that sealed every session it could was the default until this release. A request is judged as the S3 request it stands for: a listing as ListBucket of its folder, a read as GetObject with the object's own grants, a write as PutObject and a removal as DeleteObject.
+
+A name is a key's under the same rules over SMB and **/~dav/**: its names are made NFC, and an empty one, “.”, “..”, NUL and other control characters are refused (SMB's OBJECT_NAME_INVALID, WebDAV's 400). A character no Windows name holds, which an S3 key may (\ : * ? " < > | and a last space or period), is listed to an SMB client as Services for Macintosh writes it, in U+F001 to U+F029, as macOS and the Linux client's **mapposix** show it, and that name opens the key; a key no Windows name can stand for, such as one with an empty name (“a//b”), is left out of the listing. A file's **::$DATA** stream is the file itself; any other stream, such as the Zone.Identifier Windows writes beside a download, is refused, so no stream becomes a key.
+
+A file is written at any offset into a file of the bucket's *tmp/*, laid out as its object is, and that file becomes the object, renamed into place with nothing copied, when the client closes it, flushes it, or leaves it a second without writing; a crash leaves the old object or the new one, and what it takes before the commit is lost, as on any file server without persistent handles. A file is at most as large as an object, 5 TiB: a write or a size past that is refused with STATUS_FILE_TOO_LARGE. The bytes a file being written holds count against **--max-bytes** as they are written, and its commit is judged against it as a PUT is: past it, a write or a size is STATUS_DISK_FULL.
+
+A write to a file that is already an object goes into a sparse file beside it, which records only the ranges written, and is answered without a copy. The commit writes those ranges into the object's own file, in place: first into an apply journal in *tmp/*, synced with its name, then into the file, synced, and the journal is removed. A start applies a journal that a crash left, so a crash still leaves the old object or the new one. A commit in place costs what changed: a 4 KiB change to a 1 GiB file commits in about 80 to 180 ms on a laptop's ext4 (three syncs), where copying the file took seconds. While a commit writes the file, an S3 or WebDAV read of the object waits for it, since the file is held under a lease (fcntl(2) F_SETLEASE) that holds every open of it until the commit is done. A read already under way is never written under: when the file is open anywhere else (a GET in flight, another shard's open of it), the commit makes a whole file instead. It copies the ranges not written in from the object with copy_file_range(2) and renames the file into place, leaving the old file to whoever reads it. So does a commit after the file was cut shorter, and every commit in a bucket that keeps versions, whose old version keeps bytes of its own. On xfs and btrfs, copy_file_range(2) shares the object's blocks (a reflink), so even such a commit costs what changed; on ext4 and other filesystems without reflinks, the kernel copies the unchanged bytes, once per commit. A bucket that encrypts has its object written anew from the bytes.
+
+A copy within the drive is made in the server (FSCTL_SRV_COPYCHUNK and FSCTL_SRV_COPYCHUNK_WRITE): Windows Explorer and robocopy ask for it, and so does cp on a Linux mount, through copy_file_range(2). Only the requests cross the network, up to 16 MiB of chunks of at most 1 MiB each. The file system makes the copy, with copy_file_range(2): on XFS or btrfs a clone that shares the source's blocks, so a copy of any size takes about the time of its metadata. The copy is committed as any write is, and an 8 MiB part copied whole from the same place of the source keeps the source's digests instead of being read back to hash.
+
+An object a drive writes has a multipart ETag over parts of 8 MiB, doubled for a file of more than 10,000 such parts (S3's bound): md5(md5(part 1) .. md5(part N))-N, which S3 clients take for what it is and not for the MD5 of the body. Its CRC64NVME (x-amz-checksum-crc64nvme, of type FULL_OBJECT) is of the whole bytes, and GET ?partNumber reads its parts. The parts' digests are kept in the bucket's *parts/* directory beside the objects, so a commit hashes again only the parts it touched. A key put whole over S3 keeps its plain MD5 ETag; its first change over a drive hashes it once. A file a client creates is there, empty, at once. A rename within a share is the store's rename, which copies nothing, a folder's too, key by key. A folder is made as its marker, and removed only empty.
+
+Two clients on one file meet the share modes they opened it with, on whichever shard each landed: a writer is refused beside a reader that shares only reading. A client that has a file open reads it on after another client renames or deletes it. A rename is made through an open that was granted DELETE, as on Windows; one through an open for reading is ACCESS_DENIED. A file that was renamed, as an editor's save leaves the file it saves, is committed in place like any other. The opens of one connection, as a program and Explorer have them, read each other's writes at once, an overwrite emptying the file for all of them; another connection reads them once they are committed, on a close, a flush, or a second without writing. A byte-range lock is held against every other client, on every shard: a read inside another's exclusive lock, or a write inside any lock but the writer's own exclusive one, is FILE_LOCK_CONFLICT; a lock over another's is LOCK_NOT_GRANTED, or waits, answered PENDING, until the holder unlocks, closes or goes, which the kernel client's **fcntl**(2) locks through a mount without **nobrl** use. A client that is killed lets its locks go with its connection.
+
+A client may cache a file under a lease (SMB 2.1 and later) or an oplock: its reads, its writes and its open handles, as Windows, macOS and the Linux kernel ask. Whatever another client does to the file breaks what stands in its way first: another open takes the writes a client caches, one its share modes refuse the handles, a rename the handles of every other client, and a write, a size change, a byte-range lock or an overwrite takes everything, whether it comes over SMB, S3 or **/~dav/**, and on whichever shard. A folder is not renamed while a client has a file under it open (ACCESS_DENIED, as on Windows; the Linux client closes what it keeps open and asks again). An open that waits for a client to give its writes back is answered PENDING and goes on once the client acknowledges, or after 35 seconds as if it had; what the other shards' opens of the file wrote is committed for it before it is answered. An open that was already there reads another connection's writes once they are committed.
+
+A client that watches a folder (CHANGE_NOTIFY, as Explorer, the Finder and **inotifywait** on a cifs mount do) is told of every change below it, whichever protocol made it and on whichever shard: a file or folder added, removed, written again or renamed (the old name, then the new), its children's, or with WATCH_TREE everything's below it. Changes made while no request waits are kept for the next one; more than its buffer holds is STATUS_NOTIFY_ENUM_DIR, which has the client list the folder again, as is more than 4096 kept changes. A request still waiting when its folder is closed ends with STATUS_NOTIFY_CLEANUP. **smbclient -L** and Explorer's **\\server** list the shares a user may see.
+
+Not yet: a directory is granted no lease, a rename in a bucket that keeps versions is refused as NOT_SUPPORTED, an object stored encrypted, compressed or in a tier is read through S3 or **/~dav/** only, and the free space a client sees is the disk's under **--dir**.
+
+SMB on port 445 does not belong on the Internet: bots scan it without pause, and many providers block it, and whoever records an NTLM sign-in may guess its password offline. So a connection from an address on the Internet is closed before it negotiates, whatever it listens on: SMB is served to this machine, private networks (RFC 1918, unique-local and link-local), and carrier or mesh addresses (100.64.0.0/10), and the log says so at the first refusal. Listen on a LAN address or a mesh's, as **--smb 192.168.1.10:445** does, and reach it from outside through the mesh, over **/~dav/**, or over QUIC (**--smb 192.168.1.10:445,quic**), which TLS protects. Failed sign-ins are counted by the client's address, an IPv6 one by its /64, together on every shard and with **/~dav/**'s on the first: past ten within a quarter hour, a sign-in from there is answered STATUS_ACCOUNT_LOCKED_OUT without its password being checked, until the quarter hour ends.
 
 ## Git repositories
 

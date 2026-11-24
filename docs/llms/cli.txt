@@ -314,7 +314,7 @@ The metrics endpoint exports the same figures as **socketley_fast_lo_info{mode}*
 socketley daemon stats
 ```
 
-#### `idp user add user [--password pw|-] [--name name] [--email addr] [--groups a,b] [--set field=value]... [--reset]` / `idp-user idp passwd user --password pw|- [--reset]` / `idp-user idp set user field=value...` / `idp-user idp disable|enable|logout|remove|show user` / `idp-user idp list|import storage` / `idp-user idp totp user on|off` / `idp-user idp app-password user add label|remove label|list`
+#### `idp user add user [--password pw|-] [--name name] [--email addr] [--groups a,b] [--set field=value]... [--reset]` / `idp-user idp passwd user --password pw|- [--reset]` / `idp-user idp set user field=value...` / `idp-user idp disable|enable|logout|remove|show user` / `idp-user idp list|import storage` / `idp-user idp totp user on|off` / `idp-user idp app-password user add label|remove label|list` / `idp-user idp drive-password user add label|revoke label|list`
 
 Manage the accounts an **idp** runtime keeps. The changes are made in the idp's own process. **add** creates an account under a new fixed id and prints the id. Every token identifies the account by this id, so the account stays the same if its username is changed later. **--password -** reads the password from the first line of stdin, which keeps it off the command line where others can read it. **--reset** makes the user set the password again at the next sign-in.
 
@@ -323,6 +323,8 @@ Manage the accounts an **idp** runtime keeps. The changes are made in the idp's 
 **totp on** turns on a second sign-in step (RFC 6238). It prints the key, and the otpauth:// link that loads the key into an authenticator app. From then on, a web sign-in asks for the six digits the app shows, after the password. Each code is accepted only once, at every shard and across a restart, because the last time step used is stored with the account. **off** turns the second step off.
 
 **app-password add** creates a password for one mail app: four groups of four letters, printed once. It signs in over SMTP, IMAP, POP3 and JMAP, and **remove** revokes it on its own, without affecting anything else. With the second step on, mail apps can sign in only with these passwords, since they have no code to give. A user can do all of this on their own account page, **/account**. There, the second step is turned on only after a code proves that the app has the key.
+
+**drive-password add** creates a password for one device's network drives, 24 letters and digits in groups of four (about 120 bits), printed once. Only its NT hash is kept, and it never leaves the idp: a storage runtime whose **--idp** names this one sends an SMB client's NTLMv2 proof here, and is told only whether a device's password made it, with the session key and the device's id. The client is the storage's user of the account's name. A device's failures count against the account, as a mail app's do. **revoke** ends the device's open SMB sessions within seconds, wherever they are, and its password signs in no more; **list** names each device, when it was made and when it last signed in (to the hour). **show** says how many devices an account has, never a hash.
 
 **import** copies a storage runtime's users, each with the password it has there. An account here with the same name is kept as it is. A storage admin is not an admin here, since an admin here is root through an SSH certificate. The output names each such user, so that **set** *user* **groups=admins** can make them one. A refusal makes the command exit 1.
 
@@ -390,7 +392,7 @@ socketley tunnel join https://edge.example.com --http ollama=127.0.0.1:11434
 
 Connects stdin and stdout to a **--forward** target of a tunnel edge. The stream belongs to the person signed in at *idp* with **login**. Default: the edge's own idp, which the command asks the edge for.
 
-The command trusts an idp that the edge names with a sign-in stored on this machine only when that idp is beside the edge, such as **auth.example.com** for **edge.example.com**. Beside means in the same registrable domain according to the Public Suffix List in */usr/share/publicsuffix*, so two names under **duckdns.org** do not count. Without the list, only the edge's own name counts. Any other idp is trusted only when it is given with **--idp**.
+The command trusts an idp that the edge names with a sign-in stored on this machine only when that idp is beside the edge, such as **auth.example.com** for **edge.example.com**. Beside means in the same registrable domain according to the Public Suffix List (see DMARC below for which copy), so two names under **duckdns.org** do not count. Any other idp is trusted only when it is given with **--idp**.
 
 **tunnel ssh** connects to 127.0.0.1:22 on the edge, for use as ssh's **ProxyCommand**. An admin of the edge's idp may instead name an agent's TCP service as *agent***/***service***,** and **--agent** names that agent's **ssh**. This way, ssh reaches a machine at home through port 443 with no port opened for it anywhere. Errors go to stderr, since stdout carries the stream. A target that the edge does not name exits with status 1.
 
@@ -410,6 +412,14 @@ socketley tunnel share edge.example.com 3000
 socketley tunnel share edge.example.com 127.0.0.1:8080 --public --for 30m
 ```
 
+#### `mesh join address [--name runtime] [--hostname name] [--hub host:port] [--tags tags] [--key pre-auth key] [--idp idp]`
+
+Make this machine a node of a mesh network. The person signs in at the coordination's idp with a code approved in a browser, unless a **login** is kept here, and the coordination gives a token for this join only; a server joins with **--key** and a key that **socketley** *mesh* **key create** printed instead. The node runtime, named **mesh** unless **--name** gives another name, is then created and links at once. The idp must be beside the coordination, as for **tunnel connect**; the coordination is reached over http:// only on this machine. See MESH FLAGS.
+
+```
+socketley mesh join https://mesh.example.com
+```
+
 #### `db backup file`
 
 Writes every document of a db runtime into *file*. The runtime writes it off its event loop while it goes on serving. The command waits until the file is written and prints nothing. See **DB FLAGS**.
@@ -425,6 +435,34 @@ Prints the documents of a collection that a query finds, in the db API's answer 
 ```
 socketley shop query customers '{"where":{"country":"de"},"limit":50}'
 ```
+
+#### `search search index [query] [--filter f] [--limit n] [--json]`
+
+Searches an index of a search runtime and prints each hit's document on a line, then how many there are in all, 20 hits unless **--limit** says; **--filter** takes Meilisearch's filter language, and **--json** prints the API's whole answer. The same as **socketley search** *search index query***.**
+
+```
+socketley find search movies wonder --filter 'genre = Drama' --limit 5
+```
+
+#### `search drop index`
+
+Deletes an index and its documents, and waits until it is gone (**search-drop**).
+
+#### `search repair index`
+
+Rewrites an index's segment files into one, and waits until it is done (**search-repair**).
+
+#### `search search index [query]`
+
+The same as *search* **search** *index*, the search runtime named after the command.
+
+#### `search-drop search index`
+
+The same as *search* **drop** *index*.
+
+#### `search-repair search index`
+
+The same as *search* **repair** *index*.
 
 #### `metrics query promql [--at time] | query_range promql [--start] [--end] [--step] | series selector | targets | rules | alerts [--recent] | logs [logql] [--since] [--limit] | stats [--json]`
 
@@ -464,9 +502,9 @@ Disconnects a client without sending its will. A 5.0 client is told that it was 
 
 Prints the retained messages whose topics match the filter, as a JSON array. Default filter: **#**, which matches every topic except **$SYS**. With **--clear**, the command instead clears the retained message on *topic*.
 
-#### `mqtt passwd file user [--delete]`
+#### `mqtt passwd file user [--admin|--delete]`
 
-Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line. With **--delete**, it removes the user instead. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
+Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
 
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
