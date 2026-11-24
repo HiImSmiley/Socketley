@@ -144,6 +144,8 @@ public:
     size_t expire(int64_t now_ms, uint32_t lease_secs);
     // One client let go as expire() lets it go: its sessions, and its opens closed with their writes committed.
     void drop(uint64_t id);
+    // The same, `done` once every open it had is closed (a conflicting OPEN or LOCK asked again after it).
+    void drop(uint64_t id, std::function<void()> done);
 
     // The grace period after a start (RFC 8881 8.4.2): the owners of the clients written down before it, which only
     // reclaim until each says RECLAIM_COMPLETE or the period (one lease) is over.
@@ -361,6 +363,10 @@ private:
     // A stateid argument read: the special {1, 0...0} taken as the COMPOUND's current stateid; false when it names
     // that one and there is none (NFS4ERR_BAD_STATEID).
     static bool take_stateid(compound& c, std::string& sid);
+    // A courteous server's revocation (RFC 8881 8.3): the clients whose lease ran out that hold state on `key` of
+    // `share` (not `asker`) let go, and `then` once their opens are closed; false when there are none, the conflict
+    // then another's that still renews.
+    bool revoke_expired(const fs::share& share, const std::string& key, uint64_t asker, std::function<void()> then);
     // RFC 8881 18.35.5's principal of the running call, as a client record keeps it.
     std::string principal_key(const compound& c) const;
     // An open or lock state by a stateid's 16 bytes; null for none (the special stateids read as none).

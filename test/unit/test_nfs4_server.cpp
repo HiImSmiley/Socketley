@@ -1931,3 +1931,41 @@ TEST_CASE("OPEN that creates: the file there before any WRITE (commit_visible), 
     CHECK(r.next(op_close, ok));
     CHECK(a.store.commits == at_start + 2);
 }
+
+TEST_CASE("a courteous server (RFC 8881 8.3): an expired client's open or lock in another's way is let go, and the "
+          "OPEN or LOCK that met it is granted (pynfs COUR2, COUR3, COUR5, COUR6)")
+{
+    client a;
+    a.open_session();
+    client b(a, "another client");
+    b.open_session();
+    // a opens denying writes and locks; b is refused while a renews.
+    const opened oa = open_file(a, "cour.txt", share_access_both, share_access_write, true);
+    REQUIRE(oa.status == ok);
+    const lock_result la = lock_op(a, "cour.txt", op_lock, oa.sid, true, 0, 10);
+    REQUIRE(la.status == ok);
+    CHECK(open_file(b, "cour.txt", share_access_write, 0, false).status == share_denied);
+    // a's lease runs out (two leases and more, as a client that went away).
+    a.st.clients[a.client_id].renewed_ms -= 3 * static_cast<int64_t>(a.cfg.lease_secs) * 1000;
+    const opened ob = open_file(b, "cour.txt", share_access_both, 0, false);
+    CHECK(ob.status == ok);
+    CHECK(lock_op(b, "cour.txt", op_lock, ob.sid, true, 0, 1).status == ok);
+    // a's state went with it: its session is gone.
+    xdr::writer w;
+    a.sequence(w, ++a.seq);
+    CHECK(a.run(w.out(), 1).status == badsession);
+    // A lock alone (no deny in the way of the OPEN): the LOCK is what meets it, and is granted once it is let go.
+    client e(a, "a third client");
+    e.open_session();
+    client f(a, "a fourth client");
+    f.open_session();
+    const opened oe = open_file(e, "cour2.txt", share_access_both, 0, true);
+    REQUIRE(oe.status == ok);
+    REQUIRE(lock_op(e, "cour2.txt", op_lock, oe.sid, true, 0, 10).status == ok);
+    const opened of = open_file(f, "cour2.txt", share_access_both, 0, false);
+    REQUIRE(of.status == ok);
+    CHECK(lock_op(f, "cour2.txt", op_lock, of.sid, true, 5, 1).status == denied);
+    // The table e's connection is on is a's (a second client of one server keeps its own `st` unused).
+    a.st.clients[e.client_id].renewed_ms -= 3 * static_cast<int64_t>(a.cfg.lease_secs) * 1000;
+    CHECK(lock_op(f, "cour2.txt", op_lock, of.sid, true, 5, 1).status == ok);
+}

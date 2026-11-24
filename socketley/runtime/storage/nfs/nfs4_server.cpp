@@ -2070,6 +2070,32 @@ void connection::readdir_emit(const std::shared_ptr<compound>& c, const dir_list
 
 // ─── Opens, reads and writes ────────────────────────────────────────────────
 
+bool connection::revoke_expired(const fs::share& share, const std::string& key, uint64_t asker,
+                                std::function<void()> then)
+{
+    const int64_t now = socketley::wall::now_ms();
+    const int64_t lease = static_cast<int64_t>(m_cfg.lease_secs) * 1000;
+    std::set<uint64_t> gone;
+    for (const auto& [other, st] : m_st.states)
+    {
+        if (st.client == asker || st.key != key || st.share.name != share.name)
+            continue;
+        const auto cl = m_st.clients.find(st.client);
+        if (cl != m_st.clients.end() && now - cl->second.renewed_ms > lease)
+            gone.insert(st.client);
+    }
+    if (gone.empty())
+        return false;
+    auto left = std::make_shared<size_t>(gone.size());
+    for (const uint64_t id : gone)
+        m_st.drop(id, [left, then]()
+        {
+            if (--*left == 0)
+                then();
+        });
+    return true;
+}
+
 std::string connection::principal_key(const compound& c) const
 {
     if (c.gss || !principal().empty())
@@ -2263,8 +2289,10 @@ void connection::do_open(const std::shared_ptr<compound>& c)
             return;
         }
         // `made`: the staging a create made the file with, which the open keeps so its CLOSE commits it (and syncs).
-        const auto opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client,
-                             open_owner](fs::node node, std::shared_ptr<fs::staging> made)
+        // `retried`: asked again after the expired clients in its way were let go (revoke_expired), once.
+        auto opened = std::make_shared<std::function<void(fs::node, std::shared_ptr<fs::staging>, bool)>>();
+        *opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client, open_owner,
+                   self = std::weak_ptr(opened)](fs::node node, std::shared_ptr<fs::staging> made, bool retried)
         {
             fs::open_ask ask;
             ask.uses = ((share_access & share_access_read) ? fs::use_read : 0) |
@@ -2272,10 +2300,18 @@ void connection::do_open(const std::shared_ptr<compound>& c)
             ask.shares = fs::use_all & ~(((share_deny & 1) ? fs::use_read : 0) | ((share_deny & 2) ? fs::use_write : 0));
             ask.may_wait = false;
             m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client,
-                                                open_owner, node, made](fs::fs_err e, std::shared_ptr<fs::handle> h,
-                                                                  fs::open_got)
+                                                open_owner, node, made, retried, again = self.lock()](
+                                                   fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
             {
                 if (!*alive)
+                    return;
+                // An open of a client whose lease ran out is in the way: its state let go, and this OPEN asked again.
+                if (e == fs::fs_err::sharing && !retried && again &&
+                    revoke_expired(share, key, owner_client, [alive, again, node, made]()
+                    {
+                        if (*alive)
+                            (*again)(node, made, true);
+                    }))
                     return;
                 if (e != fs::fs_err::ok)
                 {
@@ -2362,7 +2398,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
         };
         if (exists)
         {
-            opened(n, nullptr);
+            (*opened)(n, nullptr, false);
             return;
         }
         // Made empty and made visible at once, so a lookup by its name finds it before any WRITE: nothing synced, as
@@ -2389,7 +2425,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 m_store.stat(who, share, key, [alive, opened, st](fs::node n2)
                 {
                     if (*alive)
-                        opened(n2, st);
+                        (*opened)(n2, st, false);
                 });
             });
         });
@@ -3529,60 +3565,83 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
         after.push_back({off, l, exclusive});
     }
     auto alive = m_alive;
-    op->second.handle->relock(std::move(give_up), std::move(take),
-                              [this, alive, c, opnum, other, open_other, after](fs::fs_err e)
+    // Asked again, once, after the clients whose lease ran out that hold locks in its way were let go.
+    auto attempt = std::make_shared<std::function<void(bool)>>();
+    *attempt = [this, alive, c, opnum, other, open_other, after, give_up = std::move(give_up), take = std::move(take),
+                self = std::weak_ptr(attempt)](bool retried)
     {
-        if (!*alive)
-            return;
-        if (e == fs::fs_err::lock_conflict || e == fs::fs_err::sharing)
+        const auto o = m_st.states.find(open_other);
+        if (o == m_st.states.end() || !o->second.handle)
         {
-            // LOCK4denied: offset, length, type, owner (unknown here: zeros).
-            xdr::writer w;
-            w.u64(0);
-            w.u64(~uint64_t{0});
-            w.u32(write_lt);
-            w.u64(0);
-            w.opaque({});
-            done(c, opnum, denied, w.out());
+            done(c, opnum, bad_stateid);
             return;
         }
-        if (e != fs::fs_err::ok)
+        const fs::share sh = o->second.share;
+        const std::string k = o->second.key;
+        const uint64_t asker = o->second.client;
+        o->second.handle->relock(give_up, take, [this, alive, c, opnum, other, open_other, after, retried, sh, k, asker,
+                                                 again = self.lock()](fs::fs_err e)
         {
-            done(c, opnum, status_of(e));
-            return;
-        }
-        xdr::writer w;
-        const auto lk = m_st.states.find(other);
-        if (opnum == op_lock && lk != m_st.states.end() && lk->second.lock_of.empty())
-        {
-            const auto src = m_st.states.find(open_other);
-            state_table::open_state ls;
-            if (src != m_st.states.end())
+            if (!*alive)
+                return;
+            if (e == fs::fs_err::lock_conflict && !retried && again &&
+                revoke_expired(sh, k, asker, [alive, again]()
+                {
+                    if (*alive)
+                        (*again)(true);
+                }))
+                return;
+            if (e == fs::fs_err::lock_conflict || e == fs::fs_err::sharing)
             {
-                ls.client = src->second.client;
-                ls.share = src->second.share;
-                ls.key = src->second.key;
+                // LOCK4denied: offset, length, type, owner (unknown here: zeros).
+                xdr::writer w;
+                w.u64(0);
+                w.u64(~uint64_t{0});
+                w.u32(write_lt);
+                w.u64(0);
+                w.opaque({});
+                done(c, opnum, denied, w.out());
+                return;
             }
-            ls.lock_of = open_other;
-            ls.ranges = after;
-            uint32_t seqid = 0;
-            std::string o2;
-            w.raw(new_stateid(std::move(ls), seqid, o2));
-        }
-        else if (lk != m_st.states.end())
-        {
-            lk->second.ranges = after;
-            ++lk->second.seqid;
-            w.u32(lk->second.seqid);
-            w.fixed(other);
-        }
-        else
-        {
-            w.u32(0);
-            w.fixed(other);
-        }
-        done(c, opnum, ok, w.out());
-    });
+            if (e != fs::fs_err::ok)
+            {
+                done(c, opnum, status_of(e));
+                return;
+            }
+            xdr::writer w;
+            const auto lk = m_st.states.find(other);
+            if (opnum == op_lock && lk != m_st.states.end() && lk->second.lock_of.empty())
+            {
+                const auto src = m_st.states.find(open_other);
+                state_table::open_state ls;
+                if (src != m_st.states.end())
+                {
+                    ls.client = src->second.client;
+                    ls.share = src->second.share;
+                    ls.key = src->second.key;
+                }
+                ls.lock_of = open_other;
+                ls.ranges = after;
+                uint32_t seqid = 0;
+                std::string o2;
+                w.raw(new_stateid(std::move(ls), seqid, o2));
+            }
+            else if (lk != m_st.states.end())
+            {
+                lk->second.ranges = after;
+                ++lk->second.seqid;
+                w.u32(lk->second.seqid);
+                w.fixed(other);
+            }
+            else
+            {
+                w.u32(0);
+                w.fixed(other);
+            }
+            done(c, opnum, ok, w.out());
+        });
+    };
+    (*attempt)(false);
 }
 
 void connection::do_test_stateid(const std::shared_ptr<compound>& c)
@@ -4732,6 +4791,18 @@ size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
 
 void state_table::drop(uint64_t id)
 {
+    drop(id, {});
+}
+
+void state_table::drop(uint64_t id, std::function<void()> done)
+{
+    // `done` once the last of the client's opens is closed: one count a close, and one for the loop itself.
+    auto left = std::make_shared<size_t>(1);
+    const auto one_closed = [left, done]()
+    {
+        if (--*left == 0 && done)
+            done();
+    };
     if (const auto cl = clients.find(id); cl != clients.end())
         forget(cl->second.owner);
     clients.erase(id);
@@ -4745,16 +4816,20 @@ void state_table::drop(uint64_t id)
         }
         auto s = std::make_shared<open_state>(std::move(it->second));
         it = states.erase(it);
-        const auto close = [s]()
+        ++*left;
+        const auto close = [s, one_closed]()
         {
             if (s->handle)
-                s->handle->closing([](bool, bool) {});
+                s->handle->closing([one_closed](bool, bool) { one_closed(); });
+            else
+                one_closed();
         };
         if (s->staging && s->dirty)
             s->staging->commit([close](fs::fs_err) { close(); });
         else
             close();
     }
+    one_closed();
 }
 
 }   // namespace socketley::storage::nfs
