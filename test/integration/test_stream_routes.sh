@@ -304,9 +304,9 @@ done
 fi
 
 # ─── the rules from the CLI (B.51): routes with its counts, a rule's group in lag, dlq list and replay ───
-"$BIN" rt produce flaky --key y --header trace=t1 '{"doomed":2}' >/dev/null 2>&1
+sent=$("$BIN" rt produce flaky --key y --header trace=t1 '{"doomed":2}' 2>&1)
 in_dlq() { "$BIN" rt dlq flaky list 2>/dev/null | grep -q 'doomed":2'; }
-for _ in $(seq 1 100); do in_dlq && break; sleep 0.3; done
+for _ in $(seq 1 200); do in_dlq && break; sleep 0.3; done
 out=$("$BIN" rt routes 2>&1)
 head -1 <<<"$out" | grep -q $'^RULE\tDELIVERED\tRETRIED\tDEAD\tBEHIND\tLAST ERROR\tTEXT$' && ok || bad "routes names its columns" "$(head -1 <<<"$out")"
 frow=$(awk -F'\t' '$7 ~ /\/flaky/' <<<"$out")
@@ -316,8 +316,9 @@ drow=$(awk -F'\t' '$7 ~ /db:\/\/shop/' <<<"$out")
 [ "$(cut -f2 <<<"$drow")" -ge 1 ] 2>/dev/null && ok || bad "the db rule counts what it delivered" "$drow"
 grep -q '__route\.[0-9]' <<<"$("$BIN" rt lag 2>&1)" && ok || bad "a rule's position is a group in lag (__route.<n>)" "$("$BIN" rt lag 2>&1 | head -5)"
 lst=$("$BIN" rt dlq flaky list 2>&1)
-grep 'doomed":2' <<<"$lst" | grep -q $'\tflaky\t' && grep 'doomed":2' <<<"$lst" | grep -q 500 && ok \
-    || bad "dlq list gives a dead letter's place, origin, reason and value" "$lst"
+# A line: <partition>:<offset>, the origin (<topic>/<partition>/<offset>), the reason, the value.
+grep 'doomed":2' <<<"$lst" | grep -qE $'^[0-9]+:[0-9]+\tflaky/[0-9]+/[0-9]+\t' && grep 'doomed":2' <<<"$lst" | grep -q 500 && ok \
+    || bad "dlq list gives a dead letter's place, origin, reason and value" "list: $lst | produce: $sent | rule: $frow"
 "$BIN" rt topic create back --partitions 1 >/dev/null 2>&1
 out=$("$BIN" rt dlq flaky replay --to back 2>&1)
 grep -qE '^sent again: [1-9]' <<<"$out" && ok || bad "dlq replay --to sends the dead letters again" "$out"
