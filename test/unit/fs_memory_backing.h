@@ -455,7 +455,10 @@ public:
                 owner->locks_changed();
             cb(e);
         }
-        void on_flush(std::function<void(std::function<void()>)>) override {}
+        // Where another open's ask to have this one's writes committed goes: kept, for a test to ask as the storage's
+        // table does.
+        std::function<void(std::function<void()>)> flush;
+        void on_flush(std::function<void(std::function<void()>)> fn) override { flush = std::move(fn); }
         void renaming(std::function<void(fs_err)> cb) override { renaming_onto({}, std::move(cb)); }
         void renaming_onto(std::string to, std::function<void(fs_err)> cb) override
         {

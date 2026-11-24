@@ -1230,6 +1230,40 @@ TEST_CASE("delegations: a recall says the minor version the session was made in,
     }
 }
 
+TEST_CASE("an open that wrote commits it when another open of the file asks (on_flush), so that one reads the writes "
+          "-- a SMB client reading what NFS wrote and has not committed")
+{
+    client a;
+    a.open_session();
+    const std::string sid = a.open_new("fl.txt");
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "fl.txt", n));
+        w.u32(op_write);
+        w.fixed(sid);
+        w.u64(0);
+        w.u32(unstable4);
+        w.opaque("written over NFS");
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        REQUIRE(r.next(op_write, ok));
+    }
+    CHECK(a.store.objects["fl.txt"] != "written over NFS");   // unstable, not committed
+    std::shared_ptr<fs::handle> h;
+    for (const auto& [o, st] : a.st.states)
+        if (st.key == "fl.txt" && st.lock_of.empty() && !st.deleg)
+            h = st.handle;
+    const auto mh = std::dynamic_pointer_cast<fs::test::memory_backing::mem_handle>(h);
+    REQUIRE(mh);
+    REQUIRE(mh->flush);
+    bool done = false;
+    mh->flush([&done]() { done = true; });
+    a.store.wake();
+    CHECK(done);
+    CHECK(a.store.objects["fl.txt"] == "written over NFS");
+}
+
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
 {
     client c;

@@ -320,6 +320,9 @@ private:
     void delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
                   const std::string& fh, bool write, uint32_t want, std::function<void(std::string)> then);
     void recall(const std::string& other);
+    // The open `other`, which may write, commits what it wrote when another open of the file asks (fs::handle's
+    // on_flush), so that one reads it.
+    void commit_when_asked(const std::string& other);
     // Whether an OPEN of `key` by `client` (to write where `write`) must wait (NFS4ERR_DELAY) for a delegation another
     // client holds of it: one in its way is recalled, and revoked once a lease has gone by since.
     bool deleg_in_way(const fs::share& share, const std::string& key, uint64_t client, bool write);

@@ -2439,6 +2439,8 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                         std::swap(st.handle, h);
                     if (h)
                         h->closing([](bool, bool) {});
+                    if (share_access & share_access_write)
+                        commit_when_asked(other);
                     st.write = st.write || (share_access & share_access_write);
                     st.access |= share_access;
                     st.deny |= share_deny;
@@ -2481,6 +2483,8 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 uint32_t seqid = 0;
                 std::string other;
                 const std::string sid = new_stateid(std::move(s), seqid, other);
+                if (share_access & share_access_write)
+                    commit_when_asked(other);
                 c->cur = f;
                 c->has_cur = true;
                 const std::string fhb = encode_fh(f);
@@ -2861,6 +2865,34 @@ void connection::do_write(const std::shared_ptr<compound>& c)
         if (state_table::open_state* o = state_of(std::string(4, '\0') + other); o && !o->staging)
             o->staging = std::move(st);
         write();
+    });
+}
+
+void connection::commit_when_asked(const std::string& other)
+{
+    const auto it = m_st.states.find(other);
+    if (it == m_st.states.end() || !it->second.handle)
+        return;
+    // Another client's open of the file -- a SMB one, or NFS on another shard -- asks that what this open wrote be
+    // committed before it is answered, so it reads those writes: the staging committed, as COMMIT does. Its WRITEs
+    // broke the other's lease already; a commit breaks none, so without this the other reads, and caches under the
+    // lease it is given anew, the bytes before them.
+    auto alive = m_alive;
+    it->second.handle->on_flush([this, alive, other](std::function<void()> done)
+    {
+        if (!*alive)
+        {
+            done();
+            return;
+        }
+        const auto s = m_st.states.find(other);
+        if (s == m_st.states.end() || !s->second.staging || !s->second.dirty)
+        {
+            done();
+            return;
+        }
+        s->second.dirty = false;
+        s->second.staging->commit([done](fs::fs_err) { done(); });
     });
 }
 
