@@ -264,6 +264,15 @@ struct log::room
 
 namespace
 {
+// Whether a batch's offsets lie within its segment's range: from the base up to INT32_MAX past it, which the index's
+// 32-bit relative offsets hold and append() rolls before. Its base offset is outside the CRC, so a changed one (a bad
+// disk) reads as a whole batch; past the range the index would place its lookups wrongly, and a read would skip
+// batches. Kafka's recovery refuses one too (LogSegmentOffsetOverflowException).
+bool in_range(const segment& s, const batch_view& b)
+{
+    return b.base_offset >= s.base && b.base_offset - s.base <= INT32_MAX - b.last_offset_delta;
+}
+
 // A batch header of zeros where a batch would begin: the room past a segment's batches, never a batch, whose length is
 // at least its header's.
 bool zero_prefix(int fd, uint64_t pos)
@@ -552,6 +561,11 @@ bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std:
             reason = "a batch whose offsets do not follow on";
             break;
         }
+        if (!in_range(s, b))
+        {
+            reason = "a batch whose offsets run past its segment's range";
+            break;
+        }
         // A clean stop's active segment was whole when it was closed: its batches are taken as they are.
         if (!m_skip_crc && !b.crc_ok(p))
         {
@@ -623,7 +637,7 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
                    ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
             {
                 batch_view b;
-                if (!batch_view::parse_header(h, b) || pos + b.size() > s.size)
+                if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b))
                     break;
                 pos += b.size();
             }
@@ -645,7 +659,7 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
         if (::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) != static_cast<ssize_t>(batch_header))
             return false;
         batch_view b;
-        if (!batch_view::parse_header(h, b) || pos + b.size() > s.size)
+        if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b))
             break;
         index_batch(s, b, static_cast<uint32_t>(pos));
         if (headers)

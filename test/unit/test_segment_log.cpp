@@ -237,6 +237,19 @@ TEST_CASE("a start cuts the last segment at the last whole batch, wherever it wa
         CHECK(end == 4);
         CHECK(torn == whole.size() - last);
     }
+    // The last batch's base offset, which its CRC does not cover, moved past what its segment's index can hold from the
+    // segment's base (INT32_MAX, where append() rolls): cut there as torn, not taken with offsets a read would then
+    // look up in the wrong place -- and not the end past INT64_MAX that one near its top would give.
+    for (const int64_t past : {int64_t{1} << 31, (int64_t{1} << 32) + 4, INT64_MAX - 1})
+    {
+        std::string moved = whole;
+        sl::store_be64(moved.data() + last, past);
+        int64_t end = 0;
+        uint64_t torn = 0;
+        reopen(moved, end, torn);
+        CHECK(end == 4);
+        CHECK(torn == whole.size() - last);
+    }
 }
 
 TEST_CASE("retention lets go of whole old segments, never the one written last, and moves the start")
