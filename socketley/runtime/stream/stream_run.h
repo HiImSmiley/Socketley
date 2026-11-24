@@ -758,6 +758,8 @@ private:
     };
     bool feature_range(std::string_view name, int16_t& min, int16_t& max, int16_t& now) const;
     void recover_producer(partition& p, const seglog::batch_view& b);
+    // The producers again from the log, after a start cut it below the snapshot they were taken from.
+    void rebuild_producers(partition& p, const std::string& dir);
 
     // Brokers as the metadata names them.
     // A partition's leader as topic_meta::owners holds it: a broker id, 1000 × node + shard (one node: the shard).

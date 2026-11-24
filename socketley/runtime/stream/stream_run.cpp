@@ -1579,6 +1579,47 @@ bool producers_from(std::string_view blob, std::unordered_map<int64_t, producer_
 }
 }   // namespace
 
+void stream_run::rebuild_producers(partition& p, const std::string& dir)
+{
+    const int64_t end = p.log->end();
+    seglog::prune_snapshots(dir, end, 2);
+    p.producers.clear();
+    int64_t from = p.log->start(), snap_at = 0;
+    std::string blob;
+    if (seglog::latest_snapshot(dir, end, snap_at, blob) && producers_from(blob, p.producers))
+        from = std::max(from, snap_at);
+    else
+        p.producers.clear();
+    for (int64_t at = from; at < end;)
+    {
+        seglog::span s;
+        if (p.log->read(at, 1u << 20, s) != seglog::read_status::ok)
+            break;
+        const int64_t was = at;
+        std::string buf(s.len, '\0');
+        if (s.len && ::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(s.len))
+            break;
+        for (size_t x = 0; x + seglog::batch_header <= buf.size();)
+        {
+            seglog::batch_view b;
+            const char* bad = nullptr;
+            if (!seglog::batch_view::parse(buf.data() + x, buf.size() - x, b, bad))
+                break;
+            if (b.last_offset() >= from)
+                recover_producer(p, b);
+            at = b.last_offset() + 1;
+            x += b.size();
+        }
+        // Nothing whole in the span: on to where the log says the next batch is, or done.
+        if (at <= was)
+        {
+            if (s.next <= was)
+                break;
+            at = s.next;
+        }
+    }
+}
+
 bool stream_run::open_partitions(std::string& why)
 {
     for (const auto& [name, t] : m_topics.all())
@@ -1633,12 +1674,19 @@ bool stream_run::open_partitions(std::string& why)
             const std::string dir = partition_dir(name, p->index);
             int64_t snap_at = 0;
             std::string blob;
-            if (seglog::latest_snapshot(dir, INT64_MAX, snap_at, blob) && !producers_from(blob, p->producers))
+            const bool snapped = seglog::latest_snapshot(dir, INT64_MAX, snap_at, blob);
+            if (snapped && !producers_from(blob, p->producers))
                 p->producers.clear();
             p->log = seglog::log::open(m_ring, dir, log_options(t, m_defaults), rec, why,
                                        [this, raw](const seglog::batch_view& b) { recover_producer(*raw, b); });
             if (!p->log)
                 return false;
+            // A snapshot past the end the start recovered (a crash cut the log below it, the snapshot written at the
+            // roll unsynced): its producers hold batches that are gone, and one sent again would be taken as their
+            // duplicate, answered and lost. As Kafka does it: the snapshots past the end let go, the producers from
+            // the newest one at or below it and the batches after it (from the log's start when there is none).
+            if (snapped && snap_at > p->log->end())
+                rebuild_producers(*raw, dir);
             // At each roll the producers as of the log's end (Kafka's <offset>.snapshot), the newest two kept.
             p->log->on_sealed([this, raw, dir](int64_t base, int64_t end, const std::string& path) {
                 if (!raw->producers.empty())
