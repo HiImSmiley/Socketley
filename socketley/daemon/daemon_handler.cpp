@@ -8811,8 +8811,11 @@ void daemon_handler::reconcile_proxy_workers()
         // Read before shutdown(), which is the last moment the placeholder is
         // certainly this supervisor's runtime.
         const auto* ph = sup->placeholder();
-        const bool dumps = ph && ph->get_type() == runtime_cache &&
-            !static_cast<const cache_instance*>(ph)->get_persistent().empty();
+        // A cache writing its dump and a broker its last snapshot take as long as what they hold.
+        const bool dumps = ph && ((ph->get_type() == runtime_cache &&
+                                   !static_cast<const cache_instance*>(ph)->get_persistent().empty()) ||
+                                  (ph->get_type() == runtime_mqtt &&
+                                   !static_cast<const mqtt_instance*>(ph)->get_persistent().empty()));
         const std::string runtime = ph ? std::string(ph->get_name()) : std::string{};
         sup->shutdown();
         // shutdown() reaps only a child that was already gone, so this is the

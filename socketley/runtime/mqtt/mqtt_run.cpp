@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../../shared/ipc/mqtt_command.h"
+#include "../../shared/ipc/exit_bound.h"
 #include "mqtt_instance.h"
 #include "mqtt_lua.h"
 #include "../../shared/http/session_verifier.h"
@@ -345,6 +346,10 @@ void mqtt_run::stop()
     // A broker that keeps its state writes it while the sessions still have their connections, so their wills are
     // sent by the next start if they do not come back; one that keeps nothing sends them now.
     const bool keeps = !m_owner.snapshot_path().empty();
+    // The last snapshot grows with what the broker holds, so it widens the bound a stopping worker is held to, as a
+    // cache's dump does, instead of being cut off inside it at the five seconds every other exit has.
+    if (keeps && socketley::widen_exit_bound)
+        socketley::widen_exit_bound(socketley::dump_exit_bound_sec);
     // A snapshot the pool is still writing would land after this last one and put an older state back.
     m_pool.stop();
     if (keeps && m_broker)
