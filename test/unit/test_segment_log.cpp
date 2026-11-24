@@ -252,6 +252,60 @@ TEST_CASE("a start cuts the last segment at the last whole batch, wherever it wa
     }
 }
 
+TEST_CASE("a start cuts a sealed segment's batch whose offsets run into the next segment's")
+{
+    tmpdir d;
+    {
+        harness h;
+        sl::log::recovered rec;
+        std::string why;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+        REQUIRE(l);
+        sl::log::appended out;
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(l->append_copy(batch_of({"a" + std::to_string(i), "b" + std::to_string(i)}), 0, out));
+        h.settle(*l);
+        REQUIRE(l->roll(why));
+        for (int i = 3; i < 5; ++i)
+            REQUIRE(l->append_copy(batch_of({"a" + std::to_string(i), "b" + std::to_string(i)}), 0, out));
+        h.settle(*l);
+        REQUIRE(l->segment_count() == 2);
+    }
+    // The first segment's last batch (offsets 4-5) given a base in the second's (6 on): its CRC does not cover it.
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    std::string whole;
+    {
+        std::ifstream in(file, std::ios::binary);
+        whole.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    sl::batch_view b0, b1;
+    const char* why0 = nullptr;
+    REQUIRE(sl::batch_view::parse(whole.data(), whole.size(), b0, why0));
+    REQUIRE(sl::batch_view::parse(whole.data() + b0.size(), whole.size() - b0.size(), b1, why0));
+    const size_t last = b0.size() + b1.size();
+    sl::store_be64(whole.data() + last, 7);
+    {
+        std::ofstream outf(file, std::ios::binary | std::ios::trunc);
+        outf << whole;
+    }
+    ::unlink((d.path + "/p0/.clean").c_str());
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+    REQUIRE(l);
+    CHECK(l->end() == 4);
+    CHECK(l->segment_count() == 1);
+    CHECK(rec.torn_bytes == whole.size() - last);
+    sl::log::appended out;
+    REQUIRE(l->append_copy(batch_of({"after"}), 0, out));
+    CHECK(out.base == 4);
+    h.settle(*l);
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == 5);
+    CHECK(vals.back() == "after");
+}
+
 TEST_CASE("retention lets go of whole old segments, never the one written last, and moves the start")
 {
     tmpdir d;

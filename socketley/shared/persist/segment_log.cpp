@@ -267,10 +267,12 @@ namespace
 // Whether a batch's offsets lie within its segment's range: from the base up to INT32_MAX past it, which the index's
 // 32-bit relative offsets hold and append() rolls before. Its base offset is outside the CRC, so a changed one (a bad
 // disk) reads as a whole batch; past the range the index would place its lookups wrongly, and a read would skip
-// batches. Kafka's recovery refuses one too (LogSegmentOffsetOverflowException).
-bool in_range(const segment& s, const batch_view& b)
+// batches. Kafka's recovery refuses one too (LogSegmentOffsetOverflowException). Below `below` too, the next segment's
+// base: a sealed segment's batch reaching into the next one (a base changed by fewer bits) gave two batches one offset.
+bool in_range(const segment& s, const batch_view& b, int64_t below)
 {
-    return b.base_offset >= s.base && b.base_offset - s.base <= INT32_MAX - b.last_offset_delta;
+    return b.base_offset >= s.base && b.base_offset - s.base <= INT32_MAX - b.last_offset_delta &&
+           b.base_offset < below && below - b.base_offset > b.last_offset_delta;
 }
 
 // A batch header of zeros where a batch would begin: the room past a segment's batches, never a batch, whose length is
@@ -389,6 +391,7 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
         }
         s.size = static_cast<uint64_t>(st.st_size);
         const bool last = i + 1 == bases.size();
+        m_scan_below = last ? INT64_MAX : bases[i + 1];
         if (last)
         {
             if (!scan_active(s, out, headers, why))
@@ -457,6 +460,7 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
         }
         m_segs.push_back(std::move(s));
     }
+    m_scan_below = INT64_MAX;
     out.segments = static_cast<uint32_t>(m_segs.size());
     if (m_segs.empty())
     {
@@ -561,7 +565,7 @@ bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std:
             reason = "a batch whose offsets do not follow on";
             break;
         }
-        if (!in_range(s, b))
+        if (!in_range(s, b, m_scan_below))
         {
             reason = "a batch whose offsets run past its segment's range";
             break;
@@ -637,7 +641,7 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
                    ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
             {
                 batch_view b;
-                if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b))
+                if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b, m_scan_below))
                     break;
                 pos += b.size();
             }
@@ -659,7 +663,7 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
         if (::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) != static_cast<ssize_t>(batch_header))
             return false;
         batch_view b;
-        if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b))
+        if (!batch_view::parse_header(h, b) || pos + b.size() > s.size || !in_range(s, b, m_scan_below))
             break;
         index_batch(s, b, static_cast<uint32_t>(pos));
         if (headers)

@@ -13,10 +13,10 @@
 // Properties checked, beyond "did it crash":
 //   * with no clean mark and no recovery point (every segment read with its CRCs), the start is exactly the one an
 //     independent walk here gives: each segment cut where its first bad batch begins (no batch, a length running past
-//     the end, a format before v2, counts that disagree, offsets going back or past the segment's 32-bit range, a
-//     CRC-32C that does not match -- computed here, not with the log's crc), zeros there not counted as torn, a sealed
-//     segment that tears the last and those after it gone; the end, the start, the torn bytes and the segments kept
-//     are those of that walk;
+//     the end, a format before v2, counts that disagree, offsets going back, past the segment's 32-bit range or into
+//     the next segment's, a CRC-32C that does not match -- computed here, not with the log's crc), zeros there not
+//     counted as torn, a sealed segment that tears the last and those after it gone; the end, the start, the torn
+//     bytes and the segments kept are those of that walk;
 //   * then every read is the walk's: an offset below the start or past the end out of range, the end empty, any other
 //     the batch holding it (or the first after it) at its position, whole, and the next offset given never past a
 //     batch the reader has not had;
@@ -149,7 +149,8 @@ struct walked
     bool torn;       // cut where bytes other than a room's zeros were
 };
 
-walked walk(const seg& s, size_t si, std::vector<batch_at>& out)
+// `below`: the next segment's base, which a sealed segment's batches stay below.
+walked walk(const seg& s, size_t si, int64_t below, std::vector<batch_at>& out)
 {
     const std::string& d = s.bytes;
     uint64_t pos = 0;
@@ -169,6 +170,7 @@ walked walk(const seg& s, size_t si, std::vector<batch_at>& out)
         // Offsets past INT32_MAX from the segment's base are beyond what its index holds and its writer rolls before.
         if (p[16] != 2 || lod < 0 || rc < 0 || (!(attrs & 32) && rc > 0 && lod < rc - 1) || base < next ||
             static_cast<uint64_t>(base) - static_cast<uint64_t>(s.base) + static_cast<uint64_t>(lod) > 0x7fffffffu ||
+            base >= below || static_cast<uint64_t>(below) - static_cast<uint64_t>(base) <= static_cast<uint64_t>(lod) ||
             crc32c(p + 21, whole - 21) != static_cast<uint32_t>(be(p + 17, 4)))
         {
             bad = true;
@@ -377,7 +379,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     size_t kept = 0;
     for (size_t i = 0; i < segs.size(); ++i)
     {
-        const walked w = walk(segs[i], i, batches);
+        const walked w = walk(segs[i], i, i + 1 < segs.size() ? segs[i + 1].base : INT64_MAX, batches);
         if (w.torn)
             torn_bytes += segs[i].bytes.size() - w.size;
         end = w.end;

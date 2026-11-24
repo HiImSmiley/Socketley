@@ -416,6 +416,8 @@ private:
     int64_t m_synced{0};
     // Up to here the log was compacted (the file cleaned-to); what is past it counts as dirty.
     int64_t m_cleaned_to{0};
+    // While a start reads a segment, the next one's base, which its batches stay below.
+    int64_t m_scan_below{INT64_MAX};
     void set_cleaned_to(int64_t offset);
     // m_recent reaches back to the first batch of the active segment.
     bool m_recent_from_base{true};
