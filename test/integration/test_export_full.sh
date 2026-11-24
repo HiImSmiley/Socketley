@@ -80,6 +80,20 @@ PY
 
 # A cache's write reaches its journal within the second it journals at.
 sleep 1.5
+# What the runtimes write once on their own is in place before the exports whose entries are compared: the mail's
+# search index its first segment and the dns runtime its zones' directory came a few seconds after the setup, between
+# the first export and the --threads 1 one (5 of 8 runs red). Those two are waited for, then until the names under the
+# state directory and the test's own stay the same for two seconds.
+STATE=$(grep -o 'state directory: .*' "$SOCKETLEY_DLOG" | tail -1 | sed 's/^state directory: //')
+for _ in $(seq 1 300); do
+    [ -e "$STATE/mail/m.imap/alice.search/seg-1" ] && [ -e "$STATE/.dns-zones" ] && break
+    sleep 0.1
+done
+names() { find "$STATE" "$T" -name '*.tar*' -prune -o -print 2>/dev/null | sort; }
+for _ in $(seq 1 15); do
+    before=$(names); sleep 2
+    [ "$(names)" = "$before" ] && break
+done
 out=$("$BIN" export --full "$T/fast.tar.gz" 2>&1); rc=$?
 case "$out" in "exported "*" files of "*" runtimes, "*"into $T/fast.tar.gz ("*) [ "$rc" -eq 0 ] && ok "export --full writes the archive and says what went in" \
     || bad "export --full" "rc $rc: $out" ;; *) bad "export --full" "rc $rc: $out" ;; esac
