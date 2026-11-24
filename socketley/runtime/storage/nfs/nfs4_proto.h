@@ -86,6 +86,10 @@ inline constexpr uint32_t createmode_unchecked = 0, createmode_guarded = 1, crea
 inline constexpr uint32_t claim_null = 0, claim_previous = 1, claim_delegate_cur = 2, claim_delegate_prev = 3,
                           claim_fh = 4, claim_deleg_cur_fh = 5, claim_deleg_prev_fh = 6;
 inline constexpr uint32_t open4_result_locktype_posix = 4, open4_result_preserve_unlinked = 8;
+// OPEN's delegation wants (RFC 8881 18.16.3), the bits of share_access above its access; open_delegation4's
+// OPEN_DELEGATE_NONE_EXT and its reason (why_no_delegation4).
+inline constexpr uint32_t share_access_want_deleg_mask = 0xFF00, share_access_want_no_deleg = 0x0400;
+inline constexpr uint32_t open_delegate_none_ext = 3, wnd4_not_wanted = 0;
 // WRITE's stability.
 inline constexpr uint32_t unstable4 = 0, data_sync4 = 1, file_sync4 = 2;
 // READ_PLUS and SEEK contents; SETXATTR's options.

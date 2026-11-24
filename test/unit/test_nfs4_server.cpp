@@ -547,6 +547,7 @@ struct opened
     uint32_t status{~0u};
     std::string sid;
     uint32_t deleg{0};
+    uint32_t why{~0u};   // OPEN_DELEGATE_NONE_EXT's reason
 };
 
 // SEQUENCE, the share's folder, OPEN; the OPEN's status, stateid and delegation type.
@@ -575,6 +576,8 @@ opened open_file(client& c, const std::string& name, uint32_t access, uint32_t d
     for (uint32_t k = r.r->u32(); k; --k)
         r.r->u32();
     o.deleg = r.r->u32();
+    if (o.deleg == 3)
+        o.why = r.r->u32();
     REQUIRE(r.r->ok());
     return o;
 }
@@ -951,6 +954,21 @@ TEST_CASE("delegations: a read delegation given over a back channel, recalled wh
     CHECK(cb.u32() == 0x40000000u);
     CHECK(cb.u32() == 1);
     CHECK(cb.u32() == 1);
+}
+
+TEST_CASE("delegations: an OPEN wanting none (WANT_NO_DELEG) is answered OPEN_DELEGATE_NONE_EXT, WND4_NOT_WANTED, "
+          "where one with no want is given a delegation (pynfs DELEG4)")
+{
+    client a;
+    a.open_session(4, true);
+    const opened none = open_file(a, "a.txt", share_access_read | 0x0400u, 0, false);
+    REQUIRE(none.status == ok);
+    CHECK(none.deleg == 3);   // OPEN_DELEGATE_NONE_EXT
+    CHECK(none.why == 0);     // WND4_NOT_WANTED
+    // The same file without the want, by another owner of the client: a read delegation, as before.
+    const opened some = open_file(a, "a.txt", share_access_read, 0, false, "owner 2");
+    REQUIRE(some.status == ok);
+    CHECK(some.deleg == 1);
 }
 
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")

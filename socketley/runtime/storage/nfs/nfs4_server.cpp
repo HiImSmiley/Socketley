@@ -2157,7 +2157,9 @@ void connection::do_open(const std::shared_ptr<compound>& c)
 {
     xdr::reader& r = c->args;
     r.u32();   // seqid (ignored in 4.1)
-    const uint32_t share_access = r.u32() & share_access_both;
+    const uint32_t asked_access = r.u32();
+    const uint32_t share_access = asked_access & share_access_both;
+    const uint32_t want = asked_access & share_access_want_deleg_mask;
     const uint32_t share_deny = r.u32() & 3;
     r.u64();   // the owner's client id: the session's, which is taken instead
     const std::string open_owner(r.opaque(1024));
@@ -2262,7 +2264,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     const uint64_t owner_client = sess == m_st.sessions.end() ? 0 : sess->second.client;
     auto alive = m_alive;
     // What the file is, then made where asked, then opened in the open table as SMB's opens are.
-    m_store.stat(who, share, key, [this, alive, c, share, who, key, create, mode, share_access, share_deny,
+    m_store.stat(who, share, key, [this, alive, c, share, who, key, create, mode, share_access, want, share_deny,
                                     owner_client, open_owner](fs::node n)
     {
         if (!*alive)
@@ -2291,7 +2293,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
         // `made`: the staging a create made the file with, which the open keeps so its CLOSE commits it (and syncs).
         // `retried`: asked again after the expired clients in its way were let go (revoke_expired), once.
         auto opened = std::make_shared<std::function<void(fs::node, std::shared_ptr<fs::staging>, bool)>>();
-        *opened = [this, alive, c, share, who, key, share_access, share_deny, owner_client, open_owner,
+        *opened = [this, alive, c, share, who, key, share_access, want, share_deny, owner_client, open_owner,
                    self = std::weak_ptr(opened)](fs::node node, std::shared_ptr<fs::staging> made, bool retried)
         {
             fs::open_ask ask;
@@ -2299,7 +2301,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                        ((share_access & share_access_write) ? fs::use_write : 0);
             ask.shares = fs::use_all & ~(((share_deny & 1) ? fs::use_read : 0) | ((share_deny & 2) ? fs::use_write : 0));
             ask.may_wait = false;
-            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, share_deny, owner_client,
+            m_store.open(who, share, key, ask, [this, alive, c, share, key, share_access, want, share_deny, owner_client,
                                                 open_owner, node, made, retried, again = self.lock()](
                                                    fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
             {
@@ -2381,7 +2383,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 c->cur = f;
                 c->has_cur = true;
                 const std::string fhb = encode_fh(f);
-                delegate(c, share, key, fhb, share_access & share_access_write, [this, c, sid](std::string deleg)
+                delegate(c, share, key, fhb, share_access & share_access_write, want, [this, c, sid](std::string deleg)
                 {
                     xdr::writer w;
                     w.raw(sid);
@@ -3665,8 +3667,16 @@ void connection::do_test_stateid(const std::shared_ptr<compound>& c)
 // ─── Delegations ────────────────────────────────────────────────────────────
 
 void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
-                          const std::string& fh, bool write, std::function<void(std::string)> then)
+                          const std::string& fh, bool write, uint32_t want, std::function<void(std::string)> then)
 {
+    if (want == share_access_want_no_deleg)
+    {
+        xdr::writer w;
+        w.u32(open_delegate_none_ext);
+        w.u32(wnd4_not_wanted);
+        then(w.take());
+        return;
+    }
     const auto none = [then]()
     {
         xdr::writer w;

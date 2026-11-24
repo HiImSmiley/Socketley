@@ -296,9 +296,10 @@ private:
     void do_test_stateid(const std::shared_ptr<compound>& c);
     void do_open_downgrade(const std::shared_ptr<compound>& c);
     // A delegation of `key` for the compound's client where its session has a back channel and the open table
-    // grants the lease: its open_delegation4 for the OPEN reply, OPEN_DELEGATE_NONE otherwise.
+    // grants the lease: its open_delegation4 for the OPEN reply, OPEN_DELEGATE_NONE otherwise. `want` the OPEN's
+    // delegation want bits: one asking for none is answered OPEN_DELEGATE_NONE_EXT, WND4_NOT_WANTED.
     void delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
-                  const std::string& fh, bool write, std::function<void(std::string)> then);
+                  const std::string& fh, bool write, uint32_t want, std::function<void(std::string)> then);
     void recall(const std::string& other);
     void do_verify(const std::shared_ptr<compound>& c, bool want_same);
     // NFSv4.2.
