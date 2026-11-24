@@ -626,9 +626,31 @@ void nats_front::send_msg(const std::shared_ptr<nconn>& c, const std::string& si
         o = "MSG " + subject + " " + sid + (reply.empty() ? "" : " " + reply) + " " + std::to_string(payload.size()) + "\r\n";
     o.append(payload);
     o += "\r\n";
+    // A slow consumer is let go, as nats-server lets it go: sent nothing more, and closed (its subscriptions with it)
+    // once the delivery that found it is done -- closing it here would clear the subscriptions deliver() is walking.
+    // (A client over --web's WebSocket owes nothing here, its bytes going on at once; the web port bounds it.)
+    if (c->slow)
+        return;
+    if (!c->bridge && c->unsent() + o.size() > nats_max_pending)
+    {
+        c->slow = true;
+        m_slow.push_back(c);
+        return;
+    }
     c->queue_out(std::move(o));
     flush_conn(c);
     ++messages_out;
+}
+
+void nats_front::let_go_slow()
+{
+    auto slow = std::move(m_slow);
+    m_slow.clear();
+    for (const auto& c : slow)
+    {
+        ++slow_consumers;
+        m_server.close_conn(c);
+    }
 }
 
 void nats_front::deliver(const std::string& subject, const std::string& reply, std::string_view hdr,
@@ -674,6 +696,7 @@ void nats_front::deliver(const std::string& subject, const std::string& reply, s
         if (auto it = c->subs.find(sid); it != c->subs.end() && it->second.max && ++it->second.got >= it->second.max)
             c->subs.erase(it);
     }
+    let_go_slow();
 }
 
 void nats_front::publish(const std::shared_ptr<nconn>& from, const std::string& subject, const std::string& reply,
@@ -1990,6 +2013,7 @@ void nats_front::appended(const partition& p)
 
 void nats_front::tick(int64_t now_ms)
 {
+    let_go_slow();
     // Streams made or gone by others (the CLI, a Kafka client's CreateTopics with a nats config), seen each second.
     if (now_ms - m_last_streams_ms >= 1000)
     {

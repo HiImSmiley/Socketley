@@ -27,6 +27,11 @@ namespace socketley::stream
 class stream_run;
 struct partition;
 
+// What a NATS client may be owed before it is let go as a slow consumer (nats-server's max_pending, 64 MiB): the
+// messages others publish to its subjects are queued to it whether or not it reads, and without a bound a client that
+// stops reading would hold them all in the broker's memory.
+inline constexpr size_t nats_max_pending = 64u << 20;
+
 struct nconn : socketley::http::server_conn
 {
     bool connected{false};
@@ -45,6 +50,8 @@ struct nconn : socketley::http::server_conn
     int64_t last_ping_ms{0}, pings_out{0};
     // Told an error it does not outlive (-ERR with close): let go once that line is written.
     bool closing{false};
+    // Owed more than nats_max_pending: sent nothing more, closed once the delivery that found it is done.
+    bool slow{false};
     // A client over --web's WebSocket (P4): no socket here, what it is sent handed to the shard holding its
     // connection, and its INFO without TLS, which the web port's entrance gives.
     std::function<void(nconn&)> bridge;
@@ -78,7 +85,7 @@ public:
     }
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
-    uint64_t messages_in{0}, messages_out{0}, js_stored{0}, js_acks{0};
+    uint64_t messages_in{0}, messages_out{0}, js_stored{0}, js_acks{0}, slow_consumers{0};
 
     // Subject matching, for a test: `subject` against a pattern of tokens, * one and > the rest.
     static bool matches(std::string_view pattern, std::string_view subject);
@@ -140,6 +147,9 @@ private:
     stream_run& m_run;
     socketley::http::conn_server m_server;
     std::vector<std::weak_ptr<nconn>> m_conns;
+    // Slow consumers found by a delivery, closed when it is done (let_go_slow).
+    std::vector<std::shared_ptr<nconn>> m_slow;
+    void let_go_slow();
     uint64_t m_next_conn{1};
     std::map<std::string, size_t> m_queue_rr;
     std::map<std::string, std::unique_ptr<js_stream>> m_streams;

@@ -240,6 +240,13 @@ void web_front::nats_out(uint64_t id, std::string_view bytes, bool close)
     auto c = it == m_nats_ws.end() ? nullptr : it->second.lock();
     if (!c || c->dead)
         return;
+    // A NATS client over the WebSocket that reads nothing is let go past nats_max_pending, as one on --nats is
+    // (closing() tells shard 0's NATS front).
+    if (!bytes.empty() && c->unsent() + bytes.size() > nats_max_pending)
+    {
+        m_http.close_conn(c);
+        return;
+    }
     if (!bytes.empty())
         ::ws_frame_binary_into(c->out, bytes);
     if (close)

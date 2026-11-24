@@ -18,6 +18,7 @@
 #   * a durable consumer starting over after a restart
 #   * JetStream records a Kafka client cannot read (key = subject), or a Kafka record no NATS consumer sees
 #   * a connection kept open after an -ERR that closes it (a wrong password, a PUB past max_payload, a stale client)
+#   * a subscriber that reads nothing kept with all that is published to it (no slow-consumer bound)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -332,8 +333,46 @@ async def quick():
     lines = await until_eof(r, 15)
     check("a PUB past max_payload is -ERR 'Maximum Payload Violation' and then EOF",
           pong.strip() == b"PONG" and lines == ["-ERR 'Maximum Payload Violation'"], (pong, lines))
+async def slow():
+    # R13-S12: a subscriber that stops reading is let go past 64 MiB owed (nats-server's max_pending), not kept with
+    # everything published to it in the broker's memory. A small receive buffer, nothing read; ~96 MiB published.
+    import socket
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536); s.connect(("127.0.0.1", N))
+    r, w = await asyncio.open_connection(sock=s)
+    await asyncio.wait_for(r.readline(), 5)
+    w.write(b'CONNECT {"verbose":false,"user":"app","pass":"app-pencil-long"}\r\nSUB slow.x 1\r\nPING\r\n'); await w.drain()
+    pr, pw, _ = await session("app", "app-pencil-long")
+    await asyncio.wait_for(pr.readline(), 5)
+    chunk = b"y" * 65536
+    for i in range(1536):
+        pw.write(b"PUB slow.x %d\r\n" % len(chunk) + chunk + b"\r\n")
+        if i % 64 == 0:
+            await pw.drain()
+    pw.write(b"PING\r\n"); await pw.drain()
+    pong = None
+    try:
+        while pong is None:
+            line = await asyncio.wait_for(pr.readline(), 30)
+            if line.strip() == b"PONG":
+                pong = True
+    except asyncio.TimeoutError:
+        pong = False
+    # Now read the slow one: what the kernel holds, then EOF when it was let go (none while it is kept).
+    got, eof = 0, False
+    try:
+        while True:
+            b = await asyncio.wait_for(r.read(1 << 20), 10)
+            if not b:
+                eof = True
+                break
+            got += len(b)
+    except asyncio.TimeoutError:
+        pass
+    check("a subscriber that reads nothing is let go past 64 MiB owed (got %d MB before EOF)" % (got >> 20),
+          eof and got < (96 << 20), (eof, got))
+    check("and the publisher beside it is answered on", pong is True, pong)
 async def main():
-    await asyncio.gather(stale(), quick())
+    await asyncio.gather(stale(), quick(), slow())
 asyncio.run(main())
 print("end")
 PY
