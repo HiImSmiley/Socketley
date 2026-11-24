@@ -373,19 +373,21 @@ std::string encode_list(std::string_view bucket, const list_query& q)
     w.bytes(q.resume_at);
     w.flag(q.has_resume);
     w.u64(q.max_keys);
+    w.flag(q.with_uploads);
     return w.take();
 }
 
 bool decode_list(std::string_view payload, std::string& bucket, list_query& q)
 {
     bytes::reader r(payload);
-    bool has_resume = false;
+    bool has_resume = false, with_uploads = false;
     uint64_t max_keys = 0;
     if (!open_request(r, op::list) || !r.bytes(bucket, name_cap) || !r.bytes(q.prefix, query_cap) ||
         !r.bytes(q.delimiter, query_cap) || !r.bytes(q.start_after, query_cap) ||
-        !r.bytes(q.resume_at, query_cap) || !r.flag(has_resume) || !r.u64(max_keys))
+        !r.bytes(q.resume_at, query_cap) || !r.flag(has_resume) || !r.u64(max_keys) || !r.flag(with_uploads))
         return false;
     q.has_resume = has_resume;
+    q.with_uploads = with_uploads;
     q.max_keys   = static_cast<size_t>(max_keys);
     return true;
 }

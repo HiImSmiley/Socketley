@@ -800,6 +800,40 @@ const object_meta* object_store::find(std::string_view bucket_name, std::string_
     return it == b->objects.end() ? nullptr : &it->second;
 }
 
+void object_store::begin_upload(std::string_view bucket_name, const std::string& key, const object_meta& m)
+{
+    if (bucket* b = find_bucket(bucket_name))
+        b->uploads.insert_or_assign(key, m);
+}
+
+void object_store::update_upload(std::string_view bucket_name, std::string_view key, uint64_t size, int64_t mtime_ms)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b)
+        return;
+    if (const auto it = b->uploads.find(key); it != b->uploads.end())
+    {
+        it->second.size = size;
+        it->second.mtime_ms = mtime_ms;
+    }
+}
+
+void object_store::end_upload(std::string_view bucket_name, std::string_view key)
+{
+    if (bucket* b = find_bucket(bucket_name))
+        if (const auto it = b->uploads.find(key); it != b->uploads.end())
+            b->uploads.erase(it);
+}
+
+const object_meta* object_store::find_upload(std::string_view bucket_name, std::string_view key) const
+{
+    const bucket* b = find_bucket(bucket_name);
+    if (!b)
+        return nullptr;
+    const auto it = b->uploads.find(key);
+    return it == b->uploads.end() ? nullptr : &it->second;
+}
+
 void object_store::stat_object(std::string_view bucket_name, std::string_view key,
                                std::function<void(st, const object_meta&)> cb)
 {
@@ -900,16 +934,39 @@ st object_store::list_walk(std::string_view bucket_name, const list_query& q, li
             lower = after;
     }
 
+    // The index, and with with_uploads the files being uploaded here, walked as one in key order; a key in both is
+    // the index's (an upload is only of a key with no object).
+    using key_map = std::map<std::string, object_meta, std::less<>>;
+    const key_map* ups = q.with_uploads && !b->uploads.empty() ? &b->uploads : nullptr;
     auto it = b->objects.lower_bound(lower);
+    key_map::const_iterator ut = ups ? ups->lower_bound(lower) : key_map::const_iterator{};
+    // The entry the walk is at, of whichever of the two is first; null at the end of both.
+    const auto current = [&]() -> const key_map::value_type*
+    {
+        if (ups)
+        {
+            while (ut != ups->end() && it != b->objects.end() && ut->first == it->first)
+                ++ut;
+            if (ut != ups->end() && (it == b->objects.end() || ut->first < it->first))
+                return &*ut;
+        }
+        return it != b->objects.end() ? &*it : nullptr;
+    };
+    const auto seek = [&](const std::string& next)
+    {
+        it = next.empty() ? b->objects.end() : b->objects.lower_bound(next);
+        if (ups)
+            ut = next.empty() ? ups->end() : ups->lower_bound(next);
+    };
     size_t count = 0;
-    while (it != b->objects.end() && it->first.starts_with(q.prefix))
+    for (const key_map::value_type* c = current(); c && c->first.starts_with(q.prefix); c = current())
     {
         if (count >= q.max_keys)
         {
-            v.truncated(it->first);
+            v.truncated(c->first);
             break;
         }
-        const std::string& key = it->first;
+        const std::string& key = c->first;
         if (!q.delimiter.empty())
         {
             const size_t pos = key.find(q.delimiter, q.prefix.size());
@@ -928,13 +985,16 @@ st object_store::list_walk(std::string_view bucket_name, const list_query& q, li
                     v.prefix(std::move(cp));
                     ++count;
                 }
-                it = next.empty() ? b->objects.end() : b->objects.lower_bound(next);
+                seek(next);
                 continue;
             }
         }
-        v.object(key, it->second);
+        v.object(key, c->second);
         ++count;
-        ++it;
+        if (it != b->objects.end() && c == &*it)
+            ++it;
+        else
+            ++ut;
     }
     return st::ok;
 }

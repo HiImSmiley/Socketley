@@ -16602,6 +16602,9 @@ the user may reach, each a folder; nothing reaches above it. A file is opened in
 the same table of opens as SMB's and NFS's, written into the same staging and
 committed when it is closed or synced
 .RB ( fsync@openssh.com );
+a file it makes is seen by the drives from its open on, with the size it has,
+and by S3 once that commit makes it an object (a crash before it leaves none, as
+OpenSSH's unsynced empty file);
 OpenSSH's
 .BR posix\-rename ,
 .BR statvfs

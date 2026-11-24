@@ -263,6 +263,9 @@ public:
     // commit at its close syncs the file and its folder, and a crash before it leaves the file there empty or not at
     // all, as a create no one synced is on a disk. A backing that cannot tell commits as commit() does.
     virtual void commit_visible(std::function<void(fs_err)> cb) { commit(std::move(cb)); }
+    // A file made by this open and not yet written, seen by the drives' stat and listings from now on as it grows,
+    // and by S3 once it is committed; by default commit_visible(), whose object every protocol sees.
+    virtual void show_open(std::function<void(fs_err)> cb) { commit_visible(std::move(cb)); }
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
     virtual bool settled() const { return false; }
     // [off, off + len), within the size, made a hole that reads zeros (FSCTL_SET_ZERO_DATA, NFS DEALLOCATE);

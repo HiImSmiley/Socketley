@@ -203,6 +203,9 @@ struct list_query
     std::string resume_at;
     bool        has_resume{false};
     size_t      max_keys{1000};
+    // The files the drives are writing that have no object yet (object_store::begin_upload) listed too, as a drive's
+    // folder shows them; never S3's, which has an object once its PUT is done.
+    bool        with_uploads{false};
 };
 
 struct list_entry
@@ -938,6 +941,17 @@ public:
     // Holds only the keys this shard owns, and the pointer is valid until the next operation that changes the bucket.
     const object_meta* find(std::string_view bucket, std::string_view key) const;
 
+    // ── Files being uploaded through a drive, with no object yet ────────────
+    // A file a drive's client made (an SFTP open that creates it) is in this table of the shard whose staging holds
+    // it from its open to its commit or its end: the drives' stat and listings (list_query::with_uploads) show it,
+    // with the size it has, as an SFTP server shows a file it is writing; S3 does not, and nothing is written for it
+    // -- a crash before the commit leaves no file, as sftp-server's unsynced empty one. In place of a commit of an
+    // empty object at the open (its staging, rename, journal record and audit line for every file).
+    void begin_upload(std::string_view bucket, const std::string& key, const object_meta& m);
+    void update_upload(std::string_view bucket, std::string_view key, uint64_t size, int64_t mtime_ms);
+    void end_upload(std::string_view bucket, std::string_view key);
+    const object_meta* find_upload(std::string_view bucket, std::string_view key) const;
+
     // ── Hot small objects, kept in memory ───────────────────────────────────
     // The bytes of small objects, so a hot one is answered without opening its
     // file.  A key this shard owns is dropped wherever its index entry changes
@@ -1288,6 +1302,8 @@ private:
         int         data_fd{-1};
         int         tmp_fd{-1};
         std::map<std::string, object_meta, std::less<>> objects;
+        // Files a drive is writing on this shard with no object yet (begin_upload), by key.
+        std::map<std::string, object_meta, std::less<>> uploads;
         uint64_t    bytes{0};
         journal     j;
         // Keys with a commit in flight, and what waits behind each.

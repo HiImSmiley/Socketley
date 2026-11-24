@@ -236,6 +236,7 @@ public:
     ~storage_staging() override
     {
         *m_alive = false;
+        upload_over();
         charge(0);
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
@@ -253,6 +254,22 @@ public:
     }
 
     uint64_t size() const override { return m_size; }
+
+private:
+    // show_open()'s entry: the size it has as the drives see it, and gone once an object is there or the file is not.
+    void upload_grew()
+    {
+        if (m_shown_open)
+            m_run.m_store.update_upload(m_bucket, m_key, m_size, static_cast<int64_t>(m_run.m_store.now_ms()));
+    }
+    void upload_over()
+    {
+        if (std::exchange(m_shown_open, false))
+            m_run.m_store.end_upload(m_bucket, m_key);
+    }
+    bool m_shown_open{false};
+
+public:
     void set_writer(std::string user) { m_writer = std::move(user); }
     // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
     // Whether the key had a file when this staging began, for the audit.
@@ -273,9 +290,22 @@ public:
         return m_share && m_share->max_file ? std::min(store, m_share->max_file) : store;
     }
 
+    // A file this open made, seen by the drives from now on with no object yet (object_store::begin_upload) -- where
+    // a commit of it empty made one, with its staging, rename, journal record and audit line.
+    void show_open(std::function<void(fs::fs_err)> cb) override
+    {
+        object_meta m = m_base;
+        m.size = m_size;
+        m.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+        m_run.m_store.begin_upload(m_bucket, m_key, m);
+        m_shown_open = true;
+        cb(fs::fs_err::ok);
+    }
+
     // A commit made the object `key` (the file's, or a conflict copy's): its events, the audit's line, `worm`'s hold.
     void committed(const std::string& key, const object_meta& meta)
     {
+        upload_over();
         const bool existed = m_existed || m_committed_once;
         if (m_share && m_share->quota_bytes)
             m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(prior_size()));
@@ -428,6 +458,28 @@ public:
         m_under_fs = encode_fs_part(fs);
         set_fs_extra(m_base, fs);
     }
+    // The fs part its commit would write now.
+    decoded_header::fs_fields fs_now() const
+    {
+        decoded_header::fs_fields fs;
+        if (!m_under_fs.empty() && !decode_fs_part(m_under_fs, fs))
+            fs = {};
+        return fs;
+    }
+    // A user metadata entry (an extended attribute) set on a file with no object yet: its commit writes it. False past
+    // S3's bound on them, as a change of an object's is.
+    bool take_user_meta(const std::string& name, const std::string* value)
+    {
+        const std::string full = "x-amz-meta-" + name;
+        object_meta m = m_base;
+        erase_if(m.extra, [&full](const auto& e) { return e.first == full; });
+        if (value)
+            m.extra.emplace_back(full, *value);
+        if (user_meta_bytes(m) > max_user_meta_bytes)
+            return false;
+        m_base = std::move(m);
+        return true;
+    }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
 
@@ -500,7 +552,10 @@ public:
                 // The size first: the last write's part may be hashed as this one counts it done.
                 const bool whole = r == static_cast<int64_t>(n);
                 if (whole)
+                {
                     m_size = std::max(m_size, end);
+                    upload_grew();
+                }
                 else
                     m_stream_ok = false;
                 parts_written(first_part, last_part, end > off);
@@ -820,6 +875,7 @@ public:
             if (ok)
             {
                 m_size = std::max(m_size, end);
+                upload_grew();
                 copied_parts(*v, from, off, end);
             }
             else
@@ -914,6 +970,7 @@ public:
             }
         }
         m_size = n;
+        upload_grew();
         m_dirty = true;
         // Bytes of the object cut off are not the file's again: only a whole file it is written into can say so.
         if (m_under >= 0 && n < m_under_size)
@@ -4402,16 +4459,26 @@ void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string 
     {
         if (o.fd >= 0)
             m_run.m_loop.close_fd(o.fd);
-        if (o.status != st::ok)
+        // A file being written with no object yet (show_open): its staging takes the change, which its commit writes.
+        const auto stg = o.status == st::no_such_key
+                             ? std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key))
+                             : nullptr;
+        if (o.status != st::ok && !stg)
         {
             cb(err_of(o.status));
             return;
         }
-        decoded_header::fs_fields fs = o.fs;
+        decoded_header::fs_fields fs = stg ? stg->fs_now() : o.fs;
         const decoded_header::fs_fields before = fs;
         edit(fs);
         if (encode_fs_part(fs) == encode_fs_part(before))
         {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        if (stg)
+        {
+            stg->take_fs(fs);
             cb(fs::fs_err::ok);
             return;
         }
@@ -4560,12 +4627,16 @@ void storage_backing::set_posix(const fs::who& w, const fs::share& s, std::strin
     {
         if (o.fd >= 0)
             m_run.m_loop.close_fd(o.fd);
-        if (o.status != st::ok)
+        // A file being written with no object yet (show_open): its staging takes the change, which its commit writes.
+        const auto stg = o.status == st::no_such_key
+                             ? std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key))
+                             : nullptr;
+        if (o.status != st::ok && !stg)
         {
             cb(err_of(o.status));
             return;
         }
-        decoded_header::fs_fields fs = o.fs;
+        decoded_header::fs_fields fs = stg ? stg->fs_now() : o.fs;
         const decoded_header::fs_fields before = fs;
         // A mode set alone keeps the owner it had (none: the default owner's 1000), and an owner set alone the mode.
         if (!fs.has_posix)
@@ -4583,6 +4654,12 @@ void storage_backing::set_posix(const fs::who& w, const fs::share& s, std::strin
         fs.has_posix = true;
         if (fs.has_posix == before.has_posix && fs.mode == before.mode && fs.uid == before.uid && fs.gid == before.gid)
         {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        if (stg)
+        {
+            stg->take_fs(fs);
             cb(fs::fs_err::ok);
             return;
         }
@@ -4690,8 +4767,15 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
     ch.what  = header_change::kind::meta;
     ch.value = value.empty() ? name : name + '\0' + value;
     ch.who   = m_run.origin_of(*c);
-    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, s, key, name, value, cb](st r, std::string)
     {
+        // A file being written with no object yet (show_open): its staging takes the entry, which its commit writes.
+        if (r == st::no_such_key)
+            if (const auto stg = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+            {
+                cb(stg->take_user_meta(name, value.empty() ? nullptr : &value) ? fs::fs_err::ok : fs::fs_err::too_large);
+                return;
+            }
         cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
     });
 }
@@ -5015,30 +5099,64 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             cb(n);
             return;
         }
+        // A file a drive is writing with no object yet (show_open): this shard's, or any shard's by a listing of it.
+        const auto uploaded = [this, c, s, key](const object_meta& u)
+        {
+            fs::node n = file_node(s.bucket, key, u);
+            if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &u))
+                n.err = fs::fs_err::access;
+            dot_hidden(s, key, n);
+            return n;
+        };
+        if (const object_meta* u = m_run.m_store.find_upload(s.bucket, key))
+        {
+            cb(uploaded(*u));
+            return;
+        }
         // A folder is its marker or anything under it.
         if (!m_run.app_lists(c, s.bucket, key + "/", true))
         {
             cb(fs::node{});
             return;
         }
-        list_query q;
-        q.prefix   = key + "/";
-        q.max_keys = 1;
-        m_run.m_node.list(s.bucket, q, [this, s, key, cb](st r2, list_page p)
+        const auto as_folder = [this, s, key, cb]()
         {
-            fs::node n;
-            if (r2 == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
+            list_query q;
+            q.prefix   = key + "/";
+            q.max_keys = 1;
+            q.with_uploads = true;
+            m_run.m_node.list(s.bucket, q, [this, s, key, cb](st r2, list_page p)
             {
-                dot_hidden(s, key, n);
-                n.err = fs::fs_err::ok;
-                n.directory = true;
-                n.file_id = id_of(s.bucket, key + "/");
-                if (!p.objects.empty() && p.objects.front().key == key + "/")
-                    n.mtime_ms = p.objects.front().meta.mtime_ms;
-                else
-                    n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
-            }
-            cb(n);
+                fs::node n;
+                if (r2 == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
+                {
+                    dot_hidden(s, key, n);
+                    n.err = fs::fs_err::ok;
+                    n.directory = true;
+                    n.file_id = id_of(s.bucket, key + "/");
+                    if (!p.objects.empty() && p.objects.front().key == key + "/")
+                        n.mtime_ms = p.objects.front().meta.mtime_ms;
+                    else
+                        n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
+                }
+                cb(n);
+            });
+        };
+        if (m_run.m_store.shards() <= 1)
+        {
+            as_folder();
+            return;
+        }
+        list_query q;
+        q.prefix       = key;
+        q.max_keys     = 1;
+        q.with_uploads = true;
+        m_run.m_node.list(s.bucket, q, [uploaded, key, cb, as_folder](st r2, list_page p)
+        {
+            if (r2 == st::ok && !p.objects.empty() && p.objects.front().key == key)
+                cb(uploaded(p.objects.front().meta));
+            else
+                as_folder();
         });
     });
 }
@@ -5056,6 +5174,8 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
     q.prefix    = folder;
     q.delimiter = "/";
     q.max_keys  = max;
+    // The files the drives are writing with no object yet are in a folder too (show_open).
+    q.with_uploads = true;
     if (!cursor.empty())
     {
         q.resume_at  = cursor;

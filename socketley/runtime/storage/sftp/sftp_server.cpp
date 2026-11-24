@@ -613,8 +613,8 @@ void session::do_open(const req_ptr& q)
             open_it(nullptr);
             return;
         }
-        // Made empty (or emptied); a new file is committed at once, so it is there before its first write -- made
-        // visible and not synced, which its close's commit does.
+        // Made empty (or emptied); a new file is shown at once (show_open: the drives' stat and listings see it as it
+        // grows, S3 once its close commits it), so it is there before its first write, as sftp-server makes it.
         m_store.stage(m_who, t.share, t.key, false, [this, alive, q, exists, open_it](fs::fs_err e,
                                                                                     std::shared_ptr<fs::staging> st)
         {
@@ -630,7 +630,7 @@ void session::do_open(const req_ptr& q)
                 open_it(st);
                 return;
             }
-            st->commit_visible([this, alive, q, st, open_it](fs::fs_err ce)
+            st->show_open([this, alive, q, st, open_it](fs::fs_err ce)
             {
                 if (!*alive)
                     return;

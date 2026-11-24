@@ -491,6 +491,12 @@ Three more come with the fleet:
   hole that takes no block until a slot is written), so 2 KB of user metadata and
   ten tags change without writing it again; an older socketley reads such an
   object with the metadata it was written with.
+- storage drives: a file an SFTP client makes is no longer committed empty at its
+  open; the drives (SMB, NFS, SFTP, WebDAV) see it from its open on with the size
+  it has, S3 once its close commits it, as an S3 object is there once its PUT is
+  done. A crash before the close leaves no file, as OpenSSH's unsynced empty one.
+  Small files over SFTP: one staging, rename, journal record and audit line less
+  each; and an SFTP connection's answers of one turn go out in one write.
 - storage: S3's bound of 2 KB of user metadata holds over every protocol: an
   extended attribute over SMB or NFS that takes an object past it is refused, as a
   PUT is (`MetadataTooLarge`); before, the drives took up to 8 KB.

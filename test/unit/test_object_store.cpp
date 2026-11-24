@@ -682,6 +682,56 @@ TEST_CASE("a rename slot gives the header its new key, and every later slot keep
     CHECK(encode_rename_slot(decode_object_header(encode_object_header("key", fat)), "other", "key", at).empty());
 }
 
+TEST_CASE("files being uploaded through a drive are listed with with_uploads, an object of the key wins, S3's listing has none")
+{
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    REQUIRE(r.put("bkt", "a.txt", "aaa").status == st::ok);
+    REQUIRE(r.put("bkt", "dir/x.txt", "x").status == st::ok);
+    object_meta m;
+    m.size = 64;
+    m.mtime_ms = 1700000000000;
+    r.store->begin_upload("bkt", "c.txt", m);
+    r.store->begin_upload("bkt", "a.txt", m);          // an upload of a key that has an object: the object is listed
+    r.store->begin_upload("bkt", "up/y.bin", m);       // rolled up into a folder of its own
+    r.store->begin_upload("bkt", "dir/z.bin", m);      // and into one the index has too
+    r.store->update_upload("bkt", "c.txt", 4096, 1700000001000);
+    const auto names = [&](bool with, const std::string& delim, size_t max = 1000, const std::string& resume = {})
+    {
+        list_query q;
+        q.delimiter = delim;
+        q.with_uploads = with;
+        q.max_keys = max;
+        if (!resume.empty())
+        {
+            q.resume_at = resume;
+            q.has_resume = true;
+        }
+        list_page p;
+        REQUIRE(r.store->list("bkt", q, p) == st::ok);
+        std::string out;
+        for (const auto& o : p.objects)
+            out += o.key + "=" + std::to_string(o.meta.size) + " ";
+        for (const auto& x : p.prefixes)
+            out += x + " ";
+        if (p.truncated)
+            out += "| " + p.resume_at;
+        return out;
+    };
+    CHECK(names(false, "") == "a.txt=3 dir/x.txt=1 ");
+    CHECK(names(true, "") == "a.txt=3 c.txt=4096 dir/x.txt=1 dir/z.bin=64 up/y.bin=64 ");
+    CHECK(names(true, "/") == "a.txt=3 c.txt=4096 dir/ up/ ");
+    CHECK(names(true, "", 2) == "a.txt=3 c.txt=4096 | dir/x.txt");
+    CHECK(names(true, "", 1000, "dir/x.txt") == "dir/x.txt=1 dir/z.bin=64 up/y.bin=64 ");
+    REQUIRE(r.store->find_upload("bkt", "c.txt"));
+    CHECK(r.store->find_upload("bkt", "c.txt")->size == 4096);
+    r.store->end_upload("bkt", "c.txt");
+    r.store->end_upload("bkt", "up/y.bin");
+    CHECK_FALSE(r.store->find_upload("bkt", "c.txt"));
+    CHECK(names(true, "/") == "a.txt=3 dir/ ");
+}
+
 TEST_CASE("event_loop::after_batch runs once the turn's completions are handled, and at once outside a turn")
 {
     tmpdir d;

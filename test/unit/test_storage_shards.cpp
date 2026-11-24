@@ -1620,6 +1620,11 @@ TEST_CASE("the wire forms round-trip and refuse what is not theirs")
     CHECK(qb.resume_at == q.resume_at);
     CHECK(qb.has_resume);
     CHECK(qb.max_keys == 77);
+    // A drive's listing asks for the files being uploaded too; S3's does not.
+    CHECK_FALSE(qb.with_uploads);
+    q.with_uploads = true;
+    REQUIRE(wire::decode_list(wire::encode_list("bkt", q), bucket, qb));
+    CHECK(qb.with_uploads);
 
     list_page page;
     page.truncated = true;
