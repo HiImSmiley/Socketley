@@ -207,6 +207,14 @@ Every flag of every runtime type, with the types that take it.
 | `--recursion` | list | Resolve for: Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing. Types: dns. |
 | `--blocklist` | list | Block lists: Files of names it answers 0.0.0.0 for: hosts, one domain a line, //name^. Types: dns. |
 | `--allowlist` | list | Allow lists: Files of names never blocked, whatever a block list says. Types: dns. |
+| `--dns64` | text | DNS64: AAAA answers made of A records under this prefix for IPv6-only networks (64:ff9b::/96 unless given). Types: dns. |
+| `--dnstap` | text | dnstap: Every client question and answer as dnstap, to a file or unix:<socket> a collector listens on. Types: dns. |
+| `--mdns` |  | mDNS: Answers .local from the link and announces this machine's services over DNS-SD. Types: dns. |
+| `--local-root` |  | Local root: A copy of the root zone of its own, transferred daily and checked by ZONEMD (RFC 8806). Types: dns. |
+| `--dot-probe` |  | Encrypt to authorities: Authoritative servers probed on port 853 and asked over TLS where that answers (RFC 9539). Types: dns. |
+| `--health` |  | Health for anycast: Checks itself every ten seconds and writes up or down to its health file, for BIRD or FRR. Types: dns. |
+| `--trust-anchor` | path | Trust anchors: DS or DNSKEY lines of its own: the root's beside the built-in keys, another zone's as an island of trust. Types: dns. |
+| `--keys` | path | TSIG keys: Keys its rpz:// feeds are transferred with (TSIG), name and secret a line. Types: dns. |
 | `--policy` | path | Policy: Its groups, clients and the names it answers itself (default: in its state). Types: dns. |
 | `--dot` | int | DNS over TLS: A port where it answers over TLS (RFC 7858), under --tls's certificate. Types: dns. |
 | `--doq` | int | DNS over QUIC: A UDP port where it answers over QUIC (RFC 9250), under --tls's certificate. Types: dns. |

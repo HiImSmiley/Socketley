@@ -2,13 +2,15 @@
 
 Authoritative name server for its zones, over UDP and TCP, with DNSSEC and transfers
 
-A **dns** runtime is an authoritative name server for the zones you give it, over UDP and TCP on one port. It answers nothing else and is never an open resolver.
+A **dns** runtime is an authoritative name server for the zones you give it, and with `--recursion` a validating resolver for the clients you name: your home network's, a VPS's own, or a phone's over DoT and DoH. It is never an open resolver.
 
 ```
 socketley create dns ns --zone example.com --publish 203.0.113.7 -s   # writes a zone file to start from
 dig @127.0.0.1 example.com SOA
 socketley create dns ns2 --zone /etc/socketley/example.com.zone \
     --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
+socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s   # the LAN's resolver
+socketley home lookup ads.example --trace
 ```
 
 ## Good to know first
@@ -18,18 +20,36 @@ socketley create dns ns2 --zone /etc/socketley/example.com.zone \
 | `--publish` | Your public address. Needed when no interface has one, as behind NAT. |
 | `--proxy none` | Skips the entrance `create` makes, which asks Let's Encrypt for certificates. Use it for a lab with real names. |
 | `--rrl 0` | Lifts the default of 100 answers a second per client network, for a load test from one host. |
+| `--recursion` | `local`, `lan`, `mesh` or address blocks: who may ask it for names outside its zones. Nothing wider than a /8. |
+| `--policy` | One file for groups of clients, devices, names of your own and per-group rules; read again within a second of an edit. |
 
 ## What it does
 
 - **Zone files**: RFC 1035 format; an edited file is served within a second.
 - **UDP and TCP**: On port 53 unless `-p`; large answers move to TCP.
-- **Secondaries**: AXFR to `--transfer`, NOTIFY to `--notify`.
-- **DNSSEC**: `--dnssec` signs zones; `socketley <name> dnssec` prints the DS record.
-- **Runtimes' names**: Answers for the `--domain` names of your runtimes ([how](man-dns-flags.txt)).
+- **Secondaries**: AXFR to `--transfer`, NOTIFY to `--notify`, UPDATE signed with TSIG from `--keys` for ACME clients.
+- **DNSSEC**: `--dnssec` signs zones; `socketley <name> dnssec` prints the DS record; `check` tests a zone's delegation, glue, DS and serials from outside.
+- **Runtimes' names**: Answers for the `--domain` names of your runtimes ([how](man-dns-flags.txt)), with HTTPS records that send browsers to HTTP/3.
+- **Resolving**: [From the root down](man-dns-flags.txt) or through `--forward` (plain, DoT, DoH, DoQ), validating with DNSSEC; RFC 5011 key rollover, a local copy of the root (`--local-root`), DNS64.
+- **Encrypted clients**: `--dot`, `--doh` and `--doq`, a device id per phone, DDR for clients that look for it, and a one-time link to an iPhone's profile.
+- **Lists**: Hosts, AdGuard and RPZ lists from files, URLs or zone transfers, with AdGuard's modifiers; per-group blocks, pauses and rewrites.
+- **Your network**: `.local` names and DNS-SD for your runtimes (`--mdns`), clients known by MAC, the mesh's names, a cluster's nodes kept alike.
+- **Seeing it work**: A query log to search with `log` or LogQL, dnstap, [stats](man-dns-flags.txt) and `/metrics`, health for anycast (`--health`).
+
+## Your router
+
+A home network's devices ask whatever DNS server the router hands out, so the router names the resolver's machine. On a FRITZ!Box, put the machine's address under Home Network → Network → Network Settings → IPv4 Settings → "Local DNS server". Do the same for IPv6 under IPv6 Settings → "Local DNSv6 server", using a ULA or link-local address of the machine. Otherwise devices ask the router over IPv6 and go around the resolver; Android takes IPv6 DNS only from router advertisements (RDNSS). With no machine at home, the FRITZ!Box (FRITZ!OS 7.20 and later) can forward to a resolver on a VPS over DoT: Internet → Account Information → DNS Server, encrypted name resolution, with certificate checking on and the fallback off. The resolver then sees the router as its only client, so groups and statistics per device are gone. Some providers' routers cannot set any of this; then each device names the resolver itself, or a phone uses DoT, DoH or the profile.
+
+## What DNS cannot block
+
+- Ads served from the same names as the content: video ads from the video's own servers, sponsored posts in a feed. Only a filter in the browser removes those.
+- Devices with DNS built in that ask 8.8.8.8 themselves, such as some TVs and streaming sticks. Only the router can stop that, by blocking or redirecting outgoing ports 53 and 853.
+- Browsers with their own DoH. The resolver answers `use-application-dns.net` with NXDOMAIN, so Firefox does not turn DoH on by itself. A user who turned it on goes around the resolver, unless the browser is given this resolver's own DoH address.
+- A list sometimes breaks something, such as a payment page or a login through a tracker's name. Allow the name from the log, or pause the group.
 
 ## Works with
 
-Its entrance is a [proxy](rt-proxy.txt). A [mail](rt-mail.txt) runtime publishes its records through it.
+Its entrance is a [proxy](rt-proxy.txt). A [mail](rt-mail.txt) runtime publishes its records through it. Named as `daemon.resolver`, it resolves for every runtime of the daemon, which read its cache in place; a [metrics](rt-metrics.txt) runtime reads its query log, and a mesh runtime's members are answered by name.
 
 ## Flags
 
@@ -100,6 +120,14 @@ Every flag a dns runtime takes, by group.
 | `--recursion` | list | Resolve for: Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing. |
 | `--blocklist` | list | Block lists: Files of names it answers 0.0.0.0 for: hosts, one domain a line, //name^. |
 | `--allowlist` | list | Allow lists: Files of names never blocked, whatever a block list says. |
+| `--dns64` | text | DNS64: AAAA answers made of A records under this prefix for IPv6-only networks (64:ff9b::/96 unless given). |
+| `--dnstap` | text | dnstap: Every client question and answer as dnstap, to a file or unix:<socket> a collector listens on. |
+| `--mdns` |  | mDNS: Answers .local from the link and announces this machine's services over DNS-SD. |
+| `--local-root` |  | Local root: A copy of the root zone of its own, transferred daily and checked by ZONEMD (RFC 8806). |
+| `--dot-probe` |  | Encrypt to authorities: Authoritative servers probed on port 853 and asked over TLS where that answers (RFC 9539). |
+| `--health` |  | Health for anycast: Checks itself every ten seconds and writes up or down to its health file, for BIRD or FRR. |
+| `--trust-anchor` | path | Trust anchors: DS or DNSKEY lines of its own: the root's beside the built-in keys, another zone's as an island of trust. |
+| `--keys` | path | TSIG keys: Keys its rpz:// feeds are transferred with (TSIG), name and secret a line. |
 | `--policy` | path | Policy: Its groups, clients and the names it answers itself (default: in its state). |
 | `--dot` | int | DNS over TLS: A port where it answers over TLS (RFC 7858), under --tls's certificate. |
 | `--doq` | int | DNS over QUIC: A UDP port where it answers over QUIC (RFC 9250), under --tls's certificate. |
@@ -136,4 +164,4 @@ How it was measured: dnsperf 8 threads, 32 sockets, 4 s a run, zone of 10000 nam
 
 ## In the manual
 
-Every flag in full, and Resolving, A resolver's script, A resolver's policy, A resolver's verbs, Names runtimes are reached by, What it answers, TCP, Stats: man-dns-flags.txt
+Every flag in full, and Resolving, Filters, Encrypted DNS, Devices, Local names and split horizon, The machine's resolver, A resolver's script, A resolver's policy, A resolver's verbs, Names runtimes are reached by, What it answers, TCP, Stats: man-dns-flags.txt

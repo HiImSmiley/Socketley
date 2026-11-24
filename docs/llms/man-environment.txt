@@ -182,6 +182,30 @@ A test aid: how many seconds a dns runtime keeps a list it fetched from a URL be
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_DNS_CLUSTER`
+
+Where a cluster's resolvers keep their policy and their lists' files alike: the daemon sets it to *cluster***/dns** from **--cluster**. Each resolver's shard 0 writes its policy file and each list that is a file of its machine there when it changes, stamped with the time and the node, and takes a copy there newer than its own, so a device, a group or a rule made on one node is in force on every node within a second or two; a list fetched from a URL is fetched by each node. Each node keeps its own cache and its own statistics.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_HOLDDOWN_S`
+
+A test aid: RFC 5011's hold-down in seconds, how long a new root key is seen before a resolver trusts it. Default: 2592000, 30 days (see **anchors**).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_DOT_PORT`
+
+A test aid: the port a resolver with **--dot-probe** asks authoritative servers on over TLS and QUIC. Default: 853.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_ROOT_XFR`
+
+A test aid: where a resolver with **--local-root** transfers the root zone from, addresses with **:***port* where it is not 53, comma-separated. Default: the root's transfer servers.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_DNS_UPSTREAM_PORT`
 
 A test aid that sets the port on which a dns runtime's resolver asks the servers a referral names, which a referral gives no port for. Default: 53 (see Resolving).
@@ -194,6 +218,18 @@ A test aid that names a file of DS records for the root, in the form **socketley
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_DNS_VALIDATE_AT`
+
+A test aid: the time, in seconds since 1970, a dns runtime's resolver judges signatures' validity periods at, so a recorded scenario signed years ago validates as it did then. Default: the clock's.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_DNS_NO_MINIMISE`
+
+A test aid: set (to anything but 0), a dns runtime's resolver asks each server the whole name, as a resolver without QNAME minimisation (RFC 9156) does. Default: minimised.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_DNS_UPSTREAM_CA`
 
 A test aid: the CA file a resolver checks the certificates of its **tls://**, **https://**, **quic://** and **h3://** forwarders against, and the servers its **--blocklist** and **--allowlist** URLs are fetched from. Default: the system's roots.
@@ -202,7 +238,7 @@ Inherited by worker processes, which have no command line of their own.
 
 ### `SOCKETLEY_DNS_RESOLVER`
 
-The directory of the mailbox of the dns runtime that **daemon.resolver** names, which the daemon sets for itself and its workers; set by hand, it points one process at a resolver's mailbox the same way. Default: none, and names are asked of /etc/resolv.conf (see Daemon Configuration).
+The directory of the mailbox of the dns runtime that **daemon.resolver** names, which the daemon sets for itself and its workers; set by hand, it points one process at a resolver's mailbox the same way. Every other runtime's worker started after the resolver also inherits its cache read-only, and reads an answer there in place before it asks the mailbox: a name any runtime asked a moment ago costs a lookup in memory and no datagram. The mapping cannot be written, so a runtime can read the resolver's answers and change none of them. A runtime's **stats** says how many of its process's lookups were answered so as **resolver_cache_reads**. Default: none, and names are asked of /etc/resolv.conf (see Daemon Configuration).
 
 Inherited by worker processes, which have no command line of their own.
 

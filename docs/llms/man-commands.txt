@@ -518,6 +518,14 @@ Every validating resolver treats a zone whose parent has no DS for it as unsigne
 socketley ns dnssec
 ```
 
+**socketley** *dns* **check** checks each zone from outside, now, as shard 0 also does a minute after the start and every 15 minutes after: the delegation at the parent's own servers, the NS set the parent holds against the zone's, the glue against **--publish**, the DS against the zone's keys, the chain of trust (the AD bit of the resolver **SOCKETLEY_ACME_DNS_PROBE** names, or /etc/resolv.conf's first), every name server on the zone's serial, and more than 7 days left on the signatures; a line a check, ok or FAIL and why, a failure in the runtime's log too. Each is the series **socketley_dns_zone_check_***check***{zone},** 1 good and 0 failing, so a metrics runtime's rule alerts on it:
+
+```
+- alert: zone_check
+  expr: min by (zone) ({__name__=~"socketley_dns_zone_check_.*"}) == 0
+  for: 30m
+```
+
 ### `mail [queue [filter] | show id | flush [id] | drop id | dns [--check] | trace address | usage [user] | suppressed | forgive address | unsubscribed | resubscribe address | learn user/folder --as spam|ham | export user [dir] | import user file|dir | sieve user list|get name|put name file|check file|activate name|deactivate|delete name]`
 
 Shows the state of a mail runtime and manages its spool, its users' mailboxes and their Sieve scripts. The runtime's name can be left out when the daemon has only one mail runtime.
