@@ -2,7 +2,7 @@
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
 # Integration test: `socketley search-reindex` of a storage runtime over two shards (B14) -- every library's name
 # index made again from the keys, the web search answering the same during the rebuild and after it, a key put while
-# it runs found, and the verb refused under --search off.
+# it runs found, and the verb refused without --search-builtin.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -27,8 +27,8 @@ trap daemon_stop EXIT
 
 echo "=== Integration: storage search-reindex ==="
 daemon_start "$BIN"
-"$BIN" create storage st -p "$P" --dir "$T/d" --anonymous --shards 2 -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create storage plain -p "$P2" --dir "$T/p" --anonymous --search off -s >/dev/null 2>&1
+"$BIN" create storage st --search-builtin -p "$P" --dir "$T/d" --anonymous --shards 2 -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create storage plain -p "$P2" --dir "$T/p" --anonymous -s >/dev/null 2>&1
 for p in "$P" "$P2"; do for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p/")" != 000 ] && break; sleep 0.1; done; done
 for b in alpha beta; do
     curl -s -X PUT "$U/$b" -o /dev/null
@@ -53,7 +53,7 @@ same "the same after it, a search past the 200 a page holds too" "$(ui report-29
 # A change is gathered up to a second before its batch is written.
 late=""; for _ in $(seq 1 50); do late=$(curl -s "$U/~ui/search?q=latecomer" | jq_py 'print([x["key"] for x in d["results"] if not x.get("dir")])'); [ "$late" = "['late/latecomer.txt']" ] && break; sleep 0.1; done
 same "a key put while it ran is found" "$late" "['late/latecomer.txt']"
-same "a runtime with --search off refuses it" "$("$BIN" search-reindex plain >/dev/null 2>&1; echo $?)" "1"
+same "a runtime without --search-builtin refuses it" "$("$BIN" search-reindex plain >/dev/null 2>&1; echo $?)" "1"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 7 ] || exit 1

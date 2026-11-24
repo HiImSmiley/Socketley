@@ -74,7 +74,7 @@ out=$("$BIN" create mail bare -p $((P+9)) --mail-domain example.test --domain we
     || bad "--domain without --web is refused" "rc $rc: $out"
 
 "$BIN" create dns ns -p "$NS" --zone example.test --publish 127.0.0.1 --proxy-port "$GATE" -s >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --web "$W" --domain webmail -s \
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --web "$W" --domain webmail -s \
     >/dev/null 2>&1
 for p in "$P" "$W"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"; done
 ss -ltnH "sport = :$W" | grep -q "127.0.0.1:$W" && ok "the webmail port listens on 127.0.0.1 alone" \

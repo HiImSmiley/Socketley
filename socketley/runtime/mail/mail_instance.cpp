@@ -340,7 +340,7 @@ bool mail_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& cal
     }
     if (!get_search_index())
     {
-        answer_verb(ticket, "error: " + std::string(get_name()) + " keeps no search index; edit it with --search on");
+        answer_verb(ticket, "error: " + std::string(get_name()) + " keeps no search index; edit it with --search-builtin");
         return true;
     }
     if (call.pass == worker_proto::verb_pass::join)

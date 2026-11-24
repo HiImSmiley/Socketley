@@ -23,6 +23,14 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   runtime of another type is answered nil and the reason, and that runtime is not
   sent the bytes.
 
+One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
+with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
+answers IMAP `SEARCH` and JMAP by reading the messages, a storage runtime's web search walks the libraries'
+names, and `search-reindex` is refused for both; `--search on` and `--search off` are refused. `--search <runtime>` names a search runtime the changes go to instead,
+and rests while `--search-builtin` is given. An idp's people search (`GET /users?q=`, `find-users`) is kept the same
+way, also off unless `--search-builtin` is given. A saved runtime is read as it was saved: `"search":"off"` as no
+index, and one saved before with its index on loses it, so give it `--search-builtin` again with `edit`.
+
 ### Fixed
 
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's

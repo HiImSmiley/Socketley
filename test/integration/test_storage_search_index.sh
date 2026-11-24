@@ -53,7 +53,7 @@ EOF
 
 export SOCKETLEY_STORAGE_SEARCH_INDEX=0
 daemon_start "$BIN"
-"$BIN" create storage st -p "$P" --dir "$T/d" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1 \
+"$BIN" create storage st --search-builtin -p "$P" --dir "$T/d" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1 \
     || { bad "create" "the runtime was not created: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 ready_tcp 127.0.0.1 "$P" || bad "port $P listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 

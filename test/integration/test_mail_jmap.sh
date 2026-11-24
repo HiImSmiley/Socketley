@@ -108,7 +108,7 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test --set mail_quota=1M >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --jmap "$JM" -s \
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --jmap "$JM" -s \
     >/dev/null 2>&1
 for p in "$P" "$IM" "$JM"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"; done
 
@@ -458,7 +458,7 @@ tally < <(timeout 180 python3 "$T/client.py" "$JM" "$IM" "$T/sink" "$P" "$T/push
 
 # Two shards, alice's pushes on the second (FNV-1a of her name, odd): with only a subscription not verified she is
 # nothing to push to, so that shard lets her go; verified, she is read again and pushed to.
-"$BIN" create mail mp -p "$P2" --mail-domain example.test --idp auth --storage st/mailp --jmap "$JM2" --shards 2 -s \
+"$BIN" create mail mp --search-builtin -p "$P2" --mail-domain example.test --idp auth --storage st/mailp --jmap "$JM2" --shards 2 -s \
     >/dev/null 2>&1
 for p in "$P2" "$JM2"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"; done
 cat > "$T/sharded_push.py" <<'PY'

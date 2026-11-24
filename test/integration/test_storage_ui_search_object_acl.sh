@@ -37,7 +37,7 @@ AKIAUIACLBOB00000000:uiaclbobsecretuiaclbobsecretuiaclbob0000
 EOF
 A="AKIAUIACLANN00000000:uiaclannsecretuiaclannsecretuiaclann0000"
 B="AKIAUIACLBOB00000000:uiaclbobsecretuiaclbobsecretuiaclbob0000"
-"$BIN" create storage uiacl -p "$P1" --dir "$T/d" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1 \
+"$BIN" create storage uiacl --search-builtin -p "$P1" --dir "$T/d" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1 \
     || { echo "  FAIL [create]: the runtime was not created"; exit 1; }
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
 s3() { local who=$1; shift; curl -s -m 30 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$who" "$@"; }

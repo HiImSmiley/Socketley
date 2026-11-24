@@ -137,8 +137,14 @@ public:
     void set_hostname(std::string_view h) { m_hostname = std::string(h); }
     std::string_view get_hostname() const { return m_hostname; }
     void set_no_reply(bool on) { m_no_reply = on; }
-    // Whether each user's messages are kept in a search index of their own (--search on|off).
-    void set_search_index(bool on) { m_search_index = on; }
+    // Whether each user's messages are kept in a search index of their own in the process (--search-builtin), and the
+    // search runtime given the change stream (--search <runtime>), which rests while the built-in index is on.  Neither
+    // given: no index, SEARCH and JMAP read the messages.
+    void set_search_builtin(bool on) { m_search_index = on; }
+    bool get_search_builtin() const { return m_search_index; }
+    void set_search_runtime(std::string_view rt) { m_search_runtime = std::string(rt); }
+    std::string_view get_search_runtime() const { return m_search_runtime; }
+    // The built-in index is kept.
     bool get_search_index() const { return m_search_index; }
     bool get_no_reply() const { return m_no_reply; }
     void set_idp(std::string_view rt) { m_idp = std::string(rt); }
@@ -230,7 +236,8 @@ private:
     std::string m_domains;
     std::string m_hostname;
     bool        m_no_reply{false};
-    bool        m_search_index{true};
+    bool        m_search_index{false};
+    std::string m_search_runtime;
     std::string m_idp;
     std::string m_idp_audience;
     std::string m_storage;

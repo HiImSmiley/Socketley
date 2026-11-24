@@ -28,7 +28,7 @@ trap daemon_stop EXIT
 
 echo "=== Integration: the webmail's people completion ==="
 daemon_start "$BIN"
-"$BIN" create idp auth -p "$PI" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
+"$BIN" create idp auth --search-builtin -p "$PI" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
 "$BIN" create storage st -p "$PS" --dir "$T/data" --anonymous -s >/dev/null 2>&1
 for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
@@ -41,7 +41,7 @@ done
 "$BIN" idp-user auth set annhide people_hidden=1 >/dev/null 2>&1
 "$BIN" idp-user auth add anndis --password dispassword12 --name "Disabled Ann" >/dev/null 2>&1
 "$BIN" idp-user auth disable anndis >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --web "$W" -s >/dev/null 2>&1
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --web "$W" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$W" || bad "port $W listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 people() { curl -s -H 'X-Forwarded-Proto: https' ${2:+-u "$2"} "http://127.0.0.1:$W/~mail/people?q=$1"; }
 emails() { jq_py 'print(sorted(p["email"] for p in d.get("people", [])))'; }

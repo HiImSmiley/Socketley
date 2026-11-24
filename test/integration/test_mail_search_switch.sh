@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
-# Integration test: a mail runtime's per-user index switched with --search, driven by an IMAP client (imaplib) -- off,
-# a mailbox is searched, sorted and threaded from its messages and no index is made; on, the index fills in, takes
-# the old filters' place (`<user>.fts` gone), and every answer is the same, Unicode needles folded alike (ß and ẞ,
-# a decomposed accent, fullwidth letters, the Kelvin sign); the setting outlives the daemon; search-reindex makes the
-# index again with the same answers.
+# Integration test: a mail runtime's per-user index switched on with --search-builtin, driven by an IMAP client
+# (imaplib) -- without it, a mailbox is searched, sorted and threaded from its messages and no index is made; with
+# it, the index fills in, takes the old filters' place (`<user>.fts` gone), and every answer is the same, Unicode
+# needles folded alike (ß and ẞ, a decomposed accent, fullwidth letters, the Kelvin sign); the setting outlives the
+# daemon; search-reindex makes the index again with the same answers.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * --search off still making an index, or judging a message by one; a bad value taken
+#   * a runtime without --search-builtin still making an index, or judging a message by one; the old --search on
+#     or off taken
 #   * an index that, switched on, does not fill in from the mailbox, or answers a SEARCH, SORT or THREAD otherwise
 #   * a fold the index or the per-message path lacks: GRÜSSE not finding Grüße, strasse not Straße, café not its
 #     decomposed form, abc not ＡＢＣ
 #   * the old per-user filter file kept once the index holds the mailbox
-#   * --search not kept over a daemon restart, or not taken by import
-#   * a reindex that loses a message, answers otherwise, or is taken under --search off
+#   * --search-builtin not kept over a daemon restart, or not taken by import
+#   * a reindex that loses a message, answers otherwise, or is taken without --search-builtin
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -37,7 +38,7 @@ PI=$((SL_PORT_BASE+1962))
 PS=$((SL_PORT_BASE+1963))
 trap daemon_stop EXIT
 
-echo "=== Integration: mail --search off and on, with an IMAP client ==="
+echo "=== Integration: mail without and with --search-builtin, with an IMAP client ==="
 daemon_start "$BIN"
 printf 'spa - http://localhost:5173/cb\n' > "$T/clients"
 "$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
@@ -46,9 +47,9 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
-same "--search takes on or off only" "$("$BIN" create mail bad -p $((P+10)) --mail-domain example.test --idp auth --storage st/bad --search maybe -s 2>&1 | grep -c 'search requires on or off')" "1"
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --shards 2 \
-    --search off -s >/dev/null 2>&1
+same "--search takes on or off no more, a search runtime's name only" "$("$BIN" create mail bad -p $((P+10)) --mail-domain example.test --idp auth --storage st/bad --search off -s 2>&1 | grep -c 'takes no on or off') $("$BIN" create mail bad -p $((P+10)) --mail-domain example.test --idp auth --storage st/bad --search -s 2>&1 | grep -c 'requires the name of a search runtime')" "1 1"
+"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --shards 2 -s \
+    >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "port $IM listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 
 cat > "$T/t.py" <<'PY'
@@ -147,15 +148,15 @@ same "off: no index is made" "$(find "$T" -name 'alice.search*' | wc -l)" "0"
 # The filters a search made are written at the store's next tick.
 for _ in $(seq 1 50); do [ -n "$(find "$T" -name 'alice.fts')" ] && break; sleep 0.2; done
 same "off: the old filters are kept" "$(find "$T" -name 'alice.fts' | wc -l | awk '$1 > 0 {print "yes"}')" "yes"
-same "a reindex is refused under --search off" "$("$BIN" search-reindex m >/dev/null 2>&1; echo $?)" "1"
+same "a reindex is refused without --search-builtin" "$("$BIN" search-reindex m >/dev/null 2>&1; echo $?)" "1"
 daemon_restart
 ready_tcp 127.0.0.1 "$IM" || bad "port $IM listens after a restart" "$(tail -3 "$SOCKETLEY_DLOG")"
 tally < <(python3 "$T/t.py" restart "$IM" "$BIN" "$T/a.json")
-same "--search off is kept over a daemon restart: still no index" "$("$BIN" show m 2>/dev/null | grep -c '"search": *"off"') $(find "$T" -name 'alice.search*' | wc -l)" "1 0"
+same "no index is kept over a daemon restart" "$("$BIN" show m 2>/dev/null | grep -c '"search_builtin"') $(find "$T" -name 'alice.search*' | wc -l)" "0 0"
 
 # A mail runtime's own settings are changed by import, and read when it starts.
-"$BIN" show m | python3 -c 'import json,sys; d=json.load(sys.stdin); d["search"]="on"; print(json.dumps(d))' > "$T/m.json"
-"$BIN" import m < "$T/m.json" >/dev/null 2>&1 || bad "import with search on" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" show m | python3 -c 'import json,sys; d=json.load(sys.stdin); d["search_builtin"]=True; print(json.dumps(d))' > "$T/m.json"
+"$BIN" import m < "$T/m.json" >/dev/null 2>&1 || bad "import with search_builtin" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" stop m >/dev/null 2>&1; "$BIN" start m >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "port $IM listens again" "$(tail -3 "$SOCKETLEY_DLOG")"
 tally < <(python3 "$T/t.py" on "$IM" "$BIN" "$T/a.json")
@@ -165,7 +166,7 @@ same "on: the old filters are gone once the index holds the mailbox" "$(find "$T
 
 daemon_restart
 ready_tcp 127.0.0.1 "$IM" || bad "port $IM listens after a daemon restart" "$(tail -3 "$SOCKETLEY_DLOG")"
-same "--search on is kept over a daemon restart" "$("$BIN" show m 2>/dev/null | grep -c '"search": *"off"')" "0"
+same "--search-builtin is kept over a daemon restart" "$("$BIN" show m 2>/dev/null | grep -c '"search_builtin": *true')" "1"
 tally < <(python3 "$T/t.py" restart "$IM" "$BIN" "$T/a.json")
 
 same "search-reindex names the mailboxes it makes again" "$("$BIN" search-reindex m 2>&1 | grep -c 'to index again')" "1"

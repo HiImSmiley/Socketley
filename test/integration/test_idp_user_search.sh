@@ -13,6 +13,7 @@
 #   * no limit on how often one account searches
 #   * socketley.idp.find_users not answering its callback
 #   * the share dialog's ?q not asking the idp
+#   * an idp started without --search-builtin answering a people search
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -24,13 +25,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 daemon_isolate idp_user_search
 T="$SOCKETLEY_TMPD"
-PI=$((SL_PORT_BASE+1950)); PS=$((SL_PORT_BASE+1951)); PST=$((SL_PORT_BASE+1952))
+PI=$((SL_PORT_BASE+1950)); PS=$((SL_PORT_BASE+1951)); PST=$((SL_PORT_BASE+1952)); PN=$((SL_PORT_BASE+1953))
 trap daemon_stop EXIT
 
 echo "=== Integration: finding people in an idp ==="
 daemon_start "$BIN"
 printf 'wiki wikisecret http://127.0.0.1:9/cb\n' > "$T/clients"
-"$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
+"$BIN" create idp auth --search-builtin -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
 for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PI/jwks)" = 200 ] && break; sleep 0.1; done
 "$BIN" idp-user auth add anna --password annapassword1 --name "Anna Schmidt" --email anna@example.com >/dev/null
 "$BIN" idp-user auth add andrea --password andreapassword1 --name "Andrea Mueller" --email andrea@example.com >/dev/null
@@ -61,6 +62,10 @@ def users(tok, q, **kw):
     st, body, _ = req("GET", "/users?" + urllib.parse.urlencode(dict(q=q, **kw)), headers={"Authorization": "Bearer " + tok} if tok else None)
     try: return st, json.loads(body).get("users")
     except Exception: return st, body[:80]
+if len(sys.argv) > 2:
+    st, body, _ = req("GET", "/users?q=an", headers={"Authorization": "Bearer " + token("anna", "annapassword1")})
+    print(st, json.loads(body).get("error"))
+    sys.exit(0)
 ta, tb = token("anna", "annapassword1"), token("bob", "bobpassword12")
 print("no token", users(None, "an")[0])
 print("a", sorted(u["username"] for u in users(ta, "a")[1]))
@@ -98,6 +103,11 @@ printf '[root]\nadmin = true\nAKIAPEOPLEROOT000000:peoplerootsecretpeoplerootsec
 "$BIN" create storage st -p "$PST" --dir "$T/st" --credentials "$T/creds" --idp auth -s >/dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PST/")" != 000 ] && break; sleep 0.1; done
 same "the share dialog suggests people through the idp" "$(curl -s -u AKIAPEOPLEROOT000000:peoplerootsecretpeoplerootsecretpeople0 -H 'X-Socketley-UI: 1' "http://127.0.0.1:$PST/~ui/users?q=an" | jq_py 'print(sorted(u["id"] for u in d["users"]))')" "['andrea', 'anna', 'bob']"
+# The default is no people search: an idp started without --search-builtin answers none, to a signed-in account too.
+"$BIN" create idp plain -p "$PN" --clients "$T/clients" --issuer "http://127.0.0.1:$PN" -s >/dev/null 2>&1
+for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PN/jwks)" = 200 ] && break; sleep 0.1; done
+"$BIN" idp-user plain add anna --password annapassword1 --name "Anna Schmidt" >/dev/null
+same "an idp without --search-builtin keeps no people search" "$(python3 "$T/q.py" "$PN" plain)" "404 not_found"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 12 ] || exit 1

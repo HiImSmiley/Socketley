@@ -53,8 +53,14 @@ public:
     // Buckets given no ownership controls take ACLs (--acls), as S3 did before it disabled them by default.
     void set_acls(bool on) { m_acls = on; }
     bool get_acls() const { return m_acls; }
-    // Whether each library's names are kept in a search index per shard (--search on|off).
-    void set_search_index(bool on) { m_search_index = on; }
+    // Whether each library's names are kept in a search index per shard of the process (--search-builtin), and the
+    // search runtime given the change stream (--search <runtime>), which rests while the built-in index is on.  Neither
+    // given: no index.
+    void set_search_builtin(bool on) { m_search_index = on; }
+    bool get_search_builtin() const { return m_search_index; }
+    void set_search_runtime(std::string_view rt) { m_search_runtime = std::string(rt); }
+    std::string_view get_search_runtime() const { return m_search_runtime; }
+    // The built-in index is kept.
     bool get_search_index() const { return m_search_index; }
 
     // The credentials requests are signed with, as a pair given here and as
@@ -188,7 +194,8 @@ private:
     std::string m_idp;
     std::string m_smb;
     bool        m_acls{false};
-    bool        m_search_index{true};
+    bool        m_search_index{false};
+    std::string m_search_runtime;
     uint64_t    m_max_bytes{0};
     std::string m_access_key;
     std::string m_secret_key;

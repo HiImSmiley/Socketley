@@ -178,8 +178,10 @@ struct runtime_config
     std::string storage_dir;
     bool storage_anonymous = false;
     bool storage_acls = false;
-    // --search off; on, the default, is not written.
-    bool storage_search_off = false;
+    // --search-builtin (the libraries' name index in the process) and --search <runtime> (the search runtime given
+    // the change stream); neither, the default, is not written.
+    bool storage_search_builtin = false;
+    std::string storage_search_runtime;
     uint64_t storage_max_bytes = 0;
     std::string storage_access_key;
     std::string storage_secret_key;
@@ -250,6 +252,9 @@ struct runtime_config
     std::string idp_cookie_domain;
     std::string idp_resources;
     uint32_t idp_ssh_ca_hours = 0;
+    // --search-builtin (the people directory in the process) and --search <runtime>.
+    bool idp_search_builtin = false;
+    std::string idp_search_runtime;
 
     // Tunnel
     uint8_t tunnel_mode = 0;
@@ -397,8 +402,9 @@ struct runtime_config
     std::string mail_domains;
     std::string mail_hostname;
     bool mail_no_reply = false;
-    // --search off; on, the default, is not written.
-    bool mail_search_off = false;
+    // --search-builtin (each user's index in the process) and --search <runtime>; neither, the default, is not written.
+    bool mail_search_builtin = false;
+    std::string mail_search_runtime;
     std::string mail_storage;
     std::string mail_users;
     std::string mail_relay;

@@ -43,7 +43,7 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail -s >/dev/null 2>&1
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$P" || bad "port $P listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 
 python3 - "$P" <<'PY'
@@ -58,7 +58,7 @@ for _ in $(seq 1 100); do [ "$(curl -s "http://127.0.0.1:$PS/mail?list-type=2&pr
 
 # A second runtime on the same bucket, whose index has never heard of alice's mail; a listing takes up only what is a
 # minute old, since a younger object is its writer's to log.
-"$BIN" create mail m2 -p "$P2" --mail-domain example.test --idp auth --storage st/mail --jmap "$JM" -s >/dev/null 2>&1
+"$BIN" create mail m2 --search-builtin -p "$P2" --mail-domain example.test --idp auth --storage st/mail --jmap "$JM" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$JM" || bad "port $JM listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 sleep 62
 

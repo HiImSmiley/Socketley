@@ -971,6 +971,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.idp_cookie_domain = std::string(ip->get_cookie_domain());
             cfg.idp_resources = std::string(ip->get_resources());
             cfg.idp_ssh_ca_hours = ip->get_ssh_ca_hours();
+            cfg.idp_search_builtin = ip->get_search_builtin();
+            cfg.idp_search_runtime = std::string(ip->get_search_runtime());
             break;
         }
         case runtime_tunnel:
@@ -1173,7 +1175,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mail_domains = std::string(ml->get_mail_domains());
             cfg.mail_hostname = std::string(ml->get_hostname());
             cfg.mail_no_reply = ml->get_no_reply();
-            cfg.mail_search_off = !ml->get_search_index();
+            cfg.mail_search_builtin = ml->get_search_builtin();
+            cfg.mail_search_runtime = std::string(ml->get_search_runtime());
             cfg.idp = std::string(ml->get_idp());
             cfg.idp_audience = std::string(ml->get_idp_audience());
             cfg.mail_storage = std::string(ml->get_storage());
@@ -1195,7 +1198,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.storage_anonymous = stg->get_anonymous();
             cfg.idp = std::string(stg->get_idp());
             cfg.storage_acls = stg->get_acls();
-            cfg.storage_search_off = !stg->get_search_index();
+            cfg.storage_search_builtin = stg->get_search_builtin();
+            cfg.storage_search_runtime = std::string(stg->get_search_runtime());
             cfg.storage_max_bytes = stg->get_max_bytes();
             cfg.storage_access_key = std::string(stg->get_access_key());
             cfg.storage_secret_key = std::string(stg->get_secret_key());
@@ -1514,8 +1518,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("anonymous", true);
             if (cfg.storage_acls)
                 append_bool_field("acls", true);
-            if (cfg.storage_search_off)
-                append_str_field("search", "off");
+            if (cfg.storage_search_builtin)
+                append_bool_field("search_builtin", true);
+            if (!cfg.storage_search_runtime.empty())
+                append_str_field("search_runtime", cfg.storage_search_runtime);
             if (cfg.storage_max_bytes > 0)
                 append_int_field("max_bytes", cfg.storage_max_bytes);
             if (!cfg.storage_access_key.empty())
@@ -1640,6 +1646,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("resources", cfg.idp_resources);
             if (cfg.idp_ssh_ca_hours)
                 append_int_field("ssh_ca", cfg.idp_ssh_ca_hours);
+            if (cfg.idp_search_builtin)
+                append_bool_field("search_builtin", true);
+            if (!cfg.idp_search_runtime.empty())
+                append_str_field("search_runtime", cfg.idp_search_runtime);
             break;
         case runtime_tunnel:
             append_str_field("mode", cfg.tunnel_mode ? "agent" : "edge");
@@ -1930,8 +1940,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("hostname", cfg.mail_hostname);
             if (cfg.mail_no_reply)
                 append_bool_field("no_reply", true);
-            if (cfg.mail_search_off)
-                append_str_field("search", "off");
+            if (cfg.mail_search_builtin)
+                append_bool_field("search_builtin", true);
+            if (!cfg.mail_search_runtime.empty())
+                append_str_field("search_runtime", cfg.mail_search_runtime);
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2147,7 +2159,10 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.storage_anonymous = json_get_bool(d, "anonymous");
             cfg.idp = json_get_string(d, "idp");
             cfg.storage_acls = json_get_bool(d, "acls");
-            cfg.storage_search_off = json_get_string(d, "search") == "off";
+            // A state written before --search-builtin had "search": "off" or nothing (the index then on by default);
+            // either is read as no index now, the default the flag changed to.
+            cfg.storage_search_builtin = json_get_bool(d, "search_builtin");
+            cfg.storage_search_runtime = json_get_string(d, "search_runtime");
             cfg.storage_max_bytes = json_get_size(d, "max_bytes");
             cfg.storage_access_key = json_get_string(d, "access_key");
             cfg.storage_secret_key = json_get_string(d, "secret_key");
@@ -2221,6 +2236,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.idp_cookie_domain = json_get_string(d, "cookie_domain");
             cfg.idp_resources = json_get_string(d, "resources");
             cfg.idp_ssh_ca_hours = json_get_uint32(d, "ssh_ca");
+            cfg.idp_search_builtin = json_get_bool(d, "search_builtin");
+            cfg.idp_search_runtime = json_get_string(d, "search_runtime");
             break;
         case runtime_tunnel:
             cfg.tunnel_mode = json_get_word(d, "mode", {"edge", "agent"}) == "agent" ? 1 : 0;
@@ -2407,7 +2424,9 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mail_domains = json_get_string(d, "mail_domain");
             cfg.mail_hostname = json_get_string(d, "hostname");
             cfg.mail_no_reply = json_get_bool(d, "no_reply");
-            cfg.mail_search_off = json_get_string(d, "search") == "off";
+            // As storage's: an older "search": "off" is no index, as is its absence now.
+            cfg.mail_search_builtin = json_get_bool(d, "search_builtin");
+            cfg.mail_search_runtime = json_get_string(d, "search_runtime");
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.mail_storage = json_get_string(d, "storage");

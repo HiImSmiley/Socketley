@@ -75,7 +75,7 @@ for p in "$PI/jwks" "$PS/"; do
 done
 "$BIN" idp-user auth add bob --password bobpassword12 --email bob@example.test >/dev/null 2>&1
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test --set mail_quota=40K >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" -s >/dev/null 2>&1
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "the IMAP port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 
 cat > "$T/client.py" <<'PY'
@@ -563,7 +563,7 @@ tally < <(run after | grep -E '^(ok|bad) ')
 
 # Two shards, alice on the first and bob, who shares, on the other: alice's LIST reads bob's ACLs from his files, and the
 # first shard never holds his index.
-"$BIN" create mail ms -p "$P3" --mail-domain example.test --idp auth --storage st/mails --imap "$IM3" --shards 2 -s \
+"$BIN" create mail ms --search-builtin -p "$P3" --mail-domain example.test --idp auth --storage st/mails --imap "$IM3" --shards 2 -s \
     >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM3" || bad "the sharded IMAP port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 cat > "$T/shared_list.py" <<'PY'

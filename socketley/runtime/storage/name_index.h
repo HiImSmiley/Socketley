@@ -37,7 +37,7 @@ bool name_holds(std::string_view name, std::string_view folded);
 class name_index
 {
 public:
-    // Off where `wanted` is false (--search off) or SOCKETLEY_STORAGE_SEARCH_INDEX=0.
+    // Off where `wanted` is false (no --search-builtin) or SOCKETLEY_STORAGE_SEARCH_INDEX=0.
     name_index(object_store& store, file_io& io, bool wanted);
     ~name_index();
     name_index(const name_index&) = delete;

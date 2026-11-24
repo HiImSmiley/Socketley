@@ -57,7 +57,7 @@ public:
     // The writing shard's work: the users it holds brought up to their folders, then the others in turn.
     void tick(int64_t now_ms);
 
-    // Whether this runtime keeps the indexes (--search on, and not kept off by the test aid).
+    // Whether this runtime keeps the indexes (--search-builtin, and not kept off by the test aid).
     bool on() const;
     // Every user this shard writes, or `only`, indexed again from their folders: each index taken away once nothing
     // of it is out on the pool, then filled anew; how many users.

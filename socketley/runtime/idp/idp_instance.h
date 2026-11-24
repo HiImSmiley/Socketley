@@ -55,6 +55,12 @@ public:
     // How many hours an SSH user certificate it signs holds (--ssh-ca), 0 when it signs none.
     void set_ssh_ca_hours(uint32_t h) { m_ssh_ca_hours = h; }
     uint32_t get_ssh_ca_hours() const { return m_ssh_ca_hours; }
+    // The people directory (GET /users?q=) kept in the process (--search-builtin), and the search runtime given the
+    // change stream (--search <runtime>), which rests while the built-in one is on.  Neither given: no people search.
+    void set_search_builtin(bool on) { m_search_builtin = on; }
+    bool get_search_builtin() const { return m_search_builtin; }
+    void set_search_runtime(std::string_view rt) { m_search_runtime = std::string(rt); }
+    std::string_view get_search_runtime() const { return m_search_runtime; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -77,6 +83,8 @@ private:
     std::string m_cookie_domain;
     std::string m_resources;
     uint32_t m_ssh_ca_hours{0};
+    bool m_search_builtin{false};
+    std::string m_search_runtime;
 
     std::unique_ptr<socketley::idp::idp_run> m_run;
     // Runs stopped but still owed completions by the ring.

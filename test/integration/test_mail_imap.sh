@@ -55,7 +55,7 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" \
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" \
     --tls --cert "$T/cert.pem" --key "$T/key.pem" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "the IMAP port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 
@@ -336,7 +336,7 @@ head -c 32 /dev/urandom > "$T/sse.key"; chmod 600 "$T/sse.key"
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PSX/")" != 000 ] && break; sleep 0.1; done
 curl -s -X PUT "http://127.0.0.1:$PSX/mail" >/dev/null
 curl -s -X PUT "http://127.0.0.1:$PSX/mail?encryption" -d '<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>' >/dev/null
-"$BIN" create mail mx -p "$PX" --mail-domain example.test --idp auth --storage sx/mail --imap "$IMX" -s >/dev/null 2>&1
+"$BIN" create mail mx --search-builtin -p "$PX" --mail-domain example.test --idp auth --storage sx/mail --imap "$IMX" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IMX" || bad "the runtime on the encrypting bucket listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 r=$(timeout 180 python3 - "$PX" "$IMX" "$T/datax" <<'PY'
 import hashlib, imaplib, os, smtplib, sys, time
@@ -369,7 +369,7 @@ set -- $r
 # ─── every shard serves IMAP ────────────────────────────────────────────────
 # Three shards share alice's mailbox: what one gives a UID or a flag, the others see the same.
 PSH=$((SL_PORT_BASE+1957)); IMSH=$((SL_PORT_BASE+1958))
-"$BIN" create mail msh -p "$PSH" --mail-domain example.test --idp auth --storage st/mail --imap "$IMSH" --shards 3 \
+"$BIN" create mail msh --search-builtin -p "$PSH" --mail-domain example.test --idp auth --storage st/mail --imap "$IMSH" --shards 3 \
     -s >/dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(ss -ltnpH "sport = :$IMSH" | grep -o 'pid=[0-9]*' | sort -u | wc -l)" -ge 3 ] && break; sleep 0.1; done
 check_shards=$(ss -ltnpH "sport = :$IMSH" | grep -o 'pid=[0-9]*' | sort -u | wc -l)
@@ -675,7 +675,7 @@ PY
 # Folds while sessions on every shard of a runtime of four watch the folder: one shard folds the journal at a time, so
 # none finds another's fold moved in before its own.
 PMF=$((SL_PORT_BASE+1959)); IMF=$((SL_PORT_BASE+1960))
-"$BIN" create mail mf -p "$PMF" --mail-domain example.test --idp auth --storage st/mailf --imap "$IMF" --shards 4 \
+"$BIN" create mail mf --search-builtin -p "$PMF" --mail-domain example.test --idp auth --storage st/mailf --imap "$IMF" --shards 4 \
     -s >/dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(ss -ltnpH "sport = :$IMF" | grep -o 'pid=[0-9]*' | sort -u | wc -l)" -ge 4 ] && break; sleep 0.1; done
 r=$(timeout 180 python3 - "$IMF" "$BIN" <<'PY'

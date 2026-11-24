@@ -222,6 +222,10 @@ void apply_idp_config(idp_instance& ip, const runtime_config& cfg, bool by_prese
         ip.set_resources(cfg.idp_resources);
     if (asked("ssh_ca", cfg.idp_ssh_ca_hours != 0))
         ip.set_ssh_ca_hours(cfg.idp_ssh_ca_hours);
+    if (asked("search_builtin", cfg.idp_search_builtin))
+        ip.set_search_builtin(cfg.idp_search_builtin);
+    if (asked("search_runtime", !cfg.idp_search_runtime.empty()))
+        ip.set_search_runtime(cfg.idp_search_runtime);
 }
 
 void apply_tunnel_config(tunnel_instance& tn, const runtime_config& cfg, bool by_presence)
@@ -554,8 +558,10 @@ void apply_mail_config(mail_instance& ml, const runtime_config& cfg, bool by_pre
         ml.set_hostname(cfg.mail_hostname);
     if (asked("no_reply", cfg.mail_no_reply))
         ml.set_no_reply(cfg.mail_no_reply);
-    if (asked("search", cfg.mail_search_off))
-        ml.set_search_index(!cfg.mail_search_off);
+    if (asked("search_builtin", cfg.mail_search_builtin))
+        ml.set_search_builtin(cfg.mail_search_builtin);
+    if (asked("search_runtime", !cfg.mail_search_runtime.empty()))
+        ml.set_search_runtime(cfg.mail_search_runtime);
     if (asked("idp", !cfg.idp.empty()))
         ml.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))
@@ -635,8 +641,10 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_idp(cfg.idp);
     if (asked("acls", cfg.storage_acls))
         stg.set_acls(cfg.storage_acls);
-    if (asked("search", cfg.storage_search_off))
-        stg.set_search_index(!cfg.storage_search_off);
+    if (asked("search_builtin", cfg.storage_search_builtin))
+        stg.set_search_builtin(cfg.storage_search_builtin);
+    if (asked("search_runtime", !cfg.storage_search_runtime.empty()))
+        stg.set_search_runtime(cfg.storage_search_runtime);
     if (asked("max_bytes", cfg.storage_max_bytes > 0))
         stg.set_max_bytes(cfg.storage_max_bytes);
     if (asked("access_key", !cfg.storage_access_key.empty()))

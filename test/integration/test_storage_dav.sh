@@ -86,7 +86,7 @@ EOF
 R="AKIADAVBOSS000000000:davbosssecretdavbosssecretdavbosssecret00"
 A="AKIADAVANN0000000000:davannsecretdavannsecretdavannsecret0000"
 B="AKIADAVBEN0000000000:davbensecretdavbensecretdavbensecret0000"
-"$BIN" create storage dav -p "$P1" --dir "$T/dav" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1
+"$BIN" create storage dav --search-builtin -p "$P1" --dir "$T/dav" --credentials "$T/creds" --shards 2 -s >/dev/null 2>&1
 up() { for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && return 0; sleep 0.1; done; return 1; }
 up || bad "the runtime serves" "no answer on $P1"
 code() { curl -s -m 30 -o /dev/null -w '%{http_code}' "$@"; }

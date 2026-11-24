@@ -38,9 +38,8 @@ for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
-"$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --max-size 100M -s >/dev/null 2>&1
-"$BIN" create mail off -p "$P2" --mail-domain example.test --idp auth --storage st/off --imap "$IM2" --max-size 100M \
-    --search off -s >/dev/null 2>&1
+"$BIN" create mail m --search-builtin -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" --max-size 100M -s >/dev/null 2>&1
+"$BIN" create mail off -p "$P2" --mail-domain example.test --idp auth --storage st/off --imap "$IM2" --max-size 100M -s >/dev/null 2>&1
 for p in "$IM" "$IM2"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"; done
 
 cat > "$T/big.py" <<'PY'

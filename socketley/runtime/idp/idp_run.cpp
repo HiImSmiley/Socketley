@@ -386,7 +386,9 @@ bool idp_run::start(std::string& why)
     else if (!m_accounts.open(idp_accounts_dir(m_owner.get_name()), why))
         return false;
     m_accounts.set_io(&m_io, &m_loop);
-    m_accounts.on_change([this](std::string_view id) { m_people.changed(id); }, [this] { m_people.reload(); });
+    // The people search's changes, only where it is kept: without --search-builtin no index is made, nor its backlog.
+    if (m_owner.get_search_builtin())
+        m_accounts.on_change([this](std::string_view id) { m_people.changed(id); }, [this] { m_people.reload(); });
     // The accounts' standing beside the key, before any session is signed, so a proxy never verifies one without it.
     if (!publish_standing())
     {
@@ -3100,6 +3102,12 @@ void idp_run::users(const std::shared_ptr<conn>& c, const request& rq)
                    "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
         return;
     }
+    // The people directory is kept only with --search-builtin.
+    if (!m_owner.get_search_builtin())
+    {
+        json_error(c, 404, "not_found", "this idp keeps no people search: start it with --search-builtin");
+        return;
+    }
     // Each account searches at most so often, so no one lists the accounts by asking for every start.
     if (!m_people.may_search(who->id, wall::now_ms()))
     {
@@ -3930,7 +3938,9 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         if (args.size() > 2)
             std::from_chars(args[2].data(), args[2].data() + args[2].size(), limit);
         std::string out, why;
-        if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
+        if (!m_owner.get_search_builtin())
+            out = "error: " + std::string(m_owner.get_name()) + " keeps no people search; edit it with --search-builtin";
+        else if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
             out = "error: people search failed: " + why;
         answer_command(ticket, out);
         return;

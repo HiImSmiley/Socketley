@@ -1780,8 +1780,8 @@ Makes a mail runtime's search index of every user (or of one), or a storage
 runtime's name index of every library, again from what it holds, each shard
 its share, and says how many it took. Each index is taken away and filled
 anew in the background; until a user's or a library's is full again, its
-searches are answered as with
-.BR "\-\-search off" .
+searches are answered as without
+.BR "\-\-search\-builtin" .
 .TP
 .BI "search\-reindex " "runtime \fR[\fIuser\fR]"
 The same as
@@ -14956,8 +14956,29 @@ own keys that hold the text, found by the text's trigrams in the keys, a text of
 two bytes by a look at every name, and the answers are merged in key order.
 A library whose index a shard has not brought up to its keys yet is listed whole
 for the search instead, as before the indexes; the answer is the same either way.
-.B \-\-search off
-keeps the indexes off: every search lists the libraries, as before them.
+The indexes are kept only with
+.BR \-\-search\-builtin ;
+without it every search lists the libraries, as before them.
+.B \-\-search
+.I search
+gives the changes to that search runtime instead, whose
+.B \-\-schema
+line
+.RB ( source=storage:// )
+decides how they are indexed; it rests while
+.B \-\-search\-builtin
+is given.
+.B "\-\-search on"
+and
+.B "\-\-search off"
+are refused rather than read as runtime names, so a search runtime cannot be
+called on or off: a setup written for the old switch would otherwise come up
+without an index and say nothing.
+Before 2026-11-24 the indexes were on unless
+.B "\-\-search off"
+was given: a setup that relied on that needs
+.B \-\-search\-builtin
+now.
 .IP
 .B GET /~ui/taken?bucket=\fIname\fB&prefix=\fIfolder/\fR
 says when and where the photos directly in a folder were taken, from their EXIF data.
@@ -18141,6 +18162,16 @@ with the same key. Shard 0 writes the accounts, as a provider with one shard
 does.
 .PP
 .B People search.
+Kept with
+.B \-\-search\-builtin
+(without it the answer is 404);
+.B \-\-search
+.I search
+gives the accounts' changes to that search runtime instead
+.RB ( source=idp:// ),
+resting while
+.B \-\-search\-builtin
+is given.
 .B GET /users?q=\fItext\fB&limit=\fIn\fR
 (up to 50, 10 unless given) with an access token of the provider finds
 accounts as a person types their name: from the first character, with typos
@@ -20017,9 +20048,29 @@ FUZZY BODY is answered by the words of the text parts and their typos, its
 RELEVANCY score among them.
 A message the index does not hold yet, or one over 64 MiB, is searched as
 before.
-.B \-\-search off
-keeps the runtime from making and reading the indexes: every search reads the
-messages it judges, as before them.
+The indexes are kept only with
+.BR \-\-search\-builtin ;
+without it every search reads the messages it judges, as before them.
+.B \-\-search
+.I search
+gives the changes to that search runtime instead, whose
+.B \-\-schema
+line
+.RB ( source=mail:// )
+decides how they are indexed; it rests while
+.B \-\-search\-builtin
+is given.
+.B "\-\-search on"
+and
+.B "\-\-search off"
+are refused rather than read as runtime names, so a search runtime cannot be
+called on or off: a setup written for the old switch would otherwise come up
+without an index and say nothing.
+Before 2026-11-24 the indexes were on unless
+.B "\-\-search off"
+was given: a setup that relied on that needs
+.B \-\-search\-builtin
+now.
 .PP
 A user's
 .B mail_quota

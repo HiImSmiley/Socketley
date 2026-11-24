@@ -24,7 +24,7 @@ trap daemon_stop EXIT
 
 echo "=== Integration: storage search with match ranges and versions ==="
 daemon_start "$BIN"
-"$BIN" create storage st -p "$PS" --dir "$T/data" --anonymous -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create storage st --search-builtin -p "$PS" --dir "$T/data" --anonymous -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PS/")" != 000 ] && break; sleep 0.1; done
 B="http://127.0.0.1:$PS"
 curl -s -X PUT "$B/docs" -o /dev/null
