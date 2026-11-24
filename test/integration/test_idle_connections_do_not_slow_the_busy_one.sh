@@ -29,7 +29,10 @@
 # wakeup waits for the next tick, every turn finds the 2 ms sample due and pays
 # the walk the fix spaces out -- measured at 14x, with the fix in.
 # The two counts are interleaved, low, high, high, low, so a machine that
-# changes under the test changes both alike.
+# changes under the test changes both alike.  Each is 30000 requests: at 3000
+# the quarter the ratio is read from held a few hundreds, and the jetson
+# measured 1.8x-2.8x of what 30000 put at 1.3x in every run (the extra CPU in
+# its kernel, not in a walk of the runtime's).
 #
 # ─── WHY TEN THOUSAND ───────────────────────────────────────────────────────
 # The walk is a few nanoseconds a connection while the connections fit in the
@@ -131,8 +134,9 @@ def ping(n):
         lat.append(time.perf_counter_ns() - t0)
     return lat
 
-def phase(chunks=30, n=100):
-    # Each hundred requests as its CPU per request and its mean round trip.
+def phase(chunks=300, n=100):
+    # Each hundred requests as its CPU per request and its mean round trip; three hundred of them, since the first
+    # quarter of thirty was a handful of hundreds, and on the jetson (arm64) one slow handful made 2.8x of 1.3x.
     out, lat = [], []
     for _ in range(chunks):
         c0, t0 = cpu_ns(), time.perf_counter_ns()
