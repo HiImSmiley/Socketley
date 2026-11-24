@@ -204,7 +204,8 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
         return id;
     // A client's question a secure zone's validated denial already answers, answered from it (RFC 8198).
     if (!internal && !via && m_o.validate)
-        if (denial_cache::answer a; m_denial.synthesize(ref.qname, qtype, static_cast<uint32_t>(now_ms / 1000), a))
+        if (denial_cache::answer a; m_denial.synthesize(ref.qname, qtype, static_cast<uint32_t>(now_ms / 1000), a) &&
+                                    denial_reaches(ref.qname, a))
         {
             ++m_c.synthesized;
             finish(ref, a.rcode, rrs_of(a.an), rrs_of(a.ns), ede::none, {}, true, now_ms, security::secure);
@@ -231,12 +232,41 @@ auto resolver::rrs_of(std::vector<denial_cache::record>& in) -> std::vector<rr>
     return out;
 }
 
+std::string_view resolver::forward_zone(std::string_view qname) const
+{
+    std::string_view best;
+    for (const forward_rule& f : m_o.forwards)
+        if (f.zone.size() > 1 && f.zone.size() > best.size() && is_subdomain(qname, f.zone))
+            best = f.zone;
+    return best;
+}
+
+bool resolver::denial_reaches(std::string_view qname, const denial_cache::answer& a) const
+{
+    // A denial of a zone above the one the name is sent to says nothing of it.
+    const std::string_view fz = forward_zone(qname);
+    if (fz.empty())
+        return true;
+    // The proof's records (its SOA, NSEC or NSEC3) all lie in that zone or below it; a root NSEC does not.
+    bool any = false;
+    for (const auto& r : a.ns)
+        if (r.type == type::SOA || r.type == type::NSEC || r.type == type::NSEC3)
+        {
+            if (!is_subdomain(r.owner, fz))
+                return false;
+            any = true;
+        }
+    return any;
+}
+
 bool resolver::cache_synthesized(std::string_view qname, uint16_t qtype, int64_t now_ms)
 {
     if (!m_o.validate || !m_cache)
         return false;
     denial_cache::answer a;
     if (!m_denial.synthesize(qname, qtype, static_cast<uint32_t>(now_ms / 1000), a))
+        return false;
+    if (!denial_reaches(qname, a))
         return false;
     // A job of no id, key or waiter: finish() keeps the answer as it keeps any, and has nobody to tell.
     job j;
@@ -291,6 +321,7 @@ bool resolver::from_cache(job& j, int64_t now_ms)
 void resolver::start(job& j, int64_t now_ms)
 {
     j.servers.clear();
+    j.ns_tried = 0;
     j.recursive = false;
     j.minimise_labels = 1;
     // A DS is the parent's to give, so its question follows the parent's rule, not the zone's own.
@@ -385,6 +416,7 @@ bool resolver::closest_delegation(job& j, uint32_t now_s)
         }
         j.zone = std::string(z);
         j.servers = std::move(servers);
+        j.ns_tried = 0;
         return true;
     }
     return false;
@@ -479,7 +511,8 @@ void resolver::next(job& j, int64_t now_ms)
     }
     // No address left to try: the names a referral gave without glue, a few at a time.
     const uint64_t id = j.id;
-    for (size_t s = 0; s < j.servers.size() && j.pending_ns < m_o.max_ns_lookups; ++s)
+    for (size_t s = 0; s < j.servers.size() && j.pending_ns < m_o.max_ns_lookups && j.ns_tried < m_o.max_ns_lookups;
+         ++s)
         if (!j.servers[s].looked && !j.servers[s].looking)
         {
             lookup_ns(j, s, now_ms);
@@ -504,6 +537,7 @@ void resolver::lookup_ns(job& j, size_t s, int64_t now_ms)
         return;
     }
     ++j.b->ns_lookups;
+    ++j.ns_tried;
     ++j.pending_ns;
     const std::string name = n.name;
     const uint64_t id = j.id;
@@ -1061,6 +1095,7 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         ++m_c.referrals;
         j.zone = std::string(cut);
         j.servers = std::move(servers);
+        j.ns_tried = 0;
         j.minimise_labels = 1;
         next(j, now_ms);
     };

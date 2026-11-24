@@ -751,3 +751,30 @@ TEST_CASE("resolver: a zone's room earned by answers is halved by a question tha
     r.tick(1000 + 900);
     CHECK(r.room_of(zone) == 32);
 }
+
+TEST_CASE("resolver: an NXNS referral -- a hundred server names without glue under a victim's zone -- is chased three names at most")
+{
+    // attack.lab. delegates sub.attack.lab. to a hundred names in victim.lab2., none with an address: each the
+    // resolver looked up would be a question to victim.lab2.'s server (NXNS, 2020). It looks up max_ns_lookups of
+    // them, and the question ends SERVFAIL, not in a hundred lookups.
+    lab l;
+    std::string z = "$ORIGIN attack.lab.\n$TTL 300\n@ IN SOA ns hostmaster ( 1 1800 900 604800 60 )\n  IN NS ns\n"
+                    "ns IN A 10.0.0.7\n";
+    for (int i = 0; i < 100; ++i)
+        z += "sub IN NS n" + std::to_string(i) + ".victim.lab2.\n";
+    l.n.serve("10.0.0.7", parse(z.c_str()));
+    // lab. delegates attack.lab. to 10.0.0.7.
+    std::string lz = lab_zone;
+    lz += "attack IN NS ns.attack\nns.attack IN A 10.0.0.7\n";
+    l.n.serve("10.0.0.2", parse(lz.c_str()));
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.sub.attack.lab.", type::A);
+    CHECK(a.rcode == rcode::SERVFAIL);
+    std::set<std::string> chased;
+    for (const auto& [server, name] : l.n.asked)
+        if (name.find(".victim.lab2.") != std::string::npos && name[0] == 'n')
+            chased.insert(name);
+    CHECK(chased.size() <= static_cast<size_t>(l.o.max_ns_lookups));
+    CHECK(chased.size() >= 1);
+    CHECK(r.busy() == 0);
+}

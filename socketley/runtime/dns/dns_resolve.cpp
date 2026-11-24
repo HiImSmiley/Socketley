@@ -1298,8 +1298,20 @@ void resolve_role::tick()
             // The machine's zones changed: a runtime added, removed, or moved to another port.
             m_zones_stamp = st;
             resolver_options o = m_resolver->options();
+            const std::vector<forward_rule> was = o.forwards;
             o.forwards = with_machine_zones(m_forwards_given);
+            // A zone newly sent to a runtime of this machine that no parent delegates: what the cache holds of it came
+            // from the root (its NXDOMAIN for home.lan., kept for an hour), so it goes. A delegated zone's cached answers
+            // are its own servers' and stay.
+            for (const forward_rule& f : o.forwards)
+                if (f.zone.size() > 1 && undelegated_zone(f.zone) &&
+                    std::none_of(was.begin(), was.end(), [&](const forward_rule& w) { return w.zone == f.zone; }))
+                    m_cache.flush_below(f.zone);
             m_resolver->set_options(std::move(o));
+            // And their negative trust anchors: a zone of the machine no parent delegates (home.lan) is answered
+            // unvalidated from the moment it is listed, not only when this runtime started after it (it was SERVFAIL,
+            // EDE 10, for every zone made after the resolver).
+            apply_trust();
             ++m_c.machine_zones_read;
         }
     follow_edit();
@@ -2544,11 +2556,15 @@ bool resolve_role::nxdomain_above(const query_view& q)
         return false;
     uint8_t scratch[512];
     cache::hit_info info;
+    // Not above the zone the name is sent to: a parent's NXDOMAIN does not reach a zone this machine serves.
+    const std::string_view fz = m_resolver ? m_resolver->forward_zone(name) : std::string_view();
     // Each ancestor below the root, asked for the types a client asks most and this one's.
     size_t at = 1 + static_cast<uint8_t>(name[0]);
     for (int depth = 0; at < name.size() && name[at] && depth < 8; ++depth)
     {
         const std::string_view up = name.substr(at);
+        if (up.size() < fz.size())
+            break;
         for (const uint16_t t : {q.qtype, type::A, type::AAAA})
         {
             info = cache::hit_info{};

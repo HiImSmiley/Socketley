@@ -190,6 +190,12 @@ public:
     // answer from there with the rest of its batch; false when they do not prove it, or nothing validates or caches.
     // No question is put under way.
     bool cache_synthesized(std::string_view qname, uint16_t qtype, int64_t now_ms);
+    // The longest zone other than the root that a --forward rule or the machine's zones send `qname` to, empty for
+    // none: what a zone above it denies does not hold below it, so neither RFC 8198 nor RFC 8020 answers from such a
+    // denial (a root that says "lan." does not exist, and home.lan. a runtime of this machine serves).
+    std::string_view forward_zone(std::string_view qname) const;
+    // Whether a synthesized denial `a` of `qname` comes from the zone `qname` is resolved in or one below it.
+    bool denial_reaches(std::string_view qname, const denial_cache::answer& a) const;
 
     // How many questions `zone` (lower case wire form) may have out now: max_per_zone and what its answers earned.
     int room_of(std::string_view zone) const;

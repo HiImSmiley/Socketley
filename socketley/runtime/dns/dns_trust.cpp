@@ -83,6 +83,11 @@ bool undelegated(std::string_view wire)
 
 }   // namespace
 
+bool undelegated_zone(std::string_view wire)
+{
+    return undelegated(wire);
+}
+
 int64_t resolve_role::holddown_s()
 {
     return settings::number<int64_t>("SOCKETLEY_DNS_HOLDDOWN_S").value_or(30 * 86400);

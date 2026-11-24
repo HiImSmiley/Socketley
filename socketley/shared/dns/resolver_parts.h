@@ -72,6 +72,9 @@ struct resolver::job
     bool no_minimise{false};
     std::vector<rr> chain;
     int pending_ns{0};
+    // The server names without glue this zone's servers have been looked up by, at most max_ns_lookups (NXNS: a
+    // referral to a hundred such names in a victim's zone is not a hundred lookups there).
+    int ns_tried{0};
 
     uint64_t ticket{0};
     int64_t ticket_deadline{0};

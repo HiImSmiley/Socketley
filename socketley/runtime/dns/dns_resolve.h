@@ -78,6 +78,10 @@ struct block_answer
 };
 bool parse_block_answer(std::string_view text, block_answer& out);
 
+// Whether a zone of the machine is one no parent delegates (a special-use name, or a TLD homes and offices use
+// without owning: lan, home, corp, ...), answered by its runtime and never validated from the root (dns_trust.cpp).
+bool undelegated_zone(std::string_view wire);
+
 class resolve_role final : public resolver_transport
 {
 public:

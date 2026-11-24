@@ -527,6 +527,28 @@ TEST_CASE("cache: the ring overwrites the oldest, keeps what is hit, and a flush
     CHECK(c.lookup(cache::key{names[19998], type::A}, out.b, out.qend, sizeof out.b, 3, info) > 0);
 }
 
+TEST_CASE("cache: a zone's flush forgets the zone and every name below it, and nothing beside it")
+{
+    region r(1 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    std::string q = query("x.example", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    one_answer a(3600);
+    const std::string zone = wire_of("home.lan."), apex = wire_of("home.lan."), below = wire_of("nas.home.lan."),
+                      deep = wire_of("a.b.home.lan."), beside = wire_of("myhome.lan."), up = wire_of("lan.");
+    for (const auto* n : {&apex, &below, &deep, &beside, &up})
+        REQUIRE(c.insert(cache::key{*n, type::A}, a.in, 1));
+    c.flush_below(zone);
+    CHECK(c.lookup(cache::key{apex, type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    CHECK(c.lookup(cache::key{below, type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    CHECK(c.lookup(cache::key{deep, type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    // A name that only ends in the same letters, and the parent, stay.
+    CHECK(c.lookup(cache::key{beside, type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0);
+    CHECK(c.lookup(cache::key{up, type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0);
+}
+
 TEST_CASE("cache: what one process writes another reads, and a shard killed mid-write holds nothing")
 {
     region r(4 << 20);

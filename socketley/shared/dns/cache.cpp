@@ -745,6 +745,16 @@ void cache::flush_all()
 
 void cache::flush_name(std::string_view qname)
 {
+    flush_where(qname, false);
+}
+
+void cache::flush_below(std::string_view zone)
+{
+    flush_where(zone, true);
+}
+
+void cache::flush_where(std::string_view qname, bool below)
+{
     if (!m_h || m_readonly)
         return;
     std::vector<uint8_t> scratch(max_entry);
@@ -761,8 +771,10 @@ void cache::flush_name(std::string_view qname)
                 break;
             newer = pos;
             index = e->next.load(std::memory_order_relaxed);
-            if (e->keylen == qname.size() && sizeof(entry_head) + e->keylen <= len &&
-                std::memcmp(scratch.data() + sizeof(entry_head), qname.data(), qname.size()) == 0)
+            if (sizeof(entry_head) + e->keylen > len)
+                continue;
+            const std::string_view name(reinterpret_cast<const char*>(scratch.data()) + sizeof(entry_head), e->keylen);
+            if (below ? is_subdomain(name, qname) : name == qname)
                 mark(pos, dead_bit);
         }
     }

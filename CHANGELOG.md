@@ -25,6 +25,14 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A referral that names many servers without glue (NXNS) costs at most three lookups of them for each
+  delegation; a resolver asked about one went on to look up twelve of a hundred.
+
+- A zone of this machine that no parent delegates (`home.lan`, a special-use name) is answered from
+  its runtime even when it was made after the resolver. Before, its negative trust anchor and its
+  forwarding waited for a restart: the zone was SERVFAIL with Extended DNS Error 10, or NXDOMAIN
+  from the root's denial, kept for an hour.
+
 - A validating resolver answers a signed CNAME chain that a zone's server gives whole in one
   answer. Such an answer was taken for a negative one with no proof, and came back SERVFAIL
   with Extended DNS Error 12.

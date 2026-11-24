@@ -134,6 +134,8 @@ public:
     // Every entry forgotten, or every entry for one name (each of its types).
     void flush_all();
     void flush_name(std::string_view qname);
+    // Every entry of `zone` and the names below it (lower case wire form).
+    void flush_below(std::string_view zone);
 
     const counters* counted() const;
     uint64_t entries_bytes() const;
@@ -146,6 +148,7 @@ public:
     static constexpr uint32_t small_entry = 2048;
 
 private:
+    void flush_where(std::string_view qname, bool below);
     struct header;
     struct bucket;
 

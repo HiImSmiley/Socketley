@@ -12,6 +12,9 @@
 #   sentinel  root-key-sentinel-is-ta-<the anchor's tag> answered, is-ta of another tag SERVFAIL, not-ta of the anchor's
 #             SERVFAIL, not-ta of another answered
 #   cut       below a name that does not exist, NXDOMAIN at once: nxdomain_cut counted, nothing asked upstream
+#   own       a zone of the machine no parent delegates (home.lan), made after the resolver started: answered from its
+#             runtime without AD, never SERVFAIL; `anchors` names it as the machine's own (it was SERVFAIL, EDE 10,
+#             until the resolver restarted)
 #
 # Everything is asked of the lab of lib_lab_dns.sh, signed: nothing goes to the internet.
 set -uo pipefail
@@ -34,7 +37,7 @@ command -v dig >/dev/null 2>&1 || { echo "  SKIP: dig is required"; echo "  Resu
 
 daemon_isolate resolver_nta
 T="$SOCKETLEY_TMPD"
-RS="rs island bad labex2 labother2"
+RS="rs island bad labex2 labother2 homelan"
 cleanup() {
     for r in $RS $(lab_runtimes); do "$BIN" stop "$r" >/dev/null 2>&1; done
     for r in $RS $(lab_runtimes); do "$BIN" remove "$r" >/dev/null 2>&1; done
@@ -54,6 +57,8 @@ lab_up "$T" signed || { echo "  FATAL: the signed lab did not come up"; exit 2; 
 tag=$(awk '{print $4; exit}' "$T/anchor")
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
+# The machine's zones (the lab's runtimes) as the resolver's first tick reads them, before anything is cached of them.
+for _ in $(seq 1 25); do [ "$(st rs machine_zones_read)" -ge 1 ] 2>/dev/null && break; sleep 0.2; done
 expect "the signed lab validates" "$(ad 53 www.example.lab A)" "1"
 
 # ── sentinel ────────────────────────────────────────────────────────────────
@@ -121,6 +126,18 @@ out=$("$BIN" create dns bad -p 5311 --bind 127.0.0.1 --recursion local --trust-a
 sleep 1
 has "a line that does not read refuses the start" "$out $(grep -i 'trust-anchor' "$SOCKETLEY_DLOG" | tail -2)" "--trust-anchor"
 expect "and nothing listens" "$(ss -lun | grep -c '127.0.0.1:5311 ')" "0"
+
+# ── own: the machine's zone under a TLD nobody delegates, made after the resolver ──
+printf '$ORIGIN home.lan.\n$TTL 60\n@ IN SOA ns h 1 60 60 60 60\n  IN NS ns\nns IN A 127.0.0.44\nnas IN A 192.168.1.20\n' \
+    > "$T/home.lan.zone"
+ip addr add 127.0.0.44/32 dev lo 2>/dev/null
+"$BIN" create dns homelan -p 53 --bind 127.0.0.44 --zone "$T/home.lan.zone" --proxy none --rrl 0 -s >/dev/null 2>&1
+lab_wait 127.0.0.44 53 || bad "the home.lan runtime binds" "-"
+got=""
+for _ in $(seq 1 30); do got=$(rc 53 nas.home.lan A); [ "$got" = NOERROR ] && break; sleep 0.2; done
+expect "a zone of the machine no parent delegates, made after the resolver: answered" "$got" "NOERROR"
+expect "without AD" "$(ad 53 nas.home.lan A)" "0"
+has "anchors names it as the machine's own undelegated zone" "$("$BIN" rs anchors 2>/dev/null)" "home.lan.	negative, the machine's own undelegated zone"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]
