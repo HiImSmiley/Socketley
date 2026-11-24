@@ -1367,10 +1367,7 @@ std::string connection::framed_joined(work& wk)
                         sign(primary->m_dialect, primary->m_signing, ps->second.keys.signing, m);
                 }
                 else if (const auto fk = m_farewell_keys.find(h.session_id); fk != m_farewell_keys.end())
-                {
                     sign(m_dialect, m_signing, fk->second, m);
-                    m_farewell_keys.erase(fk);
-                }
             }
             // 3.1.1's sessions hash every SESSION_SETUP answer short of the last into their keys -- as it is sent,
             // signed when it is, as the client hashes what it took (a binding's legs are signed).
@@ -1803,7 +1800,8 @@ void connection::farewell(uint64_t sid, const std::string& key)
 {
     if (key.empty())
         return;
-    // One for each answer that ends a session, taken by it; a few at most, as sign-ins end one at a time.
+    // The key of a session that ended, which every answer naming it after is signed with; a few at most (the last 16),
+    // as sessions end one at a time.
     if (m_farewell_keys.size() >= 16)
         m_farewell_keys.clear();
     m_farewell_keys[sid] = key;
@@ -1848,6 +1846,10 @@ void connection::end_session(uint64_t sid)
     {
         if (s->second.valid)
             m_store.signed_out(s->second.who);
+        // What its client sends it after is USER_SESSION_DELETED, signed with its key: a client of a signed session
+        // takes nothing else (smbtorture smb2.session.reconnect1/2, reauth6).
+        if (s->second.valid && !s->second.guest)
+            farewell(sid, s->second.keys.signing);
         m_sessions.erase(s);
     }
     if (m_cfg.sessions)
@@ -1966,6 +1968,8 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::success, build_empty());
         if (se.valid)
             m_store.signed_out(se.who);
+        if (se.valid && !se.guest)
+            farewell(sid, se.keys.signing);
         m_sessions.erase(sid);
         return;
     }

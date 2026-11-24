@@ -2717,3 +2717,20 @@ TEST_CASE("of more sign-ins begun on one connection than it holds, the first beg
         CHECK(h.status == status::user_session_deleted);
     }
 }
+
+TEST_CASE("what a client sends a session that ended is USER_SESSION_DELETED, signed with its key, every time")
+{
+    // smbtorture smb2.session.reconnect1/2, reauth6: a client of a signed session takes no unsigned answer -- the
+    // ending session's key signs what it is told after, not only the first answer.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    header h;
+    c.send(cmd::logoff, std::string("\x04\0\0\0", 4), h);
+    REQUIRE(h.status == status::success);
+    for (int i = 0; i < 2; ++i)
+    {
+        CHECK(c.connect("files") == status::user_session_deleted);
+        CHECK(signature_holds(c.dialect, c.signing, c.keys.signing, c.last_answer));
+    }
+}

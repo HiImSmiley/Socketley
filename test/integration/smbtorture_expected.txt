@@ -3,7 +3,6 @@
 smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.invalid2	the drive asks a 3.1.1 client to seal: a sealed frame speaks for its own session alone, so a message in it naming another is ACCESS_DENIED before the session is looked up
-smb2.connect.connect	the drive requires signing: Samba's client then wants USER_SESSION_DELETED signed, which no server can sign for a session it deleted
 smb2.create.gentest	open (share-lead, 2026-11-24): (create.c:223) Incorrect value for ok_mask 0x00ffcffe - should be 0x00efcf7e
 smb2.create.blob	open (share-lead, 2026-11-24): (create.c:458) Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
 smb2.create.open	open (share-lead, 2026-11-24): (create.c:797) wrong value for field alloc_size  0x100000 - 0x0
@@ -90,13 +89,10 @@ smb2.rename.share_delete_and_delete_access	open (share-lead, 2026-11-24): (renam
 smb2.rename.no_share_delete_but_delete_access	open (share-lead, 2026-11-24): (rename.c:540) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
 smb2.rename.no_share_delete_no_delete_access	open (share-lead, 2026-11-24): (rename.c:804) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
 smb2.rw.invalid	open (share-lead, 2026-11-24): read_write.c:226: status was NT_STATUS_END_OF_FILE, expected NT_STATUS_OK: Incorrect status
-smb2.session.reconnect1	the drive requires signing: the old session is ended (PreviousSessionId), but Samba's client wants USER_SESSION_DELETED signed
-smb2.session.reconnect2	the drive requires signing: the old session is ended (PreviousSessionId), but Samba's client wants USER_SESSION_DELETED signed
 smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth4	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth5	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
-smb2.session.reauth6	the drive requires signing: the failed re-authentication ends the session, but Samba's client wants USER_SESSION_DELETED signed
 smb2.session.bind1	open (share-lead, 2026-11-24): session.c:1990: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
 smb2.session.bind2	open (share-lead, 2026-11-24): session.c:2189: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
 smb2.session.bind_invalid_auth	open (share-lead, 2026-11-24): session.c:2478: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_USER_SESSION_DELETED: smb2_util_unlink worked on invalid channel

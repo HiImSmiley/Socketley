@@ -434,6 +434,11 @@ Three more come with the fleet:
   it), while HMAC-SHA256 and AES-CMAC bind each other. A channel's cipher has to
   match the session's. A channel may come from another ClientGuid on the same
   shard, and one whose session is on another shard is REQUEST_NOT_ACCEPTED.
+- SMB: a request naming a session that has ended (logged off, re-authenticated
+  wrongly, or replaced by a reconnect's PreviousSessionId) is answered
+  USER_SESSION_DELETED signed with that session's key, every time. A client of
+  a signed session, as on a drive that requires signing, reads it and signs in
+  again instead of taking it for a forged answer.
 - SMB sign-in bounds: of more sign-ins begun on one connection than it holds,
   the first begun is given up. Before, the one with the smallest id was, which
   is a random one.
