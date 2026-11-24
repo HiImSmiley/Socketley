@@ -855,7 +855,6 @@ These are the names used in the document. They are not always the names of the f
 | fsync | string | "always", "interval" or "never", as **--fsync** **(requires restart)** |
 | sync | string | "never", "active" or "per-user", as **--sync**; absent is never **(requires restart)** |
 | fsync_interval | number | Seconds between the filesystem syncs of **--fsync interval**, as **--fsync-interval** **(requires restart)** |
-| group_delay | number | Seconds a new consumer group waits for more members, as **--group-delay** **(requires restart)** |
 
 **Stream fields:** (**port** and every field below of a running stream take effect at its next start: **socketley edit** *name* ... **--restart**)
 
