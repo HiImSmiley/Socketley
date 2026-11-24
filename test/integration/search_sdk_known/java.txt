@@ -1,0 +1,16 @@
+# meilisearch-java v0.22.1: the tests the runtime fails, each with its reason; OPEN marks a gap still to close.
+com.meilisearch.integration.BatchTest::testGetAllBatches()   # fails against Meilisearch 1.56.2 too, with the same message: "Batch results should not be empty" / "No batches found"
+com.meilisearch.integration.BatchTest::testGetBatch()   # fails against Meilisearch 1.56.2 too, with the same message: "Batch results should not be empty" / "No batches found"
+com.meilisearch.integration.ClientTest::testTransientFieldExclusion()   # client side: the test expects Java's InaccessibleObjectException where its Gson throws JsonIOException; no request is involved
+com.meilisearch.integration.DynamicSearchRulesTest::testCreateAndUpdateDynamicSearchRuleWithFilterCondition()   # fails against Meilisearch 1.56.2 too, with the same message: the SDK sends the rule's `uid` in the PATCH body, which 1.56 refuses (Unknown field `uid`)
+com.meilisearch.integration.DynamicSearchRulesTest::testDeleteDynamicSearchRule()   # fails against Meilisearch 1.56.2 too, with the same message: the SDK sends the rule's `uid` in the PATCH body, which 1.56 refuses (Unknown field `uid`)
+com.meilisearch.integration.DynamicSearchRulesTest::testGetDynamicSearchRule()   # fails against Meilisearch 1.56.2 too, with the same message: the SDK sends the rule's `uid` in the PATCH body, which 1.56 refuses (Unknown field `uid`)
+com.meilisearch.integration.DynamicSearchRulesTest::testListDynamicSearchRules()   # fails against Meilisearch 1.56.2 too, with the same message: the SDK sends the rule's `uid` in the PATCH body, which 1.56 refuses (Unknown field `uid`)
+com.meilisearch.integration.DynamicSearchRulesTest::testUpdateDynamicSearchRule()   # fails against Meilisearch 1.56.2 too, with the same message: the SDK sends the rule's `uid` in the PATCH body, which 1.56 refuses (Unknown field `uid`)
+com.meilisearch.integration.SearchTest::testRawSearchSort()   # fails against Meilisearch 1.56.2 too, with the same message: "Expected: is \"38700\"" (another first hit)
+com.meilisearch.integration.SearchTest::testRawSearchSortWithIntParameter()   # fails against Meilisearch 1.56.2 too, with the same message: "Expected: is \"38700\"" (another first hit)
+com.meilisearch.integration.SearchTest::testSearchWithPerformanceDetails()   # fails against Meilisearch 1.56.2 too, with the same message: "a collection with size <11> but: collection size was <20>"
+com.meilisearch.integration.SearchTest::testSearchWithShowRankingScoreDetails()   # fails against Meilisearch 1.56.2 too, with the same message: "Expected: is not null but: was null"
+com.meilisearch.integration.SettingsTest::Test get settings from an index by uid   # fails against Meilisearch 1.56.2 too, with the same message: "an array with size <6> but: array size was <7>" (the ranking rules; 1.56 has seven by default)
+com.meilisearch.integration.SettingsTest::Test update multiple settings in a row   # fails against Meilisearch 1.56.2 too, with the same message: "an array with size <6> but: array size was <7>" (the ranking rules; 1.56 has seven by default)
+com.meilisearch.integration.WebhooksTest::testUpdateWebhook()   # fails against Meilisearch 1.56.2 too, with the same message: "a map with size <1> but: map size was <2>" (the headers after an update)
