@@ -30,6 +30,10 @@ namespace
 {
 // A piece read back from the bucket: at least this, or the batch it begins with when that is larger.
 constexpr uint64_t piece_bytes = 4u << 20;
+// Pieces fetched past the one a consumer reads, so the next is on the disk when it gets there; and the bucket's
+// connections, so the partitions read at once do not wait on each other.
+constexpr unsigned pieces_ahead = 2;
+constexpr unsigned tier_lanes = 4;
 constexpr int64_t manifest_reload_ms = 60000;
 // How soon a read replica sees what its origin uploaded.
 constexpr int64_t replica_reload_ms = 10000;
@@ -130,7 +134,7 @@ bool tier::ready()
             return false;
     }
     m_client = std::make_unique<socketley::storage::s3_client>(m_loop, m_io, m_resolver, t, m_cred, "socketley-stream-tier",
-                                                               "stream " + m_owner + " tier");
+                                                               "stream " + m_owner + " tier", tier_lanes);
     return true;
 }
 
@@ -526,18 +530,26 @@ uint64_t tier::backlog() const
 
 void tier::fetch_index(part_state& s, const remote_segment& seg, std::function<void()> wake)
 {
-    if (!s.index_loading.insert(seg.base).second)
+    auto [waiting, first] = s.index_loading.try_emplace(seg.base);
+    if (wake)
+        waiting->second.push_back(std::move(wake));
+    if (!first)
         return;
     const std::string key = key_of(s.topic, s.index);
     const int64_t base = seg.base;
     m_client->get(m_target.bucket, prefix_of(s) + seg.name + ".index", 0, -1, 32u << 20,
-                  [this, alive = m_alive, key, base, wake](socketley::storage::s3_client::result r) {
+                  [this, alive = m_alive, key, base](socketley::storage::s3_client::result r) {
                       if (!*alive)
                           return;
                       auto it = m_parts.find(key);
                       if (it == m_parts.end())
                           return;
-                      it->second.index_loading.erase(base);
+                      std::vector<std::function<void()>> wakes;
+                      if (auto w = it->second.index_loading.find(base); w != it->second.index_loading.end())
+                      {
+                          wakes = std::move(w->second);
+                          it->second.index_loading.erase(w);
+                      }
                       std::vector<std::pair<int32_t, int32_t>> ix;
                       // An index that is not there is an empty one: the segment read from its start.
                       if (r.ok)
@@ -549,24 +561,46 @@ void tier::fetch_index(part_state& s, const remote_segment& seg, std::function<v
                       if (it->second.indexes.size() >= 64)
                           it->second.indexes.erase(it->second.indexes.begin());
                       it->second.indexes[base] = std::move(ix);
-                      if (wake)
-                          wake();
+                      for (auto& w : wakes)
+                          w();
                   });
 }
 
-void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, uint64_t size, std::function<void()> wake)
+void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, uint64_t size, std::function<void()> wake,
+                       unsigned ahead)
 {
-    const std::string ckey = key_of(s.topic, s.index) + "/" + std::to_string(seg.base) + "/" + std::to_string(pos);
-    if (!m_fetching.insert(ckey).second)
-        return;
+    const std::string prefix = key_of(s.topic, s.index) + "/" + std::to_string(seg.base) + "/";
+    // One on its way already that holds the position: woken with it.
+    for (auto it = m_fetching.lower_bound(prefix); it != m_fetching.end() && it->first.starts_with(prefix); ++it)
+        if (it->second.start <= pos && pos < it->second.start + std::max<uint64_t>(it->second.size, 1))
+        {
+            if (wake)
+                it->second.wakes.push_back(std::move(wake));
+            return;
+        }
+    const std::string ckey = prefix + std::to_string(pos);
+    in_flight& f = m_fetching[ckey];
+    f.start = pos;
+    f.size = size;
+    if (wake)
+        f.wakes.push_back(std::move(wake));
     m_client->get(m_target.bucket, prefix_of(s) + seg.name + ".log", static_cast<int64_t>(pos), static_cast<int64_t>(size),
                   size + 1024,
-                  [this, alive = m_alive, ckey, pos, wake, pkey = key_of(s.topic, s.index), seg](socketley::storage::s3_client::result r) {
+                  [this, alive = m_alive, ckey, pos, ahead, pkey = key_of(s.topic, s.index), seg](socketley::storage::s3_client::result r) {
                       if (!*alive)
                           return;
-                      m_fetching.erase(ckey);
+                      std::vector<std::function<void()>> wakes;
+                      if (auto fl = m_fetching.find(ckey); fl != m_fetching.end())
+                      {
+                          wakes = std::move(fl->second.wakes);
+                          m_fetching.erase(fl);
+                      }
                       if (!r.ok)
                           return;
+                      const auto wake_all = [](std::vector<std::function<void()>>& ws) {
+                          for (auto& w : ws)
+                              w();
+                      };
                       // Whole batches only; a batch longer than the piece asked for whole.
                       uint64_t whole = 0;
                       while (whole + seglog::batch_header <= r.body.size())
@@ -578,7 +612,10 @@ void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, u
                           {
                               if (whole == 0)
                                   if (auto it = m_parts.find(pkey); it != m_parts.end())
-                                      fetch_piece(it->second, seg, pos, b.size(), wake);
+                                  {
+                                      auto ws = std::make_shared<std::vector<std::function<void()>>>(std::move(wakes));
+                                      fetch_piece(it->second, seg, pos, b.size(), [ws, wake_all] { wake_all(*ws); }, ahead);
+                                  }
                               break;
                           }
                           whole += b.size();
@@ -606,9 +643,47 @@ void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, u
                       *e = cache_entry{fd, path, pos, whole};
                       cache_bytes += whole;
                       evict();
-                      if (wake)
-                          wake();
+                      wake_all(wakes);
+                      if (ahead > 0)
+                          if (auto it = m_parts.find(pkey); it != m_parts.end())
+                              read_ahead(it->second, seg, pos + whole, ahead - 1);
                   });
+}
+
+const tier::cache_entry* tier::cached(const std::string& prefix, uint64_t pos, std::string* key)
+{
+    const cache_entry* hit = nullptr;
+    m_cache.erase_if([&](const std::string& k, cache_entry& e) {
+        if (!hit && k.starts_with(prefix) && e.start <= pos && pos < e.start + e.len)
+        {
+            hit = &e;
+            if (key)
+                *key = k;
+        }
+        return false;
+    });
+    return hit;
+}
+
+void tier::read_ahead(part_state& s, const remote_segment& seg, uint64_t pos, unsigned ahead)
+{
+    const remote_segment* at = &seg;
+    if (pos >= seg.size)
+    {
+        // The segment read to its end: the next one from its start, its index with it.
+        at = nullptr;
+        for (const auto& r : s.m.segments)
+            if (r.base > seg.last && (!at || r.base < at->base))
+                at = &r;
+        if (!at)
+            return;
+        pos = 0;
+        if (!s.indexes.contains(at->base))
+            fetch_index(s, *at, {});
+    }
+    if (pos >= at->size || cached(key_of(s.topic, s.index) + "/" + std::to_string(at->base) + "/", pos, nullptr))
+        return;
+    fetch_piece(s, *at, pos, std::min<uint64_t>(piece_bytes, at->size - pos), {}, ahead);
 }
 
 void tier::evict()
@@ -654,20 +729,12 @@ tier::got tier::read(const std::string& topic, int32_t index, int64_t offset, ui
     }
     // A piece on the disk that holds that position.
     const std::string prefix = key_of(topic, index) + "/" + std::to_string(seg->base) + "/";
-    const cache_entry* hit = nullptr;
     std::string hit_key;
-    m_cache.erase_if([&](const std::string& k, cache_entry& e) {
-        if (!hit && k.starts_with(prefix) && e.start <= pos && pos < e.start + e.len)
-        {
-            hit = &e;
-            hit_key = k;
-        }
-        return false;
-    });
+    const cache_entry* hit = cached(prefix, pos, &hit_key);
     if (!hit)
     {
         fetch_piece(*s, *seg, pos, std::min<uint64_t>(piece_bytes, seg->size > pos ? seg->size - pos : piece_bytes),
-                    std::move(wake));
+                    std::move(wake), pieces_ahead);
         return got::pending;
     }
     m_cache.touch(hit_key);
@@ -676,6 +743,9 @@ tier::got tier::read(const std::string& topic, int32_t index, int64_t offset, ui
     out.pos = pos - hit->start;
     out.len = static_cast<uint32_t>(std::min<uint64_t>(hit->start + hit->len - pos, max));
     out.first = offset;
+    // The pieces after this one asked for now, so they are on the disk when the consumer gets to them (after the
+    // span is taken: a fetch answered at once may evict the entry).
+    read_ahead(*s, *seg, hit->start + hit->len, pieces_ahead);
     return got::ok;
 }
 

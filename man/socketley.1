@@ -23150,7 +23150,9 @@ and
 apply to the bucket and the disk together. A fetch below the disk's start is
 read back from the bucket in pieces of 4 MiB, kept on the disk under
 .B tier\-cache
-and sent from there; ListOffsets answers earliest from the bucket, and v8's
+and sent from there; the next three pieces are asked for as one is read, into the
+next segment at a segment's end, over four connections to the bucket of which
+uploads take at most three. ListOffsets answers earliest from the bucket, and v8's
 earliest-local and v9's latest-tiered. Compacted topics stay on the disk. The
 audit topic goes to the bucket under Object Lock (COMPLIANCE, for its retention).
 .B socketley

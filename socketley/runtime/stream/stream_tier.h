@@ -100,7 +100,8 @@ private:
         int64_t last_reload_ms{0};
         // Each remote segment's offset index, as fetched.
         std::map<int64_t, std::vector<std::pair<int32_t, int32_t>>> indexes;
-        std::set<int64_t> index_loading;
+        // The indexes being fetched, and the fetches woken when each is here.
+        std::map<int64_t, std::vector<std::function<void()>>> index_loading;
     };
     struct cache_entry
     {
@@ -119,7 +120,13 @@ private:
     void upload_next(part_state& s);
     void retain(part_state& s, int64_t now_ms);
     void fetch_index(part_state& s, const remote_segment& seg, std::function<void()> wake);
-    void fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, uint64_t size, std::function<void()> wake);
+    // A piece of `size` bytes from `pos` (or the one on its way that holds it), and `ahead` more after it as each comes.
+    void fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, uint64_t size, std::function<void()> wake,
+                     unsigned ahead);
+    // The piece from `pos` on unless on the disk or on its way: past the segment's end, the next segment's index and
+    // first piece.
+    void read_ahead(part_state& s, const remote_segment& seg, uint64_t pos, unsigned ahead);
+    const cache_entry* cached(const std::string& prefix, uint64_t pos, std::string* key);
     void evict();
 
     stream_run& m_run;
@@ -135,7 +142,13 @@ private:
     std::map<std::string, part_state> m_parts;
     // key "<topic>/<partition>/<base>/<start>" → a piece of a remote segment on the disk.
     socketley::util::lru_index<cache_entry> m_cache;
-    std::set<std::string> m_fetching;
+    struct in_flight
+    {
+        uint64_t start{0}, size{0};
+        std::vector<std::function<void()>> wakes;
+    };
+    // Pieces on their way, by the key their cache entry will have, and the fetches woken when each is on the disk.
+    std::map<std::string, in_flight> m_fetching;
     int64_t m_last_retain_ms{0};
     bool m_told_unreachable{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
