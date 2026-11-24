@@ -1395,9 +1395,11 @@ struct qs_parser
                 continue;
             }
             part p;
-            if ((!simple && keyword("NOT")) || s[at] == '!' || s[at] == '-')
+            // NOT may end the string, so what follows it is not looked at; `!` and `-` stand where `at` still is.
+            const bool not_word = !simple && keyword("NOT");
+            if (not_word || s[at] == '!' || s[at] == '-')
             {
-                if (s[at] == '!' || s[at] == '-')
+                if (!not_word)
                     ++at;
                 p.sign = -1;
             }
