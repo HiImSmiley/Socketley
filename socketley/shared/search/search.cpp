@@ -1819,12 +1819,39 @@ private:
     // Per term its documents by cost, disjoint; ranked by the sum of the terms' costs, best first, one group a sum,
     // until the page is full.
     using costed = std::vector<std::pair<uint64_t, bitmap>>;
+    // The set of the documents a group was made from, left for the next rule's quick path to take instead of making
+    // it again from their list: valid for the span it names while that rule's call lasts.
+    struct span_bits
+    {
+        const ordinal* p{nullptr};
+        size_t n{0};
+        const bitmap* b{nullptr};
+    } m_hint;
+    const bitmap& here_of(std::span<ordinal> docs, bitmap& storage) const
+    {
+        if (m_hint.b && m_hint.p == docs.data() && m_hint.n == docs.size())
+            return *m_hint.b;
+        if (docs.size() == m_universe.size())
+            return m_universe;
+        storage = bitmap::from_sorted(docs.data(), docs.size());
+        return storage;
+    }
+    // The next rule over group g, ranked `part` by this one.
+    void descend(const bitmap& g, score_part part, size_t rule, std::vector<score_part>& stack)
+    {
+        std::vector<ordinal> group = g.to_vector();
+        stack.push_back(std::move(part));
+        m_hint = {group.data(), group.size(), &g};
+        bucket_sort(group, rule + 1, stack);
+        m_hint = {};
+        stack.pop_back();
+    }
     void take_by_sums(const std::vector<costed>& terms, uint64_t max, const std::string& rule_name, size_t rule,
                       std::vector<score_part>& stack);
     // The typo rule over documents of a bucket whose terms are these nodes alone: their typo levels' sums, as
     // match_of() counts a document's typos.  False where a document is in none of a node's levels.
-    bool typo_by_levels(std::span<ordinal> docs, const std::vector<size_t>& nodes, const std::string& rule_name,
-                        size_t rule, std::vector<score_part>& stack);
+    bool typo_by_levels(std::span<ordinal> docs, const bitmap& here, const std::vector<size_t>& nodes,
+                        const std::string& rule_name, size_t rule, std::vector<score_part>& stack);
     // Whether every document of `here` is at level 0 of each of these nodes: what the kept groups rank.
     bool all_level0(const bitmap& here, const std::vector<size_t>& nodes) const
     {
@@ -3180,7 +3207,9 @@ bool searcher::parse_rules(search_error& err)
 
 void searcher::emit(std::span<ordinal> docs, std::vector<score_part>& stack)
 {
-    std::sort(docs.begin(), docs.end());
+    // Ties in ordinal order; a group the quick paths made is in it already (a sort of it was 40 % of a query).
+    if (!std::is_sorted(docs.begin(), docs.end()))
+        std::sort(docs.begin(), docs.end());
     for (const ordinal o : docs)
     {
         if (m_out.size() >= m_need)
@@ -3248,21 +3277,17 @@ void searcher::take_by_sums(const std::vector<costed>& terms, uint64_t max, cons
         }
         if (g.empty())
             continue;
-        std::vector<ordinal> group = g.to_vector();
         score_part part;
         part.key = rule_name;
         part.max_rank = 1 + max;
         part.rank = part.max_rank - sum;
-        stack.push_back(std::move(part));
-        bucket_sort(group, rule + 1, stack);
-        stack.pop_back();
+        descend(g, std::move(part), rule, stack);
     }
 }
 
-bool searcher::typo_by_levels(std::span<ordinal> docs, const std::vector<size_t>& nodes, const std::string& rule_name,
-                              size_t rule, std::vector<score_part>& stack)
+bool searcher::typo_by_levels(std::span<ordinal> docs, const bitmap& here, const std::vector<size_t>& nodes,
+                              const std::string& rule_name, size_t rule, std::vector<score_part>& stack)
 {
-    const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
     std::vector<costed> terms;
     for (const size_t k : nodes)
     {
@@ -3473,25 +3498,22 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                     kind == rule_kind::word_position))
         if (const run_terms* run = run_of(bucket_now()); run && std::is_sorted(docs.begin(), docs.end()))
         {
+            bitmap storage;
+            const bitmap& here = here_of(docs, storage);
             if (kind == rule_kind::typo && !run->joined)
             {
-                if (typo_by_levels(docs, run->nodes, r, rule, stack))
+                if (typo_by_levels(docs, here, run->nodes, r, rule, stack))
                     return;
             }
             else if (kind == rule_kind::typo)
             {
                 // The documents at level 0 of every term first, by the quick paths; the rest document by document.
-                bitmap first = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
-                const bitmap all = first;
+                const bitmap& all = here;
+                bitmap first = all;
                 for (const size_t k : run->nodes)
                     first &= m_nodes[k].level[0];
                 if (!first.empty())
-                {
-                    std::vector<ordinal> group = first.to_vector();
-                    stack.push_back(rank_of(r, kind, group.front(), true));
-                    bucket_sort(group, rule + 1, stack);
-                    stack.pop_back();
-                }
+                    descend(first, rank_of(r, kind, first.min(), true), rule, stack);
                 if (m_stop || m_out.size() >= m_need)
                     return;
                 std::vector<ordinal> rest = (all - first).to_vector();
@@ -3503,8 +3525,7 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                 m_in_bucket = was;
                 return;
             }
-            else if (const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
-                     all_level0(here, run->nodes))
+            else if (all_level0(here, run->nodes))
             {
                 // Per term its documents by cost, disjoint, a last group of the most for those in none.
                 const auto by_cost = [&](const std::vector<std::pair<uint32_t, bitmap>>& sets, const auto& cost, uint64_t most) {
@@ -3589,7 +3610,8 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
     if ((kind == rule_kind::typo || kind == rule_kind::proximity) && !legacy)
         if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()))
         {
-            if (kind == rule_kind::typo && typo_by_levels(docs, {one->node}, r, rule, stack))
+            bitmap storage;
+            if (kind == rule_kind::typo && typo_by_levels(docs, here_of(docs, storage), {one->node}, r, rule, stack))
                 return;
             if (kind == rule_kind::proximity)
             {
@@ -3606,7 +3628,8 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                                                        m_q.terms[0].words.size() == 1 && !m_q.terms[0].words[0].empty())
         {
             const std::string& w = m_q.terms[0].words[0];
-            bitmap rest = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+            bitmap storage;
+            bitmap rest = here_of(docs, storage);
             const bitmap& typed = m_words.docs(w, false);
             bitmap at0;
             for (const auto& [b, set] : m_words.term_places(w, false).at)
@@ -3624,20 +3647,17 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
             {
                 if (groups[g].empty())
                     continue;
-                std::vector<ordinal> group = groups[g].to_vector();
                 score_part part;
                 part.key = r;
                 part.rank = ranks[g][0];
                 part.max_rank = ranks[g][1];
-                stack.push_back(std::move(part));
-                bucket_sort(group, rule + 1, stack);
-                stack.pop_back();
+                descend(groups[g], std::move(part), rule, stack);
             }
             return;
         }
     if ((kind == rule_kind::attribute_rank || kind == rule_kind::word_position) && !legacy)
-        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()) &&
-                                                       all_level0(docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size()), {one->node}))
+        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()))
+            if (bitmap storage; all_level0(here_of(docs, storage), {one->node}))
         {
             const prefix_rank_sets& sets = m_words.prefix_ranks(one->word, one->range);
             const bool attr = kind == rule_kind::attribute_rank;
@@ -3652,27 +3672,15 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                     sum += distance_cost(v - 1 + i);
                 return std::min(sum, max);
             };
-            bitmap here;
-            if (docs.size() == m_universe.size())
-                here = m_universe;
-            else
-            {
-                std::vector<ordinal> sorted(docs.begin(), docs.end());
-                std::sort(sorted.begin(), sorted.end());
-                here = bitmap::from_sorted(sorted);
-            }
-            bitmap rest = here;
+            bitmap rest = here_of(docs, storage);
             const auto take = [&](const bitmap& g, uint64_t c) {
                 if (g.empty() || m_stop || m_out.size() >= m_need)
                     return;
-                std::vector<ordinal> group = g.to_vector();
                 score_part part;
                 part.key = r;
                 part.max_rank = 1 + max;
                 part.rank = part.max_rank - c;
-                stack.push_back(std::move(part));
-                bucket_sort(group, rule + 1, stack);
-                stack.pop_back();
+                descend(g, std::move(part), rule, stack);
             };
             for (size_t k = 0; k < by.size() && !m_stop && m_out.size() < m_need;)
             {
@@ -3699,13 +3707,10 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         {
             if (m_bucket_docs[b].empty())
                 continue;
-            std::vector<ordinal> group = m_bucket_docs[b].to_vector();
-            stack.push_back(rank_of(r, kind, group.front(), true));
             const int was = m_in_bucket;
             m_in_bucket = static_cast<int>(b);
-            bucket_sort(group, rule + 1, stack);
+            descend(m_bucket_docs[b], rank_of(r, kind, m_bucket_docs[b].min(), true), rule, stack);
             m_in_bucket = was;
-            stack.pop_back();
         }
         return;
     }
@@ -3730,10 +3735,7 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                 l = e;
                 if (g.empty())
                     continue;
-                std::vector<ordinal> group = g.to_vector();
-                stack.push_back(rank_of(r, kind, group.front(), true));
-                bucket_sort(group, rule + 1, stack);
-                stack.pop_back();
+                descend(g, rank_of(r, kind, g.min(), true), rule, stack);
             }
             return;
         }
