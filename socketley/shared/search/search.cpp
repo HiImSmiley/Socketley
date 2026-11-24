@@ -706,6 +706,45 @@ public:
         return std::shared_ptr<const start_sets>(std::move(out));
         });
     }
+    // The documents by the length of each field, for lengths up to 16 words: (fid << 8 | words) -> documents.  What the
+    // exactness rule asks of a field that starts with a query's words, whether it is them alone.
+    const start_sets& field_lengths()
+    {
+        return joined<start_sets>(m_lengths, "fl:",
+                           [&]() -> std::shared_ptr<const start_sets> {
+        std::map<uint32_t, bitmap> at;
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const std::string key = "lengths:";
+            auto one = kept_derived<start_sets>(s, key);
+            if (!one)
+            {
+                std::map<uint32_t, std::vector<ordinal>> by;
+                for (size_t l = 0; l < s.ordinals.size(); ++l)
+                    for (const uint32_t x : s.fields_of(l))
+                        if ((x & 0xffff) <= 16)
+                            by[(x >> 16) << 8 | (x & 0xffff)].push_back(s.ordinals[l]);
+                auto made_one = std::make_shared<start_sets>();
+                size_t bytes = key.size() + 64;
+                for (auto& [k, docs] : by)
+                {
+                    std::sort(docs.begin(), docs.end());
+                    made_one->at.emplace_back(k, bitmap::from_sorted(docs));
+                    bytes += made_one->at.back().second.memory();
+                }
+                one = keep_derived(s, key, std::move(made_one), bytes);
+            }
+            const bitmap& gone = *m_v.deleted[i];
+            for (const auto& [k, docs] : one->at)
+                at[k] |= gone.empty() ? docs : docs - gone;
+        }
+        auto out = std::make_unique<start_sets>();
+        for (auto& [k, docs] : at)
+            out->at.emplace_back(k, std::move(docs));
+        return std::shared_ptr<const start_sets>(std::move(out));
+        });
+    }
     // The documents with a searchable field that is `w` alone (the word at its place 0, the field one word long):
     // what the exactness rule calls an exact match of a one-word query.  Over every segment, this view's deletions out.
     const bitmap& alone_in_field(const std::string& w)
@@ -1203,7 +1242,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const term_place_sets>> m_term_places;
     std::unordered_map<std::string, std::shared_ptr<const pair_sets>> m_pairs_kept;
     std::unordered_map<std::string, std::shared_ptr<const bitmap>> m_alone;
-    std::unordered_map<std::string, std::shared_ptr<const start_sets>> m_starts;
+    std::unordered_map<std::string, std::shared_ptr<const start_sets>> m_starts, m_lengths;
     std::string m_fields_key;   // the searchable fields and their weights, a segment's kept ranks are for
 };
 
@@ -3696,16 +3735,9 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                     if (in.empty())
                         continue;
                     start |= in;
-                    in.each([&](uint32_t o) {
-                        if (exact.contains(o))
-                            return true;
-                        size_t seg = 0, local = 0;
-                        if (m_v.locate(o, seg, local))
-                            for (const uint32_t x : m_v.segs[seg]->fields_of(local))
-                                if ((x >> 16) == fid && (x & 0xffff) == k)
-                                    exact.add(o);
-                        return true;
-                    });
+                    // Exact where that field is k words long: the documents of that length, as a set.
+                    if (const bitmap* len = m_words.field_lengths().of(fid, static_cast<uint32_t>(k)))
+                        exact |= in & *len;
                 }
                 start -= exact;
                 const auto take = [&](const bitmap& g, uint64_t rank, uint64_t max_rank) {
