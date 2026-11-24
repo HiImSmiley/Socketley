@@ -1188,7 +1188,9 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             else if (std::string why = no_room_for(pq.records.mem.size()); !why.empty())
             {
                 e = err::policy_violation;
-                pr.error_message = std::move(why);
+                // Kept with the answer, which is encoded after this scope ends: error_message only views it.
+                op->keep.push_back(std::make_shared<std::string>(std::move(why)));
+                pr.error_message = *op->keep.back();
                 pr.error_message_null = false;
             }
             if (e)

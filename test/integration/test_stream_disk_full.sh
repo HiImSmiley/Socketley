@@ -13,6 +13,8 @@
 #   * the worker ending on a full disk (SIGBUS from a mapping, an unhandled short write)
 #   * a room of zeros that cannot be written taking the stream down, or hiding the error from the produce
 #   * a log that went offline coming back with records it never answered, or without those it did
+#   * the guard's refusal sent with an error message the produce no longer held: its text a view of a string gone at
+#     the end of its scope, so the client was sent whatever the heap held there (seen in the Jepsen LazyFS run)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -40,10 +42,14 @@ echo "=== Integration: a stream whose disk fills ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
 daemon_isolate streamdiskfull
 FULL="$SOCKETLEY_TMPD/full"
-cleanup() { daemon_stop; umount "$FULL" 2>/dev/null; }
+# The tmpfs let go before the directory it is mounted on is removed, or the directory is left in TMPDIR.
+cleanup() { daemon_stop; umount "$FULL" 2>/dev/null; rm -rf "$SOCKETLEY_TMPD"; }
 trap cleanup EXIT
 mkdir -p "$FULL" && mount -t tmpfs -o size=320m tmpfs "$FULL" || { echo "  FAIL: could not mount a small tmpfs"; exit 1; }
 P=$((SL_PORT_BASE + 1672))
+# Freed memory filled with a pattern (glibc's MALLOC_PERTURB_, the tcache off so small blocks are filled too): an
+# answer that views a string already freed carries the pattern, every time, not only when the heap reused the block.
+export MALLOC_PERTURB_=165 GLIBC_TUNABLES=glibc.malloc.tcache_count=0
 daemon_start "$BIN"
 "$BIN" create stream s -p "$P" --anonymous --dir "$FULL/d" --fsync always -s >/dev/null 2>&1 \
     || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -98,6 +104,33 @@ r = k.Conn(P).call(0, 3, w.b)
 res = r.array(lambda: (r.string(), r.array(lambda: (r.i32(), r.i16(), r.i64(), r.i64()))))
 code = res[0][1][0][1]
 check("and with the disk under 256 MiB free the stream refuses produces itself (44 or, offline, 56)", code in (44, 56), code)
+# Produce v8 answers carry the error message. A partition still online, on a disk with room but under 256 MiB free:
+# the filler cut to leave about 100 MiB, a second topic, and the guard's look (a second) waited for; then its refusal,
+# ten times, each exactly its text and nothing of the heap.
+with open(sys.argv[4], "r+b") as f:
+    f.truncate(max(0, os.fstat(f.fileno()).st_size - (100 << 20)))
+k.create_topics(c, "t2")
+time.sleep(3)
+def produce_v8(conn):
+    w = k.W(False)
+    w.string(None).i16(-1).i32(10000).count(1).string("t2").count(1).i32(0).bytes_(k.batch([(None, b"late", [])]))
+    rr = conn.call(0, 8, w.b)
+    def part():
+        idx, e = rr.i32(), rr.i16()
+        rr.i64(); rr.i64(); rr.i64()
+        rr.array(lambda: (rr.i32(), rr.string()))
+        # The message as bytes: what the heap held would not decode.
+        n = rr.i16()
+        m = None if n < 0 else bytes(rr.b[rr.p:rr.p + n])
+        rr.p += max(n, 0)
+        return e, m
+    return rr.array(lambda: (rr.string(), rr.array(part)))[0][1][0]
+cv = k.Conn(P)
+seen = [produce_v8(cv) for _ in range(10)]
+want = b"the disk under --dir has less than 256 MiB free"
+check("on a disk under 256 MiB free the guard refuses an online partition, saying exactly why, ten times over (no "
+      "bytes of the heap in its message)",
+      all(e == 44 and m == want for e, m in seen), [(e, m[:60] if m else m) for e, m in seen if (e, m) != (44, want)][:3])
 # The stream answers still: its metadata, on a fresh connection.
 try:
     c2 = k.Conn(P)
@@ -110,7 +143,7 @@ check("the stream still answers after its log went offline", alive is True, aliv
 print("end", flush=True)
 PY
 )
-[ $((PASS + FAIL - p0)) -ge 4 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 4"
+[ $((PASS + FAIL - p0)) -ge 5 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 5"
 "$BIN" ls 2>/dev/null | grep -qw s && ok || bad "the stream is still listed" "$("$BIN" ls 2>&1 | head -5)"
 
 # Room again, a restart, and every answered record read back; nothing past the last answered one.
