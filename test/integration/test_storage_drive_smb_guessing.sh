@@ -81,6 +81,8 @@ class Conn:
         self.s.bind((src, 0))
         self.s.connect(("127.0.0.1", port))
         self.mid = 0
+        # A client of its own: every connection of one ClientGuid is served by one shard, so each its own to spread.
+        self.guid = os.urandom(16)
     def call(self, cmd, body, sid=0):
         raw = hdr(cmd, self.mid, sid) + body
         self.mid += 1
@@ -98,7 +100,7 @@ class Conn:
         off, ln = struct.unpack("<HH", a[64 + 4:64 + 8])
         return struct.unpack("<I", a[8:12])[0], struct.unpack("<Q", a[40:48])[0], a[off:off + ln]
     def sign_in(self, user, password):
-        self.call(0, struct.pack("<HHHHI16sQ", 36, 1, 1, 0, 0, b"G" * 16, 0) + struct.pack("<H", 0x0210))
+        self.call(0, struct.pack("<HHHHI16sQ", 36, 1, 1, 0, 0, self.guid, 0) + struct.pack("<H", 0x0210))
         ctx = spnego.client(user, password, protocol="ntlm")
         st, sid, challenge = self.setup(ctx.step())
         return self.setup(ctx.step(challenge), sid)[0]
