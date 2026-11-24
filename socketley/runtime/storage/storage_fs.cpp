@@ -302,13 +302,24 @@ public:
         cb(fs::fs_err::ok);
     }
 
-    // A commit made the object `key` (the file's, or a conflict copy's): its events, the audit's line, `worm`'s hold.
-    void committed(const std::string& key, const object_meta& meta)
+    // A commit made the object `key` (the file's, or a conflict copy's): this staging's last commit from now on, which
+    // its next commit asks the key still to be (conflicted()) -- every way a commit is made records it here, so none
+    // can leave the one before standing and take its own commit for another client's (494f0431e to 47ef3b709: the
+    // commit in place did, and every save after it went beside the file as a conflict copy). `meta` as the store
+    // keeps it; `parts` the digests of its parts, null where this staging did not take them (a commit streamed as a
+    // put), whose next commit hashes again. Then its events, the audit's line, `worm`'s hold.
+    void committed(const std::string& key, const object_meta& meta,
+                   std::shared_ptr<std::vector<part_digest>> parts = nullptr, uint64_t part = 0)
     {
-        upload_over();
+        // What the key held before this commit, for the share's quota, taken before this commit is recorded.
+        const uint64_t before = prior_size();
         const bool existed = m_existed || m_committed_once;
+        m_committed_meta = meta;
+        m_committed_parts = std::move(parts);
+        m_committed_part = part;
+        upload_over();
         if (m_share && m_share->quota_bytes)
-            m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(prior_size()));
+            m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(before));
         // A file made at its CREATE is committed empty at once, so it is there for everyone; the commit after it on
         // this staging is its first save, and the empty version is no one's: it goes, where no window folds it
         // (summarize() does under one).
@@ -2016,11 +2027,8 @@ private:
                                 if (pr.status == st::ok)
                                 {
                                     ++m_run.m_c.drive_commits_rename;
-                                    committed(target, pr.meta);
                                     // As the store keeps it, which a stat of the key gives back to compare.
-                                    m_committed_meta = pr.meta.mtime_ms ? pr.meta : meta;
-                                    m_committed_parts = parts;
-                                    m_committed_part = part;
+                                    committed(target, pr.meta.mtime_ms ? pr.meta : meta, parts, part);
                                     if (target == m_key)
                                         write_part_digests(meta, part, parts);
                                 }
@@ -2185,7 +2193,7 @@ private:
                         if (pr.status == st::ok)
                         {
                             ++m_run.m_c.drive_commits_in_place;
-                            applied(meta, parts, part);
+                            applied(pr.meta.mtime_ms ? pr.meta : meta, parts, part);
                         }
                         release_reads();
                         end_in_place(cb, err_of(pr.status));
@@ -2255,7 +2263,7 @@ private:
         m_prior_known = true;
         // What this file held is in the object now; its blocks are given back.
         if (::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0 || ::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0) {}
-        committed(m_key, meta);
+        committed(m_key, meta, parts, part);
         write_part_digests(meta, part, parts);
     }
 
