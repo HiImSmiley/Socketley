@@ -14561,7 +14561,7 @@ A password as the idp and storage runtimes keep one: scrypt, N = 2^14, r = 8, p 
 
 #### `socketley.cache.command(runtime, command [, callback]) -> reply`
 
-One command of a cache runtime's text protocol, as **socketley cache** sends it, answered with what the cache said: **ok** for a **set**, the value or **nil** for a **get**. nil and the reason when the answer is not coming, as for no runtime of that name. Inside a callback that can wait, and in a web page, it waits; anywhere else the last argument is a function that is called with the answer. A server with **--cache** asks the cache it links with **self.cache**.
+One command of a cache runtime's text protocol, as **socketley cache** sends it, answered with what the cache said: **ok** for a **set**, the value or **nil** for a **get**. nil and the reason when the answer is not coming, as for no runtime of that name. It is sent to a cache runtime alone: a runtime of another type is refused, with nil and a reason that names it, and is not sent the command. Inside a callback that can wait, and in a web page, it waits; anywhere else the last argument is a function that is called with the answer. A server with **--cache** asks the cache it links with **self.cache**.
 
 #### `socketley.set_timeout(ms, fn) -> timer_id`
 
