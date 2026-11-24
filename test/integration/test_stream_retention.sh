@@ -52,9 +52,10 @@ for i in range(80):
     errs.append(k.produce(c, "sized", 0, k.batch([(b"k", b"y" * 1000, [])]))[1])
 check("every batch is taken", set(errs) == {0}, sorted(set(errs)))
 segs = sorted(os.path.basename(p) for p in glob.glob(data + "/**/aged-0/*.log", recursive=True))
-segs_before = len(segs)
-# Counted at once: the aged segments are past --keep as soon as they are sealed, so retention may take them any moment.
-check("the small segments rolled", segs_before >= 3,
+# The aged segments are past --keep as soon as they are sealed, and retention looks each second, so the first may be gone
+# already (stream-p80's 67cc82fda): rolled is two segments at least, the newest starting past offset 0.
+rolled = len(segs) >= 2 and int(segs[-1].split(".")[0]) > 0
+check("the small segments rolled", rolled,
       (segs, k.list_offsets(c, "aged", 0, -2)[1], sorted(glob.glob(data + "/**/aged-0", recursive=True))))
 deadline = time.time() + 75
 start = 0
