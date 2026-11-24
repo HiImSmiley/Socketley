@@ -6477,12 +6477,14 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                     add("read_only");
                 if (r.guest)
                     add("guest");
+                if (r.persistent)
+                    add("persistent");
                 if (!r.browseable)
-                    add("hidden");
+                    add("no-browseable");
                 if (r.case_sensitive)
                     add("case=sensitive");
                 if (r.recycle_name != "#recycle")
-                    add("recycle_name=" + (r.recycle_name.empty() ? std::string("off") : r.recycle_name));
+                    add(r.recycle_name.empty() ? std::string("no-recycle_name") : "recycle_name=" + r.recycle_name);
                 if (r.versions_ms != share_rule{}.versions_ms)
                     add("versions=" + std::to_string(r.versions_ms / 1000) + "s");
                 if (r.protocols != 0xFF)
@@ -6505,11 +6507,11 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 if (r.bind_user_mesh)
                     add("bind_user=mesh");
                 if (r.mesh_login)
-                    add("mesh_login=on");
+                    add("mesh_login");
                 if (r.audit != share_audit_writes)
-                    add(r.audit == share_audit_off ? "audit=off" : "audit=all");
+                    add(r.audit == share_audit_off ? "no-audit" : "audit=all");
                 if (!r.av)
-                    add("av=off");
+                    add("no-av");
                 if (r.worm_ms)
                     add("worm=" + std::to_string(r.worm_ms / 86400000) + "d");
                 if (!r.veto.empty())

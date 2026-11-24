@@ -30,7 +30,7 @@ bucket     = verein
 prefix     = scans/
 read       = kasse
 write      = scanner
-browseable = off
+no-browseable
 
 # The club's documents, which every member may read and the board may change.
 [dokumente]
@@ -42,5 +42,5 @@ write  = vorstand, kasse
 # The public downloads, read-only, which a guest (--anonymous) may reach too.
 [downloads]
 bucket    = public
-read_only = on
-guest     = on
+read_only
+guest

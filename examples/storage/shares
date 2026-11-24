@@ -38,7 +38,7 @@ bucket     = verein
 prefix     = scans/
 read       = kasse
 write      = scanner
-browseable = off
+no-browseable
 audit      = all
 worm       = 10y
 
@@ -50,16 +50,16 @@ read   = *
 write  = vorstand, kasse
 
 # The public downloads, read-only, which a guest (--anonymous) may reach too. With --clamav every file
-# written is streamed to clamd once its write is answered; av = off leaves this share's alone.
+# written is streamed to clamd once its write is answered; no-av leaves this share's alone.
 [downloads]
 bucket    = public
-read_only = on
-guest     = on
-av        = off
+read_only
+guest
+no-av
 
 # A team's files, case-sensitive for its Linux clients, every save its own version (versions = 0) and
 # the recycle view under its own name (the bucket keeps versions: aws s3api put-bucket-versioning).
-# Without versions a user's saves within 10 minutes keep one version; recycle_name = off hides the view.
+# Without versions a user's saves within 10 minutes keep one version; no-recycle_name hides the view.
 [projekte]
 bucket       = team
 case         = sensitive
@@ -71,6 +71,6 @@ write        = group:entwicklung
 # writes only where write names *.
 [ablage]
 bucket = ablage
-guest  = on
+guest
 write  = *
 from   = 192.168.1.0/24

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration test: a share file's mesh identity (share_P76 5.4) -- `from = mesh:<node>[/tag:<t>]`, `bind_user = mesh`,
-# `mesh_login = on` over SMB and the NFS identity of AUTH_SYS -- judged by the whois file the mesh node writes beside
+# `mesh_login` over SMB and the NFS identity of AUTH_SYS -- judged by the whois file the mesh node writes beside
 # its state (shared/net/mesh_whois), here written by the test as the node would, each check with another netmap.
 # test_mesh_basic.sh shows two real nodes writing it.
 #
@@ -61,7 +61,7 @@ prefix     = mine/
 write      = *
 from       = mesh:home
 bind_user  = mesh
-mesh_login = on
+mesh_login
 
 [nfsmesh]
 bucket    = fotos
@@ -88,7 +88,7 @@ check "behind a router: no user, so no share bound to one" "$(shares_of "$ANN")"
 netmap "node 100.64.0.5 other ann tag:laptop"
 check "an address the file does not name: none of them" "$(shares_of "$ANN")" ""
 
-# ── mesh_login = on: a guest from ann's laptop is ann, with no --anonymous ──
+# ── mesh_login: a guest from ann's laptop is ann, with no --anonymous ──
 netmap "node 127.0.0.1 laptop ann tag:laptop"
 echo "from the laptop" > "$T/g.txt"
 smbclient //127.0.0.1/mine -p "$PS" -N -m SMB3 -c "put $T/g.txt guest.txt" > "$T/guest.out" 2>&1

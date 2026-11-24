@@ -46,16 +46,20 @@ bool valid_share_name(std::string_view n)
     return true;
 }
 
-bool on_off(std::string_view v, bool& out)
+// A value our syntax has none of (CLAUDE.md "flags"): a switch is a bare word, given for on and left out for off.
+bool switch_value(std::string_view v)
 {
-    if (v == "on" || v == "yes" || v == "true")
-        out = true;
-    else if (v == "off" || v == "no" || v == "false")
-        out = false;
-    else
-        return false;
-    return true;
+    return v == "on" || v == "yes" || v == "true" || v == "off" || v == "no" || v == "false";
 }
+
+bool switch_on(std::string_view v)
+{
+    return v == "on" || v == "yes" || v == "true";
+}
+
+// The switches a share takes as a bare word: those off unless named, and those on unless named as `no-<key>`.
+constexpr std::string_view switches_off[] = {"read_only", "guest", "persistent", "hide_dot", "home", "mesh_login"};
+constexpr std::string_view switches_on[] = {"browseable", "av", "recycle_name", "audit"};
 
 // A block that lies inside one of the ranges SMB is served to: this machine, private networks, carrier and mesh
 // addresses, link-local (as the listener admits them; a block's two ends alone would let 0.0.0.0/0 through).
@@ -198,7 +202,43 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         const size_t eq = line.find('=');
         if (eq == std::string_view::npos)
-            return fail("a line is [name] or setting = value");
+        {
+            // A switch: given is on; `no-<key>` turns off one that is on unless named.
+            const std::string word = lower(trim(line));
+            const bool neg = word.starts_with("no-");
+            const std::string_view sw = neg ? std::string_view(word).substr(3) : std::string_view(word);
+            const bool is_off = std::find(std::begin(switches_off), std::end(switches_off), sw) != std::end(switches_off);
+            const bool is_on = std::find(std::begin(switches_on), std::end(switches_on), sw) != std::end(switches_on);
+            if (!cur && (is_off || is_on))
+                return fail(word + " is no setting before the first [share]");
+            if (!neg && is_off)
+            {
+                (sw == "read_only"  ? cur->read_only
+                 : sw == "guest"    ? cur->guest
+                 : sw == "persistent" ? cur->persistent
+                 : sw == "hide_dot" ? cur->hide_dot
+                 : sw == "home"     ? cur->home
+                                    : cur->mesh_login) = true;
+                continue;
+            }
+            if (neg && is_on)
+            {
+                if (sw == "browseable")
+                    cur->browseable = false;
+                else if (sw == "av")
+                    cur->av = false;
+                else if (sw == "recycle_name")
+                    cur->recycle_name.clear();
+                else
+                    cur->audit = share_audit_off;
+                continue;
+            }
+            if (neg && is_off)
+                return fail(word + " is how a share is without " + std::string(sw) + ": leave it out");
+            if (!neg && is_on)
+                return fail(word + " is how a share is unless it says no-" + word + ": leave it out, or write no-" + word);
+            return fail("a line is [name], a switch (such as guest, read_only or no-av) or setting = value");
+        }
         const std::string key = lower(trim(line.substr(0, eq)));
         const std::string_view value = trim(line.substr(eq + 1));
         if (std::find(std::begin(not_yet), std::end(not_yet), key) != std::end(not_yet))
@@ -282,8 +322,9 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         {
             // A duration: a number and s, m, h or d; 0 for every commit its own version. `off` (the null version, for
             // Time Machine) is not taken yet.
-            if (value == "off")
-                return fail("versions = off is not taken yet by this socketley's network drives; give a duration such as 10m, or 0");
+            if (switch_value(value))
+                return fail("versions takes a duration such as 10m, or 0 for every commit its own version, not " +
+                            std::string(value));
             int64_t n = 0;
             size_t i = 0;
             while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 1000000)
@@ -297,13 +338,13 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "recycle_name")
         {
-            if (value == "off")
-                cur->recycle_name.clear();
-            else if (value.empty() || value.size() > 255 || value == "." || value == ".." ||
-                     value.find_first_of("\\/:*?\"<>|") != std::string_view::npos)
-                return fail("recycle_name is a folder name (no \\ / : * ? \" < > |) or off, not " + std::string(value));
-            else
-                cur->recycle_name = std::string(value);
+            if (switch_value(value))
+                return fail("recycle_name = " + std::string(value) + " is written as no-recycle_name now, a bare word on "
+                            "its own line");
+            if (value.empty() || value.size() > 255 || value == "." || value == ".." ||
+                value.find_first_of("\\/:*?\"<>|") != std::string_view::npos)
+                return fail("recycle_name is a folder name (no \\ / : * ? \" < > |), not " + std::string(value));
+            cur->recycle_name = std::string(value);
         }
         else if (key == "case")
         {
@@ -311,13 +352,20 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail("case is sensitive or insensitive, not " + std::string(value));
             cur->case_sensitive = value == "sensitive";
         }
-        else if (key == "read_only" || key == "guest" || key == "browseable" || key == "persistent")
+        else if (key == "read_only" || key == "guest" || key == "browseable" || key == "persistent" ||
+                 key == "hide_dot" || key == "home" || key == "mesh_login" || key == "av")
         {
-            bool v = false;
-            if (!on_off(value, v))
-                return fail(key + " is on or off, not " + std::string(value));
-            (key == "read_only" ? cur->read_only : key == "guest" ? cur->guest : key == "persistent" ? cur->persistent
-                                                                                               : cur->browseable) = v;
+            // A switch is a bare word (CLAUDE.md "flags"), its value said where the old form was written.
+            const bool on_by_default = key == "browseable" || key == "av";
+            if (!switch_value(value))
+                return fail(key + " is a switch written as a bare word" +
+                            (on_by_default ? " (no-" + key + " to turn it off)" : " (" + key + " to turn it on)") +
+                            ", not " + key + " = " + std::string(value));
+            const bool want = switch_on(value);
+            if (want == on_by_default)
+                return fail(key + " = " + std::string(value) + " is written as nothing now: leave the line out");
+            return fail(key + " = " + std::string(value) + " is written as " + (on_by_default ? "no-" + key : key) +
+                        " now, a bare word on its own line");
         }
         else if (key == "read" || key == "write" || key == "admin")
         {
@@ -408,16 +456,10 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "bind_user")
         {
-            if (value != "mesh" && value != "off")
-                return fail("bind_user is mesh (a session only by the user its mesh address belongs to) or off, not " +
-                            std::string(value));
-            cur->bind_user_mesh = value == "mesh";
-        }
-        else if (key == "mesh_login")
-        {
-            if (value != "on" && value != "off")
-                return fail("mesh_login is on (a guest from a mesh address is its user) or off, not " + std::string(value));
-            cur->mesh_login = value == "on";
+            if (value != "mesh")
+                return fail("bind_user is mesh (a session only by the user its mesh address belongs to), not " +
+                            std::string(value) + (switch_value(value) ? "; without it, leave the line out" : ""));
+            cur->bind_user_mesh = true;
         }
         else if (key == "tls_user")
         {
@@ -467,24 +509,18 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     return fail("extensions_denied is a list of endings, such as exe, js, scr");
             }
         }
-        else if (key == "hide_dot" || key == "home")
-        {
-            if (!on_off(value, key == "hide_dot" ? cur->hide_dot : cur->home))
-                return fail(key + " is on or off, not " + std::string(value));
-        }
         else if (key == "recycle")
         {
-            // Days: a number and d, 1 to 36500; off for none.
+            // Days: a number and d, 1 to 36500; left out for none.
             uint32_t n = 0;
             size_t i = 0;
             while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 100000)
                 n = n * 10 + static_cast<uint32_t>(value[i++] - '0');
-            if (value == "off")
-                cur->recycle_days = 0;
-            else if (i == 0 || value.substr(i) != "d" || n == 0 || n > 36500)
-                return fail("recycle is how many days what was removed is kept, such as 30d, or off, not " + std::string(value));
-            else
-                cur->recycle_days = n;
+            if (switch_value(value))
+                return fail("recycle = " + std::string(value) + ": a share without it keeps nothing; leave the line out");
+            if (i == 0 || value.substr(i) != "d" || n == 0 || n > 36500)
+                return fail("recycle is how many days what was removed is kept, such as 30d, not " + std::string(value));
+            cur->recycle_days = n;
         }
         else if (key == "quota")
         {
@@ -500,18 +536,15 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "audit")
         {
-            if (value != "off" && value != "writes" && value != "all")
-                return fail("audit is off, writes or all, not " + std::string(value));
-            cur->audit = value == "off" ? share_audit_off : value == "all" ? share_audit_all : share_audit_writes;
-        }
-        else if (key == "av")
-        {
-            if (!on_off(value, cur->av))
-                return fail("av is on or off, not " + std::string(value));
+            if (value == "off")
+                return fail("audit = off is written as no-audit now, a bare word on its own line");
+            if (value != "writes" && value != "all")
+                return fail("audit is writes or all (no-audit for none), not " + std::string(value));
+            cur->audit = value == "all" ? share_audit_all : share_audit_writes;
         }
         else if (key == "worm")
         {
-            // A duration from a minute to a hundred years: a number and m, h, d or y (365 days); off for none.
+            // A duration from a minute to a hundred years: a number and m, h, d or y (365 days); left out for none.
             int64_t n = 0;
             size_t i = 0;
             while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 10000000)
@@ -519,13 +552,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             const std::string_view unit = value.substr(i);
             const int64_t mult = unit == "m" ? 60000ll : unit == "h" ? 3600000ll : unit == "d" ? 86400000ll
                                : unit == "y" ? 365ll * 86400000ll : 0;
-            if (value == "off")
-                cur->worm_ms = 0;
-            else if (i == 0 || !mult || n == 0 || n * mult < 60000 || n * mult > 100ll * 365 * 86400000ll)
+            if (switch_value(value))
+                return fail("worm = " + std::string(value) + ": a share without it holds nothing; leave the line out");
+            if (i == 0 || !mult || n == 0 || n * mult < 60000 || n * mult > 100ll * 365 * 86400000ll)
                 return fail("worm is how long a file stays unchangeable, from 1m to 100y, such as 30d or 10y, not " +
                             std::string(value));
-            else
-                cur->worm_ms = n * mult;
+            cur->worm_ms = n * mult;
         }
         else if (key == "lock_home")
         {

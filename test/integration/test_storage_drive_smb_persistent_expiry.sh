@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration test: SMB persistent handles (CONTINUOUS_AVAILABILITY) over a restart of the runtime -- a share with
-# `persistent = on` says CONTINUOUS_AVAILABILITY at TREE_CONNECT, a DH2Q with PERSISTENT there is granted PERSISTENT;
+# `persistent` says CONTINUOUS_AVAILABILITY at TREE_CONNECT, a DH2Q with PERSISTENT there is granted PERSISTENT;
 # the runtime stopped and started on its directory, the open is back: its ShareAccess none still holds against another
 # client, a DH2C with another CreateGuid is NOT_FOUND, the one with its own gets the open with the bytes it wrote; a
 # share without `persistent` grants no PERSISTENT; a persistent open whose timeout ran out across the restart is gone.
@@ -32,7 +32,7 @@ T="$SOCKETLEY_TMPD"
 cat > "$T/shares" <<'SHARES'
 [vm]
 bucket     = fotos
-persistent = on
+persistent
 
 [plain]
 bucket = fotos
@@ -122,7 +122,7 @@ restart() {
 v() { sed -n "s/^$1=//p" <<<"$out" | head -1; }
 out=$(run before)
 grep -vE "^[a-z_0-9]+=" <<<"$out" | head -8 | sed "s/^/    | /"
-check "a share with persistent = on says CONTINUOUS_AVAILABILITY" "$(v vm_ca)" 1
+check "a share with persistent says CONTINUOUS_AVAILABILITY" "$(v vm_ca)" 1
 check "one without does not" "$(v plain_ca)" 0
 check "DH2Q PERSISTENT there is granted PERSISTENT" "$(v granted_flags)" 2
 check "and so with a short timeout" "$(v short_flags)" 2

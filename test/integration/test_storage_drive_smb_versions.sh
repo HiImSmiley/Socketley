@@ -42,7 +42,7 @@ bucket = plain
 
 [norecycle]
 bucket       = fotos
-recycle_name = off
+no-recycle_name
 SHARES
 drive_start smbver --shares "$SOCKETLEY_TMPD/shares"
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
@@ -84,7 +84,7 @@ s3 "$ANN" -o /dev/null -X DELETE "$U/fotos/later.txt"
 smb "$ANN" fotos SMB3 'del #recycle\later.txt' >/dev/null
 check "deleted in it, no version of it is left" "$(versions_of later.txt)" 0
 check "a bucket without versions has no #recycle" "$(smb "$ANN" plain SMB3 'ls' | grep -c '#recycle')" 0
-check "recycle_name = off hides it" "$(smb "$ANN" norecycle SMB3 'ls' | grep -c '#recycle')" 0
+check "no-recycle_name hides it" "$(smb "$ANN" norecycle SMB3 'ls' | grep -c '#recycle')" 0
 
 # A rename in a bucket that keeps versions: the new name is the file, with its stream; the old name's versions stay.
 echo "renamed" > "$T/rn"; echo "its stream" > "$T/rs"

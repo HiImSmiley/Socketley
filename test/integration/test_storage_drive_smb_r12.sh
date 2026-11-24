@@ -34,7 +34,7 @@ bucket = fotos
 
 [look]
 bucket    = fotos
-read_only = on
+read_only
 SHARES
 drive_start smbr12 --shards 2 --shares "$SOCKETLEY_TMPD/shares"
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"

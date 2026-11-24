@@ -37,7 +37,7 @@ F="$SOCKETLEY_TMPD/shares"
 printf '[fotos]\nread_only = maybe\n' > "$F"
 out=$("$BIN" create storage badshares -p $((SL_PORT_BASE + 1941)) --dir "$SOCKETLEY_TMPD/bad" --anonymous --shares "$F" 2>&1)
 check "create refuses a share file that is wrong, naming the line" \
-    "$(echo "$out" | grep -c 'line 2: read_only is on or off, not maybe')" 1
+    "$(echo "$out" | grep -c 'line 2: read_only is a switch written as a bare word (read_only to turn it on), not read_only = maybe')" 1
 
 cat > "$F" <<'SHARES'
 # The family's photos, and the club's scans read-only and unlisted.
@@ -47,8 +47,8 @@ comment = Family photos
 [eingang]
 bucket     = verein
 prefix     = scans/
-read_only  = on
-browseable = off
+read_only
+no-browseable
 
 [privat]
 bucket = fotos

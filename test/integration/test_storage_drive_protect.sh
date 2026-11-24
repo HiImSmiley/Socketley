@@ -6,7 +6,7 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * the audit's P2 actions missing: no create/write/rename/remove line, no read line with audit = all
-#   * audit = off ignored: lines for its share
+#   * no-audit ignored: lines for its share
 #   * worm not held: a second put, a rename or a removal of a held file going through, or not audited
 #   * the retention not set: no COMPLIANCE retention on the version
 #   * a held file in a bucket without versions replaced past the share: an S3 PUT or a CopyObject over it taken
@@ -41,18 +41,18 @@ prefix = ablage/
 write = *
 veto = .DS_Store, *.tmp
 extensions_denied = exe
-hide_dot = on
+hide_dot
 max_file = 1M
 [still]
 bucket = fotos
 prefix = still/
 write = *
-audit = off
+no-audit
 [heim]
 bucket = fotos
 prefix = heim/
 write = *
-home = on
+home
 [siegel]
 bucket = siegel
 write = *
@@ -74,7 +74,7 @@ check "a file made is audited as create, with its user and protocol" \
     "$(audit | grep '"action":"create"' | grep '"key":"ablage/a.txt"' | grep -c "\"user\":\"$KB\".*\"protocol\":\"smb\"")" 1
 check "its rename and its removal" \
     "$(audit | grep -cE '"action":"(rename|remove)".*"key":"ablage/(a|c)\.txt"')" 2
-check "audit = off writes nothing of its share" "$(audit | grep -c 'still/quiet')" 0
+check "no-audit writes nothing of its share" "$(audit | grep -c 'still/quiet')" 0
 
 # worm: written once, then held.
 smb "$BEN" akten SMB3_11 "put $T/a.txt beleg.txt" >/dev/null

@@ -3,7 +3,7 @@ smbprotocol: clients whose ClientGuid names one shard or the other, and channels
 
     lib_smb_cross_shard.py appinst PORT USER PASSWORD SHARE PSHARE
         application instances (SMB2_CREATE_APP_INSTANCE_ID, _VERSION) where the old open and the new one are of
-        clients of different shards: a live open, a parked persistent one (on PSHARE, persistent = on), versions.
+        clients of different shards: a live open, a parked persistent one (on PSHARE, persistent), versions.
     lib_smb_cross_shard.py bind TCP_PORT QUIC_PORT USER PASSWORD SHARE N
         a session over TCP, then N further channels bound to it (SESSION_SETUP with BINDING), each a QUIC connection
         of its own through the bridge on QUIC_PORT, which lands on whichever shard its datagrams reach; on each, a

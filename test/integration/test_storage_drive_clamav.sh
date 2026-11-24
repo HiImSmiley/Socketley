@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test: --clamav on a storage runtime. Every object written is streamed to clamd once its write was
 # answered; what clamd finds is tagged socketley-av=<name> on that version and read by an admin alone, over S3 and
-# over SMB; what clamd did not scan is tagged unscanned and read; a share's av = off keeps its files from clamd; the
+# over SMB; what clamd did not scan is tagged unscanned and read; a share's no-av keeps its files from clamd; the
 # same bytes again (a copy) are not streamed again; the audit says what was found.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
@@ -11,7 +11,7 @@
 #   * the admin refused too: av_admits never true
 #   * a clean file tagged, or a found one not, by the verdict read wrong
 #   * clamd silent taken as clean: no unscanned tag with clamd down
-#   * av = off ignored: a file of that share streamed (clamd's count grows)
+#   * no-av ignored: a file of that share streamed (clamd's count grows)
 #   * the clean cache not kept: a copy of clean bytes streamed again
 #   * the audit not written: no virus line for the EICAR object
 # suite: isolated
@@ -73,7 +73,7 @@ write = *
 bucket = fotos
 prefix = roh/
 write = *
-av = off
+no-av
 SHARES
 # As drive_start makes it, but ann an admin of the runtime.
 P1=$((SL_PORT_BASE + 1931)); PS=$((SL_PORT_BASE + 1932)); U="http://127.0.0.1:$P1"
@@ -111,15 +111,15 @@ fi
 check "the audit says what clamd found" \
     "$("$BIN" clamav audit --action virus --json | grep -c '"detail":"Eicar-Test-Signature"')" 1
 
-# The same bytes copied are not streamed again; a share with av = off gives clamd none of its files.
+# The same bytes copied are not streamed again; a share with no-av gives clamd none of its files.
 before=$(count)
 s3 "$BEN" -o /dev/null -X PUT -H "x-amz-copy-source: /fotos/clean.txt" "$U/fotos/clean-copy.txt"
 if command -v smbclient >/dev/null 2>&1; then
     smb "$BEN" roh SMB3_11 "put $T/eicar.com raw.com" >/dev/null
 fi
 sleep 1
-check "a copy of clean bytes and a file of an av = off share are not streamed" "$(count)" "$before"
-check "the av = off share's file is no one's held file" "$(tags roh/raw.com)" ""
+check "a copy of clean bytes and a file of a no-av share are not streamed" "$(count)" "$before"
+check "the no-av share's file is no one's held file" "$(tags roh/raw.com)" ""
 
 # clamd down: a file is let in, tagged unscanned.
 for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done

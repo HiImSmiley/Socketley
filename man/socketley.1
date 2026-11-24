@@ -10772,7 +10772,7 @@ and let in, as mail lets a message in that clamd did not scan, and the log says
 why. Two files are streamed at a time per shard, and up to 10,000 wait; past that
 a file is tagged unscanned. Bytes found clean lately are not streamed again for a
 rename or copy of them. A share's
-.B av = off
+.B no\-av
 keeps its files from clamd. An admin releases a false alarm by removing the tag
 .RB ( "aws s3api delete-object-tagging" ).
 Both are in the audit. The form and the error are mail's
@@ -15936,9 +15936,20 @@ the shares are those its file names, in the grammar of the credentials file:
 .B [name]
 begins a share, then
 .B setting = value
-lines;
+lines and switches, each a bare word on its own line: given means on, left out
+means off, and where a share is on without it the word names the change
+.RB ( no\-av ,
+.BR no\-browseable );
 .B #
-begins a comment. A share is offered to a user who may list its bucket, as a bucket
+begins a comment. The old
+.BR on ,
+.BR off ,
+.BR yes ,
+.BR no ,
+.B true
+and
+.B false
+values are refused with the line and what to write instead. A share is offered to a user who may list its bucket, as a bucket
 is without the file, or whom it gives a right:
 .RS
 .PP
@@ -15950,8 +15961,8 @@ from       = 192.168.1.0/24, 10.0.0.5
 [eingang]
 bucket     = verein           # a folder of the bucket verein
 prefix     = scans/
-read_only  = on
-browseable = off              # not listed; reached by its name
+read_only
+no-browseable                 # not listed; reached by its name
 
 [team]
 bucket     = fotos
@@ -15970,12 +15981,10 @@ A folder of the bucket, such as
 which is the share's root.
 .TP
 .B read_only
-.BR on :
-nothing is written through the share.
+Nothing is written through the share.
 .TP
 .B guest
-.BR on :
-a guest
+A guest
 .RB ( \-\-anonymous )
 reaches it and reads its files, and writes them only when
 .B write
@@ -15988,13 +15997,11 @@ a guest reaches it only from this machine and private networks (127/8, 10/8,
 A guest session cannot sign, which Windows 11 24H2 refuses; macOS, Linux and
 media players take it.
 .TP
-.B browseable
-.BR off :
-left out of the list a client asks for (NetShareEnum), and still reached by its name.
+.B no\-browseable
+Left out of the list a client asks for (NetShareEnum), and still reached by its name.
 .TP
 .B persistent
-.BR on :
-continuously available over SMB 3 (CONTINUOUS_AVAILABILITY): a client's opens
+Continuously available over SMB 3 (CONTINUOUS_AVAILABILITY): a client's opens
 of it are persistent, kept through a restart of the worker (an update) in
 .IR <dir>/.fs/handles.<shard> ,
 their writes committed as the old worker ends, and taken back by the client when
@@ -16081,21 +16088,21 @@ rather than held by one node alone and lost once the home answers. Two shares
 of one bucket may not name two homes. Opens for reading stay on each node.
 .TP
 .B audit
-.BR off ,
 .B writes
 (without it) or
-.BR all :
-what of the share goes into the audit. writes: sign-ins and those refused,
+.BR all ,
+and
+.B no\-audit
+for nothing: what of the share goes into the audit. writes: sign-ins and those refused,
 sign-outs, files made, written (at each commit) and renamed or removed,
 attributes set, refusals; all adds every open for reading. See
 .B Protection
 below.
 .TP
-.B av
-.B off
-keeps what is written through the share from
+.B no\-av
+Keeps what is written through the share from
 .BR \-\-clamav 's
-clamd, such as a share of backups; on without it.
+clamd, such as a share of backups; without it clamd is given every file.
 .TP
 .B worm
 A duration from
@@ -16128,8 +16135,7 @@ a file is not written with: an open to write one, and a rename to one, is
 refused (ACCESS_DENIED). What is there already is read as before.
 .TP
 .B hide_dot
-.BR on :
-a name beginning with a period is shown hidden (FILE_ATTRIBUTE_HIDDEN), as
+A name beginning with a period is shown hidden (FILE_ATTRIBUTE_HIDDEN), as
 Samba's hide dot files does.
 .TP
 .B max_file
@@ -16138,8 +16144,7 @@ The largest file, such as
 a write or a size past it is STATUS_FILE_TOO_LARGE.
 .TP
 .B home
-.BR on :
-each user's share is the folder of its name under the share's, such as
+Each user's share is the folder of its name under the share's, such as
 .B scans/alice/
 for alice, made as the user writes into it; a guest is not offered the share.
 .TP
@@ -16205,8 +16210,7 @@ any other device. Needs a
 .BI from " = mesh:" node\fR.
 .TP
 .B mesh_login
-.B on
-makes an SMB guest sign-in from a member's own mesh address the session of that
+Makes an SMB guest sign-in from a member's own mesh address the session of that
 member's user, with or without
 .BR \-\-anonymous ,
 for clients that sign in as guests (macOS, Linux, a television); the session is
@@ -16218,8 +16222,8 @@ The name of the recycle view at the share's root,
 .B #recycle
 without it (the file cannot write that name, since
 .B #
-begins a comment), or
-.B off
+begins a comment), and
+.B no\-recycle_name
 for none. In a bucket that keeps versions, the view is a folder listing the files
 whose latest version is a delete marker, in the folders they were in: one is read
 as it was, renamed out of the view to restore it (where it was, then where it was
@@ -16307,7 +16311,7 @@ mechanism list of more than 1 KiB is refused, so a client that has not signed
 in holds next to nothing. With
 .BR \-\-anonymous ,
 a client that signs in with no name is a guest: it reaches only the shares with
-.B guest = on
+.B guest
 (without a share file, every bucket, and then only from this machine and private
 networks), reads them, and writes only where
 .B write = *

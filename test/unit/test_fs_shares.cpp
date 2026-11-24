@@ -43,9 +43,9 @@ TEST_CASE("a file of shares is read whole, each with its settings and its defaul
                          "[eingang]\n"
                          "bucket = verein\n"
                          "prefix = scans/\n"
-                         "read_only = on\n"
-                         "browseable = off\n"
-                         "guest = yes\r\n",
+                         "read_only\n"
+                         "no-browseable\n"
+                         "guest\r\n",
                          s, why));
     REQUIRE(s.shares.size() == 2);
     const auto& f = s.shares[0];
@@ -85,10 +85,10 @@ TEST_CASE("every refusal names its line")
     CHECK(refusal("[okay]\nbucket = Not_A_Bucket\n") == "line 2: \"Not_A_Bucket\" is no bucket name");
     CHECK(refusal("[okay]\nprefix = /scans/\n").starts_with("line 2: prefix is a folder"));
     CHECK(refusal("[okay]\nprefix = scans\n").starts_with("line 2: prefix is a folder"));
-    CHECK(refusal("[okay]\nread_only = maybe\n") == "line 2: read_only is on or off, not maybe");
+    CHECK(refusal("[okay]\nread_only = maybe\n").starts_with("line 2: read_only is a switch written as a bare word"));
     CHECK(refusal("[okay]\nfrom = 192.168.1.0/33\n").starts_with("line 2: from is a list of addresses"));
     CHECK(refusal("[okay]\ncolour = blue\n") == "line 2: colour is no share setting");
-    CHECK(refusal("[okay]\njust words\n") == "line 2: a line is [name] or setting = value");
+    CHECK(refusal("[okay]\njust words\n").starts_with("line 2: a line is [name], a switch"));
     CHECK(refusal("[ok\n") == "line 1: a share begins with [name]");
     CHECK(refusal("[a/b]\n").starts_with("line 1: \"a/b\" is no share name"));
     CHECK(refusal("[IPC$]\n").starts_with("line 1: \"IPC$\" is no share name"));
@@ -215,7 +215,7 @@ TEST_CASE("what protects a share's files: audit, av, worm and audit_targets")
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("audit_targets = siem, log\n[akten]\naudit = all\nav = off\nworm = 10y\n[other]\n", s, why));
+    REQUIRE(parse_shares("audit_targets = siem, log\n[akten]\naudit = all\nno-av\nworm = 10y\n[other]\n", s, why));
     CHECK(s.audit_targets == std::vector<std::string>{"siem", "log"});
     using socketley::storage::share_audit_all;
     using socketley::storage::share_audit_writes;
@@ -226,8 +226,8 @@ TEST_CASE("what protects a share's files: audit, av, worm and audit_targets")
     CHECK(s.shares[1].audit == share_audit_writes);
     CHECK(s.shares[1].av);
     CHECK(s.shares[1].worm_ms == 0);
-    CHECK(refusal("[a]\naudit = some\n") == "line 2: audit is off, writes or all, not some");
-    CHECK(refusal("[a]\nav = maybe\n") == "line 2: av is on or off, not maybe");
+    CHECK(refusal("[a]\naudit = some\n") == "line 2: audit is writes or all (no-audit for none), not some");
+    CHECK(refusal("[a]\nav = maybe\n").starts_with("line 2: av is a switch written as a bare word (no-av"));
     CHECK(refusal("[a]\nworm = 30s\n").starts_with("line 2: worm is how long a file stays unchangeable"));
     CHECK(refusal("[a]\nworm = 101y\n").starts_with("line 2: worm is how long"));
     CHECK(refusal("audit_targets = a b\n") == "line 1: audit_targets is a list of --notify-targets names separated by commas");
@@ -237,8 +237,8 @@ TEST_CASE("veto, extensions_denied, hide_dot, max_file, home, recycle and quota"
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("[ablage]\nveto = /*.tmp/.DS_Store/\nextensions_denied = .EXE, js\nhide_dot = on\n"
-                         "max_file = 10G\nhome = on\nrecycle = 30d\nquota = 500G\n", s, why));
+    REQUIRE(parse_shares("[ablage]\nveto = /*.tmp/.DS_Store/\nextensions_denied = .EXE, js\nhide_dot\n"
+                         "max_file = 10G\nhome\nrecycle = 30d\nquota = 500G\n", s, why));
     const auto& r = s.shares[0];
     CHECK(r.veto == std::vector<std::string>{"*.tmp", ".DS_Store"});
     CHECK(r.extensions_denied == std::vector<std::string>{"exe", "js"});
@@ -315,7 +315,7 @@ TEST_CASE("the drives' own settings at their bounds: commit_after, versions, tim
     CHECK(one("squash = two words", r) != "taken");
 }
 
-TEST_CASE("the mesh identity: from = mesh:<node>[/tag:<t>], bind_user = mesh, mesh_login = on")
+TEST_CASE("the mesh identity: from = mesh:<node>[/tag:<t>], bind_user = mesh, mesh_login")
 {
     const auto one = [](const std::string& setting, socketley::storage::share_rule& out)
     {
@@ -348,14 +348,51 @@ TEST_CASE("the mesh identity: from = mesh:<node>[/tag:<t>], bind_user = mesh, me
     REQUIRE(one("protocols = nfs\nfrom = mesh:home\nsquash = AKIA1", r) == "taken");
     CHECK(r.squash == "AKIA1");
     // bind_user and mesh_login name the node through from.
-    REQUIRE(one("from = mesh:home\nbind_user = mesh\nmesh_login = on", r) == "taken");
+    REQUIRE(one("from = mesh:home\nbind_user = mesh\nmesh_login", r) == "taken");
     CHECK(r.bind_user_mesh);
     CHECK(r.mesh_login);
     CHECK(one("bind_user = mesh", r).find("without from = mesh:<node>") != std::string::npos);
-    CHECK(one("from = 10.0.0.0/8\nmesh_login = on", r).find("without from = mesh:<node>") != std::string::npos);
+    CHECK(one("from = 10.0.0.0/8\nmesh_login", r).find("without from = mesh:<node>") != std::string::npos);
     CHECK(one("from = mesh:home\nbind_user = yes", r).find("bind_user is mesh") != std::string::npos);
-    CHECK(one("from = mesh:home\nmesh_login = yes", r).find("mesh_login is on") != std::string::npos);
-    REQUIRE(one("from = mesh:home\nbind_user = off\nmesh_login = off", r) == "taken");
+    CHECK(one("from = mesh:home\nmesh_login = yes", r).find("is written as mesh_login now") != std::string::npos);
+    REQUIRE(one("from = mesh:home", r) == "taken");
     CHECK(!r.bind_user_mesh);
     CHECK(!r.mesh_login);
+}
+
+TEST_CASE("a switch is a bare word: the old on/off/yes/no/true/false forms refused with their line and what to write")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[akten]\nread_only\nguest\npersistent\nhide_dot\nhome\nno-browseable\nno-av\nno-recycle_name\n"
+                         "no-audit\n", s, why));
+    const auto& r = s.shares[0];
+    CHECK(r.read_only);
+    CHECK(r.guest);
+    CHECK(r.persistent);
+    CHECK(r.hide_dot);
+    CHECK(r.home);
+    CHECK_FALSE(r.browseable);
+    CHECK_FALSE(r.av);
+    CHECK(r.recycle_name.empty());
+    CHECK(r.audit == socketley::storage::share_audit_off);
+    // Each old form, and what it is now.
+    CHECK(refusal("[a]\nguest = on\n") == "line 2: guest = on is written as guest now, a bare word on its own line");
+    CHECK(refusal("[a]\nread_only = yes\n") == "line 2: read_only = yes is written as read_only now, a bare word on its own line");
+    CHECK(refusal("[a]\nguest = off\n") == "line 2: guest = off is written as nothing now: leave the line out");
+    CHECK(refusal("[a]\nav = off\n") == "line 2: av = off is written as no-av now, a bare word on its own line");
+    CHECK(refusal("[a]\nbrowseable = false\n") ==
+          "line 2: browseable = false is written as no-browseable now, a bare word on its own line");
+    CHECK(refusal("[a]\nav = on\n") == "line 2: av = on is written as nothing now: leave the line out");
+    CHECK(refusal("[a]\naudit = off\n") == "line 2: audit = off is written as no-audit now, a bare word on its own line");
+    CHECK(refusal("[a]\nrecycle_name = off\n").starts_with("line 2: recycle_name = off is written as no-recycle_name"));
+    CHECK(refusal("[a]\nworm = off\n").find("leave the line out") != std::string::npos);
+    CHECK(refusal("[a]\nrecycle = no\n").find("leave the line out") != std::string::npos);
+    CHECK(refusal("[a]\nfrom = mesh:home\nbind_user = off\n").find("leave the line out") != std::string::npos);
+    CHECK(refusal("[a]\nversions = off\n").starts_with("line 2: versions takes a duration"));
+    // A bare word that turns off what is off, or names what is on, says so; one that is no switch is refused.
+    CHECK(refusal("[a]\nno-guest\n") == "line 2: no-guest is how a share is without guest: leave it out");
+    CHECK(refusal("[a]\nav\n").starts_with("line 2: av is how a share is unless it says no-av"));
+    CHECK(refusal("guest\n") == "line 1: guest is no setting before the first [share]");
+    CHECK(refusal("[a]\nshiny\n").starts_with("line 2: a line is [name], a switch"));
 }

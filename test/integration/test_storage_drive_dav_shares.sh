@@ -47,7 +47,7 @@ write  = cid
 [lesen]
 bucket    = fotos
 prefix    = pub/
-read_only = on
+read_only
 read      = *
 
 [privat]

@@ -91,6 +91,11 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
   failed sign-ins end the connection. `protocols` names smb, nfs, sftp, ftp and
   webdav.
+- a share file's switches are bare words on their own line: `guest`, `read_only`,
+  `persistent`, `hide_dot`, `home`, `mesh_login`, and `no-av`, `no-browseable`,
+  `no-recycle_name`, `no-audit` for what is on without them; `= on`, `= off`, `= yes`,
+  `= no`, `= true` and `= false` are refused with the line and the word to write,
+  and so is `= off` for `worm`, `recycle` and `bind_user` (leave the line out).
 - over SFTP the NIST curves are no longer offered: no `ecdh-sha2-nistp256/384`
   key exchange and no ECDSA P-256 host key (ML-KEM-768 with X25519, X25519, and
   Ed25519 and RSA host keys remain). A client that speaks only the NIST curves is

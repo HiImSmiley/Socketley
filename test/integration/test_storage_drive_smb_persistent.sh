@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Integration test: persistent SMB opens on a share with `persistent = on` outlive the worker. The share is
+# Integration test: persistent SMB opens on a share with `persistent` outlive the worker. The share is
 # continuously available (the tree says CA), a DH2Q asking for a persistent handle is granted one, and after the
 # client's connection is lost and the runtime stopped and started, the open waits in .fs/handles.<shard> with its
 # share modes -- another client's open for writing is a sharing violation -- until the first client reconnects it
@@ -9,7 +9,7 @@
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * persistent = on not reaching the tree (no CONTINUOUS_AVAILABILITY) or
+#   * persistent not reaching the tree (no CONTINUOUS_AVAILABILITY) or
 #     reaching a share without it
 #   * DH2Q's persistent flag not granted on a CA share, or granted elsewhere
 #   * the open not written to the durable file on stop, or not read back at
@@ -38,7 +38,7 @@ cat > "$F" <<'SHARES'
 [ca]
 bucket     = fotos
 prefix     = ca/
-persistent = on
+persistent
 write      = ann
 
 [plain]
@@ -59,7 +59,7 @@ restart() {
 }
 
 o=$(lib ca "$T/ca.json" open)
-check "a share with persistent = on is continuously available" "$(val "$o" ca)" True
+check "a share with persistent is continuously available" "$(val "$o" ca)" True
 check "DH2Q asking for a persistent handle is granted one" "$(val "$o" granted)" 2
 check "and its open locks bytes 0-9" "$(val "$o" locked)" 0x0
 p=$(lib plain "$T/plain.json" open)
@@ -82,7 +82,7 @@ check "closed, the file is the object S3 reads" "$(s3 "$ANN" "$U/fotos/ca/p.txt"
 kept() { cat "$T"/d/.fs/handles.* 2>/dev/null | grep -c .; }
 for _ in $(seq 1 100); do [ "$(kept)" = 0 ] && break; sleep 0.1; done
 check "closed, it is no longer kept for the next worker" "$(kept)" 0
-check "on the share without persistent = on nothing is there to reconnect" \
+check "on the share without persistent nothing is there to reconnect" \
     "$(val "$(lib plain "$T/plain.json" reconnect)" reconnect)" 0xc0000034
 # A CREATE replayed on another channel (multichannel's failover, MS-SMB2 3.3.5.9.10) is answered with the open it made.
 rp=$(lib ca "$T/r.json" replay)

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Integration test: a guest (smbclient -N) on a runtime with --anonymous, from a private address and from a public one
-# (two network namespaces on veth pairs): shares with `guest = on` only, read-only unless `write = *`, through the
+# (two network namespaces on veth pairs): shares with `guest` only, read-only unless `write = *`, through the
 # share's rights even where a bucket policy exists, never from the Internet without `from`; and without a share file
 # no share at all for a public guest.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * a guest that sees a share without `guest = on`, or writes one without `write = *`
+#   * a guest that sees a share without `guest`, or writes one without `write = *`
 #   * a guest refused a guest share because the bucket has a policy (the share's grant not used for guests)
 #   * a guest from a public address that reaches a guest share without `from`, or any share with no share file
 # suite: host
@@ -47,11 +47,11 @@ daemon_start "$BIN"
 cat > "$SOCKETLEY_TMPD/shares" <<SHARES
 [pub]
 bucket = fotos
-guest  = on
+guest
 
 [drop]
 bucket = drop
-guest  = on
+guest
 write  = *
 
 [members]
@@ -76,7 +76,7 @@ check "and reads one, a bucket policy notwithstanding" "$(guest "$NS_PRIV" 10.23
 check "but does not write it without write = *" "$(guest "$NS_PRIV" 10.233.7.1 pub "put $T/x x.txt" | grep -c NT_STATUS_ACCESS_DENIED)" 1
 guest "$NS_PRIV" 10.233.7.1 drop "put $T/x x.txt" >/dev/null
 check "and writes a share with write = *" "$(s3 "$ANN" "$U/drop/x.txt")" x
-check "a share without guest = on is not reached" "$(guest "$NS_PRIV" 10.233.7.1 members ls | grep -cE 'NT_STATUS_(BAD_NETWORK_NAME|ACCESS_DENIED|LOGON_FAILURE)')" 1
+check "a share without guest is not reached" "$(guest "$NS_PRIV" 10.233.7.1 members ls | grep -cE 'NT_STATUS_(BAD_NETWORK_NAME|ACCESS_DENIED|LOGON_FAILURE)')" 1
 check "from a public address a guest is offered nothing" "$(glist "$NS_PUB" 203.0.113.1)" ""
 check "nor reaches a guest share by its name" "$(guest "$NS_PUB" 203.0.113.1 pub ls | grep -c 'a.txt')" 0
 

@@ -44,7 +44,7 @@ bucket = fotos
 [ca]
 bucket     = fotos
 prefix     = ca/
-persistent = on
+persistent
 SHARES
 "$BIN" create storage xs -p "$P1" --dir "$T/d" --credentials "$T/creds" --tls --cert "$T/cert.pem" --key "$T/key.pem" \
     --smb "127.0.0.1:$PS,quic" --shares "$T/shares" --shards 2 -s >"$T/create.out" 2>&1 \
