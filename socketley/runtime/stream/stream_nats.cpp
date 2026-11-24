@@ -530,10 +530,12 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
         err(c, "Maximum Payload Violation", true);
         return true;
     }
+    // An operation nats-server does not know ends the connection after the -ERR, as its parser's error does; a known
+    // one with the wrong number of fields is answered and the connection kept.
     if (o.k == kind::bad_args || o.k == kind::unknown)
     {
         in.remove_prefix(o.used);
-        err(c, "Unknown Protocol Operation", false);
+        err(c, "Unknown Protocol Operation", o.k == kind::unknown);
         return true;
     }
     if (o.k == kind::pub)
