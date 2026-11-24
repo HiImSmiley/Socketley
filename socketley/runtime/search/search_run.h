@@ -271,10 +271,34 @@ private:
         bool ran{false};
         // A hybrid search whose embedder computes vectors and whose query has none: by words alone.
         bool words_only{false};
+        // The actions of the dynamic search rules whose conditions this search meets, in their precedence: documents
+        // pinned at a place, documents' scores scaled (a weight of 0 hides them).  Resolved on the loop, applied
+        // where the search runs.
+        struct rule_pin
+        {
+            std::string id;
+            uint32_t position{0};
+            std::optional<uint64_t> precedence;
+            std::string rule;
+        };
+        struct rule_scale
+        {
+            std::optional<std::vector<std::string>> ids;
+            std::optional<filter_node> filter;
+            double weight{1};
+            std::string rule;
+        };
+        std::vector<rule_pin> pins;
+        std::vector<rule_scale> scales;
+        std::string rule_outcomes;   // an inlineRule's condition outcomes as JSON
     };
     bool prepare_search(const jvalue& q, const who& w, const std::string& uid, bool federated, search_job& job,
                         api_error& err);
     bool finish_search(search_job& job, std::string& out, api_error& err);
+    // The rules (and the query's inlineRule) whose conditions the search `q` of `uid` meets, their actions put in `job`.
+    bool resolve_rules(const jvalue& q, const std::string& uid, search_job& job, api_error& err);
+    // A prepared search run, its rules' actions applied; it reads only the job, so it runs on the query pool too.
+    static bool run_job(search_job& job);
     // A search of one index; false with `err`, the result JSON in `out` otherwise.
     // `work`, which reads nothing of the runtime's own, on the query pool, then `done` on the loop, whose answer goes to
     // the client being served, counted under `api`; false where there is no pool or no client, and nothing ran.

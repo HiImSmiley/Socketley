@@ -55,6 +55,9 @@ struct search_request
     bool contains_enabled{false};
     // Documents only these may see, for rights; null: all.
     const bitmap* allowed{nullptr};
+    // Per partition, the documents the search may find, in that partition's ordinals (the universe a dynamic search
+    // rule narrows); empty for all.  It takes the place of `allowed`.
+    std::vector<bitmap> universe_parts;
     // Every candidate's hit is wanted (a merge across indexes and partitions computes its own page).
     bool exhaustive_totals{false};
     // When ranking stops (steady clock, ns; 0 for never): what is not ranked by then follows in the order it has, as
@@ -114,6 +117,8 @@ struct search_result
     bitmap candidates;
     // Each disjunctive facet's candidates: the words' matches the filters on other fields leave.
     std::vector<std::pair<std::string, bitmap>> facet_candidates;
+    // The runtime's: an inline dynamic search rule's condition outcomes as JSON, for the search's metadata.
+    std::string rule_outcomes;
 };
 
 struct search_error

@@ -2323,7 +2323,7 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     job.federated = federated;
     job.v = v;
     job.views = ix->views();
-    return true;
+    return resolve_rules(scripted ? changed : q, uid, job, err);
 }
 
 bool search_run::finish_search(search_job& job, std::string& out, api_error& err)
@@ -2491,7 +2491,7 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         res = search_result{};
         return true;
     }
-    if (!run_search(job->views, job->req, job->res, job->se, uid))
+    if (!run_job(*job))
     {
         err = api_fail(job->se.code, job->se.message);
         return false;
@@ -2590,7 +2590,7 @@ search_run::response search_run::pooled(request& r, std::string_view api, const 
     st->collecting = false;
     const auto run_all = [st] {
         for (const auto& j : st->jobs)
-            j->ran = run_search(j->views, j->req, j->res, j->se, j->uid);
+            j->ran = run_job(*j);
     };
     const auto again = [this, st, handler]() {
         m_replay = st.get();
@@ -2705,7 +2705,7 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
         counted.method = r.method;
         counted.parts = r.parts;
         m_query_pool->submit(m_query_next++, [job] {
-            job->ran = run_search(job->views, job->req, job->res, job->se, job->uid);
+            job->ran = run_job(*job);
         }, [this, job, c, counted, origin = r.origin, meta = r.include_metadata, qc = q, uid, t0]() mutable {
             response answer_out;
             api_error e;
@@ -2761,7 +2761,8 @@ search_run::response search_run::search_answer(const jvalue& q, const std::strin
             const jvalue* qq = value_at(q, "q");
             return qq && qq->k == jvalue::kind::string ? qq->s : std::string();
         }()) + ",\"queryUid\":" + jstr(uuid_v7()) + ",\"indexUid\":" + jstr(uid) +
-                ",\"primaryKey\":" + (pk ? jstr(*pk) : std::string("null")) + "}";
+                ",\"primaryKey\":" + (pk ? jstr(*pk) : std::string("null")) +
+                (res.rule_outcomes.empty() ? std::string() : ",\"inlineRuleConditionOutcomes\":" + res.rule_outcomes) + "}";
     }
     if (const jvalue* pd = value_at(q, "showPerformanceDetails"); pd && ((pd->k == jvalue::kind::boolean && pd->b) || pd->s == "true"))
         body += ",\"performanceDetails\":{\"search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
@@ -2774,13 +2775,13 @@ search_run::response search_run::r_multi_search(request& r, who& w)
     response out;
     const int64_t t0 = now_ns();
     // Meili-Include-Metadata: each query's metadata as a single search shows its own.
-    const auto metadata_of = [&](const std::string& uid, const jvalue& q) {
+    const auto metadata_of = [&](const std::string& uid, const jvalue& q, const std::string& outcomes = {}) {
         api_index* ix = find_index(uid);
         const auto pk = ix ? ix->current()->primary_key : std::nullopt;
         const jvalue* qq = value_at(q, "q");
         return "{\"query\":" + jstr(qq && qq->k == jvalue::kind::string ? qq->s : std::string()) + ",\"queryUid\":" +
                jstr(uuid_v7()) + ",\"indexUid\":" + jstr(uid) + ",\"primaryKey\":" + (pk ? jstr(*pk) : std::string("null")) +
-               "}";
+               (outcomes.empty() ? std::string() : ",\"inlineRuleConditionOutcomes\":" + outcomes) + "}";
     };
     const auto fail = [&](const api_error& e) {
         out.status = e.status;
@@ -2847,7 +2848,7 @@ search_run::response search_run::r_multi_search(request& r, who& w)
             if (const jvalue* pd = value_at(q, "showPerformanceDetails"); pd && pd->k == jvalue::kind::boolean && pd->b)
                 one += ",\"performanceDetails\":{\"search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
             if (r.include_metadata)
-                one += ",\"metadata\":" + metadata_of(uid->s, q);
+                one += ",\"metadata\":" + metadata_of(uid->s, q, res.rule_outcomes);
             results += (i ? "," : "") + std::string("{\"indexUid\":") + jstr(uid->s) + "," + one.substr(1) + "}";
         }
         out.body = results + "]}";

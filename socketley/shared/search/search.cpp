@@ -5353,8 +5353,14 @@ namespace
 bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
                search_error& err, const std::string& index_uid)
 {
-    if (parts.size() == 1)
+    if (parts.size() == 1 && r.universe_parts.empty())
         return run_search(*parts[0], r, out, err, index_uid);
+    if (parts.size() == 1)
+    {
+        search_request one = r;
+        one.allowed = &r.universe_parts[0];
+        return run_search(*parts[0], one, out, err, index_uid);
+    }
     out = search_result{};
     if (parts.empty())
         return true;
@@ -5380,6 +5386,8 @@ bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const sear
     const uint32_t n = static_cast<uint32_t>(parts.size());
     for (uint32_t k = 0; k < n; ++k)
     {
+        if (!r.universe_parts.empty())
+            each.allowed = k < r.universe_parts.size() ? &r.universe_parts[k] : nullptr;
         if (!run_search(*parts[k], each, results[k], err, index_uid))
             return false;
         out.total += results[k].total;

@@ -23123,7 +23123,44 @@ and filtered by
 .B active
 and by the words of their uid, description and query condition. The uid
 .B __meilisearch_metadata
-is refused.
+is refused. A search applies each active rule whose conditions it meets: the
+.B time
+window
+.RB ( start ,
+.BR end ,
+RFC 3339) holds now, the query is empty or not
+.RB ( isEmpty ),
+it holds every word of
+.B words
+(the first ten of its words counted), and each field of the filter
+condition's
+.B values
+is constrained by the search's filter, in one of its OR groups, so that one of
+the values meets it (CONTAINS, STARTS WITH and the geo rules never do). Its
+.B pin
+actions place a document the search may find at a position counted from 0,
+whatever its score, the rule of lowest precedence placing it where two do;
+its
+.B scale
+actions take the documents of their
+.BR ids ,
+their
+.B filter
+or both, hide them with a weight of 0, or rank them by their scores times the
+weights, each combination of scales searched on its own and merged with the
+rest as Meilisearch merges them (at most 100 pins, 10 scales and 10
+combinations a search). A pinned hit scores 1.0 with
+.B pin
+as its details; a scaled hit's details begin with
+.BR scale .
+A query's
+.B inlineRule
+is applied beside the saved rules, in the place of the one of its uid, and
+with
+.B Meili\-Include\-Metadata
+the metadata says how each of its conditions came out
+.RB ( inlineRuleConditionOutcomes ),
+as Meilisearch Enterprise does.
 .PP
 .B TYPESENSE.
 With

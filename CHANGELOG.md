@@ -225,7 +225,10 @@ file holding one keeps the lines read before it, as any refused file does.
 
 - **A search runtime keeps Meilisearch's dynamic search rules** (`/dynamic-search-rules`, with the experimental
   `dynamicSearchRules` on): rules made, changed, listed, deleted and cleared as Meilisearch's tasks `dsrUpdate`
-  and `dsrClear`, kept over a restart.
+  and `dsrClear`, kept over a restart, and applied in every search whose query, filter and time their conditions
+  meet. A pinned document stands at its position, a scaled one is ranked by its score times the weight, a weight
+  of 0 hides it, and a query's `inlineRule` is applied beside them with its conditions' outcomes in the metadata,
+  as Meilisearch Enterprise does.
 - The experimental features a search runtime turns on are kept over a restart. `Meili-Include-Metadata` gives each
   result of a multi-search its metadata.
 - **A search runtime follows an idp's accounts** (`source=idp://<idp>/users` in its `--schema`, `--search <search>`

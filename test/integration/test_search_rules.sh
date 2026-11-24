@@ -3,8 +3,11 @@
 # Integration test: Meilisearch's dynamic search rules (/dynamic-search-rules, the experimental dynamicSearchRules):
 # refused until the feature is on, a rule made and read back as Meilisearch shows it, a change of one field keeping
 # the others, actions replaced and cleared, the list paged and filtered by active and by words, the reserved uid
-# refused, a deletion and a clear as tasks, the rules kept over a restart.  A rule's conditions are
-# checked when it is written.
+# refused, a deletion and a clear as tasks, the rules kept over a restart.  Then the rules applied in a search: a
+# document pinned at its position (to an empty query only, or to one holding the rule's words), one hidden by a scale
+# of weight 0 where the search's filter meets the rule's, one raised by a scale's weight with the scale first in its
+# details, a rule whose time has not come doing nothing, and an inlineRule beside the saved ones with its conditions'
+# outcomes in the metadata.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -14,7 +17,10 @@
 #   * the list's total, offset or limit wrong, the active or words filter not applied
 #   * __meilisearch_metadata taken as a uid
 #   * a deletion or a clear not a task of no index, or the rules lost when the daemon starts again
-#   * a rule with both isEmpty and words, or a time window ending before it starts, taken
+#   * a pin not at its position, applied to a query its conditions do not meet, or not shown as a pin in the details
+#   * a scale of weight 0 not hiding, a filter condition met by another filter, a weight not raising, or a scaled
+#     hit's details not starting with the scale
+#   * a rule applied before its time, an inlineRule taken while the feature is off, its outcomes not in the metadata
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -35,6 +41,12 @@ search_keys "$T/keys"
 "$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_health "$P"
 code() { jq_py 'print(d.get("code"))'; }
+ids() { jq_py 'print([h["id"] for h in d["hits"]])'; }
+wait_task "$P" "$(api "$P" POST /indexes/products/documents --data '[{"id":1,"title":"red phone case","genre":"acc"},{"id":2,"title":"phone","genre":"tech"},{"id":3,"title":"blue phone","genre":"tech"},{"id":4,"title":"lamp","genre":"home"},{"id":5,"title":"desk","genre":"home"}]' | task_of)" >/dev/null
+wait_task "$P" "$(api "$P" PATCH /indexes/products/settings --data '{"filterableAttributes":["genre"]}' | task_of)" >/dev/null
+
+same "refused while the feature is off, an inlineRule too" \
+    "$(api "$P" POST /indexes/products/search --data '{"q":"lamp","inlineRule":{"uid":"x"}}' | code)" "feature_not_enabled"
 same "refused while the feature is off" \
     "$(api "$P" POST /dynamic-search-rules --data '{}' | code) $(api "$P" PATCH /dynamic-search-rules/a --data '{}' | code)" \
     "feature_not_enabled feature_not_enabled"
@@ -77,9 +89,34 @@ same "a clear takes all, as a dsrClear task" \
     "$(wait_task "$P" "$t") $(api "$P" GET "/tasks/$t" | jq_py 'print(d["type"], d["details"]["deletedDocuments"])') $(api "$P" POST /dynamic-search-rules --data '{}' | jq_py 'print(d["total"])')" \
     "succeeded dsrClear 2 0"
 
+rule() { wait_task "$P" "$(api "$P" PATCH "/dynamic-search-rules/$1" --data "$2" | task_of)" >/dev/null; }
+rule empty-pin '{"precedence":1,"conditions":{"query":{"isEmpty":true}},"actions":{"pin":[{"indexUid":"products","id":"5","position":0}]}}'
+rule words-pin '{"conditions":{"query":{"words":"Lamp"}},"actions":{"pin":[{"id":"5","position":1}]}}'
+rule later '{"conditions":{"time":{"start":"2999-01-01T00:00:00Z"}},"actions":{"pin":[{"id":"4","position":0}]}}'
+rule elsewhere '{"actions":{"pin":[{"indexUid":"other","id":"3","position":0}]}}'
+same "a pin to an empty query only, at its position, the rules of later or of another index doing nothing" \
+    "$(api "$P" POST /indexes/products/search --data '{}' | ids) $(api "$P" POST /indexes/products/search --data '{"q":"desk"}' | ids)" \
+    "[5, 1, 2, 3, 4] [5]"
+same "a pin to a query holding the rule's words, placed after the hits before it, shown as a pin" \
+    "$(api "$P" POST /indexes/products/search --data '{"q":"lamp","showRankingScore":true,"showRankingScoreDetails":true}' | jq_py 'print([h["id"] for h in d["hits"]], d["estimatedTotalHits"], d["hits"][1]["_rankingScore"], d["hits"][1]["_rankingScoreDetails"])')" \
+    "[4, 5] 2 1.0 {'pin': {'order': 0, 'position': 1, 'precedence': None, 'ruleUid': 'words-pin'}}"
+rule hide-tech '{"conditions":{"filter":{"values":{"genre":["tech","x"]}}},"actions":{"scale":[{"ids":["3"],"weight":0}]}}'
+same "a scale of weight 0 hides where the search's filter meets the rule's, and only there" \
+    "$(api "$P" POST /indexes/products/search --data '{"q":"phone","filter":"genre = tech"}' | ids) $(api "$P" POST /indexes/products/search --data '{"q":"phone","filter":"genre = acc OR genre = tech"}' | ids) $(api "$P" POST /indexes/products/search --data '{"q":"phone"}' | jq_py 'print(sorted(h["id"] for h in d["hits"]))')" \
+    "[2] [2, 1] [1, 2, 3]"
+rule promote '{"conditions":{"query":{"words":"phone"}},"actions":{"scale":[{"ids":["1"],"weight":3}]}}'
+same "a weight raises a hit, its scale first in its details" \
+    "$(api "$P" POST /indexes/products/search --data '{"q":"phone","showRankingScoreDetails":true}' | jq_py 'print([h["id"] for h in d["hits"]], list(d["hits"][0]["_rankingScoreDetails"].items())[0], d["hits"][0]["_rankingScoreDetails"]["words"]["order"])')" \
+    "[1, 2, 3] ('scale', {'order': 0, 'actions': [{'ruleUid': 'promote', 'weight': 3.0}], 'totalWeight': 3.0}) 1"
+same "an inlineRule beside the saved rules, its outcomes in the metadata" \
+    "$(api "$P" POST /indexes/products/search -H 'Meili-Include-Metadata: true' --data '{"q":"lamp","inlineRule":{"uid":"preview","actions":{"pin":[{"id":"2","position":0}]}}}' | jq_py 'print([h["id"] for h in d["hits"]], d["metadata"]["inlineRuleConditionOutcomes"])')" \
+    "[2, 5, 4] {'satisfiesActiveCondition': True}"
+same "an inlineRule whose words the query lacks is not applied, and says which" \
+    "$(api "$P" POST /indexes/products/search -H 'Meili-Include-Metadata: true' --data '{"q":"lamp","inlineRule":{"uid":"preview","conditions":{"query":{"words":"lamp shade"}},"actions":{"pin":[{"id":"2","position":0}]}}}' | jq_py 'print([h["id"] for h in d["hits"]], d["metadata"]["inlineRuleConditionOutcomes"])')" \
+    "[4, 5] {'satisfiesActiveCondition': True, 'satisfiesQueryWordsCondition': {'missingWord': {'word': 'shade'}}}"
 same "conditions are checked when a rule is written" \
     "$(api "$P" PATCH /dynamic-search-rules/bad --data '{"conditions":{"query":{"isEmpty":true,"words":"x"}}}' | code) $(api "$P" PATCH /dynamic-search-rules/bad --data '{"conditions":{"time":{"start":"2026-02-01T00:00:00Z","end":"2026-01-01T00:00:00Z"}}}' | code)" \
     "invalid_dynamic_search_rule_conditions invalid_dynamic_search_rule_conditions"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 21 ] || exit 1
