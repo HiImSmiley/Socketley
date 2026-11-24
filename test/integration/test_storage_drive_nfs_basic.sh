@@ -14,6 +14,7 @@
 #   * NFSv4.2: a user.* xattr not kept as the object's x-amz-meta-*, a punched hole not reading back as zeros, a
 #     copy_file_range done by the client reading and writing every byte (COPY/CLONE not had)
 #   * a file a SMB client holds without sharing writes that NFS opens for writing anyway
+#   * an NFS client's read delegation a SMB open to write does not recall, so the client reads what it cached
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -194,6 +195,41 @@ PY
     check "a file a SMB client holds without sharing writes is not opened for writing over NFS" \
         "$([ -n "$out" ] && echo refused || echo written)" refused
     wait "$HP"
+fi
+
+# An NFS client holding a file open to read has a read delegation of it, which a SMB client's open to write recalls:
+# the NFS client returns it (a DELEGRETURN in its mountstats) and reads what SMB wrote, not what it cached.
+if [ -n "$PY" ]; then
+    s3 "$ANN" -o /dev/null -X PUT --data-binary 'before' "$U/fotos/deleg.txt"
+    delegreturns() {
+        awk -v m="$MNT" '$0 ~ ("mounted on " m " ") {f = 1; next} f && /^device / {f = 0} f && $1 == "DELEGRETURN:" {n = $2} END {print n + 0}' \
+            /proc/self/mountstats
+    }
+    sudo -n bash -c "exec 3<'$MNT/deleg.txt'; cat <&3 >/dev/null; sleep 8" &
+    HN=$!
+    sleep 1
+    before=$(delegreturns)
+    "$PY" - "$PS" "$KA" "$SA" <<'PY'
+import sys, uuid
+from smbprotocol.connection import Connection
+from smbprotocol.session import Session
+from smbprotocol.tree import TreeConnect
+from smbprotocol.open import Open, CreateDisposition, FilePipePrinterAccessMask, ShareAccess, ImpersonationLevel, FileAttributes, CreateOptions
+c = Connection(uuid.uuid4(), "127.0.0.1", int(sys.argv[1])); c.connect()
+s = Session(c, sys.argv[2], sys.argv[3]); s.connect()
+t = TreeConnect(s, r"\\127.0.0.1\fotos"); t.connect()
+o = Open(t, "deleg.txt")
+o.create(ImpersonationLevel.Impersonation, FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
+         FileAttributes.FILE_ATTRIBUTE_NORMAL, ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE,
+         CreateDisposition.FILE_OPEN, CreateOptions.FILE_NON_DIRECTORY_FILE)
+o.write(b"after smb!", 0)
+o.close()
+PY
+    for _ in $(seq 1 50); do [ "$(delegreturns)" -gt "$before" ] && break; sleep 0.1; done
+    check "a SMB open to write recalls an NFS client's read delegation (DELEGRETURN)" \
+        "$([ "$(delegreturns)" -gt "$before" ] && echo returned || echo "not returned ($before, $(delegreturns))")" returned
+    check "and the NFS client reads what SMB wrote" "$(cat "$MNT/deleg.txt" 2>&1)" "after smb!"
+    sudo -n kill "$HN" 2>/dev/null; wait "$HN" 2>/dev/null
 fi
 
 # NFSv4.1 mounts and reads the same files.
