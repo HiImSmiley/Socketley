@@ -727,26 +727,54 @@ tier::got tier::read(const std::string& topic, int32_t index, int64_t offset, ui
             break;
         pos = static_cast<uint64_t>(p);
     }
-    // A piece on the disk that holds that position.
+    // The answer begins with the batch that holds the offset, whole even past `max` (KIP-74), not with the index's
+    // entry before it: cut at `max` or at a piece's end, it held only batches before the offset and part of that one,
+    // which a client takes for a message too large and asks for again, at the same offset, without end.
     const std::string prefix = key_of(topic, index) + "/" + std::to_string(seg->base) + "/";
-    std::string hit_key;
-    const cache_entry* hit = cached(prefix, pos, &hit_key);
-    if (!hit)
+    for (int round = 0; round < 16; ++round)
     {
-        fetch_piece(*s, *seg, pos, std::min<uint64_t>(piece_bytes, seg->size > pos ? seg->size - pos : piece_bytes),
-                    std::move(wake), pieces_ahead);
-        return got::pending;
+        std::string hit_key;
+        const cache_entry* hit = cached(prefix, pos, &hit_key);
+        if (!hit)
+        {
+            fetch_piece(*s, *seg, pos, std::min<uint64_t>(piece_bytes, seg->size > pos ? seg->size - pos : piece_bytes),
+                        std::move(wake), pieces_ahead);
+            return got::pending;
+        }
+        uint64_t at = pos;
+        uint32_t first = 0;
+        while (at < hit->start + hit->len)
+        {
+            char h[seglog::batch_header];
+            seglog::batch_view b;
+            if (::pread(hit->fd, h, sizeof h, static_cast<off_t>(at - hit->start)) != static_cast<ssize_t>(sizeof h) ||
+                !seglog::batch_view::parse_header(h, b))
+                return got::none;
+            if (b.last_offset() >= offset)
+            {
+                first = b.size();
+                break;
+            }
+            at += b.size();
+        }
+        // Every batch of this piece lies before the offset: its batch is in the piece after.
+        if (!first)
+        {
+            pos = at;
+            continue;
+        }
+        m_cache.touch(hit_key);
+        ++reads;
+        out.fd = hit->fd;
+        out.pos = at - hit->start;
+        out.len = static_cast<uint32_t>(std::min<uint64_t>(hit->start + hit->len - at, std::max<uint64_t>(max, first)));
+        out.first = offset;
+        // The pieces after this one asked for now, so they are on the disk when the consumer gets to them (after the
+        // span is taken: a fetch answered at once may evict the entry).
+        read_ahead(*s, *seg, hit->start + hit->len, pieces_ahead);
+        return got::ok;
     }
-    m_cache.touch(hit_key);
-    ++reads;
-    out.fd = hit->fd;
-    out.pos = pos - hit->start;
-    out.len = static_cast<uint32_t>(std::min<uint64_t>(hit->start + hit->len - pos, max));
-    out.first = offset;
-    // The pieces after this one asked for now, so they are on the disk when the consumer gets to them (after the
-    // span is taken: a fetch answered at once may evict the entry).
-    read_ahead(*s, *seg, hit->start + hit->len, pieces_ahead);
-    return got::ok;
+    return got::none;
 }
 
 std::string tier::status() const
