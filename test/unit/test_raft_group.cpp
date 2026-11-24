@@ -357,9 +357,9 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     const raft::node_id f = l == 1 ? 2 : 1;
     c.stop(f);
     REQUIRE(c.open(f));
-    // The snapshot's part, before anything is applied: compacted at 15 and 29 applied (the leader's no-op among them),
-    // so twenty proposals at least.
-    CHECK(c.m[f].sm.size() >= 20);
+    // The snapshot's part, before anything is applied: its index is 20 at least (checked above), and one entry of it is
+    // the leader's no-op, so nineteen proposals at least (applied in batches, the compaction can land at 20 exactly).
+    CHECK(c.m[f].sm.size() >= 19);
     c.caught_up();
     CHECK(c.m[f].sm == expected({{"a", 35}}));
 
