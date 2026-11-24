@@ -322,6 +322,7 @@ def scenario(port):
     out["stream create other config"] = err(j.req("$JS.API.STREAM.CREATE.ORDERS", dict(cfg, subjects=["other.*"])))
     out["stream create overlap"] = err(j.req("$JS.API.STREAM.CREATE.MORE", dict(cfg, name="MORE")))
     out["stream create name mismatch"] = err(j.req("$JS.API.STREAM.CREATE.X", dict(cfg, name="Y", subjects=["y"])))
+    out["stream create invalid name"] = err(j.req("$JS.API.STREAM.CREATE.a*b", dict(cfg, name="a*b", subjects=["ab"])))
     acks = []
     for i in range(3):
         acks.append(masked(j.req("orders.%s" % "abc"[i], b"m%d" % i)))

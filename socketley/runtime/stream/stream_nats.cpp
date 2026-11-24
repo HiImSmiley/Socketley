@@ -1306,8 +1306,13 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             return fail(type, 403, 10003, "authorization violation");
         if (action == "CREATE" || action == "UPDATE")
         {
-            if (str_of(doc, "name", name) != name || !valid_subject(name, false) || name.find('.') != std::string::npos)
-                return fail(type, 400, 10058, "stream name in subject does not match request");
+            // nats-server's codes: 10056 for a body naming another stream than the subject, 10052 (an invalid
+            // configuration, which it answers 500) for a name it cannot be: empty, or with '.', '*', '>', '\\', '/'
+            // or white space anywhere in it.
+            if (str_of(doc, "name", name) != name)
+                return fail(type, 400, 10056, "stream name in subject does not match request");
+            if (!valid_subject(name, false) || name.find_first_of(".*>\\/ \t\r\n") != std::string::npos)
+                return fail(type, 500, 10052, "stream name is required and can not contain '.', '*', '>', '\\', '/'");
             js_stream* had = stream_named(name);
             // The same stream asked again is had again; another configuration under its name is refused, as
             // nats-server refuses it: every setting the stream keeps compared with its default where unnamed.
