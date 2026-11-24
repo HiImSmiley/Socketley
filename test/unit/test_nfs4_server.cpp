@@ -565,6 +565,7 @@ struct opened
     std::string sid;
     uint32_t deleg{0};
     uint32_t why{~0u};   // OPEN_DELEGATE_NONE_EXT's reason
+    std::string deleg_sid;   // a read or write delegation's stateid
 };
 
 // SEQUENCE, the share's folder, OPEN; the OPEN's status, stateid and delegation type.
@@ -595,6 +596,8 @@ opened open_file(client& c, const std::string& name, uint32_t access, uint32_t d
     o.deleg = r.r->u32();
     if (o.deleg == 3)
         o.why = r.r->u32();
+    if (o.deleg == 1 || o.deleg == 2)
+        o.deleg_sid.assign(r.r->fixed(16));
     REQUIRE(r.r->ok());
     return o;
 }
@@ -950,6 +953,21 @@ TEST_CASE("one connection: COMPOUNDs of a session run side by side, one of no se
     CHECK(a.c->queued() == 0);
 }
 
+// SEQUENCE, the file `name`, DELEGRETURN of `sid`: its status.
+uint32_t deleg_return(client& c, const std::string& name, const std::string& sid)
+{
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(at_file(c, name, n));
+    w.u32(op_delegreturn);
+    w.fixed(sid);
+    result r = c.run(w.out(), n + 1);
+    skip_to_file(r);
+    const uint32_t got = r.r->u32();
+    REQUIRE(got == op_delegreturn);
+    return r.r->u32();
+}
+
 TEST_CASE("delegations: a read delegation given over a back channel, recalled when another client opens to write")
 {
     client a;
@@ -961,8 +979,10 @@ TEST_CASE("delegations: a read delegation given over a back channel, recalled wh
     client b(a, "another client");
     b.open_session();
     a.sent.clear();
-    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
-    // The lease broken: a CB_COMPOUND (a CALL of the client's callback program, CB_COMPOUND) on a's connection.
+    // The OPEN waits (DELAY) while the delegation is recalled: a CB_COMPOUND (a CALL of the client's callback
+    // program, CB_COMPOUND) on a's connection, once however often b asks.
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
     REQUIRE(a.sent.size() == 1);
     xdr::reader cb(a.sent.front());
     cb.u32();
@@ -971,6 +991,9 @@ TEST_CASE("delegations: a read delegation given over a back channel, recalled wh
     CHECK(cb.u32() == 0x40000000u);
     CHECK(cb.u32() == 1);
     CHECK(cb.u32() == 1);
+    // Returned: b's OPEN is had.
+    CHECK(deleg_return(a, "a.txt", o.deleg_sid) == ok);
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
 }
 
 TEST_CASE("delegations: an OPEN wanting none (WANT_NO_DELEG) is answered OPEN_DELEGATE_NONE_EXT, WND4_NOT_WANTED, "
@@ -1043,7 +1066,7 @@ TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SES
     b.open_session();
     REQUIRE(open_file(a, "a.txt", share_access_read, 0, false).deleg == 1);
     a.sent.clear();
-    REQUIRE(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
     REQUIRE(a.sent.size() == 1);
     CHECK(callback_cred(a.sent.front()) == "cb host 17 19");
     {
@@ -1059,9 +1082,69 @@ TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SES
     }
     REQUIRE(open_file(a, "b.txt", share_access_read, 0, false).deleg == 1);
     a.sent.clear();
-    REQUIRE(open_file(b, "b.txt", share_access_write, 0, false).status == ok);
+    CHECK(open_file(b, "b.txt", share_access_write, 0, false).status == delay);
     REQUIRE(a.sent.size() == 1);
     CHECK(callback_cred(a.sent.front()) == "cb host 29 31");
+}
+
+// SEQUENCE alone: its status flags.
+uint32_t sequence_flags(client& c)
+{
+    xdr::writer w;
+    c.sequence(w, ++c.seq);
+    result r = c.run(w.out(), 1);
+    REQUIRE(r.next(op_sequence, ok));
+    r.r->fixed(16);
+    for (int i = 0; i < 4; ++i)
+        r.r->u32();
+    return r.r->u32();
+}
+
+TEST_CASE("delegations: one not returned within a lease of its recall is revoked -- the OPEN in its way had, its "
+          "stateid DELEG_REVOKED to READ and TEST_STATEID, SEQUENCE saying so until FREE_STATEID (pynfs DELEG8)")
+{
+    client a;
+    a.open_session(4, true);
+    client b(a, "another client");
+    b.open_session();
+    const opened o = open_file(a, "a.txt", share_access_read, 0, false);
+    REQUIRE(o.deleg == 1);
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
+    // Still within the lease: DELAY again. A lease after the recall: revoked, and b's OPEN is had.
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
+    CHECK(sequence_flags(a) == 0);
+    a.st.states[o.deleg_sid.substr(4)].recalled_ms -= static_cast<int64_t>(a.cfg.lease_secs) * 1000 + 1;
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "a.txt", n));
+        w.u32(op_read);
+        w.fixed(o.deleg_sid);
+        w.u64(0);
+        w.u32(100);
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.next(op_read, deleg_revoked));
+    }
+    CHECK(sequence_flags(a) == 0x40u);   // SEQ4_STATUS_RECALLABLE_STATE_REVOKED
+    CHECK(deleg_return(a, "a.txt", o.deleg_sid) == deleg_revoked);
+    {
+        xdr::writer w;
+        a.sequence(w, ++a.seq);
+        w.u32(op_test_stateid);
+        w.u32(1);
+        w.fixed(o.deleg_sid);
+        w.u32(op_free_stateid);
+        w.fixed(o.deleg_sid);
+        result r = a.run(w.out(), 3);
+        skip_sequence(r);
+        REQUIRE(r.next(op_test_stateid, ok));
+        REQUIRE(r.r->u32() == 1);
+        CHECK(r.r->u32() == deleg_revoked);
+        CHECK(r.next(op_free_stateid, ok));
+    }
+    CHECK(sequence_flags(a) == 0);
 }
 
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")

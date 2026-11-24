@@ -1073,6 +1073,15 @@ void connection::step(std::shared_ptr<compound> c)
                 done(c, opnum, bad_stateid);
                 return;
             }
+            // A revoked delegation is the client's to free (RFC 8881 8.2.4).
+            if (it->second.revoked)
+            {
+                if (const auto cl = m_st.clients.find(it->second.client); cl != m_st.clients.end() && cl->second.revoked)
+                    --cl->second.revoked;
+                m_st.states.erase(it);
+                done(c, opnum, ok);
+                return;
+            }
             if (it->second.lock_of.empty())
             {
                 done(c, opnum, locks_held);
@@ -1100,6 +1109,11 @@ void connection::step(std::shared_ptr<compound> c)
             if (it == m_st.states.end() || !it->second.deleg)
             {
                 done(c, opnum, bad_stateid);
+                return;
+            }
+            if (it->second.revoked)
+            {
+                done(c, opnum, deleg_revoked);
                 return;
             }
             if (it->second.handle)
@@ -1463,7 +1477,9 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     w.u32(slotid);
     w.u32(static_cast<uint32_t>(s->second.slots.size() - 1));
     w.u32(static_cast<uint32_t>(s->second.slots.size() - 1));
-    w.u32(0);   // status flags
+    // SEQ4_STATUS_RECALLABLE_STATE_REVOKED while the client has a revoked delegation it has not freed.
+    const auto holder = m_st.clients.find(s->second.client);
+    w.u32(holder != m_st.clients.end() && holder->second.revoked ? 0x40u : 0u);
     done(c, op_sequence, ok, w.out());
 }
 
@@ -2348,6 +2364,13 @@ void connection::do_open(const std::shared_ptr<compound>& c)
         *opened = [this, alive, c, share, who, key, share_access, want, share_deny, owner_client, open_owner,
                    self = std::weak_ptr(opened)](fs::node node, std::shared_ptr<fs::staging> made, bool retried)
         {
+            // Another client's delegation in the way: recalled, and this OPEN asked again (DELAY) until it is
+            // returned or revoked.
+            if (!made && deleg_in_way(share, key, owner_client, share_access & share_access_write))
+            {
+                done(c, op_open, delay);
+                return;
+            }
             fs::open_ask ask;
             ask.uses = ((share_access & share_access_read) ? fs::use_read : 0) |
                        ((share_access & share_access_write) ? fs::use_write : 0);
@@ -2546,6 +2569,11 @@ void connection::do_read(const std::shared_ptr<compound>& c)
         done(c, op_read, bad_stateid);
         return;
     }
+    if (revoked(sid))
+    {
+        done(c, op_read, deleg_revoked);
+        return;
+    }
     if (!c->has_cur)
     {
         done(c, op_read, nofilehandle);
@@ -2691,6 +2719,11 @@ void connection::do_write(const std::shared_ptr<compound>& c)
     if (!sid_known)
     {
         done(c, op_write, bad_stateid);
+        return;
+    }
+    if (revoked(sid))
+    {
+        done(c, op_write, deleg_revoked);
         return;
     }
     state_table::open_state* s = state_of(sid);
@@ -3706,7 +3739,8 @@ void connection::do_test_stateid(const std::shared_ptr<compound>& c)
     for (uint32_t i = 0; i < n && c->args.ok(); ++i)
     {
         const std::string sid(c->args.fixed(16));
-        w.u32(m_st.states.contains(sid.substr(4)) ? ok : bad_stateid);
+        const auto it = m_st.states.find(sid.substr(4));
+        w.u32(it == m_st.states.end() ? bad_stateid : it->second.revoked ? deleg_revoked : ok);
     }
     if (!c->args.ok())
     {
@@ -3748,7 +3782,7 @@ void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& s
     // open that came before it.
     for (const auto& [o, st] : m_st.states)
         if (st.key == key && st.share.name == share.name &&
-            ((st.deleg && st.client == client) || (!st.deleg && st.write && st.client != client)))
+            ((st.deleg && !st.revoked && st.client == client) || (!st.deleg && st.write && st.client != client)))
         {
             none();
             return;
@@ -3817,11 +3851,58 @@ void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& s
     });
 }
 
+bool connection::revoked(std::string_view stateid) const
+{
+    if (stateid.size() != 16)
+        return false;
+    const auto it = m_st.states.find(std::string(stateid.substr(4)));
+    return it != m_st.states.end() && it->second.revoked;
+}
+
+bool connection::deleg_in_way(const fs::share& share, const std::string& key, uint64_t client, bool write)
+{
+    // A read delegation is in the way of an open to write, a write delegation of any (RFC 8881 10.4.1); the
+    // client's own are not.
+    std::vector<std::string> in_way;
+    for (const auto& [o, st] : m_st.states)
+        if (st.deleg && !st.revoked && st.client != client && st.key == key && st.share.name == share.name &&
+            (write || st.deleg == 2))
+            in_way.push_back(o);
+    const int64_t now = socketley::wall::now_ms();
+    const int64_t lease = static_cast<int64_t>(m_cfg.lease_secs) * 1000;
+    bool wait = false;
+    for (const std::string& o : in_way)
+    {
+        auto d = m_st.states.find(o);
+        if (d->second.recalled_ms == 0)
+        {
+            recall(o);   // which, with no back channel to tell the client, gives the delegation up
+            wait = wait || m_st.states.contains(o);
+            continue;
+        }
+        if (now - d->second.recalled_ms < lease)
+        {
+            wait = true;
+            continue;
+        }
+        // Not returned within a lease of its recall: revoked, its lease let go, its stateid kept for the client to
+        // be told of and free.
+        if (d->second.handle)
+            d->second.handle->closing([](bool, bool) {});
+        d->second.handle.reset();
+        d->second.revoked = true;
+        if (const auto cl = m_st.clients.find(d->second.client); cl != m_st.clients.end())
+            ++cl->second.revoked;
+    }
+    return wait;
+}
+
 void connection::recall(const std::string& other)
 {
     const auto d = m_st.states.find(other);
-    if (d == m_st.states.end() || !d->second.deleg)
+    if (d == m_st.states.end() || !d->second.deleg || d->second.revoked || d->second.recalled_ms)
         return;
+    d->second.recalled_ms = socketley::wall::now_ms();
     const auto s = m_st.sessions.find(d->second.session);
     const auto alive = s == m_st.sessions.end() ? std::shared_ptr<bool>() : s->second.back_alive.lock();
     if (!alive || !*alive || !s->second.back_send)

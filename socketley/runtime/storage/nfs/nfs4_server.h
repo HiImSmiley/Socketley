@@ -65,6 +65,8 @@ public:
         std::string create_reply;
         // RECLAIM_COMPLETE came: what it had before the start is reclaimed.
         bool        reclaim_done{false};
+        // Its delegations revoked and not yet freed (FREE_STATEID): SEQUENCE says so (RECALLABLE_STATE_REVOKED).
+        uint32_t    revoked{0};
     };
     struct slot
     {
@@ -112,6 +114,10 @@ public:
         // A delegation (RFC 8881 10.2): read or write, its lease held by an open of its own, recalled over the back
         // channel of `session` when another client's open breaks it.
         uint32_t    deleg{0};
+        // When it was recalled (0: not yet), and whether it was revoked, not returned within the lease after: its
+        // stateid answers DELEG_REVOKED until the client frees it (RFC 8881 10.2.1, 8.2.4).
+        int64_t     recalled_ms{0};
+        bool        revoked{false};
         std::string session;
         std::string fh;
         std::shared_ptr<fs::handle>  handle;
@@ -306,6 +312,11 @@ private:
     void delegate(const std::shared_ptr<compound>& c, const fs::share& share, const std::string& key,
                   const std::string& fh, bool write, uint32_t want, std::function<void(std::string)> then);
     void recall(const std::string& other);
+    // Whether an OPEN of `key` by `client` (to write where `write`) must wait (NFS4ERR_DELAY) for a delegation another
+    // client holds of it: one in its way is recalled, and revoked once a lease has gone by since.
+    bool deleg_in_way(const fs::share& share, const std::string& key, uint64_t client, bool write);
+    // A revoked delegation's stateid, which READ, WRITE and DELEGRETURN answer DELEG_REVOKED.
+    bool revoked(std::string_view stateid) const;
     void do_verify(const std::shared_ptr<compound>& c, bool want_same);
     // NFSv4.2.
     void do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum);
