@@ -1747,6 +1747,8 @@ void connection::retry_locks()
                 {
                     p->handle->written();
                     track_locks(*p, q->second.ranges, false);
+                    if (q->second.lock_bucket)
+                        p->lock_seq[q->second.lock_bucket - 1] = static_cast<uint8_t>(q->second.lock_number + 1);
                 }
                 complete(aid, status::success, build_empty());
             }
@@ -5101,9 +5103,28 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
         r(refused, {});
         return;
     }
+    // Lock replay (MS-SMB2 3.3.5.14): of a resilient handle on 2.1, or on SMB 3 a durable, resilient or persistent one
+    // or any of a connection that does multichannel (smbtorture smb2.lock.replay_smb3_specification_multi),
+    // a LOCK whose bucket (1..64) holds its number already is one the client sent again after losing the answer --
+    // a success, nothing done twice; another empties the bucket first and fills it once granted.
+    uint32_t bucket = 0;
+    const uint8_t number = static_cast<uint8_t>(q.sequence & 0xF);
+    if ((m_dialect == dialect_210 && o->resilient) ||
+        (m_dialect >= dialect_300 &&
+         (o->durable || o->resilient || o->persistent || (m_capabilities & cap_multi_channel))))
+        if (const uint32_t b = (q.sequence >> 4) & 0x0FFFFFFF; b >= 1 && b <= 64)
+        {
+            if (o->lock_seq[b - 1] == number + 1)
+            {
+                r(status::success, build_empty());
+                return;
+            }
+            o->lock_seq[b - 1] = 0;
+            bucket = b;
+        }
     const bool wait = !unlock && !(q.locks.front().flags & lock_fail_immediately);
     auto alive = m_alive;
-    o->handle->lock(ranges, unlock, [this, alive, w, h, vid, ranges, wait, unlock, refused, r](fs::fs_err e)
+    o->handle->lock(ranges, unlock, [this, alive, w, h, vid, ranges, wait, unlock, refused, bucket, number, r](fs::fs_err e)
     {
         if (!*alive)
             return;
@@ -5116,6 +5137,8 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
                 if (!unlock)
                     p->handle->written();
                 track_locks(*p, ranges, unlock);
+                if (bucket && refused == status::success)
+                    p->lock_seq[bucket - 1] = static_cast<uint8_t>(number + 1);
             }
             r(refused, refused == status::success ? build_empty() : std::string{});
             return;
@@ -5139,6 +5162,8 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
         p.channel = w->channel;
         p.vid = vid;
         p.ranges = ranges;
+        p.lock_bucket = bucket;
+        p.lock_number = number;
         m_pending.emplace(aid, std::move(p));
         w->async_id = aid;
         w->went_async.push_back(aid);
@@ -7161,6 +7186,7 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
             return;
         }
         o->durable = true;
+        o->resilient = true;
         o->durable_ms = ms ? ms : 60000;
         o->create_guid.clear();
         r(status::success, build_ioctl(q.ctl_code, q.id, {}));

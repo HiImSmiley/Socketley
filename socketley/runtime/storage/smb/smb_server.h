@@ -354,6 +354,10 @@ private:
         // A durable open (DHnQ, DH2Q): kept for `durable_ms` when its connection is lost, a v2 one by its CreateGuid.
         bool       durable{false};
         uint32_t   durable_ms{0};
+        // Made resilient by FSCTL_LMR_REQUEST_RESILIENCY (durable too), which SMB 2.1's lock replay asks of it.
+        bool       resilient{false};
+        // Its LOCKs' sequence numbers by bucket (Open.LockSequenceArray, MS-SMB2 3.3.5.14): 0 none, else number + 1.
+        std::array<uint8_t, 64> lock_seq{};
         std::string create_guid;
         // Persistent too: written to the durable table's file, so a worker started again keeps it; and what it was
         // opened with, which the next worker opens it with again.
@@ -515,6 +519,9 @@ private:
         uint32_t channel{0};
         uint64_t vid{0};
         std::vector<fs::range_req> ranges;
+        // A LOCK's bucket and number, recorded in its open once it is granted (0: none).
+        uint32_t lock_bucket{0};
+        uint8_t  lock_number{0};
         // Its interim answer is still in the frame being answered, so its final one waits for that to go.
         bool     interim_out{false};
         bool     trying{false};

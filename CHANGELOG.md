@@ -392,6 +392,12 @@ Three more come with the fleet:
   (x-amz-meta-mtime in the same form), and to the ns for NFS and rsync. SMB's FileBasicInformation
   takes each time as given (smbtorture's timestamps.time_t_*). An object written before keeps its
   times, read from the old field, which is still written where the times fit it.
+- SMB lock replay (MS-SMB2 3.3.5.14): a LOCK a client sends again after losing
+  its answer, with the same LockSequence bucket and number, is answered success
+  and not done twice. This holds for a resilient handle on SMB 2.1, and on SMB 3
+  for a durable, resilient or persistent handle, or any handle of a connection
+  that does multichannel. Before, the second LOCK was refused as a conflict with
+  the first.
 - SMB server-side copy (FSCTL_SRV_COPYCHUNK) answers a failure with what it
   wrote before it: a chunk past the source's end copies the chunks before it and
   ends with INVALID_VIEW_SIZE, a lock in the way FILE_LOCK_CONFLICT with nothing

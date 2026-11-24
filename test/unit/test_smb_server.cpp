@@ -502,12 +502,12 @@ struct client
     }
 
     // A LOCK of `els` (offset, length, flags), its header in `h`.
-    uint32_t lock(const file_id& id, const std::vector<lock_element>& els, header* out = nullptr)
+    uint32_t lock(const file_id& id, const std::vector<lock_element>& els, header* out = nullptr, uint32_t sequence = 0)
     {
         std::string b;
         p16(b, 48);
         p16(b, static_cast<uint16_t>(els.size()));
-        p32(b, 0);
+        p32(b, sequence);
         b += id_bytes(id);
         for (const lock_element& e : els)
         {
@@ -3249,5 +3249,73 @@ TEST_CASE("file controls ask the access Windows asks: a sparse flag, compression
     REQUIRE(c.close(f) == status::success);
     REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000002) == status::success);
     CHECK(ioctl(fsctl_set_zero_data, f, range, h) == status::success);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("a LOCK sent again with its bucket's number is a replay on a resilient or durable handle, a new request on another")
+{
+    // smbtorture smb2.lock.replay_broken_windows, replay_smb3_specification_* (MS-SMB2 3.3.5.14).
+    client c;
+    c.cfg.durable = std::make_shared<durable_table>();
+    c.conn = std::make_unique<connection>(c.cfg, c.store, "127.0.0.1:1234",
+                                          [&c](std::string f) { c.sent.push_back(std::move(f)); }, [&c] { return c.now_ft; });
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const std::vector<lock_element> take{{0, 100, lock_exclusive | lock_fail_immediately}};
+    const std::vector<lock_element> give{{0, 100, lock_unlock}};
+    file_id f;
+    // A handle neither durable nor resilient: the same LOCK again is another, which its own lock refuses.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.lock(f, take, nullptr, 0x11) == status::success);
+    CHECK(c.lock(f, take, nullptr, 0x11) == status::lock_not_granted);
+    REQUIRE(c.lock(f, give, nullptr, 0x12) == status::success);
+    // Made resilient: the bucket's number again is a replay, answered success with nothing done twice.
+    std::string res;
+    p32(res, 1000);
+    p32(res, 0);
+    std::string b;
+    p16(b, 57);
+    p16(b, 0);
+    p32(b, fsctl_lmr_request_resiliency);
+    b += client::id_bytes(f);
+    p32(b, 64 + 56);
+    p32(b, static_cast<uint32_t>(res.size()));
+    p32(b, 0);
+    p32(b, 0);
+    p32(b, 0);
+    p32(b, 0);
+    p32(b, 1);
+    p32(b, 0);
+    header h;
+    c.send(cmd::ioctl, b + res, h);
+    REQUIRE(h.status == status::success);
+    REQUIRE(c.lock(f, take, nullptr, 0x11) == status::success);
+    CHECK(c.lock(f, take, nullptr, 0x11) == status::success);           // replay
+    CHECK(c.lock(f, take, nullptr, 0x12) == status::lock_not_granted);   // a new one, refused; the bucket emptied
+    CHECK(c.lock(f, take, nullptr, 0x12) == status::lock_not_granted);
+    REQUIRE(c.lock(f, give, nullptr, 0x13) == status::success);
+    CHECK(c.lock(f, give, nullptr, 0x13) == status::success);           // the unlock's replay
+    // Bucket 0 is none: no replay is looked for.
+    REQUIRE(c.lock(f, take, nullptr, 0x01) == status::success);
+    CHECK(c.lock(f, take, nullptr, 0x01) == status::lock_not_granted);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("on SMB 3 a connection that does multichannel has its LOCKs replayed on any handle")
+{
+    // smbtorture smb2.lock.replay_smb3_specification_multi (MS-SMB2 3.3.5.14): a handle neither durable nor resilient.
+    client c;
+    client other(&c.store);
+    two_on_one_shard(c, other);   // a shard that takes bindings, so the connection does multichannel
+    c.offer_caps = cap_large_mtu | cap_multi_channel;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const std::vector<lock_element> take{{0, 100, lock_exclusive | lock_fail_immediately}};
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.lock(f, take, nullptr, 0x11) == status::success);
+    CHECK(c.lock(f, take, nullptr, 0x11) == status::success);
     REQUIRE(c.close(f) == status::success);
 }
