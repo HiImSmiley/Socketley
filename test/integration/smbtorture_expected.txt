@@ -120,12 +120,7 @@ smb2.streams.delete	open (share-lead, 2026-11-24): streams.c:716: status was NT_
 smb2.timestamps.test_close_not_attrib	open (share-lead, 2026-11-24): timestamps.c:60: status was NT_STATUS_OBJECT_NAME_INVALID, expected NT_STATUS_OK: smb2_create failed
 smb2.timestamps.time_t_15032385535	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
 smb2.timestamps.time_t_10000000000	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
-smb2.timestamps.time_t_4294967295	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
-smb2.timestamps.time_t_1	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
 smb2.timestamps.time_t_0	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
-smb2.timestamps.time_t_-1	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
-smb2.timestamps.time_t_-2	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
-smb2.timestamps.time_t_1968	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
 smb2.timestamps.delayed-write-vs-seteof	open (share-lead, 2026-11-24): timestamps.c:585: setinfo EOF hasn't updated writetime
 smb2.timestamps.delayed-write-vs-flush	open (share-lead, 2026-11-24): timestamps.c:755: finfo.all_info.out.write_time was Tue Nov 24 02:40:45 2026 CET, expected Tue Nov 24 02:40:45 2026 CET: Writetime not updated
 smb2.timestamps.delayed-write-vs-setbasic	open (share-lead, 2026-11-24): timestamps.c:936: Expression `ret' failed: failed
