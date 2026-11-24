@@ -55,10 +55,14 @@ print("end")
 PY
 )
 
-"$BIN" stop psnap >/dev/null 2>&1
-for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$P " || break; sleep 0.1; done
 dir=$(find "$T/data" -type d -name 'ids-0' | head -1)
 [ -n "$dir" ] && ok || bad "the partition's directory" "$(find "$T/data" -maxdepth 3)"
+# Stopped, and its clean close done: a stop answers before the worker's close has written the clean mark (its last
+# step, after the recovery point), which must not land after the cut below.
+"$BIN" stop psnap >/dev/null 2>&1
+for _ in $(seq 1 100); do [ -e "$dir/.clean" ] && break; sleep 0.1; done
+[ -e "$dir/.clean" ] && ok || bad "the stop's clean close leaves its mark" "$(ls -a "$dir")"
+sleep 1
 snaps=$(ls "$dir"/*.snapshot 2>/dev/null | sort)
 [ -n "$snaps" ] && ok || bad "rolls wrote producer snapshots" "$(ls "$dir")"
 newest=$(basename "$(tail -1 <<<"$snaps")" .snapshot); newest=$((10#$newest))
