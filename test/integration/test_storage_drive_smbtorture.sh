@@ -12,7 +12,8 @@
 #   * a case that waits for an answer the drive never gives: after a suite runs out of time (SMBTORTURE_SUITE_SECS,
 #     default 900) its cases not reached run one by one, and one still waiting at SMBTORTURE_CASE_SECS (120) is the
 #     red <case>.timeout
-#   * the list going stale: a case listed as red that is green
+#   * the list going stale: a case listed as red that is green -- unless its reason begins "flaky:" (a case whose
+#     outcome hangs on timing, as dir.many on dir.one's leftover file), which may go either way
 # SMBTORTURE names the binary (default: smbtorture on PATH); the list was made with 4.23.13, and another version may
 # differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only.
 # suite: isolated
@@ -85,7 +86,9 @@ for suite in $SUITES; do
             success:)
                 # Listed as waiting for ever (<case>.timeout) and green now is as stale as listed red.
                 [ -z "${listed[$full]+x}" ] && [ -n "${listed[$full.timeout]+x}" ] && full="$full.timeout"
-                if [ -n "${listed[$full]+x}" ]; then
+                if [ -n "${listed[$full]+x}" ] && [ "${listed[$full]#flaky:}" != "${listed[$full]}" ]; then
+                    PASS=$((PASS + 1))
+                elif [ -n "${listed[$full]+x}" ]; then
                     now_green=$((now_green + 1))
                     echo "  FAIL [$full]: green now -- take it off the list (it said: ${listed[$full]})"
                 else

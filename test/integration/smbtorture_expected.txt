@@ -20,7 +20,7 @@ smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DAC
 smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
-smb2.delete-on-close-perms.READONLY	open (share-lead, 2026-11-24): (delete-on-close.c:192) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_OK
+smb2.delete-on-close-perms.READONLY	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.dir.one	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
 smb2.dosmode.dosmode	open (share-lead, 2026-11-24): dosmode.c:100: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: smb2_create failed
 smb2.getinfo.complex	a folder's named stream (testsmb2_dir:streamtwo): the drive keeps streams of files only (share_P76 8.2.5)
@@ -64,16 +64,12 @@ smb2.session.anon-encryption3	an anonymous session: the drive admits none withou
 smb2.session.anon-signing1	an anonymous session: the drive admits none without a guest share
 smb2.session.anon-signing2	an anonymous session: the drive admits none without a guest share
 smb2.setinfo.setinfo	open (share-lead, 2026-11-24): (setinfo.c:218) BASIC_INFORMATION - NT_STATUS_OK (should be NT_STATUS_INVALID_PARAMETER)
-smb2.streams.dir	open (share-lead, 2026-11-24): streams.c:234: status was NT_STATUS_INVALID_PARAMETER, expected NT_STATUS_NOT_A_DIRECTORY: CHECK_STATUS
-smb2.streams.io	open (share-lead, 2026-11-24): check_stream("Second Stream:*") failed
-smb2.streams.sharemodes	open (share-lead, 2026-11-24): streams.c:615: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
-smb2.streams.names	open (share-lead, 2026-11-24): streams.c:894: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
-smb2.streams.rename	open (share-lead, 2026-11-24): streams.c:1412: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: RENAME_INFORMATION
-smb2.streams.rename2	open (share-lead, 2026-11-24): streams.c:1498: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: CHECK_STATUS
-smb2.streams.create-disposition	open (share-lead, 2026-11-24): (streams.c:154) expected 1 streams, got 2
-smb2.streams.attributes1	open (share-lead, 2026-11-24): Unknown error/failure. Missing torture_fail() or torture_assert_*() call?
-smb2.streams.attributes2	open (share-lead, 2026-11-24): streams.c:2086: Expression `ret' failed: Bad metadata
-smb2.streams.delete	open (share-lead, 2026-11-24): streams.c:716: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
+smb2.streams.sharemodes	not built: two opens of one named stream take no part in share modes with each other (a stream open is no entry of the handle table)
+smb2.streams.names	not built: two opens of one named stream take no part in share modes with each other
+smb2.streams.rename	not built: a named stream is not renamed (RENAME_INFORMATION on a stream is NOT_SUPPORTED)
+smb2.streams.rename2	not built: a named stream is not renamed
+smb2.streams.attributes2	a stream's own attributes and times: the drive keeps a stream's bytes only, it shows its file's
+smb2.streams.delete	not built: a file's delete is not checked against its streams' opens
 smb2.timestamps.test_close_not_attrib	open (share-lead, 2026-11-24): timestamps.c:60: status was NT_STATUS_OBJECT_NAME_INVALID, expected NT_STATUS_OK: smb2_create failed
 smb2.timestamps.time_t_15032385535	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
 smb2.timestamps.time_t_10000000000	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
@@ -92,4 +88,4 @@ smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no 
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
 smb2.notify.security	open (share-lead, 2026-11-24): notify.c:2864: status was NT_STATUS_CANCELLED, expected NT_STATUS_OK: smb2_notify_recv failed
 smb2.notify.tree	open (share-lead, 2026-11-24): (notify.c:1996) Incorrect status NT_STATUS_OBJECT_NAME_INVALID - should be NT_STATUS_OK
-smb2.dir.many	follows dir.one: that case ends at the 8.3 name without closing its file, which shares nothing, so smb2_deltree cannot remove it and the 700 files list as 701 (green run alone)
+smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
