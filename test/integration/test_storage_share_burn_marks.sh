@@ -87,7 +87,7 @@ for _ in $(seq 1 100); do [ "$(curl -s -u "$A" -o /dev/null -w '%{http_code}' "$
 legacy="${plain:0:16}$(printf '%06d' "$N")"
 for _ in $(seq 1 100); do [ -e "$S/owner" ] && [ -n "$(find "$S/owner" -name "$legacy")" ] && break; sleep 0.1; done
 mine=$(curl -s -u "$A" "$U/~share" | python3 -c 'import json,sys; print(" ".join(sorted(x["id"] for x in json.load(sys.stdin))))')
-want=$(printf '%s\n' "$plain" "$new" "$legacy" | sort | tr '\n' ' ' | sed 's/ $//')
+want=$(printf '%s\n' "$plain" "$new" "$legacy" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
 [ "$mine" = "$want" ] && ok || bad "a user lists their own links, the one made before the marks among them" "got '$mine', want '$want'"
 t0=$(mono_ns)
 for _ in 1 2 3 4 5; do curl -s -u "$A" -o /dev/null "$U/~share"; done
