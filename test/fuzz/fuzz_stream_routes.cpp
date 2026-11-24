@@ -121,7 +121,7 @@ void events(uint8_t cut, std::string_view text)
             FUZZ_CHECK(json::json_reader(ev.data).document(v) && json::string_of(v, "collection") == "orders",
                        "a change of another collection given");
             std::string key, value;
-            st::debezium_record(c, "http://db", "orders", 1, false, key, value);
+            st::debezium_record(c, "http://db", "", "orders", 1, false, key, value);
             json::jvalue k, e;
             FUZZ_CHECK(json::json_reader(key).document(k) && json::string_of(k, "id") == c.id,
                        "an envelope's key is not {\"id\": ...}");
@@ -131,7 +131,7 @@ void events(uint8_t cut, std::string_view text)
             // With source.schemas: {"schema","payload"} for key and value, the payload the same envelope with its
             // documents as strings of JSON that read back as the documents.
             std::string skey, svalue;
-            st::debezium_record(c, "http://db", "orders", 1, true, skey, svalue);
+            st::debezium_record(c, "http://db", "", "orders", 1, true, skey, svalue);
             json::jvalue sk, sv;
             FUZZ_CHECK(json::json_reader(skey).document(sk) && json::member(sk, "schema") && json::member(sk, "payload") &&
                            json::string_of(*json::member(sk, "payload"), "id") == c.id,
@@ -148,6 +148,17 @@ void events(uint8_t cut, std::string_view text)
                 json::jvalue d;
                 FUZZ_CHECK(json::json_reader(after).document(d), "a schema'd after is not a document's JSON");
             }
+            // With source.name the db's logical name names the schemas and the envelope's source, not its address.
+            std::string nkey, nvalue;
+            st::debezium_record(c, "http://db", "shop-prod", "orders", 1, true, nkey, nvalue);
+            json::jvalue nv;
+            FUZZ_CHECK(json::json_reader(nvalue).document(nv), "a named envelope does not read as JSON");
+            const json::jvalue* npay = json::member(nv, "payload");
+            const json::jvalue* nsch = json::member(nv, "schema");
+            const json::jvalue* nsrc = npay ? json::member(*npay, "source") : nullptr;
+            FUZZ_CHECK(nsch && nsrc && json::string_of(*nsch, "name") == "shop-prod.orders.Envelope" &&
+                           json::string_of(*nsrc, "name") == "shop-prod" && json::string_of(*nsrc, "db") == "http://db",
+                       "source.name does not name the schemas and the source, the db its address");
         }
         if (mark)
             FUZZ_CHECK(!reader.in_snapshot(), "a synced mark left the snapshot going");

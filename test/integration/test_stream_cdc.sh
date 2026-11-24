@@ -244,6 +244,20 @@ for p, o, key, v in recs:
     ids.append(k.get("payload", {}).get("id"))
 sys.exit(0 if good and sorted(ids) == ["o1", "o3", "o4", "o5"] else 1)' "$got" \
     && ok || bad "with source.schemas the snapshot comes as schema and payload, the documents strings of JSON" "$got"
+# source.name: the db's logical name (Debezium's topic.prefix) in the schemas' names and the envelope's source.name.
+"$BIN" ev topic create named-n.cdc --config source=db://shop/orders --config source.schemas=true --config source.name=shop-prod \
+    >/dev/null 2>&1 && ok || bad "a topic with source.name is made" ""
+got=$(read_all 4 named-n.cdc)
+python3 -c '
+import json, sys
+recs = json.loads(sys.argv[1])
+good = len(recs) == 4
+for p, o, key, v in recs:
+    pay = v and v.get("payload") or {}
+    good = good and json.loads(key)["schema"]["name"] == "shop-prod.orders.Key" and v["schema"]["name"] == "shop-prod.orders.Envelope" \
+        and pay.get("source", {}).get("name") == "shop-prod"
+sys.exit(0 if good else 1)' "$got" \
+    && ok || bad "source.name names the schemas and the envelope's source" "$got"
 # The db stopped, moved to another port and started: its name is what the topic follows, so it goes on.
 "$BIN" stop shop >/dev/null 2>&1
 st=""; for _ in $(seq 1 50); do st=$("$BIN" ev topic show named.cdc 2>&1); grep -q 'no runtime called shop' <<<"$st" && break; sleep 0.2; done

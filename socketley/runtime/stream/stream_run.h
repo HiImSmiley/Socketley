@@ -507,6 +507,8 @@ private:
         std::string url, collection, key_file;
         // source.schemas: the envelope with Kafka Connect's schema beside it.
         bool schemas{false};
+        // source.name: the logical name of the db in the envelope and the schemas (Debezium's topic.prefix).
+        std::string server;
         // An http(s) source: followed on a thread of its own.
         std::unique_ptr<db_follower> follower;
         // A db of this daemon by name: asked over the request channel, its answers read as the thread's are.

@@ -23685,19 +23685,28 @@ key and value are written as Kafka Connect's JsonConverter writes them with
 the value's schema a struct named
 .B <db>.<collection>.Envelope
 and the key's
-.B <db>.<collection>.Key
-(the db named by its address's host or runtime: db://shop/orders gives
-.BR shop.orders.Envelope ),
-so Debezium's
-.B ExtractNewRecordState
-unwraps the topic's records in a Connect sink (it unwraps only an Envelope);
+.BR <db>.<collection>.Key .
+The db is named by
+.B source.name
+where it is set, as Debezium's
+.B topic.prefix
+names a server, and is then the envelope's
+.B source.name
+too; else by its address's host or runtime (db://shop/orders gives
+.BR shop.orders.Envelope ).
 .B before
 and
 .B after
-are then strings of the documents' JSON
-.RB ( io.debezium.data.Json ,
-as Debezium's MongoDB connector writes them), since a schemaless db's documents
-have no struct schema to give.
+are strings of the documents' JSON
+.RB ( io.debezium.data.Json ),
+as Debezium's MongoDB connector writes a document, since a schemaless db's
+documents have no struct schema to give; so the MongoDB connector's
+.B ExtractNewDocumentState
+unwraps the topic's records in a Connect sink, where
+.BR ExtractNewRecordState ,
+which wants
+.B after
+as a struct, does not.
 The
 .B source
 settings, like the

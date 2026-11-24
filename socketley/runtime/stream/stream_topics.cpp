@@ -40,9 +40,12 @@ const std::vector<config_key>& topic_config_keys()
         {"source.collection", "", config_key::text},
         {"source.key", "", config_key::text},
         // true: the envelope written as Kafka Connect's JsonConverter writes one with schemas.enable, {"schema",
-        // "payload"}, so Debezium's ExtractNewRecordState (which unwraps only a value whose schema is an Envelope)
-        // works on the topic; before and after strings of JSON (io.debezium.data.Json), as Debezium's MongoDB does.
+        // "payload"}; before and after strings of JSON (io.debezium.data.Json), as Debezium's MongoDB connector
+        // writes a document, so its ExtractNewDocumentState unwraps the topic's records in a Connect sink.
         {"source.schemas", "false", config_key::boolean},
+        // The db's logical name in the envelope's source.name and the schemas' names, as Debezium's topic.prefix;
+        // empty: its address's host or runtime.
+        {"source.name", "", config_key::text},
         // How far behind, in milliseconds of record time, a group may fall on this topic before its script's on_lag
         // and the --notify-targets hear of it; 0 for never.
         {"lag.alert.ms", "0", config_key::number},

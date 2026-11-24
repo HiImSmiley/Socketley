@@ -85,9 +85,10 @@ void envelope_schema(std::string& out, std::string_view db, std::string_view col
 
 }   // namespace
 
-void debezium_record(const db_change& c, std::string_view db, std::string_view collection, int64_t now_ms, bool schemas,
-                     std::string& key, std::string& value)
+void debezium_record(const db_change& c, std::string_view db, std::string_view server, std::string_view collection,
+                     int64_t now_ms, bool schemas, std::string& key, std::string& value)
 {
+    const std::string_view logical = server.empty() ? db : server;
     // With schemas a document goes as a string of JSON (io.debezium.data.Json): the schema of a struct could not say
     // what a schemaless db's documents hold.
     const auto doc = [&](const std::string& d) {
@@ -109,7 +110,7 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view c
     env += ",\"after\":";
     env += c.del ? std::string("null") : doc(c.doc);
     env += ",\"source\":{\"version\":\"" SOCKETLEY_VERSION "\",\"connector\":\"socketley-db\",\"name\":";
-    json::quote_into(env, db);
+    json::quote_into(env, logical);
     env += ",\"ts_ms\":" + std::to_string(now_ms) + ",\"db\":";
     json::quote_into(env, db);
     env += ",\"collection\":";
@@ -127,7 +128,7 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view c
         value = std::move(env);
         return;
     }
-    std::string name = schema_db(db);
+    std::string name = schema_db(logical);
     name += ".";
     name += collection;
     key = "{\"schema\":{\"type\":\"struct\",\"optional\":false,\"name\":";
@@ -136,7 +137,7 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view c
     key += id;
     key += "}";
     value = "{\"schema\":";
-    envelope_schema(value, db, collection);
+    envelope_schema(value, logical, collection);
     value += ",\"payload\":";
     value += env;
     value += "}";

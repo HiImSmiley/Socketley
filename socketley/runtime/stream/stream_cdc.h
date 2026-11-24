@@ -34,8 +34,10 @@ struct db_change
 };
 
 // The record Debezium's envelope makes of a change of `collection` in the db named `db`.
-void debezium_record(const db_change& c, std::string_view db, std::string_view collection, int64_t now_ms, bool schemas,
-                     std::string& key, std::string& value);
+// `server` is the logical name Debezium's topic.prefix gives (source.name): the envelope's source.name and the
+// schemas' prefix; empty, the db's address names both.
+void debezium_record(const db_change& c, std::string_view db, std::string_view server, std::string_view collection,
+                     int64_t now_ms, bool schemas, std::string& key, std::string& value);
 
 // What a follower makes of the db's /_replicate, apart from the connection: one collection's changes in order, the end
 // of a snapshot, and the change number to ask from when it connects again.
