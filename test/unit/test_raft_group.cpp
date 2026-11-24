@@ -386,3 +386,55 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
         CHECK_MESSAGE(!x.fatal, "the WAL went fatal: " << x.fatal_why);
     }
 }
+
+TEST_CASE("a member stopped with its snapshot's chain on the ring and opened again at once: neither instance fatal, its state whole")
+{
+    // raft_group::stop() neither drains its WAL nor takes it off the ring. A compaction's chain still queued there --
+    // the snapshot's .tmp written, fsynced and renamed, the next segment written -- meets the directory recovered and
+    // opened again: recovery removes the .tmp, the old chain's rename fails, and the stopped group says it is fatal.
+    cluster c;
+    c.compact_every = 5;
+    for (raft::node_id id : {1, 2, 3})
+        REQUIRE(c.open(id));
+    const raft::node_id l = c.elect();
+    REQUIRE(l != raft::no_node);
+    const raft::node_id f = l == 1 ? 2 : 1;
+    const int asked = c.m[f].snapshots_asked;
+    for (int i = 0; i < 5; ++i)
+        REQUIRE(c.m[l].g->propose("a-" + std::to_string(i)).status == raft::propose_status::ok);
+    // A message at a time until the follower asks its state machine for a snapshot: its chain is then on the ring.
+    bool caught = false;
+    for (int round = 0; round < 20000 && !caught; ++round)
+    {
+        if (round % 50 == 49)
+            for (auto& [id, x] : c.m)
+                if (x.up())
+                    x.g->tick();
+        if (!c.wire.empty())
+        {
+            raft::message msg = std::move(c.wire.front());
+            c.wire.pop_front();
+            auto it = c.m.find(msg.to);
+            if (it != c.m.end() && it->second.up())
+                it->second.g->step(msg);
+        }
+        else
+            c.loop.poll_completions(0);
+        caught = c.m[f].snapshots_asked > asked;
+    }
+    REQUIRE(caught);
+    // Stopped and opened again at once, on the same directory and ring.
+    c.m[f].g->stop();
+    c.m[f].stopped.push_back(std::move(c.m[f].g));
+    REQUIRE(c.open(f));
+    c.caught_up();
+    for (int i = 0; i < 200; ++i)
+        c.loop.poll_completions(1);
+    CHECK_MESSAGE(!c.m[f].fatal, "a WAL went fatal: " << c.m[f].fatal_why);
+    CHECK(c.m[f].sm == expected({{"a", 5}}));
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.sm == expected({{"a", 5}}));
+    }
+}
