@@ -229,6 +229,8 @@ file holding one keeps the lines read before it, as any refused file does.
   meet. A pinned document stands at its position, a scaled one is ranked by its score times the weight, a weight
   of 0 hides it, and a query's `inlineRule` is applied beside them with its conditions' outcomes in the metadata,
   as Meilisearch Enterprise does.
+- **`POST /render-template`** (experimental `renderRoute`) renders an inline template, an embedder's template or
+  fragment, or an index's chat template on a document given inline or read from an index.
 - **Composite embedders and multimodal fragments**: source `composite` (experimental `compositeEmbedders`) embeds
   the documents with one embedder and the queries with another; a `rest` embedder takes `indexingFragments` and
   `searchFragments` (experimental `multimodal`), JSON templates sent where its request says `"{{fragment}}"`.

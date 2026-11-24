@@ -237,6 +237,8 @@ private:
     response r_chats(request& r, who& w);
     // Dynamic search rules (search_rules.cpp): the routes, a rule as answers show it, the task that changes them.
     response r_rules(request& r, who& w);
+    // /render-template (search_render.cpp).
+    response r_render(request& r, who& w);
     std::string rule_json(const jvalue& rule) const;
     std::string apply_rules_task(const task& t);
     void load_rules();

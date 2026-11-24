@@ -23160,7 +23160,14 @@ with
 .B Meili\-Include\-Metadata
 the metadata says how each of its conditions came out
 .RB ( inlineRuleConditionOutcomes ),
-as Meilisearch Enterprise does.
+as Meilisearch Enterprise does. With
+.B renderRoute
+on,
+.B POST /render\-template
+renders a template \(em one given inline, an embedder's
+.B documentTemplate
+or fragment, an index's chat template \(em on a document given inline or read
+from an index by its id.
 .PP
 .B TYPESENSE.
 With

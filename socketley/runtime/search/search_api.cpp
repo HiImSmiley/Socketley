@@ -990,6 +990,8 @@ search_run::response search_run::route(request& r)
         return r_chats(r, w);
     if (p[0] == "dynamic-search-rules")
         return r_rules(r, w);
+    if (p[0] == "render-template" && p.size() == 1)
+        return r_render(r, w);
     if (p[0] == "webhooks")
     {
         if (auto e = auth(m == "GET" ? "webhooks.get" : m == "POST" ? "webhooks.create" : m == "PATCH" ? "webhooks.update" : "webhooks.delete"))
