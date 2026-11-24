@@ -73,7 +73,7 @@ bool raft_group::refound(event_loop& loop, const std::string& dir, const options
     m_wal = std::make_unique<storage::wal>();
     m_node.reset();
     m_pending = ready{};
-    m_pumping = m_again = m_stopped = false;
+    m_pumping = m_again = m_stopped = m_deferred = false;
     std::string ignored;
     hooks h = m_hooks;
     if (!open(loop, dir, o, &fresh, std::move(h), ignored, why))
@@ -155,19 +155,25 @@ void raft_group::pump()
         m_again = true;
         return;
     }
-    if (m_stopped || !m_node->has_ready())
+    if (m_stopped || (!m_deferred && !m_node->has_ready()))
         return;
     m_pumping = true;
-    m_pending = m_node->take_ready();
-    if (m_pending.soft && !(*m_pending.soft == m_soft))
+    // A ready the ring had no room for is asked again as it was: nothing of it was written, nothing sent.
+    if (!m_deferred)
     {
-        m_soft = *m_pending.soft;
-        if (m_hooks.on_soft)
-            m_hooks.on_soft(m_soft);
+        m_pending = m_node->take_ready();
+        if (m_pending.soft && !(*m_pending.soft == m_soft))
+        {
+            m_soft = *m_pending.soft;
+            if (m_hooks.on_soft)
+                m_hooks.on_soft(m_soft);
+        }
     }
     const bool writing = m_wal->persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); });
     m_pumping = false;
-    if (writing)
+    m_deferred = !writing && m_wal->deferred();
+    // The ring full this moment: the same ready at the next tick, step or proposal, none taken before it.
+    if (writing || m_deferred)
         return;
     if (m_wal->failed())
     {

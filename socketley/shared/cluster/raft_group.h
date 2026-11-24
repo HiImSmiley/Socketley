@@ -84,6 +84,8 @@ private:
     soft_state m_soft;
     index_t m_applied{0}, m_snap_index{0};
     bool m_pumping{false}, m_again{false}, m_stopped{false};
+    // m_pending is a ready the WAL deferred, to be persisted before any other is taken.
+    bool m_deferred{false};
 };
 
 }   // namespace socketley::raft
