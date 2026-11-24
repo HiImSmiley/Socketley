@@ -1661,6 +1661,23 @@ private:
         lone_term a, b;
     };
     std::vector<pair_terms> m_pair;
+    // Per term its documents by cost, disjoint; ranked by the sum of the terms' costs, best first, one group a sum,
+    // until the page is full.
+    using costed = std::vector<std::pair<uint64_t, bitmap>>;
+    void take_by_sums(const std::vector<costed>& terms, uint64_t max, const std::string& rule_name, size_t rule,
+                      std::vector<score_part>& stack);
+    // The typo rule over documents of a bucket whose terms are these nodes alone: their typo levels' sums, as
+    // match_of() counts a document's typos.  False where a document is in none of a node's levels.
+    bool typo_by_levels(std::span<ordinal> docs, const std::vector<size_t>& nodes, const std::string& rule_name,
+                        size_t rule, std::vector<score_part>& stack);
+    // Whether every document of `here` is at level 0 of each of these nodes: what the kept groups rank.
+    bool all_level0(const bitmap& here, const std::vector<size_t>& nodes) const
+    {
+        for (const size_t k : nodes)
+            if (!(here - m_nodes[k].level[0]).empty())
+                return false;
+        return true;
+    }
     // A node of term t alone (first == last == t), plain, as a lone_term; state 0 where there is none or more.
     lone_term plain_node(uint32_t t) const
     {
@@ -1676,15 +1693,21 @@ private:
         if (found != 1 || m_nodes[k].words != 1 || m_nodes[k].phrase || m_nodes[k].derivs.empty() ||
             m_nodes[k].derivs.front().words.empty())
             return l;
+        // Plain where its derivations of no typo are the word as typed and the range under it; those of a typo (its
+        // split, its typos, its stem) are other levels, ranked by the typo rule before these groups are asked.
         const node& nd = m_nodes[k];
         const std::string w = nd.derivs.front().words[0];
         bool plain = !w.empty(), range = false;
+        size_t level0 = 0;
         for (const deriv& d : nd.derivs)
         {
-            plain = plain && d.words.size() == 1 && d.typos == 0 && !d.normal_only && d.words[0] == w;
+            if (std::min<uint8_t>(d.typos, 2) != 0)
+                continue;
+            ++level0;
+            plain = plain && d.words.size() == 1 && !d.normal_only && d.words[0] == w;
             range = range || d.range;
         }
-        if (plain)
+        if (plain && level0)
             l = {1, k, range, w};
         return l;
     }
@@ -1732,29 +1755,7 @@ private:
             for (size_t t = 0; t < active.size(); ++t)
                 on += active[t] ? 1 : 0;
             if (on == 1 && !active.empty() && active[0] && m_q.terms[0].pos == 0)
-            {
-                // The one node of the first term alone; a join of it with later terms is inactive here.
-                size_t found = 0, k = 0;
-                for (size_t i = 0; i < m_nodes.size(); ++i)
-                    if (m_nodes[i].first == 0 && m_nodes[i].last == 0)
-                    {
-                        ++found;
-                        k = i;
-                    }
-                if (found == 1 && m_nodes[k].words == 1 && !m_nodes[k].phrase && !m_nodes[k].derivs.empty())
-                {
-                    const node& nd = m_nodes[k];
-                    const std::string w = nd.derivs.front().words.empty() ? std::string() : nd.derivs.front().words[0];
-                    bool plain = !w.empty(), range = false;
-                    for (const deriv& d : nd.derivs)
-                    {
-                        plain = plain && d.words.size() == 1 && d.typos == 0 && !d.normal_only && d.words[0] == w;
-                        range = range || d.range;
-                    }
-                    if (plain)
-                        l = {1, k, range, w};
-                }
-            }
+                l = plain_node(0);
         }
         return l.state == 1 ? &l : nullptr;
     }
@@ -3050,6 +3051,79 @@ void searcher::emit(std::span<ordinal> docs, std::vector<score_part>& stack)
     }
 }
 
+void searcher::take_by_sums(const std::vector<costed>& terms, uint64_t max, const std::string& rule_name, size_t rule,
+                            std::vector<score_part>& stack)
+{
+    if (terms.empty() || std::any_of(terms.begin(), terms.end(), [](const costed& c) { return c.empty(); }))
+        return;
+    // Every way of the terms' costs, by their sum, best first: one group a sum.
+    std::map<uint64_t, std::vector<std::vector<size_t>>> sums;
+    std::vector<size_t> pick(terms.size(), 0);
+    for (;;)
+    {
+        uint64_t sum = 0;
+        for (size_t t = 0; t < terms.size(); ++t)
+            sum += terms[t][pick[t]].first;
+        sums[std::min(sum, max)].push_back(pick);
+        size_t t = 0;
+        while (t < terms.size() && ++pick[t] == terms[t].size())
+            pick[t++] = 0;
+        if (t == terms.size())
+            break;
+    }
+    for (const auto& [sum, ways] : sums)
+    {
+        if (m_stop || m_out.size() >= m_need)
+            break;
+        bitmap g;
+        for (const auto& way : ways)
+        {
+            bitmap one = terms[0][way[0]].second;
+            for (size_t t = 1; t < terms.size() && !one.empty(); ++t)
+                one &= terms[t][way[t]].second;
+            g |= one;
+        }
+        if (g.empty())
+            continue;
+        std::vector<ordinal> group = g.to_vector();
+        score_part part;
+        part.key = rule_name;
+        part.max_rank = 1 + max;
+        part.rank = part.max_rank - sum;
+        stack.push_back(std::move(part));
+        bucket_sort(group, rule + 1, stack);
+        stack.pop_back();
+    }
+}
+
+bool searcher::typo_by_levels(std::span<ordinal> docs, const std::vector<size_t>& nodes, const std::string& rule_name,
+                              size_t rule, std::vector<score_part>& stack)
+{
+    const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+    std::vector<costed> terms;
+    for (const size_t k : nodes)
+    {
+        const node& nd = m_nodes[k];
+        costed c;
+        bitmap seen;
+        for (uint8_t l = 0; l < 3; ++l)
+            if (bitmap g = nd.level[l] & here; !g.empty())
+            {
+                seen |= g;
+                c.emplace_back(uint64_t{nd.base} + l, std::move(g));
+            }
+        if (seen.size() != here.size())
+            return false;
+        terms.push_back(std::move(c));
+    }
+    const doc_match& m = match_of(docs.front());
+    (void)rank_of(rule_name, rule_kind::typo, docs.front(), false);   // the bucket's most typos, made once
+    const size_t bucket = static_cast<size_t>(std::max(0, m.words_bucket));
+    const uint64_t most = bucket < m_typo_most.size() ? static_cast<uint64_t>(std::max<int64_t>(0, m_typo_most[bucket])) : 0;
+    take_by_sums(terms, most, rule_name, rule, stack);
+    return true;
+}
+
 void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<score_part>& stack)
 {
     if (m_stop || m_out.size() >= m_need || docs.empty())
@@ -3229,134 +3303,105 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
     // the attribute and place rules take its documents grouped by rank, which each segment keeps, best first until
     // the page is full -- not every document's rank made from every position of the word (and those under it).
     // (Each group in ordinal order, as ties keep the order they came in: so only for documents that came ascending.)
-    // A bucket of the first two terms alone, plain: typo is one group; proximity, attribute and place take the groups
-    // each segment keeps, combined best first until the page is full ("the a" as one types: some 860,000 documents).
+    // A bucket of the first two terms alone, plain: typo by the nodes' levels; then, for documents at level 0 of both,
+    // proximity, attribute and place from the groups each segment keeps, combined best first until the page is full
+    // ("the a" as one types: some 860,000 documents).
     if (!legacy && (kind == rule_kind::typo || kind == rule_kind::proximity || kind == rule_kind::attribute_rank ||
                     kind == rule_kind::word_position))
         if (const pair_terms* two = pair_of(bucket_now()); two && std::is_sorted(docs.begin(), docs.end()))
         {
             if (kind == rule_kind::typo)
             {
+                if (typo_by_levels(docs, {two->a.node, two->b.node}, r, rule, stack))
+                    return;
+            }
+            else if (const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+                     all_level0(here, {two->a.node, two->b.node}))
+            {
+                // Per term its documents by cost, disjoint, a last group of the most for those in none.
+                const auto by_cost = [&](const std::vector<std::pair<uint32_t, bitmap>>& sets, const auto& cost, uint64_t most) {
+                    std::map<uint64_t, bitmap> m;
+                    bitmap rest = here;
+                    for (const auto& [v, b] : sets)
+                    {
+                        bitmap g = b & rest;
+                        if (g.empty())
+                            continue;
+                        rest -= g;
+                        m[std::min(cost(v), most)] |= g;
+                    }
+                    if (!rest.empty())
+                        m[most] |= rest;
+                    return costed(m.begin(), m.end());
+                };
+                std::vector<costed> terms;
+                uint64_t max = 0;
+                if (kind == rule_kind::proximity)
+                {
+                    const pair_sets& ps = m_words.pair_costs(two->a.word, two->b.word, two->b.range);
+                    costed c;
+                    bitmap rest = here;
+                    for (uint64_t k = 0; k < 3; ++k)
+                    {
+                        bitmap g = ps.cost[k] & rest;
+                        rest -= g;
+                        if (!g.empty())
+                            c.emplace_back(k, std::move(g));
+                    }
+                    if (!rest.empty())
+                        c.emplace_back(3, std::move(rest));
+                    terms.push_back(std::move(c));
+                    max = 3;
+                }
+                else if (kind == rule_kind::attribute_rank)
+                {
+                    for (const lone_term* t : {&two->a, &two->b})
+                    {
+                        const auto& sets = m_words.prefix_ranks(t->word, t->range).weight;
+                        terms.push_back(by_cost(sets, [&](uint32_t w) { return uint64_t{std::min(w, m_f.max_weight)}; },
+                                                m_f.max_weight));
+                        max += m_f.max_weight;
+                    }
+                }
+                else
+                {
+                    for (const auto& [t, qpos] : {std::pair{&two->a, 0u}, std::pair{&two->b, 1u}})
+                    {
+                        // A document's place cost is that of its nearest place to the term's in the query: its places
+                        // taken nearest first, each document at the first it has.
+                        std::vector<std::pair<uint32_t, bitmap>> near(m_words.term_places(t->word, t->range).at);
+                        std::stable_sort(near.begin(), near.end(), [&](const auto& x, const auto& y) {
+                            const uint32_t dx = x.first > qpos ? x.first - qpos : qpos - x.first;
+                            const uint32_t dy = y.first > qpos ? y.first - qpos : qpos - y.first;
+                            return dx < dy;
+                        });
+                        terms.push_back(by_cost(near, [qpos](uint32_t b) {
+                            return uint64_t{distance_cost(b > qpos ? b - qpos : qpos - b)};
+                        }, 10));
+                        max += 10;
+                    }
+                }
+                take_by_sums(terms, max, r, rule, stack);
+                return;
+            }
+        }
+    // A bucket of one term alone: no pair to be near, and its typos by the node's levels.
+    if ((kind == rule_kind::typo || kind == rule_kind::proximity) && !legacy)
+        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()))
+        {
+            if (kind == rule_kind::typo && typo_by_levels(docs, {one->node}, r, rule, stack))
+                return;
+            if (kind == rule_kind::proximity)
+            {
                 stack.push_back(rank_of(r, kind, docs.front(), true));
                 bucket_sort(docs, rule + 1, stack);
                 stack.pop_back();
                 return;
             }
-            const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
-            // Per term its documents by cost, disjoint, a last group of the most for those in none.
-            using costed = std::vector<std::pair<uint64_t, bitmap>>;
-            const auto by_cost = [&](const std::vector<std::pair<uint32_t, bitmap>>& sets, const auto& cost, uint64_t most) {
-                std::map<uint64_t, bitmap> m;
-                bitmap rest = here;
-                for (const auto& [v, b] : sets)
-                {
-                    bitmap g = b & rest;
-                    if (g.empty())
-                        continue;
-                    rest -= g;
-                    m[std::min(cost(v), most)] |= g;
-                }
-                if (!rest.empty())
-                    m[most] |= rest;
-                return costed(m.begin(), m.end());
-            };
-            std::vector<costed> terms;
-            uint64_t max = 0;
-            if (kind == rule_kind::proximity)
-            {
-                const pair_sets& ps = m_words.pair_costs(two->a.word, two->b.word, two->b.range);
-                costed c;
-                bitmap rest = here;
-                for (uint64_t k = 0; k < 3; ++k)
-                {
-                    bitmap g = ps.cost[k] & rest;
-                    rest -= g;
-                    if (!g.empty())
-                        c.emplace_back(k, std::move(g));
-                }
-                if (!rest.empty())
-                    c.emplace_back(3, std::move(rest));
-                terms.push_back(std::move(c));
-                max = 3;
-            }
-            else if (kind == rule_kind::attribute_rank)
-            {
-                for (const lone_term* t : {&two->a, &two->b})
-                {
-                    const auto& sets = m_words.prefix_ranks(t->word, t->range).weight;
-                    terms.push_back(by_cost(sets, [&](uint32_t w) { return uint64_t{std::min(w, m_f.max_weight)}; },
-                                            m_f.max_weight));
-                    max += m_f.max_weight;
-                }
-            }
-            else
-            {
-                for (const auto& [t, qpos] : {std::pair{&two->a, 0u}, std::pair{&two->b, 1u}})
-                {
-                    // A document's place cost is that of its nearest place to the term's in the query: its places
-                    // taken nearest first, each document at the first it has.
-                    std::vector<std::pair<uint32_t, bitmap>> near(m_words.term_places(t->word, t->range).at);
-                    std::stable_sort(near.begin(), near.end(), [&](const auto& x, const auto& y) {
-                        const uint32_t dx = x.first > qpos ? x.first - qpos : qpos - x.first;
-                        const uint32_t dy = y.first > qpos ? y.first - qpos : qpos - y.first;
-                        return dx < dy;
-                    });
-                    terms.push_back(by_cost(near, [qpos](uint32_t b) {
-                        return uint64_t{distance_cost(b > qpos ? b - qpos : qpos - b)};
-                    }, 10));
-                    max += 10;
-                }
-            }
-            // Every way of the terms' costs, by their sum, best first: one group a sum.
-            std::map<uint64_t, std::vector<std::vector<size_t>>> sums;
-            std::vector<size_t> pick(terms.size(), 0);
-            for (;;)
-            {
-                uint64_t sum = 0;
-                for (size_t t = 0; t < terms.size(); ++t)
-                    sum += terms[t][pick[t]].first;
-                sums[std::min(sum, max)].push_back(pick);
-                size_t t = 0;
-                while (t < terms.size() && ++pick[t] == terms[t].size())
-                    pick[t++] = 0;
-                if (t == terms.size())
-                    break;
-            }
-            for (const auto& [sum, ways] : sums)
-            {
-                if (m_stop || m_out.size() >= m_need)
-                    break;
-                bitmap g;
-                for (const auto& way : ways)
-                {
-                    bitmap one = terms[0][way[0]].second;
-                    for (size_t t = 1; t < terms.size() && !one.empty(); ++t)
-                        one &= terms[t][way[t]].second;
-                    g |= one;
-                }
-                if (g.empty())
-                    continue;
-                std::vector<ordinal> group = g.to_vector();
-                score_part part;
-                part.key = r;
-                part.max_rank = 1 + max;
-                part.rank = part.max_rank - sum;
-                stack.push_back(std::move(part));
-                bucket_sort(group, rule + 1, stack);
-                stack.pop_back();
-            }
-            return;
         }
-    // A bucket of one term alone, as typed: every document has its one way through it at no typo.
-    if ((kind == rule_kind::typo || kind == rule_kind::proximity) && !legacy && lone(bucket_now()))
-    {
-        stack.push_back(rank_of(r, kind, docs.front(), true));
-        bucket_sort(docs, rule + 1, stack);
-        stack.pop_back();
-        return;
-    }
     if ((kind == rule_kind::attribute_rank || kind == rule_kind::word_position) && !legacy)
-        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()))
+        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()) &&
+                                                       all_level0(docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size()), {one->node}))
         {
             const prefix_rank_sets& sets = m_words.prefix_ranks(one->word, one->range);
             const bool attr = kind == rule_kind::attribute_rank;
