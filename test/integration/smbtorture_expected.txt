@@ -53,9 +53,9 @@ smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.
 smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
 smb2.oplock.batch9	open (share-h2, 2026-11-24): the oplock of the attributes-only create and its break to level II are as Windows; the case then writes through that handle, which has no FILE_WRITE_DATA, and wants both level II oplocks broken to none: the drive refuses the write first (ACCESS_DENIED, MS-SMB2 3.3.5.13) and breaks nothing
 smb2.oplock.batch9a	open (share-h2, 2026-11-24): as smb2.oplock.batch9
-smb2.oplock.batch22b	open (share-lead, 2026-11-24): oplock.c:2706: Expression `block_ok' failed: test_block_smb2_transport
-smb2.oplock.batch26	open (share-lead, 2026-11-24): oplock.c:3026: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: Error opening stream file
-smb2.oplock.stream1	open (share-lead, 2026-11-24): (oplock.c:3212): wrong value for break_info.level got 0x0 - should be 0x1
+smb2.oplock.batch22b	the case blocks its own transport with iptables (torture/smb2/block.c), which needs root; the suite runs as a user, so block_ok fails before the drive is asked anything
+smb2.oplock.batch26	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request), so an oplock would be one nothing breaks
+smb2.oplock.stream1	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request)
 smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
 smb2.rw.invalid	a byte written at 16 TiB less 64 KiB less one: Windows' DISK_FULL at its own limit, the drive's FILE_TOO_LARGE past the store's 5 TiB (every other step as Windows answers)
 smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
