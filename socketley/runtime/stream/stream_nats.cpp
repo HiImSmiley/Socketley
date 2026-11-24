@@ -1217,6 +1217,10 @@ std::string nats_front::consumer_info(const js_stream& s, const js_consumer& k) 
     partition* p = const_cast<stream_run&>(m_run).local(s.topic, 0);
     const int64_t last = p && p->log ? p->log->end() : 0;
     uint64_t pending = last > static_cast<int64_t>(k.next_seq) - 1 ? static_cast<uint64_t>(last) - (k.next_seq - 1) : 0;
+    // Messages deleted (MSG.DELETE) at or past the consumer's next are none it has pending, as nats-server counts.
+    const uint64_t top = static_cast<uint64_t>(std::max<int64_t>(last, 0));
+    pending -= std::min<uint64_t>(
+        pending, static_cast<uint64_t>(std::distance(s.deleted.lower_bound(k.next_seq), s.deleted.upper_bound(top))));
     // A filtered consumer of an indexed stream counts only its subjects' messages, as nats-server does.
     if (s.indexed && !k.filters.empty())
     {
@@ -1771,6 +1775,8 @@ void nats_front::pump_consumer(js_stream& s, js_consumer& k, int64_t now_ms)
         const uint64_t cseq = ++k.cseq;
         k.delivered_sseq = std::max(k.delivered_sseq, got);
         uint64_t pending = last > got ? last - got : 0;
+        pending -= std::min<uint64_t>(pending, static_cast<uint64_t>(
+            std::distance(s.deleted.upper_bound(got), s.deleted.upper_bound(last))));
         if (s.indexed && !k.filters.empty())
         {
             pending = k.first_seqs.size();
