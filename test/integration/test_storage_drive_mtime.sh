@@ -15,7 +15,9 @@
 #   * x-amz-meta-mtime in a form rclone does not read
 #   * a write after the set time keeping the old one (a changed file robocopy would skip)
 #   * a time written for a file no client gave one (S3's PUT): Last-Modified is its time
-#   * sync's pull giving the file the time it was brought, so its next push sends it back
+#   * sync's pull giving the file the time it was brought, so its next push sends it back (an empty one too)
+#   * rsync -t from the drive giving the file its time in whole seconds only (protocol 31 sends the ns)
+#   * FTP's MFMT (test_storage_drive_ftp.sh)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -171,6 +173,14 @@ code=$(dav "$ANN" -s -D "$T/h" -o /dev/null -w '%{http_code}' -X PUT -H 'X-OC-Mt
 check "a WebDAV PUT with X-OC-Mtime keeps it, and says so" "$code $(meta oc.txt) $(tr -d '\r' < "$T/h" | awk -F': ' 'tolower($1) == "x-oc-mtime" {print $2}')" \
     "201 1300000000.000000000 accepted"
 
+# rsync -t from the drive gives the file it makes the time to the ns (protocol 31's nanoseconds).
+mkdir -p "$T/back"
+rs -rt "ann@127.0.0.1:/fotos/rs/" "$T/back/" >/dev/null
+check "rsync -t from the drive gives the file its time to the ns" "$(stat -c %.9Y "$T/back/r1.bin" 2>/dev/null)" "$want.250000000"
+
+# An empty object with a time, which the sync runtime's pull has no range to ask for.
+s3 "$ANN" -o /dev/null -X PUT -H 'x-amz-meta-mtime: 1400000000.500000000' --data-binary '' "$U/fotos/empty.txt"
+
 # A sync runtime pulling the bucket gives each file it brings the object's time.
 printf 'access_key = %s\nsecret_key = %s\n' "$KA" "$SA" > "$T/screds"; chmod 600 "$T/screds"
 mkdir -p "$T/pulled"
@@ -179,5 +189,7 @@ mkdir -p "$T/pulled"
 for _ in $(seq 1 40); do [ -e "$T/pulled/robo/f1.bin" ] && [ -e "$T/pulled/rs/r1.bin" ] && break; sleep 0.5; done
 check "the sync runtime's pull gives the file the time SMB set" "$(stat -c %.9Y "$T/pulled/robo/f1.bin" 2>/dev/null)" "$F1.123456700"
 check "and the time rsync -t set" "$(stat -c %Y "$T/pulled/rs/r1.bin" 2>/dev/null)" "$want"
+for _ in $(seq 1 20); do [ -e "$T/pulled/empty.txt" ] && break; sleep 0.5; done
+check "and an empty object's time" "$(stat -c %.9Y "$T/pulled/empty.txt" 2>/dev/null)" "1400000000.500000000"
 "$BIN" stop pull >/dev/null 2>&1
 drive_done

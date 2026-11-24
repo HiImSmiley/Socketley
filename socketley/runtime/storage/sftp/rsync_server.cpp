@@ -489,6 +489,7 @@ void rsync_server::run()
                      std::to_string(v));
                 return;
             }
+            m_proto = std::min(v, protocol);
             if (!m_args.empty() && m_args.front().starts_with('\x01'))
             {
                 fail(m_args.front().substr(1));
@@ -2046,6 +2047,20 @@ void rsync_server::answer_done()
 
 // ─── sending ────────────────────────────────────────────────────────────────
 
+// A file's modify time as rsync sends it: the seconds, floored (a time before 1970 is negative), and the nanoseconds
+// past them, as every drive shows the file's time (x-amz-meta-mtime, else when its bytes were written).
+void rsync_server::time_of(entry& e, const fs::node& n)
+{
+    int64_t secs = n.mtime_ms / 1000, rest_ms = n.mtime_ms % 1000;
+    if (rest_ms < 0)
+    {
+        secs -= 1;
+        rest_ms += 1000;
+    }
+    e.mtime = secs;
+    e.mtime_ns = static_cast<int32_t>(rest_ms * 1000000 + n.mtime_sub_ns);
+}
+
 void rsync_server::build_list(size_t arg)
 {
     if (arg == m_args.size())
@@ -2122,7 +2137,7 @@ void rsync_server::build_list(size_t arg)
         e.name = t.path.substr(t.path.rfind('/') + 1);
         e.mode = (n.link.empty() ? s_ifreg : s_iflnk) | (n.has_posix ? (n.mode & 07777) : 0644);
         e.size = n.size;
-        e.mtime = seconds_of(n.mtime_ms);
+        time_of(e, n);
         e.link = n.link.size() > 4 ? n.link.substr(4) : std::string();
         e.where = t;
         m_incoming.push_back(std::move(e));
@@ -2171,7 +2186,7 @@ void rsync_server::walk(target t, std::string name, bool deep, std::function<voi
         e.where.path = (p->t.path == "/" ? std::string() : p->t.path) + "/" + x.name;
         e.where.root = e.where.share_root = false;
         e.size = x.n.directory ? 0 : x.n.size;
-        e.mtime = seconds_of(x.n.mtime_ms);
+        time_of(e, x.n);
         if (x.n.directory)
         {
             e.mode = s_ifdir | 0755;
@@ -2245,6 +2260,9 @@ void rsync_server::send_entries(size_t from, size_t to)
         const size_t l2 = e.name.size() - l1;
         if (l2 > 255)
             xf |= x_long_name;
+        // The nanoseconds of its modify time, which rsync -t then gives the file it makes (protocol 31).
+        if (m_proto >= 31 && e.mtime_ns)
+            xf |= x_mod_nsec;
         m_w.varint(static_cast<int32_t>(xf ? xf : x_extended));
         if (xf & x_same_name)
             m_w.u8(static_cast<uint8_t>(l1));
@@ -2255,6 +2273,8 @@ void rsync_server::send_entries(size_t from, size_t to)
         m_w.raw(std::string_view(e.name).substr(l1));
         m_w.varlong(static_cast<int64_t>(e.size), 3);
         m_w.varlong(e.mtime, 4);
+        if (xf & x_mod_nsec)
+            m_w.varint(e.mtime_ns);
         m_w.i32(static_cast<int32_t>(e.mode));
         if (m_owner && first)
             m_w.varint(static_cast<int32_t>(m_uid));

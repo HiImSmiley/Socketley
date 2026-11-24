@@ -1613,10 +1613,7 @@ void sync_run::pump_fetch(target& t)
             continue;
         }
         l.get->temp = std::move(temp);
-        if (l.get->size == 0)
-            fetch_end(t, l, true);
-        else
-            fetch_range(t, l);
+        fetch_range(t, l);
     }
     // Every fetch is over once no lane holds one, none waits and none is being put in place.
     if (m_fetches.empty() && m_placing == 0 &&
@@ -1627,13 +1624,16 @@ void sync_run::pump_fetch(target& t)
 void sync_run::fetch_range(target& t, lane& l)
 {
     fetch& f = *l.get;
-    const uint64_t last = std::min(f.size, f.got + fetch_range_bytes) - 1;
-    http_request rq = signed_request(t, "GET", f.key_rel, {},
-                                     {{"range", "bytes=" + std::to_string(f.got) + "-" + std::to_string(last)},
-                                      // A file the storage changed during the fetch is not put together from two.
-                                      {"if-match", "\"" + f.etag + "\""}});
+    // An empty object is asked for whole, so its head (its x-amz-meta-mtime) is read as any other's.
+    const uint64_t last = f.size ? std::min(f.size, f.got + fetch_range_bytes) - 1 : 0;
+    std::vector<std::pair<std::string, std::string>> headers = {
+        // A file the storage changed during the fetch is not put together from two.
+        {"if-match", "\"" + f.etag + "\""}};
+    if (f.size)
+        headers.push_back({"range", "bytes=" + std::to_string(f.got) + "-" + std::to_string(last)});
+    http_request rq = signed_request(t, "GET", f.key_rel, {}, std::move(headers));
     // The range is the answer, so the client takes all of it, its head beside it, as the tierer's reads do.
-    rq.max_answer = static_cast<size_t>(last - f.got + 1) + (64 << 10);
+    rq.max_answer = static_cast<size_t>(f.size ? last - f.got + 1 : 0) + (64 << 10);
     l.peer->exchange(std::move(rq), [this, &t, &l](http_answer a) {
         if (m_stopped || !l.get)
             return;
@@ -1642,6 +1642,13 @@ void sync_run::fetch_range(target& t, lane& l)
         {
             // Changed or removed on the storage since it was listed: the next listing sees what it is now.
             fetch_end(t, l, false);
+            return;
+        }
+        if (f.size == 0 && a.status == 200 && a.body.empty())
+        {
+            if (int64_t ns = 0; storage::parse_mtime_meta(http_trim_ows(a.header("x-amz-meta-mtime")), ns))
+                f.mtime_ns = ns;
+            fetch_end(t, l, true);
             return;
         }
         if ((a.status != 206 && a.status != 200) || a.body.empty() || f.got + a.body.size() > f.size)

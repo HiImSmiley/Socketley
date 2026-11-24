@@ -114,6 +114,7 @@ private:
     // ─── sending (a pull) ───
     void build_list(size_t arg);
     void walk(target t, std::string name, bool deep, std::function<void(bool)> done);
+    static void time_of(entry& e, const fs::node& n);
     void send_list();
     bool serve_requests();
     void send_file(size_t ndx, uint16_t iflags, std::string head, std::shared_ptr<std::vector<std::pair<uint32_t, std::string>>> sums,
@@ -207,6 +208,8 @@ private:
     std::vector<entry> m_incoming;
     uint32_t m_prev_mode{0};
     int64_t m_prev_mtime{0};
+    // The protocol both sides speak, the lower of the two versions: 31 sends a file's nanoseconds (x_mod_nsec).
+    int32_t m_proto{30};
     std::string m_sent_last;
     // A list's end the generator walks to, and what then.
     size_t m_gen_end{0};
