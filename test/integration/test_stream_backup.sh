@@ -41,15 +41,17 @@ PY
 count() { "$BIN" s consume orders --from earliest --count 100000 2>/dev/null | grep -c '^order '; }
 [ "$(count)" = 2000 ] && ok || bad "2000 records acknowledged" "$(count)"
 
-# The hold: a topic of one-second retention keeps its sealed segments while held.
+# The hold: a topic of one-second retention keeps its sealed segments while held. Held first, then five segments
+# rolled a second apart, each past its retention before the next: retention, looked at every second and at each roll,
+# would have let all but the last go.
 "$BIN" s topic create short --config retention.ms=1000 --config segment.ms=1000 >/dev/null 2>&1
-for i in 1 2 3 4 5; do "$BIN" s produce short "s$i" >/dev/null 2>&1; sleep 1.2; done
 out=$("$BIN" s checkpoint --hold 120 2>&1)
 [ "$out" = ok ] && ok || bad "checkpoint --hold 120 answers ok" "$out"
+for i in 1 2 3 4 5; do "$BIN" s produce short "s$i" >/dev/null 2>&1; sleep 1.2; done
 n0=$(ls "$T"/sdata/short-0/*.log 2>/dev/null | wc -l)
-sleep 35
+sleep 5
 n1=$(ls "$T"/sdata/short-0/*.log 2>/dev/null | wc -l)
-[ "$n1" -ge "$n0" ] && [ "$n0" -ge 2 ] && ok || bad "segments past retention stay while held" "$n0 -> $n1"
+[ "$n1" -ge "$n0" ] && [ "$n0" -ge 4 ] && ok || bad "segments past retention stay while held" "$n0 -> $n1"
 "$BIN" s checkpoint --hold 0 >/dev/null 2>&1
 for _ in $(seq 1 450); do [ "$(ls "$T"/sdata/short-0/*.log 2>/dev/null | wc -l)" -le 1 ] && break; sleep 0.2; done
 [ "$(ls "$T"/sdata/short-0/*.log 2>/dev/null | wc -l)" -le 1 ] && ok || bad "--hold 0 lets them go" "$(ls "$T"/sdata/short-0/)"
