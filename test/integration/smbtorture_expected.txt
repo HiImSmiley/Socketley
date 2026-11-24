@@ -1,0 +1,200 @@
+# smbtorture 4.23.13 smb2 cases red against the drive, each with its reason (test_storage_drive_smbtorture.sh).
+# A case taken off when it is green; one marked open is a defect not fixed yet or not yet looked into.
+smb2.compound.related4	open (share-lead, 2026-11-24): compound.c:558: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_setinfo_file failed
+smb2.compound.related7	open (share-lead, 2026-11-24): compound.c:845: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_setinfo_file failed
+smb2.compound.related8	open (share-lead, 2026-11-24): compound.c:1010: status was NT_STATUS_FILE_CLOSED, expected NT_STATUS_OBJECT_NAME_NOT_FOUND: smb2_notify_recv failed
+smb2.compound.related9	open (share-lead, 2026-11-24): compound.c:1109: status was NT_STATUS_FILE_CLOSED, expected NT_STATUS_INVALID_PARAMETER: smb2_notify_recv failed
+smb2.compound.unrelated1	open (share-lead, 2026-11-24): compound.c:1526: Incorrect status NT_STATUS_OK - should be NT_STATUS_FILE_CLOSED
+smb2.compound.invalid1	open (share-lead, 2026-11-24): compound.c:1593: Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
+smb2.compound.invalid2	open (share-lead, 2026-11-24): compound.c:1679: Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_USER_SESSION_DELETED
+smb2.compound.invalid3	open (share-lead, 2026-11-24): compound.c:1749: Incorrect status NT_STATUS_OK - should be NT_STATUS_FILE_CLOSED
+smb2.connect.connect	the drive requires signing: Samba's client then wants USER_SESSION_DELETED signed, which no server can sign for a session it deleted
+smb2.create.gentest	open (share-lead, 2026-11-24): (create.c:223) Incorrect value for ok_mask 0x00ffcffe - should be 0x00efcf7e
+smb2.create.blob	open (share-lead, 2026-11-24): (create.c:458) Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
+smb2.create.open	open (share-lead, 2026-11-24): (create.c:797) wrong value for field alloc_size  0x100000 - 0x0
+smb2.create.multi	open (share-lead, 2026-11-24): create.c:1061: Expression `0' failed: create.c:1061
+smb2.create.aclfile	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
+smb2.create.acldir	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
+smb2.create.nulldacl	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
+smb2.create.mkdir-dup	open (share-lead, 2026-11-24): create.c:1651: num_created == 2
+smb2.create.mkdir-visible	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
+smb2.create.quota-fake-file	no $Extend\$Quota fake file: quotas are the share's and the bucket's
+smb2.credits.session_setup_credits_granted	open (share-lead, 2026-11-24): Server only granted 1021 credits
+smb2.credits.single_req_credits_granted	open (share-lead, 2026-11-24): Server only granted 256 credits
+smb2.credits.skipped_mid	open (share-lead, 2026-11-24): Server only granted 1021 credits
+smb2.credits.ipc_max_data_zero	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
+smb2.credits.1conn_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
+smb2.credits.2conn_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
+smb2.credits.multichannel_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
+smb2.credits.1conn_notify_max_async_credits	open (share-lead, 2026-11-24): credits.c:1345: state->num_status_pending was 514 (0x202), expected 511 (0x1FF):
+smb2.credits.2conn_notify_max_async_credits	open (share-lead, 2026-11-24): credits.c:1197: cur_credits was 286 (0x11E), expected 514 (0x202): Invalid number of granted credits
+smb2.credits.multichannel_max_async_credits	open (share-lead, 2026-11-24): credits.c:1345: state->num_status_pending was 510 (0x1FE), expected 511 (0x1FF):
+smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
+smb2.delete-on-close-perms.READONLY	open (share-lead, 2026-11-24): (delete-on-close.c:192) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_OK
+smb2.dir.find	open (share-lead, 2026-11-24): dir.c:174: files[j].create_time was 134399559701270000 (0x1DD7BAFFDF68DF0), expected 134399559701280000 (0x1DD7BAFFDF6B500): file[83]
+smb2.dir.one	open (share-lead, 2026-11-24): dir.c:519: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: RAW_FILEINFO_ALT_NAME_INFO failed
+smb2.dir.many	open (share-lead, 2026-11-24): dir.c:909: result.count was 701 (0x2BD), expected 700 (0x2BC):
+smb2.dosmode.dosmode	open (share-lead, 2026-11-24): dosmode.c:100: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: smb2_create failed
+smb2.getinfo.complex	open (share-lead, 2026-11-24): getinfo.c:774: status was NT_STATUS_INVALID_PARAMETER, expected NT_STATUS_OK: setup complex dir testsmb2_dir
+smb2.getinfo.fsinfo	open (share-lead, 2026-11-24): getinfo.c:505: fs_levels[i].status was NT_STATUS_INVALID_INFO_CLASS, expected NT_STATUS_OK: RAW_QFS_QUOTA_INFORMATION
+smb2.getinfo.qfs_buffercheck	open (share-lead, 2026-11-24): getinfo.c:528: status was STATUS_BUFFER_OVERFLOW, expected NT_STATUS_INFO_LENGTH_MISMATCH: Wrong error code small buffer
+smb2.getinfo.qfile_buffercheck	open (share-lead, 2026-11-24): getinfo.c:528: status was STATUS_BUFFER_OVERFLOW, expected NT_STATUS_INFO_LENGTH_MISMATCH: Wrong error code small buffer
+smb2.getinfo.granted	open (share-lead, 2026-11-24): getinfo.c:152: file_granted_access was 1179817 (0x1200A9), expected 160 (0xA0): granted file access
+smb2.getinfo.normalized	open (share-lead, 2026-11-24): getinfo.c:276: status was NT_STATUS_INVALID_INFO_CLASS, expected NT_STATUS_OK: getinfo hroot
+smb2.getinfo.getinfo_access	open (share-lead, 2026-11-24): getinfo.c:891: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: Level RAW_FILEINFO_ALT_NAME_INFORMATION failed
+smb2.ioctl.copy_chunk_src_lock	open (share-lead, 2026-11-24): ioctl.c:944: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): ndr_pull_srv_copychunk_rsp
+smb2.ioctl.copy_chunk_bad_access	open (share-lead, 2026-11-24): ioctl.c:1397: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: FSCTL_SRV_COPYCHUNK
+smb2.ioctl.copy_chunk_src_exceed_multi	open (share-lead, 2026-11-24): ioctl.c:1682: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): unmarshalling response
+smb2.ioctl.copy_chunk_zero_length	open (share-lead, 2026-11-24): ioctl.c:1880: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: bad zero-length chunk response
+smb2.ioctl.copy-chunk	open (share-lead, 2026-11-24): ioctl.c:2041: Expression `ok == 1' failed: copy_one_stream failed
+smb2.ioctl.compress_notsup_set	open (share-lead, 2026-11-24): ioctl.c:3105: status was NT_STATUS_INVALID_DEVICE_REQUEST, expected NT_STATUS_NOT_SUPPORTED: FSCTL_SET_COMPRESSION default
+smb2.ioctl.sparse_qar_truncated	open (share-lead, 2026-11-24): ioctl.c:3903: status was NT_STATUS_OK, expected STATUS_BUFFER_OVERFLOW: qar truncated
+smb2.ioctl.sparse_punch	open (share-lead, 2026-11-24): ioctl.c:4283: far_count was 1 (0x1), expected 0 (0x0): unexpected response len
+smb2.ioctl.sparse_perms	open (share-lead, 2026-11-24): ioctl.c:5116: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: FSCTL_SET_SPARSE permission
+smb2.ioctl.sparse_qar_ob1	open (share-lead, 2026-11-24): ioctl.c:5453: far_rsp[0].len was 65537 (0x10001), expected 65536 (0x10000): unexpected far len
+smb2.ioctl.bug14769	open (share-lead, 2026-11-24): ioctl.c:7131: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: smb2_ioctl_recv failed
+smb2.ioctl.bug14788.NETWORK_INTERFACE	open (share-lead, 2026-11-24): ioctl.c:7376: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: FSCTL_QUERY_NETWORK_INTERFACE_INFO
+smb2.lease.request	open (share-lead, 2026-11-24): (lease.c:174): wrong value for (&io)->out.lease_response.lease_state got 0x0 - should be 0x7
+smb2.lease.statopen	open (share-lead, 2026-11-24): (lease.c:791): wrong value for (&io)->out.lease_response.lease_state got 0x7 - should be 0x3
+smb2.lease.statopen4	open (share-lead, 2026-11-24): test 2: access_mask: , expect_stat_open: no
+smb2.lease.oplock	open (share-lead, 2026-11-24): (lease.c:1298): wrong value for (&io)->out.lease_response.lease_state got 0x3 - should be 0x1
+smb2.lease.breaking3	open (share-lead, 2026-11-24): lease.c:2751: Expression `req2->state == SMB2_REQUEST_RECV' failed: req2 pending
+smb2.lease.v2_breaking3	open (share-lead, 2026-11-24): lease.c:2953: Expression `req2->state == SMB2_REQUEST_RECV' failed: req2 pending
+smb2.lease.breaking4	open (share-lead, 2026-11-24): lease.c:3068: Expression `req2->state == SMB2_REQUEST_DONE' failed: req2 done
+smb2.lease.v2_flags_parentkey	open (share-lead, 2026-11-24): (lease.c:2082): wrong value for (&c)->out.lease_response_v2.parent_lease_key.data[1] got 0x1f220ff2 - should be 0x0
+smb2.lease.v2_epoch2	open (share-lead, 2026-11-24): (lease.c:2204): wrong value for (&io)->out.lease_response_v2.lease_epoch got 0x0 - should be 0x4713
+smb2.lease.v2_epoch3	open (share-lead, 2026-11-24): (lease.c:2307): wrong value for (&io)->out.lease_response.lease_state got 0x0 - should be 0x5
+smb2.lease.v2_complex1	open (share-lead, 2026-11-24): (lease.c:3778): wrong value for (uintptr_t)lease_break_info.lease_transport got 0xd6498ce0 - should be 0xd6497470
+smb2.lease.v2_complex2	open (share-lead, 2026-11-24): lease.c:3892: Incorrect status NT_STATUS_OBJECT_NAME_NOT_FOUND - should be NT_STATUS_OK
+smb2.lease.v2_rename	open (share-lead, 2026-11-24): (lease.c:4299): wrong value for (&io)->out.lease_response_v2.lease_state got 0x0 - should be 0x3
+smb2.lease.unlink	open (share-lead, 2026-11-24): (lease.c:4795): wrong value for lease_break_info.count got 0x0 - should be 0x1
+smb2.lease.rename_wait	open (share-lead, 2026-11-24): lease.c:4160: Incorrect status NT_STATUS_OBJECT_NAME_NOT_FOUND - should be NT_STATUS_OK
+smb2.lease.v2_rename_target_overwrite	open (share-lead, 2026-11-24): lease.c:4395: Incorrect status NT_STATUS_OK - should be NT_STATUS_ACCESS_DENIED
+smb2.lease.initial_delete_tdis	open (share-lead, 2026-11-24): (lease.c:5318): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd6493170
+smb2.lease.initial_delete_logoff	open (share-lead, 2026-11-24): (lease.c:5397): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd649d450
+smb2.lease.initial_delete_disconnect	open (share-lead, 2026-11-24): (lease.c:5473): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd648f2f0
+smb2.lease.rename_dir_openfile	open (share-lead, 2026-11-24): lease.c:5831: Expression `ret' failed: test failed
+smb2.lease.lease-epoch	open (share-lead, 2026-11-24): lease.c:5918: c.out.lease_response_v2.lease_state was 1 (0x1), expected 0 (0x0): Bad lease level
+smb2.lock.cancel-logoff	open (share-lead, 2026-11-24): lock.c:1166: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_FILE_CLOSED: (lock.c:1166)
+smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
+smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
+smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
+smb2.oplock.exclusive6	open (share-lead, 2026-11-24): oplock.c:732: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
+smb2.oplock.batch9	open (share-lead, 2026-11-24): oplock.c:1511: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
+smb2.oplock.batch9a	open (share-lead, 2026-11-24): oplock.c:1637: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
+smb2.oplock.batch12	open (share-lead, 2026-11-24): (oplock.c:1942): wrong value for break_info.level got 0x1 - should be 0x0
+smb2.oplock.batch13	open (share-lead, 2026-11-24): (oplock.c:2022): wrong value for break_info.failures got 0x1 - should be 0x0
+smb2.oplock.batch14	open (share-lead, 2026-11-24): (oplock.c:2102): wrong value for break_info.failures got 0x1 - should be 0x0
+smb2.oplock.batch16	open (share-lead, 2026-11-24): (oplock.c:2256): wrong value for break_info.failures got 0x1 - should be 0x0
+smb2.oplock.batch19	open (share-lead, 2026-11-24): oplock.c:2351: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
+smb2.oplock.batch20	open (share-lead, 2026-11-24): oplock.c:2433: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
+smb2.oplock.batch21	open (share-lead, 2026-11-24): (oplock.c:2557): wrong value for break_info.count got 0x1 - should be 0x0
+smb2.oplock.batch22b	open (share-lead, 2026-11-24): oplock.c:2706: Expression `block_ok' failed: test_block_smb2_transport
+smb2.oplock.batch26	open (share-lead, 2026-11-24): oplock.c:3026: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: Error opening stream file
+smb2.oplock.stream1	open (share-lead, 2026-11-24): (oplock.c:3212): wrong value for break_info.level got 0x0 - should be 0x1
+smb2.oplock.brl1	open (share-lead, 2026-11-24): (oplock.c:3400): wrong value for break_info.handle.data[0] got 0x0 - should be 0x77108eb
+smb2.oplock.brl3	open (share-lead, 2026-11-24): (oplock.c:3625): wrong value for break_info.handle.data[0] got 0x0 - should be 0x605897dd
+smb2.oplock.levelii500	open (share-lead, 2026-11-24): oplock.c:3725: break_info.failure_status was NT_STATUS_INVALID_DEVICE_STATE, expected NT_STATUS_INVALID_OPLOCK_PROTOCOL: Incorrect status
+smb2.oplock.statopen1	open (share-lead, 2026-11-24): test 2: access_mask: , expect_stat_open: no
+smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
+smb2.rename.share_delete_and_delete_access	open (share-lead, 2026-11-24): (rename.c:413) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
+smb2.rename.no_share_delete_but_delete_access	open (share-lead, 2026-11-24): (rename.c:540) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
+smb2.rename.no_share_delete_no_delete_access	open (share-lead, 2026-11-24): (rename.c:804) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
+smb2.rw.invalid	open (share-lead, 2026-11-24): read_write.c:226: status was NT_STATUS_END_OF_FILE, expected NT_STATUS_OK: Incorrect status
+smb2.session.reconnect1	the drive requires signing: the old session is ended (PreviousSessionId), but Samba's client wants USER_SESSION_DELETED signed
+smb2.session.reconnect2	the drive requires signing: the old session is ended (PreviousSessionId), but Samba's client wants USER_SESSION_DELETED signed
+smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
+smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
+smb2.session.reauth4	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
+smb2.session.reauth5	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
+smb2.session.reauth6	the drive requires signing: the failed re-authentication ends the session, but Samba's client wants USER_SESSION_DELETED signed
+smb2.session.bind1	open (share-lead, 2026-11-24): session.c:1990: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind2	open (share-lead, 2026-11-24): session.c:2189: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind_invalid_auth	open (share-lead, 2026-11-24): session.c:2478: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_USER_SESSION_DELETED: smb2_util_unlink worked on invalid channel
+smb2.session.bind_negative_smb202	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_NOT_ACCEPTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb210s	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_NOT_ACCEPTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb210d	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_NOT_ACCEPTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb2to3s	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb2to3d	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3to2s	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_NOT_ACCEPTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3to2d	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_NOT_ACCEPTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3to3s	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3to3d	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3encGtoCs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3encGtoCd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signCtoHs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signCtoHd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signCtoGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signCtoGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signHtoCs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signHtoCd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signHtoGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signHtoGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoCs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoCd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoHs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoHd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneGtoCs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneGtoCd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneGtoHs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneGtoHd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneCtoGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneCtoGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneHtoGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3sneHtoGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signC30toGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signC30toGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signH2XtoGs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signH2XtoGd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_NOT_SUPPORTED: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoC30s	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoC30d	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoH2Xs	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.bind_negative_smb3signGtoH2Xd	open (share-lead, 2026-11-24): session.c:2750: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_REQUEST_OUT_OF_SEQUENCE: smb2_session_setup_spnego failed
+smb2.session.ntlmssp_bug14932	open (share-lead, 2026-11-24): session.c:5574: status was NT_STATUS_LOGON_FAILURE, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
+smb2.session.anon-encryption1	an anonymous session: the drive admits none without a guest share
+smb2.session.anon-encryption2	an anonymous session: the drive admits none without a guest share
+smb2.session.anon-encryption3	an anonymous session: the drive admits none without a guest share
+smb2.session.anon-signing1	an anonymous session: the drive admits none without a guest share
+smb2.session.anon-signing2	an anonymous session: the drive admits none without a guest share
+smb2.setinfo.setinfo	open (share-lead, 2026-11-24): (setinfo.c:218) BASIC_INFORMATION - NT_STATUS_OK (should be NT_STATUS_INVALID_PARAMETER)
+smb2.streams.dir	open (share-lead, 2026-11-24): streams.c:234: status was NT_STATUS_INVALID_PARAMETER, expected NT_STATUS_NOT_A_DIRECTORY: CHECK_STATUS
+smb2.streams.io	open (share-lead, 2026-11-24): check_stream("Second Stream:*") failed
+smb2.streams.sharemodes	open (share-lead, 2026-11-24): streams.c:615: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
+smb2.streams.names	open (share-lead, 2026-11-24): streams.c:894: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
+smb2.streams.rename	open (share-lead, 2026-11-24): streams.c:1412: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: RENAME_INFORMATION
+smb2.streams.rename2	open (share-lead, 2026-11-24): streams.c:1498: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: CHECK_STATUS
+smb2.streams.create-disposition	open (share-lead, 2026-11-24): (streams.c:154) expected 1 streams, got 2
+smb2.streams.attributes1	open (share-lead, 2026-11-24): Unknown error/failure. Missing torture_fail() or torture_assert_*() call?
+smb2.streams.attributes2	open (share-lead, 2026-11-24): streams.c:2086: Expression `ret' failed: Bad metadata
+smb2.streams.delete	open (share-lead, 2026-11-24): streams.c:716: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: CHECK_STATUS
+smb2.timestamps.test_close_not_attrib	open (share-lead, 2026-11-24): timestamps.c:60: status was NT_STATUS_OBJECT_NAME_INVALID, expected NT_STATUS_OK: smb2_create failed
+smb2.timestamps.time_t_15032385535	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
+smb2.timestamps.time_t_10000000000	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
+smb2.timestamps.time_t_4294967295	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
+smb2.timestamps.time_t_1	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
+smb2.timestamps.time_t_0	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
+smb2.timestamps.time_t_-1	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
+smb2.timestamps.time_t_-2	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
+smb2.timestamps.time_t_1968	open (share-h3/share-h4): times set between CREATE and CLOSE are lost at the close's commit since E14 and the relaxed create commit (BUILT.md, Gefunden share-lead 2026-11-24)
+smb2.timestamps.delayed-write-vs-seteof	open (share-lead, 2026-11-24): timestamps.c:585: setinfo EOF hasn't updated writetime
+smb2.timestamps.delayed-write-vs-flush	open (share-lead, 2026-11-24): timestamps.c:755: finfo.all_info.out.write_time was Tue Nov 24 02:40:45 2026 CET, expected Tue Nov 24 02:40:45 2026 CET: Writetime not updated
+smb2.timestamps.delayed-write-vs-setbasic	open (share-lead, 2026-11-24): timestamps.c:936: Expression `ret' failed: failed
+smb2.timestamps.delayed-1write	open (share-lead, 2026-11-24): timestamps.c:1016: Write-time not updated (wrong!)
+smb2.timestamps.delayed-2write	open (share-lead, 2026-11-24): timestamps.c:1102: Write-time not updated (wrong!)
+smb2.timestamps.modern_write_time_update-1	open (share-lead, 2026-11-24): timestamps.c:1293: Expression `ret' failed: getinfo_both failed
+smb2.timestamps.modern_write_time_update-2	open (share-lead, 2026-11-24): timestamps.c:1561: Expression `ret' failed: getinfo_both failed
+smb2.twrp.listdir	open (share-lead, 2026-11-24): create.c:2608: missing 'twrp_snapshot' option
+smb2.compound.compound-padding	open (share-lead, 2026-11-24): (compound.c:1356) Incorrect value req[1]->in.body_size=19 - should be 24
+smb2.compound.interim2.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
+smb2.notify.invalid-reauth	open (share-lead, 2026-11-24): (notify.c:1646) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_USER_SESSION_DELETED
+smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
+smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
+smb2.notify.security	open (share-lead, 2026-11-24): notify.c:2864: status was NT_STATUS_CANCELLED, expected NT_STATUS_OK: smb2_notify_recv failed
+smb2.notify.session-reconnect	open (share-lead, 2026-11-24): (notify.c:1555) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_USER_SESSION_DELETED
+smb2.notify.tree	open (share-lead, 2026-11-24): (notify.c:1996) Incorrect status NT_STATUS_OBJECT_NAME_INVALID - should be NT_STATUS_OK

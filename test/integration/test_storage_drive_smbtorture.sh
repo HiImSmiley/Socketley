@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Integration test: Samba's smbtorture smb2 suites of share_P76's P1 exit against the drive, each case's result held
+# to smbtorture_expected.txt -- the cases that fail with the reason they do. A case red that is not on the list is a
+# failure, and so is one on the list that passes now (take it off: the list says what is not yet so, nothing more).
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * any change that makes a case of the selection fail that passed: an SMB2 answer, a status, a field, an order
+#     against what Windows and Samba answer -- reads and writes, creates, folders, locks, leases and oplocks, change
+#     notifications, compounds, credits, sessions (signing, sealing, re-authentication, binding), ioctls, streams,
+#     renames, share modes, delete-on-close, info classes, times, previous versions, many handles, DOS attributes
+#   * a case that waits for an answer the drive never gives: after a suite runs out of time (SMBTORTURE_SUITE_SECS,
+#     default 900) its cases not reached run one by one, and one still waiting at SMBTORTURE_CASE_SECS (120) is the
+#     red <case>.timeout
+#   * the list going stale: a case listed as red that is green
+# SMBTORTURE names the binary (default: smbtorture on PATH); the list was made with 4.23.13, and another version may
+# differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only.
+# suite: isolated
+set -uo pipefail
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_drive.sh"
+exec 2>&1
+
+echo "=== Integration: storage SMB drive, smbtorture's smb2 suites ==="
+TORTURE="${SMBTORTURE:-$(command -v smbtorture)}"
+[ -n "$TORTURE" ] && [ -x "$TORTURE" ] || { echo "  SKIP: smbtorture is not installed (set SMBTORTURE)"; exit 0; }
+echo "  $("$TORTURE" --version 2>/dev/null | head -1)"
+EXPECTED="$HERE/smbtorture_expected.txt"
+[ -f "$EXPECTED" ] || { echo "  FAIL [list]: $EXPECTED is not there"; exit 1; }
+SUITES="${SMBTORTURE_SUITES:-smb2.connect smb2.read smb2.rw smb2.create smb2.dir smb2.lock smb2.lease smb2.oplock
+    smb2.notify smb2.compound smb2.credits smb2.session smb2.ioctl smb2.streams smb2.rename smb2.sharemode
+    smb2.delete-on-close-perms smb2.getinfo smb2.setinfo smb2.timestamps smb2.twrp smb2.maxfid smb2.dosmode}"
+SECS="${SMBTORTURE_SUITE_SECS:-900}"
+daemon_isolate smbtorture
+trap daemon_stop EXIT
+daemon_start "$BIN"
+drive_start torture
+s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
+
+# The listed reds: name, then the reason, tab between.
+declare -A listed
+while IFS=$'\t' read -r name reason; do
+    [ -z "$name" ] || [ "${name:0:1}" = "#" ] && continue
+    listed[$name]="$reason"
+done < "$EXPECTED"
+
+CASE_SECS="${SMBTORTURE_CASE_SECS:-120}"
+# torture SUITE_OR_CASE OUT SECS: one run of smbtorture against the share as the drive's ann (Samba's defaults).
+torture() {
+    (cd "$T" && timeout "$3" "$TORTURE" //127.0.0.1/fotos -p "$PS" -U "${KA}%${SA}" \
+        --option=torture:sharedelay=1000 --format=subunit "$1" > "$2" 2>> "$T/$1.err" < /dev/null)
+}
+new_red=0; now_green=0
+for suite in $SUITES; do
+    out="$T/$suite.subunit"
+    torture "$suite" "$out" "$SECS"
+    rc=$?
+    # A case that waits for an answer that never comes holds up those behind it: each of those runs on its own, a
+    # case still waiting at its time a red of its own (<case>.timeout).
+    if [ "$rc" -eq 124 ]; then
+        for c in $("$TORTURE" --list 2>/dev/null | grep -E "^$suite\.[^.]+\.[^.]+$" | awk -F. '{print $(NF-1)}' | sort -u); do
+            grep -qE "^(success|failure|error|skip): $c( |\$)" "$out" && continue
+            torture "$suite.$c" "$T/$suite.$c.subunit" "$CASE_SECS"
+            if [ $? -eq 124 ]; then
+                echo "error: $c.timeout" >> "$out"; echo "  waited $CASE_SECS s, no answer" >> "$out"
+            fi
+            grep -E "^(success|failure|error|skip): $c( |\$)" -A2 "$T/$suite.$c.subunit" >> "$out"
+        done
+    fi
+    ok=$(grep -c '^success:' "$out"); bad=$(grep -cE '^(failure|error):' "$out"); skip=$(grep -c '^skip:' "$out")
+    printf '  %-28s %3d ok, %3d red, %3d skipped\n' "$suite" "$ok" "$bad" "$skip"
+    while read -r verdict name; do
+        full="$suite.$name"
+        case "$verdict" in
+            failure:|error:)
+                if [ -z "${listed[$full]+x}" ]; then
+                    new_red=$((new_red + 1))
+                    echo "  FAIL [$full]: red, and not on the list"
+                    awk -v n="$name" '$1 ~ /^(failure|error):$/ && $2 == n {getline; print "      " $0; exit}' "$out"
+                fi ;;
+            success:)
+                # Listed as waiting for ever (<case>.timeout) and green now is as stale as listed red.
+                [ -z "${listed[$full]+x}" ] && [ -n "${listed[$full.timeout]+x}" ] && full="$full.timeout"
+                if [ -n "${listed[$full]+x}" ]; then
+                    now_green=$((now_green + 1))
+                    echo "  FAIL [$full]: green now -- take it off the list (it said: ${listed[$full]})"
+                else
+                    PASS=$((PASS + 1))
+                fi ;;
+        esac
+    done < <(grep -E '^(success|failure|error): ' "$out" | awk '{print $1, $2}')
+done
+FAIL=$((FAIL + new_red + now_green))
+echo "  $new_red red not on the list, $now_green on the list and green"
+drive_done
