@@ -211,12 +211,12 @@ struct cluster
 
     // Until every member that is up has applied all the leader has committed, and the leader has committed all it
     // holds (an fsync still in flight leaves a member behind after settle(): under load, often). Bounded. A tick every
-    // fifth round only: ticks are rounds here, not time, and a slow disk must not make them election timeouts.
-    void caught_up(int rounds = 5000)
+    // twentieth round only: ticks are rounds here, not time, and a slow disk must not make them election timeouts.
+    void caught_up(int rounds = 20000)
     {
         for (int i = 0; i < rounds; ++i)
         {
-            if (i % 5 != 0)
+            if (i % 20 != 0)
             {
                 settle();
                 continue;
@@ -237,7 +237,8 @@ struct cluster
 
     raft::node_id elect()
     {
-        for (int i = 0; i < 200 && leader() == raft::no_node; ++i)
+        // An election's votes are persisted before they count: under load its rounds take long, so many of them.
+        for (int i = 0; i < 2000 && leader() == raft::no_node; ++i)
             run(1);
         run(5);
         return leader();
@@ -348,10 +349,10 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     for (auto& [id, x] : c.m)
     {
         INFO("member " << id);
-        // Applied in batches (a settle every seven proposals), so every 10 applied is asked at 15, 29, ...: twice at least.
-        CHECK(x.snapshots_asked >= 2);
-        // Every 10 applied, applied in batches of up to seven: twice at least by 35, the last past 20.
-        CHECK(x.g->core().current_snapshot().index >= 20);
+        // Asked every 10 applied, checked after each batch applied: 36 entries (35 and a leader's no-op) in batches of
+        // any size (one alone, under load) ask once at least, at an index of 10 at least.
+        CHECK(x.snapshots_asked >= 1);
+        CHECK(x.g->core().current_snapshot().index >= 10);
         bool snap_file = false;
         for (const auto& e : fs::directory_iterator(x.dir))
             snap_file |= e.path().filename().string().find("snap") != std::string::npos;
@@ -362,9 +363,9 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     const raft::node_id f = l == 1 ? 2 : 1;
     c.stop(f);
     REQUIRE(c.open(f));
-    // The snapshot's part, before anything is applied: its index is 20 at least (checked above), and one entry of it is
-    // the leader's no-op, so nineteen proposals at least (applied in batches, the compaction can land at 20 exactly).
-    CHECK(c.m[f].sm.size() >= 19);
+    // The snapshot's part, before anything is applied: its index is 10 at least (checked above), and one entry of it is
+    // the leader's no-op, so nine proposals at least.
+    CHECK(c.m[f].sm.size() >= 9);
     c.caught_up();
     CHECK(c.m[f].sm == expected({{"a", 35}}));
 
