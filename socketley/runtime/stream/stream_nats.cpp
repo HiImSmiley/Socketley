@@ -1309,8 +1309,31 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             if (str_of(doc, "name", name) != name || !valid_subject(name, false) || name.find('.') != std::string::npos)
                 return fail(type, 400, 10058, "stream name in subject does not match request");
             js_stream* had = stream_named(name);
+            // The same stream asked again is had again; another configuration under its name is refused, as
+            // nats-server refuses it: every setting the stream keeps compared with its default where unnamed.
             if (action == "CREATE" && had)
+            {
+                jv kept;
+                socketley::json::json_reader rd(had->config_json);
+                if (!rd.document(kept))
+                    kept = jv{};
+                auto subjects = strings_of(doc, "subjects");
+                if (subjects.empty())
+                    subjects = {name};
+                const bool same =
+                    subjects == had->subjects && str_of(doc, "retention", "limits") == had->retention &&
+                    set_or(doc, "max_msgs", -1) == had->max_msgs && set_or(doc, "max_bytes", -1) == had->max_bytes &&
+                    num_of(doc, "max_age", 0) / 1000000 == had->max_age_ms &&
+                    set_or(doc, "max_msg_size", -1) == had->max_msg_size &&
+                    set_or(doc, "max_msgs_per_subject", -1) == had->max_msgs_per_subject &&
+                    str_of(doc, "discard", "old") == had->discard &&
+                    set_or(doc, "duplicate_window", 120000000000) / 1000000 == had->duplicate_window_ms &&
+                    str_of(doc, "storage", "file") == str_of(kept, "storage", "file") &&
+                    set_or(doc, "num_replicas", 1) == set_or(kept, "num_replicas", 1);
+                if (!same)
+                    return fail(type, 400, 10058, "stream name already in use with a different configuration");
                 return reply_json(reply, "{\"type\":" + q(type) + "," + stream_info(*had).substr(1));
+            }
             if (action == "UPDATE" && !had)
                 return fail(type, 404, 10059, "stream not found");
             auto subjects = strings_of(doc, "subjects");
