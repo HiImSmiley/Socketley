@@ -80,6 +80,8 @@ struct member
     raft::soft_state soft;
     int restores = 0, snapshots_asked = 0;
     bool fatal = false;
+    // What the WAL said when it went fatal: its error, so a failed check names the write, the fsync or the ring.
+    std::string fatal_why;
     bool up() const { return g && g->is_open(); }
 };
 
@@ -133,7 +135,10 @@ struct cluster
             return join(x.sm);
         };
         h.on_soft = [&x](const raft::soft_state& s) { x.soft = s; };
-        h.on_fatal = [&x](const std::string&) { x.fatal = true; };
+        h.on_fatal = [&x](const std::string& why) {
+            x.fatal = true;
+            x.fatal_why = why;
+        };
         x.g = std::make_unique<raft::raft_group>();
         x.g->compact_every = compact_every;
         std::string data, why;
@@ -276,7 +281,7 @@ TEST_CASE("three groups on one loop: one leader, proposals applied everywhere in
         INFO("member " << id);
         CHECK(x.soft.leader == l);
         CHECK(x.sm.empty());
-        CHECK_FALSE(x.fatal);
+        CHECK_MESSAGE(!x.fatal, "the WAL went fatal: " << x.fatal_why);
     }
     c.propose("a", 40);
     const auto want = expected({{"a", 40}});
@@ -327,7 +332,7 @@ TEST_CASE("a member stopped and opened again recovers from its directory and cat
     {
         INFO("member " << id);
         CHECK(x.sm == expected({{"a", 25}, {"b", 15}, {"c", 10}}));
-        CHECK_FALSE(x.fatal);
+        CHECK_MESSAGE(!x.fatal, "the WAL went fatal: " << x.fatal_why);
     }
 }
 
@@ -377,6 +382,6 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     {
         INFO("member " << id);
         CHECK(x.sm == expected({{"a", 35}, {"b", 40}}));
-        CHECK_FALSE(x.fatal);
+        CHECK_MESSAGE(!x.fatal, "the WAL went fatal: " << x.fatal_why);
     }
 }
