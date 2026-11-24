@@ -88,7 +88,14 @@ elif step == "check":
 PY
 N=400
 before_id=$(python3 "$T/client.py" "$IM" fill "$N" | sed -n 's/^emailid //p')
+# The storage's count is told the daemon every second or so: read once the fill's own requests are in it, the same
+# twice 1.5 s apart, or the rename was charged with them (488 for 400 on the jetson).
 reqs_before=$(st st requests)
+for _ in $(seq 1 20); do
+    sleep 1.5; now=$(st st requests)
+    [ "$now" = "$reqs_before" ] && break
+    reqs_before=$now
+done
 python3 "$T/client.py" "$IM" rename "$N" | tally
 # A runtime's figures are told the daemon every second or so.
 for _ in $(seq 1 50); do [ "$(st m imap_renames_moved)" = 1 ] && break; sleep 0.2; done

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # suite: isolated -- a daemon, socket and port window of its own, so it runs beside the others
-# Integration test: a CalDAV user's sync journal stays in the mail runtime's own journal folder, whatever the name.
+# Integration test: a CalDAV user named ".." writes nothing outside the runtime's folders and reads only its own.
 #
 # ─── THE DEFECT (round 8b) ──────────────────────────────────────────────────
 #
 # dav_store::journal_of built <state>/mail/<rt>.dav/<user>/<kind>-<coll>.log from the user's name as given, and the
 # identity provider takes ".." for a name (letters, digits and . _ - @ +).  Measured on dev 3b7db9690: a user ".."
 # PUTting an event (path /dav/%2e%2e/..., split before it is decoded) had the runtime append its journal to
-# <state>/mail/calendars-personal.log, outside <rt>.dav/, and read it back from there.  The name is now escaped into
-# one folder of its own (a leading dot and anything outside [A-Za-z0-9._@+-] as %XX).
+# <state>/mail/calendars-personal.log, outside <rt>.dav/, and read it back from there.  Since 525ddb4fb there is no
+# journal file at all (a collection's sync token is the storage's), so what stays to check is that no such file is
+# written anywhere and that the sync report of each user answers with its own entries alone.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -47,15 +48,15 @@ put() { curl -s -o /dev/null -w '%{http_code}' -u "$1:$2" -H 'Content-Type: text
 expect "alice puts an event" "$(put alice alicepassword1 alice)" 201
 expect "so does the user named '..'" "$(put .. dotdotpassword1 %2e%2e)" 201
 
-dav=$(find "$T" -type d -name 'm.dav' | head -1)
-expect "alice's journal is in her folder" "$(find "$dav/alice" -name 'calendars-personal.log' | wc -l)" 1
-outside=$(find "$T/home" -name '*-personal.log' ! -path "$dav/*" -printf '%P ')
-expect "no journal is written outside the runtime's journal folder" "$outside" ""
-expect "the user '..' has a journal of its own below it" "$(find "$dav" -mindepth 2 -maxdepth 2 -name 'calendars-personal.log' | wc -l)" 2
+outside=$(find "$T" -name '*-personal.log' -printf '%P ')
+expect "no journal file is written, inside the runtime's folders or out" "$outside" ""
 sync='<?xml version="1.0"?><d:sync-collection xmlns:d="DAV:"><d:sync-token/><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>'
 got=$(curl -s -u ..:dotdotpassword1 --path-as-is -X REPORT -H 'Content-Type: application/xml' --data "$sync" \
-      "http://127.0.0.1:$J/dav/%2e%2e/calendars/personal/" | grep -c 'e1.ics')
-expect "and its sync report still lists its event" "$got" 1
+      "http://127.0.0.1:$J/dav/%2e%2e/calendars/personal/" | grep -o 'e1.ics' | wc -l)
+expect "its sync report lists its event" "$got" 1
+mine=$(curl -s -u alice:alicepassword1 -X REPORT -H 'Content-Type: application/xml' --data "$sync" \
+       "http://127.0.0.1:$J/dav/alice/calendars/personal/" | grep -o 'e1.ics' | wc -l)
+expect "and alice's lists hers, one event, not the other user's" "$mine" 1
 
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

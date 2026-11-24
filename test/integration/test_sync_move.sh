@@ -65,6 +65,8 @@ until_ok 60 test "$(keys)" = "renamed.bin"
 expect "a rename here is the storage's, the old key gone" "$(keys)" "renamed.bin"
 grown=$(( $(st box bytes_in) - before ))
 expect "without the file's bytes carried again (under 1 MiB in)" "$([ "$grown" -lt $((1 << 20)) ] && echo yes || echo "no: $grown")" yes
+# Told the daemon every second or so, after the rename it counts.
+until_ok 20 test "$(st out moved)" = 1
 expect "the job counts it as moved" "$(st out moved)" 1
 expect "and the bytes are the file's" "$(S "http://127.0.0.1:$P/docs/renamed.bin" | sha256sum | cut -c1-16)" \
     "$(sha256sum "$T/here/renamed.bin" | cut -c1-16)"
