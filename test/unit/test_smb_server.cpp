@@ -658,6 +658,15 @@ void conversation(std::vector<uint16_t> dialects, uint16_t want)
     CHECK(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
     CHECK(c.connect("nope") == status::bad_network_name);
     REQUIRE(c.connect("files") == status::success);
+    {
+        // FileNormalizedNameInformation is 3.1.1's alone (smbtorture smb2.getinfo.normalized).
+        file_id n;
+        std::string out;
+        REQUIRE(c.create("readme.txt", disp_open, 0, n) == status::success);
+        CHECK(c.query_info(n, info_file, fi_normalized_name, out) ==
+              (c.dialect == dialect_311 ? status::success : status::not_supported));
+        REQUIRE(c.close(n) == status::success);
+    }
 
     // Unsigned, a request of a signing session is refused.
     {
@@ -2523,11 +2532,24 @@ TEST_CASE("QUERY_INFO and READ as Windows answers them (smbtorture getinfo, rw, 
     CHECK(g32(out, 0) == (0x00000020u | 0x00000080u));
     // getinfo buffercheck: short of a fixed class is INFO_LENGTH_MISMATCH; of a name after the fixed part, the part.
     CHECK(c.query_info(f, info_file, fi_basic, out, 39) == status::info_length_mismatch);
-    CHECK(c.query_info(f, info_file, fi_name, out, 3) == status::info_length_mismatch);
-    CHECK(c.query_info(f, info_file, fi_name, out, 6) == status::buffer_overflow);
-    CHECK(out.size() == 6);
+    // FILE_NAME_INFORMATION is 8 as Windows declares it (its name's first character, padded): 7 is too little.
+    CHECK(c.query_info(f, info_file, fi_name, out, 7) == status::info_length_mismatch);
+    CHECK(c.query_info(f, info_file, fi_name, out, 8) == status::buffer_overflow);
+    CHECK(out.size() == 8);
+    CHECK(c.query_info(f, info_file, fi_all, out, 103) == status::info_length_mismatch);
+    CHECK(c.query_info(f, info_file, fi_all, out, 104) == status::buffer_overflow);
+    CHECK(c.query_info(f, info_filesystem, fs_volume, out, 23) == status::info_length_mismatch);
     // getinfo.normalized, fsinfo: FileNormalizedNameInformation and FileFsControlInformation are answered.
     CHECK(c.query_info(f, info_file, fi_normalized_name, out) == status::success);
+    // getinfo.normalized: the name from the share's root without the '\' before it, the root's empty.
+    CHECK(out == std::string("\x14\0\0\0", 4) + u16("readme.txt"));
+    {
+        file_id root;
+        REQUIRE(c.create("", disp_open, opt_directory, root) == status::success);
+        REQUIRE(c.query_info(root, info_file, fi_normalized_name, out) == status::success);
+        CHECK(out == std::string(4, '\0'));
+        REQUIRE(c.close(root) == status::success);
+    }
     CHECK(c.query_info(f, info_filesystem, fs_control, out) == status::success);
     CHECK(out.size() == 48);
     REQUIRE(c.close(f) == status::success);
@@ -2537,7 +2559,22 @@ TEST_CASE("QUERY_INFO and READ as Windows answers them (smbtorture getinfo, rw, 
     CHECK(c.read(f, 20, 0, got) == status::success);
     CHECK(got.empty());
     CHECK(c.read(f, 0x7FFFFFFFFFFFFFFFull, 0, got) == status::success);
+    // An offset is signed: past INT64_MAX, or a range ending past it, is INVALID_PARAMETER, even of nothing.
+    CHECK(c.read(f, 0x7FFFFFFFFFFFFFFFull, 1, got) == status::invalid_parameter);
+    CHECK(c.read(f, 0x8000000000000000ull, 0, got) == status::invalid_parameter);
+    CHECK(c.read(f, ~uint64_t{1}, 0, got) == status::invalid_parameter);
     REQUIRE(c.close(f) == status::success);
+    // A WRITE alike, and one ending past MAXFILESIZE (16 TiB less 64 KiB); nothing written is a success anywhere in
+    // range, and an offset of all ones is no end of the file for an open that may write.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x0012019f) == status::success);
+    CHECK(c.write(f, ~uint64_t{1}, "x") == status::invalid_parameter);
+    CHECK(c.write(f, ~uint64_t{0}, "x") == status::invalid_parameter);
+    CHECK(c.write(f, 0x7FFFFFFFFFFFFFFFull, "x") == status::invalid_parameter);
+    CHECK(c.write(f, 0xfffffff0000ull, "x") == status::invalid_parameter);
+    CHECK(c.write(f, 0x7FFFFFFFFFFFFFFFull, "") == status::success);
+    CHECK(c.write(f, 0xfffffff0000ull, "") == status::success);
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.store.objects["readme.txt"] == "hello from the store");
 }
 
 TEST_CASE("a file is never set a folder, and a hidden file is overwritten only by a CREATE that keeps it hidden")
@@ -2871,4 +2908,45 @@ TEST_CASE("an acknowledgment of a level II oplock broken to none is INVALID_OPLO
     REQUIRE(a.write(fa, 0, "x") == status::success);
     a.store.wake();
     CHECK(a.ack_oplock(fa, oplock_none) == status::invalid_oplock_protocol);
+}
+
+TEST_CASE("a folder's times are set as a file's, and shown on the open that set them")
+{
+    // smbtorture smb2.getinfo.complex sets a folder's four times and reads them back; robocopy /DCOPY:T alike.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id d;
+    REQUIRE(c.create("docs", disp_open, opt_directory, d, 0x0012019f) == status::success);
+    // Whole milliseconds, which creation, access and change are kept in (smbtorture sets whole seconds).
+    const uint64_t created = 0x01d8000000000000ull / 10000 * 10000, accessed = created + 300000000, written = created + 600000000,
+                   changed = created + 900000000;
+    std::string info;
+    p64(info, created);
+    p64(info, accessed);
+    p64(info, written);
+    p64(info, changed);
+    p32(info, 0);
+    p32(info, 0);
+    std::string b;
+    p16(b, 33);
+    b += static_cast<char>(info_file);
+    b += static_cast<char>(fi_basic);
+    p32(b, static_cast<uint32_t>(info.size()));
+    p16(b, 64 + 32);
+    p16(b, 0);
+    p32(b, 0);
+    b += client::id_bytes(d);
+    header h;
+    c.send(cmd::set_info, b + info, h);
+    REQUIRE(h.status == status::success);
+    std::string out;
+    REQUIRE(c.query_info(d, info_file, fi_basic, out) == status::success);
+    CHECK(g64(out, 0) == created);
+    CHECK(g64(out, 8) == accessed);
+    CHECK(g64(out, 16) == written);
+    CHECK(g64(out, 24) == changed);
+    CHECK((g32(out, 32) & attr_directory) != 0);
+    REQUIRE(c.close(d) == status::success);
 }

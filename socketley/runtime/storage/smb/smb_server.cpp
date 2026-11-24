@@ -371,23 +371,26 @@ bool parse_full_ea_list(std::string_view in, std::vector<std::pair<std::string, 
     }
 }
 
-// The part of an information class's answer before its variable name or list, the whole answer where it has none.
+// The least room an information class is answered in: the structure as Windows declares it, its variable name's first
+// character included and padded to the structure's alignment (FILE_NAME_INFORMATION 8, FILE_ALL_INFORMATION 104,
+// FILE_STREAM_INFORMATION 32, FILE_FS_VOLUME_INFORMATION 24, FILE_FS_ATTRIBUTE_INFORMATION 16, as smbtorture's
+// getinfo buffercheck measured Windows); the whole answer for a class without a name or list.
 size_t fixed_part(uint8_t type, uint8_t info_class, size_t whole)
 {
     if (type == info_file)
         switch (info_class)
         {
-            case fi_name: case fi_alternate_name: case fi_normalized_name: return 4;
-            case fi_all:                          return 100;
-            case fi_stream:                       return 24;
+            case fi_name: case fi_alternate_name: case fi_normalized_name: return 8;
+            case fi_all:                          return 104;
+            case fi_stream:                       return 32;
             case fi_full_ea:                      return 0;
             default:                              return whole;
         }
     if (type == info_filesystem)
         switch (info_class)
         {
-            case fs_volume:    return 18;
-            case fs_attribute: return 12;
+            case fs_volume:    return 24;
+            case fs_attribute: return 16;
             default:           return whole;
         }
     return 0;
@@ -5441,7 +5444,14 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
         r(status::invalid_parameter, {});
         return;
     }
-    // Nothing asked is nothing read, at whatever offset (smbtorture smb2.rw.invalid, as Windows answers).
+    // An offset is a signed 64-bit one (MS-FSA's LARGE_INTEGER): past INT64_MAX, or a range that ends past it, is no
+    // range (smbtorture smb2.rw.invalid, as Windows answers).
+    if (q.offset > uint64_t{INT64_MAX} || q.length > uint64_t{INT64_MAX} - q.offset)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    // Nothing asked is nothing read, at whatever offset within it.
     if (q.length == 0 && q.minimum == 0)
     {
         r(status::success, build_read_head(0));
@@ -5574,9 +5584,28 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         r(status::access_denied, {});
         return;
     }
-    // Nothing past the largest object the store keeps, nor an offset that wraps with the length (audit R12-H2).
+    // An offset of all ones is the end of the file for an open that may only append (MS-SMB2 3.3.5.13); any other
+    // past INT64_MAX, a range that ends past it, or bytes that end past MAXFILESIZE (16 TiB less 64 KiB) are no
+    // range: INVALID_PARAMETER, as Windows answers (smbtorture smb2.rw.invalid). Nothing written is nothing done.
+    const bool to_end = q.offset == ~uint64_t{0} && (o->access & 0x4u) && !(o->access & 0x2u);
+    if (!to_end)
+    {
+        constexpr uint64_t max_file_size = 0xfffffff0000ull;
+        const uint64_t n = q.data.size();
+        if (q.offset > uint64_t{INT64_MAX} || n > uint64_t{INT64_MAX} - q.offset || (n && q.offset + n > max_file_size))
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        if (!n)
+        {
+            r(status::success, build_write(0));
+            return;
+        }
+    }
+    // Nothing past the largest object the store keeps (audit R12-H2).
     if (const uint64_t max = m_store.max_file_bytes();
-        q.offset != ~uint64_t{0} && (q.offset > max || q.data.size() > max - q.offset))
+        !to_end && (q.offset > max || q.data.size() > max - q.offset))
     {
         r(status::file_too_large, {});
         return;
@@ -5980,6 +6009,18 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         if (q.info_class == fi_stream && o->directory)
         {
             r(status::success, build_buffer_resp({}));
+            return;
+        }
+        // FileNormalizedNameInformation (3.1.1 only, as Windows 10 1803 has it): the name from the share's root without
+        // the '\' before it, the root's empty, a stream's after its file's (smbtorture smb2.getinfo.normalized).
+        if (q.info_class == fi_normalized_name)
+        {
+            if (m_dialect < dialect_311)
+            {
+                r(status::not_supported, {});
+                return;
+            }
+            give(file_info(q.info_class, entry_of(*o), o->stream.empty() ? rel : rel + ":" + o->stream));
             return;
         }
         give(file_info(q.info_class, entry_of(*o), "\\" + rel));
@@ -6489,7 +6530,9 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 return;
             }
             const fs::share* sh = share_of(*o);
-            if (!sh || (!created && !accessed && !written && !changed && !attrs) || o->directory)
+            // A folder's are kept as a file's, on its marker (its listing's time is the marker's); a folder without one
+            // shows them on the open that set them (smbtorture smb2.getinfo.complex, robocopy /DCOPY:T).
+            if (!sh || (!created && !accessed && !written && !changed && !attrs))
             {
                 r(sh ? status::success : status::file_closed, sh ? build_set_info() : std::string{});
                 return;

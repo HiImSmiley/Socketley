@@ -422,6 +422,23 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB QUERY_INFO answers INFO_LENGTH_MISMATCH below the size Windows declares
+  for a class with a name or list (FILE_NAME_INFORMATION 8 bytes,
+  FILE_ALL_INFORMATION 104, FILE_STREAM_INFORMATION 32, FILE_FS_VOLUME_INFORMATION
+  24, FILE_FS_ATTRIBUTE_INFORMATION 16), and BUFFER_OVERFLOW above it.
+- SMB READ and WRITE refuse an offset past INT64_MAX, a range that ends past
+  it, and a write that ends past 16 TiB less 64 KiB, with INVALID_PARAMETER as
+  Windows does. An offset of all ones means the end of the file only for an
+  open that may append and not write; before, any open's write there appended.
+  A write of nothing succeeds and changes nothing.
+- SMB FileNormalizedNameInformation is answered on SMB 3.1.1 only, without the
+  leading backslash, and empty for the share's root.
+- SMB: a folder's times set by SET_INFO are kept (on its marker), where before
+  they were answered as set and dropped.
+- SMB rename beside an open of the folder: refused while that open may delete
+  or does not share writing, as Windows refuses it. A folder watched by a
+  change notification that shares reading and writing no longer blocks renames
+  in it.
 - SMB multichannel: a refused channel binding (another dialect, another
   client, SMB 2) is answered signed with the session's key and algorithm, so
   the client reads its status instead of taking it for a forged answer. A

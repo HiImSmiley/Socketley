@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test: a WRITE or a file size past the largest object the store keeps (5 TiB) is refused with
-# STATUS_FILE_TOO_LARGE, whatever offset a client names, up to one that wraps past 2^64 with its length (audit
-# R12-H2), and the file it was sent on commits as it was, its worker alive; a write well within the bound is kept.
+# STATUS_FILE_TOO_LARGE, and one past INT64_MAX that would wrap past 2^64 with its length with INVALID_PARAMETER, as
+# Windows answers (audit R12-H2), and the file it was sent on commits as it was, its worker alive; a write well within the bound is kept.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -81,7 +81,8 @@ PYTHON
 )
 echo "$out" | sed 's/^/  /'
 got() { echo "$out" | sed -n "s/^$1 //p"; }
-check "a WRITE at 2^64-2 is refused, too large" "$(got 'write wrap')" 0xc0000904
+# An offset past INT64_MAX is no range at all, INVALID_PARAMETER as Windows answers (smbtorture smb2.rw.invalid).
+check "a WRITE at 2^64-2 is refused, no offset" "$(got 'write wrap')" 0xc000000d
 check "and one past 5 TiB" "$(got 'write past')" 0xc0000904
 check "and one that crosses 5 TiB" "$(got 'write across')" 0xc0000904
 check "a size of 2^64-2 is refused, too large" "$(got 'eof wrap')" 0xc0000904
