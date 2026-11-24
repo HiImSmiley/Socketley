@@ -1464,16 +1464,21 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                 return reply_json(reply, "{\"type\":" + q(type) + ",\"success\":true,\"purged\":" +
                                              std::to_string(gone.size()) + "}");
             }
-            const int64_t before = p->log->end() - p->log->start();
+            const int64_t was = p->log->start();
             int64_t upto = p->log->high_watermark();
             if (const int64_t seq = num_of(doc, "seq", 0); seq > 0)
                 upto = std::min<int64_t>(upto, seq - 1);
             if (const int64_t keep = num_of(doc, "keep", -1); keep >= 0)
                 upto = std::min<int64_t>(upto, p->log->end() - keep);
-            p->log->delete_before(std::max(upto, p->log->start()));
+            p->log->delete_before(std::max(upto, was));
+            // Purged: the messages there were among the sequences let go, not the ones deleted or purged before.
+            const int64_t now_start = p->log->start();
+            const auto gone_before = std::distance(s->deleted.upper_bound(static_cast<uint64_t>(was)),
+                                                   s->deleted.upper_bound(static_cast<uint64_t>(now_start)));
+            const int64_t purged = std::max<int64_t>(0, now_start - was - static_cast<int64_t>(gone_before));
             enforce_limits(*s);
             return reply_json(reply, "{\"type\":" + q(type) + ",\"success\":true,\"purged\":" +
-                                         std::to_string(before - (p->log->end() - p->log->start())) + "}");
+                                         std::to_string(purged) + "}");
         }
         if (msg_op && t[4] == "GET")
         {
