@@ -1819,6 +1819,15 @@ rule_kind kind_of(const std::string& rule)
                                      : rule_kind::other;
 }
 
+// The words a hit is marked for.
+struct matcher
+{
+    // Words a token matches whole, and starts a token may match as the typed prefix.
+    std::set<std::string> whole;
+    std::vector<std::string> prefixes;
+    std::vector<std::vector<std::string>> phrases;
+};
+
 class searcher
 {
 public:
@@ -1940,6 +1949,7 @@ private:
     }
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
     std::vector<uint32_t> m_left, m_right;   // the proximity rule's two terms' positions, reused
+    std::unique_ptr<matcher> m_matcher;   // the words hits are marked for, made at the first hit rendered
     // The words bucket the documents being ranked are all of, where the words rule took them a bucket at a time; -1
     // where that is not known (the single bucket aside).
     int m_in_bucket{-1};
@@ -4328,13 +4338,6 @@ jvalue cut_doc(const jvalue& v, const std::string& prefix, const std::function<b
     return out;
 }
 
-struct matcher
-{
-    // Words a token matches whole, and starts a token may match as the typed prefix.
-    std::set<std::string> whole;
-    std::vector<std::string> prefixes;
-    std::vector<std::vector<std::string>> phrases;
-};
 
 struct span
 {
@@ -4712,24 +4715,29 @@ std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
                     out += std::to_string(static_cast<int64_t>(std::llround(geo::haversine_m(sp.lat, sp.lng, lat, lng))));
                 }
             }
-    // The words a hit's text is marked for.
-    matcher m;
-    for (const node& nd : m_nodes)
-        for (const deriv& d : nd.derivs)
-        {
-            if (d.words.size() > 1)
-                m.phrases.push_back(d.words);
-            else if (d.prefix_of)
+    // The words a hit's text is marked for: the search's, made once for every hit of the page.
+    if (!m_matcher)
+    {
+        m_matcher = std::make_unique<matcher>();
+        matcher& mm = *m_matcher;
+        for (const node& nd : m_nodes)
+            for (const deriv& d : nd.derivs)
             {
-                if (std::find(m.prefixes.begin(), m.prefixes.end(), d.typed) == m.prefixes.end())
-                    m.prefixes.push_back(d.typed);
+                if (d.words.size() > 1)
+                    mm.phrases.push_back(d.words);
+                else if (d.prefix_of)
+                {
+                    if (std::find(mm.prefixes.begin(), mm.prefixes.end(), d.typed) == mm.prefixes.end())
+                        mm.prefixes.push_back(d.typed);
+                }
+                else
+                    mm.whole.insert(d.words[0]);
             }
-            else
-                m.whole.insert(d.words[0]);
-        }
-    for (const qterm& t : m_q.terms)
-        if (t.prefix && !t.phrase && std::find(m.prefixes.begin(), m.prefixes.end(), t.words[0]) == m.prefixes.end())
-            m.prefixes.push_back(t.words[0]);
+        for (const qterm& t : m_q.terms)
+            if (t.prefix && !t.phrase && std::find(mm.prefixes.begin(), mm.prefixes.end(), t.words[0]) == mm.prefixes.end())
+                mm.prefixes.push_back(t.words[0]);
+    }
+    const matcher& m = *m_matcher;
     // _formatted: the retrieved fields and every field with a format option, highlighted or cropped.
     std::map<std::string, std::pair<bool, size_t>> fmt;
     for (const auto& h : m_r.highlight)
