@@ -110,6 +110,8 @@ grep 'cleanup.policy' <<<"$show" | grep -q compact && ok \
     || bad "the changelog made keeps cleanup.policy=compact" "$show"
 for t in cdc-store-changelog inbox-store-changelog mirror-store-changelog; do
     out=$("$BIN" s topic show "$t" 2>&1)
+    # Not made at all is as good; the answer that says so names the topic, which is no setting.
+    grep -q "no topic named $t" <<<"$out" && { ok; continue; }
     grep -qE 'source|inbox|mirror' <<<"$out" && bad "no topic $t with an operator's setting" "$out" || ok
 done
 
