@@ -3408,6 +3408,37 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
         return fail(api_fail("feature_not_enabled", "setting `chat` in the index settings requires enabling the `chat "
                                                     "completions` experimental feature. See "
                                                     "https://github.com/orgs/meilisearch/discussions/835"));
+    // Composite embedders and fragments wait for their experimental features, as Meilisearch's settings route asks.
+    if (m == "PATCH" || m == "PUT")
+    {
+        const jvalue* em = key == "embedders" ? &patch : key.empty() && patch.k == jvalue::kind::object ? value_at(patch, "embedders")
+                                                                                                         : nullptr;
+        if (em && em->k == jvalue::kind::object)
+            for (const auto& [name, e] : em->members)
+            {
+                if (e.k != jvalue::kind::object)
+                    continue;
+                const jvalue* src = value_at(e, "source");
+                const char* what = nullptr;
+                bool multimodal = false;
+                if (src && src->k == jvalue::kind::string && src->s == "composite")
+                    what = "using `\"composite\"` as source";
+                else if (value_at(e, "searchEmbedder"))
+                    what = "setting `searchEmbedder`";
+                else if (value_at(e, "indexingEmbedder"))
+                    what = "setting `indexingEmbedder`";
+                else if (value_at(e, "indexingFragments"))
+                    what = "setting `indexingFragments`", multimodal = true;
+                else if (value_at(e, "searchFragments"))
+                    what = "setting `searchFragments`", multimodal = true;
+                if (what && !m_features[multimodal ? "multimodal" : "compositeEmbedders"])
+                    return fail(api_fail("feature_not_enabled",
+                                         std::string(what) + " requires enabling the `" +
+                                             (multimodal ? "multimodal" : "composite embedders") +
+                                             "` experimental feature. See https://github.com/orgs/meilisearch/discussions/" +
+                                             (multimodal ? "846" : "816")));
+            }
+    }
     if (key.empty() && patch.k == jvalue::kind::object)
         for (auto it = patch.members.begin(); it != patch.members.end(); ++it)
             if (it->first == "foreignKeys")

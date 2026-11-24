@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 #include "../json/json_escape.h"
 #include "../util/unicode.h"
@@ -1018,8 +1019,77 @@ std::shared_ptr<const doc_template> doc_template::parse(std::string_view text, s
     return t;
 }
 
+std::shared_ptr<const doc_template> doc_template::parse_fragment(const jvalue& value, bool search, std::string& why)
+{
+    auto t = std::make_shared<doc_template>();
+    t->m_search = search;
+    t->m_fragment = std::make_shared<const jvalue>(value);
+    // Each string, in the order render() walks them.
+    const std::function<bool(const jvalue&)> leaves = [&](const jvalue& v) {
+        if (v.k == jvalue::kind::string)
+        {
+            std::vector<tpiece> pieces;
+            if (!cut(v.s, pieces, why))
+                return false;
+            builder b{pieces, 0, why};
+            if (search)
+                b.scope = {"q", "media"};
+            auto leaf = std::make_shared<doc_template>();
+            leaf->m_search = search;
+            std::string end;
+            if (!b.nodes(leaf->m_nodes, {}, end))
+                return false;
+            if (!end.empty())
+            {
+                why = "`{% " + end + " %}` closes nothing";
+                return false;
+            }
+            t->m_leaves.push_back(std::move(leaf));
+            return true;
+        }
+        for (const jvalue& x : v.items)
+            if (!leaves(x))
+                return false;
+        for (const auto& [k, x] : v.members)
+            if (!leaves(x))
+                return false;
+        return true;
+    };
+    if (!leaves(value))
+        return nullptr;
+    return t;
+}
+
 std::string doc_template::render(const jvalue& doc, const std::vector<std::string>& searchable, size_t max_bytes) const
 {
+    if (m_fragment)
+    {
+        size_t next = 0;
+        const std::function<jvalue(const jvalue&)> walk = [&](const jvalue& v) {
+            jvalue out = v;
+            if (v.k == jvalue::kind::string)
+                out.s = next < m_leaves.size() ? m_leaves[next++]->render(doc, searchable, 0) : v.s;
+            for (size_t i = 0; i < v.items.size(); ++i)
+                out.items[i] = walk(v.items[i]);
+            for (size_t i = 0; i < v.members.size(); ++i)
+                out.members[i].second = walk(v.members[i].second);
+            return out;
+        };
+        std::string out;
+        write_json(out, walk(*m_fragment));
+        return out;
+    }
+    if (m_search)
+    {
+        // A search fragment's string: q and media, the members of `doc`.
+        static const jvalue none;
+        const jvalue* q = value_at(doc, "q");
+        const jvalue* media = value_at(doc, "media");
+        std::vector<frame> scope{{"q", q ? q : &none}, {"media", media ? media : &none}};
+        std::string out;
+        render_nodes(m_nodes, scope, out, 0);
+        return out;
+    }
     jvalue fields;
     fields.k = jvalue::kind::array;
     if (doc.k == jvalue::kind::object)
@@ -1097,6 +1167,17 @@ jvalue fill(const jvalue& t, std::span<const std::string> texts, size_t one)
 {
     if (t.k == jvalue::kind::string && t.s == "{{text}}")
         return text_value(one < texts.size() ? texts[one] : std::string());
+    // A fragment embedder's text is its fragment rendered, JSON put where the request says.
+    if (t.k == jvalue::kind::string && t.s == "{{fragment}}")
+    {
+        jvalue v;
+        json::json_policy p;
+        p.max_depth = 64;
+        p.object_root = false;
+        if (one >= texts.size() || !json::json_reader(texts[one], p).document(v))
+            return text_value(one < texts.size() ? texts[one] : std::string());
+        return v;
+    }
     jvalue out = t;
     if (t.k == jvalue::kind::array)
     {
@@ -1258,6 +1339,54 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
                    "`\"source\": \"ollama\"`; socketley(1) under EMBEDDERS shows both.";
         return false;
     }
+    // A composite: one embedder for the documents, another for the queries, of the same dimensions.
+    if (source->s == "composite")
+    {
+        for (const auto& [f, x] : v.members)
+            if (f != "source" && f != "searchEmbedder" && f != "indexingEmbedder")
+            {
+                why = at + "`: Field `" + f + "` unavailable for source `composite`. Available fields: `source`, "
+                           "`searchEmbedder`, `indexingEmbedder`";
+                return false;
+            }
+        const jvalue* se = value_at(v, "searchEmbedder");
+        const jvalue* ie = value_at(v, "indexingEmbedder");
+        if (!se || se->k == jvalue::kind::null || !ie || ie->k == jvalue::kind::null)
+        {
+            why = "Missing field `" + std::string(!se || se->k == jvalue::kind::null ? "searchEmbedder" : "indexingEmbedder") +
+                  "` inside " + at + "`";
+            return false;
+        }
+        for (const jvalue* sub : {se, ie})
+            if (const jvalue* ss = sub->k == jvalue::kind::object ? value_at(*sub, "source") : nullptr;
+                ss && ss->k == jvalue::kind::string && (ss->s == "composite" || ss->s == "userProvided"))
+            {
+                why = at + "." + (sub == se ? "searchEmbedder" : "indexingEmbedder") + ".source`: a composite embedder's " +
+                      "embedders compute vectors; `" + ss->s + "` is not one of `openAi`, `ollama`, `rest`";
+                return false;
+            }
+        if (value_at(*se, "documentTemplate") || value_at(*se, "documentTemplateMaxBytes"))
+        {
+            why = at + ".searchEmbedder`: Field `" +
+                  std::string(value_at(*se, "documentTemplate") ? "documentTemplate" : "documentTemplateMaxBytes") +
+                  "` unavailable for a composite embedder's search embedder";
+            return false;
+        }
+        embedder_config search;
+        if (!read_embedder(std::string(name) + ".searchEmbedder", *se, search, why) ||
+            !read_embedder(std::string(name) + ".indexingEmbedder", *ie, out, why))
+            return false;
+        if (search.dimensions && out.dimensions && search.dimensions != out.dimensions)
+        {
+            why = at + "`: the search embedder makes vectors of " + std::to_string(search.dimensions) +
+                  " dimensions, the indexing embedder of " + std::to_string(out.dimensions);
+            return false;
+        }
+        out.name = std::string(name);
+        search.name = std::string(name);
+        out.search = std::make_shared<const embedder_config>(std::move(search));
+        return true;
+    }
     if (source->s == "userProvided")
         out.source = embed_source::user_provided;
     else if (source->s == "openAi")
@@ -1281,7 +1410,7 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
     if (out.source == embed_source::open_ai || out.source == embed_source::ollama)
         allowed.push_back("model");
     if (out.source == embed_source::rest)
-        for (const std::string_view f : {"request", "response", "headers"})
+        for (const std::string_view f : {"request", "response", "headers", "indexingFragments", "searchFragments"})
             allowed.push_back(f);
     for (const auto& [f, x] : v.members)
         if (std::find(allowed.begin(), allowed.end(), f) == allowed.end())
@@ -1420,9 +1549,44 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
         }
         out.request = *rq;
         out.response = *rs;
-        if (count_string(*rq, "{{text}}") != 1)
+        // Fragments: each named one's `value`, JSON whose strings are templates.
+        for (const char* list : {"indexingFragments", "searchFragments"})
+            if (const jvalue* fs = value_at(v, list); fs && fs->k != jvalue::kind::null)
+            {
+                if (fs->k != jvalue::kind::object)
+                {
+                    why = at + "." + list + "`: expected an object of fragments";
+                    return false;
+                }
+                for (const auto& [fname, f] : fs->members)
+                {
+                    if (f.k == jvalue::kind::null)
+                        continue;
+                    const jvalue* value = f.k == jvalue::kind::object ? value_at(f, "value") : nullptr;
+                    if (!value)
+                    {
+                        why = "Missing field `value` inside " + at + "." + list + "." + fname + "`";
+                        return false;
+                    }
+                    (std::string_view(list) == "indexingFragments" ? out.indexing_fragments : out.search_fragments)
+                        .emplace_back(fname, *value);
+                }
+            }
+        const bool fragments = !out.indexing_fragments.empty() || !out.search_fragments.empty();
+        if (fragments && (out.indexing_fragments.empty() || out.search_fragments.empty()))
         {
-            why = at + ".request`: the request must hold \"{{text}}\" exactly once";
+            why = at + "`: `indexingFragments` and `searchFragments` are given together";
+            return false;
+        }
+        if (fragments && !out.document_template.empty())
+        {
+            why = at + "`: `documentTemplate` cannot be used with fragments";
+            return false;
+        }
+        if (count_string(*rq, fragments ? "{{fragment}}" : "{{text}}") != 1)
+        {
+            why = at + ".request`: the request must hold \"" + std::string(fragments ? "{{fragment}}" : "{{text}}") +
+                  "\" exactly once";
             return false;
         }
         if (count_string(*rs, "{{embedding}}") != 1)
@@ -1460,6 +1624,24 @@ bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out,
     {
         why = at + ".url`: expected an http:// or https:// URL";
         return false;
+    }
+    if (!out.indexing_fragments.empty())
+    {
+        // The fragments decide the vectors, as a template does: kept as the template's text for the fingerprint.
+        out.tmpl = doc_template::parse_fragment(out.indexing_fragments.front().second, false, why);
+        if (!out.tmpl)
+        {
+            why = at + ".indexingFragments." + out.indexing_fragments.front().first + "`: " + why;
+            return false;
+        }
+        out.search_tmpl = doc_template::parse_fragment(out.search_fragments.front().second, true, why);
+        if (!out.search_tmpl)
+        {
+            why = at + ".searchFragments." + out.search_fragments.front().first + "`: " + why;
+            return false;
+        }
+        write_json(out.document_template, *value_at(v, "indexingFragments"));
+        return true;
     }
     out.tmpl = doc_template::parse(out.document_template.empty() ? default_document_template()
                                                                  : std::string_view(out.document_template),
@@ -1602,10 +1784,31 @@ void redact_embedder_keys(jvalue& embedders)
 {
     if (embedders.k != jvalue::kind::object)
         return;
-    for (auto& [name, e] : embedders.members)
+    const std::function<void(jvalue&)> one = [&](jvalue& e) {
         for (auto& [f, x] : e.members)
             if (f == "apiKey" && x.k == jvalue::kind::string)
                 x.s = redacted_key(x.s);
+            else if ((f == "searchEmbedder" || f == "indexingEmbedder") && x.k == jvalue::kind::object)
+                one(x);
+    };
+    for (auto& [name, e] : embedders.members)
+        one(e);
+}
+
+const embedder_config& query_embedder(const embedder_config& e)
+{
+    return e.search ? *e.search : e;
+}
+
+std::string query_text(const embedder_config& e, const std::string& q)
+{
+    const embedder_config& s = query_embedder(e);
+    if (!s.search_tmpl)
+        return q;
+    jvalue ctx;
+    ctx.k = jvalue::kind::object;
+    ctx.members.emplace_back("q", text_value(q));
+    return s.search_tmpl->render(ctx, {}, 0);
 }
 
 std::string embed_tag(std::string_view fingerprint, std::string_view text)

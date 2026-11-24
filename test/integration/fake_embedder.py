@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-# A fake embedding service for the search tests: Ollama /api/embed, OpenAI /v1/embeddings, TEI /embed.
+# A fake embedding service for the search tests: Ollama /api/embed, OpenAI /v1/embeddings, TEI /embed (its
+# inputs texts or fragments' JSON).
 # Each text becomes 8 dims: counts of letter groups, so related words land near. MODE file: ok | slow | 429 | 400.
 import sys, json, http.server, time, os
 port = int(sys.argv[1]); mode_file = sys.argv[2]; log = sys.argv[3]
+def words(x):
+    # A fragment (JSON) as the text of its strings.
+    if isinstance(x, str): return x
+    if isinstance(x, dict): return " ".join(words(v) for v in x.values())
+    if isinstance(x, list): return " ".join(words(v) for v in x)
+    return ""
 def vec(t):
-    t = t.lower(); v = [0.0]*8
+    t = words(t).lower(); v = [0.0]*8
     for c in t:
         if 'a' <= c <= 'z': v[(ord(c)-97) % 8] += 1
     return v if any(v) else [1.0]+[0.0]*7

@@ -38,12 +38,21 @@ public:
     struct node;
     // Null with `why` where the text is no template of this subset or names a variable other than doc and fields.
     static std::shared_ptr<const doc_template> parse(std::string_view text, std::string& why);
-    // The document as text, cut at a character's boundary to `max_bytes` (none where 0).
+    // A fragment (the experimental multimodal's indexingFragments and searchFragments): JSON whose every string is a
+    // template, rendered to that JSON with each string rendered.  An indexing fragment's strings name doc and fields;
+    // a search fragment's (`search`) name q and media, which render() takes as the members of its `doc`.
+    static std::shared_ptr<const doc_template> parse_fragment(const jvalue& value, bool search, std::string& why);
+    // The document as text, cut at a character's boundary to `max_bytes` (none where 0); a fragment as its JSON, never
+    // cut.
     std::string render(const jvalue& doc, const std::vector<std::string>& searchable, size_t max_bytes) const;
     ~doc_template();
 
 private:
     std::vector<node> m_nodes;
+    bool m_search{false};
+    // A fragment: its JSON, and its strings' templates in the order a walk of it meets them.
+    std::shared_ptr<const jvalue> m_fragment;
+    std::vector<std::shared_ptr<const doc_template>> m_leaves;
 };
 
 // Meilisearch's template for an embedder that names none: each searchable field with a value as `name: value` lines.
@@ -75,6 +84,13 @@ struct embedder_config
     // f16 in the file (`x-socketley-diskFormat`: f16).
     vec_quant quant{vec_quant::int8};
     bool half{false};
+    // A rest embedder's fragments (experimental multimodal), by name in the order given: a document renders the first
+    // indexing fragment, a query the first search fragment, and the request carries the JSON where it says
+    // "{{fragment}}".  `search_tmpl` renders a query's.
+    std::vector<std::pair<std::string, jvalue>> indexing_fragments, search_fragments;
+    std::shared_ptr<const doc_template> search_tmpl;
+    // A composite embedder (experimental compositeEmbedders): this one embeds the documents, `search` the queries.
+    std::shared_ptr<const embedder_config> search;
 
     bool computes() const { return source != embed_source::user_provided; }
     // What decides the vectors (source, model, template and its bound, dimensions asked for, a rest request's and
@@ -90,8 +106,12 @@ struct embedder_config
 // `huggingFace` is refused with a hint: socketley runs no model in its own process.
 bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out, std::string& why);
 
-// A request's body for `texts` (no more than batch_limit()).
+// A request's body for `texts` (no more than batch_limit()); a fragment embedder's texts are its fragments' JSON.
 std::string embed_request_body(const embedder_config& e, std::span<const std::string> texts);
+// What a query's text is sent as: the embedder that embeds queries (a composite's search embedder), and the text
+// (a search fragment rendered with `q`, or the query itself).
+const embedder_config& query_embedder(const embedder_config& e);
+std::string query_text(const embedder_config& e, const std::string& q);
 // The vectors of an answer's body, one per text sent; false with why where the answer does not hold them.
 bool embed_answer_vectors(const embedder_config& e, std::string_view body, size_t texts,
                           std::vector<std::vector<float>>& out, std::string& why);

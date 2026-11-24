@@ -3,7 +3,7 @@
 # Integration test: embedders over HTTP (ollama, openAi, rest as TEI) against fake_embedder.py -- the settings
 # refused where Meilisearch refuses them, the key redacted, documents embedded in the background from their template,
 # hybrid searches, words alone when the service is slow, a changed document or template embedded again, a 429 waited
-# out, and a cloud's metadata address never asked.
+# out, a composite's two embedders and a rest embedder's fragments, and a cloud's metadata address never asked.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -16,6 +16,8 @@
 #   * a 429 dropping the document rather than asking again later
 #   * an embedder URL at 169.254.169.254 asked
 #   * the apiKey written to a log
+#   * a composite taken with its feature off, its documents or its queries sent to the other embedder
+#   * fragments with a request holding {{text}}, a fragment sent as text or unrendered, a query not in its fragment
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -79,6 +81,30 @@ same "openAi and rest embedders both embed" "$(embedded f)" "0 2"
 same "a rest (TEI) embedder searches" "$(api "$P" POST /indexes/f/search --data '{"q":"apple","hybrid":{"embedder":"t","semanticRatio":1}}' | jq_py 'print(d["hits"][0]["id"])') $(grep -c '"/embed"' "$LOG")" "1 2"
 same "the default template is every field" "$(grep '"/embed"' "$LOG" | head -1 | jq_py 'print(repr(d["body"]["inputs"][0]))')" "'id: 1\ntitle: red apple\nbody: fruit\n'"
 
+# A composite: the documents by one embedder (rest), the queries by another (ollama).
+tei="\"source\":\"rest\",\"url\":\"http://127.0.0.1:$FP/embed\",\"response\":[\"{{embedding}}\",\"{{..}}\"]"
+comp="{\"embedders\":{\"c\":{\"source\":\"composite\",\"indexingEmbedder\":{$tei,\"request\":{\"inputs\":[\"{{text}}\",\"{{..}}\"]},\"documentTemplate\":\"{{doc.title}}\"},\"searchEmbedder\":{\"source\":\"ollama\",\"model\":\"m\",\"url\":\"http://127.0.0.1:$FP/api/embed\"}}}}"
+same "a composite waits for compositeEmbedders" "$(setting c "$comp")" "feature_not_enabled"
+api "$P" PATCH /experimental-features --data '{"compositeEmbedders":true,"multimodal":true}' >/dev/null
+wait_task "$P" "$(api "$P" POST /indexes/c/documents --data '[{"id":1,"title":"red apple"},{"id":2,"title":"blue sky"}]' | task_of)" >/dev/null
+wait_task "$P" "$(api "$P" PATCH /indexes/c/settings --data "$comp" | task_of)" >/dev/null
+same "a composite embeds the documents with its indexing embedder" \
+    "$(embedded c) $(grep '"/embed"' "$LOG" | tail -1 | jq_py 'print(d["body"]["inputs"])')" "0 2 ['red apple', 'blue sky']"
+same "and the queries with its search embedder" \
+    "$(api "$P" POST /indexes/c/search --data '{"q":"apple","hybrid":{"embedder":"c","semanticRatio":1}}' | jq_py 'print(d["semanticHitCount"])') $(tail -1 "$LOG" | jq_py 'print(d["path"], d["body"]["input"])')" \
+    "2 /api/embed ['apple']"
+# Fragments: the first indexing one rendered on each document, the first search one on the query, as JSON.
+frag="{\"embedders\":{\"f\":{$tei,\"request\":{\"inputs\":[\"{{fragment}}\",\"{{..}}\"]},\"indexingFragments\":{\"text\":{\"value\":{\"content\":[{\"type\":\"text\",\"text\":\"A film titled {{doc.title}}\"}]}}},\"searchFragments\":{\"text\":{\"value\":{\"content\":[{\"type\":\"text\",\"text\":\"{{q}}\"}]}}}}}}"
+same "fragments with a request holding {{text}} are refused" "$(setting m "$(printf '%s' "$frag" | sed 's/{{fragment}}/{{text}}/')")" "invalid_settings_embedders"
+wait_task "$P" "$(api "$P" POST /indexes/m/documents --data '[{"id":1,"title":"red apple"},{"id":2,"title":"blue sky"}]' | task_of)" >/dev/null
+wait_task "$P" "$(api "$P" PATCH /indexes/m/settings --data "$frag" | task_of)" >/dev/null
+same "each document's indexing fragment is sent as JSON" \
+    "$(embedded m) $(grep '"/embed"' "$LOG" | tail -1 | jq_py 'print(d["body"]["inputs"][0])')" \
+    "0 2 {'content': [{'type': 'text', 'text': 'A film titled red apple'}]}"
+same "and the query's search fragment" \
+    "$(api "$P" POST /indexes/m/search --data '{"q":"apple","hybrid":{"embedder":"f","semanticRatio":1}}' | jq_py 'print(d["semanticHitCount"])') $(tail -1 "$LOG" | jq_py 'print(d["body"]["inputs"])')" \
+    "2 [{'content': [{'type': 'text', 'text': 'apple'}]}]"
+
 n0=$(wc -l < "$LOG")
 wait_task "$P" "$(api "$P" POST /indexes/g/documents --data '[{"id":1,"title":"x"}]' | task_of)" >/dev/null
 wait_task "$P" "$(api "$P" PATCH /indexes/g/settings --data '{"embedders":{"m":{"source":"ollama","model":"m","url":"http://169.254.169.254/api/embed"}}}' | task_of)" >/dev/null
@@ -87,4 +113,4 @@ same "a metadata address is never asked" "$(pending g) $(( $(wc -l < "$LOG") - n
 same "the key is in no log" "$(grep -rl 'sk-secretsecret' "$T" 2>/dev/null | grep -v -e "$LOG" -e "/s/" | head -1)" ""
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 19 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 25 ] || exit 1

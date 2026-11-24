@@ -428,7 +428,10 @@ bool search_run::embed_queries(const request& r, std::vector<std::pair<std::stri
         std::string why;
         if (!e || !read_embedder(en->s, *e, c, why) || !c.computes())
             continue;
-        if (const auto* v = m_embed->cached(c, qt->s))
+        // The query as the embedder takes it: a composite's search embedder, a search fragment rendered with it.
+        const std::string text = query_text(c, qt->s);
+        c = embedder_config(query_embedder(c));
+        if (const auto* v = m_embed->cached(c, text))
         {
             q->members.emplace_back("vector", vector_json(*v));
             continue;
@@ -437,7 +440,7 @@ bool search_run::embed_queries(const request& r, std::vector<std::pair<std::stri
             continue;
         cutoff_ms = std::min<uint64_t>(ix->current()->settings->search_cutoff_ms.value_or(1500),
                                        m_owner.get_query_timeout_ms());
-        needs.push_back({std::move(c), qt->s});
+        needs.push_back({std::move(c), text});
     }
     if (needs.empty())
         return false;

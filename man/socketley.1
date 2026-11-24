@@ -23522,7 +23522,34 @@ Text Embeddings Inference is
 .B \(dqresponse\(dq: [\(dq{{embedding}}\(dq, \(dq{{..}}\(dq]}.
 Source
 .B huggingFace
-is refused with a hint to serve the model with TEI or Ollama.
+is refused with a hint to serve the model with TEI or Ollama. With
+.B compositeEmbedders
+on, source
+.B composite
+embeds the documents with its
+.B indexingEmbedder
+and the queries with its
+.B searchEmbedder
+(each
+.BR openAi ,
+.B ollama
+or
+.BR rest ,
+of the same dimensions). With
+.B multimodal
+on, a
+.B rest
+embedder may take
+.B indexingFragments
+and
+.B searchFragments
+in place of a template: JSON whose strings are templates, the first indexing
+fragment rendered on each document and the first search fragment on the query
+.RB ( {{q}} ),
+sent where its
+.B request
+says
+.BR \(dq{{fragment}}\(dq .
 .B apiKey
 goes out as a bearer token and is shown only as its first three characters
 (settings, task details, dumps), never logged.

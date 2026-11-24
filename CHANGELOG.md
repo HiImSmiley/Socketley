@@ -229,6 +229,9 @@ file holding one keeps the lines read before it, as any refused file does.
   meet. A pinned document stands at its position, a scaled one is ranked by its score times the weight, a weight
   of 0 hides it, and a query's `inlineRule` is applied beside them with its conditions' outcomes in the metadata,
   as Meilisearch Enterprise does.
+- **Composite embedders and multimodal fragments**: source `composite` (experimental `compositeEmbedders`) embeds
+  the documents with one embedder and the queries with another; a `rest` embedder takes `indexingFragments` and
+  `searchFragments` (experimental `multimodal`), JSON templates sent where its request says `"{{fragment}}"`.
 - The experimental features a search runtime turns on are kept over a restart. `Meili-Include-Metadata` gives each
   result of a multi-search its metadata.
 - **A search runtime follows an idp's accounts** (`source=idp://<idp>/users` in its `--schema`, `--search <search>`
