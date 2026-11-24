@@ -1485,6 +1485,8 @@ private:
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};
     int64_t m_last_retention_ms{0};
+    // The last of the once-a-second walks over every partition (tick).
+    int64_t m_last_walk_ms{0};
 
     struct counters
     {
