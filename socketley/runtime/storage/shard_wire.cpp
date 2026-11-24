@@ -137,10 +137,8 @@ bool decode_commit(std::string_view payload, commit_request& out)
             !decode_record(base, base_key, out.base) || base_key != out.key)
             return false;
     }
-    if (!r.bytes(out.moved_from, name_cap))
-        return false;
-    // Absent from a sibling built before it: a commit that syncs.
-    if (r.left() != 0 && !r.flag(out.relaxed))
+    // Every shard of a node runs the same binary, so the flag is always there: a commit cut before it is no commit.
+    if (!r.bytes(out.moved_from, name_cap) || !r.flag(out.relaxed))
         return false;
     return decode_record(rec, key, out.meta) && key == out.key;
 }

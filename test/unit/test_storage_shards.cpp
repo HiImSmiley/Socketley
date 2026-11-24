@@ -1482,6 +1482,15 @@ TEST_CASE("the wire forms round-trip and refuse what is not theirs")
     CHECK(back.cond.if_none_match == "*");
     // The cause decides the event its owner sends, so one past the last is refused rather than guessed.
     CHECK(back.cause == change_cause::complete);
+    // A commit that syncs, and a relaxed one (a drive's at create, which the close syncs): the flag goes with it.
+    CHECK_FALSE(back.relaxed);
+    {
+        commit_request rq = req;
+        rq.relaxed = true;
+        commit_request rb;
+        REQUIRE(wire::decode_commit(wire::encode_commit(rq), rb));
+        CHECK(rb.relaxed);
+    }
     // And who asked for it, which the event the owner sends names.
     CHECK(back.who.principal == "alice");
     CHECK(back.who.source_ip == "192.0.2.7");
