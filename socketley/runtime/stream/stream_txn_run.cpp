@@ -8,6 +8,7 @@
 // transaction hangs open.
 #include "stream_run.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/ipc/stream_command.h"
 #include "../../shared/persist/segment_log_codec.h"
+#include "../../shared/persist/segment_log_recover.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/regex.h"
@@ -75,15 +77,36 @@ void stream_run::load_aborted(partition& p)
     std::string text;
     if (!p.log || !socketley::read_file(p.log->dir() + "/aborted-txns", text))
         return;
-    const int64_t start = p.log->start();
+    const int64_t start = p.log->start(), end = p.log->end();
     for (size_t at = 0; at < text.size();)
     {
         const size_t nl = std::min(text.find('\n', at), text.size());
         long long pid = 0, first = 0, last = 0;
-        if (std::sscanf(text.substr(at, nl - at).c_str(), "%lld %lld %lld", &pid, &first, &last) == 3 && last >= start)
+        // One whose marker lies past the end (a crash or a follower's cut took it) is no abort: its transaction is
+        // open again, and the offsets may hold another's records.
+        if (std::sscanf(text.substr(at, nl - at).c_str(), "%lld %lld %lld", &pid, &first, &last) == 3 && last >= start &&
+            last < end)
             p.aborted.push_back({pid, first, last});
         at = nl + 1;
     }
+}
+
+void stream_run::cut_back(partition& p)
+{
+    const int64_t end = p.log->end();
+    rebuild_producers(p, p.log->dir());
+    p.txns.clear();
+    for (const auto& [pid, e] : p.producers)
+        if (e.txn_first >= 0)
+            p.txns[pid] = {e.epoch, e.txn_first};
+    const auto gone = std::remove_if(p.aborted.begin(), p.aborted.end(), [end](const txn::aborted& a) { return a.last >= end; });
+    if (gone == p.aborted.end())
+        return;
+    p.aborted.erase(gone, p.aborted.end());
+    std::string text;
+    for (const auto& a : p.aborted)
+        text += std::to_string(a.producer_id) + " " + std::to_string(a.first) + " " + std::to_string(a.last) + "\n";
+    seglog::write_file_atomic(p.log->dir() + "/aborted-txns", text, true);
 }
 
 namespace

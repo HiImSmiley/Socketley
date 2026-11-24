@@ -185,7 +185,11 @@ void stream_run::apply_replica_fetch(int32_t leader, std::string_view body, int1
             if (pd.diverging_epoch_set && pd.diverging_epoch.end_offset >= 0)
             {
                 int64_t new_end = 0;
-                if (p->log->truncate_to(std::max(pd.diverging_epoch.end_offset, p->log->start()), new_end))
+                const int64_t was = p->log->end();
+                const bool cut = p->log->truncate_to(std::max(pd.diverging_epoch.end_offset, p->log->start()), new_end);
+                if (cut && new_end < was)
+                    cut_back(*p);
+                if (cut)
                     LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": " + t->name + "/" +
                               std::to_string(p->index) + " cut back to " + std::to_string(new_end) +
                               ", where its log and the leader's agree")

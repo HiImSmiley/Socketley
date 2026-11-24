@@ -1064,6 +1064,9 @@ private:
     // The last stable offset: the least first offset of a transaction open in the partition, else its readable end.
     static int64_t stable_end(const partition& p);
     void load_aborted(partition& p);
+    // A follower's log cut back to where it and its leader agree: its producers, open transactions and aborted ones
+    // as of the new end, so none holds a batch that is gone (one sent again to it as leader is no duplicate).
+    void cut_back(partition& p);
     // A marker written to a partition led here: its producer's transaction there ends; an abort is remembered.
     void write_marker(partition& p, int64_t pid, int16_t epoch, bool commit, int32_t coordinator_epoch,
                       std::function<void(bool)> done);
