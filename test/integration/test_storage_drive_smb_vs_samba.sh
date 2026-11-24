@@ -20,7 +20,8 @@
 #   * a listing with an entry more or less, or a folder with no time (1970) where smbd has one
 #   * bytes read back other than written
 # Known and kept apart (not compared): the alternate (8.3) name, which smbd makes and the drive does not; previous
-# versions (@GMT), which the drive keeps of every object and this smbd has none of.
+# versions (@GMT), which the drive keeps of every object and this smbd has none of -- smbclient 4.23 says so of smbd
+# ("NT_STATUS_INVALID_DEVICE_REQUEST getting shadow copy data"), 4.19 kept quiet.
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -106,7 +107,7 @@ norm() {
     # allinfo's previous versions (@GMT-...), the drive's and not this smbd's, to the end of the step.
     awk '/^@GMT-/ {skip = 1} !skip' | sed -E -e 's/[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} 20[0-9]{2}( [A-Z]{3,5})?/DATE/g' \
            -e 's/ \(([0-9.]+|inf) [A-Za-z]+\/s(ec)?\) \(average [^)]*\)//' -e "s#$T/##g" \
-        | grep -vE 'blocks of size|^altname:|getting alt name|^\s*$' \
+        | grep -vE 'blocks of size|^altname:|getting alt name|getting shadow copy data|^\s*$' \
         | LC_ALL=C sort
 }
 ours()  { (cd "$T" && smbclient //127.0.0.1/fotos -p "$PS"  -U "${KA}%${SA}" -m SMB3_11 -c "$1" 2>&1) | norm; }
