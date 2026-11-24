@@ -416,6 +416,7 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
                 if (s.size == had)
                 {
                     s.sealed = true;
+                    finish_index(s);
                     if (write_index_files(s))
                         s.ix.to_file();
                     m_segs.push_back(std::move(s));
@@ -455,6 +456,8 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
                 break;
             }
             // A sealed segment's index lives on its files: written when they were rebuilt, then read a page at a time.
+            if (!s.index_files_ok)
+                finish_index(s);
             if (s.index_files_ok || write_index_files(s))
                 s.ix.to_file();
         }
@@ -478,26 +481,42 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
     return true;
 }
 
+namespace
+{
+// Kafka's TimeIndex.maybeAppend: the highest timestamp so far, at its batch's last offset, when it is past the last
+// entry's (an empty index's is -1).
+void time_entry_if_newer(std::vector<std::pair<int64_t, uint32_t>>& tindex, int64_t base, int64_t max_ts, int64_t max_ts_last)
+{
+    if (max_ts_last >= base && max_ts > (tindex.empty() ? -1 : tindex.back().first))
+        tindex.emplace_back(max_ts, static_cast<uint32_t>(max_ts_last - base));
+}
+}   // namespace
+
 void log::index_batch(segment& s, const batch_view& b, uint32_t pos)
 {
-    const auto rel = static_cast<uint32_t>(b.base_offset - s.base);
-    const bool at_interval = s.ix.index.empty() || s.since_index >= m_opt.index_interval;
-    if (at_interval)
-    {
-        s.ix.index.emplace_back(rel, pos);
-        s.since_index = 0;
-    }
-    s.since_index += b.size();
+    // Kafka's LogSegment.append, so the files are Kafka's bytes (test_kafka_golden): the highest timestamp first, then,
+    // once more than index_interval bytes went by since the last entry, an entry for this batch -- its last offset
+    // and where it begins -- and the time index's.
     if (b.max_ts > s.max_ts)
     {
         s.max_ts = b.max_ts;
-        if (at_interval || s.ix.tindex.empty())
-            s.ix.tindex.emplace_back(b.max_ts, rel);
-        else
-            s.ix.tindex.back() = {b.max_ts, s.ix.tindex.back().second};
+        s.max_ts_last = b.last_offset();
     }
+    if (s.since_index > m_opt.index_interval)
+    {
+        s.ix.index.emplace_back(static_cast<uint32_t>(b.last_offset() - s.base), pos);
+        time_entry_if_newer(s.ix.tindex, s.base, s.max_ts, s.max_ts_last);
+        s.since_index = 0;
+    }
+    s.since_index += b.size();
     if (s.first_ts < 0)
         s.first_ts = b.max_ts;
+}
+
+void log::finish_index(segment& s)
+{
+    // A segment rolled or closed: its highest timestamp once more, as Kafka's onBecomeInactiveSegment and close do.
+    time_entry_if_newer(s.ix.tindex, s.base, s.max_ts, s.max_ts_last);
 }
 
 bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std::string& why)
@@ -704,6 +723,7 @@ bool log::seal(segment& s)
 {
     s.sealed = true;
     cut_room(s);
+    finish_index(s);
     return write_index_files(s);
 }
 
@@ -981,11 +1001,14 @@ bool log::replace(int64_t base, const std::string& file, int64_t now_ms, std::st
     s->index_files_ok = false;
     s->since_index = 0;
     s->max_ts = -1;
+    s->max_ts_last = -1;
     if (!walk_sealed(*s, {}))
     {
         go_offline(path + ": the segment that replaced it does not read whole");
         return false;
     }
+    if (!s->index_files_ok)
+        finish_index(*s);
     if (s->index_files_ok || write_index_files(*s))
         s->ix.to_file();
     for (auto& cur : m_cursor)
@@ -1862,19 +1885,20 @@ void compaction::run()
         std::string file;
         uint64_t since_index = 0;
         const auto add = [&](const char* p, uint32_t len, const batch_view& b) {
+            // The indexes by Kafka's rule, as index_batch keeps them.
             const auto pos = static_cast<uint32_t>(file.size());
-            const auto rel = static_cast<uint32_t>(b.base_offset - s.base);
-            if (o.index.empty() || since_index >= index_interval)
-            {
-                o.index.emplace_back(rel, pos);
-                since_index = 0;
-            }
-            since_index += len;
             if (b.max_ts > o.max_ts)
             {
                 o.max_ts = b.max_ts;
-                o.tindex.emplace_back(b.max_ts, rel);
+                o.max_ts_last = b.last_offset();
             }
+            if (since_index > index_interval)
+            {
+                o.index.emplace_back(static_cast<uint32_t>(b.last_offset() - s.base), pos);
+                time_entry_if_newer(o.tindex, s.base, o.max_ts, o.max_ts_last);
+                since_index = 0;
+            }
+            since_index += len;
             file.append(p, len);
         };
         const bool read = each_batch(s.fd, s.size, [&](const char* p, const batch_view& b) {
@@ -1940,6 +1964,8 @@ void compaction::run()
             return;
         }
         ::close(fd);
+        // Sealed as it was: the highest timestamp once more (Kafka's at a roll).
+        time_entry_if_newer(o.tindex, s.base, o.max_ts, o.max_ts_last);
         o.size = file.size();
         bytes_after += o.size;
         out.push_back(std::move(o));

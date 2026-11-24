@@ -135,11 +135,14 @@ struct segment
     int fd{-1};
     uint64_t size{0};
     int64_t max_ts{-1};
+    // The last offset of the batch that carries max_ts (Kafka's shallow offset of the max timestamp).
+    int64_t max_ts_last{-1};
     // The first batch's timestamp, from which segment_ms counts.
     int64_t first_ts{-1};
-    // Every index_interval bytes: the offset of a batch, less the base, and its position; at each new highest
-    // timestamp, at most once an index interval, the timestamp and the batch's offset less base. In memory while the
-    // segment is active, on its files once sealed (segment_log_index.h).
+    // As Kafka's: before a batch, once more than index_interval bytes went by since the last entry, the batch's last
+    // offset less the base and its position; with it the highest timestamp so far and its batch's last offset less
+    // the base, when it rose, and that once more when the segment is sealed. In memory while the segment is active,
+    // on its files once sealed (segment_log_index.h).
     segment_index ix;
     // The index files read at start agreed with the segment, so they need not be written again.
     bool index_files_ok{false};
@@ -163,6 +166,7 @@ struct compaction
         uint64_t old_size{0};
         uint64_t size{0};
         int64_t max_ts{-1};
+        int64_t max_ts_last{-1};
         std::vector<std::pair<uint32_t, uint32_t>> index;
         std::vector<std::pair<int64_t, uint32_t>> tindex;
     };
@@ -351,6 +355,8 @@ private:
     // Sealed, its room cut and its index files written: true when they were.
     bool seal(segment& s);
     bool write_index_files(const segment& s);
+    // The time index's last entry at a seal (Kafka's at a roll and a clean close).
+    void finish_index(segment& s);
     void index_batch(segment& s, const batch_view& b, uint32_t pos);
     void on_cqe(flight* f, io_request* req, int res);
     void flight_done(flight* f);
