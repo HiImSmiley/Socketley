@@ -29,6 +29,10 @@ skip() { echo "  SKIP: $1 -- $2"; }
 
 echo "=== Integration: a stream's compression.type and timestamp bounds ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
+# The CLI's snappy batch is read and a client's is made with python-snappy, the lz4 ones with lz4.
+for m in snappy lz4; do
+    python3 -c "import $m" 2>/dev/null || { echo "  SKIP: python module $m is required (python-snappy, lz4)"; exit 0; }
+done
 export PATH="$COMPAT:$PATH"
 daemon_isolate streamcompress
 T=$SOCKETLEY_TMPD

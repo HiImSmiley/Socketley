@@ -91,7 +91,8 @@ out=$("$BIN" events consume spread --count 10 2>&1)
 "$BIN" events produce spread --key k1 "keyed" >/dev/null 2>&1 && ok || bad "the CLI produces by key to the leading shard" ""
 
 out=$("$BIN" events check 2>&1)
-[ "$(grep -c ': answers Kafka$' <<<"$out")" = 3 ] && ok || bad "check dials the bootstrap port and both brokers" "$out"
+# Each line goes on with the SASL mechanisms the port offers (fc1ff46cf), none here.
+[ "$(grep -c ': answers Kafka, ' <<<"$out")" = 3 ] && ok || bad "check dials the bootstrap port and both brokers" "$out"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

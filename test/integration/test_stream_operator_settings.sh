@@ -132,7 +132,10 @@ PY
 )
 
 show=$("$BIN" ev topic show hooks 2>&1)
-grep -q 'inbox=standard' <<<"$show" && grep -q 'inbox.secret=(set)' <<<"$show" && grep -q 'retention.ms=3600000' <<<"$show" && ok \
+# The whole-set AlterConfigs (retention.ms) is the kafka-python arm's: where it did not run, the inbox settings alone.
+want_ret=yes; python3 -c "import kafka" 2>/dev/null || want_ret=""
+grep -q 'inbox=standard' <<<"$show" && grep -q 'inbox.secret=(set)' <<<"$show" \
+    && { [ -z "$want_ret" ] || grep -q 'retention.ms=3600000' <<<"$show"; } && ok \
     || bad "the client's whole-set AlterConfigs kept the operator's inbox settings" "$show"
 out=$("$BIN" ev topic create bad.tol --config inbox=standard --config inbox.tolerance=1000000000000000000 2>&1)
 grep -q 'between 1 and 86400' <<<"$out" && ok || bad "an inbox.tolerance past a day is refused to the operator too" "$out"
