@@ -43,14 +43,19 @@ def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
 c = k.Conn(port)
 old = int(time.time() * 1000) - 2 * 86400 * 1000
+errs = []
 for i in range(40):
-    k.produce(c, "aged", 0, k.batch([(b"k", b"x" * 1000, [])], base_ts=old))
+    errs.append(k.produce(c, "aged", 0, k.batch([(b"k", b"x" * 1000, [])], base_ts=old))[1])
 for i in range(5):
-    k.produce(c, "aged", 0, k.batch([(b"k", b"new%d" % i, [])]))
+    errs.append(k.produce(c, "aged", 0, k.batch([(b"k", b"new%d" % i, [])]))[1])
 for i in range(80):
-    k.produce(c, "sized", 0, k.batch([(b"k", b"y" * 1000, [])]))
-segs_before = len(glob.glob(data + "/aged-0/*.log"))
-check("the small segments rolled", segs_before >= 3, segs_before)
+    errs.append(k.produce(c, "sized", 0, k.batch([(b"k", b"y" * 1000, [])]))[1])
+check("every batch is taken", set(errs) == {0}, sorted(set(errs)))
+segs = sorted(os.path.basename(p) for p in glob.glob(data + "/**/aged-0/*.log", recursive=True))
+segs_before = len(segs)
+# Counted at once: the aged segments are past --keep as soon as they are sealed, so retention may take them any moment.
+check("the small segments rolled", segs_before >= 3,
+      (segs, k.list_offsets(c, "aged", 0, -2)[1], sorted(glob.glob(data + "/**/aged-0", recursive=True))))
 deadline = time.time() + 75
 start = 0
 while time.time() < deadline:
