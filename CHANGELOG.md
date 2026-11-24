@@ -235,6 +235,8 @@ file holding one keeps the lines read before it, as any refused file does.
   than one shard a change reaches every shard's copy. A source is asked for every live value whenever it is
   followed anew, and searches wait for that, so a restart shows no stale value. An idp's accounts carry `online`,
   true while one holds a session that is neither signed out nor expired.
+- **`socketley.search.live`**: a script of any runtime sets live fields as `PATCH x-socketley-live` does, one
+  document's field or a batch, so a server or game script says `online` as a client connects and goes.
 
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the

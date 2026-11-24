@@ -23830,10 +23830,14 @@ view, so what searches keep of the index stays.
 .BI "PATCH /indexes/" uid /x\-socketley\-live
 takes
 .BI "[{\(dq" pk "\(dq: " id ", \(dq" field "\(dq: " value "}, ...]"
-(a string, a boolean, or null for none) and answers how many it applied; a
-source sends them as
+(a string, a boolean, or null for none;
+.B _id
+names the document whatever its key is named) and answers how many it
+applied; a source sends them as
 .B live
-events. A search reads the values as they stood when it began. A live field is
+events, and a script of any runtime with
+.B socketley.search.live
+(LUA, below). A search reads the values as they stood when it began. A live field is
 its source's: a document written again keeps its live value whatever its text
 says, on every shard, and only a new live value changes it; a new document
 takes the value its text gives. On more than one
@@ -24245,6 +24249,8 @@ socketley.search.facet_search("find", "movies", "genre", "dra")
 socketley.search.multi("find", { { indexUid = "movies", q = "x" } }, { federation = true })
 socketley.search.settings("find", "movies", { filterableAttributes = { "genre" } }, { wait = true })
 socketley.search.task("find", uid)
+socketley.search.live("find", "people", "u42", "online", true)
+socketley.search.live("find", "people", { { _id = "u42", online = false }, { _id = "u7", online = true } })
 .fi
 .PP
 Each is the Meilisearch API's request, its parameters named as there, and
@@ -24259,6 +24265,20 @@ enqueued, or, with
 once the task is done. A script is the operator's own code and needs no key.
 Inside a callback that can wait, the call waits; anywhere else the last
 argument is a function that is called with the answer.
+.B live
+sets live fields
+.RB ( live= ,
+.BR x\-socketley\-live )
+as
+.BI "PATCH /indexes/" uid /x\-socketley\-live
+does, at once and with no task: one document's field (a string, a boolean,
+or nil for none), or a table of tables each naming its document by
+.B _id
+(or the index's primary key), and answers
+.BR { applied = n } .
+So any runtime says presence: a server or game script sets
+.B online
+as a client connects and takes it back as the client goes.
 .SH MESH FLAGS
 A
 .B mesh

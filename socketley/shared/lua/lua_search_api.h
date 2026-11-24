@@ -5,7 +5,8 @@
 // Each call is a request of the Meilisearch API, made on the request channel as socketley.db's are and answered as the
 // API answers: the result as a table, or nil, the error's code and its message.  A write answers its task as soon as
 // it is enqueued, or, given {wait = true}, once the task is done.  A script is the operator's own code and reaches
-// every index, as the master key does.
+// every index, as the master key does.  socketley.search.live sets live fields (x-socketley-live) at once, with no
+// task: a server or game script says `online` as a client connects and goes.
 #ifndef SOCKETLEY_NO_LUA
 
 #include <cstdint>
@@ -16,7 +17,7 @@
 class lua_search_client : public lua_request_client
 {
 public:
-    enum class verb : uint8_t { search, multi, facet_search, add, update, del, get, settings, task };
+    enum class verb : uint8_t { search, multi, facet_search, add, update, del, get, settings, task, live };
 
     lua_search_client(lua_context& ctx, runtime_instance& owner);
 

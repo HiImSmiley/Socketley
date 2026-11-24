@@ -1146,6 +1146,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Vectors: embedders userProvided, openAi, ollama, rest (TEI);  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   hybrid search, /similar; vectors follow the words' indexing  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Scripts: socketley.search.search/add/delete/get(\"find\", ...)   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Live: live=online in --schema; socketley.search.live(\"find\",   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   ix, id, \"online\", true) sets presence, with no task          ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Callbacks (--lua): on_index(index, doc), on_search(index,      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        query, who), on_results(index, query, r), on_task(task) ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create search find --keys /etc/k -s         ${CYAN}│${NC}"

@@ -3,7 +3,8 @@
 # Integration test: live fields (live=online in a --schema line, x-socketley-live): a document's value flipped by
 # PATCH /indexes/<uid>/x-socketley-live at once and without a task, filters and facets following it, a document
 # written again keeping its value whatever its text says (the field is its source's), 10,000 changes taken in batches while searches go on, a field not live refused,
-# and on two shards every shard's searches seeing a change.
+# on two shards every shard's searches seeing a change, and a server's script saying a client's presence through
+# socketley.search.live as it connects and goes.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -13,6 +14,7 @@
 #   * live changes stalling searches, or lost under 10,000 in a row
 #   * a field that is not live, or a value that is no string, boolean or null, taken
 #   * with --shards 2, a change seen by one shard's searches and not the other's
+#   * a script's socketley.search.live (a server saying online as a client connects, offline as it goes) not taken
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -26,7 +28,7 @@ command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit
 
 daemon_isolate search_live
 T="$SOCKETLEY_TMPD"
-P=$((SL_PORT_BASE+1995)); P2=$((SL_PORT_BASE+1996))
+P=$((SL_PORT_BASE+1995)); P2=$((SL_PORT_BASE+1996)); P3=$((SL_PORT_BASE+1997))
 trap daemon_stop EXIT
 
 echo "=== Integration: live fields ==="
@@ -115,5 +117,58 @@ sleep 0.5
 got=$(for _ in $(seq 1 20); do count2; done | sort -u | tr '\n' ' ')
 same "and kept by both shards when the document is written again with its old text value" "$got" "11 "
 
+# Presence from any runtime: a server's script sets online as a client says who it is, offline as it goes, through
+# socketley.search.live as PATCH x-socketley-live takes it.
+tally() { while read -r verdict rest; do [ "$verdict" = ok ] && ok "$rest" || bad "${rest%%: *}" "${rest#*: }"; done; }
+wait_task "$P" "$(api "$P" POST /indexes/people/documents --data '[{"id":"lua1","name":"lua one","online":false}]' | task_of)" >/dev/null
+cat > "$T/presence.lua" <<'LUA'
+local who = {}
+function on_client_message(id, msg)
+    local name = msg:match("^hello (%S+)")
+    if not name then return end
+    who[id] = name
+    local r, code = socketley.search.live("s", "people", name, "online", true)
+    self.send(id, r and ("online " .. tostring(r.applied)) or ("err " .. tostring(code)))
+end
+function on_disconnect(id)
+    local name = who[id]
+    who[id] = nil
+    -- The batch form, with a callback, as a disconnect's hook does not wait.
+    if name then socketley.search.live("s", "people", { { _id = name, online = false } }, function() end) end
+end
+LUA
+"$BIN" create server pres -p "$P3" --lua "$T/presence.lua" -s >/dev/null 2>&1 || bad "create server" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/$P3) 2>/dev/null && break; sleep 0.1; done
+cat > "$T/presence.py" <<'PY'
+import json, socket, sys, time, urllib.request
+port, sport, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+def online():
+    r = urllib.request.Request("http://127.0.0.1:%d/indexes/people/search" % port,
+                               data=json.dumps({"q": "lua", "filter": "online = true", "limit": 10}).encode(),
+                               headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    return [h["id"] for h in json.loads(urllib.request.urlopen(r).read())["hits"]]
+s = socket.create_connection(("127.0.0.1", sport), 10)
+s.settimeout(10)
+s.sendall(b"hello lua1\n")
+buf = b""
+while b"\n" not in buf:
+    d = s.recv(4096)
+    if not d:
+        break
+    buf += d
+line = buf.partition(b"\n")[0].decode()
+print("ok the script's socketley.search.live is taken" if line == "online 1" else "bad live call: %r" % line)
+print("ok a client connected is online" if online() == ["lua1"] else "bad online after connect: %r" % online())
+s.close()
+got = None
+for _ in range(100):
+    got = online()
+    if not got:
+        break
+    time.sleep(0.1)
+print("ok and offline once it went" if not got else "bad online after disconnect: %r" % got)
+PY
+tally < <(python3 "$T/presence.py" "$P" "$P3" "$SKEY" 2>&1)
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 12 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 15 ] || exit 1

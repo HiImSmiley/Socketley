@@ -1300,13 +1300,16 @@ search_run::response search_run::route(request& r)
         std::vector<live_change> changes;
         for (const jvalue& d : body.items)
         {
+            // By the primary key, or by `_id` whatever the key is named (a script's socketley.search.live).
             const jvalue* id = d.k == jvalue::kind::object ? value_at(d, pk) : nullptr;
+            if (!id && d.k == jvalue::kind::object)
+                id = value_at(d, "_id");
             if (!id || !key_valid(*id))
-                return fail(api_fail("missing_document_id", "Each object names its document by `" + pk + "`."));
+                return fail(api_fail("missing_document_id", "Each object names its document by `" + pk + "` or `_id`."));
             const std::string key = key_text(*id);
             for (const auto& [name, value] : d.members)
             {
-                if (name == pk)
+                if (name == pk || name == "_id")
                     continue;
                 if (std::find(live.begin(), live.end(), name) == live.end())
                     return fail(api_fail("bad_request", "`" + name + "` is no live field of `" + uid + "`."));

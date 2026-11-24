@@ -27,6 +27,9 @@ const char* usage(verb v)
         case verb::get:          return "socketley.search.get(runtime, index, id [, callback])";
         case verb::settings:     return "socketley.search.settings(runtime, index [, changes [, {wait = true}]] [, callback])";
         case verb::task:         return "socketley.search.task(runtime, uid [, callback])";
+        case verb::live:
+            return "socketley.search.live(runtime, index, id, field, value [, callback]) or "
+                   "socketley.search.live(runtime, index, {{_id = id, field = value, ...}, ...} [, callback])";
     }
     return "";
 }
@@ -86,6 +89,7 @@ void lua_search_client::install(sol::state& lua, sol::table& sk)
         {"search", int(verb::search)},     {"multi", int(verb::multi)},   {"facet_search", int(verb::facet_search)},
         {"add", int(verb::add)},           {"update", int(verb::update)}, {"delete", int(verb::del)},
         {"get", int(verb::get)},           {"settings", int(verb::settings)}, {"task", int(verb::task)},
+        {"live", int(verb::live)},
     };
     install_table(lua, sk, "search", fns);
 }
@@ -238,6 +242,43 @@ lua_search_client::mode lua_search_client::begin(lua_State* L, int tag)
                 method = "GET";
             path = base + "/settings";
             break;
+        case verb::live:
+        {
+            // One document's field, or many tables each naming its document by _id (or the index's primary key).
+            method = "PATCH";
+            path = base + "/x-socketley-live";
+            if (logical == 3 && lua_type(L, 3) == LUA_TTABLE)
+            {
+                if (!encode(3, body))
+                    return refuse("the live values cannot be JSON: " + err);
+                if (body == "{}")
+                    body = "[]";
+                break;
+            }
+            std::string id, field;
+            if (logical < 4 || logical > 5 || !key_at(L, 3, id) || !string_at(L, 4, field) || field.empty())
+                return shape();
+            const int t = logical == 5 ? lua_type(L, 5) : LUA_TNIL;
+            if (t != LUA_TNIL && t != LUA_TBOOLEAN && t != LUA_TSTRING)
+                return refuse("a live value is a string, a boolean or nil");
+            body = "[{\"_id\":";
+            socketley::json::quote_into(body, id);
+            body += ',';
+            socketley::json::quote_into(body, field);
+            body += ':';
+            if (t == LUA_TBOOLEAN)
+                body += lua_toboolean(L, 5) ? "true" : "false";
+            else if (t == LUA_TSTRING)
+            {
+                std::string v;
+                string_at(L, 5, v);
+                socketley::json::quote_into(body, v);
+            }
+            else
+                body += "null";
+            body += "}]";
+            break;
+        }
         case verb::task:
         {
             std::string uid;
