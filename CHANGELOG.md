@@ -796,6 +796,12 @@ Three more come with the fleet:
 - **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
   DoT connection is: a connection to the resolver's DoH port that asked nothing,
   or never finished its TLS handshake, was held for ever.
+- SMB multichannel: an answer about a session another connection holds (a
+  refused binding, a sign-in or request naming it) is signed with that
+  session's key only when the request was signed with it. Before, a refused
+  binding or sign-in was signed with the session's key whatever the request's
+  signature, so anyone who knew a session's id could have answers signed with
+  its key for message ids of their choosing.
 - SMB re-authentication: a sign-in leg naming an existing session must be
   signed with the key of the channel it came by, as smbd requires; an unsigned
   or forged one is refused with ACCESS_DENIED and the session stays. Before,

@@ -93,8 +93,8 @@ smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymo
 smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth4	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth5	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
-smb2.session.bind1	open (share-lead, 2026-11-24): session.c:1990: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
-smb2.session.bind2	open (share-lead, 2026-11-24): session.c:2189: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_session_setup_spnego failed
+smb2.session.bind1	two connections binding each other's sessions both ways: a connection here is a channel of one session's connection object, not of two (multichannel joins a transport to one connection; not built)
+smb2.session.bind2	two connections binding each other's sessions both ways: a connection here is a channel of one session's connection object, not of two (multichannel joins a transport to one connection; not built)
 smb2.session.bind_invalid_auth	open (share-lead, 2026-11-24): session.c:2478: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_USER_SESSION_DELETED: smb2_util_unlink worked on invalid channel
 smb2.session.ntlmssp_bug14932	open (share-lead, 2026-11-24): session.c:5574: status was NT_STATUS_LOGON_FAILURE, expected NT_STATUS_INVALID_PARAMETER: smb2_session_setup_spnego failed
 smb2.session.anon-encryption1	an anonymous session: the drive admits none without a guest share

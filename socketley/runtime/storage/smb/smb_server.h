@@ -753,6 +753,9 @@ private:
     void notify_idle();
     // The connection in this shard's registry holding session `sid` valid, or null.
     connection* holder_of(uint64_t sid) const;
+    // Another connection of this shard holds the session, and the request is signed with its key and algorithm: what
+    // may be answered signed with that key (no answer is signed with a session's key for a request that is not).
+    bool signed_by_holder(uint64_t sid, std::string_view msg) const;
     void finish_binding();
     // A persistent open's line in the durable table, written again as it is now (its locks included).
     void persist(const open& o);

@@ -808,6 +808,16 @@ connection* connection::holder_of(uint64_t sid) const
     return s != it->second->m_sessions.end() && s->second.valid && !s->second.guest ? it->second : nullptr;
 }
 
+bool connection::signed_by_holder(uint64_t sid, std::string_view msg) const
+{
+    const connection* holder = holder_of(sid);
+    if (!holder || holder == this)
+        return false;
+    const auto s = holder->m_sessions.find(sid);
+    return s != holder->m_sessions.end() && !s->second.keys.signing.empty() &&
+           signature_holds(holder->m_dialect, holder->m_signing, s->second.keys.signing, msg);
+}
+
 // A parked open hears from shard 0's table only that it is closed for another client's open of its application
 // instance (a lease break finds nobody to tell): its entry goes and it is let go of as its time running out would.
 void connection::sink_parked(const std::shared_ptr<open>& o, const std::shared_ptr<durable_table>& table)
@@ -1902,6 +1912,10 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     const auto s = m_sessions.find(h.session_id);
     if (s == m_sessions.end() || !s->second.valid)
     {
+        // A session another connection holds, named here signed with its key (a channel whose binding failed):
+        // said with that key, as smbd finds the session wherever it is (smbtorture smb2.session.bind_invalid_auth).
+        if (s == m_sessions.end() && h.session_id && signed_by_holder(h.session_id, msg))
+            w->elsewhere = h.session_id;
         r(status::user_session_deleted, {});
         return;
     }
@@ -2178,9 +2192,6 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     // this connection once it signs in again; the request signed with the session's key.
     if ((q.flags & setup_binding) && !m_sessions.contains(h.session_id))
     {
-        // Answered signed with the session's key, as the client checks it, also when it is refused (MS-SMB2
-        // 3.3.4.1.1: no channel yet, Session.SigningKey).
-        w->elsewhere = h.session_id;
         connection* primary = holder_of(h.session_id);
         if (!primary || primary == this)
         {
@@ -2191,6 +2202,16 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
                                                             : status::user_session_deleted, {});
             return;
         }
+        // Signed with the session's key and algorithm, or it is not the session's and nothing is said with that key
+        // (as smbd checks it first): ACCESS_DENIED, unsigned.
+        if (!signed_by_holder(h.session_id, msg))
+        {
+            r(status::access_denied, {});
+            return;
+        }
+        // Answered signed with the session's key from here, as the client checks it, also when it is refused
+        // (MS-SMB2 3.3.4.1.1: no channel yet, Session.SigningKey).
+        w->elsewhere = h.session_id;
         // The signing algorithms meet as Windows and Samba have them meet: one of them AES-GMAC, and the other not,
         // is out of sequence when the session's is GMAC and not supported when this connection's is; HMAC-SHA256 and
         // AES-CMAC join each other.
@@ -2209,11 +2230,9 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             r(status::request_not_accepted, {});
             return;
         }
-        // The same dialect and cipher as the session's connection, and signed with the session's key; of the same
-        // client or another (a ClientGuid is no proof of anything, the key is).
-        if (primary->m_dialect != m_dialect || primary->m_cipher != m_cipher ||
-            !signature_holds(primary->m_dialect, primary->m_signing, primary->m_sessions.at(h.session_id).keys.signing,
-                             msg))
+        // The same dialect and cipher as the session's connection; of the same client or another (a ClientGuid is no
+        // proof of anything, the key is).
+        if (primary->m_dialect != m_dialect || primary->m_cipher != m_cipher)
         {
             r(status::invalid_parameter, {});
             return;
@@ -2233,9 +2252,10 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     else if (h.session_id && !m_sessions.contains(h.session_id) && !m_reauth_saved.contains(h.session_id))
     {
         // A sign-in again (no binding) of a session this connection does not have: none (MS-SMB2 3.3.5.5), not a
-        // new one under another id; of another connection's, said with its key (smbtorture
-        // smb2.session.bind_negative_*).
-        w->elsewhere = h.session_id;
+        // new one under another id; of another connection's, said with its key when the request is signed with it
+        // (smbtorture smb2.session.bind_negative_*).
+        if (signed_by_holder(h.session_id, msg))
+            w->elsewhere = h.session_id;
         r(status::user_session_deleted, {});
         return;
     }

@@ -2734,3 +2734,45 @@ TEST_CASE("what a client sends a session that ended is USER_SESSION_DELETED, sig
         CHECK(signature_holds(c.dialect, c.signing, c.keys.signing, c.last_answer));
     }
 }
+
+TEST_CASE("nothing is answered signed with a session's key for a request that is not signed with it")
+{
+    // A session's key signs what is said of it on another connection only for its key's holder: a binding leg or a
+    // sign-in naming it unsigned or signed with another key is answered unsigned (ACCESS_DENIED, USER_SESSION_DELETED),
+    // as smbd checks the signature first -- else anyone who saw a session's id could have answers signed with its key.
+    client a;
+    client b(&a.store);
+    two_on_one_shard(a, b);
+    a.offer_caps = b.offer_caps = cap_large_mtu | cap_multi_channel;
+    a.negotiate({dialect_300});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    b.negotiate({dialect_300});
+    client other(&a.store);
+    other.dialect = a.dialect;
+    other.signing = a.signing;
+    other.keys.signing = std::string(16, '\x5a');
+    header h;
+    std::string answer = bind_leg(other, b, a.session, setup_binding, h);
+    CHECK(h.status == status::access_denied);
+    CHECK_FALSE(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
+    answer = bind_leg(other, b, a.session, 0, h);
+    CHECK(h.status == status::user_session_deleted);
+    CHECK_FALSE(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
+    // A request of the session on b, which is no channel of it, signed with its key: said with that key
+    // (smbtorture smb2.session.bind_invalid_auth).
+    std::string tc;
+    p16(tc, 9);
+    p16(tc, 0);
+    const std::string path = u16("\\\\NAS\\files");
+    p16(tc, 64 + 8);
+    p16(tc, static_cast<uint16_t>(path.size()));
+    std::string m = b.request(cmd::tree_connect, tc + path, a.session, 0);
+    sign(a.dialect, a.signing, a.keys.signing, m);
+    b.sent.clear();
+    b.conn->take(m);
+    REQUIRE(b.sent.size() == 1);
+    answer = b.sent[0].substr(4);
+    REQUIRE(parse_header(answer, h));
+    CHECK(h.status == status::user_session_deleted);
+    CHECK(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
+}
