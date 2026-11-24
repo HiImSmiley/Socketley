@@ -21,13 +21,12 @@ smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no 
 smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.READONLY	open (share-lead, 2026-11-24): (delete-on-close.c:192) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_OK
-smb2.dir.one	open (share-lead, 2026-11-24): dir.c:519: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: RAW_FILEINFO_ALT_NAME_INFO failed
+smb2.dir.one	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
 smb2.dosmode.dosmode	open (share-lead, 2026-11-24): dosmode.c:100: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: smb2_create failed
-smb2.getinfo.complex	open (share-lead, 2026-11-24): getinfo.c:774: status was NT_STATUS_INVALID_PARAMETER, expected NT_STATUS_OK: setup complex dir testsmb2_dir
-smb2.getinfo.qfs_buffercheck	open (share-lead, 2026-11-24): getinfo.c:528: status was STATUS_BUFFER_OVERFLOW, expected NT_STATUS_INFO_LENGTH_MISMATCH: Wrong error code small buffer
-smb2.getinfo.qfile_buffercheck	open (share-lead, 2026-11-24): getinfo.c:528: status was STATUS_BUFFER_OVERFLOW, expected NT_STATUS_INFO_LENGTH_MISMATCH: Wrong error code small buffer
-smb2.getinfo.normalized	open (share-lead, 2026-11-24): getinfo.c:276: status was NT_STATUS_INVALID_INFO_CLASS, expected NT_STATUS_OK: getinfo hroot
-smb2.getinfo.getinfo_access	open (share-lead, 2026-11-24): getinfo.c:891: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: Level RAW_FILEINFO_ALT_NAME_INFORMATION failed
+smb2.getinfo.complex	a folder's named stream (testsmb2_dir:streamtwo): the drive keeps streams of files only (share_P76 8.2.5)
+smb2.getinfo.qfile_buffercheck	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED, which allinfo and dir /x pass over)
+smb2.getinfo.normalized	opens a folder in another case than it was made: the drive's shares are case-sensitive as S3 keys are (the root and the names themselves answer as Windows)
+smb2.getinfo.getinfo_access	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
 smb2.ioctl.copy_chunk_src_lock	open (share-lead, 2026-11-24): ioctl.c:944: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): ndr_pull_srv_copychunk_rsp
 smb2.ioctl.copy_chunk_bad_access	open (share-lead, 2026-11-24): ioctl.c:1397: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: FSCTL_SRV_COPYCHUNK
 smb2.ioctl.copy_chunk_src_exceed_multi	open (share-lead, 2026-11-24): ioctl.c:1682: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): unmarshalling response
@@ -58,7 +57,7 @@ smb2.oplock.batch22b	open (share-lead, 2026-11-24): oplock.c:2706: Expression `b
 smb2.oplock.batch26	open (share-lead, 2026-11-24): oplock.c:3026: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: Error opening stream file
 smb2.oplock.stream1	open (share-lead, 2026-11-24): (oplock.c:3212): wrong value for break_info.level got 0x0 - should be 0x1
 smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
-smb2.rw.invalid	open (share-lead, 2026-11-24): read_write.c:226: status was NT_STATUS_END_OF_FILE, expected NT_STATUS_OK: Incorrect status
+smb2.rw.invalid	a byte written at 16 TiB less 64 KiB less one: Windows' DISK_FULL at its own limit, the drive's FILE_TOO_LARGE past the store's 5 TiB (every other step as Windows answers)
 smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth4	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
@@ -101,3 +100,4 @@ smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no 
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
 smb2.notify.security	open (share-lead, 2026-11-24): notify.c:2864: status was NT_STATUS_CANCELLED, expected NT_STATUS_OK: smb2_notify_recv failed
 smb2.notify.tree	open (share-lead, 2026-11-24): (notify.c:1996) Incorrect status NT_STATUS_OBJECT_NAME_INVALID - should be NT_STATUS_OK
+smb2.dir.many	follows dir.one: that case ends at the 8.3 name without closing its file, which shares nothing, so smb2_deltree cannot remove it and the 700 files list as 701 (green run alone)
