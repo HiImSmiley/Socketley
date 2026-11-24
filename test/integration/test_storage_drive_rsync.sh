@@ -10,6 +10,7 @@
 #   * the handshake, the file list or the tokens misread: rsync errors out, a file missing or its bytes wrong
 #   * files numbered in another order than rsync's: the wrong file's bytes under a name
 #   * a file's time not kept (x-amz-meta-mtime): every push sends everything again
+#   * a folder that is there made again by every push (its marker put over itself, itemized as new)
 #   * an overwrite kept as "name (conflict ...)" beside the old file
 #   * a pull or a push sending everything where the other side has most of it (no block matched)
 #   * --delete leaving what the source no longer has, or removing what it has
@@ -68,6 +69,12 @@ check "its time is kept as x-amz-meta-mtime, as rclone writes it (seconds.nanose
     "$(s3 "$ANN" -I "$U/fotos/dest/a.txt" | tr -d '\r' | sed -n 's/^x-amz-meta-mtime: //Ip')" "$(stat -c %Y "$T/src/a.txt").000000000"
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "pushed again, nothing is sent" "$(moved "$out")" 0
+# Nor is anything made again: a folder that is there is not put over itself (a commit and its syncs each, its time
+# moved to now), and rsync -i has nothing to itemize.
+lm() { s3 "$ANN" -I "$U/fotos/dest/sub/" | tr -d '\r' | sed -n 's/^last-modified: //Ip'; }
+lm0=$(lm); sleep 1.1
+check "pushed again with -i, nothing is itemized" "$(rs -ai "$T/src/" ann@127.0.0.1:fotos/dest/ | grep -v '^$')" ""
+check "and a folder's marker is the one it was" "$(lm)" "$lm0"
 echo "changed" >> "$T/src/a.txt"
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "a changed file is sent alone" "$(moved "$out")" 1

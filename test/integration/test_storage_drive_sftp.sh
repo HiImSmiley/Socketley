@@ -50,6 +50,8 @@ printf 'rename /fotos/big.bin /fotos/moved.bin\nmkdir /fotos/dir\nsymlink /fotos
 check "rename: S3 sees the new name" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/moved.bin")" 200
 check "and not the old" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/big.bin")" 404
 check "a symlink is listed as one" "$(echo 'ls -l /fotos/dir' | sf | grep 'link.txt' | cut -c1)" l
+check "mkdir of a folder that is there fails, as OpenSSH's sftp-server answers it" \
+    "$(echo 'mkdir /fotos/dir' | sf | grep -c "Couldn't create directory: Failure")" 1
 check "cd .. past / stays in /" "$(printf 'cd /fotos/../../..\npwd\n' | sf | grep -c 'Remote working directory: /$')" 1
 check "df answers (statvfs)" "$(echo 'df -h /fotos' | sf | grep -cE 'Size|Avail')" 1
 printf 'rm /fotos/moved.bin\nrm /fotos/dir/link.txt\nrmdir /fotos/dir\n' | sf >/dev/null

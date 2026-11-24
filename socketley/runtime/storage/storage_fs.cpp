@@ -5536,15 +5536,26 @@ void storage_backing::make_folder(const fs::who& w, const fs::share& s, std::str
         cb(fs::fs_err::access);
         return;
     }
-    object_meta meta;
-    meta.content_type = "application/x-directory";
-    s3_error err;
-    auto put = m_run.put_whole(s.bucket, key, std::move(meta), std::string{}, [cb](st r, const put_result*)
+    // A folder that is there -- its marker, or anything under it -- is answered `exists` (POSIX's EEXIST; SFTP's
+    // failure, NFS4ERR_EXIST, FTP's 550), not made again: its marker put over itself cost a commit and its syncs for
+    // every folder of an rsync -a that changed nothing, and moved the folder's time to now.
+    stat(w, s, key, [this, s, key, cb](fs::node n)
     {
-        cb(err_of(r));
-    }, err);
-    if (!put)
-        cb(fs::fs_err::io);
+        if (n.err == fs::fs_err::ok && n.directory)
+        {
+            cb(fs::fs_err::exists);
+            return;
+        }
+        object_meta meta;
+        meta.content_type = "application/x-directory";
+        s3_error err;
+        auto put = m_run.put_whole(s.bucket, key, std::move(meta), std::string{}, [cb](st r, const put_result*)
+        {
+            cb(err_of(r));
+        }, err);
+        if (!put)
+            cb(fs::fs_err::io);
+    });
 }
 
 void storage_backing::remove(const fs::who& w, const fs::share& s, std::string key, bool tree,
