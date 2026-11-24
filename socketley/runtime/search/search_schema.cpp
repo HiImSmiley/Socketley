@@ -163,6 +163,21 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                     return fail("partitions= takes a count from 1 to 64");
                 l.partitions = n;
             }
+            else if (k == "source" && v.starts_with("idp://"))
+            {
+                // source=idp://<idp runtime>/users: the provider's accounts, followed as a db collection is, the
+                // provider answering the same call; a hidden or disabled account comes with its _acl (g:admins).
+                const std::string_view rest = v.substr(6);
+                const size_t slash = rest.find('/');
+                const std::string_view rt = rest.substr(0, slash);
+                if (slash == std::string_view::npos || rest.substr(slash + 1) != "users" || rt.empty() ||
+                    rt.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+                        std::string_view::npos)
+                    return fail("source=idp:// takes idp://<idp runtime>/users");
+                l.source_runtime = std::string(rt);
+                l.source_collection = "users";
+                l.source_stream = false;
+            }
             else if (k == "source")
             {
                 socketley::runtime_target t;
@@ -173,7 +188,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                         v, {socketley::kind_bit(stream ? socketley::target_kind::stream : socketley::target_kind::db), false, 0},
                         t, why) ||
                     t.name.empty() || t.keyed || t.name.find('%') != std::string::npos)
-                    return fail("source= takes db://<db runtime>/<collection> or stream://<stream runtime>/<topic>" +
+                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic> or idp://<idp runtime>/users" +
                                 (why.empty() ? std::string() : ": " + why));
                 l.source_runtime = t.runtime;
                 l.source_collection = t.name;

@@ -228,6 +228,9 @@ std::vector<std::string> search_run::acl_tokens_of(const who& w)
     {
         tokens.push_back("signed-in");
         tokens.push_back("u:" + w.account.sub);
+        // An admin of the idp sees what its source shows admins alone (source=idp://'s hidden and disabled accounts).
+        if (w.account.admin)
+            tokens.push_back("g:admins");
     }
     return tokens;
 }

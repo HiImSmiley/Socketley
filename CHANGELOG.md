@@ -215,6 +215,12 @@ file holding one keeps the lines read before it, as any refused file does.
 - A cache answers `ZADD ... INCR`, `CLIENT INFO` and `CLIENT LIST`, and `CLIENT SETNAME` keeps
   the name `CLIENT GETNAME` then answers.
 
+- **A search runtime follows an idp's accounts** (`source=idp://<idp>/users` in its `--schema`, `--search <search>`
+  on the idp): each account a document of its id, username, name, picture and its hidden and disabled flags, kept
+  in step as accounts are made, changed, hidden and removed. The provider's rights come along: a hidden or disabled
+  account is found only by the master key and an admin's access token, and the e-mail, which the provider shows its
+  admins alone, is not sent. Only the search runtime the idp names is given the accounts.
+
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the
   server, and only the requests cross the network (32 MiB: 4 KB on the wire instead

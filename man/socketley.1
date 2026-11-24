@@ -23740,6 +23740,25 @@ kept in
 .BI sources/ index .stream
 once the page's tasks are done, so a crash reads a page again rather than
 losing one.
+.BI source=idp:// idp /users
+makes the index follow the accounts of an idp runtime whose
+.B \-\-search
+names this runtime (any other is refused), as a db collection is followed:
+each account a document of its id, username, name, picture,
+.B hidden
+and
+.BR disabled ,
+without its e\-mail, which the provider shows its admins alone. A hidden or
+disabled account carries
+.BR "_acl [\(dqg:admins\(dq]" ,
+found only by the master key and by an access token of an admin of
+.BR \-\-idp ;
+an index of
+.B shared
+access lets every account of
+.B \-\-idp
+search the rest. The provider numbers its changes anew at each start, so a
+start of it sends every account once again.
 .B stats
 gives each source's state.
 .BI embedder=ollama: model\fR[\fB@\fIurl\fR]

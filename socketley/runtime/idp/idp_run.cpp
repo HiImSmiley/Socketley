@@ -387,8 +387,26 @@ bool idp_run::start(std::string& why)
         return false;
     m_accounts.set_io(&m_io, &m_loop);
     // The people search's changes, only where it is kept: without --search-builtin no index is made, nor its backlog.
-    if (m_owner.get_search_builtin())
-        m_accounts.on_change([this](std::string_view id) { m_people.changed(id); }, [this] { m_people.reload(); });
+    // The change stream a search runtime follows is kept where --search names one, on the shard that writes, and
+    // rests while --search-builtin is given; its numbers start at this start's microsecond, above any an earlier run
+    // gave.
+    const bool people = m_owner.get_search_builtin();
+    if (!m_reader && !people && !m_owner.get_search_runtime().empty())
+        m_feed = std::make_unique<account_feed>(m_accounts, static_cast<uint64_t>(wall::now_ms()) * 1000);
+    if (people || m_feed)
+        m_accounts.on_change(
+            [this, people](std::string_view id) {
+                if (people)
+                    m_people.changed(id);
+                if (m_feed)
+                    m_feed->changed(id);
+            },
+            [this, people] {
+                if (people)
+                    m_people.reload();
+                if (m_feed)
+                    m_feed->reload();
+            });
     // The accounts' standing beside the key, before any session is signed, so a proxy never verifies one without it.
     if (!publish_standing())
     {
@@ -464,6 +482,8 @@ std::string idp_run::stats() const
                                "\ncrossings_served:" + std::to_string(m_c.crossings_served) +
                                "\nreopened:" + std::to_string(m_c.reopened)
                          : std::string()) +
+           (m_feed ? "\nfeed_calls:" + std::to_string(m_feed->calls()) + "\nfeed_seq:" + std::to_string(m_feed->seq())
+                   : std::string()) +
            (m_clients_error.empty() ? std::string() : "\nclients_error:" + m_clients_error) + "\n" + latency_line();
 }
 
@@ -4933,6 +4953,37 @@ void idp_run::update_account(const std::string& id, field_list fields,
     };
     if (!cross(0, shard_call{shard_call::update, id, std::move(fields), 0}, answered))
         then(false, "shard 0, which keeps the accounts, cannot be asked");
+}
+
+void idp_run::feed_call(uint64_t ticket, std::string_view asker, std::string_view call)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    const auto refuse = [&](int status, std::string_view code, const std::string& msg) {
+        std::string body = "{\"status\":" + std::to_string(status) + ",\"body\":{\"code\":";
+        json::quote_into(body, code);
+        body += ",\"message\":";
+        json::quote_into(body, msg);
+        mgr->requests().complete_deferred(ticket, request_status::ok, body + "}}");
+    };
+    // The accounts go to the one search runtime --search names, and to no other runtime of the daemon.
+    const std::string_view to = m_owner.get_search_runtime();
+    if (to.empty() || asker != to)
+        return refuse(403, "forbidden", std::string(m_owner.get_name()) + " gives its accounts to " +
+                                            (to.empty() ? std::string("no search runtime (--search names one)")
+                                                        : "the search runtime " + std::string(to) + " alone"));
+    if (m_owner.get_search_builtin())
+        return refuse(403, "forbidden", std::string(m_owner.get_name()) +
+                                            " keeps its people search itself (--search-builtin): --search rests");
+    if (!m_feed)
+        return refuse(503, "unavailable", "the accounts' changes are kept by shard 0");
+    std::string reply = m_feed->answer(call);
+    // What it sends is on the disk first, so a search runtime never holds an account a crash takes back.
+    m_accounts.when_durable([this, ticket, reply = std::move(reply)](bool) {
+        if (auto* m = m_owner.get_runtime_manager())
+            m->requests().complete_deferred(ticket, request_status::ok, reply);
+    });
 }
 
 void idp_run::shard_answer(uint64_t ticket, std::string_view payload)

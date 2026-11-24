@@ -33,6 +33,7 @@ struct schema_line
     uint64_t max_bytes{0};
     // source=db://<runtime>/<collection>: the db and collection the index follows, its documents the collection's;
     // source=stream://<runtime>/<topic>, with source_stream set: the stream and topic, a document a record.
+    // source=idp://<runtime>/users: the idp's accounts, followed as a db collection named users.
     std::string source_runtime, source_collection;
     bool source_stream{false};
     // The line as written, which tells a changed line from one read again unchanged.

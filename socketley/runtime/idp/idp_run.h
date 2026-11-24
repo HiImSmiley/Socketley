@@ -17,6 +17,7 @@
 
 #include "idp_accounts.h"
 #include "idp_people.h"
+#include "idp_feed.h"
 #include "idp_logic.h"
 #include "idp_ssh_certs.h"
 #include "idp_shard.h"
@@ -54,6 +55,8 @@ public:
     void command(uint64_t ticket, std::string_view payload);
     // Another shard's question, answered under `ticket`.
     void shard_answer(uint64_t ticket, std::string_view payload);
+    // A search runtime's `cdc` call for the accounts' changes (source=idp://<this>/users), from `asker`.
+    void feed_call(uint64_t ticket, std::string_view asker, std::string_view call);
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
     // This runtime's name, which the request channel stamps on what it asks.
     std::string_view request_from() const override;
@@ -370,6 +373,8 @@ private:
 
     account_store m_accounts;
     people_directory m_people{m_accounts};
+    // The accounts' change stream, made at the start on the shard that writes them when --search names a runtime.
+    std::unique_ptr<account_feed> m_feed;
     std::vector<client> m_clients;
     // The resource servers of --resources, as each names itself.
     std::vector<std::string> m_resources;

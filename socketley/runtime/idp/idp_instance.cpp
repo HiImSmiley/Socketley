@@ -1,6 +1,7 @@
 #include "idp_instance.h"
 
 #include "idp_run.h"
+#include "../../shared/ipc/call_markers.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/persist/paths.h"
 
@@ -97,6 +98,12 @@ bool idp_instance::serve_deferred(uint64_t ticket, std::string_view, std::string
     if (m_run && payload.starts_with(socketley::idp::cross_marker))
     {
         m_run->shard_answer(ticket, payload);
+        return true;
+    }
+    // A search runtime following the accounts (source=idp://), with the db's call, by the name it asks under.
+    if (m_run && payload.starts_with(socketley::db::call_marker))
+    {
+        m_run->feed_call(ticket, request_channel::serving().from, payload.substr(socketley::db::call_marker.size()));
         return true;
     }
     // Only what `socketley idp-user` sends; any other runtime's request is no command this provider takes.

@@ -141,7 +141,7 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
     if (st != request_status::ok)
     {
         s.state = st == request_status::no_target ? "no runtime called " + s.runtime + " is running"
-                                                  : "the db " + s.runtime + " did not answer";
+                                                  : s.runtime + " did not answer";
         return;
     }
     json::jvalue v;
@@ -149,7 +149,7 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
     if (!json::json_reader(reply, json::json_policy{64, true, false, false}).document(v) ||
         !(body = value_at(v, "body")))
     {
-        s.state = s.runtime + " is not a db";
+        s.state = s.runtime + " is neither a db nor an idp";
         return;
     }
     if (const json::jvalue* status = value_at(v, "status"); !status || status->s != "200")
