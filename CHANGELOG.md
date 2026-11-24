@@ -492,6 +492,11 @@ Three more come with the fleet:
     may delete it or does not share deleting; the rename is refused with
     SHARING_VIOLATION, as Windows refuses it. An open asking READ_CONTROL alone
     now breaks another client's oplock, as Windows does (a lease keeps it).
+    Oplocks follow Windows in five more of smbtorture's cases: setting a file's
+    allocation breaks other clients' caching as a change of size does; an
+    overwrite by an open of attributes alone leaves a level II oplock; a batch
+    oplock's own writes no longer break it; an acknowledgment of a level II
+    oplock already broken to none is INVALID_OPLOCK_PROTOCOL.
   - SMB leases follow Windows in more cases (smbtorture `smb2.lease`, 33 of
     38 now). An open with more than a stat open's access (FILE_READ_EA,
     WRITE_DAC, ...) breaks other clients' write caching. An open to delete at

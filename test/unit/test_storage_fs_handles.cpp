@@ -562,3 +562,40 @@ TEST_CASE("a file's rename is refused while another open of its folder may delet
     REQUIRE(r.admit(top, 2, asking(use_read | use_delete, use_all), 0, got, br) == fs_err::ok);
     CHECK(r.renaming(top, {}, 0, br) == fs_err::sharing);
 }
+
+TEST_CASE("oplocks: a write keeps its writer's batch oplock and ends its level II; an attributes-only overwrite leaves level II")
+{
+    open_got got;
+    std::vector<lease_break> br;
+    // smbtorture smb2.oplock.batch21: the batch holder's own write breaks nothing.
+    handle_table t;
+    open_ask batch = asking(use_read | use_write, 0, "O1", R | H | W);
+    batch.lease.level_only = true;
+    REQUIRE(t.admit("b/o", 1, batch, 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | H | W));
+    CHECK(t.written("b/o", "O1", 0).empty());
+    // smb2.oplock.batch1: a level II holder's own write ends its level II.
+    handle_table u;
+    open_ask two = asking(use_read | use_write, use_all, "O1", R);
+    two.lease.level_only = true;
+    REQUIRE(u.admit("b/o", 1, two, 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == R);
+    REQUIRE(u.written("b/o", "O1", 0).size() == 1);
+    // smb2.oplock.batch13: an overwrite by an open of attributes alone breaks a batch oplock to level II, no further.
+    handle_table v;
+    open_ask held = asking(use_read | use_write, use_all, "O1", R | H | W);
+    held.lease.level_only = true;
+    REQUIRE(v.admit("b/o", 1, held, 0, got, br) == fs_err::ok);
+    br.clear();
+    open_ask over = asking(use_write, use_all);
+    over.overwrite = true;
+    over.not_stat_oplock = false;
+    CHECK(v.admit("b/o", 2, over, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    std::string key;
+    REQUIRE(v.ack(1, "O1", R, key) == fs_err::ok);
+    br.clear();
+    CHECK(v.admit("b/o", 2, over, 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+}

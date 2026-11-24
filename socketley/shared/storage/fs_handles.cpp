@@ -522,7 +522,9 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                     to = l.state & ~cache_handle;
                 else if (ask.delete_on_close)
                     to = l.state & ~(cache_handle | cache_write | (ask.overwrite ? cache_read : 0));
-                else if (ask.overwrite)
+                // An overwrite by an open of attributes alone leaves an oplock its reads, level II (smbtorture
+                // smb2.oplock.batch13, batch14, batch16); a lease's reads go with any overwrite.
+                else if (ask.overwrite && (ask.not_stat_oplock || !l.level_only))
                     to = l.state & ~(cache_read | cache_write);
                 else
                     to = l.state & ~cache_write;
@@ -656,7 +658,8 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
     // smb2.oplock.batch1).
     for (lease& l : ls->second)
     {
-        if (!mine.empty() && l.key == mine && !l.level_only)
+        // The writer's own lease or oplock stays, save a level II oplock (smbtorture smb2.oplock.batch1 and batch21).
+        if (!mine.empty() && l.key == mine && (!l.level_only || l.state != cache_read))
             continue;
         if (l.breaking)
         {

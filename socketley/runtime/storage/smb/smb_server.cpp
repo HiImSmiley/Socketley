@@ -4879,9 +4879,13 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
     // not ends the oplock as none and is refused.
     const auto lb = q.lease ? m_lease_breaks.find(q.key) : m_lease_breaks.end();
     const bool breaking = q.lease ? lb != m_lease_breaks.end() && lb->second.breaking : o->breaking;
+    // An oplock already none (a level II broken to none asks no acknowledgment) is INVALID_OPLOCK_PROTOCOL, as Windows
+    // answers it (smbtorture smb2.oplock.levelii500); one held and not being broken INVALID_DEVICE_STATE.
     if (!o->handle || !breaking)
     {
-        r(q.lease ? status::unsuccessful : status::invalid_device_state, {});
+        r(q.lease                                         ? status::unsuccessful
+          : oplock_of_cached(o->cached) == oplock_none    ? status::invalid_oplock_protocol
+                                                          : status::invalid_device_state, {});
         return;
     }
     uint32_t state = q.state;
@@ -6600,6 +6604,10 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             return;
         }
         case fi_allocation:
+            // Nothing is kept of it, but it breaks what other clients cache as a change of size does (MS-FSA
+            // 2.1.4.12; smbtorture smb2.oplock.batch12).
+            if (o->handle && o->writable && !o->directory)
+                o->handle->written();
             r(status::success, build_set_info());
             return;
         case fi_end_of_file:

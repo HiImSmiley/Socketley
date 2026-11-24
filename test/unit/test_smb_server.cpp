@@ -2854,3 +2854,21 @@ TEST_CASE("nothing is answered signed with a session's key for a request that is
     CHECK(h.status == status::user_session_deleted);
     CHECK(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
 }
+
+TEST_CASE("an acknowledgment of a level II oplock broken to none is INVALID_OPLOCK_PROTOCOL")
+{
+    // smbtorture smb2.oplock.levelii500: a write breaks the writer's own level II to none, which asks no
+    // acknowledgment; one sent all the same is refused as Windows refuses it.
+    client a;
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(a.connect("files") == status::success);
+    header h;
+    const std::string body = a.create_leased("readme.txt", disp_open, h, oplock_level2);
+    REQUIRE(h.status == status::success);
+    REQUIRE(static_cast<uint8_t>(body[2]) == oplock_level2);
+    const file_id fa{g64(body, 64), g64(body, 72)};
+    REQUIRE(a.write(fa, 0, "x") == status::success);
+    a.store.wake();
+    CHECK(a.ack_oplock(fa, oplock_none) == status::invalid_oplock_protocol);
+}
