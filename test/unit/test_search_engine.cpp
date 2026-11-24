@@ -191,6 +191,10 @@ TEST_CASE("filter errors say what and where as Meilisearch does")
     CHECK_FALSE(parse_filter("(genres = Drama", n, e));
     CHECK(e.message == "Expression `(genres = Drama` is missing the following closing delimiter: `)`.\n1-15 `(genres = Drama`");
     CHECK_FALSE(parse_filter("AND = x", n, e));
+    // An empty quoted field names no attribute (fuzz_search_filter on arm64: `""IN [...]` was taken).
+    CHECK_FALSE(parse_filter("\"\"IN [Drama, 'Comedy', \"Action\"] AND NOT y IS NULL", n, e));
+    CHECK(e.message.rfind("A filter's field name is empty", 0) == 0);
+    CHECK_FALSE(parse_filter("'' = x", n, e));
     CHECK(parse_filter("a = 1 OR b = 2 AND c = 3", n, e));
     CHECK(n.k == filter_node::kind::any_of);
     // 36 nested parentheses pass, 37 do not; 147 chained NOTs pass, 148 do not.

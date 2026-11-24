@@ -489,6 +489,11 @@ private:
                              "on `_geo` coordinates.",
                              field.from, end);
         }
+        // A quoted field may be empty (`"" = x`), which names no attribute: refused here, so every condition names one.
+        if (field.text.empty())
+            return fail_span("A filter's field name is empty: `" +
+                                 std::string(m_in.substr(field.from, field.to - field.from)) + "` names no attribute.",
+                             field.from, field.to);
         out = filter_node{};
         out.field = field.text;
         out.field_from = static_cast<uint32_t>(col(field.from + (field.quoted ? 1 : 0)));
