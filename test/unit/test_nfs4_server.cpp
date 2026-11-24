@@ -971,6 +971,35 @@ TEST_CASE("delegations: an OPEN wanting none (WANT_NO_DELEG) is answered OPEN_DE
     CHECK(some.deleg == 1);
 }
 
+TEST_CASE("delegations: none while another client has the file open to write, one again once it closed (pynfs "
+          "DELEG9)")
+{
+    client a;
+    a.open_session(4, true);
+    client b(a, "another client");
+    b.open_session();   // no back channel: the writer holds no delegation of its own
+    const opened w = open_file(b, "a.txt", share_access_write, 0, false);
+    REQUIRE(w.status == ok);
+    const opened r = open_file(a, "a.txt", share_access_read, 0, false);
+    REQUIRE(r.status == ok);
+    CHECK(r.deleg == 0);   // OPEN_DELEGATE_NONE
+    // The writer closed: a's next OPEN, by another owner, is given its read delegation.
+    {
+        uint32_t n = 0;
+        xdr::writer x;
+        x.raw(at_file(b, "a.txt", n));
+        x.u32(op_close);
+        x.u32(0);
+        x.fixed(w.sid);
+        result res = b.run(x.out(), n + 1);
+        skip_to_file(res);
+        REQUIRE(res.next(op_close, ok));
+    }
+    const opened again = open_file(a, "a.txt", share_access_read, 0, false, "owner 2");
+    REQUIRE(again.status == ok);
+    CHECK(again.deleg == 1);
+}
+
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
 {
     client c;

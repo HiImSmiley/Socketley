@@ -3691,9 +3691,12 @@ void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& s
         return;
     }
     const uint64_t client = s->second.client;
-    // One delegation of a file per client: a second OPEN of it is under the first.
+    // One delegation of a file per client: a second OPEN of it is under the first. And none while another client
+    // has the file open to write (RFC 8881 10.4.1): the lease table breaks a read lease at the write, not at an
+    // open that came before it.
     for (const auto& [o, st] : m_st.states)
-        if (st.deleg && st.client == client && st.key == key && st.share.name == share.name)
+        if (st.key == key && st.share.name == share.name &&
+            ((st.deleg && st.client == client) || (!st.deleg && st.write && st.client != client)))
         {
             none();
             return;
