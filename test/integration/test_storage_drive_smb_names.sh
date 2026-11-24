@@ -59,9 +59,9 @@ check "none of the refused was stored" \
 
 # A file's streams: the unnamed $DATA one is the file, a named one no key.
 printf 'zone' > "$T/zone"
-check "a named stream is refused" \
-    "$(smb "$ANN" fotos SMB3_11 "put $T/zone f.txt:Zone.Identifier" | grep -o 'NT_STATUS_[A-Z_]*' | head -1)" \
-    NT_STATUS_OBJECT_NAME_INVALID
+# A named stream is the file's (test_storage_drive_smb_meta has them), kept beside it and not as a key.
+check "a named stream is taken as the file's" \
+    "$(smb "$ANN" fotos SMB3_11 "put $T/zone f.txt:Zone.Identifier" | grep -o 'NT_STATUS_[A-Z_]*' | head -1)" ""
 smb "$ANN" fotos SMB3_11 "put $T/plain f.txt::\$DATA" >/dev/null
 check "f.txt::\$DATA is f.txt" "$(s3 "$ANN" "$U/fotos/f.txt")" plain
 check "and no key holds a colon of a stream" \

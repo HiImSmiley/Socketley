@@ -102,7 +102,7 @@ ob.close()
 say("a_after", bytes(oa.read(0, 100)).decode())
 oa.close()
 
-# A file deleted while a reader has it: the reader reads on, the name is gone.
+# A file deleted while a reader has it: the reader reads on, the name is delete-pending, then gone.
 oa, st = opened(a, "doomed.txt", R, RD | WR | DL)
 say("a_doomed_open", st)
 od, st = opened(b, "doomed.txt", D, RD | WR | DL, options=CreateOptions.FILE_DELETE_ON_CLOSE)
@@ -156,7 +156,8 @@ check "a reader reads the first version" "$(v a_before)" "the first version"
 check "and, still open, what another client wrote and closed" "$(v a_after)" "the second version, written by b"
 check "S3 has the second version" "$(s3 "$ANN" "$U/fotos/shared.txt")" "the second version, written by b"
 check "a delete beside a reader that shares deleting is let in" "$(v b_delete_open)" ok
-check "the deleted name is gone to a new open" "$(v b_reopen_after_delete)" c0000034
+# Delete-pending while the reader has it, as on Windows (MS-FSA 2.1.5.4): no new open until the last one closes.
+check "the deleted name is no new open's while the reader has it" "$(v b_reopen_after_delete)" c0000056
 check "the reader that had it open reads it on" "$(v a_reads_deleted)" "to be deleted under a reader"
 check "S3 has it no more" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/doomed.txt")" 404
 check "a rename under another client's open is let in" "$(v b_rename_open)" ok
