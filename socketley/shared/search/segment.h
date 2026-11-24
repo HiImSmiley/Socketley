@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -313,6 +314,9 @@ struct segment
         std::deque<std::pair<std::string, size_t>> derived_order;
         size_t derived_bytes{0};
         size_t bytes{0};
+        // Every segment's derived bytes together, the bound being over all of them; given back as a segment goes.
+        static inline std::atomic<size_t> all_derived{0};
+        ~prefix_cache() { all_derived.fetch_sub(derived_bytes, std::memory_order_relaxed); }
     };
     std::shared_ptr<prefix_cache> prefixes{std::make_shared<prefix_cache>()};
     void index_keys();

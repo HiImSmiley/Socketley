@@ -508,12 +508,14 @@ public:
                 fn(at);
         }
     }
-    // Kept with the segment, the oldest kept let go once they hold more than 512 MiB.  (Kept no more past a bound, a
-    // segment merged whole from ten filled it at once and every search after made its groups again: 4x the CPU.)
+    // Kept with the segment; past 1 GiB over every segment, this one's oldest kept are let go.  (Kept no more past a
+    // bound, a segment merged whole from ten filled it at once and every search after made its groups again: 4x the
+    // CPU.  A bound for each segment alone let ten segments hold ten times it.)
     template <typename T>
     std::shared_ptr<const T> keep_derived(const segment& s, const std::string& key, std::shared_ptr<T> made, size_t bytes)
     {
         auto& c = *s.prefixes;
+        auto& all = segment::prefix_cache::all_derived;
         std::lock_guard lock(c.mu);
         auto [it, fresh] = c.derived.try_emplace(key, made);
         if (!fresh)
@@ -521,12 +523,14 @@ public:
         c.derived_order.emplace_back(key, bytes);
         c.derived_bytes += bytes;
         c.bytes += bytes;
-        while (c.derived_bytes > (size_t{512} << 20) && c.derived_order.size() > 1)
+        all.fetch_add(bytes, std::memory_order_relaxed);
+        while (all.load(std::memory_order_relaxed) > (size_t{1} << 30) && c.derived_order.size() > 1)
         {
             const auto& [old, n] = c.derived_order.front();
             c.derived.erase(old);
             c.derived_bytes -= n;
             c.bytes -= std::min(c.bytes, n);
+            all.fetch_sub(n, std::memory_order_relaxed);
             c.derived_order.pop_front();
         }
         return made;
