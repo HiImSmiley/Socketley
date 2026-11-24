@@ -540,6 +540,10 @@ Three more come with the fleet:
     oplock already broken to none is INVALID_OPLOCK_PROTOCOL.
     Leases follow Windows in more cases too: a file set to delete on close by
     SET_INFO breaks the handles other clients cache; a rename that would
+    several opens waiting on one lease are broken for in steps (writes, then
+    handles, then reads by the overwrite itself) and wait together, the steps
+    after the first in the same epoch; a write refused for want of access still
+    breaks the file's level II oplocks; a rename that would
     replace a file open elsewhere waits for its leases' handles to be broken
     and goes ahead if that file was closed on the break, else is refused with
     ACCESS_DENIED; a lease granted nothing keeps the client's epoch; a folder's rename breaks the handles of the leases under it

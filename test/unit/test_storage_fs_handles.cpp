@@ -737,3 +737,50 @@ TEST_CASE("a folder's rename breaks the handles leases cache under it, is refuse
     CHECK(u.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::access);
     CHECK(br.empty());
 }
+
+TEST_CASE("leases: opens waiting on one lease are broken for in steps, handles and writes first, and wait together")
+{
+    // smbtorture smb2.lease.breaking3: RWH held; a reader waits for RWH -> RH; an overwrite meanwhile waits and breaks
+    // nothing yet; acknowledged, the next break is RH -> R, both still waiting; acknowledged again, the reader goes
+    // on and the overwrite breaks R to none, which asks for no acknowledgment, and goes on.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/s", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    open_ask reader = asking(use_read | use_write, use_all);
+    open_ask over = asking(use_write, use_all);
+    over.overwrite = true;
+    br.clear();
+    CHECK(t.admit("b/s", 2, reader, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == (R | H));
+    const uint16_t first = br[0].epoch;
+    br.clear();
+    CHECK(t.admit("b/s", 3, over, 0, got, br) == fs_err::breaking);
+    CHECK(br.empty());
+    std::string key;
+    REQUIRE(t.ack(1, "L1", R | H, key) == fs_err::ok);
+    reader.waited = over.waited = true;
+    br.clear();
+    CHECK(t.admit("b/s", 2, reader, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == (R | H));
+    CHECK(br[0].to == R);
+    CHECK(br[0].ack);
+    // It goes on from the first: the same epoch (smb2.lease.v2_breaking3).
+    CHECK(br[0].epoch == first);
+    br.clear();
+    CHECK(t.admit("b/s", 3, over, 0, got, br) == fs_err::breaking);
+    CHECK(br.empty());
+    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    br.clear();
+    CHECK(t.admit("b/s", 2, reader, 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+    CHECK(t.admit("b/s", 3, over, 0, got, br) == fs_err::ok);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == R);
+    CHECK(br[0].to == 0);
+    CHECK_FALSE(br[0].ack);
+    CHECK(br[0].epoch == first + 1);
+}

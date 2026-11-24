@@ -546,7 +546,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(ask.uses) || !r.u32(ask.shares) ||
                 !r.bytes(ask.lease.key, 64) || !r.u32(ask.lease.want) || !r.u32(epoch) ||
                 !r.flag(ask.lease.level_only) || !r.flag(ask.overwrite) || !r.flag(ask.directory) ||
-                !r.flag(ask.may_wait) || !r.flag(ask.not_stat) || !r.flag(ask.not_stat_oplock) || !r.flag(ask.delete_on_close) || !r.bytes(ask.app, 16) || !r.flag(ask.app_versioned) || !r.u64(ask.app_high) ||
+                !r.flag(ask.may_wait) || !r.flag(ask.not_stat) || !r.flag(ask.not_stat_oplock) || !r.flag(ask.waited) || !r.flag(ask.delete_on_close) || !r.bytes(ask.app, 16) || !r.flag(ask.app_versioned) || !r.u64(ask.app_high) ||
                 !r.u64(ask.app_low) || !r.bytes(ask.client, 16))
                 break;
             ask.lease.epoch = static_cast<uint16_t>(epoch);

@@ -431,12 +431,14 @@ bool handle_table::let_go_lease(const std::string& key, std::string_view name, u
     return true;
 }
 
-void handle_table::break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks)
+void handle_table::break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks, bool next)
 {
     // A lease's break is acknowledged unless it cached reads alone (MS-SMB2 3.3.4.7); an oplock's unless it was
     // level II (MS-FSA 2.1.4.12). NewEpoch is the lease's epoch + 1, which it then is (MS-SMB2 3.3.4.7).
     const bool ack = l.level_only ? (l.state & cache_write) != 0 : l.state != cache_read && l.state != 0;
-    ++l.epoch;
+    // A break that goes on from the last one keeps its epoch (smbtorture smb2.lease.v2_breaking3).
+    if (!next)
+        ++l.epoch;
     breaks.push_back({l.holder, l.key, l.state, to, l.epoch, ack});
     if (ack)
     {
@@ -445,7 +447,11 @@ void handle_table::break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<l
         l.deadline_ms = now_ms + break_wait_ms;
     }
     else
+    {
         l.state = to;
+        if (l.has_required && (to & ~l.required) == 0)
+            l.has_required = false;
+    }
 }
 
 fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& ask, int64_t now_ms, open_got& got,
@@ -521,7 +527,47 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
             return l.level_only || (from & ~to & cache_write) ||
                    ((from & ~to & cache_handle) && (conflict || ask.delete_on_close));
         };
-        const auto waits_on = [&](const lease& l) { return other(l) && l.breaking && in_way(l, l.state, l.breaking_to); };
+        // What this open needs a lease to cache no more than.
+        const auto need = [&](const lease& l)
+        {
+            uint32_t to = l.state;
+            if (conflict)
+                to = l.state & ~cache_handle;
+            else if (ask.delete_on_close)
+                to = l.state & ~(cache_handle | cache_write | (ask.overwrite ? cache_read : 0));
+            // An overwrite by an open of attributes alone leaves an oplock its reads, level II (smbtorture
+            // smb2.oplock.batch13, batch14, batch16); a lease's reads go with any overwrite.
+            else if (ask.overwrite && (ask.not_stat_oplock || !l.level_only))
+                to = l.state & ~(cache_read | cache_write);
+            else
+                to = l.state & ~cache_write;
+            // A file's lease is none, R, RW, RH or RWH (MS-SMB2 3.3.1.4), so handles without reads are none; an
+            // oplock is none or level II once broken.
+            if (l.level_only)
+                return to & cache_read ? (to == l.state ? to : cache_read) : 0u;
+            return grantable(to);
+        };
+        // A lease being broken is not broken again before its acknowledgment, which is of the state it was told; what
+        // this open needs of it beyond that is kept and broken to once the acknowledgment comes -- handles and writes,
+        // the reads by the open itself after -- and the open waits (smbtorture smb2.lease.breaking3).
+        for (lease& l : ls->second)
+        {
+            if (!other(l) || !l.breaking || stat_for(l))
+                continue;
+            const uint32_t to = need(l);
+            const uint32_t lower = l.level_only ? std::min(l.breaking_to, to) : grantable(l.breaking_to & to);
+            if (lower == l.breaking_to)
+                continue;
+            const uint32_t req = l.level_only ? lower : grantable(lower | (l.breaking_to & cache_read));
+            l.required = !l.has_required ? req : l.level_only ? std::min(l.required, req) : grantable(l.required & req);
+            l.has_required = true;
+            wait = true;
+        }
+        // An open that waited already waits while any other lease of the file is being broken.
+        const auto waits_on = [&](const lease& l)
+        {
+            return other(l) && l.breaking && (ask.waited || in_way(l, l.state, l.breaking_to));
+        };
         for (const lease& l : ls->second)
             wait = wait || waits_on(l);
         constexpr uint32_t batch = cache_read | cache_handle | cache_write;
@@ -534,38 +580,18 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         if (!wait)
             for (lease& l : ls->second)
             {
-                if (!other(l) || stat_for(l))
+                if (!other(l) || stat_for(l) || l.breaking)
                     continue;
-                uint32_t to = l.state;
-                if (conflict)
-                    to = l.state & ~cache_handle;
-                else if (ask.delete_on_close)
-                    to = l.state & ~(cache_handle | cache_write | (ask.overwrite ? cache_read : 0));
-                // An overwrite by an open of attributes alone leaves an oplock its reads, level II (smbtorture
-                // smb2.oplock.batch13, batch14, batch16); a lease's reads go with any overwrite.
-                else if (ask.overwrite && (ask.not_stat_oplock || !l.level_only))
-                    to = l.state & ~(cache_read | cache_write);
-                else
-                    to = l.state & ~cache_write;
-                // A file's lease is none, R, RW, RH or RWH (MS-SMB2 3.3.1.4), so handles without reads are none; an
-                // oplock is none or level II once broken.
-                if (l.level_only)
-                    to = to & cache_read ? (to == l.state ? to : cache_read) : 0;
-                else
-                    to = grantable(to);
-                // One being broken already is not broken again before its acknowledgment, which is of the state it
-                // was told; an open that needs it lower than that waits for it, and asked again breaks it further.
-                if (l.breaking)
-                {
-                    const uint32_t lower = l.level_only ? std::min(l.breaking_to, to) : grantable(l.breaking_to & to);
-                    wait = wait || lower != l.breaking_to;
-                    continue;
-                }
+                uint32_t to = need(l);
+                // What an open that came during its last break needs, now that it was acknowledged.
+                const bool next = l.has_required;
+                if (next)
+                    to = l.level_only ? std::min(to, l.required) : grantable(to & l.required);
                 if (to == l.state)
                     continue;
                 const uint32_t from = l.state;
-                break_to(l, to, now_ms, breaks);
-                wait = wait || (l.breaking && in_way(l, from, to));
+                break_to(l, to, now_ms, breaks, next);
+                wait = wait || (l.breaking && (in_way(l, from, to) || ask.waited));
             }
     }
     if (wait && ask.may_wait)
@@ -666,6 +692,8 @@ fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std
             return fs_err::not_supported;
         l.state = state;
         l.breaking = false;
+        if (l.has_required && (state & ~l.required) == 0)
+            l.has_required = false;
         return fs_err::ok;
     }
     return fs_err::stale;

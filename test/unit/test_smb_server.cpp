@@ -3033,3 +3033,46 @@ TEST_CASE("a v2 lease's parent key sent without PARENT_LEASE_KEY_SET is answered
     CHECK(ctx.substr(24 + 32, 16) == std::string(16, '\0'));      // ParentLeaseKey
     CHECK(g16(ctx, 24 + 48) == 0x4712);                           // epoch + 1
 }
+
+TEST_CASE("a write the open may not make is refused, and breaks the file's level II oplocks all the same")
+{
+    // smbtorture smb2.oplock.batch9: a write through a handle without FILE_WRITE_DATA is ACCESS_DENIED, and the
+    // level II oplocks of the file, the writer's own and another client's, are broken to none, as Windows breaks them.
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    header h;
+    // Read-only, level II each.
+    const std::string ba = a.create_leased("readme.txt", disp_open, h, oplock_level2, {}, 0, 0x00120089);
+    REQUIRE(h.status == status::success);
+    REQUIRE(static_cast<uint8_t>(ba[2]) == oplock_level2);
+    const file_id fa{g64(ba, 64), g64(ba, 72)};
+    const std::string bb = b.create_leased("readme.txt", disp_open, h, oplock_level2, {}, 0, 0x00120089);
+    REQUIRE(h.status == status::success);
+    REQUIRE(static_cast<uint8_t>(bb[2]) == oplock_level2);
+    b.sent.clear();
+    CHECK(a.write(fa, 0, "x") == status::access_denied);
+    a.sent.clear();
+    a.store.wake();
+    // Each is told its level II is none, the writer too.
+    const auto told = [](const std::vector<std::string>& sent)
+    {
+        for (const std::string& f : sent)
+        {
+            header bh;
+            if (f.size() >= 4 + header_size && parse_header(f.substr(4), bh) &&
+                bh.command == static_cast<uint16_t>(cmd::oplock_break) &&
+                static_cast<uint8_t>(f[4 + header_size + 2]) == oplock_none)
+                return true;
+        }
+        return false;
+    };
+    CHECK(told(b.sent));
+    CHECK(told(a.sent));
+    CHECK(a.store.objects["readme.txt"] == "hello from the store");
+}

@@ -4156,7 +4156,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 else
                     r(st, std::move(body));
             };
-            m_store.open(who, share, held, ask,
+            fs::open_ask asking = ask;
+            asking.waited = aid != 0;
+            m_store.open(who, share, held, asking,
                          [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, answer, r, n2, fresh2,
                           dir, asked, leased, oplock, aid, ask, app, keep = again.lock()](fs::fs_err e,
                                                                               std::shared_ptr<fs::handle> hd,
@@ -5617,6 +5619,11 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
     }
     if (o->directory || !o->writable || !(o->access & access_writes_data))
     {
+        // Refused; the level II oplocks of the file (the writer's own among them) are broken all the same, as Windows
+        // breaks them before it looks at the access (smbtorture smb2.oplock.batch9, batch9a). A cache broken gives no
+        // client any right.
+        if (!o->directory && o->handle)
+            o->handle->written();
         r(status::access_denied, {});
         return;
     }

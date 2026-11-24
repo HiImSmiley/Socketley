@@ -100,6 +100,9 @@ struct open_ask
     bool      not_stat{false};
     // The same for an oplock, whose stat opens are fewer: READ_CONTROL breaks one (smbtorture smb2.oplock.statopen1).
     bool      not_stat_oplock{false};
+    // Asked again after it waited for a break: it waits while another lease of the file is still being broken, the
+    // breaks after the first among them (smbtorture smb2.lease.breaking3).
+    bool      waited{false};
     // It is to remove the file at its close (SMB's FILE_DELETE_ON_CLOSE): the handles other clients cache are broken
     // first, as Windows and Samba do (smbtorture smb2.lease.unlink), so none holds an open the removal waits for.
     bool      delete_on_close{false};
@@ -251,9 +254,14 @@ private:
         int64_t     deadline_ms{0};
         // An open that holds it, through which a break is told.
         uint64_t    holder{0};
+        // What an open that came while it was being broken needs of it beyond breaking_to: broken to once the
+        // acknowledgment comes (handles and writes; reads by that open itself after).
+        bool        has_required{false};
+        uint32_t    required{0};
     };
     // A break of `l` to `to`: told, and waited for when it takes caching of writes or handles away.
-    void break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks);
+    // `next` a break that goes on from the last one (what an open needed that came during it), in the same epoch.
+    void break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks, bool next = false);
     // The lease `lease` of `key` given up by open `id`, gone with its last holder.
     bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
     std::unordered_map<std::string, std::vector<lease>> m_leases;
