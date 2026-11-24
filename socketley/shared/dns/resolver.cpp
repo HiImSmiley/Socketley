@@ -320,6 +320,21 @@ bool resolver::from_cache(job& j, int64_t now_ms)
 
 void resolver::start(job& j, int64_t now_ms)
 {
+    // A DS a referral already gave, with its signature: the answer, judged by the parent's keys as any answer is.
+    if (j.qtype == type::DS && m_o.validate && !j.via)
+        if (const auto it = m_referral_ds.find(j.qname); it != m_referral_ds.end())
+        {
+            std::vector<rr> answer = std::move(it->second.rrs);
+            const bool fresh = now_ms < it->second.until;
+            m_referral_ds.erase(it);
+            if (fresh)
+            {
+                ++m_c.referral_ds;
+                j.zone = std::string(parent(std::string_view(j.qname)));
+                settle(j, rcode::NOERROR, std::move(answer), {}, now_ms);
+                return;
+            }
+        }
     j.servers.clear();
     j.ns_tried = 0;
     j.recursive = false;
@@ -1068,6 +1083,23 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         for (const rr& r : au)
             if (r.type == type::NS && r.owner == cut)
                 ns.push_back(r);
+        // The child's DS and its signature, which a signed parent gives with the referral (RFC 4035 3.1.4): kept for
+        // the question for that DS, which takes them as its answer, validated as any, rather than asking again.
+        if (m_o.validate && !j.recursive)
+        {
+            std::vector<rr> ds;
+            for (const rr& r : au)
+                if (r.owner == cut && in_zone(r) &&
+                    (r.type == type::DS || (r.type == type::RRSIG && r.rdata.size() >= 2 &&
+                                            rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::DS)))
+                    ds.push_back(r);
+            if (std::any_of(ds.begin(), ds.end(), [](const rr& r) { return r.type == type::DS; }))
+            {
+                if (m_referral_ds.size() >= 4096)
+                    m_referral_ds.clear();
+                m_referral_ds[std::string(cut)] = referral_ds{std::move(ds), now_ms + 60000};
+            }
+        }
         std::vector<job::ns> servers;
         for (const rr& n : ns)
         {

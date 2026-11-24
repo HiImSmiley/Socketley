@@ -10,8 +10,9 @@
 #              ancestor of it, is SERVFAIL
 #   signer     a forged address whose RRSIG names unsigned.lab. as signer is SERVFAIL, not the forged address
 #   denial     a forged NXDOMAIN whose only RRSIG names unsigned.lab. is SERVFAIL, not an NXDOMAIN
-#   trust      a forged DS for example.lab. signed "by unsigned.lab." makes example.lab. bogus, not insecure: its
-#              genuine answers are SERVFAIL rather than served without AD, and an unsigned forgery in it is SERVFAIL
+#   trust      a forged DS for example.lab. signed "by unsigned.lab." -- in lab.'s referral, where the resolver takes the
+#              DS from, and as the answer to a DS question -- makes example.lab. bogus, not insecure: its genuine
+#              answers are SERVFAIL rather than served without AD, and an unsigned forgery in it is SERVFAIL
 # The forger's log shows each forged question reached it (in any case: the resolver asks in 0x20 case), so a pass is
 # not a question that went elsewhere.
 set -uo pipefail
@@ -150,7 +151,8 @@ reached w4.example.lab. A "the unsigned signer"
 expect "a forged NXDOMAIN whose only RRSIG names an unsigned zone is SERVFAIL" "$(ask gone.example.lab)" "SERVFAIL - "
 reached gone.example.lab. A "the forged denial"
 
-# lab.'s answer for example.lab's DS forged, signed "by unsigned.lab."; example.lab's for bank forged with no RRSIG.
+# lab.'s DS for example.lab forged, in its referrals and its answer, signed "by unsigned.lab."; example.lab's for bank
+# forged with no RRSIG.
 : > "$T/forged.log"
 forgers "example.lab./DS/1 13 2 0000000000000000000000000000000000000000000000000000000000000000/unsigned.lab." -- \
     bank.example.lab./A/6.6.6.6/-

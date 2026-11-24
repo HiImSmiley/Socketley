@@ -25,6 +25,11 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A validating resolver asks a bogus answer again of another of the zone's servers, at most twice
+  (`validated_bogus_retried`), takes a child's DS from the referral that carries it instead of asking for
+  it again (`referral_ds`), and treats the root as insecure from any depth when no anchor of it can be
+  checked.
+
 - A dns runtime with many zones is fast to start and to ask: a name's zone is found by an index
   and not by comparing it with every zone, a zone file with many delegations is read in a moment
   (each name checked against the cuts above it, not against every cut), and a runtime whose

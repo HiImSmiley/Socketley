@@ -71,6 +71,28 @@ while True:
     u.sendto(data, (up, port))
     try:
         a, _ = u.recvfrom(65535)
+        # A relayed referral carrying a DS a rule names has that DS and its RRSIG forged as the rule says, as an
+        # attacker on the path forges the delegation (a resolver takes the DS from the referral, RFC 4035 3.1.4).
+        try:
+            m = dns.message.from_wire(a)
+            forged = False
+            for rs in list(m.authority):
+                key = (rs.name, dns.rdatatype.DS)
+                if key in rules and (rs.rdtype == dns.rdatatype.DS or
+                                     (rs.rdtype == dns.rdatatype.RRSIG and rs.covers == dns.rdatatype.DS)):
+                    m.authority.remove(rs)
+                    forged = True
+            if forged:
+                for (name, rtype), (what, signer) in rules.items():
+                    if rtype == dns.rdatatype.DS and any(r.name == name for r in m.authority):
+                        m.authority.append(dns.rrset.from_text(name, 600, "IN", "DS", what))
+                        if signer != "-":
+                            m.authority.append(dns.rrset.from_rdata(name, 600, rrsig(dns.rdatatype.DS, name, signer)))
+                        log.write("%s DS forged\n" % name)
+                        log.flush()
+                a = m.to_wire(max_size=65535)
+        except Exception:
+            pass
         s.sendto(a, peer)
     except OSError:
         pass

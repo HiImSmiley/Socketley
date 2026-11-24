@@ -75,6 +75,9 @@ struct resolver::job
     // The server names without glue this zone's servers have been looked up by, at most max_ns_lookups (NXNS: a
     // referral to a hundred such names in a victim's zone is not a hundred lookups there).
     int ns_tried{0};
+    // Answers that did not validate and were asked again of another of the zone's servers (RFC 4035 4.3: a bogus
+    // answer may be one server's, the zone's others may hold the good data).
+    int bogus_retries{0};
 
     uint64_t ticket{0};
     int64_t ticket_deadline{0};

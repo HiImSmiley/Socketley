@@ -3522,6 +3522,8 @@ std::string resolve_role::stats_lines() const
         << "validated_secure:" << rc.secure << "\n"
         << "validated_insecure:" << rc.insecure << "\n"
         << "validated_bogus:" << rc.bogus << "\n"
+        << "validated_bogus_retried:" << rc.bogus_retried << "\n"
+        << "referral_ds:" << rc.referral_ds << "\n"
         << "trust_fetches:" << rc.trust_fetches << "\n"
         << "synthesized:" << rc.synthesized << "\n"
         << "denial_records:" << (m_resolver ? m_resolver->denial_records() : 0) << "\n"

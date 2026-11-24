@@ -224,7 +224,7 @@ public:
     struct counters
     {
         uint64_t jobs{0}, joined{0}, queries{0}, answers{0}, timeouts{0}, tcp{0}, referrals{0}, lame{0},
-            mismatched{0}, budget{0}, servfail{0}, cname{0}, minimised{0};
+            mismatched{0}, budget{0}, servfail{0}, cname{0}, minimised{0}, bogus_retried{0}, referral_ds{0};
         uint64_t secure{0}, insecure{0}, bogus{0}, trust_fetches{0};
         // Client questions answered from a secure zone's validated NSEC, NSEC3 and wildcard records (RFC 8198).
         uint64_t synthesized{0};
@@ -310,6 +310,13 @@ private:
     std::unordered_map<std::string, uint64_t, string_hash, string_equal> m_by_question;
     std::unordered_map<uint64_t, uint64_t> m_by_ticket;
     std::unordered_map<std::string, std::unique_ptr<trust>, string_hash, string_equal> m_trust;
+    // The DS set (with its RRSIG) a referral gave for each child, until its DS question takes it or a minute passes.
+    struct referral_ds
+    {
+        std::vector<rr> rrs;
+        int64_t until{0};
+    };
+    std::unordered_map<std::string, referral_ds, string_hash, string_equal> m_referral_ds;
     std::vector<uint64_t> m_woken;
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;

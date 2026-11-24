@@ -157,18 +157,21 @@ const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id
     if (!t->fetching && !m_o.zone_anchors.contains(zone))
     {
         int64_t until = 0;
+        const bool root_unanchored = std::none_of(m_o.anchors.begin(), m_o.anchors.end(), [](const std::string& d) {
+            return d.size() >= 4 && algorithm_supported(static_cast<uint8_t>(d[2])) &&
+                   digest_supported(static_cast<uint8_t>(d[3]));
+        });
         if (zone.size() == 1)
         {
-            const bool any = std::any_of(m_o.anchors.begin(), m_o.anchors.end(), [](const std::string& d) {
-                return d.size() >= 4 && algorithm_supported(static_cast<uint8_t>(d[2])) &&
-                       digest_supported(static_cast<uint8_t>(d[3]));
-            });
-            if (!any)
+            if (root_unanchored)
                 until = now_ms + 3600000;
         }
         else
             for (std::string_view up = parent(zone);; up = parent(up))
             {
+                // An island of trust above: its keys decide, found as any zone's are.
+                if (m_o.zone_anchors.contains(std::string(up)))
+                    break;
                 const auto a = m_trust.find(std::string(up));
                 if (a != m_trust.end() && a->second && !a->second->fetching &&
                     a->second->state != security::indeterminate && now_ms < a->second->expires_ms &&
@@ -178,8 +181,13 @@ const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id
                         until = a->second->expires_ms;
                     break;
                 }
+                // At the root with nothing known of it: insecure when no anchor of it can be checked.
                 if (up.size() <= 1)
+                {
+                    if (root_unanchored)
+                        until = now_ms + 3600000;
                     break;
+                }
             }
         if (until)
         {
@@ -558,6 +566,29 @@ void resolver::evaluate(job& j, int64_t now_ms)
         }
     }
     j.settling = false;
+    // A bogus answer is asked again of another server of the zone, the one that gave it passed over, while one is left
+    // and at most twice: it may be one server's stale or forged data (a lame or poisoned secondary), not the zone's.
+    if (overall == security::bogus && !j.via && j.bogus_retries < 2 && j.srv < j.servers.size() &&
+        j.addr < j.servers[j.srv].tries.size())
+    {
+        j.servers[j.srv].tries[j.addr] = 2;
+        bool other = false;
+        for (const auto& n : j.servers)
+        {
+            for (const int t : n.tries)
+                other = other || t < 2;
+            other = other || (!n.looked && !n.looking && n.addrs.empty() && !n.name.empty());
+        }
+        if (other)
+        {
+            ++j.bogus_retries;
+            ++m_c.bogus_retried;
+            j.final_answer.clear();
+            j.final_auth.clear();
+            next(j, now_ms);
+            return;
+        }
+    }
     if (overall == security::bogus)
     {
         const std::vector<rr> answer = std::move(j.final_answer), authority = std::move(j.final_auth);
