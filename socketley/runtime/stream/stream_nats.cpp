@@ -1229,12 +1229,15 @@ std::string nats_front::consumer_info(const js_stream& s, const js_consumer& k) 
             if (std::any_of(k.filters.begin(), k.filters.end(), [&](const std::string& f) { return matches(f, sj); }))
                 pending += static_cast<uint64_t>(seqs.end() - std::lower_bound(seqs.begin(), seqs.end(), k.next_seq));
     }
+    // Redelivered: the messages delivered more than once, not every one delivered (`deliveries` counts each's).
+    const auto redelivered =
+        std::count_if(k.deliveries.begin(), k.deliveries.end(), [](const auto& d) { return d.second > 1; });
     return "{\"stream_name\":" + q(s.name) + ",\"name\":" + q(k.name) + ",\"created\":" + q(rfc3339(k.created_ms)) +
            ",\"config\":" + k.config_json + ",\"delivered\":{\"consumer_seq\":" + std::to_string(k.cseq) +
            ",\"stream_seq\":" + std::to_string(k.delivered_sseq) + "},\"ack_floor\":{\"consumer_seq\":" +
            std::to_string(k.ack_floor_cseq) + ",\"stream_seq\":" + std::to_string(k.ack_floor_sseq) +
            "},\"num_ack_pending\":" + std::to_string(k.out.size()) + ",\"num_redelivered\":" +
-           std::to_string(k.deliveries.size()) + ",\"num_waiting\":" + std::to_string(k.waiting.size()) +
+           std::to_string(redelivered) + ",\"num_waiting\":" + std::to_string(k.waiting.size()) +
            ",\"num_pending\":" + std::to_string(pending) + "}";
 }
 
