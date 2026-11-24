@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -112,6 +113,11 @@ public:
 
     void request_stop();
     int get_signal_write_fd() const;
+
+    // `fn` once the completions this turn dispatches are all handled, before the ring is entered again: what many
+    // completions of one turn each made -- the answers of a connection -- goes out in one write rather than one each.
+    // Outside a dispatch it runs at once. Called on the loop's thread only.
+    void after_batch(std::function<void()> fn);
 
     // ── Owner registration ──────────────────────────────────────────────────
     // The loop delivers a completion only while the handler that submitted it
@@ -474,6 +480,10 @@ private:
     // What the previous turn drained, which is the only evidence available
     // here for whether this loop is mid-batch or idle.
     uint32_t m_last_batch{0};
+    // after_batch(): what runs at the end of the dispatch under way, and whether one is.
+    std::vector<std::function<void()>> m_after_batch;
+    bool m_dispatching{false};
+    void run_after_batch();
     // Ring entries to try before sleeping; 32 covers the 92% of eligible
     // turns whose completion arrives within 2.2 of them.
     static constexpr uint32_t SPIN_BUDGET = 32;

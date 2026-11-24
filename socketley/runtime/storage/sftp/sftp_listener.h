@@ -62,6 +62,8 @@ private:
     {
         std::unique_ptr<session> ssh;
         bool serving{false};
+        // A flush asked for at the end of the loop's turn (after_batch), the answers of every completion of it in one.
+        bool flush_due{false};
     };
     // What the session made sent, and its window given back; the messages it holds taken up.
     void pump(const std::shared_ptr<http::server_conn>& c);

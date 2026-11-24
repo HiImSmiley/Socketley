@@ -1432,6 +1432,7 @@ inline unsigned event_loop::dispatch_ready(bool& got_signal)
     unsigned count = 0;
     got_signal = false;
 
+    m_dispatching = true;
     io_uring_for_each_cqe(&m_ring, head, cqe)
     {
         count++;
@@ -1443,8 +1444,33 @@ inline unsigned event_loop::dispatch_ready(bool& got_signal)
     }
 
     io_uring_cq_advance(&m_ring, count);
+    m_dispatching = false;
+    if (__builtin_expect(!m_after_batch.empty(), 0))
+        run_after_batch();
 
     return count;
+}
+
+void event_loop::after_batch(std::function<void()> fn)
+{
+    if (!m_dispatching)
+    {
+        fn();
+        return;
+    }
+    m_after_batch.push_back(std::move(fn));
+}
+
+void event_loop::run_after_batch()
+{
+    // What these ask for in turn runs now too: none of it waits for a completion that may never come.
+    while (!m_after_batch.empty())
+    {
+        auto batch = std::move(m_after_batch);
+        m_after_batch.clear();
+        for (auto& fn : batch)
+            fn();
+    }
 }
 
 // ─── one ring entry ─────────────────────────────────────────────────────────

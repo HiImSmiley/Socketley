@@ -682,6 +682,48 @@ TEST_CASE("a rename slot gives the header its new key, and every later slot keep
     CHECK(encode_rename_slot(decode_object_header(encode_object_header("key", fat)), "other", "key", at).empty());
 }
 
+TEST_CASE("event_loop::after_batch runs once the turn's completions are handled, and at once outside a turn")
+{
+    tmpdir d;
+    rig r(d.path);
+    bool now = false;
+    r.loop.after_batch([&now]() { now = true; });
+    CHECK(now);
+
+    // Three opens whose completions each ask for a callback: none runs while a completion is handled, each runs
+    // before the turn ends, and one asked for from a callback runs in that turn too.
+    std::vector<std::string> order;
+    int done = 0;
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(r.io->openat(AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0, [&, i](int64_t fd)
+        {
+            if (fd >= 0)
+                ::close(static_cast<int>(fd));
+            order.push_back("done " + std::to_string(i));
+            ++done;
+            r.loop.after_batch([&, i]()
+            {
+                order.push_back("after " + std::to_string(i));
+                if (i == 0)
+                    r.loop.after_batch([&]() { order.push_back("nested"); });
+            });
+            CHECK(order.back() == "done " + std::to_string(i));
+        }));
+    REQUIRE(r.until([&]() { return done == 3; }));
+    // Every callback asked for ran, once, after the completion that asked for it.
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto at_done  = std::find(order.begin(), order.end(), "done " + std::to_string(i));
+        const auto at_after = std::find(order.begin(), order.end(), "after " + std::to_string(i));
+        REQUIRE(at_done != order.end());
+        REQUIRE(at_after != order.end());
+        CHECK(at_done < at_after);
+        CHECK(std::count(order.begin(), order.end(), "after " + std::to_string(i)) == 1);
+    }
+    CHECK(std::count(order.begin(), order.end(), "nested") == 1);
+    CHECK(std::find(order.begin(), order.end(), "nested") > std::find(order.begin(), order.end(), "after 0"));
+}
+
 TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps it, a header written again drops it")
 {
     object_meta m;

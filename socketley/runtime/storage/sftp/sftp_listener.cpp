@@ -187,9 +187,22 @@ void listener::pump(const std::shared_ptr<http::server_conn>& sc)
     s->t.out().clear();
     if (s->t.closed())
         c->keep_alive = false;
-    // Inside serve() the read's flush sends it; an answer made on a later turn goes now.
-    if (!c->serving)
-        m_server.flush(sc);
+    // Inside serve() the read's flush sends it; an answer made on a later turn goes at the end of that turn, with every
+    // other answer its completions made (16 transfers of small files: one send each before).
+    if (!c->serving && !c->flush_due)
+    {
+        c->flush_due = true;
+        std::weak_ptr<http::server_conn> weak = sc;
+        m_loop.after_batch([this, weak]()
+        {
+            auto cc = weak.lock();
+            if (!cc)
+                return;
+            static_cast<conn*>(cc.get())->flush_due = false;
+            if (!cc->dead)
+                m_server.flush(cc);
+        });
+    }
 }
 
 void listener::serve(const std::shared_ptr<http::server_conn>& sc)
