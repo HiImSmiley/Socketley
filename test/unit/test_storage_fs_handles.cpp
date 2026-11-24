@@ -535,10 +535,11 @@ TEST_CASE("READ_CONTROL alone is a stat open to a lease, not to an oplock")
     CHECK(br.empty());
 }
 
-TEST_CASE("a file's rename is refused while another open of its folder may delete it or does not share deleting")
+TEST_CASE("a file's rename is refused while another open of its folder may delete it or does not share writing")
 {
     // smbtorture smb2.rename.share_delete_and_delete_access, no_share_delete_but_delete_access,
-    // no_share_delete_no_delete_access; share_delete_no_delete_access renames.
+    // no_share_delete_no_delete_access (sharing nothing); share_delete_no_delete_access renames, and so does
+    // notify.mask-change beside its watch, which shares reading and writing but not deleting.
     open_got got;
     std::vector<lease_break> br;
     const std::string folder = std::string("b") + '\0' + "d/", file = std::string("b") + '\0' + "d/f.txt";
@@ -551,8 +552,10 @@ TEST_CASE("a file's rename is refused while another open of its folder may delet
     };
     CHECK(rename_with(use_read | use_delete, use_all) == fs_err::sharing);
     CHECK(rename_with(use_read | use_delete, use_read | use_write) == fs_err::sharing);
-    CHECK(rename_with(use_read, use_read | use_write) == fs_err::sharing);
+    CHECK(rename_with(use_read, 0) == fs_err::sharing);
+    CHECK(rename_with(use_read, use_read | use_delete) == fs_err::sharing);
     CHECK(rename_with(use_read, use_all) == fs_err::ok);
+    CHECK(rename_with(use_read | use_write, use_read | use_write) == fs_err::ok);
     // An open of attributes alone is in no one's way.
     CHECK(rename_with(0, 0) == fs_err::ok);
     // A file at the top of its bucket: the root's opens.

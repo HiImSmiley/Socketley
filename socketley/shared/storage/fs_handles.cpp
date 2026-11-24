@@ -730,9 +730,11 @@ bool handle_table::moving(std::string_view key) const
 fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,
                               std::vector<lease_break>& breaks)
 {
-    // Refused while another open of the file's folder may delete it or does not share deleting, as Windows refuses it
-    // (smbtorture smb2.rename.share_delete_and_delete_access, .no_share_delete_*); an open of attributes alone has no
-    // share modes to keep.
+    // A rename opens the folder for writing, sharing reading and writing (Windows' open of the target directory):
+    // refused while another open of the folder may delete it or does not share writing (smbtorture
+    // smb2.rename.share_delete_and_delete_access, no_share_delete_but_delete_access, no_share_delete_no_delete_access
+    // refused; share_delete_no_delete_access, and notify.mask-change's watch sharing reading and writing, renamed).
+    // An open of attributes alone has no share modes to keep.
     if (const size_t nul = key.find('\0'); nul != std::string_view::npos)
     {
         std::string_view path = key.substr(nul + 1);
@@ -743,7 +745,7 @@ fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64
                                    std::string(slash == std::string_view::npos ? std::string_view{} : path.substr(0, slash + 1));
         if (const auto op = m_opens.find(parent); op != m_opens.end())
             for (const open_entry& e : op->second)
-                if (e.uses != 0 && ((e.uses & use_delete) || !(e.shares & use_delete)))
+                if (e.uses != 0 && ((e.uses & use_delete) || !(e.shares & use_write)))
                     return fs_err::sharing;
     }
     const auto ls = m_leases.find(std::string(key));
