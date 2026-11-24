@@ -1532,7 +1532,7 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         // second word, some do, a prefix), as a whole word and as one some documents have once replaced.  Then two
         // short words (no typo) alone in a bucket, the second a start (a range), a word as typed, or before a third.
         for (const std::string query : {"co", "c", "w3 zzz", "w3 co1", "w3 co", "co w5", "co1 w", "w3 c", "w3 w5 ",
-                                        "w3 w5 co", "w12 co", "co w "})
+                                        "w3 w5 co", "w12 co", "co w ", "w3 w5 c", "w3 w5 w7 ", "w1 w2 w3 c"})
         {
             search_request fast = q(query);
             fast.limit = 1000;
