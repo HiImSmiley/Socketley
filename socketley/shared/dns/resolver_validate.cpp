@@ -79,8 +79,59 @@ uint32_t resolver::wall_now() const
     return m_o.fixed_time ? m_o.fixed_time : static_cast<uint32_t>(::time(nullptr));
 }
 
+bool resolver::retry_elsewhere(job& j, int64_t now_ms)
+{
+    if (j.via || j.bogus_retries >= 2 || j.srv >= j.servers.size() || j.addr >= j.servers[j.srv].tries.size())
+        return false;
+    j.servers[j.srv].tries[j.addr] = 2;
+    bool other = false;
+    for (const auto& n : j.servers)
+    {
+        for (const int t : n.tries)
+            other = other || t < 2;
+        other = other || (!n.looked && !n.looking && n.addrs.empty() && !n.name.empty());
+    }
+    if (!other)
+        return false;
+    ++j.bogus_retries;
+    ++m_c.bogus_retried;
+    j.settling = false;
+    j.final_answer.clear();
+    j.final_auth.clear();
+    next(j, now_ms);
+    return true;
+}
+
 void resolver::settle(job& j, uint8_t rc, std::vector<rr> answer, std::vector<rr> authority, int64_t now_ms)
 {
+    // A zone's DNSKEY set is judged by its trust step, not here; but one that does not match the DS it is fetched for
+    // is asked of another of the zone's servers first, as a bogus answer is (a server with stale keys).
+    if (j.unvalidated && j.qtype == type::DNSKEY && m_o.validate && rc == rcode::NOERROR)
+    {
+        std::vector<std::string> ds;
+        if (j.qname.size() == 1)
+            ds = m_o.anchors;
+        else if (const auto za = m_o.zone_anchors.find(j.qname); za != m_o.zone_anchors.end())
+            ds = za->second;
+        else if (const auto t = m_trust.find(j.qname); t != m_trust.end() && t->second)
+            ds = t->second->ds;
+        if (!ds.empty())
+        {
+            std::vector<std::string> keys, sigs;
+            for (const rr& r : answer)
+            {
+                if (r.type == type::DNSKEY && r.owner == j.qname)
+                    keys.push_back(r.rdata);
+                else if (r.type == type::RRSIG && r.owner == j.qname && covered_of(r.rdata) == type::DNSKEY)
+                    sigs.push_back(r.rdata);
+            }
+            validation_budget b;
+            const verdict v = keys.empty() ? verdict{security::bogus, ede::dnskey_missing}
+                                           : validate_dnskeys(j.qname, keys, sigs, ds, wall_now(), b);
+            if (v.state == security::bogus && retry_elsewhere(j, now_ms))
+                return;
+        }
+    }
     if (j.unvalidated)
     {
         finish(j, rc, answer, authority, ede::none, {}, true, now_ms, security::indeterminate);
@@ -568,27 +619,8 @@ void resolver::evaluate(job& j, int64_t now_ms)
     j.settling = false;
     // A bogus answer is asked again of another server of the zone, the one that gave it passed over, while one is left
     // and at most twice: it may be one server's stale or forged data (a lame or poisoned secondary), not the zone's.
-    if (overall == security::bogus && !j.via && j.bogus_retries < 2 && j.srv < j.servers.size() &&
-        j.addr < j.servers[j.srv].tries.size())
-    {
-        j.servers[j.srv].tries[j.addr] = 2;
-        bool other = false;
-        for (const auto& n : j.servers)
-        {
-            for (const int t : n.tries)
-                other = other || t < 2;
-            other = other || (!n.looked && !n.looking && n.addrs.empty() && !n.name.empty());
-        }
-        if (other)
-        {
-            ++j.bogus_retries;
-            ++m_c.bogus_retried;
-            j.final_answer.clear();
-            j.final_auth.clear();
-            next(j, now_ms);
-            return;
-        }
-    }
+    if (overall == security::bogus && retry_elsewhere(j, now_ms))
+        return;
     if (overall == security::bogus)
     {
         const std::vector<rr> answer = std::move(j.final_answer), authority = std::move(j.final_auth);

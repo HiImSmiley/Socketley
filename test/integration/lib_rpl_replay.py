@@ -302,7 +302,14 @@ def build(e, q):
         setattr(r, attr, rrs(e.sections.get(sec, []), sec))
     if q.edns >= 0:
         r.use_edns(0, dns.flags.DO if e.do() else 0, 4096)
-    return r.to_wire(max_size=65535)
+    try:
+        return r.to_wire(max_size=65535)
+    except Exception as x:
+        # A script's record dnspython cannot write as it stands (a name relative to nothing, say): the reply without
+        # its additional section, which is how such a record is written in Deckard's scripts, rather than none.
+        sys.stderr.write("  reply without its additional section: %s\n" % x)
+        r.additional = []
+        return r.to_wire(max_size=65535)
 
 
 def serve(play, addrs):
@@ -345,14 +352,21 @@ def serve(play, addrs):
             ready, _, _ = select.select(list(by_fd), [], [], 1)
             for fd in ready:
                 s, a, k = by_fd[fd]
-                if k == "udp":
-                    m, frm = s.recvfrom(65535)
-                    out = play.reply(m, a)
-                    if out:
-                        s.sendto(out, frm)
-                else:
-                    c, _ = s.accept()
-                    threading.Thread(target=tcp_conn, args=(c, a), daemon=True).start()
+                try:
+                    serve_one(s, a, k)
+                except Exception as x:
+                    # One reply that cannot be made does not stop every server of the scenario.
+                    sys.stderr.write("  %s: %s\n" % (a, x))
+
+    def serve_one(s, a, k):
+        if k == "udp":
+            m, frm = s.recvfrom(65535)
+            out = play.reply(m, a)
+            if out:
+                s.sendto(out, frm)
+        else:
+            c, _ = s.accept()
+            threading.Thread(target=tcp_conn, args=(c, a), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
 

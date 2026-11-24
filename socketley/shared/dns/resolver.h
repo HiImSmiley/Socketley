@@ -269,6 +269,9 @@ private:
     // A job's answer judged before it is given: validated where the chain of trust reaches, else given as it is.
     void settle(job& j, uint8_t rcode, std::vector<rr> answer, std::vector<rr> authority, int64_t now_ms);
     void evaluate(job& j, int64_t now_ms);
+    // A bogus answer asked again of another of the job's servers, the one that gave it passed over; false when none is
+    // left or it was asked again twice already.
+    bool retry_elsewhere(job& j, int64_t now_ms);
     // The trust of `zone`, null while it is being found, the job then woken when it is.
     const trust* want_trust(const std::string& zone, uint64_t job, int64_t now_ms);
     void trust_step(const std::string& zone, uint8_t stage, uint8_t rcode, const std::vector<rr>& answer,
