@@ -17,6 +17,7 @@
 // and 0xEE, 0xEF what a network drive keeps beside an object: the file of its parts' digests, and an apply journal
 // and 0xEC, 0xED what ?x-socketley-delta carries: an object's signature, and a PUT's tokens against a copy of as
 //      many blocks as the next eight bytes say
+// and 0xEA a file's x-amz-meta-mtime as a client or rclone wrote it, and the first eight bytes as a time to write
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -34,7 +35,9 @@
 //   * a file of parts' digests read for the version it names encodes to its bytes again and makes that version's
 //     ETag, and an apply journal that reads encodes to the head it was read from, its ranges inside the file;
 //   * a delta signature that decodes encodes to its bytes again, and tokens that decode name only blocks the copy
-//     has, each literal inside the body.
+//     has, each literal inside the body;
+//   * an x-amz-meta-mtime that parses is written as one that parses to the same time, and any time written parses
+//     back to itself.
 
 #include <chrono>
 
@@ -432,6 +435,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             header_case(in);
         else
             journal_case(in);
+        return 0;
+    }
+    if (data[0] == 0xEA)
+    {
+        using namespace socketley::storage;
+        if (int64_t ns = 0; parse_mtime_meta(in, ns))
+        {
+            int64_t again = 1;
+            FUZZ_CHECK(parse_mtime_meta(mtime_meta_value(ns), again) && again == ns, "an x-amz-meta-mtime read back as another time");
+        }
+        if (in.size() >= 8)
+        {
+            uint64_t raw = 0;
+            for (int i = 0; i < 8; ++i)
+                raw |= uint64_t{static_cast<uint8_t>(in[i])} << (8 * i);
+            const auto t = static_cast<int64_t>(raw);
+            int64_t back = 0;
+            FUZZ_CHECK(t == INT64_MIN || (parse_mtime_meta(mtime_meta_value(t), back) && back == t),
+                       "a time written as x-amz-meta-mtime does not read back");
+        }
         return 0;
     }
     if (data[0] == 0xEC)

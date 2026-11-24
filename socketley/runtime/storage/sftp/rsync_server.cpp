@@ -2048,7 +2048,7 @@ void rsync_server::settled(size_t i, const target& t, fs::fs_err e)
         return;
     }
     // The file's modify time to the ns, as every drive shows it (x-amz-meta-mtime).
-    m_store.set_written(m_who, t.share, t.key, at(i).mtime * 1000000000 + at(i).mtime_ns,
+    m_store.set_written(m_who, t.share, t.key, fs::ns_of_seconds(at(i).mtime, at(i).mtime_ns),
                       [perms](fs::fs_err) { perms(); });
 }
 

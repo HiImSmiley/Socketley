@@ -2998,7 +2998,7 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
             {
                 const int64_t secs = static_cast<int64_t>(v.u64());
                 const uint32_t ns = v.u32();
-                ctime_create = secs * 1000 + ns / 1000000;
+                ctime_create = fs::ns_of_seconds(secs, ns) / 1000000;
                 break;
             }
             case fa_time_access_set:
@@ -3010,8 +3010,8 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
                 {
                     const int64_t secs = static_cast<int64_t>(v.u64());
                     const uint32_t ns = v.u32();
-                    ms = secs * 1000 + ns / 1000000;
-                    whole_ns = secs * 1000000000 + ns;
+                    whole_ns = fs::ns_of_seconds(secs, ns);
+                    ms = whole_ns / 1000000;
                 }
                 if (a == fa_time_access_set)
                     atime = ms;

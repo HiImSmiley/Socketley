@@ -733,8 +733,12 @@ bool parse_mtime_meta(std::string_view text, int64_t& ns)
     int64_t f = 0;
     for (size_t i = 0; i < 9; ++i)
         f = f * 10 + (i < frac.size() ? frac[i] - '0' : 0);
-    ns = static_cast<int64_t>(w) * 1000000000 + f;
-    return ns >= 0;
+    // Unsigned, so a time just past 2262 is refused rather than wrapped.
+    const uint64_t total = w * 1000000000 + static_cast<uint64_t>(f);
+    if (total > static_cast<uint64_t>(INT64_MAX))
+        return false;
+    ns = static_cast<int64_t>(total);
+    return true;
 }
 
 int64_t shown_mtime_ns(const object_meta& m)

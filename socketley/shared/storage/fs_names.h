@@ -63,6 +63,15 @@ std::string_view leaf(std::string_view key);
 // compared by simple case folding unless `exact`.
 bool dos_match(std::string_view pattern, std::string_view name, bool exact = false);
 
+// Seconds since 1970 and the nanoseconds past them as ns since 1970, held to what 64 bits of ns hold (1677 to 2262)
+// rather than wrapped: a client's seconds (scp's T record, rsync's, NFS's nfstime4) are any 64-bit number.
+inline int64_t ns_of_seconds(int64_t secs, int64_t ns = 0)
+{
+    constexpr int64_t lim = INT64_MAX / 1000000000 - 1;
+    secs = secs > lim ? lim : secs < -lim ? -lim : secs;
+    return secs * 1000000000 + ns;
+}
+
 // Windows FILETIME (100 ns since 1601) from milliseconds since 1970, and back.
 inline constexpr uint64_t filetime_epoch = 116444736000000000ull;
 // A time before 1970 is a negative count of ms (a file dated 1968 keeps its date); 0 is 1970 itself.

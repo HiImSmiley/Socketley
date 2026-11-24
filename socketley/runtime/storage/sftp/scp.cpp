@@ -313,7 +313,7 @@ void scp::sink_run()
             // -p: the file's modify time as the T record before it gave it.
             if (e == fs::fs_err::ok && m_file_mtime >= 0)
             {
-                m_store.set_written(m_who, m_file_share, m_file_key, m_file_mtime * 1000000000,
+                m_store.set_written(m_who, m_file_share, m_file_key, fs::ns_of_seconds(m_file_mtime),
                                   [this, alive, answered](fs::fs_err e2)
                 {
                     if (*alive)

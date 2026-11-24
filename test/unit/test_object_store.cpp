@@ -4008,6 +4008,11 @@ TEST_CASE("x-amz-meta-mtime: rclone's seconds.nanoseconds both ways, the older f
     CHECK(ns == 1614830767000000000);
     CHECK(parse_mtime_meta("1614830767123456789", ns));
     CHECK(ns == 1614830767123456789);
+    // The edges of 64 bits of ns: the last time they hold reads, one ns past it is refused, not wrapped.
+    CHECK(parse_mtime_meta("9223372036.854775807", ns));
+    CHECK(ns == INT64_MAX);
+    CHECK_FALSE(parse_mtime_meta("9223372036.854775808", ns));
+    CHECK_FALSE(parse_mtime_meta("9223372036.999999999", ns));
     CHECK(parse_mtime_meta("-1.500000000", ns));
     CHECK(ns == -1500000000);
     CHECK(parse_mtime_meta("-5", ns));

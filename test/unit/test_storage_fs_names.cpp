@@ -86,6 +86,16 @@ TEST_CASE("FILETIME and milliseconds since 1970")
     CHECK(ms_of_filetime(5) == 0);
 }
 
+TEST_CASE("a client's seconds as ns since 1970, held to what 64 bits hold rather than wrapped")
+{
+    CHECK(ns_of_seconds(1614830767, 5) == 1614830767000000005);
+    CHECK(ns_of_seconds(-2, 500000000) == -1500000000);
+    // scp's T record, rsync's and NFS's nfstime4 seconds are any 64-bit number.
+    CHECK(ns_of_seconds(INT64_MAX) == (INT64_MAX / 1000000000 - 1) * 1000000000);
+    CHECK(ns_of_seconds(INT64_MIN) == -(INT64_MAX / 1000000000 - 1) * 1000000000);
+    CHECK(ns_of_seconds(INT64_MAX, 999999999) > 0);
+}
+
 TEST_CASE("a Windows path's streams and SFM characters, and a key's name as a Windows client is given it")
 {
     std::string out;
