@@ -321,18 +321,28 @@ grep -q 'source state: no runtime called nosuchdb is running' <<<"$st" && ok || 
 # ─── Kafka Connect with Debezium's SMT ──────────────────────────────────────
 # Kafka 4.4's connect-standalone reads a topic of the same collection with Connect's schemas (source.schemas=true:
 # JsonConverter's {"schema", "payload"}, the value schema <db>.<collection>.Envelope, as Debezium writes them by
-# default) with a FileStreamSink and Debezium 3.7's ExtractNewRecordState (debezium-connect-plugins, DEBEZIUM_DIR;
+# default) with a FileStreamSink and Debezium 3.7's SMT (DEBEZIUM_DIR;
 # ~/socketley-perf/stream/compet/debezium-3.7.1/fetch.sh puts the jars there, checked against Maven Central): what it
-# writes must be the documents themselves, unwrapped from the envelope. ExtractNewRecordState unwraps only a record
-# whose schema is an Envelope; a schemaless one passes through as it is.
+# writes must be the documents themselves, unwrapped from the envelope. The documents are io.debezium.data.Json strings,
+# as Debezium's MongoDB connector writes them, so its ExtractNewDocumentState unwraps them (debezium-connector-mongodb
+# and the bson library it parses with, fetched by fetch.sh too); ExtractNewRecordState needs a Struct after.
 KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
 if [ -x "$KAFKA_HOME/bin/connect-standalone.sh" ] && command -v java >/dev/null 2>&1 \
    && ls "$DEBEZIUM_DIR"/debezium-connect-plugins-*.jar >/dev/null 2>&1; then
-    "$BIN" ev topic create orders_s.cdc --partitions 3 --config "source=http://127.0.0.1:$PD" --config source.collection=orders \
-        --config "source.key=$T/dbkey" --config source.schemas=true >/dev/null 2>&1 && ok \
+    # The db answers on $PD2 since it was moved above.
+    "$BIN" ev topic create orders_s.cdc --partitions 3 --config "source=http://127.0.0.1:$PD2" --config source.collection=orders \
+        --config "source.key=$T/dbkey" --config source.schemas=true --config source.name=shop-prod >/dev/null 2>&1 && ok \
         || bad "a topic of the orders with Connect's schemas is made" ""
-    # Its snapshot holds the orders as they are now (o1 11, o3 30, o4 40, o5 50); a change after it, o8.
-    sleep 2; db PUT /c/orders/o8 '{"total":80}' >/dev/null
+    # Its snapshot holds the orders as they are now (o1 11, o3 30, o4 40, o5 50, o6 60, o7 70); a change after it, o8.
+    sleep 2; DBPORT=$PD2 db PUT /c/orders/o8 '{"total":80}' >/dev/null
+    # Its schemas named by source.name, as Debezium's topic.prefix names them; the key's id the document id as JSON text.
+    first=$(timeout 20 kcat -b "$B" -t orders_s.cdc -C -o beginning -e -q -c 1 -f '%k\n%s\n' 2>/dev/null)
+    python3 -c '
+import json, sys
+k, v = (json.loads(x) for x in sys.argv[1].split("\n")[:2])
+ok = k["schema"]["name"] == "shop-prod.orders.Key" and v["schema"]["name"] == "shop-prod.orders.Envelope" \
+    and isinstance(json.loads(k["payload"]["id"]), str) and v["payload"]["source"]["name"] == "shop-prod"
+sys.exit(0 if ok else 1)' "$first" && ok || bad "source.name names the schemas and the source, the key id JSON text" "$(head -c 400 <<<"$first")"
     mkdir -p "$T/plugins/file" && cp "$KAFKA_HOME"/libs/connect-file-*.jar "$T/plugins/file/"
     # One plugin of Debezium's jars together: a jar directly in plugin.path is a plugin of its own, its own class
     # loader, and the SMT's classes in the other jars (debezium-connector-common's) would not be found.
@@ -355,12 +365,12 @@ topics=orders_s.cdc
 file=$T/sink.out
 consumer.override.auto.offset.reset=earliest
 transforms=unwrap
-transforms.unwrap.type=io.debezium.transforms.ExtractNewRecordState
+transforms.unwrap.type=io.debezium.connector.mongodb.transforms.ExtractNewDocumentState
 CONF
     KAFKA_LOG4J_OPTS="-Dlog4j2.configurationFile=$KAFKA_HOME/config/connect-log4j2.yaml" LOG_DIR="$T/connect-logs" \
         timeout 150 "$KAFKA_HOME/bin/connect-standalone.sh" "$T/worker.properties" "$T/sink.properties" > "$T/connect.log" 2>&1 &
     cpid=$!
-    for _ in $(seq 1 240); do [ "$(grep -c . "$T/sink.out" 2>/dev/null)" -ge 5 ] && break; sleep 0.5; done
+    for _ in $(seq 1 240); do [ "$(grep -c . "$T/sink.out" 2>/dev/null)" -ge 7 ] && break; sleep 0.5; done
     sleep 2; kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
     sink=$(cat "$T/sink.out" 2>/dev/null)
     tally < <(python3 - "$sink" "$(grep -E 'ERROR|Exception' "$T/connect.log" | head -5)" <<'PY'
@@ -371,8 +381,8 @@ def check(name, cond, detail=""):
 # The document as the envelope's after held it: a Struct's toString (total=10) or, after being an io.debezium.data.Json
 # string, the JSON itself ("total":10).
 totals = sorted(int(m) for l in lines for m in re.findall(r'"?total"?[=:](\d+)', l))
-check("Kafka Connect's sink, through Debezium's ExtractNewRecordState, writes the orders' documents",
-      totals == [11, 30, 40, 50, 80], (lines[:8], sys.argv[2]))
+check("Kafka Connect's sink, through Debezium's ExtractNewDocumentState, writes the orders' documents",
+      totals == [11, 30, 40, 50, 60, 70, 80], (lines[:8], sys.argv[2]))
 check("unwrapped: no envelope field left", lines and not any(re.search(r'\b(before|after|op|source)("?[=:])', l) for l in lines),
       lines[:4])
 PY
