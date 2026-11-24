@@ -1199,9 +1199,12 @@ void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, cons
 std::string nats_front::stream_info(const js_stream& s) const
 {
     partition* p = const_cast<stream_run&>(m_run).local(s.topic, 0);
-    const int64_t first = p && p->log ? p->log->start() + 1 : 0, last = p && p->log ? p->log->end() : 0;
+    const int64_t start = p && p->log ? p->log->start() + 1 : 0, last = p && p->log ? p->log->end() : 0;
     const uint64_t bytes = p && p->log ? p->log->bytes() : 0;
-    const int64_t msgs = std::max<int64_t>(0, last - first + 1 - static_cast<int64_t>(s.deleted.size()));
+    const int64_t msgs = std::max<int64_t>(0, last - start + 1 - static_cast<int64_t>(s.deleted.size()));
+    // A stream nothing was ever stored in starts at sequence 0, as nats-server says; one purged at the one after its
+    // last.
+    const int64_t first = last == 0 ? 0 : start;
     return "{\"config\":" + s.config_json + ",\"created\":" + q(rfc3339(s.created_ms)) + ",\"state\":{\"messages\":" +
            std::to_string(msgs) + ",\"bytes\":" + std::to_string(bytes) + ",\"first_seq\":" + std::to_string(first) +
            ",\"last_seq\":" + std::to_string(last) + ",\"num_deleted\":" + std::to_string(s.deleted.size()) +
