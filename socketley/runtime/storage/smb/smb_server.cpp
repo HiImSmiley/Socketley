@@ -1352,15 +1352,19 @@ std::string connection::framed_joined(work& wk)
                 if (const auto rs = m_reauth_saved.find(h.session_id);
                     rs != m_reauth_saved.end() && !rs->second.keys.signing.empty())
                     sign(m_dialect, m_signing, rs->second.keys.signing, m);
-                // A channel binding's legs, before its own key: the session's key, which the client checks them with
-                // (MS-SMB2 3.3.5.5.2).
-                else if (connection* primary = s != m_sessions.end() && s->second.binding && !s->second.valid
+                // A channel binding's legs, before its own key, and the refusal of one or of a sign-in naming a
+                // session of another connection: the session's key, which the client checks them with (MS-SMB2
+                // 3.3.5.5.2).
+                else if (connection* primary = (s != m_sessions.end() && s->second.binding && !s->second.valid) ||
+                                                       (s == m_sessions.end() && w->elsewhere == h.session_id)
                                                    ? holder_of(h.session_id) : nullptr;
                          primary && primary != this)
                 {
+                    // With the session's algorithm too (its connection's dialect and signing), as the client's
+                    // key for it is (smbtorture smb2.session.bind_negative_smb3signCtoH*).
                     if (const auto ps = primary->m_sessions.find(h.session_id);
                         ps != primary->m_sessions.end() && !ps->second.keys.signing.empty())
-                        sign(m_dialect, m_signing, ps->second.keys.signing, m);
+                        sign(primary->m_dialect, primary->m_signing, ps->second.keys.signing, m);
                 }
                 else if (const auto fk = m_farewell_keys.find(h.session_id); fk != m_farewell_keys.end())
                 {
@@ -2170,6 +2174,9 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     // by this connection once it signs in again; the request signed with the session's key.
     if ((q.flags & setup_binding) && !m_sessions.contains(h.session_id))
     {
+        // Answered signed with the session's key, as the client checks it, also when it is refused (MS-SMB2
+        // 3.3.4.1.1: no channel yet, Session.SigningKey).
+        w->elsewhere = h.session_id;
         connection* primary = holder_of(h.session_id);
         if (m_dialect < dialect_300 || !(m_capabilities & cap_multi_channel))
         {
@@ -2200,6 +2207,15 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             r(status::request_not_accepted, {});
             return;
         }
+    }
+    else if (h.session_id && !m_sessions.contains(h.session_id) && !m_reauth_saved.contains(h.session_id))
+    {
+        // A sign-in again (no binding) of a session this connection does not have: none (MS-SMB2 3.3.5.5), not a
+        // new one under another id; of another connection's, said with its key (smbtorture
+        // smb2.session.bind_negative_*).
+        w->elsewhere = h.session_id;
+        r(status::user_session_deleted, {});
+        return;
     }
     spnego::client_token tok;
     std::string ntlm_msg;

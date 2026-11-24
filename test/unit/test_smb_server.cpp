@@ -207,6 +207,8 @@ struct client
             return b + blob;
         };
         preauth = conn_preauth;
+        if (failed && !reauth)
+            session = 0;
         header h;
         std::string body = send(cmd::session_setup, setup(token), h, false);
         REQUIRE(h.status == status::more_processing_required);
@@ -283,8 +285,11 @@ struct client
                 CHECK(server_mic == ntlm::sign(session_key, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128,
                                                true, 0, mechs));
         }
+        // A session that failed is gone: the next sign-in begins without it, as a client does.
+        failed = h.status != status::success;
         return h.status;
     }
+    bool failed{false};
 
     uint32_t connect(const std::string& share)
     {
@@ -2502,4 +2507,68 @@ TEST_CASE("a file made by an open that reads only is shared as one that reads (s
     CHECK(b.create("shared.txt", disp_open, 0, fb, 0x001f01ff, 1) == status::success);
     REQUIRE(b.close(fb) == status::success);
     REQUIRE(a.close(fa) == status::success);
+}
+
+TEST_CASE("a binding refused, and a sign-in again of a session the connection does not have, are answered signed with the "
+          "session's key, which the client checks them with")
+{
+    // smbtorture smb2.session.bind_negative_*: a 2.02 connection binding a session of another one is
+    // REQUEST_NOT_ACCEPTED -- signed with the session's key and algorithm, or the client takes it for a forged answer
+    // (ACCESS_DENIED).
+    client a;
+    client b(&a.store);
+    const auto registry = std::make_shared<session_registry>();
+    for (client* c : {&a, &b})
+    {
+        c->cfg.sessions = registry;
+        c->conn = std::make_unique<connection>(c->cfg, c->store, "127.0.0.1:1234",
+                                               [c](std::string f) { c->sent.push_back(std::move(f)); },
+                                               [c] { return c->now_ft; });
+    }
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    b.negotiate({dialect_202});
+    std::string neg("NTLMSSP\0\x01\0\0\0", 12);
+    p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
+    std::string body;
+    p16(body, 25);
+    body += static_cast<char>(setup_binding);
+    body += '\x01';
+    p32(body, 0);
+    p32(body, 0);
+    p16(body, 64 + 24);
+    p16(body, static_cast<uint16_t>(neg.size()));
+    p64(body, 0);
+    body += neg;
+    // Signed as Samba's client signs a binding's legs, and checked as it checks their answers: with the session's own
+    // key, its algorithm the first connection's (3.1.1, AES-CMAC), not the 2.02 connection's HMAC-SHA256.
+    std::string m = b.request(cmd::session_setup, body, a.session, 0);
+    sign(a.dialect, a.signing, a.keys.signing, m);
+    b.sent.clear();
+    b.conn->take(m);
+    REQUIRE(b.sent.size() == 1);
+    const std::string answer = b.sent[0].substr(4);
+    header h;
+    REQUIRE(parse_header(answer, h));
+    CHECK(h.status == status::request_not_accepted);
+    CHECK(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
+    // Without the flag it is no new session under another id: the session is not this connection's, said with its
+    // key -- and of one no connection has, said all the same.
+    for (const uint64_t sid : {a.session, static_cast<uint64_t>(a.session ^ 0x0000123400000000ull)})
+    {
+        body[2] = '\0';
+        m = b.request(cmd::session_setup, body, sid, 0);
+        sign(a.dialect, a.signing, a.keys.signing, m);
+        b.sent.clear();
+        b.conn->take(m);
+        REQUIRE(b.sent.size() == 1);
+        const std::string again = b.sent[0].substr(4);
+        REQUIRE(parse_header(again, h));
+        CHECK(h.status == status::user_session_deleted);
+        CHECK(h.session_id == sid);
+        if (sid == a.session)
+            CHECK(signature_holds(a.dialect, a.signing, a.keys.signing, again));
+    }
+    // a's session is a's still.
+    REQUIRE(a.connect("files") == status::success);
 }

@@ -422,6 +422,12 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB multichannel: a refused channel binding (another dialect, another
+  client, SMB 2) is answered signed with the session's key and algorithm, so
+  the client reads its status instead of taking it for a forged answer. A
+  sign-in that names a session the connection does not have is refused with
+  USER_SESSION_DELETED, as on Windows and Samba, instead of starting a new
+  session under another id.
 - SMB change notifications: a change of a file's times or attributes (and a
   modify time set) is reported to a watch of attributes, write time or
   creation; a watched folder that is removed ends its waiting notifications

@@ -446,6 +446,9 @@ private:
         // A session or tree the message being answered made, whose id its answer's header carries.
         uint64_t made_session{0};
         uint32_t made_tree{0};
+        // A SESSION_SETUP naming a session another connection holds (a binding's first leg, or a sign-in refused for
+        // it): its answer is signed with that session's key.
+        uint64_t elsewhere{0};
         // The message being answered went asynchronous under this id, and every one of the frame that did.
         uint64_t async_id{0};
         std::vector<uint64_t> went_async;
