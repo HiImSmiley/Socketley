@@ -301,7 +301,56 @@ sleep 1; s0=$(scanned); sleep 2; s1=$(scanned)
 st=""; for _ in $(seq 1 50); do st=$("$BIN" ev topic show nobody.cdc 2>&1); grep -q 'no runtime called nosuchdb' <<<"$st" && break; sleep 0.2; done
 grep -q 'source state: no runtime called nosuchdb is running' <<<"$st" && ok || bad "topic show says no runtime has the name" "$st"
 
-echo "  SKIP: no Kafka Connect arm (Debezium's ExtractNewRecordState reading the topic); the envelope is checked against Debezium's fields above"
+# ─── Kafka Connect with Debezium's SMT ──────────────────────────────────────
+# Kafka 4.4's connect-standalone reads orders.cdc with a FileStreamSink and Debezium 3.7's ExtractNewRecordState
+# (debezium-connect-plugins, DEBEZIUM_DIR; ~/socketley-perf/stream/compet/debezium-3.7.1/fetch.sh puts the jars there,
+# checked against Maven Central): what it writes must be the documents themselves, unwrapped from the envelope.
+KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
+DEBEZIUM_DIR="${DEBEZIUM_DIR:-$HOME/socketley-perf/stream/compet/debezium-3.7.1}"
+if [ -x "$KAFKA_HOME/bin/connect-standalone.sh" ] && command -v java >/dev/null 2>&1 \
+   && ls "$DEBEZIUM_DIR"/debezium-connect-plugins-*.jar >/dev/null 2>&1; then
+    mkdir -p "$T/plugins/file" && cp "$KAFKA_HOME"/libs/connect-file-*.jar "$T/plugins/file/"
+    cat > "$T/worker.properties" <<CONF
+bootstrap.servers=127.0.0.1:$P
+key.converter=org.apache.kafka.connect.json.JsonConverter
+value.converter=org.apache.kafka.connect.json.JsonConverter
+key.converter.schemas.enable=false
+value.converter.schemas.enable=false
+offset.storage.file.filename=$T/connect.offsets
+listeners=http://127.0.0.1:$((SL_PORT_BASE + 1834))
+plugin.path=$DEBEZIUM_DIR,$T/plugins/file
+CONF
+    cat > "$T/sink.properties" <<CONF
+name=orders-unwrapped
+connector.class=org.apache.kafka.connect.file.FileStreamSinkConnector
+tasks.max=1
+topics=orders.cdc
+file=$T/sink.out
+consumer.override.auto.offset.reset=earliest
+transforms=unwrap
+transforms.unwrap.type=io.debezium.transforms.ExtractNewRecordState
+CONF
+    KAFKA_LOG4J_OPTS="-Dlog4j2.configurationFile=$KAFKA_HOME/config/connect-log4j2.yaml" LOG_DIR="$T/connect-logs" \
+        timeout 150 "$KAFKA_HOME/bin/connect-standalone.sh" "$T/worker.properties" "$T/sink.properties" > "$T/connect.log" 2>&1 &
+    cpid=$!
+    for _ in $(seq 1 240); do [ "$(grep -c . "$T/sink.out" 2>/dev/null)" -ge 4 ] && break; sleep 0.5; done
+    sleep 2; kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
+    sink=$(cat "$T/sink.out" 2>/dev/null)
+    tally < <(python3 - "$sink" "$(grep -E 'ERROR|Exception' "$T/connect.log" | head -5)" <<'PY'
+import re, sys
+lines = [l for l in sys.argv[1].splitlines() if l.strip()]
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:600]))
+totals = sorted(int(m) for l in lines for m in re.findall(r"total=(\d+)", l))
+check("Kafka Connect's sink, through Debezium's ExtractNewRecordState, writes the orders' documents",
+      totals == [10, 11, 20, 30], (lines[:8], sys.argv[2]))
+check("unwrapped: no envelope field left", lines and not any(re.search(r"\b(before|after|op|source)=", l) for l in lines),
+      lines[:4])
+PY
+)
+else
+    echo "  SKIP: no Kafka Connect arm (connect-standalone.sh of KAFKA_HOME, java, and Debezium's jars in $DEBEZIUM_DIR)"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
