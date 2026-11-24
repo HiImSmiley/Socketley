@@ -204,6 +204,26 @@ struct cluster
         return n == 1 ? l : raft::no_node;
     }
 
+    // Until every member that is up has applied all the leader has committed, and the leader has committed all it
+    // holds (an fsync still in flight leaves a member behind after settle(): under load, often). Bounded.
+    void caught_up(int rounds = 3000)
+    {
+        for (int i = 0; i < rounds; ++i)
+        {
+            const raft::node_id l = leader();
+            if (l != raft::no_node)
+            {
+                const raft::index_t want = m[l].g->core().last_index();
+                bool all = m[l].g->core().commit_index() == want;
+                for (auto& [id, x] : m)
+                    all = all && (!x.up() || x.g->applied() == want);
+                if (all)
+                    return;
+            }
+            run(1);
+        }
+    }
+
     raft::node_id elect()
     {
         for (int i = 0; i < 200 && leader() == raft::no_node; ++i)
@@ -223,7 +243,7 @@ struct cluster
             if (i % 7 == 0)
                 settle();
         }
-        run(20);
+        caught_up();
     }
 };
 
@@ -283,7 +303,7 @@ TEST_CASE("a member stopped and opened again recovers from its directory and cat
         if (id != down)
             CHECK(x.sm == expected({{"a", 25}, {"b", 15}}));
     REQUIRE(c.open(down));
-    c.run(30);
+    c.caught_up();
     CHECK(c.m[down].sm == expected({{"a", 25}, {"b", 15}}));
     CHECK(c.m[down].restores == 0);   // the leader's log still held all it lacked
 
@@ -296,7 +316,7 @@ TEST_CASE("a member stopped and opened again recovers from its directory and cat
     CHECK(l2 != l);
     c.propose("c", 10);
     REQUIRE(c.open(l));
-    c.run(30);
+    c.caught_up();
     for (auto& [id, x] : c.m)
     {
         INFO("member " << id);
@@ -319,7 +339,8 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
         INFO("member " << id);
         // Applied in batches (a settle every seven proposals), so every 10 applied is asked at 15, 29, ...: twice at least.
         CHECK(x.snapshots_asked >= 2);
-        CHECK(x.g->core().current_snapshot().index >= 30);
+        // Every 10 applied, applied in batches of up to seven: twice at least by 35, the last past 20.
+        CHECK(x.g->core().current_snapshot().index >= 20);
         bool snap_file = false;
         for (const auto& e : fs::directory_iterator(x.dir))
             snap_file |= e.path().filename().string().find("snap") != std::string::npos;
@@ -333,7 +354,7 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     // The snapshot's part, before anything is applied: compacted at 15 and 29 applied (the leader's no-op among them),
     // so twenty proposals at least.
     CHECK(c.m[f].sm.size() >= 20);
-    c.run(30);
+    c.caught_up();
     CHECK(c.m[f].sm == expected({{"a", 35}}));
 
     // The third member away while the leader applies and compacts well past it: the leader sends its snapshot.
@@ -342,7 +363,7 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     c.propose("b", 40);
     REQUIRE(c.m[l].g->core().current_snapshot().index > c.m[away].stopped.back()->applied());
     REQUIRE(c.open(away));
-    c.run(40);
+    c.caught_up();
     CHECK(c.m[away].restores >= 1);
     for (auto& [id, x] : c.m)
     {
