@@ -1512,8 +1512,10 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         std::string t;
         for (int k = 0; k < n; ++k)
             // Now and then a word's split ("w 3" for "w3"), a typo's level for the word as typed.
+            // And now and then the join of two ("w3w5" for "w3 w5"), another way through both.
             t += (rng() % 3 == 0    ? "co" + std::to_string(rng() % 150)
                   : rng() % 20 == 0 ? "w " + std::to_string(rng() % 40)
+                  : rng() % 30 == 0 ? std::string("w3w5")
                                     : "w" + std::to_string(rng() % 40)) + " ";
         return t;
     };

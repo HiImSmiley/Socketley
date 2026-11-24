@@ -1737,7 +1737,10 @@ private:
     // The words bucket the documents being ranked are all of, where the words rule took them a bucket at a time; -1
     // where that is not known (the single bucket aside).
     int m_in_bucket{-1};
-    int bucket_now() const { return m_in_bucket >= 0 ? m_in_bucket : m_bucket_docs.size() == 1 ? 0 : -1; }
+    int bucket_now() const
+    {
+        return m_in_bucket >= 0 ? m_in_bucket : m_in_bucket == -1 && m_bucket_docs.size() == 1 ? 0 : -1;
+    }
     // Where bucket b has one active term alone, at the query's start, a node of that word as typed and (a short start)
     // the range of words under it, no typo: its node, and whether it has the range.  Its documents then rank alike
     // by typo and proximity, and by field and place from the groups each segment keeps.  Asked once a bucket.
@@ -1757,6 +1760,7 @@ private:
         int state{-1};
         std::vector<lone_term> t;
         std::vector<size_t> nodes;
+        bool joined{false};   // a join of them ("the a" as "thea") holds documents of the bucket
     };
     std::vector<run_terms> m_run;
     // Per term its documents by cost, disjoint; ranked by the sum of the terms' costs, best first, one group a sum,
@@ -1835,9 +1839,12 @@ private:
                 run.t.push_back(one);
                 run.nodes.push_back(one.node);
             }
+            // A join of them holding documents of the bucket ("thea", "isa", "whois") is another way through: such a
+            // document's typos then come from the per-document path, but one at level 0 of every term costs none
+            // and goes through the terms one by one whatever it holds besides.
             for (const node& nd : m_nodes)
                 if (ok && nd.first < nd.last && nd.last < k)
-                    ok = !nd.any.intersects(m_bucket_docs[static_cast<size_t>(b)]);
+                    run.joined = run.joined || nd.any.intersects(m_bucket_docs[static_cast<size_t>(b)]);
             if (ok)
                 run.state = 1;
         }
@@ -3413,10 +3420,35 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                     kind == rule_kind::word_position))
         if (const run_terms* run = run_of(bucket_now()); run && std::is_sorted(docs.begin(), docs.end()))
         {
-            if (kind == rule_kind::typo)
+            if (kind == rule_kind::typo && !run->joined)
             {
                 if (typo_by_levels(docs, run->nodes, r, rule, stack))
                     return;
+            }
+            else if (kind == rule_kind::typo)
+            {
+                // The documents at level 0 of every term first, by the quick paths; the rest document by document.
+                bitmap first = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+                const bitmap all = first;
+                for (const size_t k : run->nodes)
+                    first &= m_nodes[k].level[0];
+                if (!first.empty())
+                {
+                    std::vector<ordinal> group = first.to_vector();
+                    stack.push_back(rank_of(r, kind, group.front(), true));
+                    bucket_sort(group, rule + 1, stack);
+                    stack.pop_back();
+                }
+                if (m_stop || m_out.size() >= m_need)
+                    return;
+                std::vector<ordinal> rest = (all - first).to_vector();
+                if (rest.empty())
+                    return;
+                const int was = m_in_bucket;
+                m_in_bucket = -2;   // no quick path for these
+                bucket_sort(rest, rule, stack);
+                m_in_bucket = was;
+                return;
             }
             else if (const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
                      all_level0(here, run->nodes))
