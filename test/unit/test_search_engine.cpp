@@ -1529,12 +1529,15 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
     }
     remove(*ix, "5");
     add(*ix, {R"({"id":"7","title":"co","body":"co1"})"});
+    // A late title of one word alone, among earlier ones starting with it: exactness puts it before them.
+    add(*ix, {R"({"id":"e1","title":"w9","body":"w4 w5"})"});
     for (int round = 0; round < 2; ++round)
         // A short start alone; and a common word whose last words bucket holds it alone (no document holds the
         // second word, some do, a prefix), as a whole word and as one some documents have once replaced.  Then two
         // short words (no typo) alone in a bucket, the second a start (a range), a word as typed, or before a third.
         for (const std::string query : {"co", "c", "w3 zzz", "w3 co1", "w3 co", "co w5", "co1 w", "w3 c", "w3 w5 ",
-                                        "w3 w5 co", "w12 co", "co w ", "w3 w5 c", "w3 w5 w7 ", "w1 w2 w3 c"})
+                                        "w3 w5 co", "w12 co", "co w ", "w3 w5 c", "w3 w5 w7 ", "w1 w2 w3 c",
+                                        "w9", "w9 zzz"})
         {
             search_request fast = q(query);
             fast.limit = 1000;
