@@ -1274,6 +1274,58 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         return r_search(r, w, uid);
     }
+    // socketley's own: live fields' values set (x-socketley-live), documents by their primary key, at once and
+    // without a task or a new view: [{"<pk>": .., "<field>": value or null}, ...], on shard 0 as every write and from
+    // there on every shard's copies.
+    if (what == "x-socketley-live" && p.size() == 3)
+    {
+        if (m != "PATCH" && m != "POST")
+            return method_not("PATCH, POST");
+        if (auto e = auth("documents.add"))
+            return fail(*e);
+        if (auto e = may_index(w, uid, false))
+            return fail(*e);
+        api_index* ix = find_index(uid);
+        if (!ix)
+            return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
+        const auto v = ix->current();
+        const std::vector<std::string>& live = v->settings->roles.live;
+        if (live.empty())
+            return fail(api_fail("bad_request", "The index `" + uid + "` has no `x-socketley-live` fields."));
+        bool good = false;
+        const jvalue body = parse_json(r.body.empty() ? std::string_view("[]") : std::string_view(r.body), good);
+        if (!good || body.k != jvalue::kind::array)
+            return fail(api_fail("malformed_payload", "Live values are an array of objects, each with its primary key."));
+        const std::string pk = v->primary_key.value_or("id");
+        std::vector<live_change> changes;
+        for (const jvalue& d : body.items)
+        {
+            const jvalue* id = d.k == jvalue::kind::object ? value_at(d, pk) : nullptr;
+            if (!id || !key_valid(*id))
+                return fail(api_fail("missing_document_id", "Each object names its document by `" + pk + "`."));
+            const std::string key = key_text(*id);
+            for (const auto& [name, value] : d.members)
+            {
+                if (name == pk)
+                    continue;
+                if (std::find(live.begin(), live.end(), name) == live.end())
+                    return fail(api_fail("bad_request", "`" + name + "` is no live field of `" + uid + "`."));
+                live_change c{key, name, std::nullopt};
+                if (value.k == jvalue::kind::string)
+                    c.value = value.s;
+                else if (value.k == jvalue::kind::boolean)
+                    c.value = value.b ? "true" : "false";
+                else if (value.k != jvalue::kind::null)
+                    return fail(api_fail("bad_request", "A live value is a string, a boolean or null."));
+                changes.push_back(std::move(c));
+            }
+        }
+        // Every shard searches its own copies of the partitions: shard 0, which every write reaches, tells each.
+        const size_t applied = live_everywhere(uid, changes);
+        response out;
+        out.body = "{\"applied\":" + std::to_string(applied) + "}";
+        return out;
+    }
     // socketley's own: the index made again in another number of partitions, as a task.
     if (what == "x-socketley-repartition" && p.size() == 3)
     {
@@ -2570,6 +2622,13 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
             c.unchecked.clear();
         }
     } scope{m_storage_check};
+    // An index whose source has live fields is searched once the source has sent them after a start, so the first
+    // search after it reads none of the values the documents were written with (at most live_wait_ms).
+    if (live_wait(r, uid))
+    {
+        out.deferred = true;
+        return out;
+    }
     if (const schema_line* sl = w.idp ? storage_line(uid) : nullptr)
     {
         m_storage_check.on = true;

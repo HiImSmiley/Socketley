@@ -31,7 +31,7 @@ bool shard_kind_of(std::string_view payload, shard_kind& out)
     if (!payload.starts_with(shard_marker) || payload.size() <= shard_marker.size())
         return false;
     const auto k = static_cast<uint8_t>(payload[shard_marker.size()]);
-    if (k < 1 || k > 4)
+    if (k < 1 || k > 5)
         return false;
     out = static_cast<shard_kind>(k);
     return true;
@@ -188,6 +188,34 @@ bool decode_refresh(std::string_view in, part_refresh& out)
     out.created_ns = static_cast<int64_t>(c);
     out.updated_ns = static_cast<int64_t>(u);
     return true;
+}
+
+std::string encode_live(const live_set& l)
+{
+    auto w = opened(shard_kind::live);
+    w.bytes(l.uid);
+    w.u32(static_cast<uint32_t>(l.changes.size()));
+    for (const auto& c : l.changes)
+    {
+        w.bytes(c.key);
+        w.bytes(c.field);
+        w.flag(c.has);
+        w.bytes(c.value);
+    }
+    return w.take();
+}
+
+bool decode_live(std::string_view in, live_set& out)
+{
+    socketley::bytes::reader r(in);
+    uint32_t n = 0;
+    if (!open_as(r, shard_kind::live) || !r.bytes(out.uid, name_cap) || !r.u32(n) || n > (1u << 20))
+        return false;
+    out.changes.resize(n);
+    for (auto& c : out.changes)
+        if (!r.bytes(c.key, name_cap) || !r.bytes(c.field, name_cap) || !r.flag(c.has) || !r.bytes(c.value, name_cap))
+            return false;
+    return r.left() == 0;
 }
 
 }   // namespace socketley::search

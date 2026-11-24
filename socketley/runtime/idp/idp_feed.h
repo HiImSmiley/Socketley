@@ -9,11 +9,14 @@
 // account between two asks are one document.
 //
 // What a follower is sent is what the provider shows a signed-in account: id, username, display name and picture,
-// with `hidden` and `disabled`; an account that hid itself or is disabled carries `_acl: ["g:admins"]`, which only
+// with `hidden`, `disabled` and `online` (whether it holds a session signed in this run, not signed out nor expired,
+// a live field a follower declares with live=online: a change of it is a `live` event, and a call with "live":true
+// begins with every account's, all offline and then each online one); an account that hid itself or is disabled carries `_acl: ["g:admins"]`, which only
 // an admin's token holds at the search runtime.  The e-mail is not sent: a search runtime keeps no rights per field,
 // and the provider shows it to admins alone.
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,10 +32,16 @@ class account_feed
 public:
     static constexpr size_t history_cap = 100000;
 
-    account_feed(const account_store& store, uint64_t first) : m_store(store), m_seq(first), m_from(first + 1) {}
+    // `online` says whether an account holds a session now (its `online` live field).
+    account_feed(const account_store& store, uint64_t first, std::function<bool(std::string_view)> online)
+        : m_store(store), m_online(std::move(online)), m_seq(first), m_from(first + 1)
+    {
+    }
 
     // An account written or removed.
     void changed(std::string_view id);
+    // An account that came online or went offline: a live event, its text not sent again.
+    void presence(std::string_view id, bool online);
     // The store read whole again: no history reaches before it.
     void reload();
 
@@ -46,10 +55,17 @@ private:
     std::string doc_of(const account& a) const;
 
     const account_store& m_store;
+    std::function<bool(std::string_view)> m_online;
     uint64_t m_seq;
     // The first change the history holds.
     uint64_t m_from;
-    std::deque<std::pair<uint64_t, std::string>> m_history;
+    struct change
+    {
+        uint64_t seq;
+        std::string id;
+        int8_t live{-1};   // -1 the account written or removed; 0 or 1 offline or online
+    };
+    std::deque<change> m_history;
     // The ids of a copy in order, made when it begins and read page by page by `after`.
     std::vector<std::string> m_order;
     uint64_t m_order_at{0};

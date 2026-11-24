@@ -637,6 +637,21 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             mgr->requests().complete_deferred(ticket, request_status::ok, {});
             return;
         }
+        case shard_kind::live:
+        {
+            live_set l;
+            if (decode_live(payload, l))
+            {
+                std::vector<live_change> changes;
+                changes.reserve(l.changes.size());
+                for (auto& c : l.changes)
+                    changes.push_back({std::move(c.key), std::move(c.field),
+                                       c.has ? std::optional<std::string>(std::move(c.value)) : std::nullopt});
+                apply_live(l.uid, changes);
+            }
+            mgr->requests().complete_deferred(ticket, request_status::ok, {});
+            return;
+        }
         case shard_kind::task_event:
         {
             uint64_t seq = 0;
@@ -678,6 +693,43 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             return;
         }
     }
+}
+
+size_t search_run::apply_live(const std::string& uid, const std::vector<live_change>& changes)
+{
+    api_index* ix = find_index(uid);
+    if (!ix)
+        return 0;
+    size_t n = 0;
+    for (auto& part : ix->parts)
+        if (part)
+            n += part->set_live(changes);
+    m_fig.live_changes += n;
+    return n;
+}
+
+size_t search_run::live_everywhere(const std::string& uid, const std::vector<live_change>& changes)
+{
+    const size_t n = apply_live(uid, changes);
+    if (m_nshards <= 1 || !m_peers || changes.empty())
+        return n;
+    live_set l;
+    l.uid = uid;
+    l.changes.reserve(changes.size());
+    for (const live_change& c : changes)
+        l.changes.push_back({c.key, c.field, c.value.value_or(std::string()), c.value.has_value()});
+    const std::string payload = encode_live(l);
+    const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+    socketley::ipc::each_peer(
+        *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+        [this, uid](uint32_t peer, bool ok, std::string_view) {
+            if (!ok)
+                LOG_WARN(("search " + std::string(m_owner.get_name()) + ": shard " + std::to_string(peer) +
+                          " did not take index " + uid + "'s live values")
+                             .c_str());
+        },
+        [] {}, m_alive);
+    return n;
 }
 
 }   // namespace socketley::search

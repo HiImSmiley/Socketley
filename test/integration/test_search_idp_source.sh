@@ -13,6 +13,7 @@
 #   * a change, a hiding or a removal in the idp not reaching the index
 #   * a search runtime --search does not name given the accounts
 #   * a restart's change numbers read as the earlier run's, so a removed account stays found
+#   * a signed-in account not online, or a search runtime started again filtering by the copy's offline
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -42,7 +43,7 @@ for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.
 "$BIN" idp-user auth add dis --password dispassword12 --name "Dis Abled" >/dev/null
 "$BIN" idp-user auth set dis disabled=1 >/dev/null 2>&1
 search_keys "$T/keys"
-printf 'people shared search=username,name filter=hidden source=idp://auth/users\n' > "$T/schema"
+printf 'people shared search=username,name filter=hidden live=online source=idp://auth/users\n' > "$T/schema"
 "$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --schema "$T/schema" --idp auth --idp-audience wiki -s >/dev/null 2>&1 \
     || bad "create search" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" create search other -p "$P2" --keys "$T/keys" --dir "$T/o" --schema "$T/schema" --idp auth --idp-audience wiki -s >/dev/null 2>&1 \
@@ -79,7 +80,7 @@ seen() { python3 "$T/q.py" "$PI" "$P"; }
 same "the accounts are copied" "$(wait_docs "$P" people 4 150)" "4"
 same "with what the provider shows, and no e-mail" \
     "$(api "$P" POST /indexes/people/search --data '{"q":"bob"}' | jq_py 'h=d["hits"][0]; print(sorted(k for k in h if not k.startswith("_")))')" \
-    "['disabled', 'hidden', 'id', 'name', 'picture', 'username']"
+    "['disabled', 'hidden', 'id', 'name', 'online', 'picture', 'username']"
 same "a user finds no hidden or disabled account through the search runtime, an admin finds them" "$(seen)" \
     "['anna', 'bob'] | ['anna', 'bob', 'dis', 'hide']"
 
@@ -91,6 +92,15 @@ got=""; for _ in $(seq 1 100); do got=$(seen); [ "$got" = "['bob'] | ['anna', 'b
 same "an account that hides itself is no longer found by a user" "$got" "['bob'] | ['anna', 'bob', 'dis', 'hide']"
 "$BIN" idp-user auth remove dis >/dev/null 2>&1
 same "a removal is followed" "$(wait_docs "$P" people 3 150)" "3"
+
+# Presence: anna and bob signed in above, after their accounts were copied offline; bob's text was not sent since.
+online_now() { api "$P" POST /indexes/people/search --data '{"q":"","filter":"online = true","limit":50}' | jq_py 'print(sorted(h["username"] for h in d["hits"]))'; }
+got=""; for _ in $(seq 1 100); do got=$(online_now); [ "$got" = "['anna', 'bob']" ] && break; sleep 0.1; done
+same "an account signed in is online, a live value its text is not sent again for" "$got" "['anna', 'bob']"
+# A restart of the search runtime while they are online: the idp sends every presence first, and the first search
+# after it waits for that rather than read the copy's offline.
+"$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; wait_health "$P"
+same "after a restart the first search filters by the idp's sessions" "$(online_now)" "['anna', 'bob']"
 
 same "a search runtime the idp does not name is given nothing" \
     "$(api "$P2" GET /indexes/people/stats | jq_py 'print(d.get("numberOfDocuments"))') $("$BIN" stats auth 2>/dev/null | grep -c '^feed_calls:')" "0 1"
@@ -106,4 +116,4 @@ same "after a restart of both, the copy holds the accounts as they are" "$(wait_
 same "and the rights still hold" "$(seen)" "['bob'] | ['anna', 'bob']"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 10 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1

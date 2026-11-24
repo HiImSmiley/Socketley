@@ -382,6 +382,103 @@ std::map<std::string, uint64_t> view::field_distribution() const
     return out;
 }
 
+namespace
+{
+
+// The live values a search on this thread read as it began (live_scope), with the slot they are of.
+thread_local const live_slot* t_live_slot = nullptr;
+thread_local std::shared_ptr<const live_state> t_live;
+
+// The live values a read of `v` sees: its search's, else what the slot holds now.
+std::shared_ptr<const live_state> live_now(const view& v)
+{
+    if (!v.live_values)
+        return nullptr;
+    if (t_live_slot == v.live_values.get())
+        return t_live;
+    return v.live_values->load();
+}
+
+// Document `o` given `value` of a live field (none: no value), out of whatever value it had.
+void set_live_value(view::field_values& fv, ordinal o, const std::optional<std::string>& value)
+{
+    for (bitmap& b : fv.string_docs)
+        b.remove(o);
+    for (bitmap& b : fv.number_docs)
+        b.remove(o);
+    fv.exists.remove(o);
+    if (!value)
+        return;
+    const std::string norm = facet_norm(*value);
+    const auto it = std::lower_bound(fv.strings.begin(), fv.strings.end(), norm);
+    const size_t at = static_cast<size_t>(it - fv.strings.begin());
+    if (it == fv.strings.end() || *it != norm)
+    {
+        fv.strings.insert(fv.strings.begin() + static_cast<std::ptrdiff_t>(at), norm);
+        fv.originals.insert(fv.originals.begin() + static_cast<std::ptrdiff_t>(at), *value);
+        fv.string_docs.insert(fv.string_docs.begin() + static_cast<std::ptrdiff_t>(at), bitmap{});
+    }
+    fv.string_docs[at].add(o);
+    fv.exists.add(o);
+}
+
+// The value document `o` has of a live field, none where it has none.
+std::optional<std::string> live_value_of(const view::field_values& fv, ordinal o)
+{
+    for (size_t i = 0; i < fv.string_docs.size(); ++i)
+        if (fv.string_docs[i].contains(o))
+            return fv.originals[i];
+    return std::nullopt;
+}
+
+// A field's values per document up to ordinal `n`, from its values by value.
+std::shared_ptr<view::value_column> column_of(const view::field_values& vals, size_t n)
+{
+    auto col = std::make_shared<view::value_column>();
+    col->off.assign(n + 1, 0);
+    const auto count = [&](const bitmap& b) {
+        b.each([&](uint32_t o) {
+            if (o < n)
+                ++col->off[o + 1];
+            return true;
+        });
+    };
+    for (const bitmap& b : vals.number_docs)
+        count(b);
+    for (const bitmap& b : vals.string_docs)
+        count(b);
+    for (size_t o = 0; o < n; ++o)
+        col->off[o + 1] += col->off[o];
+    col->ids.resize(col->off[n]);
+    std::vector<uint32_t> at(col->off.begin(), col->off.end() - 1);
+    const auto place = [&](const bitmap& b, uint32_t id) {
+        b.each([&](uint32_t o) {
+            if (o < n)
+                col->ids[at[o]++] = id;
+            return true;
+        });
+    };
+    for (size_t i = 0; i < vals.number_docs.size(); ++i)
+        place(vals.number_docs[i], static_cast<uint32_t>(i));
+    for (size_t i = 0; i < vals.string_docs.size(); ++i)
+        place(vals.string_docs[i], static_cast<uint32_t>(vals.numbers.size() + i));
+    return col;
+}
+
+}   // namespace
+
+live_scope::live_scope(const view& v) : m_prev_slot(t_live_slot), m_prev(std::move(t_live))
+{
+    t_live_slot = v.live_values.get();
+    t_live = v.live_values ? v.live_values->load() : nullptr;
+}
+
+live_scope::~live_scope()
+{
+    t_live_slot = m_prev_slot;
+    t_live = std::move(m_prev);
+}
+
 view::field_values view::values_of(std::string_view field, bool with_children) const
 {
     return *values_ref(field, with_children);
@@ -389,6 +486,10 @@ view::field_values view::values_of(std::string_view field, bool with_children) c
 
 std::shared_ptr<const view::field_values> view::values_ref(std::string_view field, bool with_children) const
 {
+    // A live field's values are its search's live state, never kept with the view, which a live change keeps.
+    if (const auto lv = live_now(*this))
+        if (const auto it = lv->fields.find(field); it != lv->fields.end())
+            return it->second;
     const bool keep = !cache_deferring_now();
     std::pair<std::string, bool> key{std::string(field), with_children};
     if (keep)
@@ -457,6 +558,18 @@ std::shared_ptr<const view::field_values> view::values_ref(std::string_view fiel
 
 std::shared_ptr<const view::value_column> view::column_ref(std::string_view field) const
 {
+    const size_t n = live.empty() ? 0 : static_cast<size_t>(live.max()) + 1;
+    // A live field's column is kept with the live state it is made from, for the views up to the same ordinal.
+    if (const auto lv = live_now(*this))
+        if (const auto it = lv->fields.find(field); it != lv->fields.end())
+        {
+            const std::string key = std::string(field) + '\x1f' + std::to_string(n);
+            std::lock_guard lock(lv->columns.mu);
+            auto& made = lv->columns.made[key];
+            if (!made)
+                made = column_of(*it->second, n);
+            return made;
+        }
     const bool keep = !cache_deferring_now();
     if (keep)
     {
@@ -464,36 +577,7 @@ std::shared_ptr<const view::value_column> view::column_ref(std::string_view fiel
         if (const auto it = values_kept.columns.find(std::string(field)); it != values_kept.columns.end())
             return it->second;
     }
-    const auto vals = values_ref(field, false);
-    const size_t n = live.empty() ? 0 : static_cast<size_t>(live.max()) + 1;
-    auto col = std::make_shared<value_column>();
-    col->off.assign(n + 1, 0);
-    const auto count = [&](const bitmap& b) {
-        b.each([&](uint32_t o) {
-            if (o < n)
-                ++col->off[o + 1];
-            return true;
-        });
-    };
-    for (const bitmap& b : vals->number_docs)
-        count(b);
-    for (const bitmap& b : vals->string_docs)
-        count(b);
-    for (size_t o = 0; o < n; ++o)
-        col->off[o + 1] += col->off[o];
-    col->ids.resize(col->off[n]);
-    std::vector<uint32_t> at(col->off.begin(), col->off.end() - 1);
-    const auto place = [&](const bitmap& b, uint32_t id) {
-        b.each([&](uint32_t o) {
-            if (o < n)
-                col->ids[at[o]++] = id;
-            return true;
-        });
-    };
-    for (size_t i = 0; i < vals->number_docs.size(); ++i)
-        place(vals->number_docs[i], static_cast<uint32_t>(i));
-    for (size_t i = 0; i < vals->string_docs.size(); ++i)
-        place(vals->string_docs[i], static_cast<uint32_t>(vals->numbers.size() + i));
+    std::shared_ptr<const value_column> col = column_of(*values_ref(field, false), n);
     if (keep)
     {
         std::lock_guard lock(values_kept.mu);
@@ -795,7 +879,189 @@ void index::republish(std::vector<std::shared_ptr<const segment>> segs, std::vec
             if (std::find(v->segs.begin(), v->segs.end(), m_view->segs[i]) == v->segs.end())
                 m_retired_segs.push_back(m_view->segs[i]);
     m_seg_ids = std::move(ids);
+    v->live_values = m_live;
+    seed_live(*v);
     m_view = std::move(v);
+}
+
+void index::seed_live(const view& v)
+{
+    static const std::vector<std::string> none;
+    const std::vector<std::string>& want = v.settings ? v.settings->roles.live : none;
+    const auto now = m_live->load();
+    const bool same = now ? now->fields.size() == want.size() &&
+                                std::all_of(want.begin(), want.end(), [&](const std::string& f) { return now->fields.count(f) > 0; })
+                          : want.empty();
+    // A writer brings its values along batch by batch (carry_live); a reader, which publishes none, here from the view
+    // it read before to this one.
+    if (same && (!m_opts.reader || want.empty() || !m_view))
+        return;
+    const view* was = m_view.get();
+    // The segments new to this view (a batch's, a merge's), whose documents are each looked at; any other document
+    // kept its ordinal and its live value.
+    std::vector<size_t> fresh;
+    if (was)
+        for (size_t i = 0; i < v.segs.size(); ++i)
+            if (std::find(was->segs.begin(), was->segs.end(), v.segs[i]) == was->segs.end())
+                fresh.push_back(i);
+    auto next = std::make_shared<live_state>();
+    for (const std::string& f : want)
+    {
+        std::shared_ptr<const view::field_values> kept;
+        if (now)
+            if (const auto it = now->fields.find(f); it != now->fields.end())
+                kept = it->second;
+        if (!kept || !was)
+        {
+            // A field made live: its documents' own values to begin with.
+            next->fields.emplace(f, kept && !m_opts.reader ? kept
+                                                           : std::make_shared<const view::field_values>(v.values_of(f, false)));
+            continue;
+        }
+        if (!m_opts.reader)
+        {
+            next->fields.emplace(f, kept);
+            continue;
+        }
+        // A live field is its source's: a document written again keeps its value whatever its text says, a new one
+        // takes its text's, a gone one loses it -- as the writer's carry_live() has it.
+        auto fv = std::make_shared<view::field_values>(*kept);
+        for (bitmap& b : fv->string_docs)
+            b &= v.live;
+        fv->exists &= v.live;
+        const int fid = v.fields ? v.fields->find(f) : -1;
+        for (const size_t i : fresh)
+        {
+            const segment& sg = *v.segs[i];
+            std::unordered_map<ordinal, std::string> text;
+            if (fid >= 0)
+                if (const auto fr = sg.facet_of(static_cast<uint16_t>(fid)))
+                    for (size_t k = 0; k < fr->strings.size(); ++k)
+                        fr->string_docs[k].each([&](uint32_t o) {
+                            text[o] = fr->originals[k];
+                            return true;
+                        });
+            for (size_t l = 0; l < sg.size(); ++l)
+            {
+                const ordinal o = sg.ordinals[l];
+                if (v.deleted[i]->contains(o))
+                    continue;
+                size_t ws = 0, wl = 0;
+                if (was->live.contains(o) && was->locate(o, ws, wl) && was->segs[ws]->keys[wl] == sg.keys[l])
+                    continue;
+                const auto t = text.find(o);
+                set_live_value(*fv, o, t == text.end() ? std::nullopt : std::optional<std::string>(t->second));
+            }
+        }
+        next->fields.emplace(f, std::move(fv));
+    }
+    m_live->store(std::move(next));
+}
+
+void index::carry_live(const staged_batch& staged, const built_batch& built)
+{
+    const auto now = m_live->load();
+    if (!now || now->fields.empty())
+        return;
+    auto next = std::make_shared<live_state>(*now);
+    const segment& sg = *built.seg;
+    bitmap written;
+    for (size_t i = 0; i < sg.size(); ++i)
+        written.add(sg.ordinals[i]);
+    for (const auto& [name, was] : now->fields)
+    {
+        auto fv = std::make_shared<view::field_values>(*was);
+        // What a new document's text gives the field; one written again keeps its value, the source's.
+        std::unordered_map<ordinal, std::string> given;
+        if (const int fid = staged.fields.find(name); fid >= 0)
+            if (const auto fr = sg.facet_of(static_cast<uint16_t>(fid)))
+            {
+                const segment::facet& f = *fr;
+                for (size_t k = 0; k < f.strings.size(); ++k)
+                    f.string_docs[k].each([&](uint32_t o) {
+                        given[o] = f.originals[k];
+                        return true;
+                    });
+            }
+        for (const std::string& k : staged.deleted_keys)
+            if (const auto it = m_keys.find(k); it != m_keys.end())
+                set_live_value(*fv, it->second, std::nullopt);
+        for (size_t i = 0; i < sg.size(); ++i)
+        {
+            const ordinal o = sg.ordinals[i];
+            std::optional<std::string> value;
+            if (const auto it = m_keys.find(sg.keys[i]); it != m_keys.end())
+            {
+                value = live_value_of(*was, it->second);
+                set_live_value(*fv, it->second, std::nullopt);
+            }
+            else if (const auto g = given.find(o); g != given.end())
+                value = g->second;
+            set_live_value(*fv, o, value);
+        }
+        // A rebuild holds the batch's documents alone.
+        if (staged.rebuild)
+        {
+            for (bitmap& b : fv->string_docs)
+                b &= written;
+            fv->exists &= written;
+        }
+        next->fields[name] = std::move(fv);
+    }
+    m_live->store(std::move(next));
+}
+
+size_t index::set_live(const std::vector<live_change>& changes)
+{
+    const auto now = m_live->load();
+    if (!now || now->fields.empty())
+        return 0;
+    auto next = std::make_shared<live_state>(*now);
+    std::map<std::string, std::shared_ptr<view::field_values>, std::less<>> touched;
+    size_t n = 0;
+    for (const live_change& c : changes)
+    {
+        const auto f = now->fields.find(c.field);
+        if (f == now->fields.end())
+            continue;
+        if (c.key.empty())
+        {
+            // Every document the value: a source's snapshot of the field begins anew.
+            auto& fv = touched[c.field];
+            fv = std::make_shared<view::field_values>();
+            if (c.value)
+            {
+                fv->strings.push_back(facet_norm(*c.value));
+                fv->originals.push_back(*c.value);
+                fv->string_docs.push_back(m_view->live);
+                fv->exists = m_view->live;
+            }
+            ++n;
+            continue;
+        }
+        // A reader keeps no keys of its own: its view finds the document.
+        std::optional<ordinal> o;
+        if (!m_opts.reader)
+        {
+            if (const auto k = m_keys.find(c.key); k != m_keys.end())
+                o = k->second;
+        }
+        else
+            o = m_view->find_key(c.key);
+        if (!o)
+            continue;
+        auto& fv = touched[c.field];
+        if (!fv)
+            fv = std::make_shared<view::field_values>(*f->second);
+        set_live_value(*fv, *o, c.value);
+        ++n;
+    }
+    if (!n)
+        return 0;
+    for (auto& [name, fv] : touched)
+        next->fields[name] = std::move(fv);
+    m_live->store(std::move(next));
+    return n;
 }
 
 std::unique_ptr<index> index::create(const options& opts, std::optional<std::string> primary_key, std::string& why)
@@ -1287,6 +1553,8 @@ void index::publish(staged_batch& staged, built_batch& built)
         if (built.ram)
             m_ram_ids.push_back(built.seg_id);
     }
+    // The live fields' values brought along before the keys move to their new ordinals.
+    carry_live(staged, built);
     for (const std::string& k : staged.deleted_keys)
         m_keys.erase(k);
     if (staged.rebuild)

@@ -21,6 +21,8 @@ enum class shard_kind : uint8_t
     refresh = 3,
     // A task that ended on shard 0, for the task streams the others hold.
     task_event = 4,
+    // Live fields' values set (x-socketley-live), for every shard's copy of the index's partitions.
+    live = 5,
 };
 
 // The kind a sibling's request is, false for none.
@@ -68,6 +70,20 @@ bool decode_apply(std::string_view in, part_apply& out);
 // Empty `code` where every partition took it; `deleted` documents it took away.
 std::string encode_applied(std::string_view code, std::string_view error, uint64_t deleted);
 bool decode_applied(std::string_view in, std::string& code, std::string& error, uint64_t& deleted);
+
+// Live values for index `uid`: each a key, a field and a value, `has` false for none.
+struct live_set
+{
+    std::string uid;
+    struct one
+    {
+        std::string key, field, value;
+        bool has{false};
+    };
+    std::vector<one> changes;
+};
+std::string encode_live(const live_set& l);
+bool decode_live(std::string_view in, live_set& out);
 
 // An index as shard 0 has it after a task, or gone.
 struct part_refresh

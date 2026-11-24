@@ -93,6 +93,7 @@ struct shard_call
         hold          = 7,   // an attempt at `key` and each field k begun at `at` at another shard, counted here while checked
         let_go        = 8,   // and checked, no longer counted
         pending_take  = 9,   // the sign-in `key` waiting for its second step, taken from the shard that keeps it
+        presence      = 10,  // a session of the account `key` given (fields on=1) or ended, its sid and expiry `at`
     };
     op_t op{redeem};
     std::string key;

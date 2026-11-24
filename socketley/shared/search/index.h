@@ -72,6 +72,8 @@ struct index_settings
 // Whether a Meilisearch attribute pattern (`*`, `a*`, `*b`, `a.b`) matches the field `name`, a parent of it included.
 bool pattern_matches(std::string_view pattern, std::string_view name);
 
+struct live_slot;
+
 // The index at one moment.
 struct view
 {
@@ -85,6 +87,9 @@ struct view
     // The settings as their owner wrote them, kept in the manifest as they are.
     std::string settings_text;
     uint64_t generation{0};
+    // The index's one slot of live values (x-socketley-live), the same for every view of it: a live change replaces
+    // what the slot holds and makes no new view, so what hangs off a view stays.
+    std::shared_ptr<live_slot> live_values;
 
     size_t size() const { return live.size(); }
     // Where a live ordinal is: its segment and its local number; false where it is not in the view.
@@ -216,6 +221,67 @@ struct view
     mutable docs_memo docs_kept;
 };
 
+// The live fields' values at one moment: per field, its values as values_ref() gives them, the one place a live
+// field's values are read from.
+struct live_state
+{
+    std::map<std::string, std::shared_ptr<const view::field_values>, std::less<>> fields;
+    // Each field's values per document, as column_ref() gives them, made when a facet first asks; a copy starts with none.
+    struct column_memo
+    {
+        column_memo() = default;
+        column_memo(const column_memo&) {}
+        column_memo& operator=(const column_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            return *this;
+        }
+        std::mutex mu;
+        std::map<std::string, std::shared_ptr<const view::value_column>, std::less<>> made;
+    };
+    mutable column_memo columns;
+};
+
+struct live_slot
+{
+    std::shared_ptr<const live_state> load() const
+    {
+        std::lock_guard lock(mu);
+        return now;
+    }
+    void store(std::shared_ptr<const live_state> next)
+    {
+        std::lock_guard lock(mu);
+        now = std::move(next);
+    }
+    mutable std::mutex mu;
+    std::shared_ptr<const live_state> now;
+};
+
+// A search's live values: its view's slot read once as it begins, and read from there by values_ref() and
+// column_ref() on this thread for as long as it runs, whatever changes meanwhile.
+class live_scope
+{
+public:
+    explicit live_scope(const view& v);
+    ~live_scope();
+    live_scope(const live_scope&) = delete;
+    live_scope& operator=(const live_scope&) = delete;
+
+private:
+    const live_slot* m_prev_slot;
+    std::shared_ptr<const live_state> m_prev;
+};
+
+// A live field's new value for one document, by its key; none takes the value away.  An empty key gives every
+// document the value (a source's snapshot begins so: everyone offline, then each one online).
+struct live_change
+{
+    std::string key, field;
+    std::optional<std::string> value;
+};
+
 // One change to an index.
 struct write_op
 {
@@ -280,6 +346,10 @@ public:
                                          std::string& why);
 
     std::shared_ptr<const view> current() const { return m_view; }
+    // Live fields' values set (x-socketley-live), the documents found by their keys: one new state in the slot every
+    // view shares, the view itself left as it is.  How many changes found their document and field.
+    size_t set_live(const std::vector<live_change>& changes);
+    std::shared_ptr<const live_state> live() const { return m_live->load(); }
     // A reader's view brought up to the manifest on disk where it changed; false with `why` where it could not be
     // read (a segment merged away between the manifest and its read), the view then as it was.
     bool refresh(std::string& why);
@@ -356,6 +426,13 @@ private:
     // Taken by each segment built, merged or flushed on the lane, never twice, whatever the loop publishes meanwhile.
     mutable std::atomic<uint64_t> m_next_seg{1};
     std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
+    std::shared_ptr<live_slot> m_live{std::make_shared<live_slot>()};
+    // The live fields brought along by a published batch: a live field is its source's, so a document written again
+    // keeps its value whatever its text says, a new one takes its text's, a deleted one loses its own.
+    void carry_live(const staged_batch& staged, const built_batch& built);
+    // Fields the settings make live and the slot does not hold yet, filled in from `v`'s documents; a reader, which
+    // publishes no batches, brings the values from the view it read before to `v` as carry_live() does.
+    void seed_live(const view& v);
     std::vector<uint64_t> m_retired;                    // segment files to delete once unused
     std::vector<std::weak_ptr<const segment>> m_retired_segs;
     // The manifest as last seen, by what it says (manifest_changed).

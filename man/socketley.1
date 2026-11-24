@@ -23821,6 +23821,32 @@ reads the messages, as it asks for substrings a search runtime's words do not
 answer.
 .B stats
 gives each source's state.
+.BI live= fields
+makes those fields live
+.RB ( x\-socketley\-live ):
+filterable and counted in facets as any, each value a bitmap of its documents
+that a change flips a bit of, with no task, no text indexed again and no new
+view, so what searches keep of the index stays.
+.BI "PATCH /indexes/" uid /x\-socketley\-live
+takes
+.BI "[{\(dq" pk "\(dq: " id ", \(dq" field "\(dq: " value "}, ...]"
+(a string, a boolean, or null for none) and answers how many it applied; a
+source sends them as
+.B live
+events. A search reads the values as they stood when it began. A live field is
+its source's: a document written again keeps its live value whatever its text
+says, on every shard, and only a new live value changes it; a new document
+takes the value its text gives. On more than one
+shard a change goes through shard 0, as a write does, to every shard's copy.
+The values live in memory: a source is asked for all of them first whenever it
+is followed anew (a start, a source that answered again), and the index's
+searches wait for them, 3 seconds at most. An idp following
+.RB ( source=idp:// )
+gives each account
+.BR online ,
+true while it holds a session signed in since the idp started that is
+neither signed out nor expired; declare it with
+.BR live=online .
 .BI embedder=ollama: model\fR[\fB@\fIurl\fR]
 or
 .BI embedder=openAi: model @ url

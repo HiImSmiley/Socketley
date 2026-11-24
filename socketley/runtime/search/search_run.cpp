@@ -996,6 +996,7 @@ std::string search_run::stats() const
     line("merges", "", m_fig.merges);
     line("merge_bytes", "", m_fig.merge_bytes);
     line("keys_refused", "", m_fig.keys_refused);
+    line("live_changes", "", m_fig.live_changes);
     const auto cache = doc_cache_counts();
     line("cache_hits", "", cache.hits);
     line("cache_misses", "", cache.misses);

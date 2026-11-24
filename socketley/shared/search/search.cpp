@@ -4633,6 +4633,8 @@ bool run_search(const view& v, const search_request& r, search_result& out, sear
                 const std::string& index_uid)
 {
     const cache_budget budget(cache_budget::query());
+    // The live fields' values as they are now, for the whole search, whatever changes while it runs.
+    const live_scope live(v);
     out = search_result{};
     searcher s(v, r, index_uid);
     return s.run(out, err);

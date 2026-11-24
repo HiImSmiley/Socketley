@@ -853,7 +853,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     for (const auto& [name, value] : patch.members)
     {
         bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
-                     name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-mapping" || name == "x-socketley-typesense" ||
+                     name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-live" || name == "x-socketley-mapping" || name == "x-socketley-typesense" ||
                      name == "x-socketley-storedAttributes";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
@@ -897,6 +897,24 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
             {
                 err = api_fail("invalid_settings_stored_attributes",
                                type_error(".x-socketley-storedAttributes", "an array of strings", value));
+                return false;
+            }
+            continue;
+        }
+        // socketley's own: the live fields, a bitmap per value that a change flips a bit of without indexing the text
+        // again (PATCH .../x-socketley-live, a source's live events); filterable and facetable as any filterable field.
+        if (name == "x-socketley-live")
+        {
+            bool strings = value.k == jvalue::kind::array;
+            for (const jvalue& x : value.items)
+                strings = strings && x.k == jvalue::kind::string && !x.s.empty();
+            if (value.k == jvalue::kind::null || (strings && value.items.empty()))
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-live"; });
+            else if (strings)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("bad_request", type_error(".x-socketley-live", "an array of field names", value));
                 return false;
             }
             continue;
@@ -1161,6 +1179,9 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
     if (const jvalue* ds = value_at(s, "x-socketley-dates"); ds && ds->k == jvalue::kind::array)
         for (const jvalue& x : ds->items)
             t.roles.dates.push_back(x.s);
+    if (const jvalue* lv = value_at(s, "x-socketley-live"); lv && lv->k == jvalue::kind::array)
+        for (const jvalue& x : lv->items)
+            t.roles.live.push_back(x.s);
     if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
         t.roles.decompound = dc->b;
     if (const jvalue* em = value_at(s, "embedders"); em && em->k == jvalue::kind::object)

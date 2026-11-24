@@ -9,7 +9,8 @@ curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botm
 <div><b>Facets and filters</b><p>Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's <code>_acl</code> shows it only to who may see it.</p></div>
 <div><b>Vectors</b><p>Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.</p></div>
 <div><b>Stays on disk</b><p>Segments read in pages through a bounded cache, a journal that loses no acknowledged write, <code>--keep</code> for day indexes and <code>--archive</code> to S3.</p></div>
-<div><b>Feeds itself</b><p><code>source=db://</code> and <code>source=stream://</code> keep an index in step with a db or a stream; <code>--notify-targets</code> takes a runtime's events.</p></div>
+<div><b>Feeds itself</b><p><code>source=db://</code>, <code>stream://</code>, <code>idp://</code>, <code>storage://</code> and <code>mail://</code> keep an index in step with a runtime, each source's rights carried along; <code>--notify-targets</code> takes a runtime's events.</p></div>
+<div><b>Live fields</b><p><code>live=online</code> keeps a value its source changes often (an idp's sessions) as a bitmap a change flips, with no task and no text indexed again.</p></div>
 <div><b>Scales out</b><p><code>--shards</code> splits an index over cores, <code>--replicate</code> keeps a read copy, <code>--nodes</code> runs a Raft cluster of full copies.</p></div>
 </div>
 

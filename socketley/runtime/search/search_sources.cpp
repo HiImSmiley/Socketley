@@ -70,6 +70,8 @@ void search_run::pump_sources()
             s.target = target;
             s.shard = j;
             s.sharded = line.source_sharded;
+            s.live = line.settings.find("x-socketley-live") != std::string::npos;
+            s.created_ms = now;
             // Where the index stood, else a copy of the whole collection first.
             std::optional<uint64_t> since;
             std::string saved;
@@ -94,6 +96,12 @@ void search_run::pump_sources()
         if (!s.asking && s.pending.empty() && now >= s.ask_at_ms)
             ask_source(key, s);
     }
+    // Searches that waited past live_wait_ms for a source's live values go on without them.
+    for (auto it = m_live_waiters.begin(); it != m_live_waiters.end();)
+    {
+        const std::string uid = (it++)->first;
+        live_came(uid);
+    }
     pump_stream_sources();
 }
 
@@ -109,6 +117,10 @@ void search_run::ask_source(const std::string& uid, db_source& s)
     }
     else
         q += ",\"since\":\"" + s.reader->since_query() + "\"";
+    // The first call after a start, or after one that failed, asks for every live value first.
+    s.live_asking = s.live && !s.live_synced;
+    if (s.live_asking)
+        q += ",\"live\":true";
     q += ",\"limit\":1000}}";
     auto* mgr = m_owner.get_runtime_manager();
     const uint64_t cookie = m_next_cookie++;
@@ -162,6 +174,8 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
     {
         s.state = st == request_status::no_target ? "no runtime called " + s.target + " is running"
                                                   : s.target + " did not answer";
+        // Come back, it is asked for every live value again.
+        s.live_synced = false;
         return;
     }
     json::jvalue v;
@@ -187,6 +201,7 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
             if (shards >= 1 && shards <= 256)
                 m_source_shards[s.index_uid] = shards;
         }
+    std::vector<live_change> live;
     const json::jvalue* events = value_at(*body, "events");
     const json::jvalue* next = value_at(*body, "next");
     size_t changes = 0;
@@ -204,6 +219,36 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
                 s.copying = true;
                 s.seen.clear();
             }
+            // A live field's value (x-socketley-live) flipped at once, beside the documents' tasks: {"id", "field",
+            // "value"}, a string, a boolean or null.
+            if (ev.name == "live")
+            {
+                const json::jvalue* d = value_at(e, "data");
+                const json::jvalue* id = d ? value_at(*d, "id") : nullptr;
+                const json::jvalue* field = d ? value_at(*d, "field") : nullptr;
+                const json::jvalue* value = d ? value_at(*d, "value") : nullptr;
+                const json::jvalue* all = d ? value_at(*d, "all") : nullptr;
+                const bool every = all && all->k == json::jvalue::kind::boolean && all->b;
+                const json::jvalue* snap = d ? value_at(*d, "snapshot") : nullptr;
+                const bool snapshot = snap && snap->k == json::jvalue::kind::boolean && snap->b;
+                uint64_t at = 0;
+                std::from_chars(ev.id.data(), ev.id.data() + ev.id.size(), at);
+                // A snapshot speaks for every live value as of its number; a change of the history before it is old.
+                if (snapshot && every)
+                    s.live_at = at;
+                if (!snapshot && at <= s.live_at)
+                    continue;
+                if ((every || (id && id->k == json::jvalue::kind::string)) && field && field->k == json::jvalue::kind::string)
+                {
+                    live_change c{every ? std::string() : id->s, field->s, std::nullopt};
+                    if (value && value->k == json::jvalue::kind::string)
+                        c.value = value->s;
+                    else if (value && value->k == json::jvalue::kind::boolean)
+                        c.value = value->b ? "true" : "false";
+                    live.push_back(std::move(c));
+                }
+                continue;
+            }
             if (const json::jvalue* d = value_at(e, "data"))
                 write_json(ev.data, *d);
             std::vector<socketley::stream::db_change> got;
@@ -214,6 +259,15 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
                 s.pending.push_back(std::move(c));
             }
         }
+    if (!live.empty())
+        live_everywhere(s.index_uid, live);
+    // The live values asked for came with this answer: the searches waiting for them go on.
+    if (s.live_asking)
+    {
+        s.live_asking = false;
+        s.live_synced = true;
+        live_came(s.index_uid);
+    }
     s.after.clear();
     s.at = 0;
     bool more = false;
@@ -782,6 +836,57 @@ bool search_run::storage_wait(const request& r, const std::string& uid, bool ver
         m_http.resume(c);
     });
     return true;
+}
+
+bool search_run::live_wait(const request& r, const std::string& uid)
+{
+    if (m_live_retry || !m_serving)
+        return false;
+    const int64_t now = wall_now_ms();
+    bool waiting = false;
+    for (const auto& [key, src] : m_sources)
+        if (src.index_uid == uid && src.live && !src.live_synced && now - src.created_ms < live_wait_ms)
+            waiting = true;
+    if (!waiting)
+        return false;
+    auto c = m_serving;
+    auto again = std::make_shared<request>(r);
+    const int64_t started = now_ns();
+    m_live_waiters[uid].push_back([this, c, again, started] {
+        if (c->dead)
+        {
+            c->waiting = false;
+            return;
+        }
+        m_serving = c;
+        m_live_retry = true;
+        const response out = route(*again);
+        m_live_retry = false;
+        m_serving.reset();
+        if (out.deferred)
+            return;
+        count_request(*again, "meilisearch", out.status, started);
+        c->waiting = false;
+        answer(c, out, again->origin);
+        m_http.resume(c);
+    });
+    return true;
+}
+
+void search_run::live_came(const std::string& uid)
+{
+    // Every source of the index has its live values, or none waits any more.
+    const int64_t now = wall_now_ms();
+    for (const auto& [key, src] : m_sources)
+        if (src.index_uid == uid && src.live && !src.live_synced && now - src.created_ms < live_wait_ms)
+            return;
+    const auto it = m_live_waiters.find(uid);
+    if (it == m_live_waiters.end())
+        return;
+    auto waiting = std::move(it->second);
+    m_live_waiters.erase(it);
+    for (auto& go : waiting)
+        go();
 }
 
 }   // namespace socketley::search

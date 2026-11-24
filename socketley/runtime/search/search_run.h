@@ -634,6 +634,12 @@ private:
         std::string index_uid, target;
         uint32_t shard{0};
         bool sharded{false};
+        // The line has live fields: the first call after a start or a failed one asks the source for every live value
+        // first ("live":true), and the index's searches wait for that (live_wait) at most live_wait_ms.
+        bool live{false}, live_asking{false}, live_synced{false};
+        // The change number the source's live snapshot stood at: its history's live events up to it are passed over.
+        uint64_t live_at{0};
+        int64_t created_ms{0};
         std::unique_ptr<socketley::stream::cdc_reader> reader;
         bool asking{false};
         int64_t ask_at_ms{0};
@@ -655,6 +661,13 @@ private:
     void apply_source(const std::string& uid, db_source& s);
     // Keyed by the index, and `<index>#<shard>` for a shard after the first.
     std::map<std::string, db_source> m_sources;
+    // Searches of an index whose source's live values have not come yet, each run again once they have.
+    static constexpr int64_t live_wait_ms = 3000;
+    std::map<std::string, std::vector<std::function<void()>>> m_live_waiters;
+    bool m_live_retry{false};
+    // Whether a search of `uid` waits for its source's live values; true when `r` was put off until they come.
+    bool live_wait(const request& r, const std::string& uid);
+    void live_came(const std::string& uid);
     // How many shards a sharded source's runtime has, as its shard 0 says; one until it has.
     std::map<std::string, uint32_t> m_source_shards;
     // A storage's or mail runtime's rights over an index that follows it (source=storage://, mail://), for an account
@@ -680,6 +693,10 @@ private:
     std::map<uint64_t, std::function<void(request_status, std::string_view)>> m_storage_asks;
     // The rounds an answer has been run again for the storage: at most two, the tokens and then the hits' verdicts.
     int m_storage_rounds{0};
+    // Live values set on this shard's copy of every partition of `uid`, and from shard 0 on every other shard's too,
+    // as each answers searches from its own copies; how many changes this shard found its document for.
+    size_t live_everywhere(const std::string& uid, const std::vector<live_change>& changes);
+    size_t apply_live(const std::string& uid, const std::vector<live_change>& changes);
     // The storage or mail line of `uid`, null for an index that follows neither.
     const schema_line* storage_line(const std::string& uid) const;
     // Asks the storage for what an answer to `r` lacks -- the asker's tokens, or the verdicts of the keys the last run
@@ -896,7 +913,7 @@ private:
     struct figures
     {
         std::map<std::string, uint64_t, std::less<>> ops, apis, codes, no_hits;
-        uint64_t merges{0}, merge_bytes{0}, keys_refused{0};
+        uint64_t merges{0}, merge_bytes{0}, keys_refused{0}, live_changes{0};
         latency_histogram search_time, task_time;
         std::map<std::string, uint64_t, std::less<>> disk;
     };

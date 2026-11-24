@@ -1733,3 +1733,76 @@ TEST_CASE("a phrase is found in one field, never across the end of one field and
     // The last place is kept: the phrase that ends there is found.
     CHECK(ids(*ix->current(), q("\"f new\"")) == v{"1"});
 }
+
+TEST_CASE("live fields: a change flips a document's value without a new view, a search sees one state throughout")
+{
+    auto s = std::make_shared<index_settings>();
+    s->filterable = {{"online"}, {"t"}};
+    s->roles.live = {"online"};
+    auto ix = memory_index(s);
+    add(*ix, {R"({"id":"a","t":"x","online":true})", R"({"id":"b","t":"x"})", R"({"id":"c","t":"x","online":false})"});
+    const auto where = [&](const std::string& text) {
+        search_request r = q("");
+        r.limit = 100;
+        filter_node n;
+        filter_error e;
+        REQUIRE_MESSAGE(parse_filter(text, n, e), e.message);
+        r.filters.push_back(n);
+        auto got = ids(*ix->current(), r);
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    // The documents' own values seed the live field.
+    CHECK(where("online = true") == v{"a"});
+    CHECK(where("online = false") == v{"c"});
+    CHECK(where("online EXISTS") == v{"a", "c"});
+
+    // 1,000 changes leave the view the same object while the filters follow them.
+    const view* before = ix->current().get();
+    for (int i = 0; i < 1000; ++i)
+    {
+        const bool on = i % 2 == 0;
+        CHECK(ix->set_live({{"b", "online", std::string(on ? "true" : "false")}, {"a", "online", std::string(on ? "false" : "true")}}) == 2);
+    }
+    CHECK(ix->current().get() == before);
+    CHECK(where("online = true") == v{"a"});
+    CHECK(where("online = false") == v{"b", "c"});
+    // A value taken away, an unknown key or field changes nothing else.
+    CHECK(ix->set_live({{"c", "online", std::nullopt}, {"zz", "online", std::string("true")}, {"a", "t", std::string("y")}}) == 1);
+    CHECK(where("online EXISTS") == v{"a", "b"});
+    CHECK(ix->current().get() == before);
+
+    // A search holds the state it began with: a change while its scope stands is not seen by it.
+    {
+        const auto view_now = ix->current();
+        const live_scope scope(*view_now);
+        ix->set_live({{"b", "online", std::string("true")}});
+        const auto vals = view_now->values_ref("online");
+        const auto t = std::find(vals->strings.begin(), vals->strings.end(), "true");
+        REQUIRE(t != vals->strings.end());
+        CHECK_FALSE(vals->string_docs[static_cast<size_t>(t - vals->strings.begin())].contains(*view_now->find_key("b")));
+    }
+    CHECK(where("online = true") == v{"a", "b"});
+
+    // A live field is its source's: a document written again keeps its value whatever its text says; a new one takes
+    // its text's; a deleted one loses it.
+    add(*ix, {R"({"id":"a","t":"z"})", R"({"id":"b","t":"z","online":false})"});
+    CHECK(where("online = true") == v{"a", "b"});
+    CHECK(where("online = false").empty());
+    remove(*ix, "a");
+    add(*ix, {R"({"id":"d","t":"x"})", R"({"id":"e","t":"x","online":false})"});
+    CHECK(where("online EXISTS") == v{"b", "e"});
+    CHECK(where("online = false") == v{"e"});
+    // Facets count the live values.
+    search_request r = q("");
+    r.facets = {"online"};
+    search_result res;
+    search_error err;
+    REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+    REQUIRE(res.distribution.size() == 1);
+    std::map<std::string, uint64_t> counts;
+    for (const auto& [value, n] : res.distribution[0].second)
+        if (n)
+            counts[value] = n;
+    CHECK(counts == (std::map<std::string, uint64_t>{{"false", 1}, {"true", 1}}));
+}

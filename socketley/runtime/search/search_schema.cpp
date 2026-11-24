@@ -137,6 +137,12 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 filter = std::string(v);
             else if (k == "facets")
                 facets = std::string(v);
+            // live=a,b: fields a source changes often (online/offline), each a bitmap per value, filtered as any.
+            else if (k == "live")
+            {
+                add("x-socketley-live", list_json(v));
+                filter += (filter.empty() ? "" : ",") + std::string(v);
+            }
             else if (k == "sort")
                 add("sortableAttributes", list_json(v));
             else if (k == "distinct")
@@ -259,8 +265,8 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             }
             else
                 return fail("`" + std::string(k) +
-                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, segmentation, partitions, source, "
-                            "embedder, max_docs, max_bytes");
+                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, live, segmentation, partitions, "
+                            "source, embedder, max_docs, max_bytes");
         }
         // Stemming in the line's first language, which Snowball (or a light stemmer) must know.
         if (stem_on)

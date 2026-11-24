@@ -11,11 +11,21 @@ namespace socketley::idp
 
 void account_feed::changed(std::string_view id)
 {
-    m_history.emplace_back(++m_seq, std::string(id));
+    m_history.push_back({++m_seq, std::string(id), -1});
     if (m_history.size() > history_cap)
     {
         m_history.pop_front();
-        m_from = m_history.front().first;
+        m_from = m_history.front().seq;
+    }
+}
+
+void account_feed::presence(std::string_view id, bool online)
+{
+    m_history.push_back({++m_seq, std::string(id), static_cast<int8_t>(online ? 1 : 0)});
+    if (m_history.size() > history_cap)
+    {
+        m_history.pop_front();
+        m_from = m_history.front().seq;
     }
 }
 
@@ -36,7 +46,8 @@ std::string account_feed::doc_of(const account& a) const
     json::quote_into(d, a.field("name"));
     d += ",\"picture\":";
     json::quote_into(d, a.field("picture"));
-    d += std::string(",\"hidden\":") + (hidden ? "true" : "false") + ",\"disabled\":" + (a.disabled() ? "true" : "false");
+    d += std::string(",\"hidden\":") + (hidden ? "true" : "false") + ",\"disabled\":" + (a.disabled() ? "true" : "false") +
+         ",\"online\":" + (m_online && m_online(a.id) ? "true" : "false");
     if (hidden || a.disabled())
         d += ",\"_acl\":[\"g:admins\"]";
     return d + "}";
@@ -71,18 +82,34 @@ std::string account_feed::answer(std::string_view call)
     const auto put = [&](uint64_t at, const account& a) {
         add(at, "put", "{\"collection\":\"users\",\"id\":" + json::quote(a.id) + ",\"version\":0,\"doc\":" + doc_of(a) + "}");
     };
+    const auto live = [&](uint64_t at, std::string_view id, bool on, bool snapshot) {
+        add(at, "live", "{\"id\":" + json::quote(id) + ",\"field\":\"online\",\"value\":" + (on ? "true" : "false") +
+                            (snapshot ? ",\"snapshot\":true}" : "}"));
+    };
+    // A follower that begins (or comes back) asks for every account's presence first: all offline, then each online.
+    if (const json::jvalue* lv = json::member(*q, "live"); lv && lv->k == json::jvalue::kind::boolean && lv->b && m_online)
+    {
+        // As of the change numbered m_seq: the history's live events up to it say nothing this does not.
+        add(m_seq, "live", "{\"all\":true,\"field\":\"online\",\"value\":false,\"snapshot\":true}");
+        m_store.each([&](const account& a) {
+            if (m_online(a.id))
+                live(m_seq, a.id, true, true);
+        });
+    }
     std::string next;
     if (!after && has_since && since <= m_seq && since + 1 >= m_from)
     {
-        auto it = std::partition_point(m_history.begin(), m_history.end(), [&](const auto& h) { return h.first <= since; });
+        auto it = std::partition_point(m_history.begin(), m_history.end(), [&](const change& h) { return h.seq <= since; });
         uint64_t last = since;
         for (size_t n = 0; it != m_history.end() && n < limit; ++it, ++n)
         {
-            last = it->first;
-            if (const account* a = m_store.by_id(it->second))
+            last = it->seq;
+            if (it->live >= 0)
+                live(last, it->id, it->live == 1, false);
+            else if (const account* a = m_store.by_id(it->id))
                 put(last, *a);
             else
-                add(last, "delete", "{\"collection\":\"users\",\"id\":" + json::quote(it->second) + ",\"deleted\":true}");
+                add(last, "delete", "{\"collection\":\"users\",\"id\":" + json::quote(it->id) + ",\"deleted\":true}");
         }
         if (last > since)
             add(last, "synced", "{}");

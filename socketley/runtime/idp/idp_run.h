@@ -245,7 +245,7 @@ private:
     // The signed-in account the request's cookie names, null when there is none, it does not verify, or the
     // account has since been disabled, removed or signed out everywhere.
     const account* session_of(const request& rq, int64_t* auth_time = nullptr) const;
-    std::string session_cookie(const account& who, bool remember) const;
+    std::string session_cookie(const account& who, bool remember);
     std::string clear_cookie() const;
     std::string client_ip(const conn& c, const request& rq) const;
     bool barred(const std::string& ip, int64_t now);
@@ -375,6 +375,31 @@ private:
     people_directory m_people{m_accounts};
     // The accounts' change stream, made at the start on the shard that writes them when --search names a runtime.
     std::unique_ptr<account_feed> m_feed;
+    // Presence (the change stream's `online`): the sessions signed in this run, per account by sid, with their expiry
+    // in seconds and when given in milliseconds; kept by shard 0, which the other shards tell of theirs.
+    struct held_session
+    {
+        int64_t exp_s{0}, iat_ms{0};
+    };
+    std::unordered_map<std::string, std::unordered_map<std::string, held_session>> m_sessions;
+    int64_t m_sessions_swept_s{0};
+    // A session given (`on`) or ended; an account's first or last one tells the stream.
+    void note_session(const std::string& id, const std::string& sid, int64_t exp_s, bool on);
+    // The account's sessions ended since `before_ms` (a sign-out everywhere), or all where it is gone.
+    void end_sessions(const std::string& id, int64_t before_ms);
+    // The sessions past their expiry let go of, once a second.
+    void sweep_sessions(int64_t now_s);
+    // A session a request carried, signed in before this run (a restart) or at another shard: told to note_session()
+    // on the loop's next turn, each sid once.
+    void seen_session(const std::string& id, const std::string& sid, int64_t exp_s) const;
+    struct seen_one
+    {
+        std::string id, sid;
+        int64_t exp_s{0};
+    };
+    mutable std::vector<seen_one> m_seen;
+    mutable std::unordered_set<std::string> m_seen_sids;
+    bool online(std::string_view id) const;
     std::vector<client> m_clients;
     // The resource servers of --resources, as each names itself.
     std::vector<std::string> m_resources;

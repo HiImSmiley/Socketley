@@ -229,6 +229,12 @@ file holding one keeps the lines read before it, as any refused file does.
   recipients, date and text. An account of the idp finds its own mailbox and the folders shared with it to read,
   and a renamed folder's messages are sent again under its new name. IMAP SEARCH reads the messages, as without an
   index.
+- **Live fields** (`live=online` in a `--schema` line, `x-socketley-live`): a field a source changes often, each
+  value a bitmap that a change flips a bit of, set by `PATCH /indexes/<uid>/x-socketley-live` or a source's live
+  events, with no task and no text indexed again; filters and facets read it as any filterable field. On more
+  than one shard a change reaches every shard's copy. A source is asked for every live value whenever it is
+  followed anew, and searches wait for that, so a restart shows no stale value. An idp's accounts carry `online`,
+  true while one holds a session that is neither signed out nor expired.
 
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the

@@ -392,14 +392,29 @@ bool idp_run::start(std::string& why)
     // gave.
     const bool people = m_owner.get_search_builtin();
     if (!m_reader && !people && !m_owner.get_search_runtime().empty())
-        m_feed = std::make_unique<account_feed>(m_accounts, static_cast<uint64_t>(wall::now_ms()) * 1000);
+        m_feed = std::make_unique<account_feed>(m_accounts, static_cast<uint64_t>(wall::now_ms()) * 1000,
+                                                [this](std::string_view id) { return online(id); });
     if (people || m_feed)
         m_accounts.on_change(
             [this, people](std::string_view id) {
                 if (people)
                     m_people.changed(id);
-                if (m_feed)
-                    m_feed->changed(id);
+                if (!m_feed)
+                    return;
+                m_feed->changed(id);
+                // An account removed, or signed out everywhere, holds none of the sessions it held.
+                const std::string key(id);
+                if (m_sessions.count(key))
+                {
+                    const account* a = m_accounts.by_id(id);
+                    int64_t before = 0;
+                    if (a)
+                    {
+                        const std::string_view rb = a->field("revoked_before");
+                        std::from_chars(rb.data(), rb.data() + rb.size(), before);
+                    }
+                    end_sessions(key, a ? before : INT64_MAX);
+                }
             },
             [this, people] {
                 if (people)
@@ -464,6 +479,77 @@ bool idp_run::drained() const
 void idp_run::on_loop_turn()
 {
     m_http.on_loop_turn();
+    if (!m_seen.empty())
+    {
+        auto seen = std::move(m_seen);
+        m_seen.clear();
+        for (const seen_one& x : seen)
+            note_session(x.id, x.sid, x.exp_s, true);
+    }
+    if (!m_sessions.empty())
+        sweep_sessions(wall::now_sec_coarse());
+}
+
+void idp_run::note_session(const std::string& id, const std::string& sid, int64_t exp_s, bool on)
+{
+    // Shard 0 keeps the presence with the stream; another shard tells it.
+    if (m_reader)
+    {
+        shard_call c{shard_call::presence, id, {{"sid", sid}, {"on", on ? "1" : "0"}}, exp_s};
+        cross(0, c, [](bool, std::string_view) {});
+        return;
+    }
+    if (!m_feed)
+        return;
+    auto& held = m_sessions[id];
+    const bool was = !held.empty();
+    if (on)
+        held[sid] = held_session{exp_s, wall::now_ms()};
+    else
+        held.erase(sid);
+    const bool is = !held.empty();
+    if (!is)
+        m_sessions.erase(id);
+    if (was != is)
+        m_feed->presence(id, is);
+}
+
+void idp_run::end_sessions(const std::string& id, int64_t before_ms)
+{
+    const auto it = m_sessions.find(id);
+    if (it == m_sessions.end())
+        return;
+    std::erase_if(it->second, [&](const auto& kv) { return kv.second.iat_ms < before_ms; });
+    if (it->second.empty())
+    {
+        m_sessions.erase(it);
+        if (m_feed)
+            m_feed->presence(id, false);
+    }
+}
+
+void idp_run::sweep_sessions(int64_t now_s)
+{
+    if (now_s == m_sessions_swept_s)
+        return;
+    m_sessions_swept_s = now_s;
+    for (auto it = m_sessions.begin(); it != m_sessions.end();)
+    {
+        std::erase_if(it->second, [&](const auto& kv) { return kv.second.exp_s <= now_s; });
+        if (!it->second.empty())
+        {
+            ++it;
+            continue;
+        }
+        if (m_feed)
+            m_feed->presence(it->first, false);
+        it = m_sessions.erase(it);
+    }
+}
+
+bool idp_run::online(std::string_view id) const
+{
+    return m_sessions.count(std::string(id)) > 0;
 }
 
 std::string idp_run::stats() const
@@ -949,7 +1035,8 @@ const account* idp_run::session_of(const request& rq, int64_t* auth_time) const
     const std::string_view name = m_secure_cookie ? host_cookie_name : session_cookie_name;
     const int64_t now = wall::now_sec();
     const account* found = nullptr;
-    int64_t found_auth = 0;
+    int64_t found_auth = 0, found_exp = 0;
+    std::string found_sid;
     bool two = false;
     // Every cookie of the name the request carries, since a browser sends one per domain and path it was set for; two
     // that name different accounts are one planted beside the other, and neither is taken.
@@ -969,7 +1056,11 @@ const account* idp_run::session_of(const request& rq, int64_t* auth_time) const
                 return true;
             }
             if (!found)
+            {
                 found_auth = claim_int(c, "auth_time");
+                found_sid = sid;
+                found_exp = claim_int(c, "exp");
+            }
             found = a;
         }
         return false;
@@ -978,13 +1069,31 @@ const account* idp_run::session_of(const request& rq, int64_t* auth_time) const
         return nullptr;
     if (found && auth_time)
         *auth_time = found_auth;
+    // A session in use is a presence, also one signed in before this run began.
+    if (found && !found_sid.empty())
+        seen_session(found->id, found_sid, found_exp);
     return found;
 }
 
-std::string idp_run::session_cookie(const account& who, bool remember) const
+void idp_run::seen_session(const std::string& id, const std::string& sid, int64_t exp_s) const
+{
+    if (!m_feed && !m_reader)
+        return;
+    // Bounded: past it the sids are told again, which note_session() takes as what it already holds.
+    if (m_seen_sids.size() > 100000)
+        m_seen_sids.clear();
+    if (m_seen_sids.insert(sid).second)
+        m_seen.push_back({id, sid, exp_s});
+}
+
+std::string idp_run::session_cookie(const account& who, bool remember)
 {
     const int64_t now = wall::now_sec();
     const int64_t life = remember ? remember_secs : session_secs;
+    // Each session a presence while it lasts: online from here until it is signed out or expires.
+    const std::string sid = socketley::random_hex(12);
+    note_session(who.id, sid, now + life, true);
+    m_seen_sids.insert(sid);
     // What a proxy or a storage verifying the cookie on its own needs: the id, the username, an e-mail this provider
     // vouches for and the admin bit.
     const std::string body = "\"iss\":" + m_issuer_json + ",\"aud\":\"session\",\"sub\":" +
@@ -994,7 +1103,7 @@ std::string idp_run::session_cookie(const account& who, bool remember) const
                              (who.in_group("admins") ? "true" : "false") + ",\"iat\":" + std::to_string(now) +
                              ",\"iat_ms\":" + std::to_string(wall::now_ms()) +
                              ",\"auth_time\":" + std::to_string(now) + ",\"exp\":" + std::to_string(now + life) +
-                             ",\"sid\":" + socketley::json::quote(socketley::random_hex(12));
+                             ",\"sid\":" + socketley::json::quote(sid);
     const std::string token = sign_token(m_key, m_kid, "session+jwt", body);
     const std::string max_age = remember ? "; Max-Age=" + std::to_string(life) : std::string();
     std::string h = "Set-Cookie: " + std::string(session_cookie_name) + "=" + token + "; Path=/; HttpOnly; SameSite=Lax" + max_age;
@@ -3198,7 +3307,10 @@ void idp_run::logout(const std::shared_ptr<conn>& c, const request& rq)
                                        return f.first == std::string(signed_out_prefix) + sid;
                                    });
                         }))
+                    {
                         ending.emplace_back(a->id, sign_out_fields(*a, sid, claim_int(cl, "exp"), now));
+                        note_session(a->id, sid, claim_int(cl, "exp"), false);
+                    }
                 }
             return false;
         });
@@ -5000,6 +5112,21 @@ void idp_run::shard_answer(uint64_t ticket, std::string_view payload)
     ++m_c.crossings_served;
     switch (call.op)
     {
+        case shard_call::presence:
+        {
+            std::string sid;
+            bool on = false;
+            for (const auto& [k, v] : call.fields)
+            {
+                if (k == "sid")
+                    sid = v;
+                else if (k == "on")
+                    on = v == "1";
+            }
+            note_session(call.key, sid, call.at, on);
+            mgr->requests().complete_deferred(ticket, request_status::ok, {});
+            return;
+        }
         case shard_call::pending_take:
         {
             // Taken whole, so one shard at a time keeps it and a second step taken twice finds it once.

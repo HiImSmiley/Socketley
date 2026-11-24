@@ -132,6 +132,9 @@ struct field_roles
     // merges does not keep it, and the index cannot cut it again: a change of its text rules is refused.
     std::optional<std::vector<std::string>> stored;
     std::vector<std::string> unstored;
+    // x-socketley-live: fields whose values a source changes often (online/offline), each kept as a bitmap per value
+    // that a change flips a bit of, beside the documents and without a new view (live_state in index.h).
+    std::vector<std::string> live;
     bool stores_all() const { return (!stored || std::find(stored->begin(), stored->end(), "*") != stored->end()) && unstored.empty(); }
 };
 
