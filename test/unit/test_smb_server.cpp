@@ -1744,8 +1744,22 @@ TEST_CASE("server-side copy: a resume key names the source, COPYCHUNK_WRITE copi
     REQUIRE(a.read(d, 0, 100, got) == status::success);
     CHECK(got == std::string("0123456789qrstuvwxyz") + std::string(10, '\0') + "abcdef");
     // A chunk past the source's end, and one over the bounds, which the answer then names: 256 chunks, 1 MiB, 16 MiB.
-    copy(fsctl_srv_copychunk_write, {{{30, 0, 10}}}, h);
+    out = copy(fsctl_srv_copychunk_write, {{{30, 0, 10}}}, h);
     CHECK(h.status == status::invalid_view_size);
+    REQUIRE(out.size() == 12);
+    CHECK(g32(out, 0) == 0);
+    // Past the end at the second chunk: the first is written, and the answer says so (smbtorture
+    // copy_chunk_src_exceed_multi).
+    out = copy(fsctl_srv_copychunk_write, {{{0, 40, 4}}, {{30, 44, 10}}}, h);
+    CHECK(h.status == status::invalid_view_size);
+    REQUIRE(out.size() == 12);
+    CHECK(g32(out, 0) == 1);
+    CHECK(g32(out, 8) == 4);
+    // A chunk of nothing is no chunk: INVALID_PARAMETER with the bounds (copy_chunk_zero_length).
+    out = copy(fsctl_srv_copychunk_write, {{{0, 0, 0}}}, h);
+    CHECK(h.status == status::invalid_parameter);
+    REQUIRE(out.size() == 12);
+    CHECK(g32(out, 0) == 256);
     out = copy(fsctl_srv_copychunk_write, {{{0, 0, (1u << 20) + 1}}}, h);
     CHECK(h.status == status::invalid_parameter);
     REQUIRE(out.size() == 12);
@@ -1762,6 +1776,36 @@ TEST_CASE("server-side copy: a resume key names the source, COPYCHUNK_WRITE copi
     p32(bad, 0);
     ioctl(fsctl_srv_copychunk_write, d, bad, 12, h);
     CHECK(h.status == status::object_name_not_found);
+    // A target whose data its open may not write (attribute rights alone) takes no copy (copy_chunk_bad_access).
+    {
+        file_id dl;
+        REQUIRE(a.create("dst.bin", disp_open, 0, dl, 0x00120089 | 0x00000100 | 0x00000010) == status::success);
+        std::string in = key.substr(0, 24);
+        p32(in, 1);
+        p32(in, 0);
+        p64(in, 0);
+        p64(in, 0);
+        p32(in, 4);
+        p32(in, 0);
+        ioctl(fsctl_srv_copychunk_write, dl, in, 12, h);
+        CHECK(h.status == status::access_denied);
+        REQUIRE(a.close(dl) == status::success);
+    }
+    // SRV_COPYCHUNK also reads its target: FILE_READ_DATA there, FILE_EXECUTE not standing for it.
+    {
+        file_id dr;
+        REQUIRE(a.create("dst.bin", disp_open, 0, dr, 0x001F01FF & ~0x00000001u) == status::success);
+        std::string in = key.substr(0, 24);
+        p32(in, 1);
+        p32(in, 0);
+        p64(in, 0);
+        p64(in, 0);
+        p32(in, 4);
+        p32(in, 0);
+        ioctl(fsctl_srv_copychunk, dr, in, 12, h);
+        CHECK(h.status == status::access_denied);
+        REQUIRE(a.close(dr) == status::success);
+    }
     for (const file_id& f : {s, d})
         CHECK(a.close(f) == status::success);
     CHECK(a.store.objects["dst.bin"].substr(0, 10) == "0123456789");
@@ -3150,5 +3194,60 @@ TEST_CASE("an information class is answered only to an open with the access it n
     REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00100000 | 0x00000080) == status::success);   // READ_ATTRIBUTES
     CHECK(c.query_info(f, info_file, fi_basic, out) == status::success);
     CHECK(c.query_info(f, info_file, fi_all, out) == status::success);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("file controls ask the access Windows asks: a sparse flag, compression, a copy's target, and an interface list names no file")
+{
+    // smbtorture smb2.ioctl.sparse_perms, compress_notsup_set, copy_chunk_bad_access, bug14788.NETWORK_INTERFACE.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const auto ioctl = [&c](uint32_t ctl, const file_id& id, const std::string& in, header& h)
+    {
+        std::string b;
+        p16(b, 57);
+        p16(b, 0);
+        p32(b, ctl);
+        b += client::id_bytes(id);
+        p32(b, 64 + 56);
+        p32(b, static_cast<uint32_t>(in.size()));
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 4096);
+        p32(b, 1);
+        p32(b, 0);
+        c.send(cmd::ioctl, b + in, h);
+        return h.status;
+    };
+    header h;
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000010) == status::success);   // FILE_WRITE_EA alone
+    CHECK(ioctl(fsctl_set_sparse, f, std::string(1, '\1'), h) == status::access_denied);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x0012019f) == status::success);
+    std::string def;
+    p16(def, 1);   // COMPRESSION_FORMAT_DEFAULT
+    CHECK(ioctl(fsctl_set_compression, f, def, h) == status::not_supported);
+    std::string none;
+    p16(none, 0);
+    CHECK(ioctl(fsctl_set_compression, f, none, h) == status::success);
+    CHECK(ioctl(fsctl_query_network_interface_info, f, {}, h) == status::invalid_parameter);
+    REQUIRE(c.close(f) == status::success);
+    // Where the data lies is read of the file: FILE_READ_DATA, not attributes alone.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000080) == status::success);
+    std::string range;
+    p64(range, 0);
+    p64(range, 4096);
+    CHECK(ioctl(fsctl_query_allocated_ranges, f, range, h) == status::access_denied);
+    REQUIRE(c.close(f) == status::success);
+    // Zeroing bytes needs FILE_WRITE_DATA: appending alone may not.
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000004) == status::success);
+    CHECK(ioctl(fsctl_set_zero_data, f, range, h) == status::access_denied);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00000002) == status::success);
+    CHECK(ioctl(fsctl_set_zero_data, f, range, h) == status::success);
     REQUIRE(c.close(f) == status::success);
 }

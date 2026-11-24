@@ -27,18 +27,11 @@ smb2.getinfo.complex	a folder's named stream (testsmb2_dir:streamtwo): the drive
 smb2.getinfo.qfile_buffercheck	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED, which allinfo and dir /x pass over)
 smb2.getinfo.normalized	opens a folder in another case than it was made: the drive's shares are case-sensitive as S3 keys are (the root and the names themselves answer as Windows)
 smb2.getinfo.getinfo_access	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
-smb2.ioctl.copy_chunk_src_lock	open (share-lead, 2026-11-24): ioctl.c:944: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): ndr_pull_srv_copychunk_rsp
-smb2.ioctl.copy_chunk_bad_access	open (share-lead, 2026-11-24): ioctl.c:1397: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: FSCTL_SRV_COPYCHUNK
-smb2.ioctl.copy_chunk_src_exceed_multi	open (share-lead, 2026-11-24): ioctl.c:1682: ndr_ret was 11 (Buffer Size Error), expected 0 (NDR_ERR_SUCCESS): unmarshalling response
-smb2.ioctl.copy_chunk_zero_length	open (share-lead, 2026-11-24): ioctl.c:1880: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: bad zero-length chunk response
-smb2.ioctl.copy-chunk	open (share-lead, 2026-11-24): ioctl.c:2041: Expression `ok == 1' failed: copy_one_stream failed
-smb2.ioctl.compress_notsup_set	open (share-lead, 2026-11-24): ioctl.c:3105: status was NT_STATUS_INVALID_DEVICE_REQUEST, expected NT_STATUS_NOT_SUPPORTED: FSCTL_SET_COMPRESSION default
-smb2.ioctl.sparse_qar_truncated	open (share-lead, 2026-11-24): ioctl.c:3903: status was NT_STATUS_OK, expected STATUS_BUFFER_OVERFLOW: qar truncated
-smb2.ioctl.sparse_punch	open (share-lead, 2026-11-24): ioctl.c:4283: far_count was 1 (0x1), expected 0 (0x0): unexpected response len
-smb2.ioctl.sparse_perms	open (share-lead, 2026-11-24): ioctl.c:5116: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: FSCTL_SET_SPARSE permission
-smb2.ioctl.sparse_qar_ob1	open (share-lead, 2026-11-24): ioctl.c:5453: far_rsp[0].len was 65537 (0x10001), expected 65536 (0x10000): unexpected far len
-smb2.ioctl.bug14769	open (share-lead, 2026-11-24): ioctl.c:7131: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: smb2_ioctl_recv failed
-smb2.ioctl.bug14788.NETWORK_INTERFACE	open (share-lead, 2026-11-24): ioctl.c:7376: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: FSCTL_QUERY_NETWORK_INTERFACE_INFO
+smb2.ioctl.copy-chunk	not built: a server-side copy of a named stream (copy_one_stream)
+smb2.ioctl.sparse_qar_truncated	two data ranges looked for, one answered: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
+smb2.ioctl.sparse_punch	a punched hole still allocated: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
+smb2.ioctl.sparse_qar_ob1	a range not clipped at the hole after it: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
+smb2.ioctl.bug14769	FSCTL_SMBTORTURE_FSP_ASYNC_SLEEP is Samba's own test control, which no other server has
 smb2.lease.request	no lease on a named stream: a stream's opens are not in the handle table, so a lease would be one nothing breaks
 smb2.lease.v2_complex1	which of a client's connections carries a lease break is left to the server (MS-SMB2 3.3.4.7): the drive uses the one of the open holding the lease, the case wants the client's oldest
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)

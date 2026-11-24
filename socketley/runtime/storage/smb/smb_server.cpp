@@ -7171,6 +7171,13 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
     // Multichannel: the addresses a client may open its other channels to (MS-SMB2 3.3.5.15.11).
     if (q.ctl_code == fsctl_query_network_interface_info)
     {
+        // It names no file: a FileId other than all ones is INVALID_PARAMETER (MS-SMB2 3.3.5.15.11, smbtorture
+        // smb2.ioctl.bug14788.NETWORK_INTERFACE).
+        if (q.id != file_id{~uint64_t{0}, ~uint64_t{0}})
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
         if (!m_cfg.sessions)
         {
             r(status::not_supported, {});
@@ -7354,6 +7361,13 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 r(status::invalid_parameter, {});
                 return true;
             }
+            // FILE_WRITE_DATA, FILE_APPEND_DATA or FILE_WRITE_ATTRIBUTES (MS-FSA 2.1.5.10.33): writing EAs alone is
+            // not enough (smbtorture smb2.ioctl.sparse_perms).
+            if (!(o->access & (access_writes_data | 0x00000100u)))
+            {
+                r(status::access_denied, {});
+                return true;
+            }
             if (!changes())
                 return true;
             const bool on = q.input.empty() || q.input[0] != 0;
@@ -7396,7 +7410,10 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 r(status::invalid_parameter, {});
                 return true;
             }
-            if (o->at_ms || !o->writable)
+            // FILE_WRITE_DATA itself: appending, attributes or EAs alone may not zero bytes (MS-FSA 2.1.5.10.36,
+            // smbtorture smb2.ioctl.sparse_perms).
+            if (o->at_ms || !o->writable ||
+                !(o->access & (0x00000002 | 0x40000000 | access_generic_all | access_maximum)))
             {
                 r(o->at_ms ? status::media_write_protected : status::access_denied, {});
                 return true;
@@ -7453,6 +7470,13 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
             if (q.input.size() < 16 || o->directory)
             {
                 r(status::invalid_parameter, {});
+                return true;
+            }
+            // FILE_READ_DATA (MS-FSA 2.1.5.10.22): where a file's data lies is read of it (smbtorture
+            // smb2.ioctl.sparse_perms).
+            if (!(o->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum)))
+            {
+                r(status::access_denied, {});
                 return true;
             }
             const uint64_t off = le64(q.input, 0), len = le64(q.input, 8);
@@ -7618,7 +7642,9 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
             }
             if (!changes())
                 return true;
-            r(le16(q.input, 0) == 0 ? status::success : status::invalid_device_request,
+            // The volume says it compresses nothing (no FILE_FILE_COMPRESSION): setting none is a success, any other
+            // format NOT_SUPPORTED, as Windows answers (smbtorture smb2.ioctl.compress_notsup_set).
+            r(le16(q.input, 0) == 0 ? status::success : status::not_supported,
               le16(q.input, 0) == 0 ? build_ioctl(q.ctl_code, q.id, {}) : std::string{});
             return true;
         }
@@ -7801,9 +7827,11 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
         r(status::invalid_device_request, {});
         return;
     }
-    // SRV_COPYCHUNK_WRITE needs the target writable; SRV_COPYCHUNK readable too (3.3.5.15.6).
+    // SRV_COPYCHUNK_WRITE needs the target's data writable (FILE_WRITE_DATA or FILE_APPEND_DATA, not an attribute
+    // right alone); SRV_COPYCHUNK its data readable too, FILE_READ_DATA itself (3.3.5.15.6, smbtorture
+    // smb2.ioctl.copy_chunk_bad_access).
     const bool reads = o->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum);
-    if (!o->writable || (q.ctl_code == fsctl_srv_copychunk && !reads))
+    if (!o->writable || !(o->access & access_writes_data) || (q.ctl_code == fsctl_srv_copychunk && !reads))
     {
         r(status::access_denied, {});
         return;
@@ -7833,7 +7861,8 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
         const size_t at = 32 + size_t{24} * i;
         chunk c{le64(q.input, at), le64(q.input, at + 8), le32(q.input, at + 16)};
         total += c.len;
-        if (c.len > max_chunk || total > max_total)
+        // A chunk of nothing is no chunk (smbtorture smb2.ioctl.copy_chunk_zero_length, as Windows answers).
+        if (c.len == 0 || c.len > max_chunk || total > max_total)
         {
             r(status::invalid_parameter, answer(max_chunks, max_chunk, max_total));
             return;
@@ -7850,7 +7879,8 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
         r(status::object_name_not_found, {});
         return;
     }
-    if (!(src->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum)))
+    // Read from as a READ would be: FILE_READ_DATA or FILE_EXECUTE (smbtorture smb2.ioctl.copy_chunk_bad_access).
+    if (!(src->access & access_reads_data))
     {
         r(status::access_denied, {});
         return;
@@ -7896,24 +7926,36 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
     uint64_t src_size = src->staging ? src->staging->size() : src->n.size;
     if (!src->staging && src->handle)
         src->handle->staged_size(src_size);
+    // What fails answers with what was written before it, as the client reads (MS-SMB2 3.3.5.15.6.2): a chunk past
+    // the source's end ends the copy there with INVALID_VIEW_SIZE once the chunks before it are written, a lock in
+    // the way or a target too large before anything is (smbtorture smb2.ioctl.copy_chunk_src_exceed_multi,
+    // copy_chunk_src_lock).
     const uint64_t max = m_store.max_file_bytes();
-    for (const chunk& c : chunks)
+    uint32_t end_status = status::success;
+    for (size_t i = 0; i < chunks.size(); ++i)
     {
+        const chunk& c = chunks[i];
         if (c.from + c.len > src_size)
         {
-            r(status::invalid_view_size, {});
-            return;
+            chunks.resize(i);
+            end_status = status::invalid_view_size;
+            break;
         }
         if (c.to > max || c.len > max - c.to)
         {
-            r(status::file_too_large, {});
+            r(status::file_too_large, answer(0, 0, 0));
             return;
         }
         if ((src->handle && src->handle->blocked(c.from, c.len, false)) || (o->handle && o->handle->blocked(c.to, c.len, true)))
         {
-            r(status::file_lock_conflict, {});
+            r(status::file_lock_conflict, answer(0, 0, 0));
             return;
         }
+    }
+    if (chunks.empty() && end_status != status::success)
+    {
+        r(end_status, answer(0, 0, 0));
+        return;
     }
     struct state
     {
@@ -7921,11 +7963,14 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
         size_t at{0};
         uint32_t total{0};
         bool in_kernel{true};
+        // How the copy ends once its chunks are written: a success, or the chunk past the source's end.
+        uint32_t end_status{0};
         std::shared_ptr<std::string> buf = std::make_shared<std::string>();
         std::function<void()> step;
     };
     auto st = std::make_shared<state>();
     st->chunks = std::move(chunks);
+    st->end_status = end_status;
     const uint64_t dst_vid = o->id.volatile_id;
     auto alive = m_alive;
     // Each chunk read whole from the source, then written to the target; the answer once the last is on it.
@@ -7942,7 +7987,7 @@ void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
             return;
         if (st->at == st->chunks.size())
         {
-            r(status::success, answer(static_cast<uint32_t>(st->chunks.size()), 0, st->total));
+            r(st->end_status, answer(static_cast<uint32_t>(st->chunks.size()), 0, st->total));
             return;
         }
         open* from = open_of(src_vid);

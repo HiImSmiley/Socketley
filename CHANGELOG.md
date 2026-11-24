@@ -392,6 +392,16 @@ Three more come with the fleet:
   (x-amz-meta-mtime in the same form), and to the ns for NFS and rsync. SMB's FileBasicInformation
   takes each time as given (smbtorture's timestamps.time_t_*). An object written before keeps its
   times, read from the old field, which is still written where the times fit it.
+- SMB server-side copy (FSCTL_SRV_COPYCHUNK) answers a failure with what it
+  wrote before it: a chunk past the source's end copies the chunks before it and
+  ends with INVALID_VIEW_SIZE, a lock in the way FILE_LOCK_CONFLICT with nothing
+  written. A chunk of no bytes is INVALID_PARAMETER. Its target needs its data
+  writable (FILE_WRITE_DATA or FILE_APPEND_DATA, and for SRV_COPYCHUNK also
+  FILE_READ_DATA), and a source opened with FILE_EXECUTE alone may be copied.
+- SMB file controls ask the access Windows asks: FSCTL_SET_SPARSE a write right,
+  FSCTL_SET_ZERO_DATA FILE_WRITE_DATA, FSCTL_QUERY_ALLOCATED_RANGES
+  FILE_READ_DATA. FSCTL_SET_COMPRESSION with a format is NOT_SUPPORTED, and
+  FSCTL_QUERY_NETWORK_INTERFACE_INFO naming a file is INVALID_PARAMETER.
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
   own answer for the name, which may name an address that no longer answers; takes an answer that
   carries the name in another type only as the name's NODATA; and counts an AA answer that is an
