@@ -74,13 +74,17 @@ public:
     bool open(event_loop& loop, const std::string& dir, const recovery& rec, std::string& err);
 
     // Writes hard state, snapshot, truncation and entries of `r`, and calls `done` once all of it is fsynced; one at a time.
-    // False with failed() unset means `r` had nothing to write; false with it set means nothing may be sent.
+    // False with failed() and deferred() unset means `r` had nothing to write; false with failed() set means nothing
+    // may be sent, ever; false with deferred() set means the ring had no room this moment: nothing was written or
+    // begun, and the caller asks again with the same `r`, sending nothing of it until then.
     // A snapshot starts a new segment holding `n`'s whole log, after which the older segments and snapshots are deleted.
     bool persist(const ready& r, const node& n, done_fn done);
 
     bool busy() const { return m_inflight > 0 || m_done != nullptr; }
     // Set once a write or fsync failed; nothing more is written after that.
     bool failed() const { return m_failed; }
+    // The last persist() found the ring without room for its chain and wrote nothing.
+    bool deferred() const { return m_deferred; }
     const std::string& error() const { return m_error; }
 
     // Deregisters from the loop and returns the token to wait on before freeing, as cluster_discovery::retire() does.
@@ -135,6 +139,7 @@ private:
     std::vector<std::unique_ptr<unlink_op>> m_unlinks;
 
     bool        m_failed = false;
+    bool        m_deferred = false;
     std::string m_error;
     uint32_t    m_owner_token = 0;
     uint64_t    m_fsyncs = 0;

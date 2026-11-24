@@ -223,6 +223,8 @@ private:
 
     io_request  m_pump_req{};
     bool        m_pump_armed = false;
+    // m_pending is a ready the WAL deferred (the ring had no room), to be persisted before any other is taken.
+    bool        m_deferred = false;
 
     std::map<socketley::raft::node_id, std::unique_ptr<link>> m_out;
     std::unique_ptr<link>                          m_join_link;

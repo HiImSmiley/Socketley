@@ -578,7 +578,7 @@ void raft_host::arm_tick()
 
 void raft_host::arm_pump()
 {
-    if (m_pump_armed || m_stopped || !m_node || m_wal.busy() || !m_node->has_ready())
+    if (m_pump_armed || m_stopped || !m_node || m_wal.busy() || (!m_deferred && !m_node->has_ready()))
         return;
     // A no-op completion lands after everything already in the ring, so one ready gathers the whole turn: the group commit.
     m_pump_req = io_request{this, nullptr, -1, 0, op_nop};
@@ -761,23 +761,37 @@ void raft_host::maintain()
 void raft_host::pump()
 {
     m_pump_armed = false;
-    if (m_stopped || m_wal.busy() || !m_node->has_ready())
+    if (m_stopped || m_wal.busy() || (!m_deferred && !m_node->has_ready()))
         return;
 
-    m_pending = m_node->take_ready();
-    if (m_pending.soft)
+    // A ready the ring had no room for is asked again as it was: nothing of it was written, nothing sent.
+    if (!m_deferred)
     {
-        const raft::soft_state& s = *m_pending.soft;
-        if (s.role != m_soft.role || s.leader != m_soft.leader)
-            info("term " + std::to_string(s.term) + ": this node is " + role_name(s.role)
-                 + (s.leader ? ", leader " + describe(s.leader) : ", no leader known"));
-        m_soft = s;
+        m_pending = m_node->take_ready();
+        if (m_pending.soft)
+        {
+            const raft::soft_state& s = *m_pending.soft;
+            if (s.role != m_soft.role || s.leader != m_soft.leader)
+                info("term " + std::to_string(s.term) + ": this node is " + role_name(s.role)
+                     + (s.leader ? ", leader " + describe(s.leader) : ", no leader known"));
+            m_soft = s;
+        }
+        if (!m_pending.append.empty() || m_pending.truncate_from || m_pending.snap)
+            refresh_book();
     }
-    if (!m_pending.append.empty() || m_pending.truncate_from || m_pending.snap)
-        refresh_book();
 
     if (m_wal.persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); }))
+    {
+        m_deferred = false;
         return;
+    }
+    // The ring full this moment: the same ready at the next tick (on_tick arms the pump again).
+    if (m_wal.deferred())
+    {
+        m_deferred = true;
+        return;
+    }
+    m_deferred = false;
     if (m_wal.failed())
         return fail_stop(m_wal.error());
     after_persist(true);

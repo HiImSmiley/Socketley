@@ -586,6 +586,7 @@ io_request* wal::chain_req(uint8_t kind)
 
 bool wal::persist(const ready& r, const node& n, done_fn done)
 {
+    m_deferred = false;
     if (m_failed || busy() || !m_loop)
         return false;
 
@@ -606,11 +607,11 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
             append_entry(m_buf, e);
         if (m_buf.empty())
             return false;
-        // Refusing here, rather than writing nothing, is what keeps the caller from sending what was never made durable.
+        // A ring without room this moment (its completions not yet reaped) is no failure: deferred, so the caller sends
+        // nothing of `r` and asks again, rather than writing nothing and going on as though it were durable.
         if (!room(2))
         {
-            m_failed = true;
-            m_error  = "the ring has no room for a WAL write";
+            m_deferred = true;
             return false;
         }
         m_loop->submit_file_write(m_fd, m_buf.data(), static_cast<uint32_t>(m_buf.size()), m_off,
@@ -637,11 +638,18 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     append_seal(m_buf);
     m_next_len = m_buf.size();
 
+    // The ring's room first, so a deferred rotation leaves no files begun.
+    if (!room(6))
+    {
+        m_buf.clear();
+        m_deferred = true;
+        return false;
+    }
     // Creating the two files is the one synchronous step: open(O_CREAT) touches only the cached directory.
     m_tmp_fd = ::open(m_tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     const std::string next_path = m_dir + "/" + segment_name(m_next_seq);
     m_next_fd = ::open(next_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (m_tmp_fd < 0 || m_next_fd < 0 || !room(6))
+    if (m_tmp_fd < 0 || m_next_fd < 0)
     {
         m_failed = true;
         m_error  = "cannot start a WAL segment in " + m_dir + ": " + std::strerror(errno);
