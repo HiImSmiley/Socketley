@@ -1,13 +1,8 @@
 # smbtorture 4.23.13 smb2 cases red against the drive, each with its reason (test_storage_drive_smbtorture.sh).
 # A case taken off when it is green; one marked open is a defect not fixed yet or not yet looked into.
-smb2.compound.related4	open (share-lead, 2026-11-24): compound.c:558: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_setinfo_file failed
-smb2.compound.related7	open (share-lead, 2026-11-24): compound.c:845: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: smb2_setinfo_file failed
-smb2.compound.related8	open (share-lead, 2026-11-24): compound.c:1010: status was NT_STATUS_FILE_CLOSED, expected NT_STATUS_OBJECT_NAME_NOT_FOUND: smb2_notify_recv failed
-smb2.compound.related9	open (share-lead, 2026-11-24): compound.c:1109: status was NT_STATUS_FILE_CLOSED, expected NT_STATUS_INVALID_PARAMETER: smb2_notify_recv failed
-smb2.compound.unrelated1	open (share-lead, 2026-11-24): compound.c:1526: Incorrect status NT_STATUS_OK - should be NT_STATUS_FILE_CLOSED
-smb2.compound.invalid1	open (share-lead, 2026-11-24): compound.c:1593: Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
-smb2.compound.invalid2	open (share-lead, 2026-11-24): compound.c:1679: Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_USER_SESSION_DELETED
-smb2.compound.invalid3	open (share-lead, 2026-11-24): compound.c:1749: Incorrect status NT_STATUS_OK - should be NT_STATUS_FILE_CLOSED
+smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
+smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
+smb2.compound.invalid2	the drive asks a 3.1.1 client to seal: a sealed frame speaks for its own session alone, so a message in it naming another is ACCESS_DENIED before the session is looked up
 smb2.connect.connect	the drive requires signing: Samba's client then wants USER_SESSION_DELETED signed, which no server can sign for a session it deleted
 smb2.create.gentest	open (share-lead, 2026-11-24): (create.c:223) Incorrect value for ok_mask 0x00ffcffe - should be 0x00efcf7e
 smb2.create.blob	open (share-lead, 2026-11-24): (create.c:458) Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
@@ -60,25 +55,13 @@ smb2.ioctl.sparse_perms	open (share-lead, 2026-11-24): ioctl.c:5116: status was 
 smb2.ioctl.sparse_qar_ob1	open (share-lead, 2026-11-24): ioctl.c:5453: far_rsp[0].len was 65537 (0x10001), expected 65536 (0x10000): unexpected far len
 smb2.ioctl.bug14769	open (share-lead, 2026-11-24): ioctl.c:7131: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: smb2_ioctl_recv failed
 smb2.ioctl.bug14788.NETWORK_INTERFACE	open (share-lead, 2026-11-24): ioctl.c:7376: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: FSCTL_QUERY_NETWORK_INTERFACE_INFO
-smb2.lease.request	open (share-lead, 2026-11-24): (lease.c:174): wrong value for (&io)->out.lease_response.lease_state got 0x0 - should be 0x7
-smb2.lease.statopen	open (share-lead, 2026-11-24): (lease.c:791): wrong value for (&io)->out.lease_response.lease_state got 0x7 - should be 0x3
-smb2.lease.statopen4	open (share-lead, 2026-11-24): test 2: access_mask: , expect_stat_open: no
-smb2.lease.oplock	open (share-lead, 2026-11-24): (lease.c:1298): wrong value for (&io)->out.lease_response.lease_state got 0x3 - should be 0x1
-smb2.lease.breaking3	open (share-lead, 2026-11-24): lease.c:2751: Expression `req2->state == SMB2_REQUEST_RECV' failed: req2 pending
-smb2.lease.v2_breaking3	open (share-lead, 2026-11-24): lease.c:2953: Expression `req2->state == SMB2_REQUEST_RECV' failed: req2 pending
-smb2.lease.breaking4	open (share-lead, 2026-11-24): lease.c:3068: Expression `req2->state == SMB2_REQUEST_DONE' failed: req2 done
+smb2.lease.request	no lease on a named stream: a stream's opens are not in the handle table, so a lease would be one nothing breaks
+smb2.lease.breaking3	open (share-h2, 2026-11-24): several opens waiting on one lease are judged again one by one after an acknowledgment, not together (Windows breaks RH to R before R to none)
+smb2.lease.v2_breaking3	open (share-h2, 2026-11-24): as smb2.lease.breaking3
 smb2.lease.v2_flags_parentkey	open (share-lead, 2026-11-24): (lease.c:2082): wrong value for (&c)->out.lease_response_v2.parent_lease_key.data[1] got 0x1f220ff2 - should be 0x0
-smb2.lease.v2_epoch2	open (share-lead, 2026-11-24): (lease.c:2204): wrong value for (&io)->out.lease_response_v2.lease_epoch got 0x0 - should be 0x4713
-smb2.lease.v2_epoch3	open (share-lead, 2026-11-24): (lease.c:2307): wrong value for (&io)->out.lease_response.lease_state got 0x0 - should be 0x5
-smb2.lease.v2_complex1	open (share-lead, 2026-11-24): (lease.c:3778): wrong value for (uintptr_t)lease_break_info.lease_transport got 0xd6498ce0 - should be 0xd6497470
-smb2.lease.v2_complex2	open (share-lead, 2026-11-24): lease.c:3892: Incorrect status NT_STATUS_OBJECT_NAME_NOT_FOUND - should be NT_STATUS_OK
-smb2.lease.v2_rename	open (share-lead, 2026-11-24): (lease.c:4299): wrong value for (&io)->out.lease_response_v2.lease_state got 0x0 - should be 0x3
+smb2.lease.v2_complex1	which of a client's connections carries a lease break is left to the server (MS-SMB2 3.3.4.7): the drive uses the one of the open holding the lease, the case wants the client's oldest
 smb2.lease.unlink	open (share-lead, 2026-11-24): (lease.c:4795): wrong value for lease_break_info.count got 0x0 - should be 0x1
-smb2.lease.rename_wait	open (share-lead, 2026-11-24): lease.c:4160: Incorrect status NT_STATUS_OBJECT_NAME_NOT_FOUND - should be NT_STATUS_OK
 smb2.lease.v2_rename_target_overwrite	open (share-lead, 2026-11-24): lease.c:4395: Incorrect status NT_STATUS_OK - should be NT_STATUS_ACCESS_DENIED
-smb2.lease.initial_delete_tdis	open (share-lead, 2026-11-24): (lease.c:5318): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd6493170
-smb2.lease.initial_delete_logoff	open (share-lead, 2026-11-24): (lease.c:5397): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd649d450
-smb2.lease.initial_delete_disconnect	open (share-lead, 2026-11-24): (lease.c:5473): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0xd648f2f0
 smb2.lease.rename_dir_openfile	open (share-lead, 2026-11-24): lease.c:5831: Expression `ret' failed: test failed
 smb2.lease.lease-epoch	open (share-lead, 2026-11-24): lease.c:5918: c.out.lease_response_v2.lease_state was 1 (0x1), expected 0 (0x0): Bad lease level
 smb2.lock.cancel-logoff	open (share-lead, 2026-11-24): lock.c:1166: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_FILE_CLOSED: (lock.c:1166)
