@@ -165,8 +165,10 @@ public:
     fs_err admit(std::string_view key, uint64_t id, const open_ask& ask, int64_t now_ms, open_got& got,
                  std::vector<lease_break>& breaks);
     // The client acknowledged a break of its lease `lease`, held by open `id`, caching `state` now; stale for a lease
-    // not being broken, not_supported for a state the break did not leave it.
-    fs_err ack(uint64_t id, std::string_view lease, uint32_t state, std::string& key);
+    // not being broken, not_supported for a state the break did not leave it. A change that came during the break and
+    // wants the lease lower breaks it on: `breaks` what to tell.
+    fs_err ack(uint64_t id, std::string_view lease, uint32_t state, std::string& key, int64_t now_ms,
+               std::vector<lease_break>& breaks);
     // A write, a size change, a byte-range lock or a removal of `key` through lease `mine` (empty for none, or
     // another protocol): every other lease and a level II oplock, its own too, is broken to none, nothing waiting
     // for an acknowledgment.
@@ -264,6 +266,10 @@ private:
         // acknowledgment comes (handles and writes; reads by that open itself after).
         bool        has_required{false};
         uint32_t    required{0};
+        // What a change during the break asks it lower than it was told (a WRITE, a name made in its folder), ~0 for
+        // nothing: the acknowledgment is of the state told, and the lease is broken on to this once it comes
+        // (MS-SMB2 3.3.4.7: a break is not told twice at once).
+        uint32_t    then_to{~0u};
     };
     // A break of `l` to `to`: told, and waited for when it takes caching of writes or handles away.
     // `next` a break that goes on from the last one (what an open needed that came during it), in the same epoch.

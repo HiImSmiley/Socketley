@@ -598,12 +598,15 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             if (!r.u64(id) || !r.bytes(lease, 64) || !r.u32(state))
                 break;
             std::string key;
-            const fs::fs_err s = m_handles.ack(id, lease, state, key);
+            std::vector<fs::lease_break> breaks;
+            const fs::fs_err s = m_handles.ack(id, lease, state, key, now, breaks);
             if (s != fs::fs_err::ok)
             {
                 answer(err_reply(s));
                 return;
             }
+            // A WRITE that came during the break breaks the lease on once it is acknowledged.
+            breaks_sent(std::move(breaks));
             state_told({key}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }

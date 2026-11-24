@@ -159,10 +159,11 @@ TEST_CASE("leases: granted alone, broken for a second client in stages, waited f
     REQUIRE(t.admit("b/k", 4, asking(use_read, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
     CHECK(got.breaking);
     std::string key;
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
     // An acknowledgment of more than the break leaves is refused; the right one ends it.
-    CHECK(t.ack(1, "L1", R | H | W, key) == fs_err::not_supported);
-    REQUIRE(t.ack(1, "L1", R | H, key) == fs_err::ok);
-    CHECK(t.ack(1, "L1", R | H, key) == fs_err::stale);
+    CHECK(t.ack(1, "L1", R | H | W, key, 0, acked) == fs_err::not_supported);
+    REQUIRE(t.ack(1, "L1", R | H, key, 0, acked) == fs_err::ok);
+    CHECK(t.ack(1, "L1", R | H, key, 0, acked) == fs_err::stale);
     REQUIRE(t.admit("b/k", 3, asking(use_read, use_all, "L2", R | H), 0, got, br) == fs_err::ok);
     CHECK(got.lease_state == (R | H));
     // A write through L2 breaks L1's reads (MS-FSA 2.1.4.12, WRITE), and handles alone are no state of a file's lease
@@ -226,7 +227,8 @@ TEST_CASE("leases: an upgrade is had whole or not at all, a share-mode conflict 
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == R);
     std::string key;
-    REQUIRE(t.ack(4, "L1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(4, "L1", R, key, 0, acked) == fs_err::ok);
     br.clear();
     CHECK(t.admit("b/k", 5, asking(use_read, use_all), 0, got, br) == fs_err::sharing);
     CHECK(br.empty());
@@ -242,7 +244,7 @@ TEST_CASE("leases: an upgrade is had whole or not at all, a share-mode conflict 
     CHECK(t.admit("b/k", 7, asking(use_read, use_all), 0, got, br) == fs_err::breaking);
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == R);
-    REQUIRE(t.ack(6, "o1", R, key) == fs_err::ok);
+    REQUIRE(t.ack(6, "o1", R, key, 0, acked) == fs_err::ok);
     REQUIRE(t.admit("b/k", 7, asking(use_read, use_all), 0, got, br) == fs_err::ok);
     CHECK(breaks_on_write(t.leases_of("b/k"), "o1"));
     br = t.written("b/k", "o1", 0);
@@ -306,7 +308,8 @@ TEST_CASE("handle caching by default; a file's rename breaks the handles other l
     CHECK(t.renaming("b/k", "L2", 0, br) == fs_err::breaking);
     CHECK(br.empty());
     std::string key;
-    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(1, "L1", R, key, 0, acked) == fs_err::ok);
     CHECK(t.renaming("b/k", "L2", 0, br) == fs_err::ok);
     CHECK(t.leases_of("b/k") == std::vector<lease_entry>{{"L1", R, false}, {"L2", R | H, false}});
     // And a rename through L1 breaks L2's.
@@ -405,7 +408,8 @@ TEST_CASE("leases: an open beyond a stat open's access breaks writes, one to del
     CHECK(br[0].to == R);
     CHECK(br[0].ack);
     std::string key;
-    REQUIRE(u.ack(1, "L1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(u.ack(1, "L1", R, key, 0, acked) == fs_err::ok);
     CHECK(u.admit("b/u", 3, del, 0, got, br) == fs_err::ok);
 }
 
@@ -450,7 +454,8 @@ TEST_CASE("leases and oplocks on one file: an oplock beside a lease that caches 
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == (R | H));
     std::string key;
-    REQUIRE(w.ack(1, "L1", R | H, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(w.ack(1, "L1", R | H, key, 0, acked) == fs_err::ok);
     REQUIRE(w.admit("b/st", 2, asking(use_read | use_write, use_all, "L2", R | H | W), 0, got, br) == fs_err::ok);
     CHECK(got.lease_state == (R | H));
 }
@@ -502,7 +507,8 @@ TEST_CASE("leases: a break under way is acknowledged as it was told; an open tha
     CHECK(br.empty());
     // The acknowledgment of R, as told, is taken; the overwrite asked again breaks R to none.
     std::string key;
-    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(1, "L1", R, key, 0, acked) == fs_err::ok);
     CHECK(t.admit("b/n", 3, over, 0, got, br) == fs_err::ok);
     REQUIRE(br.size() == 1);
     CHECK(br[0].from == R);
@@ -597,7 +603,8 @@ TEST_CASE("oplocks: a write keeps its writer's batch oplock and ends its level I
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == R);
     std::string key;
-    REQUIRE(v.ack(1, "O1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(v.ack(1, "O1", R, key, 0, acked) == fs_err::ok);
     br.clear();
     CHECK(v.admit("b/o", 2, over, 0, got, br) == fs_err::ok);
     CHECK(br.empty());
@@ -623,7 +630,8 @@ TEST_CASE("an open of attributes alone that made the file is granted its batch o
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == R);
     std::string key;
-    REQUIRE(t.ack(1, "O1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(1, "O1", R, key, 0, acked) == fs_err::ok);
     REQUIRE(t.admit("b/a", 2, normal, 0, got, br) == fs_err::ok);
     // Level II on the wire: reads, no writes (connection::oplock_of_cached).
     CHECK((got.lease_state & R) != 0);
@@ -672,7 +680,8 @@ TEST_CASE("a rename that would replace a file open elsewhere waits for its lease
     CHECK(br[0].to == (R | W));
     // Acknowledged, the file still open: refused, and asked again with no handles cached, at once.
     std::string key;
-    REQUIRE(t.ack(2, "L2", R | W, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(2, "L2", R | W, key, 0, acked) == fs_err::ok);
     br.clear();
     CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::access);
     CHECK(br.empty());
@@ -724,7 +733,8 @@ TEST_CASE("a folder's rename breaks the handles leases cache under it, is refuse
     CHECK(br.empty());
     // Acknowledged, the file still open: refused.
     std::string key;
-    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(1, "L1", R, key, 0, acked) == fs_err::ok);
     CHECK(t.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::access);
     // Its client closed it on the break: the rename begins.
     t.release(1);
@@ -760,7 +770,8 @@ TEST_CASE("leases: opens waiting on one lease are broken for in steps, handles a
     CHECK(t.admit("b/s", 3, over, 0, got, br) == fs_err::breaking);
     CHECK(br.empty());
     std::string key;
-    REQUIRE(t.ack(1, "L1", R | H, key) == fs_err::ok);
+    std::vector<lease_break> acked;   // what an acknowledgment breaks on (none here)
+    REQUIRE(t.ack(1, "L1", R | H, key, 0, acked) == fs_err::ok);
     reader.waited = over.waited = true;
     br.clear();
     CHECK(t.admit("b/s", 2, reader, 0, got, br) == fs_err::breaking);
@@ -773,7 +784,7 @@ TEST_CASE("leases: opens waiting on one lease are broken for in steps, handles a
     br.clear();
     CHECK(t.admit("b/s", 3, over, 0, got, br) == fs_err::breaking);
     CHECK(br.empty());
-    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    REQUIRE(t.ack(1, "L1", R, key, 0, acked) == fs_err::ok);
     br.clear();
     CHECK(t.admit("b/s", 2, reader, 0, got, br) == fs_err::ok);
     CHECK(br.empty());
@@ -800,4 +811,37 @@ TEST_CASE("oplocks: a level II held as RH (granted beside another open) is ended
     br = t.written("b/o", "O1", 0);
     REQUIRE(br.size() == 1);
     CHECK(br[0].to == 0);
+}
+
+TEST_CASE("leases: a WRITE while a lease is being broken -- its acknowledgment of the state told is taken, and the lease "
+          "is broken on to none then (an NFS write beside a SMB client's lease)")
+{
+    handle_table t;
+    t.grant_handles(true);
+    open_got got;
+    std::vector<lease_break> br;
+    // A SMB client alone with the file: R, H and W.
+    REQUIRE(t.admit("b/k", 1, asking(use_read, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | H | W));
+    // Another client's open to write, which may not wait (NFS's): L1 is told to RH, and the open goes on.
+    open_ask nfs = asking(use_read | use_write, use_all);
+    nfs.may_wait = false;
+    REQUIRE(t.admit("b/k", 2, nfs, 0, got, br) == fs_err::ok);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == (R | H));
+    const uint16_t first = br[0].epoch;
+    // Its WRITE before L1 acknowledged: nothing told twice at once.
+    CHECK(t.written("b/k", "", 0).empty());
+    // The acknowledgment of RH is the one taken, and L1 is broken on to none: its reads are stale.
+    std::string key;
+    std::vector<lease_break> acked;
+    REQUIRE(t.ack(1, "L1", R | H, key, 0, acked) == fs_err::ok);
+    REQUIRE(acked.size() == 1);
+    CHECK(acked[0].from == (R | H));
+    CHECK(acked[0].to == 0u);
+    // A break of its own, a new epoch: Linux's cifs takes one of the epoch it acknowledged for that one again.
+    CHECK(acked[0].epoch == first + 1);
+    acked.clear();
+    REQUIRE(t.ack(1, "L1", 0, key, 0, acked) == fs_err::ok);
+    CHECK(acked.empty());
 }

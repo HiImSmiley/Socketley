@@ -721,7 +721,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     return fs_err::ok;
 }
 
-fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std::string& key)
+fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std::string& key, int64_t now_ms,
+                         std::vector<lease_break>& breaks)
 {
     const auto k = m_keys.find(id);
     if (k == m_keys.end())
@@ -742,6 +743,17 @@ fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std
         l.breaking = false;
         if (l.has_required && (state & ~l.required) == 0)
             l.has_required = false;
+        // A WRITE or a name made in its folder while it was being broken: on, to what that asks.
+        if (l.then_to != ~0u)
+        {
+            const uint32_t to = l.level_only ? std::min(l.state, l.then_to) : grantable(l.state & l.then_to);
+            l.then_to = ~0u;
+            // A break of its own, with a new epoch: a change, not an open that waited on the last break (which keeps
+            // it, v2_breaking3). Linux's cifs takes a break of the epoch it holds for the one it already acknowledged,
+            // and keeps caching (test_storage_drive_smb_nfs).
+            if (to != l.state)
+                break_to(l, to, now_ms, breaks);
+        }
         return fs_err::ok;
     }
     return fs_err::stale;
@@ -763,9 +775,10 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
         // A level II is any oplock without writes (RH as one beside other opens is granted).
         if (!mine.empty() && l.key == mine && (!l.level_only || (l.state & cache_write)))
             continue;
+        // One being broken is acknowledged as it was told, and broken on to none then (ack).
         if (l.breaking)
         {
-            l.breaking_to = 0;
+            l.then_to = 0;
             continue;
         }
         if (l.state != 0)
@@ -787,7 +800,7 @@ std::vector<lease_break> handle_table::child_changed(std::string_view folder, in
             continue;
         if (l.breaking)
         {
-            l.breaking_to &= cache_handle;
+            l.then_to = (l.then_to == ~0u ? l.breaking_to : l.then_to) & cache_handle;
             continue;
         }
         break_to(l, l.state & cache_handle, now_ms, out);
@@ -931,6 +944,7 @@ std::vector<std::string> handle_table::expire(int64_t now_ms)
             {
                 l.state = 0;
                 l.breaking = false;
+                l.then_to = ~0u;
                 any = true;
             }
         if (any)

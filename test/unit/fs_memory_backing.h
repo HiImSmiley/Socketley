@@ -450,9 +450,13 @@ public:
         void ack(uint32_t state, std::function<void(fs_err)> cb) override
         {
             std::string k;
-            const fs_err e = table->ack(id, lease, state, k);
+            std::vector<lease_break> br;
+            const fs_err e = table->ack(id, lease, state, k, *alive ? owner->now_ms : 0, br);
             if (e == fs_err::ok && *alive)
+            {
+                owner->breaks_sent(std::move(br));
                 owner->locks_changed();
+            }
             cb(e);
         }
         // Where another open's ask to have this one's writes committed goes: kept, for a test to ask as the storage's
