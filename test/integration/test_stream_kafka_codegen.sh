@@ -7,7 +7,7 @@
 #
 # What each part would catch:
 #   * kafka_messages.{h,cpp} edited by hand, or the generator changed and its output not checked in
-#   * a specification file under spec/ updated without the codecs written again
+#   * a specification file under spec/ updated without the codecs written again, or without test_kafka_codec's cases
 #   * the topic settings table out of step with the Kafka release named (only where that release is installed)
 set -uo pipefail
 
@@ -25,6 +25,9 @@ command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit
 
 out=$(python3 "$ROOT/scripts/kafka_codegen.py" --check 2>&1) && ok \
     || bad "kafka_messages.{h,cpp} are what kafka_codegen.py writes from spec/" "$out"
+# test_kafka_codec's round-trip cases, from the same spec/: a message or version added there is taken round too.
+out=$(python3 "$ROOT/scripts/kafka_codec_cases.py" --check 2>&1) && ok \
+    || bad "test/unit/kafka_codec_cases.inc is what kafka_codec_cases.py writes from spec/" "$out"
 
 # The settings table against the Kafka release the comparison tests use (lib_kafka.sh's KAFKA_HOME), where it is.
 KAFKA_HOME="${KAFKA_HOME:-${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}/../kafka}"

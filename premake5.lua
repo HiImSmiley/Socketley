@@ -5682,6 +5682,40 @@ project "test_util"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Every Kafka message at every version, encoded, decoded and encoded again ───
+-- Its cases are written by scripts/kafka_codec_cases.py from the specifications kafka_codegen.py reads.
+
+project "test_kafka_codec"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_kafka_codec.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_stream"
     kind "ConsoleApp"
     language "C++"
