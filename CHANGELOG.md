@@ -422,6 +422,14 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB named streams: a stream is opened in any case of its name and keeps the
+  case it was made in; a file overwritten or superseded keeps none of them; a
+  stream, or a folder's ::$DATA, asked for as a folder is NOT_A_DIRECTORY, and a
+  folder's ::$DATA otherwise FILE_IS_A_DIRECTORY, as Windows answers.
+- SMB QUERY_INFO answers an information class only to an open with the access
+  it needs, as Windows does: basic, all, network-open and attribute-tag
+  information need FILE_READ_ATTRIBUTES, extended attributes FILE_READ_EA, the
+  security descriptor READ_CONTROL.
 - SMB QUERY_INFO answers INFO_LENGTH_MISMATCH below the size Windows declares
   for a class with a name or list (FILE_NAME_INFORMATION 8 bytes,
   FILE_ALL_INFORMATION 104, FILE_STREAM_INFORMATION 32, FILE_FS_VOLUME_INFORMATION

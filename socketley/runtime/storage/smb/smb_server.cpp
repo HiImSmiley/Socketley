@@ -3354,9 +3354,10 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
     tree& t = s.trees.at(tid);
     const bool ro = t.share.read_only || (s.who.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
+    // A named stream is no folder (smbtorture smb2.streams.dir: NOT_A_DIRECTORY, as Windows answers).
     if ((ro && writes) || (q.options & opt_directory))
     {
-        r(ro && writes ? status::access_denied : status::invalid_parameter, {});
+        r(ro && writes ? status::access_denied : status::not_a_directory, {});
         return;
     }
     const fs::share share = t.share;
@@ -3365,112 +3366,127 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
     // The stream once its file is there: what it holds, by the disposition, and the open.
     const auto with_file = [this, alive, w, sid, tid, q, key, stream, share, who, writes, r](fs::node n, bool made)
     {
-        m_store.read_stream(who, share, key, stream, [this, alive, w, sid, tid, q, key, stream, n, writes, made, r](
-                                                         fs::fs_err e, std::string bytes)
+        // A stream's name is matched in any case and keeps the case it was made in (smbtorture smb2.streams.io, as
+        // Windows): the name asked is the one the file has, if it has it.
+        m_store.stream_names(who, share, key, [this, alive, w, sid, tid, q, key, stream, share, who, writes, r, n, made](
+                                                    fs::fs_err, std::vector<std::string> names)
         {
             if (!*alive)
                 return;
-            const auto si = m_sessions.find(sid);
-            if (si == m_sessions.end() || !si->second.trees.contains(tid))
-            {
-                r(status::network_name_deleted, {});
-                return;
-            }
-            if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
-            {
-                r(status_of(e), {});
-                return;
-            }
-            const bool exists = e == fs::fs_err::ok;
-            uint32_t action = action_opened;
-            bool fresh = false;
-            switch (q.disposition)
-            {
-                case disp_open:
-                    if (!exists)
-                    {
-                        r(status::object_name_not_found, {});
-                        return;
-                    }
+            std::string stream_as = stream;
+            for (const std::string& have : names)
+                if (same_name(have, stream))
+                {
+                    stream_as = have;
                     break;
-                case disp_create:
-                    if (exists)
-                    {
-                        r(status::object_name_collision, {});
-                        return;
-                    }
-                    action = action_created;
-                    fresh = true;
-                    break;
-                case disp_open_if:
-                    if (!exists)
-                    {
+                }
+            m_store.read_stream(who, share, key, stream_as, [this, alive, w, sid, tid, q, key, stream = stream_as, n,
+                                                             writes, made, r](fs::fs_err e, std::string bytes)
+            {
+                if (!*alive)
+                    return;
+                const auto si = m_sessions.find(sid);
+                if (si == m_sessions.end() || !si->second.trees.contains(tid))
+                {
+                    r(status::network_name_deleted, {});
+                    return;
+                }
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+                {
+                    r(status_of(e), {});
+                    return;
+                }
+                const bool exists = e == fs::fs_err::ok;
+                uint32_t action = action_opened;
+                bool fresh = false;
+                switch (q.disposition)
+                {
+                    case disp_open:
+                        if (!exists)
+                        {
+                            r(status::object_name_not_found, {});
+                            return;
+                        }
+                        break;
+                    case disp_create:
+                        if (exists)
+                        {
+                            r(status::object_name_collision, {});
+                            return;
+                        }
                         action = action_created;
                         fresh = true;
-                    }
-                    break;
-                case disp_overwrite:
-                    if (!exists)
-                    {
-                        r(status::object_name_not_found, {});
+                        break;
+                    case disp_open_if:
+                        if (!exists)
+                        {
+                            action = action_created;
+                            fresh = true;
+                        }
+                        break;
+                    case disp_overwrite:
+                        if (!exists)
+                        {
+                            r(status::object_name_not_found, {});
+                            return;
+                        }
+                        action = action_overwritten;
+                        fresh = true;
+                        break;
+                    case disp_overwrite_if:
+                    case disp_supersede:
+                        action = exists ? (q.disposition == disp_supersede ? action_superseded : action_overwritten)
+                                        : action_created;
+                        fresh = true;
+                        break;
+                    default:
+                        r(status::invalid_parameter, {});
                         return;
-                    }
-                    action = action_overwritten;
-                    fresh = true;
-                    break;
-                case disp_overwrite_if:
-                case disp_supersede:
-                    action = exists ? (q.disposition == disp_supersede ? action_superseded : action_overwritten)
-                                    : action_created;
-                    fresh = true;
-                    break;
-                default:
-                    r(status::invalid_parameter, {});
-                    return;
-            }
-            if (fresh && !writes)
-            {
-                r(status::access_denied, {});
-                return;
-            }
-            (void)made;
-            open o;
-            o.id = {persistent_id(), m_next_open};
-            ++m_next_open;
-            o.session = sid;
-            o.tree = tid;
-            o.key = key;
-            o.stream = stream;
-            o.writable = writes;
-            o.access = q.desired_access;
-            o.delete_on_close = q.options & opt_delete_on_close;
-            o.n = n;
-            if (fresh)
-                bytes.clear();
-            if (!stream_room(bytes.size()))
-            {
-                r(status::insufficient_resources, {});
-                return;
-            }
-            o.stream_bytes = std::move(bytes);
-            o.n.size = o.stream_bytes.size();
-            // A stream made, or made empty, is one at its close even when nothing is written to it.
-            o.dirty = fresh;
-            create_resp a;
-            a.action = action;
-            a.basics = basics_of(o.n);
-            a.id = o.id;
-            for (const create_context& c : q.contexts)
-                if (c.name == "MxAc")
-                {
-                    std::string d;
-                    put32(d, 0);
-                    put32(d, writes ? access_read | access_writes : access_read);
-                    a.contexts.emplace_back("MxAc", d);
                 }
-            w->last_id = o.id;
-            keep_open(std::move(o));
-            r(status::success, build_create(a));
+                if (fresh && !writes)
+                {
+                    r(status::access_denied, {});
+                    return;
+                }
+                (void)made;
+                open o;
+                o.id = {persistent_id(), m_next_open};
+                ++m_next_open;
+                o.session = sid;
+                o.tree = tid;
+                o.key = key;
+                o.stream = stream;
+                o.writable = writes;
+                o.access = q.desired_access;
+                o.delete_on_close = q.options & opt_delete_on_close;
+                o.n = n;
+                if (fresh)
+                    bytes.clear();
+                if (!stream_room(bytes.size()))
+                {
+                    r(status::insufficient_resources, {});
+                    return;
+                }
+                o.stream_bytes = std::move(bytes);
+                o.n.size = o.stream_bytes.size();
+                // A stream made, or made empty, is one at its close even when nothing is written to it.
+                o.dirty = fresh;
+                create_resp a;
+                a.action = action;
+                a.basics = basics_of(o.n);
+                a.id = o.id;
+                for (const create_context& c : q.contexts)
+                    if (c.name == "MxAc")
+                    {
+                        std::string d;
+                        put32(d, 0);
+                        put32(d, writes ? access_read | access_writes : access_read);
+                        a.contexts.emplace_back("MxAc", d);
+                    }
+                w->last_id = o.id;
+                keep_open(std::move(o));
+                r(status::success, build_create(a));
+            });
         });
     };
     m_store.stat(who, share, key, [this, alive, q, key, share, who, writes, with_file, r](fs::node n)
@@ -3840,6 +3856,21 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     std::string stream;
     const bool posix = posix_asked(q);
     fs::fs_err pe = posix ? posix_path(q.name, path) : fs::windows_path(q.name, path, stream);
+    // A name's unnamed data stream (`name::$DATA`) is a file's, never a folder's: asked as a folder it is
+    // NOT_A_DIRECTORY, and a folder's is FILE_IS_A_DIRECTORY (smbtorture smb2.streams.dir, as Windows answers).
+    if (!posix && pe == fs::fs_err::ok && stream.empty() && q.name.size() >= 7)
+    {
+        std::string tail;
+        if (unicode::fold(std::string_view(q.name).substr(q.name.size() - 7), tail) && tail == "::$data")
+        {
+            if (q.options & opt_directory)
+            {
+                r(status::not_a_directory, {});
+                return;
+            }
+            q.options |= opt_non_directory;
+        }
+    }
     // The recycle view: its first name, in any case, and what lies under it as the keys it shows.
     bool recycled = false;
     if (pe == fs::fs_err::ok && !t.share.recycle.empty())
@@ -4413,7 +4444,30 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             keep_open(std::move(o));
             if (emptied_now)
             {
-                staged(vid, [this, alive, vid, a, answer, set_eas, with_attrs](uint32_t st)
+                // A file overwritten or superseded keeps no named stream (MS-FSA 2.1.5.1.2.1, smbtorture
+                // smb2.streams.create-disposition): they go before the client hears of it.
+                const auto drop_streams = [this, alive, share, who, key](std::function<void()> then)
+                {
+                    m_store.stream_names(who, share, key, [this, alive, share, who, key, then](
+                                                              fs::fs_err, std::vector<std::string> names)
+                    {
+                        if (!*alive)
+                            return;
+                        auto left = std::make_shared<size_t>(names.size());
+                        if (!*left)
+                        {
+                            then();
+                            return;
+                        }
+                        for (const std::string& name : names)
+                            m_store.write_stream(who, share, key, name, {}, true, [alive, left, then](fs::fs_err)
+                            {
+                                if (*alive && --*left == 0)
+                                    then();
+                            });
+                    });
+                };
+                staged(vid, [this, alive, vid, a, answer, set_eas, with_attrs, drop_streams](uint32_t st)
                 {
                     if (!*alive)
                         return;
@@ -4423,10 +4477,13 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         answer(st, {});
                         return;
                     }
-                    with_attrs([a, answer, set_eas]()
+                    drop_streams([a, answer, set_eas, with_attrs]()
                     {
-                        answer(status::success, build_create(a));
-                        set_eas();
+                        with_attrs([a, answer, set_eas]()
+                        {
+                            answer(status::success, build_create(a));
+                            set_eas();
+                        });
                     });
                 });
                 return;
@@ -5997,6 +6054,27 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         }
         r(status::success, build_buffer_resp(data));
     };
+    // What a class needs of the open's access, as smbtorture getinfo_access measured Windows: FileBasic, FileAll,
+    // FileNetworkOpen and FileAttributeTag FILE_READ_ATTRIBUTES, FileFullEa FILE_READ_EA, a security descriptor
+    // READ_CONTROL; the others none (smbtorture smb2.streams.attributes1, getinfo_access).
+    if (!o->pipe)
+    {
+        uint32_t needs = 0;
+        if (q.type == info_file)
+            switch (q.info_class)
+            {
+                case fi_basic: case fi_all: case fi_network_open: case fi_attribute_tag: needs = 0x00000080; break;
+                case fi_full_ea:                                                    needs = 0x00000008; break;
+                default:                                                            break;
+            }
+        else if (q.type == info_security)
+            needs = 0x00020000;
+        if (needs && !(entry_of(*o).access & needs))
+        {
+            r(status::access_denied, {});
+            return;
+        }
+    }
     if (q.type == info_file)
     {
         // The name from the share's root, '\' between names and before the first.

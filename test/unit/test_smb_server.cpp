@@ -3076,3 +3076,79 @@ TEST_CASE("a write the open may not make is refused, and breaks the file's level
     CHECK(told(a.sent));
     CHECK(a.store.objects["readme.txt"] == "hello from the store");
 }
+
+TEST_CASE("a data stream is no folder: a folder's ::$DATA, and any stream asked as a folder, are refused as Windows")
+{
+    // smbtorture smb2.streams.dir.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    CHECK(c.create("readme.txt:one", disp_create, opt_directory, f, 0x0012019f) == status::not_a_directory);
+    CHECK(c.create("docs::$DATA", disp_open, opt_directory, f) == status::not_a_directory);
+    CHECK(c.create("docs::$DATA", disp_open, 0, f) == status::file_is_a_directory);
+    REQUIRE(c.create("readme.txt::$DATA", disp_open, 0, f) == status::success);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("a stream is opened in any case of its name, and keeps the case it was made in")
+{
+    // smbtorture smb2.streams.io: "Second Stream" opened as "SECOND STREAM:$DATA" reads what was written.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("readme.txt:Second Stream", disp_create, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.write(f, 0, "SECOND STREAM") == status::success);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("readme.txt:SECOND STREAM:$DATA", disp_open, 0, f) == status::success);
+    std::string got;
+    REQUIRE(c.read(f, 0, 100, got) == status::success);
+    CHECK(got == "SECOND STREAM");
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.create("readme.txt:second stream", disp_create, 0, f, 0x0012019f) == status::object_name_collision);
+}
+
+TEST_CASE("a file overwritten or superseded keeps no named stream")
+{
+    // smbtorture smb2.streams.create-disposition (MS-FSA 2.1.5.1.2.1).
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("readme.txt:Stream One", disp_create, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.write(f, 0, "kept") == status::success);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.store.streams["readme.txt"].size() == 1);
+    REQUIRE(c.create("readme.txt", disp_overwrite, 0, f, 0x0012019f) == status::success);
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.store.streams["readme.txt"].empty());
+}
+
+TEST_CASE("an information class is answered only to an open with the access it needs, as Windows")
+{
+    // smbtorture smb2.getinfo.getinfo_access, smb2.streams.attributes1.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    std::string out;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00100000 | 0x00000001) == status::success);   // SYNCHRONIZE, READ_DATA
+    CHECK(c.query_info(f, info_file, fi_standard, out) == status::success);
+    CHECK(c.query_info(f, info_file, fi_internal, out) == status::success);
+    CHECK(c.query_info(f, info_file, fi_basic, out) == status::access_denied);
+    CHECK(c.query_info(f, info_file, fi_all, out) == status::access_denied);
+    CHECK(c.query_info(f, info_file, fi_network_open, out) == status::access_denied);
+    CHECK(c.query_info(f, info_file, fi_full_ea, out) == status::access_denied);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, 0, f, 0x00100000 | 0x00000080) == status::success);   // READ_ATTRIBUTES
+    CHECK(c.query_info(f, info_file, fi_basic, out) == status::success);
+    CHECK(c.query_info(f, info_file, fi_all, out) == status::success);
+    REQUIRE(c.close(f) == status::success);
+}

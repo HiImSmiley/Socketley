@@ -27,6 +27,8 @@ public:
     uint64_t max_bytes{256u << 20};
     // Keys whose removal the store refuses, as a policy that lets a user open a file but not delete it.
     std::set<std::string> no_remove;
+    // A file's named streams by key, each name as it was made.
+    std::map<std::string, std::map<std::string, std::string>> streams;
 
     // The Kerberos tokens a test hands out: an AP-REQ's bytes and what accepting it gives (none: refused).
     std::map<std::string, kerberos_check> tickets;
@@ -288,6 +290,34 @@ public:
         cb(fs_err::ok);
     }
 
+    void read_stream(const who&, const share&, std::string key, std::string name,
+                     std::function<void(fs_err, std::string)> cb) override
+    {
+        const auto f = streams.find(key);
+        const auto it = f == streams.end() ? decltype(f->second.end()){} : f->second.find(name);
+        if (f == streams.end() || it == f->second.end())
+            cb(fs_err::not_found, {});
+        else
+            cb(fs_err::ok, it->second);
+    }
+    void write_stream(const who&, const share&, std::string key, std::string name, std::string data, bool remove,
+                      std::function<void(fs_err)> cb) override
+    {
+        if (remove)
+            streams[key].erase(name);
+        else
+            streams[key][name] = std::move(data);
+        cb(fs_err::ok);
+    }
+    void stream_names(const who&, const share&, std::string key,
+                      std::function<void(fs_err, std::vector<std::string>)> cb) override
+    {
+        std::vector<std::string> names;
+        if (const auto f = streams.find(key); f != streams.end())
+            for (const auto& [name, bytes] : f->second)
+                names.push_back(name);
+        cb(fs_err::ok, std::move(names));
+    }
     void remove(const who&, const share&, std::string key, bool tree, std::function<void(fs_err)> cb) override
     {
         if (no_remove.contains(key))
