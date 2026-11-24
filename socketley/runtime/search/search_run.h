@@ -883,6 +883,11 @@ private:
         std::vector<uint64_t> tasks;
         int64_t started_ns{0}, finished_ns{0};
         std::string details;
+        // A batch that wrote documents: what Meilisearch's batch stats say of its writing -- the documents sent
+        // (writeChannelCongestion's attempts; nothing here waits on a channel) and the index's size before and after
+        // (internalDatabaseSizes).
+        bool documents{false};
+        uint64_t sent{0}, bytes_before{0}, bytes_after{0};
     };
     std::map<uint64_t, batch_record> m_batches;
     bool m_busy{false};

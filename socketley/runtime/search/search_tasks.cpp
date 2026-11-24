@@ -164,6 +164,9 @@ void search_run::finish_batch(std::vector<task*>& batch)
     m_embed_due = true;
     batch_record& b = m_batches[*batch.front()->batch];
     b.finished_ns = now_ns();
+    if (b.documents)
+        if (const api_index* ix = find_index(batch.front()->index_uid))
+            b.bytes_after = ix->documents() ? ix->memory() : 0;
     std::string merged = "{";
     for (task* t : batch)
         if (t->details.size() > 2)
@@ -328,7 +331,15 @@ void search_run::schedule()
         t->batch = buid;
         t->started_ns = rec.started_ns;
         rec.tasks.push_back(t->uid);
+        if (t->type.rfind("document", 0) == 0)
+        {
+            rec.documents = true;
+            rec.sent += t->received;
+        }
     }
+    if (rec.documents)
+        if (const api_index* ix = find_index(batch.front()->index_uid))
+            rec.bytes_before = ix->documents() ? ix->memory() : 0;
     m_batches[buid] = rec;
     run_batch(std::move(batch));
 }
@@ -517,6 +528,18 @@ void search_run::run_batch(std::vector<task*> batch)
             const jvalue* rename = value_at(s, "rename");
             todo.push_back({names->items[0].s, {names->items[1].s, rename && rename->b}});
         }
+        // An index's creation goes with its documents, as Meilisearch swaps whole indexes: the one under a name now
+        // was made when its documents' index was, a renamed one when it was first.
+        std::map<std::string, int64_t> created;
+        for (const auto& [a, rest] : todo)
+        {
+            const api_index* ia = find_index(a);
+            const api_index* ib = find_index(rest.first);
+            if (ia)
+                created[rest.first] = ia->created_ns;
+            if (ib && !rest.second)
+                created[a] = ib->created_ns;
+        }
         for (const auto& [a, rest] : todo)
         {
             m_indexes.erase(a);
@@ -536,7 +559,7 @@ void search_run::run_batch(std::vector<task*> batch)
                     ::rename((base + a + ".swap").c_str(), (base + rest.first).c_str());
                 }
             }
-        }, [this, b, todo, done_all]() mutable {
+        }, [this, b, todo, created, done_all]() mutable {
             for (const auto& [a, rest] : todo)
                 for (const std::string& n : {a, rest.first})
                 {
@@ -551,6 +574,8 @@ void search_run::run_batch(std::vector<task*> batch)
                         entry->parts.push_back(std::move(ix));
                         entry->writes.push_back(true);
                         entry->created_ns = entry->updated_ns = now_ns();
+                        if (const auto c = created.find(n); c != created.end() && c->second)
+                            entry->created_ns = c->second;
                         jvalue s = default_settings();
                         jvalue parsed;
                         if (!entry->current()->settings_text.empty() &&

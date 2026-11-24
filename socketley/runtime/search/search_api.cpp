@@ -3521,6 +3521,23 @@ search_run::response search_run::r_batches(request& r, who& w)
 {
     (void)w;
     response out;
+    // As Meilisearch's stats of a batch that wrote documents: the write channel's figures and each store's size after,
+    // its change beside it ("1.2 MiB (+12 KiB)").
+    const auto writing = [](const batch_record& b) -> std::string {
+        if (!b.documents)
+            return {};
+        const auto human = [](uint64_t n) {
+            std::string t = size_text(n, true);
+            return t.size() >= 2 ? t.substr(1, t.size() - 2) : t;
+        };
+        const uint64_t diff = b.bytes_after > b.bytes_before ? b.bytes_after - b.bytes_before : b.bytes_before - b.bytes_after;
+        std::string sizes;
+        if (b.finished_ns && diff)
+            sizes = "\"documents\":" + jstr(human(b.bytes_after) + " (" + (b.bytes_after > b.bytes_before ? "+" : "-") +
+                                              human(diff) + ")");
+        return ",\"writeChannelCongestion\":{\"attempts\":" + std::to_string(b.sent) +
+               ",\"blocking_attempts\":0,\"blocking_ratio\":0.0},\"internalDatabaseSizes\":{" + sizes + "}";
+    };
     const auto batch_json = [&](const batch_record& b) {
         std::map<std::string, uint64_t> statuses, types, indexes;
         for (const uint64_t t : b.tasks)
@@ -3540,7 +3557,7 @@ search_run::response search_run::r_batches(request& r, who& w)
         return "{\"uid\":" + std::to_string(b.uid) + ",\"progress\":null,\"details\":" +
                (b.details.empty() ? std::string("{}") : b.details) + ",\"stats\":{\"totalNbTasks\":" +
                std::to_string(b.tasks.size()) + ",\"status\":" + obj(statuses) + ",\"types\":" + obj(types) +
-               ",\"indexUids\":" + obj(indexes) + ",\"progressTrace\":{}},\"duration\":" +
+               ",\"indexUids\":" + obj(indexes) + ",\"progressTrace\":{}" + writing(b) + "},\"duration\":" +
                (b.finished_ns ? "\"" + iso_duration(b.finished_ns - b.started_ns) + "\"" : std::string("null")) +
                ",\"startedAt\":\"" + rfc3339(b.started_ns) + "\",\"finishedAt\":" +
                (b.finished_ns ? "\"" + rfc3339(b.finished_ns) + "\"" : std::string("null")) +
