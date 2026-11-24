@@ -205,11 +205,17 @@ struct cluster
     }
 
     // Until every member that is up has applied all the leader has committed, and the leader has committed all it
-    // holds (an fsync still in flight leaves a member behind after settle(): under load, often). Bounded.
-    void caught_up(int rounds = 3000)
+    // holds (an fsync still in flight leaves a member behind after settle(): under load, often). Bounded. A tick every
+    // fifth round only: ticks are rounds here, not time, and a slow disk must not make them election timeouts.
+    void caught_up(int rounds = 5000)
     {
         for (int i = 0; i < rounds; ++i)
         {
+            if (i % 5 != 0)
+            {
+                settle();
+                continue;
+            }
             const raft::node_id l = leader();
             if (l != raft::no_node)
             {
@@ -361,6 +367,8 @@ TEST_CASE("compaction every N applied, a restart from the snapshot, and a member
     const raft::node_id away = 6 - l - f;
     c.stop(away);
     c.propose("b", 40);
+    INFO("leader now " << c.leader() << ", member " << l << " applied " << c.m[l].g->applied() << ", the away one "
+         << c.m[away].stopped.back()->applied());
     REQUIRE(c.m[l].g->core().current_snapshot().index > c.m[away].stopped.back()->applied());
     REQUIRE(c.open(away));
     c.caught_up();
