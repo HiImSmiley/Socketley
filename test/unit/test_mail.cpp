@@ -481,7 +481,7 @@ TEST_CASE("AUTH PLAIN and LOGIN sign in, a wrong password is refused, and a subm
     // An identity asked for that is not the one signed in as is refused.
     fake h;
     smtp_session u(c, h);
-    u.input("EHLO x\r\nAUTH PLAIN " + socketley::base64::encode(std::string("bob\0alice\0secret", 17)) + "\r\n");
+    u.input("EHLO x\r\nAUTH PLAIN " + socketley::base64::encode(std::string("bob\0alice\0secret", 16)) + "\r\n");
     CHECK(h.codes() == std::vector<int>{250, 535});
 }
 
