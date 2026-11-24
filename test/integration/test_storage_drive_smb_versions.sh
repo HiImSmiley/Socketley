@@ -98,6 +98,8 @@ check "the stream went with the file" "$(rm -f "$T/rs2"; smb "$ANN" fotos SMB3 "
 
 # A user's saves within the window keep one version; versions = 0 keeps each.
 for i in 1 2 3; do echo "save $i" > "$T/s"; smb "$ANN" fotos SMB3 "put $T/s saved.txt" >/dev/null; done
+# The save before is let go after the commit is answered (summarize), so it may still be listed a moment.
+for _ in $(seq 1 25); do [ "$(versions_of saved.txt)" = 1 ] && break; sleep 0.2; done
 check "three saves in seconds through a share with the default window: one version" "$(versions_of saved.txt)" 1
 for i in 1 2 3; do echo "save $i" > "$T/s"; smb "$ANN" every SMB3 "put $T/s each.txt" >/dev/null; done
 check "through versions = 0: three" "$(versions_of each.txt)" 3
