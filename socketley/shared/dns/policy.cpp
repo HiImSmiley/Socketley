@@ -228,13 +228,14 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
                         g.block_answer = std::string(w.substr(13));
                     else if (w.starts_with("forward=") && w.size() > 8)
                         g.forward = std::string(w.substr(8));
-                    else if (w == "rebinding=block" || w == "rebinding=allow")
-                        g.rebinding_block = w == "rebinding=block";
-                    else if (w == "aaaa=off" || w == "aaaa=on")
-                        g.aaaa_off = w == "aaaa=off";
+                    // Switches are bare words, each the departure from what a group does without it.
+                    else if (w == "block-rebinding")
+                        g.rebinding_block = true;
+                    else if (w == "no-aaaa")
+                        g.aaaa_off = true;
                     else
-                        return fail("a group takes log=, block-answer=, forward=, rebinding=block|allow and aaaa=off, "
-                                    "not '" + std::string(w) + "'");
+                        return fail("a group takes log=, block-answer=, forward=, block-rebinding and no-aaaa, not '" +
+                                    std::string(w) + "'");
                 }
                 if (g.name == "default")
                     next.m_groups[0] = std::move(g);

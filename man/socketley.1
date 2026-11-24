@@ -17090,7 +17090,7 @@ forwarder's
 .B tls://addr#name
 is none. A line is one of:
 .TP
-.BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer "\fR] [\fPforward=" target "\fR] [\fPrebinding=block|allow\fR] [\fPaaaa=off\fR]"
+.BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer "\fR] [\fPforward=" target "\fR] [\fPblock\-rebinding\fR] [\fPno\-aaaa\fR]"
 A group of clients:
 .B log=hash
 logs a keyed hash of a client's address in its place, under a new key every
@@ -17107,9 +17107,9 @@ is what its blocked names are answered with, as
 writes one, such as 1.1.1.3 or tls://1.1.1.3#family.cloudflare\-dns.com)
 sends the group's questions to that server alone, answered from nothing the
 others were answered and kept for no one;
-.B aaaa=off
+.B no\-aaaa
 answers the group's AAAA questions empty, for a network with no IPv6 path;
-.B rebinding=block
+.B block\-rebinding
 withholds an answer that gives a public name a private, loopback or
 link\-local address (an empty answer with Extended DNS Error 17, counted as
 .BR rebinding_withheld ),
@@ -17136,7 +17136,7 @@ resolver, and a client's own ECS option is never passed on.
 .BI "private " name
 The name and those below it may be answered with private addresses in a group
 with
-.BR rebinding=block :
+.BR block\-rebinding :
 a router's own names, a VPN's, a company's.
 .TP
 .BI "client " "address\fR|\fPblock\fR|\fPmac group"
@@ -17295,15 +17295,22 @@ line for the name, replacing one for the same name and group; with
 .IR name ,
 that line taken away. Alone, the lines there are, with the time left on each.
 .TP
-.BI "pause \fR[\fB\-\-for\fR \fIduration\fR] [\fB\-\-group\fR \fIg\fR] | pause off \fR[\fB\-\-group\fR \fIg\fR]"
+.BI "pause \fR[\fB\-\-for\fR \fIduration\fR] [\fB\-\-group\fR \fIg\fR] | resume \fR[\fB\-\-group\fR \fIg\fR]"
 Blocking paused, for a while or until
-.BR off .
+.BR resume .
 .TP
-.BI "group add" "|" "set " "name key" = "value ... | group del " "name | group list"
-A group made or its settings changed
+.BI "group add" "|" "set " "name setting ... | group unset " "name key\fR|\fPswitch ... | group del " "name | group list"
+A group made or its settings changed: a
+.IB key = value
 .RB ( log= ,
-.BR block\-answer= ),
-or taken away once no line names it.
+.BR block\-answer= ,
+.BR forward= )
+replaces that key's, a switch
+.RB ( block\-rebinding ,
+.BR no\-aaaa )
+is a bare word, and
+.B unset
+takes a key or a switch away; or the group taken away once no line names it.
 .TP
 .BI "client set " "address\fR|\fPblock group" " | client del " "address\fR|\fPblock" " | client list"
 .TP

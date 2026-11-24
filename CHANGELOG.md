@@ -287,7 +287,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 - A resolver's verbs: `socketley <dns> lookup <name> [type] [--client a] [--trace]` says what a client is answered and
   why; `flush [name]`, `top [--clients|--blocked] [--since d]`, `lists [--update]`, `log [--follow] [--client a]
   [--blocked] [--name glob]`; and the policy edited a line at a time and in force at once: `block` and `allow`
-  (`--for`, `--group`, `--remove`), `pause [--for d] | pause off`, `group`, `client`, `record` and `device`, which
+  (`--for`, `--group`, `--remove`), `pause [--for d]`, `resume`, `group`, `client`, `record` and `device`, which
   gives a phone an id for its DoT name and DoH URL and prints the URL as a QR code. Any runtime's own verbs now reach
   its worker the same way (`socketley verb <name> <verb> ...`), every shard asked and the answers joined on shard 0.
 - The policy takes `allow` and `deny` lines (for a group, until a time), `rewrite <name> <address|name>`, `pause`, and
@@ -404,7 +404,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   QNAME, rpz-ip, rpz-client-ip, rpz-nsdname and rpz-nsip triggers taken. A list rewrites only when the policy says
   `trust <list>`.
 - The policy takes `private` (answers of public names pointing into private networks refused), per group
-  `forward=`, `rebinding=block` and `aaaa=off`, `dns64-exclude`, `ecs` and `client <mac>` (a client known by its MAC
+  `forward=` and the switches `block-rebinding` and `no-aaaa`, `dns64-exclude`, `ecs` and `client <mac>` (a client known by its MAC
   address through the kernel's neighbour table); `--recursion mesh` and the mesh's names answered from a mesh
   runtime's state.
 - DNSSEC trust kept as RFC 5011 says for each root key, `--trust-anchor <file>` for anchors of its own, negative trust

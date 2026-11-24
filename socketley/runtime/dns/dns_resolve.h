@@ -242,7 +242,7 @@ private:
     // The client's group's own forwarder (group forward=), null for none.
     const server* group_forward() const;
     std::vector<std::optional<server>> m_group_forward;
-    // Whether an answer gives a public name a private or loopback address for a group with rebinding=block.
+    // Whether an answer gives a public name a private or loopback address for a group with block-rebinding.
     bool rebinds(const query_view& q, const uint8_t* ans, size_t n);
     // DNS64 (RFC 6147, --dns64): the prefix and its length in bits, 0 when off.
     uint8_t m_dns64_prefix[16]{};

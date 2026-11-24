@@ -10,7 +10,7 @@
 #   top      the names, the blocked and the clients, summed over two shards; --since from the logs
 #   log      filtered by client, by name and to the blocked; --follow prints what comes after it started
 #   block    a name blocked by the policy, for a while, for one group; allow over a list; --remove; their lists
-#   pause    nothing blocked while paused, and again after off
+#   pause    nothing blocked while paused, and again after resume
 #   group, client, record, device   the policy edited a line at a time, each in force at once
 #   lists    each list with its rules; a list from a URL fetched, asked again with its ETag (304) and compiled again
 #            when it changed
@@ -172,8 +172,8 @@ expect "and not once it passed" "$(a 127.0.0.1 host1.example.lab)" "198.18.0.77"
 "$BIN" rs pause
 expect "pause: a listed name answered" "$(a 127.0.0.1 ads.example.lab)" "198.18.0.66"
 has "the pause a line of the policy" "$(cat "$T/p.policy")" "pause"
-"$BIN" rs pause off
-expect "pause off: blocked again" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
+"$BIN" rs resume
+expect "resume: blocked again" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
 "$BIN" rs pause --for 2s --group kids
 has "pause --group: that group's alone" "$(q 10.9.0.3 ads.example.lab A)" "198.18.0.66"
 expect "the others still blocked" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
@@ -188,6 +188,13 @@ has "client set: the group's block answer" "$(q 10.9.0.1 ads.example.lab A)" "RE
 "$BIN" rs group set guests block-answer=nodata
 has "group set: the new setting" "$(q 10.9.0.1 ads.example.lab A)" "ANSWER: 0"
 has "group list" "$("$BIN" rs group list)" "group guests block-answer=nodata"
+# A switch is a bare word: set puts it in, unset takes it away; a value form is refused.
+"$BIN" rs group set guests no-aaaa
+has "group set no-aaaa: no AAAA for the group" "$(q 10.9.0.1 www.example.lab AAAA)" "ANSWER: 0"
+has "and the line holds the word" "$("$BIN" rs group list)" "group guests block-answer=nodata no-aaaa"
+"$BIN" rs group unset guests no-aaaa
+has "group unset no-aaaa: AAAA again" "$(q 10.9.0.1 www.example.lab AAAA +short)" "2001:db8::1"
+"$BIN" rs group set guests aaaa=off >/dev/null 2>&1; expect "a switch as key=value: exit 1" "$?" 1
 "$BIN" rs group del guests >/dev/null; expect "a group a client names stays: exit 1" "$?" 1
 "$BIN" rs client del 10.9.0.1
 "$BIN" rs group del guests; expect "group del once nothing names it" "$?" 0

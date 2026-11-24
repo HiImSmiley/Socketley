@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Integration test: --dns64 (RFC 6147, RFC 6052), ipv4only.arpa (RFC 7050), a group's aaaa=off, and ECS for the zones
+# Integration test: --dns64 (RFC 6147, RFC 6052), ipv4only.arpa (RFC 7050), a group's no-aaaa, and ECS for the zones
 # a policy names (RFC 7871).
 #
 # ─── WHAT THIS HOLDS DOWN ───────────────────────────────────────────────────
@@ -9,7 +9,7 @@
 #             CNAME to an A-only name keeps its CNAME and gets the AAAA; CD asks for the real answer (NODATA);
 #             dns64-exclude names are not synthesized; the second ask (from the cache path) is the same
 #   arpa      ipv4only.arpa answers 192.0.0.170/171, and its AAAA under the prefix, or NODATA without --dns64
-#   aaaa=off  a group's AAAA questions answered empty
+#   no-aaaa   a group's AAAA questions answered empty
 #   ecs       a zone the policy names is asked with a public client's /24; a private client's question carries none;
 #             two public clients of different /24s both reach the authority (no shared cache)
 #
@@ -29,7 +29,7 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', want '$3'"; fi; }
 has() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "'$3' not in: $2" ;; esac; }
 
-echo "=== Integration: DNS64, ipv4only.arpa, aaaa=off, ECS ==="
+echo "=== Integration: DNS64, ipv4only.arpa, no-aaaa, ECS ==="
 for c in dig python3; do
     command -v "$c" >/dev/null 2>&1 || { echo "  SKIP: $c is required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 done
@@ -151,11 +151,11 @@ lab_wait 127.0.0.1 5351
 expect "without --dns64, ipv4only.arpa has no AAAA" "$(q 5351 ipv4only.arpa AAAA)" ""
 expect "and no AAAA is made" "$(q 5351 v4only.example.lab AAAA)" ""
 
-# ── aaaa=off ────────────────────────────────────────────────────────────────
-printf 'group legacy aaaa=off\nclient 127.0.0.0/8 legacy\n' > "$T/legacy.policy"
+# ── no-aaaa ─────────────────────────────────────────────────────────────────
+printf 'group legacy no-aaaa\nclient 127.0.0.0/8 legacy\n' > "$T/legacy.policy"
 "$BIN" create dns legacy -p 5352 --bind 127.0.0.1 --recursion local --policy "$T/legacy.policy" -s >/dev/null 2>&1
 lab_wait 127.0.0.1 5352
-expect "a group with aaaa=off gets no AAAA" "$(q 5352 www.example.lab AAAA)" ""
+expect "a group with no-aaaa gets no AAAA" "$(q 5352 www.example.lab AAAA)" ""
 has "and NOERROR" "$(dig +tries=1 +time=5 @127.0.0.1 -p 5352 www.example.lab AAAA 2>/dev/null)" "status: NOERROR"
 expect "its A as before" "$(q 5352 www.example.lab A)" "198.18.0.1"
 

@@ -349,10 +349,13 @@ std::string usage(std::string_view verb)
         return "usage: " + std::string(verb) + " [<name> [--for <duration>] [--group <group>]] | " + std::string(verb) +
                " --remove <name> [--group <group>]";
     if (verb == "pause")
-        return "usage: pause [--for <duration>] [--group <group>] | pause off [--group <group>]";
+        return "usage: pause [--for <duration>] [--group <group>]";
+    if (verb == "resume")
+        return "usage: resume [--group <group>]";
     if (verb == "group")
-        return "usage: group add <name> [log=full|hash|none] [block-answer=<answer>] | group set <name> <key=value>... | "
-               "group del <name> | group list";
+        return "usage: group add <name> [log=full|hash|none] [block-answer=<answer>] [block-rebinding] [no-aaaa] | "
+               "group set <name> <key=value or switch>... | group unset <name> <key or switch>... | group del <name> | "
+               "group list";
     if (verb == "client")
         return "usage: client set <address or block> <group> | client del <address or block> | client list";
     if (verb == "record")
@@ -373,7 +376,7 @@ std::string usage(std::string_view verb)
     return {};
 }
 
-constexpr std::string_view shard0_verbs[] = {"lookup", "lists", "log", "block", "allow", "pause",
+constexpr std::string_view shard0_verbs[] = {"lookup", "lists", "log", "block", "allow", "pause", "resume",
                                              "group", "client", "record", "device", "profile", "anchors", "nta", "cache"};
 
 // 128 random bits in the 32 letters and digits of base32 (lower case), 26 of them: a label of a DoT name, a segment of
@@ -760,13 +763,14 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
             std::move(done));
         return true;
     }
-    if (verb == "pause")
+    // pause blocks nothing for a while (or until resume); resume blocks again.
+    if (verb == "pause" || verb == "resume")
     {
-        if (const std::string u = a.unknown({"--for", "--group"}); !u.empty())
-            return refuse("pause does not take " + u), true;
-        const bool off = a.plain.size() == 1 && a.plain[0] == "off";
-        if (!a.plain.empty() && !off)
-            return refuse("pause takes off or nothing"), true;
+        const bool off = verb == "resume";
+        if (std::string u = a.unknown({"--for", "--group"}); !u.empty() || (off && a.has("--for")))
+            return refuse(std::string(verb) + " does not take " + (u.empty() ? std::string("--for") : u)), true;
+        if (!a.plain.empty())
+            return refuse(std::string(verb) + " takes no words but its flags"), true;
         const std::string group = a.get("--group");
         int64_t until = 0;
         if (a.has("--for"))
@@ -983,8 +987,8 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
             });
             if (!name_ok)
                 return refuse("a group's name is letters, digits, - and _"), true;
-            if (sub != "add" && sub != "set" && sub != "del")
-                return refuse("group add, set, del or list"), true;
+            if (sub != "add" && sub != "set" && sub != "unset" && sub != "del")
+                return refuse("group add, set, unset, del or list"), true;
             std::vector<std::string> kv(rest.begin() + 1, rest.end());
             off_loop(
                 [policy_path, sub, g, kv](bool& changed) {
@@ -1026,13 +1030,19 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
                                     keep.emplace_back(x);
                             else
                                 keep = {"group", g};
+                            // A key=value replaces that key's; a switch (a bare word) is put in once; unset takes
+                            // either away, by its key or its word. What the line then says is the parser's to judge.
                             for (const auto& s : kv)
                             {
                                 const size_t eq = s.find('=');
-                                if (eq == std::string::npos)
-                                    return answer = "error: '" + s + "' is no key=value", false;
-                                std::erase_if(keep, [&](const std::string& x) { return x.starts_with(s.substr(0, eq + 1)); });
-                                keep.push_back(s);
+                                const std::string key = eq == std::string::npos ? s : s.substr(0, eq);
+                                std::vector<std::string> kept(keep.begin(), keep.begin() + 2);   // "group" and its name
+                                for (size_t i = 2; i < keep.size(); ++i)
+                                    if (keep[i] != key && !keep[i].starts_with(key + "="))
+                                        kept.push_back(keep[i]);
+                                if (sub != "unset")
+                                    kept.push_back(s);
+                                keep = std::move(kept);
                             }
                             std::string line;
                             for (const auto& x : keep)

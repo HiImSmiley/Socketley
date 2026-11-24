@@ -2744,8 +2744,9 @@ bool dns_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call
     if (role)
         return role->run_verb(call, [this, ticket](std::string text) { answer_verb(ticket, text); });
     // An authoritative runtime alone has none of a resolver's to say, and says why.
-    static constexpr std::string_view resolver_verbs[] = {"lookup", "flush", "top",   "lists",  "log",   "block",
-                                                          "allow",  "pause", "group", "client", "record", "device"};
+    static constexpr std::string_view resolver_verbs[] = {"lookup", "flush", "top",    "lists",  "log",
+                                                          "block",  "allow", "pause",  "resume", "group",
+                                                          "client", "record", "device"};
     if (std::find(std::begin(resolver_verbs), std::end(resolver_verbs), call.words[0]) == std::end(resolver_verbs))
         return false;
     answer_verb(ticket, "error: " + std::string(get_name()) +

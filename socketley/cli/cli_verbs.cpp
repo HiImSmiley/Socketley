@@ -59,9 +59,11 @@ constexpr verb verbs[] = {
      "block [<name> [--for <duration>] [--group <group>]] | block --remove <name> [--group <group>]"},
     {"dns", "allow", "verb", shape::name_verb_rest, {},
      "allow [<name> [--for <duration>] [--group <group>]] | allow --remove <name> [--group <group>]"},
-    {"dns", "pause", "verb", shape::name_verb_rest, {}, "pause [--for <duration>] [--group <group>] | pause off [--group <group>]"},
+    {"dns", "pause", "verb", shape::name_verb_rest, {}, "pause [--for <duration>] [--group <group>]"},
+    {"dns", "resume", "verb", shape::name_verb_rest, {}, "resume [--group <group>]"},
     {"dns", "group", "verb", shape::name_verb_rest, {},
-     "group add <name> [log=full|hash|none] [block-answer=<answer>] | group set <name> <key=value>... | group del <name> | group list"},
+     "group add <name> [log=full|hash|none] [block-answer=<answer>] [block-rebinding] [no-aaaa] | "
+     "group set <name> <key=value or switch>... | group unset <name> <key or switch>... | group del <name> | group list"},
     {"dns", "client", "verb", shape::name_verb_rest, {}, "client set <address or block> <group> | client del <address or block> | client list"},
     {"dns", "record", "verb", shape::name_verb_rest, {},
      "record add <name> <type> <value> [--ttl <seconds>] [--clients <who>,...] | record del <name> [type [value]] | record list"},

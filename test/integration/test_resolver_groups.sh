@@ -6,7 +6,7 @@
 #
 #   forward    a group's forward= answers its clients from that server; others get the real answer; neither taken from
 #              the other's cache, asked in both orders
-#   rebinding  rebinding=block: a name answered with a non-public address is withheld (NOERROR, EDE 17) and counted;
+#   rebinding  block-rebinding: a name answered with a non-public address is withheld (NOERROR, EDE 17) and counted;
 #              a `private` name is answered; a client of another group is answered
 #   mac        `client <mac> <group>`: a client whose address the neighbour table maps to that MAC is in the group, under
 #              any address; another MAC is not
@@ -58,7 +58,7 @@ ip neigh replace 10.250.0.79 lladdr 3c:22:fb:99:99:99 dev lab0 nud permanent 2>/
 export LAB_EXAMPLE_EXTRA='router IN A 192.168.1.1'
 cat > "$T/p.policy" <<'EOF'
 group kids forward=127.0.0.55
-group guard rebinding=block
+group guard block-rebinding
 group tablet
 client 10.250.0.40 kids
 client 10.250.0.41 guard
@@ -87,7 +87,7 @@ expect "and the kid still the forwarder's" "$(q 10.250.0.40 sip.example.lab A)" 
 # ── rebinding ───────────────────────────────────────────────────────────────
 # The lab's addresses are 198.18/15, which is no public address either: every lab name is "private" to the guard.
 r=$(full 10.250.0.41 router.example.lab A)
-has "rebinding=block withholds a private answer" "$r" "status: NOERROR"
+has "block-rebinding withholds a private answer" "$r" "status: NOERROR"
 has "with EDE 17" "$r" "EDE: 17"
 expect "and no address" "$(q 10.250.0.41 router.example.lab A)" ""
 expect "a private name is answered" "$(q 10.250.0.41 www.example.lab A)" "198.18.0.1"

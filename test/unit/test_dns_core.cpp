@@ -1009,8 +1009,8 @@ TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private
 {
     policy p;
     std::string why;
-    REQUIRE_MESSAGE(p.parse("group kids forward=tls://9.9.9.9#dns.quad9.net rebinding=block aaaa=off\n"
-                            "group iot rebinding=allow\n"
+    REQUIRE_MESSAGE(p.parse("group kids forward=tls://9.9.9.9#dns.quad9.net block-rebinding no-aaaa\n"
+                            "group iot\n"
                             "client AA:bb:CC:00:11:22 kids\n"
                             "client 10.0.0.0/8 iot\n"
                             "private nas.example\n"
@@ -1027,6 +1027,13 @@ TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private
     CHECK(kids.aaaa_off);
     CHECK_FALSE(p.group(2).rebinding_block);
     CHECK_FALSE(p.group(2).aaaa_off);
+    // A switch is a bare word: the value forms are not ours.
+    for (const char* line : {"group a aaaa=off\n", "group a rebinding=block\n", "group a no-aaaa=on\n"})
+    {
+        policy q;
+        std::string w;
+        CHECK_FALSE(q.parse(line, "/", w));
+    }
 
     // A MAC in any case and separator form, as six bytes; the group it names.
     std::string mac;

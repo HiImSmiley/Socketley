@@ -3,11 +3,11 @@
 // answers itself. A line a statement, # to the end of a line a comment:
 //
 //   group <name> [log=full|hash|none] [block-answer=<null|nxdomain|nodata|refused|address>]
-//         [forward=<target>] [rebinding=block|allow] [aaaa=off]
+//         [forward=<target>] [block-rebinding] [no-aaaa]
 //                                              forward=: the group's questions asked of that server alone, never
-//                                              answered from or kept in the cache; rebinding=block: a public name
+//                                              answered from or kept in the cache; block-rebinding: a public name
 //                                              answered with a private or loopback address is not given on;
-//                                              aaaa=off: AAAA questions answered empty (an IPv4-only network)
+//                                              no-aaaa: AAAA questions answered empty (an IPv4-only network)
 //   client <address or block> <group>          the longest block that holds a client names its group
 //   client <aa:bb:cc:dd:ee:ff> <group>         a device of the LAN by its MAC (the kernel's neighbour table), which
 //                                              wins over any block
