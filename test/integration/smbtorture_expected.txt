@@ -51,8 +51,8 @@ smb2.lease.lease-epoch	open (share-lead, 2026-11-24): lease.c:5918: c.out.lease_
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
 smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
 smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
-smb2.oplock.batch9	open (share-lead, 2026-11-24): oplock.c:1511: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
-smb2.oplock.batch9a	open (share-lead, 2026-11-24): oplock.c:1637: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
+smb2.oplock.batch9	open (share-h2, 2026-11-24): the oplock of the attributes-only create and its break to level II are as Windows; the case then writes through that handle, which has no FILE_WRITE_DATA, and wants both level II oplocks broken to none: the drive refuses the write first (ACCESS_DENIED, MS-SMB2 3.3.5.13) and breaks nothing
+smb2.oplock.batch9a	open (share-h2, 2026-11-24): as smb2.oplock.batch9
 smb2.oplock.batch22b	open (share-lead, 2026-11-24): oplock.c:2706: Expression `block_ok' failed: test_block_smb2_transport
 smb2.oplock.batch26	open (share-lead, 2026-11-24): oplock.c:3026: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: Error opening stream file
 smb2.oplock.stream1	open (share-lead, 2026-11-24): (oplock.c:3212): wrong value for break_info.level got 0x0 - should be 0x1

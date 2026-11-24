@@ -579,8 +579,9 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                 else if (!ask.lease.level_only && l.level_only && held != 0)
                     g = grantable(g & ~cache_handle);
             }
-        // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4).
-        if (ask.lease.level_only && uses == 0)
+        // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4),
+        // unless it made or replaced the file (smb2.oplock.batch9, batch13).
+        if (ask.lease.level_only && uses == 0 && !ask.overwrite)
             g = 0;
         auto& list = m_leases[k];
         const auto same = std::find_if(list.begin(), list.end(), [&](const lease& l) { return l.key == ask.lease.key; });

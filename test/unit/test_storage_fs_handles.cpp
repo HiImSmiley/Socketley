@@ -602,3 +602,30 @@ TEST_CASE("oplocks: a write keeps its writer's batch oplock and ends its level I
     CHECK(v.admit("b/o", 2, over, 0, got, br) == fs_err::ok);
     CHECK(br.empty());
 }
+
+TEST_CASE("an open of attributes alone that made the file is granted its batch oplock, keeps no share modes, and is broken as any")
+{
+    // smbtorture smb2.oplock.batch9: made with attributes only, sharing nothing, a batch oplock granted; a normal open
+    // after it is let in and breaks the oplock to level II.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    // As the SMB server asks it: no uses (attributes alone, the file made by it), sharing nothing.
+    open_ask made = asking(0, 0, "O1", R | H | W);
+    made.lease.level_only = true;
+    made.overwrite = true;
+    REQUIRE(t.admit("b/a", 1, made, 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H | W));
+    br.clear();
+    open_ask normal = asking(use_read | use_write | use_delete, use_all, "O2", R | H | W);
+    normal.lease.level_only = true;
+    CHECK(t.admit("b/a", 2, normal, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    std::string key;
+    REQUIRE(t.ack(1, "O1", R, key) == fs_err::ok);
+    REQUIRE(t.admit("b/a", 2, normal, 0, got, br) == fs_err::ok);
+    // Level II on the wire: reads, no writes (connection::oplock_of_cached).
+    CHECK((got.lease_state & R) != 0);
+    CHECK((got.lease_state & W) == 0);
+}
