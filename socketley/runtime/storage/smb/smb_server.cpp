@@ -4042,6 +4042,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             {
                 now.size = got.size;
                 now.mtime_ms = got.mtime_ms;
+                now.mtime_sub_ns = got.mtime_sub_ns;
             }
             // And another open of this shard writing it has its staging's size.
             if (uint64_t staged = 0; !dir && hd && hd->staged_size(staged))

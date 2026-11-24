@@ -119,10 +119,12 @@ struct open_got
     std::vector<uint64_t> flush;
     // There were some, as the answer to another shard says.
     bool     flushed{false};
-    // The file's size and time as the open found it, once those writes were committed (`sized`).
+    // The file's size and time as the open found it, once those writes were committed (`sized`): the time every
+    // protocol shows, the one a client set (x-amz-meta-mtime) or the bytes' own, and the ns past its ms.
     bool     sized{false};
     uint64_t size{0};
     int64_t  mtime_ms{0};
+    uint32_t mtime_sub_ns{0};
 };
 
 // A key's locks and leases as shard 0 tells every shard of them, and read back; false for bytes that are no such

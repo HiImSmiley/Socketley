@@ -398,7 +398,11 @@ public:
         });
     }
     // The modify time a client set on the key while this staging is open: its commits write it, not now.
-    void take_mtime(int64_t ns) { m_client_mtime_ns = ns; }
+    void take_mtime(int64_t ns)
+    {
+        m_client_mtime_ns = ns;
+        m_client_mtime_set = true;
+    }
     // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
     // it began with.
     void take_fs(const decoded_header::fs_fields& fs)
@@ -1754,7 +1758,7 @@ private:
         // A write sets the file's modify time to now (Last-Modified), unless its client set one on this open, which then
         // stays what it set (as NTFS stops updating a time a handle set): a time of the bytes before is not carried.
         erase_if(meta.extra, [](const auto& e) { return e.first == mtime_extra; });
-        if (m_client_mtime_ns >= 0)
+        if (m_client_mtime_set)
             meta.extra.push_back({std::string(mtime_extra), mtime_meta_value(m_client_mtime_ns)});
         return meta;
     }
@@ -2526,8 +2530,9 @@ private:
     bool         m_existed{false};
     // The version this staging's first commit made of a file it created, empty: removed by the next commit.
     std::string  m_empty_made;
-    // A modify time its client set while it was open (ns since 1970), -1 for none.
-    int64_t      m_client_mtime_ns{-1};
+    // A modify time its client set while it was open (ns since 1970, negative before), and whether one was.
+    int64_t      m_client_mtime_ns{0};
+    bool         m_client_mtime_set{false};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
@@ -5248,7 +5253,11 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
         {
             g.sized = true;
             g.size = m.size;
-            g.mtime_ms = m.mtime_ms;
+            // The time every protocol shows (a client's, x-amz-meta-mtime), not the object's own: smbtorture's reopen to
+            // write read "now" for a time it had set.
+            const int64_t shown = shown_mtime_ns(m);
+            g.mtime_ms = shown / 1000000 - (shown % 1000000 < 0 ? 1 : 0);
+            g.mtime_sub_ns = static_cast<uint32_t>(shown - g.mtime_ms * 1000000);
         };
         if (key.empty() || key.back() == '/')
         {
