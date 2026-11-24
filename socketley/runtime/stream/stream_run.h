@@ -1485,8 +1485,15 @@ private:
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};
     int64_t m_last_retention_ms{0};
-    // The last of the once-a-second walks over every partition (tick).
+    // The last of the once-a-second walks over every partition (tick), and what it found for stats.
     int64_t m_last_walk_ms{0};
+    struct walked
+    {
+        size_t parts{0}, segments{0}, offline{0}, producers{0};
+        uint64_t log_bytes{0}, cold{0}, room{0};
+        std::map<std::string, uint64_t> sizes;
+    };
+    walked m_walked;
 
     struct counters
     {

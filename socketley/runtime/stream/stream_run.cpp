@@ -835,27 +835,38 @@ void stream_run::tick()
         const bool retain = !m_hold_until_ms && now - m_last_retention_ms >= retention_tick_ms;
         if (retain)
             m_last_retention_ms = now;
-        uint64_t total = 0;
+        // What stats gives of the partitions comes from here too: stats is asked every 250 ms (the worker's figures
+        // to the daemon), and three walks of its own each time were the rest of W5's cost.
+        walked w;
         for (auto& [name, parts] : m_parts)
             for (auto& p : parts)
             {
                 if (!p)
                     continue;
                 if (!p->waiting.empty())
-                    std::erase_if(p->waiting, [](const std::weak_ptr<fetch_wait>& w) {
-                        const auto f = w.lock();
+                    std::erase_if(p->waiting, [](const std::weak_ptr<fetch_wait>& wt) {
+                        const auto f = wt.lock();
                         return !f || f->done;
                     });
+                w.producers += p->producers.size();
                 if (!p->log)
                     continue;
                 if (retain && p->log->retain_due(now))
                     p->log->retain(now);
-                total += p->log->bytes();
+                const uint64_t bytes = p->log->bytes();
+                ++w.parts;
+                w.segments += p->log->segment_count();
+                w.log_bytes += bytes;
+                w.cold += p->log->cold_reads();
+                w.room += p->log->room_ahead();
+                w.offline += p->log->offline() ? 1 : 0;
+                w.sizes[name] += bytes;
                 // A log a write or sync error took offline said once, to the script and the targets.
                 if (p->log->offline() && m_offline_said.insert({name, p->index}).second)
                     tell_partition("offline", name, p->index);
             }
-        m_total_bytes = total;
+        m_total_bytes = w.log_bytes;
+        m_walked = std::move(w);
     }
     if (now - m_last_lag_ms >= 5000)
     {
@@ -5178,19 +5189,9 @@ std::string stream_run::stats() const
 {
     namespace st = socketley::stats_text;
     std::string out;
-    size_t parts = 0, segments = 0, offline = 0;
-    uint64_t log_bytes = 0, cold = 0, room = 0;
-    for (const auto& [name, ps] : m_parts)
-        for (const auto& p : ps)
-            if (p && p->log)
-            {
-                ++parts;
-                segments += p->log->segment_count();
-                log_bytes += p->log->bytes();
-                cold += p->log->cold_reads();
-                room += p->log->room_ahead();
-                offline += p->log->offline() ? 1 : 0;
-            }
+    // The partitions' figures as the tick's last walk found them, at most a second old.
+    const size_t parts = m_walked.parts, segments = m_walked.segments, offline = m_walked.offline;
+    const uint64_t log_bytes = m_walked.log_bytes, cold = m_walked.cold, room = m_walked.room;
     st::put(out, "topics", m_topics.all().size());
     st::put(out, "partitions_leader", parts);
     st::put(out, "partitions_offline", offline);
@@ -5296,12 +5297,7 @@ std::string stream_run::stats() const
     st::put(out, "fetch_waiting", m_parked.size());
     st::put(out, "disk_free_bytes", m_disk_free);
     st::put(out, "acl_denied", m_acl_denied);
-    size_t producers = 0;
-    for (const auto& [tname, ps] : m_parts)
-        for (const auto& p : ps)
-            if (p)
-                producers += p->producers.size();
-    st::put(out, "producers", producers);
+    st::put(out, "producers", m_walked.producers);
     for (const auto& [mech, n] : m_auth_failed_by)
         st::put(out, "auth_failed." + mech, n);
     // The labelled families (metric_catalog's prefixed fields): by API, by API and code, by topic, by group.
@@ -5318,12 +5314,7 @@ std::string stream_run::stats() const
                 name = s.name;
         st::put(out, std::string("api_errors.") + name + "/" + std::to_string(static_cast<int16_t>(kc & 0xffff)), n);
     }
-    std::map<std::string, uint64_t> sizes;
-    for (const auto& [tname, ps] : m_parts)
-        for (const auto& p : ps)
-            if (p && p->log)
-                sizes[tname] += p->log->bytes();
-    for (const auto& [tname, bytes] : sizes)
+    for (const auto& [tname, bytes] : m_walked.sizes)
         st::put(out, "topic_size." + mc::encode_label_value(tname), bytes);
     for (const auto& [tname, io] : m_topic_bytes)
     {
