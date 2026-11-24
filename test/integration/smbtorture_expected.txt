@@ -43,8 +43,6 @@ smb2.lease.request	no lease on a named stream: a stream's opens are not in the h
 smb2.lease.breaking3	open (share-h2, 2026-11-24): several opens waiting on one lease are judged again one by one after an acknowledgment, not together (Windows breaks RH to R before R to none)
 smb2.lease.v2_breaking3	open (share-h2, 2026-11-24): as smb2.lease.breaking3
 smb2.lease.v2_complex1	which of a client's connections carries a lease break is left to the server (MS-SMB2 3.3.4.7): the drive uses the one of the open holding the lease, the case wants the client's oldest
-smb2.lease.v2_rename_target_overwrite	open (share-lead, 2026-11-24): lease.c:4395: Incorrect status NT_STATUS_OK - should be NT_STATUS_ACCESS_DENIED
-smb2.lease.lease-epoch	open (share-lead, 2026-11-24): lease.c:5918: c.out.lease_response_v2.lease_state was 1 (0x1), expected 0 (0x0): Bad lease level
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
 smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
 smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)

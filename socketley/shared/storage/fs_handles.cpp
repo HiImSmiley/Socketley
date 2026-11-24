@@ -626,7 +626,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         // An oplock granted none is no oplock; a lease granted none is still the client's lease.
         else if (!ask.lease.level_only || g != 0)
         {
-            const auto epoch = static_cast<uint16_t>(ask.lease.epoch + 1);
+            // A lease granted nothing keeps the client's epoch (smbtorture smb2.lease.lease-epoch).
+            const auto epoch = static_cast<uint16_t>(ask.lease.epoch + (g != 0 ? 1 : 0));
             list.push_back({ask.lease.key, g, epoch, ask.lease.level_only, false, 0, 0, id});
             m_lease_files[ask.lease.key] = k;
             got.lease_state = g;
@@ -780,16 +781,27 @@ bool handle_table::moving(std::string_view key) const
 fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,
                               std::vector<lease_break>& breaks, std::string_view onto)
 {
-    // A rename that would replace a file open elsewhere is refused, the handles that file's leases cache broken first
-    // and not waited for (smbtorture smb2.lease.v2_rename_target_overwrite).
+    // A rename that would replace a file open elsewhere waits while the handles that file's leases cache are broken
+    // (fs_err::breaking), and is refused while the file is still open after (smbtorture
+    // smb2.lease.v2_rename_target_overwrite: its client closing it on the break lets the rename go on).
     if (!onto.empty() && onto != key)
         if (const auto op = m_opens.find(std::string(onto)); op != m_opens.end() && !op->second.empty())
         {
+            bool wait = false;
             if (const auto ls = m_leases.find(std::string(onto)); ls != m_leases.end())
                 for (lease& l : ls->second)
-                    if (l.key != mine && !l.breaking && !l.level_only && (l.state & cache_handle))
+                {
+                    if (l.key == mine || l.level_only)
+                        continue;
+                    if (l.breaking)
+                        wait = true;
+                    else if (l.state & cache_handle)
+                    {
                         break_to(l, grantable(l.state & ~cache_handle), now_ms, breaks);
-            return fs_err::access;
+                        wait = wait || l.breaking;
+                    }
+                }
+            return wait ? fs_err::breaking : fs_err::access;
         }
     // A rename opens the folder for writing, sharing reading and writing (Windows' open of the target directory):
     // refused while another open of the folder may delete it or does not share writing (smbtorture

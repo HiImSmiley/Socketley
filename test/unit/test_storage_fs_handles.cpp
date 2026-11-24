@@ -655,7 +655,7 @@ TEST_CASE("a file set delete-pending breaks the handles other clients' leases ca
     CHECK(br.empty());
 }
 
-TEST_CASE("a rename that would replace a file open elsewhere is refused, the handles its leases cache broken first")
+TEST_CASE("a rename that would replace a file open elsewhere waits for its leases' handles, and is refused while it stays open")
 {
     // smbtorture smb2.lease.v2_rename_target_overwrite.
     open_got got;
@@ -665,11 +665,17 @@ TEST_CASE("a rename that would replace a file open elsewhere is refused, the han
     REQUIRE(t.admit("b/src", 1, asking(use_read | use_write | use_delete, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
     REQUIRE(t.admit("b/dst", 2, asking(use_read | use_write, use_all, "L2", R | H | W), 0, got, br) == fs_err::ok);
     br.clear();
-    CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::access);
+    CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::breaking);
     REQUIRE(br.size() == 1);
     CHECK(br[0].key == "L2");
     CHECK(br[0].from == (R | H | W));
     CHECK(br[0].to == (R | W));
+    // Acknowledged, the file still open: refused, and asked again with no handles cached, at once.
+    std::string key;
+    REQUIRE(t.ack(2, "L2", R | W, key) == fs_err::ok);
+    br.clear();
+    CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::access);
+    CHECK(br.empty());
     // Not open: the rename goes on.
     t.release(2);
     br.clear();
@@ -688,8 +694,12 @@ TEST_CASE("no lease is granted caching of a file another open holds byte-range l
     REQUIRE(t.admit("b/l", 1, asking(use_read | use_write, use_all), 0, got, br) == fs_err::ok);
     std::string key;
     REQUIRE(t.lock(1, {{0, 1, true}}, key) == fs_err::ok);
-    REQUIRE(t.admit("b/l", 2, asking(use_read, use_all, "L1", R), 0, got, br) == fs_err::ok);
+    open_ask leased = asking(use_read, use_all, "L1", R);
+    leased.lease.epoch = 100;
+    REQUIRE(t.admit("b/l", 2, leased, 0, got, br) == fs_err::ok);
     CHECK(got.lease_state == 0);
+    // Granted nothing, the lease keeps the client's epoch.
+    CHECK(got.epoch == 100);
 }
 
 TEST_CASE("a folder's rename breaks the handles leases cache under it, is refused while a file stays open, begins once none is")
