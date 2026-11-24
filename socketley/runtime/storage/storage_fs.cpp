@@ -2975,12 +2975,15 @@ public:
 
     void on_flush(std::function<void(std::function<void()>)> fn) override { *m_flush = std::move(fn); }
 
-    void renaming(std::function<void(fs::fs_err)> cb) override
+    void renaming(std::function<void(fs::fs_err)> cb) override { renaming_onto({}, std::move(cb)); }
+
+    void renaming_onto(std::string to, std::function<void(fs::fs_err)> cb) override
     {
         bytes::writer w;
         w.bytes(m_bucket + '\0' + m_key);
         w.flag(false);
         w.bytes(m_lease);
+        w.bytes(to.empty() ? std::string() : m_bucket + '\0' + to);
         auto alive = m_alive;
         m_run.handle_op("T" + w.take(), [alive, cb](fs::fs_err e)
         {

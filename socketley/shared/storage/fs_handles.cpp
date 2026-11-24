@@ -217,6 +217,25 @@ fs_err handle_table::set_delete_pending(uint64_t id, bool on)
     return fs_err::ok;
 }
 
+fs_err handle_table::set_delete_pending(uint64_t id, bool on, int64_t now_ms, std::vector<lease_break>& breaks,
+                                        std::string& key)
+{
+    const fs_err e = set_delete_pending(id, on);
+    if (e != fs_err::ok || !on)
+        return e;
+    key = m_keys.at(id);
+    std::string mine;
+    if (const auto op = m_opens.find(key); op != m_opens.end())
+        for (const open_entry& o : op->second)
+            if (o.id == id)
+                mine = o.lease;
+    if (const auto ls = m_leases.find(key); ls != m_leases.end())
+        for (lease& l : ls->second)
+            if (l.key != mine && !l.breaking && !l.level_only && (l.state & cache_handle))
+                break_to(l, grantable(l.state & ~cache_handle), now_ms, breaks);
+    return fs_err::ok;
+}
+
 std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now)
 {
     remove_now = false;
@@ -579,6 +598,10 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                 else if (!ask.lease.level_only && l.level_only && held != 0)
                     g = grantable(g & ~cache_handle);
             }
+        // Nothing is cached of a file another open holds byte-range locks of (the new open holds none yet), as Windows
+        // grants it (smbtorture smb2.lease.lease-epoch).
+        if (!ranges_of(k).empty())
+            g = 0;
         // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4),
         // unless it made or replaced the file (smb2.oplock.batch9, batch13).
         if (ask.lease.level_only && uses == 0 && !ask.overwrite)
@@ -702,6 +725,32 @@ fs_err handle_table::rename_under(std::string_view prefix) const
     return fs_err::ok;
 }
 
+fs_err handle_table::begin_tree_move(std::string_view from, std::string_view to, int64_t now_ms,
+                                    std::vector<lease_break>& breaks, std::vector<std::string>& broken_keys)
+{
+    bool open = false, wait = false;
+    for (const auto& [k, list] : m_opens)
+        if (k.size() > from.size() && k.starts_with(from) && !list.empty())
+        {
+            open = true;
+            if (const auto ls = m_leases.find(k); ls != m_leases.end())
+                for (lease& l : ls->second)
+                {
+                    if (l.breaking)
+                        wait = true;
+                    else if (!l.level_only && (l.state & cache_handle))
+                    {
+                        break_to(l, grantable(l.state & ~cache_handle), now_ms, breaks);
+                        wait = wait || l.breaking;
+                        broken_keys.push_back(k);
+                    }
+                }
+        }
+    if (open)
+        return wait ? fs_err::breaking : fs_err::access;
+    return begin_tree_move(from, to);
+}
+
 fs_err handle_table::begin_tree_move(std::string_view from, std::string_view to)
 {
     if (const fs_err e = rename_under(from); e != fs_err::ok)
@@ -729,8 +778,19 @@ bool handle_table::moving(std::string_view key) const
 }
 
 fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,
-                              std::vector<lease_break>& breaks)
+                              std::vector<lease_break>& breaks, std::string_view onto)
 {
+    // A rename that would replace a file open elsewhere is refused, the handles that file's leases cache broken first
+    // and not waited for (smbtorture smb2.lease.v2_rename_target_overwrite).
+    if (!onto.empty() && onto != key)
+        if (const auto op = m_opens.find(std::string(onto)); op != m_opens.end() && !op->second.empty())
+        {
+            if (const auto ls = m_leases.find(std::string(onto)); ls != m_leases.end())
+                for (lease& l : ls->second)
+                    if (l.key != mine && !l.breaking && !l.level_only && (l.state & cache_handle))
+                        break_to(l, grantable(l.state & ~cache_handle), now_ms, breaks);
+            return fs_err::access;
+        }
     // A rename opens the folder for writing, sharing reading and writing (Windows' open of the target directory):
     // refused while another open of the folder may delete it or does not share writing (smbtorture
     // smb2.rename.share_delete_and_delete_access, no_share_delete_but_delete_access, no_share_delete_no_delete_access

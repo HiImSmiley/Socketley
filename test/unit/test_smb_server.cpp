@@ -2950,3 +2950,29 @@ TEST_CASE("a folder's times are set as a file's, and shown on the open that set 
     CHECK((g32(out, 32) & attr_directory) != 0);
     REQUIRE(c.close(d) == status::success);
 }
+
+TEST_CASE("a v2 lease's parent key sent without PARENT_LEASE_KEY_SET is answered as none")
+{
+    // smbtorture smb2.lease.v2_flags_parentkey.
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const std::string key(16, '\x51');
+    std::string d = key;
+    p32(d, 7);
+    p32(d, 0);   // no PARENT_LEASE_KEY_SET
+    p64(d, 0);
+    d += std::string(16, '\x52');
+    p16(d, 0x4711);
+    p16(d, 0);
+    header h;
+    const std::string body = create_with(c, "pk.txt", disp_open_if, 0, oplock_lease, ctx_entry("RqLs", d, true), h);
+    REQUIRE(h.status == status::success);
+    const uint32_t off = g32(body, 80), len = g32(body, 84);
+    REQUIRE(len >= 24 + 52);
+    const std::string ctx = body.substr(off - header_size, len);
+    CHECK(g32(ctx, 24 + 20) == 0);                                // flags: no parent key
+    CHECK(ctx.substr(24 + 32, 16) == std::string(16, '\0'));      // ParentLeaseKey
+    CHECK(g16(ctx, 24 + 48) == 0x4712);                           // epoch + 1
+}

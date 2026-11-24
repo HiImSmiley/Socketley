@@ -618,11 +618,30 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             // A folder: its rename begins in the table (the lease field names where it goes, bucket\0to).
             if (tree)
             {
-                answer(err_reply(lease.empty() ? m_handles.rename_under(bucket) : m_handles.begin_tree_move(bucket, lease)));
+                if (lease.empty())
+                {
+                    answer(err_reply(m_handles.rename_under(bucket)));
+                    return;
+                }
+                std::vector<fs::lease_break> breaks;
+                std::vector<std::string> keys;
+                const fs::fs_err s = m_handles.begin_tree_move(bucket, lease, now, breaks, keys);
+                const bool any = !breaks.empty();
+                breaks_sent(std::move(breaks));
+                if (!any)
+                {
+                    answer(err_reply(s));
+                    return;
+                }
+                state_told(std::move(keys), [answer, s]() { answer(err_reply(s)); });
                 return;
             }
+            // The key it replaces, where it replaces one (absent in an older message).
+            std::string onto;
+            if (r.left() > 0 && !r.bytes(onto, 2048))
+                break;
             std::vector<fs::lease_break> breaks;
-            const fs::fs_err s = m_handles.renaming(bucket, lease, now, breaks);
+            const fs::fs_err s = m_handles.renaming(bucket, lease, now, breaks, onto);
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
             if (!any)
@@ -725,7 +744,17 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             bool on = false;
             if (!r.u64(id) || !r.flag(on))
                 break;
-            answer(err_reply(m_handles.set_delete_pending(id, on)));
+            std::vector<fs::lease_break> breaks;
+            std::string key;
+            const fs::fs_err s = m_handles.set_delete_pending(id, on, now, breaks, key);
+            const bool any = !breaks.empty();
+            breaks_sent(std::move(breaks));
+            if (!any)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            state_told({key}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
         case 'N':

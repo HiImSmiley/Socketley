@@ -4295,6 +4295,10 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 l.v2 = o.lease_v2;
                 l.state = got.lease_state;
                 l.flags = (got.breaking ? 2 : 0) | (asked.v2 ? asked.flags & lease_flag_parent_key : 0);
+                // A parent key the client sent without PARENT_LEASE_KEY_SET is none, and answered as none
+                // (MS-SMB2 2.2.14.2.12; smbtorture smb2.lease.v2_flags_parentkey).
+                if (!(l.flags & lease_flag_parent_key))
+                    l.parent = {};
                 l.epoch = got.epoch;
                 a.contexts.emplace_back("RqLs", build_lease_ctx(l));
             }
@@ -6909,7 +6913,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     });
                 };
                 if (!p->directory && p->handle)
-                    p->handle->renaming(move);
+                    p->handle->renaming_onto(replace ? to : std::string(), move);
                 else
                     move(fs::fs_err::ok);
             };

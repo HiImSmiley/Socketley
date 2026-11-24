@@ -532,6 +532,13 @@ Three more come with the fleet:
     overwrite by an open of attributes alone leaves a level II oplock; a batch
     oplock's own writes no longer break it; an acknowledgment of a level II
     oplock already broken to none is INVALID_OPLOCK_PROTOCOL.
+    Leases follow Windows in more cases too: a file set to delete on close by
+    SET_INFO breaks the handles other clients cache; a rename that would
+    replace a file open elsewhere breaks its leases' handles and is refused with
+    ACCESS_DENIED; a folder's rename breaks the handles of the leases under it
+    and goes ahead once their files are closed; no caching is granted of a file
+    another open holds byte-range locks of; a v2 lease's parent key sent without
+    its flag is answered as none.
   - SMB leases follow Windows in more cases (smbtorture `smb2.lease`, 33 of
     38 now). An open with more than a stat open's access (FILE_READ_EA,
     WRITE_DAC, ...) breaks other clients' write caching. An open to delete at

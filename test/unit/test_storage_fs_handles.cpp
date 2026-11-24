@@ -629,3 +629,101 @@ TEST_CASE("an open of attributes alone that made the file is granted its batch o
     CHECK((got.lease_state & R) != 0);
     CHECK((got.lease_state & W) == 0);
 }
+
+TEST_CASE("a file set delete-pending breaks the handles other clients' leases cache, its setter's own kept")
+{
+    // smbtorture smb2.lease.unlink (4.23): the second client sets delete on close by SET_INFO.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/d", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit("b/d", 2, asking(use_read | use_delete, use_all, "L2", R | H), 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | H));
+    br.clear();
+    std::string key;
+    REQUIRE(t.set_delete_pending(2, true, 0, br, key) == fs_err::ok);
+    CHECK(key == "b/d");
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].key == "L1");
+    CHECK(br[0].from == (R | H));
+    CHECK(br[0].to == R);
+    CHECK(br[0].ack);
+    // Set off again: nothing more.
+    br.clear();
+    REQUIRE(t.set_delete_pending(2, false, 0, br, key) == fs_err::ok);
+    CHECK(br.empty());
+}
+
+TEST_CASE("a rename that would replace a file open elsewhere is refused, the handles its leases cache broken first")
+{
+    // smbtorture smb2.lease.v2_rename_target_overwrite.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/src", 1, asking(use_read | use_write | use_delete, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit("b/dst", 2, asking(use_read | use_write, use_all, "L2", R | H | W), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::access);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].key == "L2");
+    CHECK(br[0].from == (R | H | W));
+    CHECK(br[0].to == (R | W));
+    // Not open: the rename goes on.
+    t.release(2);
+    br.clear();
+    CHECK(t.renaming("b/src", "L1", 0, br, "b/dst") == fs_err::ok);
+    // Onto itself (a change of case): not refused.
+    CHECK(t.renaming("b/src", "L1", 0, br, "b/src") == fs_err::ok);
+}
+
+TEST_CASE("no lease is granted caching of a file another open holds byte-range locks of")
+{
+    // smbtorture smb2.lease.lease-epoch.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/l", 1, asking(use_read | use_write, use_all), 0, got, br) == fs_err::ok);
+    std::string key;
+    REQUIRE(t.lock(1, {{0, 1, true}}, key) == fs_err::ok);
+    REQUIRE(t.admit("b/l", 2, asking(use_read, use_all, "L1", R), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == 0);
+}
+
+TEST_CASE("a folder's rename breaks the handles leases cache under it, is refused while a file stays open, begins once none is")
+{
+    // smbtorture smb2.lease.rename_dir_openfile.
+    open_got got;
+    std::vector<lease_break> br;
+    std::vector<std::string> keys;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/d/f", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(t.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == (R | H));
+    CHECK(br[0].to == R);
+    CHECK(keys == std::vector<std::string>{"b/d/f"});
+    // Asked again while the break goes on: still waiting.
+    br.clear();
+    keys.clear();
+    CHECK(t.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::breaking);
+    CHECK(br.empty());
+    // Acknowledged, the file still open: refused.
+    std::string key;
+    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    CHECK(t.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::access);
+    // Its client closed it on the break: the rename begins.
+    t.release(1);
+    CHECK(t.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::ok);
+    t.end_tree_move("b/d/", "b/e/");
+    // A file open with no lease that caches handles: refused at once.
+    handle_table u;
+    REQUIRE(u.admit("b/d/g", 1, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(u.begin_tree_move("b/d/", "b/e/", 0, br, keys) == fs_err::access);
+    CHECK(br.empty());
+}

@@ -182,16 +182,25 @@ public:
     // either is a sharing violation, so no client sees the folder half moved (share_P76 13, fs_move). busy while
     // another rename holds one of them.
     fs_err begin_tree_move(std::string_view from, std::string_view to);
+    // The same, and while a file under `from` is open, the handles its leases cache are broken first: fs_err::breaking
+    // while that is acknowledged (asked again then: refused while a file is still open, begun once none is), as
+    // Windows breaks them for a folder's rename (smbtorture smb2.lease.rename_dir_openfile).
+    fs_err begin_tree_move(std::string_view from, std::string_view to, int64_t now_ms, std::vector<lease_break>& breaks,
+                           std::vector<std::string>& broken_keys);
     void   end_tree_move(std::string_view from, std::string_view to);
     // Whether `key` lies under a folder being renamed.
     bool   moving(std::string_view key) const;
     // The file `key` is to be renamed through an open of lease `mine`: every other lease of it caching handles gives
     // them up first (MS-FSA 2.1.5.15.12, 2.1.4.12's SET_INFORMATION; a batch oplock to none), never the renamer's
     // own (MS-FSA 2.1.4.12.2), fs_err::breaking while that is acknowledged.
-    fs_err renaming(std::string_view key, std::string_view mine, int64_t now_ms, std::vector<lease_break>& breaks);
+    fs_err renaming(std::string_view key, std::string_view mine, int64_t now_ms, std::vector<lease_break>& breaks,
+                    std::string_view onto = {});
     // The file open as `id` is delete-pending (on) or no longer (off): until its last open closes, no new open of it is
     // admitted (fs_err::delete_pending); stale for an id not open.
     fs_err set_delete_pending(uint64_t id, bool on);
+    // The same, and set on, the handles other clients' leases of the file cache are broken (RH -> R), told in
+    // `breaks` and not waited for, as Windows breaks them (smbtorture smb2.lease.unlink); `key` the file's.
+    fs_err set_delete_pending(uint64_t id, bool on, int64_t now_ms, std::vector<lease_break>& breaks, std::string& key);
     // Each of these gives back the keys whose locks it changed, which every shard is then told.
     std::vector<std::string> release(uint64_t id);
     // release(), and whether that was the last open of a delete-pending file, which the closer then removes (the file

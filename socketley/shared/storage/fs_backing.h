@@ -324,6 +324,14 @@ public:
     // A rename through this open is about to be made: every other client's lease of the file gives up the handles it
     // caches first (fs_err::breaking while they are acknowledged, asked again once a lease changes).
     virtual void renaming(std::function<void(fs_err)> cb) = 0;
+    // The same for a rename that replaces `to` (a key of the same bucket): while another open of `to` is there, the
+    // handles its leases cache are broken and the rename refused (fs_err::access), as Windows refuses it (smbtorture
+    // smb2.lease.v2_rename_target_overwrite).
+    virtual void renaming_onto(std::string to, std::function<void(fs_err)> cb)
+    {
+        (void)to;
+        renaming(std::move(cb));
+    }
     // Where another open's ask to have this open's writes committed comes, `done` called once they are.
     virtual void on_flush(std::function<void(std::function<void()> done)> fn) = 0;
     // A write, a size change or a byte-range lock through this open: every other client's cache of the file ends.

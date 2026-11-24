@@ -425,10 +425,11 @@ public:
             cb(e);
         }
         void on_flush(std::function<void(std::function<void()>)>) override {}
-        void renaming(std::function<void(fs_err)> cb) override
+        void renaming(std::function<void(fs_err)> cb) override { renaming_onto({}, std::move(cb)); }
+        void renaming_onto(std::string to, std::function<void(fs_err)> cb) override
         {
             std::vector<lease_break> br;
-            const fs_err e = *alive ? table->renaming(key, lease, owner->now_ms, br) : fs_err::ok;
+            const fs_err e = *alive ? table->renaming(key, lease, owner->now_ms, br, to) : fs_err::ok;
             if (*alive)
                 owner->breaks_sent(std::move(br));
             cb(e);
