@@ -30,12 +30,12 @@ T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1811))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create stream ps -p "$P" --anonymous --dir "$T/data" --fsync always -s >/dev/null 2>&1 \
+"$BIN" create stream psnap -p "$P" --anonymous --dir "$T/data" --fsync always -s >/dev/null 2>&1 \
     && ok || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_up() { for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && return 0; sleep 0.1; done; return 1; }
 wait_up
 # 16 KiB segments (the least a stream takes): eight 2 KB batches a segment, a snapshot at each roll.
-"$BIN" ps topic create ids --partitions 1 --config segment.bytes=16384 >/dev/null 2>&1 && ok || bad "the topic is made" ""
+"$BIN" psnap topic create ids --partitions 1 --config segment.bytes=16384 >/dev/null 2>&1 && ok || bad "the topic is made" ""
 
 # 40 batches of one record each from one idempotent producer, sequences 0 to 39 at offsets 0 to 39.
 tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
@@ -55,7 +55,7 @@ print("end")
 PY
 )
 
-"$BIN" stop ps >/dev/null 2>&1
+"$BIN" stop psnap >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$P " || break; sleep 0.1; done
 dir=$(find "$T/data" -type d -name 'ids-0' | head -1)
 [ -n "$dir" ] && ok || bad "the partition's directory" "$(find "$T/data" -maxdepth 3)"
@@ -85,7 +85,7 @@ PY
 rm -f "$dir/.clean" "$dir/recovery-point-offset-checkpoint"
 [ "$cut" -lt "$newest" ] && ok || bad "the log is cut below the newest snapshot" "cut $cut, snapshot $newest"
 
-"$BIN" start ps >/dev/null 2>&1
+"$BIN" start psnap >/dev/null 2>&1
 wait_up || bad "the stream comes back" "$(tail -3 "$SOCKETLEY_DLOG")"
 
 # The producer sends the two batches again, as it does when their answers never came: they are the log's next.
