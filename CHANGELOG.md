@@ -86,6 +86,14 @@ file holding one keeps the lines read before it, as any refused file does.
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
 
+- A search runtime answers more as Meilisearch 1.56 does, as the SDKs' own suites found: an embedder's `apiKey`
+  hidden as Meilisearch hides one, `GET /search` taking `vector`, `hybridEmbedder` and `hybridSemanticRatio`, a hybrid
+  search of a `userProvided` embedder without a vector falling back to its words, crops grown as Meilisearch grows
+  them, `/similar` ordered by score and cut at `rankingScoreThreshold`, a swap keeping the indexes' `createdAt`, a
+  batch's `writeChannelCongestion` and `internalDatabaseSizes`, vectors shown as 32-bit floats, hits of equal
+  similarity in the order they were written, and `DELETE /dynamic-search-rules`, `/render-template` and `/network`
+  no longer taken for Elasticsearch's index routes.
+
 - A resolver that is removed takes its cache snapshot with it: one made again
   under the same name loaded what the removed one kept and answered from it.
 

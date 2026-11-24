@@ -1563,7 +1563,8 @@ std::string_view search_run::api_of(const request& r, bool typesense_key)
     static constexpr std::string_view meili[] = {"indexes",   "multi-search", "keys",         "tasks",
                                                   "batches",   "health",       "version",      "stats",
                                                   "dumps",     "snapshots",    "swap-indexes", "experimental-features",
-                                                  "metrics",   "webhooks",     "chats"};
+                                                  "metrics",   "webhooks",     "chats",        "dynamic-search-rules",
+                                                  "render-template", "network"};
     for (const std::string_view m : meili)
         if (first == m)
             return "meilisearch";
