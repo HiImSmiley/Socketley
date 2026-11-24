@@ -1091,6 +1091,7 @@ public:
 
     void stream(std::function<void(fs::fs_err)> cb, bool relaxed = false)
     {
+        ++m_run.m_c.drive_commits_stream;
         s3_error err;
         auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
         if (!op)
@@ -1808,7 +1809,10 @@ private:
                     changed <= m_size / 3)
                     apply_in_place(std::move(meta), parts, part, cb);
                 else
+                {
+                    ++(m_under < 0 ? m_run.m_c.drive_rename_nobase : m_run.m_c.drive_rename_rule);
                     rename_commit(std::move(meta), parts, part, cb);
+                }
             });
         });
     }
@@ -1954,6 +1958,7 @@ private:
                                 m_landing = false;
                                 if (pr.status == st::ok)
                                 {
+                                    ++m_run.m_c.drive_commits_rename;
                                     committed(target, pr.meta);
                                     // As the store keeps it, which a stat of the key gives back to compare.
                                     m_committed_meta = pr.meta.mtime_ms ? pr.meta : meta;
@@ -2009,6 +2014,7 @@ private:
         struct stat st{};
         if (header->size() != m_under_off || plan->ranges.size() > apply_max_ranges || ::fstat(m_under, &st) != 0)
         {
+            ++m_run.m_c.drive_rename_shape;
             rename_commit(std::move(meta), parts, part, std::move(cb));
             return;
         }
@@ -2039,6 +2045,7 @@ private:
                         m_run.m_store.drop_tmp(m_bucket, jname);
                     }
                     release_reads();
+                    ++m_run.m_c.drive_rename_journal;
                     rename_commit(std::move(meta), parts, part, std::move(cb));
                     return;
                 }
@@ -2072,6 +2079,7 @@ private:
                         else
                             m_run.m_store.drop_tmp(m_bucket, jname);
                         release_reads();
+                        ++m_run.m_c.drive_rename_journal;
                         rename_commit(std::move(meta), parts, part, std::move(cb));
                         return;
                     }
@@ -2113,11 +2121,15 @@ private:
                         if (pr.status == st::not_supported)
                         {
                             release_reads();
+                            ++m_run.m_c.drive_rename_refused;
                             rename_commit(std::move(meta), parts, part, std::move(cb));
                             return;
                         }
                         if (pr.status == st::ok)
+                        {
+                            ++m_run.m_c.drive_commits_in_place;
                             applied(meta, parts, part);
+                        }
                         release_reads();
                         end_in_place(cb, err_of(pr.status));
                     });
@@ -6561,6 +6573,14 @@ std::string storage_run::drive_stats()
     line("share_commits_conflict", m_c.drive_commits_conflict);
     line("share_commits_quota", m_c.drive_commits_quota);
     line("share_commits_failed", m_c.drive_commits_failed);
+    line("share_commits_in_place", m_c.drive_commits_in_place);
+    line("share_commits_rename", m_c.drive_commits_rename);
+    line("share_commits_stream", m_c.drive_commits_stream);
+    line("share_rename_nobase", m_c.drive_rename_nobase);
+    line("share_rename_rule", m_c.drive_rename_rule);
+    line("share_rename_shape", m_c.drive_rename_shape);
+    line("share_rename_journal", m_c.drive_rename_journal);
+    line("share_rename_refused", m_c.drive_rename_refused);
     const auto t = m_store.totals();
     line("av_clean", m_c.av_clean);
     line("av_found", m_c.av_found);

@@ -133,6 +133,17 @@ struct storage_counters
     uint64_t drive_commits_conflict{0};
     uint64_t drive_commits_quota{0};
     uint64_t drive_commits_failed{0};
+    // How they were made: written in place (an apply journal), the file renamed into place, streamed into a put; and
+    // why one that could have gone in place was a rename: no object below to write into (nobase), the rule (versioned,
+    // shrunk, more than a third changed), the shape (a header of another length, too many ranges), the journal (not written), the owner (refused).
+    uint64_t drive_commits_in_place{0};
+    uint64_t drive_commits_rename{0};
+    uint64_t drive_commits_stream{0};
+    uint64_t drive_rename_rule{0};
+    uint64_t drive_rename_nobase{0};
+    uint64_t drive_rename_shape{0};
+    uint64_t drive_rename_journal{0};
+    uint64_t drive_rename_refused{0};
     uint64_t drive_moves_file{0};
     uint64_t drive_moves_dir{0};
     // Objects streamed to clamd after they were written (--clamav), by what it said; files waiting past the queue.
