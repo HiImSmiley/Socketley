@@ -686,12 +686,13 @@ void nats_front::publish(const std::shared_ptr<nconn>& from, const std::string& 
             for (const auto& [sid, s] : c->subs)
                 heard = heard || matches(s.subject, subject);
     deliver(subject, reply, hdr, payload, from.get());
-    // No responders: a request nobody can answer is told so at once (NATS 2.2's 503).
+    // No responders: a request nobody can answer is told so at once (NATS 2.2's 503), naming the subject asked, as
+    // nats-server's does.
     if (!heard && !reply.empty() && from->no_responders && from->headers)
         for (const auto& [sid, s] : from->subs)
             if (matches(s.subject, reply))
             {
-                send_msg(from, sid, reply, {}, "NATS/1.0 503\r\n\r\n", {});
+                send_msg(from, sid, reply, {}, "NATS/1.0 503\r\nNats-Subject: " + subject + "\r\n\r\n", {});
                 break;
             }
 }
