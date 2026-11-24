@@ -66,6 +66,7 @@ EXPECTED=$(cat <<'LIST'
 1.RNM3b	a share keeps files, folders and symbolic links: CREATE of a block device answers NFS4ERR_BADTYPE
 1.LKPP1b	a share keeps files, folders and symbolic links: CREATE of a block device answers NFS4ERR_BADTYPE
 1.RNM20	no hard links (an object has one key): LINK answers NFS4ERR_NOTSUPP
+1.DELEG2	write delegations are not offered (optional, RFC 8881 10.4): an OPEN to write is given none
 1.DELEG24	FATTR4_OPEN_ARGUMENTS (the delegation-extensions attribute) is not offered
 1.DELEG25	FATTR4_OPEN_ARGUMENTS (the delegation-extensions attribute) is not offered
 1.COMP5	pynfs itself: xdrlib3 will not encode the undefined op 0, so nothing reaches the server
