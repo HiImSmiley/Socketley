@@ -16951,6 +16951,80 @@ in
 counts the questions answered so, and
 .B denial_records
 what is kept.
+.SS Filters
+A resolver blocks what its lists name:
+.B \-\-blocklist
+and
+.B \-\-allowlist
+take files and https:// URLs of hosts lines, plain names and AdGuard rules
+(with their modifiers and patterns), and RPZ zones transferred from an
+.B rpz://
+source (signed with a key of
+.BR \-\-keys ).
+A blocked name is answered as
+.B \-\-block\-answer
+says, with Extended DNS Error 15 naming the list and its line, and the
+query log says which rule it was.
+.B socketley
+.I name
+.B lookup
+.I host
+shows the verdict for a client, and
+.B lists
+what each list holds. A list may send a name to an address only when the
+policy says
+.BI trust " list"
+(see A resolver's policy). Each group of clients can have lists, a pause and
+rules of its own.
+.SS Encrypted DNS
+.BR \-\-dot ,
+.B \-\-doh
+and
+.B \-\-doq
+take DNS over TLS, HTTPS (HTTP/2 and HTTP/3) and QUIC, on the runtime's own
+certificate or the entrance's
+.RB ( \-\-proxy ).
+Clients that look for an encrypted resolver find it through DDR
+.RB ( _dns.resolver.arpa ).
+Upstream,
+.B \-\-forward
+takes tls://, https://, h3:// and quic:// targets, each checked against the
+name after its #.
+.SS Devices
+A phone, a laptop or a router is a device of the policy: it is known by the
+id in the first label of the DoT name it asks for
+.RI ( id . domain )
+or in its DoH path
+.RI ( /dns\-query/ id ),
+or by its address or MAC on the LAN, and it is in a group.
+.B device add
+prints the device's DoT name and DoH URL as text and as a QR code;
+.B profile
+makes an Apple configuration profile as a one\-time link. The id never
+appears in the query log.
+.SS Local names and split horizon
+Names of your own are answered before anything is resolved: the policy's
+records and views (one answer for the LAN, another for the mesh or the
+internet), the zones of the machine's other dns runtimes (asked of them
+directly), the mesh's members by name with
+.BR "\-\-recursion mesh" ,
+and
+.B .local
+names and DNS\-SD for the runtimes with
+.BR \-\-mdns .
+Names of RFC 6761 and RFC 6303 (localhost, invalid, the private reverse
+zones) are answered here and never asked of the internet.
+.SS The machine's resolver
+Named as
+.B daemon.resolver
+in the daemon's configuration, a resolving dns runtime answers every lookup
+the daemon and its runtimes make, through a socket of its own
+(the mailbox). They read its cache in place before they ask, and its query log
+names the runtime that asked
+.RI ( client=runtime: name ).
+Mail's DANE and MTA\-STS trust its AD bit. While it is not running, lookups
+go to the servers of
+.BR /etc/resolv.conf .
 .SS A resolver's script
 A dns runtime with
 .B \-\-lua
