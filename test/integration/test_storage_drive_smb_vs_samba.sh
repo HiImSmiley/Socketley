@@ -105,7 +105,7 @@ echo hello > "$T/one.txt"
 norm() {
     # allinfo's previous versions (@GMT-...), the drive's and not this smbd's, to the end of the step.
     awk '/^@GMT-/ {skip = 1} !skip' | sed -E -e 's/[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} 20[0-9]{2}( [A-Z]{3,5})?/DATE/g' \
-           -e 's/ \(([0-9.]+|inf) (kb\/s|KiloBytes\/sec)\) \(average [^)]*\)//' -e "s#$T/##g" \
+           -e 's/ \(([0-9.]+|inf) [A-Za-z]+\/s(ec)?\) \(average [^)]*\)//' -e "s#$T/##g" \
         | grep -vE 'blocks of size|^altname:|getting alt name|^\s*$' \
         | LC_ALL=C sort
 }

@@ -1281,10 +1281,6 @@ std::string connection::framed_joined(work& wk)
         if (parsed && h.session_id)
         {
             const auto s = m_sessions.find(h.session_id);
-            // 3.1.1's sessions hash every SESSION_SETUP answer short of the last into their keys.
-            if (s != m_sessions.end() && h.command == static_cast<uint16_t>(cmd::session_setup) &&
-                h.status == status::more_processing_required && m_dialect == dialect_311)
-                s->second.preauth = preauth_next(s->second.preauth, m);
             if (s != m_sessions.end() && s->second.valid && !s->second.guest && !w->sealed)
                 sign(m_dialect, m_signing, signing_key(w->channel, h.session_id), m);
             // A re-authentication's legs are signed with the key of the session it is of, and so is the answer that
@@ -1294,12 +1290,27 @@ std::string connection::framed_joined(work& wk)
                 if (const auto rs = m_reauth_saved.find(h.session_id);
                     rs != m_reauth_saved.end() && !rs->second.keys.signing.empty())
                     sign(m_dialect, m_signing, rs->second.keys.signing, m);
+                // A channel binding's legs, before its own key: the session's key, which the client checks them with
+                // (MS-SMB2 3.3.5.5.2).
+                else if (connection* primary = s != m_sessions.end() && s->second.binding && !s->second.valid
+                                                   ? holder_of(h.session_id) : nullptr;
+                         primary && primary != this)
+                {
+                    if (const auto ps = primary->m_sessions.find(h.session_id);
+                        ps != primary->m_sessions.end() && !ps->second.keys.signing.empty())
+                        sign(m_dialect, m_signing, ps->second.keys.signing, m);
+                }
                 else if (const auto fk = m_farewell_keys.find(h.session_id); fk != m_farewell_keys.end())
                 {
                     sign(m_dialect, m_signing, fk->second, m);
                     m_farewell_keys.erase(fk);
                 }
             }
+            // 3.1.1's sessions hash every SESSION_SETUP answer short of the last into their keys -- as it is sent,
+            // signed when it is, as the client hashes what it took (a binding's legs are signed).
+            if (s != m_sessions.end() && h.command == static_cast<uint16_t>(cmd::session_setup) &&
+                h.status == status::more_processing_required && m_dialect == dialect_311)
+                s->second.preauth = preauth_next(s->second.preauth, m);
         }
         if (parsed && h.command == static_cast<uint16_t>(cmd::negotiate) && m_dialect == dialect_311 && !m_preauth.empty())
             m_preauth = preauth_next(m_preauth, m);
