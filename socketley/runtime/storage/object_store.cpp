@@ -56,6 +56,8 @@ namespace
 constexpr size_t compact_chunk = 256 * 1024;
 // Journal bytes written and unsynced that force a sync under a load that never idles.
 constexpr uint64_t journal_sync_bytes = 1u << 20;
+// From this size a commit over an object swaps its body in (commit_staged), where ext4 would write it out first.
+constexpr uint64_t swap_from_bytes = 1u << 20;
 
 // The name of object directory `n`: the first two hex digits of a key's hash.
 std::string hex_byte(uint8_t n)
@@ -1894,8 +1896,10 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
         // returns, which held a 1 GiB drive commit over the empty object its CREATE made for seconds, the ring's
         // other file work behind it. A crash between the two leaves the old file in tmp/, which recovery removes. A
         // swap refused (no object there after all, a file system without it) is the rename as before. Pooled bodies
-        // keep the rename: their names in pool/ are what a restart rolls forward.
-        const bool swap = !c->req.pooled && bq->objects.contains(c->req.key);
+        // keep the rename: their names in pool/ are what a restart rolls forward. A small body keeps it too: its
+        // flush is next to nothing, and the swap's second name and the unlink after cost more (10,000 x 16 KiB
+        // through SFTP: 0.1 ms more CPU a file, 20-30 % fewer files a second).
+        const bool swap = !c->req.pooled && c->req.meta.size >= swap_from_bytes && bq->objects.contains(c->req.key);
         auto renamed = std::make_shared<std::function<void(int64_t, bool)>>([this, c, leaf](int64_t r, bool swapped)
             {
                 if (!*c->alive)

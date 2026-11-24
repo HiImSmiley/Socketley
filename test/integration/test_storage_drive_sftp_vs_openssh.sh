@@ -8,8 +8,8 @@
 #   * a request answered unlike OpenSSH's (mkdir, put, rename, ls, get, rm, rmdir, df, an error's text): a line apart
 #   * a write not committed at CLOSE: S3 not reading what sftp put
 #   * an overwrite kept beside the file as a conflict copy: a second name beside kept.bin, a line apart at ls -1 d
-#   * the file an overwrite replaced left behind (its commit swaps the new one in and unlinks the old after): "eins"
-#     still in a file under the bucket's tmp/
+#   * a body of 1 MiB or more put over a file not the object after, or the file it replaced left behind (its commit
+#     swaps the new one in and unlinks the old after): "eins" still in a file under the bucket's tmp/
 #   * a key the credentials do not name taken: the stranger's batch running
 # suite: isolated
 set -uo pipefail
@@ -78,11 +78,15 @@ fi
 check "a file got back is the file put" "$(sha "$T/back.bin")" "$(sha "$T/big.bin")"
 
 # What only the share can say: the bytes are the bucket's object, and a key it does not know is refused.
-printf 'cd /fotos\nput %s kept.bin\nput %s kept.bin\n' "$T/a.txt" "$T/big.bin" > "$T/batch2"
+# And a body of 1 MiB or more put over a file: swapped into place, the file it replaced unlinked after.
+head -c 2097152 /dev/urandom > "$T/huge.bin"
+printf 'cd /fotos\nput %s kept.bin\nput %s kept.bin\nput %s swapped.bin\nput %s swapped.bin\n' \
+    "$T/a.txt" "$T/big.bin" "$T/a.txt" "$T/huge.bin" > "$T/batch2"
 ours "$T/key" "$T/batch2" >/dev/null
 check "a file put over SFTP is the bucket's object" "$(s3 "$ANN" "$U/fotos/kept.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big.bin")"
 check "a second put over the name replaced it, no conflict copy beside it" \
     "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=kept" | grep -o '<Key>[^<]*</Key>' | tr '\n' ' ')" "<Key>kept.bin</Key> "
+check "a body swapped over a file is the object" "$(s3 "$ANN" "$U/fotos/swapped.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/huge.bin")"
 check "the file each overwrite replaced is gone, none left in tmp/" \
     "$(find "$T/d" -type d -path '*/fotos/tmp' | grep -c .) $(find "$T/d" -path '*/fotos/tmp/*' -type f \
        -exec grep -lF --binary-files=text eins {} + 2>/dev/null | wc -l)" "1 0"
