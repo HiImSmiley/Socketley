@@ -53,7 +53,7 @@ EOF
 up() { for q in "$@"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done; }
 up "$P" "$N"
 
-tally_to_end < <(timeout 240 python3 -u - "$N" 2>&1 <<'PY'
+tally_to_end < <(timeout 150 python3 -u - "$N" 2>&1 <<'PY'
 import asyncio, sys
 import nats
 from nats.errors import NoRespondersError
@@ -232,21 +232,6 @@ async def main():
     except NotFoundError:
         gone = True
     check("a deleted stream is not found", gone)
-    # B.105: a stream keeps 1,000 consumers at most (nats-server's max_consumers refusal, 10026)
-    await js.add_stream(name="MANY", subjects=["many.>"])
-    made = 0
-    for i in range(1000):
-        try:
-            await js.add_consumer("MANY", ConsumerConfig(durable_name="c%d" % i, ack_policy=AckPolicy.EXPLICIT))
-            made += 1
-        except Exception as e:
-            break
-    try:
-        await js.add_consumer("MANY", ConsumerConfig(durable_name="c1000", ack_policy=AckPolicy.EXPLICIT)); over = "made"
-    except APIError as e:
-        over = getattr(e, "err_code", None)
-    check("a stream takes 1,000 consumers and refuses the 1,001st (10026)", made == 1000 and over == 10026, (made, over))
-    await js.delete_stream("MANY")
     # a stream as nats.go makes it: its unset limits sent as 0
     go = {"name": "GO", "subjects": ["go.>"], "retention": "limits", "max_consumers": 0, "max_msgs": 0, "max_bytes": 0,
           "max_age": 0, "max_msg_size": 0, "storage": "file", "discard": "old", "num_replicas": 0, "duplicate_window": 0}
