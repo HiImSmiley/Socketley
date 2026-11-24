@@ -1877,17 +1877,35 @@ private:
             return l;
         // Plain where its derivations of no typo are the word as typed and the range under it; those of a typo (its
         // split, its typos, its stem) are other levels, ranked by the typo rule before these groups are asked.
+        // A start's completions, every word under it each its own derivation where they are fewer than the thousand
+        // build_nodes takes, are the range under it as well.
         const node& nd = m_nodes[k];
         const std::string w = nd.derivs.front().words[0];
         bool plain = !w.empty(), range = false;
-        size_t level0 = 0;
+        size_t level0 = 0, completions = 0;
         for (const deriv& d : nd.derivs)
         {
             if (std::min<uint8_t>(d.typos, 2) != 0)
                 continue;
             ++level0;
-            plain = plain && d.words.size() == 1 && !d.normal_only && d.words[0] == w;
+            plain = plain && d.words.size() == 1 && !d.normal_only;
+            if (!plain)
+                break;
+            if (d.range)
+                plain = d.words[0] == w;
+            else if (d.prefix_of)
+            {
+                plain = d.words[0].size() > w.size() && d.words[0].compare(0, w.size(), w) == 0;
+                ++completions;
+            }
+            else
+                plain = d.words[0] == w;
             range = range || d.range;
+        }
+        if (completions)
+        {
+            plain = plain && !range && completions < 1000;
+            range = true;
         }
         if (plain && level0)
             l = {1, k, range, w};
