@@ -7,6 +7,7 @@
 #
 #   * a user of the idp runtime refused as unknown, or an unknown address taken
 #   * mail not in the user's mailbox, or there without the lines that say where it came from and what was checked
+#   * a mail event told to a webhook of --notify-targets and not to a stream:// target beside it
 #   * an Authentication-Results a sender wrote under this host's name kept, as if this host had said it
 #   * a DMARC reject taken, a quarantine put in the inbox
 #   * a message over a mebibyte stored cut, or not at all
@@ -38,6 +39,7 @@ PS=$((SL_PORT_BASE+1963))
 SINK=$((SL_PORT_BASE+1964))
 NS=$((SL_PORT_BASE+1965))
 HOOK=$((SL_PORT_BASE+1966))
+PK=$((SL_PORT_BASE+2001))
 PIDS=()
 cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
@@ -72,8 +74,11 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 PIDS+=($!)
-printf 'hook http://127.0.0.1:%s/mail\n' "$HOOK" > "$T/targets"
+printf 'hook http://127.0.0.1:%s/mail\nfeed stream://mk/mailevents\n' "$HOOK" > "$T/targets"
 daemon_start "$BIN"
+"$BIN" create stream mk -p "$PK" --anonymous --dir "$T/k" -s >/dev/null 2>&1 || bad "a stream for the events is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+ready_tcp 127.0.0.1 "$PK" || bad "the stream listens" "-"
+"$BIN" mk topic create mailevents --partitions 1 >/dev/null 2>&1 || bad "its topic is made" "-"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=mail.example.test" \
     -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1
@@ -134,6 +139,28 @@ check "and none forged under this host's name" "$(printf '%s' "$body" | grep -c 
 for _ in $(seq 1 50); do grep -q 'hello alice' "$T/hook.log" 2>/dev/null && break; sleep 0.1; done
 grep -q '"event":"mail.received".*"mailbox":"alice","folder":"INBOX".*"subject":"hello alice"' "$T/hook.log" 2>/dev/null \
     && ok "and a webhook of --notify-targets is told of it" || bad "and a webhook of --notify-targets is told of it" "$(cat "$T/hook.log" 2>&1)"
+mk_events=$(python3 - "$PK" "$HERE" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+end = time.time() + 15
+while time.time() < end:
+    try:
+        c = k.Conn(int(sys.argv[1]))
+        _e, (idx, perr, hw, ls, recs) = k.fetch(c, "mailevents", 0, 0)
+        c.close()
+        vals = [v.decode(errors="replace") for _b, _l, rs in k.read_batches(recs) for (_o, _k, v, _h) in rs] if perr == 0 else []
+        if any("hello alice" in v for v in vals):
+            print("\n".join(vals))
+            break
+    except Exception:
+        pass
+    time.sleep(0.3)
+PY
+)
+grep -q '"event":"mail.received".*"mailbox":"alice","folder":"INBOX".*"subject":"hello alice"' <<<"$mk_events" \
+    && ok "and a stream:// target beside it keeps it as a record of its topic" \
+    || bad "and a stream:// target beside it keeps it as a record of its topic" "$mk_events"
 
 # ─── DMARC ──────────────────────────────────────────────────────────────────
 printf 'From: boss@evil.test\r\nTo: alice@example.test\r\nSubject: wire money\r\n\r\nplease\r\n' > "$T/m2"

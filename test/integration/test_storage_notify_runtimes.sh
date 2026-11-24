@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Integration test: a storage runtime's events go to the daemon's own runtimes -- a cache's stream, a cache's channel
-# and a server's clients -- named in --notify-targets beside webhooks.
+# Integration test: a storage runtime's events go to the daemon's own runtimes -- a cache's stream, a cache's channel,
+# a server's clients and a stream's topic -- named in --notify-targets beside webhooks.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a cache:// or server:// line refused, or one malformed taken
-#   * an event missing from the stream, the channel or the server's clients,
+#   * an event missing from the stream, the channel, the server's clients or the stream runtime's topic,
 #     or reaching one of them as something other than the event's record
 #   * an event for a runtime that is stopped lost rather than retried
 # suite: isolated
@@ -22,15 +22,16 @@ daemon_isolate stgnotifyrt
 PS3=$((SL_PORT_BASE+1985))
 PC=$((SL_PORT_BASE+1986))
 PV=$((SL_PORT_BASE+1987))
+PK=$((SL_PORT_BASE+2000))
 
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 
 cleanup() {
-    for r in nrs nrc nrv nrx; do "$BIN" stop "$r" >/dev/null 2>&1 || true; done
+    for r in nrs nrc nrv nrx nrk; do "$BIN" stop "$r" >/dev/null 2>&1 || true; done
     sleep 0.2
-    for r in nrs nrc nrv nrx; do "$BIN" remove "$r" >/dev/null 2>&1 || true; done
+    for r in nrs nrc nrv nrx nrk; do "$BIN" remove "$r" >/dev/null 2>&1 || true; done
     daemon_stop
 }
 trap cleanup EXIT
@@ -62,26 +63,29 @@ done
 
 "$BIN" create cache nrc -p "$PC" -s >/dev/null 2>&1 || bad "the cache is made" "create failed"
 "$BIN" create server nrv -p "$PV" -s >/dev/null 2>&1 || bad "the server is made" "create failed"
-printf 'feed cache://nrc/stream/s3events\nlive cache://nrc/channel/s3live\npanel server://nrv\n' > "$T/targets"
+"$BIN" create stream nrk -p "$PK" --anonymous --dir "$T/k" -s >/dev/null 2>&1 || bad "the stream is made" "create failed"
+printf 'feed cache://nrc/stream/s3events\nlive cache://nrc/channel/s3live\npanel server://nrv\nlog stream://nrk/s3log\n' > "$T/targets"
 "$BIN" create storage nrs -p "$PS3" --dir "$T/data" --anonymous --notify-targets "$T/targets" -s >/dev/null 2>&1 \
     || { echo "  FAIL [create]: the storage runtime was not created"; exit 1; }
 wait_up "$PS3" || bad "the storage runtime comes up" "no answer on $PS3"
 wait_port "$PC" || bad "the cache comes up" "no answer on $PC"
 wait_port "$PV" || bad "the server comes up" "no answer on $PV"
+wait_port "$PK" || bad "the stream comes up" "no answer on $PK"
+"$BIN" nrk topic create s3log --partitions 1 >/dev/null 2>&1 || bad "the stream's topic is made" "topic create failed"
 
 [ "$(code -X PUT "http://127.0.0.1:$PS3/evb")" = 200 ] || bad "the bucket is made" "PUT /evb refused"
 A="arn:socketley:webhook:::"
 cfg="<NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
 # Each target by a suffix of its own, since configurations of one bucket may not share an event.
-for t in feed live panel; do
+for t in feed live panel log; do
     cfg+="<QueueConfiguration><Id>$t</Id><Queue>$A$t</Queue><Event>s3:ObjectCreated:*</Event>"
     cfg+="<Filter><S3Key><FilterRule><Name>suffix</Name><Value>.$t</Value></FilterRule></S3Key></Filter>"
     cfg+="</QueueConfiguration>"
 done
 cfg+="</NotificationConfiguration>"
 resp=$(curl -s -w ' %{http_code}' -X PUT --data-binary "$cfg" "http://127.0.0.1:$PS3/evb?notification")
-[ "${resp##* }" = 200 ] && ok "a configuration naming the three runtime targets is taken" \
-    || bad "a configuration naming the three runtime targets is taken" "$(echo "$resp" | tr -d "\n")"
+[ "${resp##* }" = 200 ] && ok "a configuration naming the four runtime targets is taken" \
+    || bad "a configuration naming the four runtime targets is taken" "$(echo "$resp" | tr -d "\n")"
 
 python3 - "$PC" "$PV" "$PS3" <<'PY' > "$T/listen.out" 2>&1 &
 import socket, sys, time, urllib.request
@@ -91,7 +95,7 @@ sub.sendall(b"subscribe s3live\n")
 cli = socket.create_connection(("127.0.0.1", pv), 5)
 cli.sendall(b"hello\n")
 time.sleep(0.5)
-for t in ("feed", "live", "panel"):
+for t in ("feed", "live", "panel", "log"):
     urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/evb/k1.%s" % (ps, t), data=b"one",
                                                   method="PUT")).read()
 got = {"sub": b"", "cli": b""}
@@ -135,8 +139,32 @@ out=$(xr)
 grep -q ' event {"Records"' <<<"$out" && grep -q '"key":"k1.feed"' <<<"$out" \
     && ok "the cache's stream holds the event as an entry of one field, event" \
     || bad "the cache's stream holds the event as an entry of one field, event" "$out"
-for _ in $(seq 1 50); do [ "$(stat_of notify_sent)" -ge 3 ] && break; sleep 0.1; done
-[ "$(stat_of notify_sent)" -ge 3 ] && ok "each delivery counts as sent" || bad "each delivery counts as sent" "$(stat_of notify_sent)"
+# The stream runtime's topic holds the event as a record, read back over Kafka.
+klog() { python3 - "$PK" "$HERE" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+end = time.time() + 15
+while time.time() < end:
+    try:
+        c = k.Conn(int(sys.argv[1]))
+        _e, (idx, perr, hw, ls, recs) = k.fetch(c, "s3log", 0, 0)
+        c.close()
+        vals = [v for _b, _l, rs in k.read_batches(recs) for (_o, _k, v, _h) in rs] if perr == 0 else []
+        if vals:
+            sys.stdout.write("\n".join(x.decode(errors="replace") for x in vals))
+            break
+    except Exception:
+        pass
+    time.sleep(0.3)
+PY
+}
+out=$(klog)
+grep -q '"key":"k1.log"' <<<"$out" && grep -q 'ObjectCreated:Put' <<<"$out" && ! grep -q 'k1.feed' <<<"$out" \
+    && ok "the stream's topic holds the event as a record, and only its own" \
+    || bad "the stream's topic holds the event as a record, and only its own" "$out"
+for _ in $(seq 1 50); do [ "$(stat_of notify_sent)" -ge 4 ] && break; sleep 0.1; done
+[ "$(stat_of notify_sent)" -ge 4 ] && ok "each delivery counts as sent" || bad "each delivery counts as sent" "$(stat_of notify_sent)"
 
 "$BIN" stop nrc >/dev/null 2>&1
 code -X PUT --data-binary two "http://127.0.0.1:$PS3/evb/k2.feed" >/dev/null
