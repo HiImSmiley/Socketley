@@ -190,8 +190,9 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     j->ecs = std::string(ecs);
     if (j->b->deadline == 0)
         j->b->deadline = now_ms + m_o.max_ms;
-    // A DNSKEY set is what a zone's trust is made of, so it is judged by that, not through it.
-    j->unvalidated = qtype == type::DNSKEY || !m_o.validate;
+    // A DNSKEY set is what a zone's trust is made of, so it is judged by that, not through it; an RRSIG question's
+    // answer is signatures, which nothing signs (RFC 4035 2.2), given without AD rather than judged bogus.
+    j->unvalidated = qtype == type::DNSKEY || qtype == type::RRSIG || !m_o.validate;
     const bool internal = w.parent != 0;
     j->waiters.push_back(std::move(w));
     job& ref = *j;
@@ -1186,10 +1187,17 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
                     out.push_back(g);
         return out;
     };
+    // The signatures of those alone: an RRSIG of the zone's NS set beside a positive answer is no proof, and went to
+    // DO clients without the set it signs.
     const auto proof_of = [&](const std::vector<rr>& from) {
         std::vector<rr> out = soa_of(from);
         for (const rr& r : from)
-            if ((r.type == type::NSEC || r.type == type::NSEC3 || r.type == type::RRSIG) && in_zone(r))
+            if (in_zone(r) &&
+                (r.type == type::NSEC || r.type == type::NSEC3 ||
+                 (r.type == type::RRSIG && r.rdata.size() >= 2 &&
+                  (rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::NSEC ||
+                   rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::NSEC3 ||
+                   rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::SOA))))
                 out.push_back(r);
         return out;
     };
@@ -1304,6 +1312,24 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     r.ede_text = std::string(text);
     r.sec = sec;
     r.ad = sec == security::secure;
+    // A client's DNSKEY set is never validated as an answer is (its own trust rests on it): it is secure when the
+    // zone's trust, found from its DS, holds this very set.
+    const std::string key_name = j.qname;
+    std::vector<std::string> key_rdata;
+    bool parked = false;
+    if (j.qtype == type::DNSKEY && m_o.validate && sec == security::indeterminate && rc == rcode::NOERROR)
+    {
+        for (const rr& x : answer)
+            if (x.type == type::DNSKEY && x.owner == j.qname)
+                key_rdata.push_back(x.rdata);
+        if (!key_rdata.empty() && keys_trusted(j.qname, key_rdata, now_ms))
+        {
+            r.sec = security::secure;
+            r.ad = true;
+            ++m_c.secure;
+            key_rdata.clear();
+        }
+    }
     const auto is_dnssec = [](uint16_t t) { return t == type::RRSIG || t == type::NSEC || t == type::NSEC3; };
     // The sections written after a question for the name asked at offset 12, with the DNSSEC records or without.
     if (!m_write_buf)
@@ -1336,7 +1362,7 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
             ttl = std::min(ttl, t);
         };
         for (const rr& x : answer)
-            if (dnssec || !is_dnssec(x.type))
+            if (dnssec || !is_dnssec(x.type) || x.type == j.qtype)
             {
                 put(x, std::min(x.ttl, m_o.max_ttl));
                 ++an;
@@ -1393,26 +1419,7 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
         }
     }
     if (cache_it && m_cache && r.ttl > 0)
-    {
-        const auto keep = [&](uint8_t flags, const std::string& sections, const std::vector<uint16_t>& at, uint16_t an,
-                              uint16_t ns) {
-            cache::entry_in e;
-            e.rcode = r.rcode;
-            e.ad = r.ad;
-            e.status = static_cast<uint8_t>(r.sec);
-            e.an = an;
-            e.ns = ns;
-            e.sections = sections;
-            e.ttl_at = at.data();
-            e.ttl_count = static_cast<uint16_t>(at.size());
-            e.ttl = r.ttl;
-            e.stale = m_o.stale;
-            m_cache->insert(cache::key{j.qname, j.qtype, rclass::IN, flags}, e, static_cast<uint32_t>(now_ms / 1000));
-        };
-        keep(0, r.sections, r.ttl_at, r.an, r.ns);
-        if (m_o.validate && r.sections_do != r.sections)
-            keep(cache::key_do, r.sections_do, r.ttl_at_do, r.an_do, r.ns_do);
-    }
+        keep_answer(j.qname, j.qtype, r, now_ms);
     else if (m_o.validate)
     {
         // Without a DO variant of its own, a DO client is given what there is.
@@ -1447,6 +1454,18 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     }
     m_by_question.erase(j.key);
     m_jobs.erase(j.id);
+    // A client's DNSKEY set whose zone's trust is not yet known waits for it, the trust then found (from the cache
+    // this answer was just written to), and is given with AD when the trust holds this very set (RFC 4035 3.2.3).
+    const auto a_client = [](const waiter& x) { return !x.trust_stage && !x.parent && x.done; };
+    if (!key_rdata.empty() && !r.ad && std::any_of(ws.begin(), ws.end(), a_client))
+    {
+        key_wait kw{key_name, std::move(key_rdata), r, {}, cache_it};
+        for (waiter& x : ws)
+            if (a_client(x))
+                kw.done.push_back(std::move(x.done));
+        m_key_waits[key_name].push_back(std::move(kw));
+        parked = true;
+    }
     for (waiter& x : ws)
         if (x.trust_stage)
             trust_step(x.trust_zone, x.trust_stage, rc, kept_answer, kept_auth, sec, code, now_ms);
@@ -1454,6 +1473,68 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
             ns_found(x.parent, x.ns_name, r, now_ms, reached ? &*reached : nullptr);
         else if (x.done)
             x.done(r);
+    if (parked && m_key_waits.contains(key_name))
+    {
+        const trust* t = want_trust(key_name, 0, now_ms);
+        const auto slot = m_trust.find(key_name);
+        if (t || slot == m_trust.end() || !slot->second || !slot->second->fetching)
+            release_keys(key_name, now_ms);
+    }
+}
+
+void resolver::keep_answer(const std::string& qname, uint16_t qtype, const resolution& r, int64_t now_ms)
+{
+    const auto keep = [&](uint8_t flags, const std::string& sections, const std::vector<uint16_t>& at, uint16_t an,
+                          uint16_t ns) {
+        cache::entry_in e;
+        e.rcode = r.rcode;
+        e.ad = r.ad;
+        e.status = static_cast<uint8_t>(r.sec);
+        e.an = an;
+        e.ns = ns;
+        e.sections = sections;
+        e.ttl_at = at.data();
+        e.ttl_count = static_cast<uint16_t>(at.size());
+        e.ttl = r.ttl;
+        e.stale = m_o.stale;
+        m_cache->insert(cache::key{qname, qtype, rclass::IN, flags}, e, static_cast<uint32_t>(now_ms / 1000));
+    };
+    keep(0, r.sections, r.ttl_at, r.an, r.ns);
+    if (m_o.validate && r.sections_do != r.sections)
+        keep(cache::key_do, r.sections_do, r.ttl_at_do, r.an_do, r.ns_do);
+}
+
+bool resolver::keys_trusted(const std::string& zone, const std::vector<std::string>& keys, int64_t now_ms) const
+{
+    const auto t = m_trust.find(zone);
+    if (t == m_trust.end() || !t->second || t->second->fetching || t->second->state != security::secure ||
+        now_ms >= t->second->expires_ms || t->second->signer != zone || t->second->keys.size() != keys.size())
+        return false;
+    return std::all_of(keys.begin(), keys.end(), [&](const std::string& k) {
+        return std::find(t->second->keys.begin(), t->second->keys.end(), k) != t->second->keys.end();
+    });
+}
+
+void resolver::release_keys(const std::string& zone, int64_t now_ms)
+{
+    const auto it = m_key_waits.find(zone);
+    if (it == m_key_waits.end())
+        return;
+    std::vector<key_wait> ws = std::move(it->second);
+    m_key_waits.erase(it);
+    for (key_wait& kw : ws)
+    {
+        if (keys_trusted(zone, kw.keys, now_ms))
+        {
+            kw.r.sec = security::secure;
+            kw.r.ad = true;
+            ++m_c.secure;
+            if (kw.cache_it && m_cache && kw.r.ttl > 0)
+                keep_answer(kw.qname, type::DNSKEY, kw.r, now_ms);
+        }
+        for (done_fn& d : kw.done)
+            d(kw.r);
+    }
 }
 
 void resolver::tick(int64_t now_ms)

@@ -277,6 +277,11 @@ private:
     void trust_step(const std::string& zone, uint8_t stage, uint8_t rcode, const std::vector<rr>& answer,
                     const std::vector<rr>& authority, security sec, uint16_t ede, int64_t now_ms);
     void trust_done(const std::string& zone, int64_t now_ms);
+    // Whether `zone`'s trust is known secure and holds exactly the DNSKEY set `keys`.
+    bool keys_trusted(const std::string& zone, const std::vector<std::string>& keys, int64_t now_ms) const;
+    // The clients' DNSKEY sets that waited for `zone`'s trust, given now that it is known.
+    void release_keys(const std::string& zone, int64_t now_ms);
+    void keep_answer(const std::string& qname, uint16_t qtype, const resolution& r, int64_t now_ms);
     // The jobs a found trust woke, judged once the call that found it has unwound.
     void wake(int64_t now_ms);
     uint32_t wall_now() const;
@@ -330,6 +335,17 @@ private:
         int64_t until{0};
     };
     std::unordered_map<std::string, parent_side, string_hash, string_equal> m_parent_side;
+    // A client's DNSKEY answer waiting for its zone's trust, by zone.
+    struct key_wait
+    {
+        std::string qname;
+        std::vector<std::string> keys;
+        resolution r;
+        std::vector<done_fn> done;
+        // Whether the answer was kept, so its secure verdict is kept too.
+        bool cache_it{false};
+    };
+    std::unordered_map<std::string, std::vector<key_wait>, string_hash, string_equal> m_key_waits;
     std::vector<uint64_t> m_woken;
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;

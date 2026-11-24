@@ -368,7 +368,7 @@ void resolver::trust_step(const std::string& zone, uint8_t stage, uint8_t rc, co
     trust_done(zone, now_ms);
 }
 
-void resolver::trust_done(const std::string& zone, int64_t)
+void resolver::trust_done(const std::string& zone, int64_t now_ms)
 {
     trust& t = *m_trust[zone];
     t.fetching = false;
@@ -377,6 +377,7 @@ void resolver::trust_done(const std::string& zone, int64_t)
     for (const uint64_t id : ws)
         if (job* j = find(id); j && j->awaiting > 0 && --j->awaiting == 0)
             m_woken.push_back(id);
+    release_keys(zone, now_ms);
 }
 
 void resolver::evaluate(job& j, int64_t now_ms)
