@@ -3785,29 +3785,33 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                                                        m_q.terms[0].words.size() == 1 && !m_q.terms[0].words[0].empty())
         {
             const std::string& w = m_q.terms[0].words[0];
-            bitmap rest = here;
             const bitmap& typed = m_words.docs(w, false);
-            bitmap at0;
+            const bitmap* at0 = nullptr;   // the word at a field's start (a field alone is one of them)
             for (const auto& [b, set] : m_words.term_places(w, false).at)
                 if (b == 0)
-                    at0 = set & typed;
-            bitmap groups[4];
-            groups[0] = m_words.alone_in_field(w) & typed & rest;
-            rest -= groups[0];
-            groups[1] = at0 & rest;
-            rest -= groups[1];
-            groups[2] = typed & rest;
-            groups[3] = rest - groups[2];
+                    at0 = &set;
+            static const bitmap none;
+            const bitmap& start = at0 ? *at0 : none;
             const uint64_t ranks[4][2] = {{3, 3}, {2, 3}, {2, 6}, {1, 6}};   // (rank, max) as rank_of() gives them
+            // Each group made from the sets as it is reached, none once the page is full, no copy of the documents.
             for (int g = 0; g < 4 && !m_stop && m_out.size() < m_need; ++g)
             {
-                if (groups[g].empty())
+                bitmap group;
+                if (g == 0)
+                    group = m_words.alone_in_field(w) & typed & here;
+                else if (g == 1)
+                    group = (start & typed & here) - m_words.alone_in_field(w);
+                else if (g == 2)
+                    group = (typed & here) - start;
+                else
+                    group = here - typed;
+                if (group.empty())
                     continue;
                 score_part part;
                 part.key = r;
                 part.rank = ranks[g][0];
                 part.max_rank = ranks[g][1];
-                descend(groups[g], std::move(part), rule, stack);
+                descend(group, std::move(part), rule, stack);
             }
             return true;
         }
