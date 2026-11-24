@@ -3171,7 +3171,8 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
         return j;
     };
     q.members.emplace_back("offset", num(0));
-    q.members.emplace_back("limit", num(offset + limit + 1));
+    // More than the page, so neighbours as near as one another are all there to be put in the documents' order.
+    q.members.emplace_back("limit", num(std::max<size_t>(offset + limit + 1, 64)));
     jvalue vj;
     vj.k = jvalue::kind::array;
     for (const float f : vec)
@@ -3193,11 +3194,20 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
         return fail(err);
     const jvalue* rv = value_at(body, "retrieveVectors");
     const bool vectors = rv && ((rv->k == jvalue::kind::boolean && rv->b) || rv->s == "true");
+    // As Meilisearch answers: the nearest first, those as near the first written; none under rankingScoreThreshold.
+    std::stable_sort(res.hits.begin(), res.hits.end(), [](const hit& a, const hit& b) {
+        return a.score != b.score ? a.score > b.score : a.o < b.o;
+    });
+    double threshold = -1;
+    if (const jvalue* t = value_at(body, "rankingScoreThreshold"); t && t->k == jvalue::kind::number)
+        threshold = std::strtod(t->s.c_str(), nullptr);
     std::string hits;
     size_t taken = 0, skipped = 0;
     const auto pk = ix->current()->primary_key;
     for (const auto& h : res.hits)
     {
+        if (h.score < threshold)
+            continue;
         // The document itself, by its key: an ordinal names a document only within its partition.
         jvalue d;
         if (pk && json::json_reader(h.json, json::json_policy{128, true, false, false}).document(d))
