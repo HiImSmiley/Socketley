@@ -114,7 +114,6 @@ private:
     // ─── sending (a pull) ───
     void build_list(size_t arg);
     void walk(target t, std::string name, bool deep, std::function<void(bool)> done);
-    void with_mtime(entry e, std::function<void(entry)> then);
     void send_list();
     bool serve_requests();
     void send_file(size_t ndx, uint16_t iflags, std::string head, std::shared_ptr<std::vector<std::pair<uint32_t, std::string>>> sums,

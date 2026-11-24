@@ -207,21 +207,11 @@ bool is_dir(uint32_t mode) { return (mode & s_ifmt) == s_ifdir; }
 bool is_reg(uint32_t mode) { return (mode & s_ifmt) == s_ifreg; }
 bool is_link(uint32_t mode) { return (mode & s_ifmt) == s_iflnk; }
 
-// A file's x-amz-meta-mtime as rclone writes it: seconds since 1970, a fraction allowed.
-bool mtime_of(const std::vector<std::pair<std::string, std::string>>& xa, int64_t& out)
+// A drive node's modify time in whole seconds, as rsync sends them: floored, so a time before 1970 is the second it
+// falls in. The node's time is the one a client set (x-amz-meta-mtime, rsync -t's), so a stat alone says it.
+int64_t seconds_of(int64_t ms)
 {
-    for (const auto& [k, v] : xa)
-        if (k == "user.mtime" || k == "mtime")
-        {
-            int64_t s = 0;
-            const auto r = std::from_chars(v.data(), v.data() + v.size(), s);
-            if (r.ec == std::errc{})
-            {
-                out = s;
-                return true;
-            }
-        }
-    return false;
+    return ms / 1000 - (ms % 1000 < 0 ? 1 : 0);
 }
 
 }   // namespace
@@ -1228,7 +1218,7 @@ void rsync_server::generate(size_t i)
 }
 
 // A file's state on the drive, asked ahead of the generator (look_ahead files at once), as each costs a round trip
-// to its shard: its node, and the time rsync last kept for it where its size is the client's.
+// to its shard: its node, whose time is the one rsync last kept for it.
 void rsync_server::look(size_t i)
 {
     if (m_looks.contains(i) || !has(i))
@@ -1246,27 +1236,13 @@ void rsync_server::look(size_t i)
         if (auto w = std::exchange(l->waiter, {}))
             w();
     };
-    const uint64_t size = e.size;
-    m_store.stat(m_who, t.share, t.key, [this, alive, l, t, size, ready](fs::node n)
+    m_store.stat(m_who, t.share, t.key, [alive, l, ready](fs::node n)
     {
         if (!*alive)
             return;
-        l->n = n;
-        l->kept = n.mtime_ms / 1000;
-        const bool exists = n.err == fs::fs_err::ok && !n.directory;
-        if (!exists || m_ignore_times || n.size != size)
-        {
-            ready();
-            return;
-        }
-        m_store.xattrs(m_who, t.share, t.key, [alive, l, ready](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
-        {
-            if (!*alive)
-                return;
-            if (xe == fs::fs_err::ok)
-                mtime_of(xa, l->kept);
-            ready();
-        });
+        l->kept = seconds_of(n.mtime_ms);
+        l->n = std::move(n);
+        ready();
     });
 }
 
@@ -2070,25 +2046,6 @@ void rsync_server::answer_done()
 
 // ─── sending ────────────────────────────────────────────────────────────────
 
-void rsync_server::with_mtime(entry e, std::function<void(entry)> then)
-{
-    if (!is_reg(e.mode))
-    {
-        then(std::move(e));
-        return;
-    }
-    auto alive = m_alive;
-    const target t = e.where;
-    m_store.xattrs(m_who, t.share, t.key, [alive, e = std::move(e), then](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa) mutable
-    {
-        if (!*alive)
-            return;
-        if (xe == fs::fs_err::ok)
-            mtime_of(xa, e.mtime);
-        then(std::move(e));
-    });
-}
-
 void rsync_server::build_list(size_t arg)
 {
     if (arg == m_args.size())
@@ -2165,16 +2122,11 @@ void rsync_server::build_list(size_t arg)
         e.name = t.path.substr(t.path.rfind('/') + 1);
         e.mode = (n.link.empty() ? s_ifreg : s_iflnk) | (n.has_posix ? (n.mode & 07777) : 0644);
         e.size = n.size;
-        e.mtime = n.mtime_ms / 1000;
+        e.mtime = seconds_of(n.mtime_ms);
         e.link = n.link.size() > 4 ? n.link.substr(4) : std::string();
         e.where = t;
-        with_mtime(std::move(e), [this, alive, arg](entry got)
-        {
-            if (!*alive)
-                return;
-            m_incoming.push_back(std::move(got));
-            build_list(arg + 1);
-        });
+        m_incoming.push_back(std::move(e));
+        build_list(arg + 1);
     });
 }
 
@@ -2219,7 +2171,7 @@ void rsync_server::walk(target t, std::string name, bool deep, std::function<voi
         e.where.path = (p->t.path == "/" ? std::string() : p->t.path) + "/" + x.name;
         e.where.root = e.where.share_root = false;
         e.size = x.n.directory ? 0 : x.n.size;
-        e.mtime = x.n.mtime_ms / 1000;
+        e.mtime = seconds_of(x.n.mtime_ms);
         if (x.n.directory)
         {
             e.mode = s_ifdir | 0755;
@@ -2244,13 +2196,8 @@ void rsync_server::walk(target t, std::string name, bool deep, std::function<voi
         }
         e.mode = (link ? s_iflnk | 0777 : s_ifreg | (x.n.has_posix ? (x.n.mode & 07777) : 0644));
         e.link = link && x.n.link.size() > 4 ? x.n.link.substr(4) : std::string();
-        with_mtime(std::move(e), [this, alive, each, k](entry got)
-        {
-            if (!*alive)
-                return;
-            m_incoming.push_back(std::move(got));
-            (*each)(k + 1);
-        });
+        m_incoming.push_back(std::move(e));
+        (*each)(k + 1);
     };
     *page = [this, alive, p, w_page, each]()
     {
