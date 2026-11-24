@@ -2328,6 +2328,18 @@ bool stream_run::partitions_fit(size_t more, std::string& why) const
 std::map<int32_t, size_t> stream_run::broker_loads() const
 {
     std::map<int32_t, size_t> load;
+    // Under --no-cluster the shards answer as one broker (0), but each still leads partitions of its own: placed over
+    // the shards' owners, broker_of(node, shard), and counted by them, not by the one broker clients are told of.
+    if (m_one_broker)
+    {
+        for (uint32_t s = 0; s < m_shards; ++s)
+            load[owner_of_shard(s)] = 0;
+        for (const auto& [n, other] : m_topics.all())
+            for (const int32_t o : other.owners)
+                if (auto it = load.find(owner_of_shard(shard_of_owner(o))); it != load.end())
+                    ++it->second;
+        return load;
+    }
     for (const auto& b : cluster_brokers(nullptr))
         if (!m_clustered || node_placeable(node_of_broker(b.id)))
             load[b.id] = 0;

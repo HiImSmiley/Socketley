@@ -773,6 +773,9 @@ private:
     {
         return broker_of(m_node_number, m_one_broker ? 0 : shard);
     }
+    // What topic_meta::owners holds for a partition this node's `shard` leads: the shard, under --no-cluster too,
+    // where broker_id names the one broker clients are told of.
+    int32_t owner_of_shard(uint32_t shard) const { return broker_of(m_node_number, shard); }
     // The cluster (--nodes): every node's brokers as clients reach them, this node's own first-hand; one node
     // without it. Each node runs as many shards as this one.
     struct broker_entry

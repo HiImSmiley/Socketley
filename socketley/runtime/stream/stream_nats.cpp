@@ -1417,7 +1417,7 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                 tm.name = topic;
                 tm.id = topic_store::new_id();
                 tm.configs = tc;
-                tm.owners.push_back(m_run.broker_id(m_run.m_shard));
+                tm.owners.push_back(m_run.owner_of_shard(m_run.m_shard));
                 m_run.m_topics.put(std::move(tm));
             }
             std::string why;

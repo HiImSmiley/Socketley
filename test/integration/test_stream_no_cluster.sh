@@ -58,9 +58,9 @@ python3 -c 'import json,sys; assert json.loads(sys.argv[1]).get("no_cluster") is
 
 stat_sum() { "$BIN" stats nc 2>/dev/null | awk -F: -v k="$1" '$1 ~ k"$" {s += $2} END {print s + 0}'; }
 
-tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
-import sys, time, threading, subprocess
-port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); BIN = sys.argv[3]
+tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" "$BIN" "$T/data" 2>&1 <<'PY'
+import sys, time, threading, subprocess, glob, os
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); BIN = sys.argv[3]; DATA = sys.argv[4]
 import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
@@ -176,7 +176,13 @@ def runs():
 deadline = time.time() + 120
 while time.time() < deadline and runs() < 4:
     time.sleep(1)
-check("the cleaner ran on every shard", runs() >= 4, runs())
+def why_not():
+    st = subprocess.run([BIN, "stats", "nc"], capture_output=True, text=True).stdout
+    parts = subprocess.run([BIN, "nc", "partitions"], capture_output=True, text=True).stdout
+    segs = {p: sorted(os.path.basename(f) for f in glob.glob(DATA + "/**/comp-%d/*.log" % p, recursive=True)) for p in range(4)}
+    return (runs(), [l for l in st.splitlines() if "compaction" in l or "dirty" in l],
+            [l for l in parts.splitlines() if l.startswith("comp")], segs)
+check("the cleaner ran on every shard", runs() >= 4, why_not())
 try:
     after = {p: read_all(p) for p in range(4)}
     ok_after = all(len(after[p]) < 300 for p in range(4)) and all(

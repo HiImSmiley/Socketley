@@ -1218,7 +1218,7 @@ bool amqp_front::make_queue_topic(queue& q, std::string& why)
     tm.name = q.topic;
     tm.id = topic_store::new_id();
     tm.configs = std::move(tc);
-    tm.owners.push_back(m_run.broker_id(m_run.m_shard));
+    tm.owners.push_back(m_run.owner_of_shard(m_run.m_shard));
     m_run.m_topics.put(std::move(tm));
     m_run.topics_saved();
     if (!m_run.open_partitions(why))
