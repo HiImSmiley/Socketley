@@ -1,0 +1,8 @@
+{
+  "name": "socketley-test-kafkajs",
+  "private": true,
+  "description": "test_stream_clients.sh: the KafkaJS client (kafka_clients/kafkajs/client.js)",
+  "dependencies": {
+    "kafkajs": "2.2.4"
+  }
+}
