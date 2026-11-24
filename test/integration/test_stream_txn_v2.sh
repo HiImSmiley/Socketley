@@ -85,6 +85,17 @@ def txn_offset_commit(pid, epoch, group, offset):
     res = r.array(lambda: (r.string(), r.array(lambda: (r.i32(), r.i16(), r.tags())[:2]), r.tags())[:2])
     return res[0][1][0][1]
 
+def retried(f, *a):
+    # An EndTxn is answered before its markers are all written, and until they are the next produce is told 19 (the
+    # coordinator between ends, as Kafka maps it for a produce) and the next TxnOffsetCommit or EndTxn 51
+    # (CONCURRENT_TRANSACTIONS), both to be asked again -- which a slower machine (the jetson, arm64) showed every time.
+    for _ in range(100):
+        r = f(*a)
+        if (r[0] if isinstance(r, tuple) else r) not in (19, CONCURRENT):
+            return r
+        time.sleep(0.1)
+    return r
+
 def api_versions():
     w = k.W(True)
     w.string("lib_kafka").string("1").tags()
@@ -151,18 +162,18 @@ check("a retry that asks the other outcome is refused", err == INVALID_TXN_STATE
 # The next transaction at the raised epoch, its sequence from 0; with the consumer's offsets added by the group's
 # coordinator itself (v5), then aborted.
 epoch = nepoch
-e, _ = produce12(pid, epoch, 0, b"three")
+e, _ = retried(produce12, pid, epoch, 0, b"three")
 check("the next transaction writes at the raised epoch from sequence 0", e == 0, e)
-oc = txn_offset_commit(pid, epoch, "g1", 7)
+oc = retried(txn_offset_commit, pid, epoch, "g1", 7)
 check("TxnOffsetCommit v5 is taken without AddOffsetsToTxn", oc == 0, oc)
-err, _, nepoch = end_txn(pid, epoch, False)
+err, _, nepoch = retried(end_txn, pid, epoch, False)
 check("an abort raises the epoch again", err == 0 and nepoch == epoch + 1, (err, nepoch))
 epoch = nepoch
 
 # Offsets of a committed transaction take effect; the aborted one's do not.
-e, _ = produce12(pid, epoch, 0, b"four")
-oc = txn_offset_commit(pid, epoch, "g2", 11)
-err, _, nepoch = end_txn(pid, epoch, True)
+e, _ = retried(produce12, pid, epoch, 0, b"four")
+oc = retried(txn_offset_commit, pid, epoch, "g2", 11)
+err, _, nepoch = retried(end_txn, pid, epoch, True)
 check("a commit with offsets", e == 0 and oc == 0 and err == 0, (e, oc, err))
 epoch = nepoch
 time.sleep(0.5)
@@ -172,10 +183,10 @@ check("the committed transaction's offsets are the group's", got["g2"][0] == 11,
 check("the aborted one's are not", got["g1"][0] == -1, got)
 
 # Nothing written: an abort ends it all the same and raises the epoch; a commit of nothing is no commit.
-err, _, nepoch = end_txn(pid, epoch, False)
+err, _, nepoch = retried(end_txn, pid, epoch, False)
 check("an abort of nothing begun is taken and raises the epoch", err == 0 and nepoch == epoch + 1, (err, nepoch))
 epoch = nepoch
-err, _, _ = end_txn(pid, epoch, True)
+err, _, _ = retried(end_txn, pid, epoch, True)
 check("a commit of nothing begun is refused", err == INVALID_TXN_STATE, err)
 print("end")
 PY
