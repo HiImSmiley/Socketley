@@ -98,6 +98,8 @@ struct open_ask
     // FILE_WRITE_ATTRIBUTES, READ_CONTROL and SYNCHRONIZE (FILE_READ_EA, WRITE_DAC, ...), which breaks what other
     // clients cache as any open does (MS-FSA 2.1.5.1.2; smbtorture smb2.lease.statopen4).
     bool      not_stat{false};
+    // The same for an oplock, whose stat opens are fewer: READ_CONTROL breaks one (smbtorture smb2.oplock.statopen1).
+    bool      not_stat_oplock{false};
     // It is to remove the file at its close (SMB's FILE_DELETE_ON_CLOSE): the handles other clients cache are broken
     // first, as Windows and Samba do (smbtorture smb2.lease.unlink), so none holds an open the removal waits for.
     bool      delete_on_close{false};

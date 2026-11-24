@@ -5219,6 +5219,7 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
     bw.flag(ask.directory);
     bw.flag(ask.may_wait);
     bw.flag(ask.not_stat);
+    bw.flag(ask.not_stat_oplock);
     bw.flag(ask.delete_on_close);
     bw.bytes(ask.app);
     bw.flag(ask.app_versioned);

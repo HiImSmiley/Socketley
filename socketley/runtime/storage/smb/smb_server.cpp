@@ -40,8 +40,10 @@ constexpr uint32_t access_maximum = 0x02000000;
 constexpr uint32_t access_list_directory = 0x00000001, access_generic_read = 0x80000000, access_generic_all = 0x10000000;
 // DELETE, which a rename needs of the open it is made through (MS-FSA 2.1.5.15.12).
 constexpr uint32_t access_delete = 0x00010000;
-// A stat open's access: FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE (MS-FSA 2.1.5.1.2).
+// A stat open's access: FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE (MS-FSA 2.1.5.1.2);
+// against an oplock READ_CONTROL is no stat open (smbtorture smb2.oplock.statopen1, smb2.lease.statopen4).
 constexpr uint32_t stat_access = 0x00000080 | 0x00000100 | 0x00020000 | 0x00100000;
+constexpr uint32_t stat_access_oplock = 0x00000080 | 0x00000100 | 0x00100000;
 // What READ needs of the open's access (MS-SMB2 3.3.5.12): FILE_READ_DATA or FILE_EXECUTE, or a right that holds one.
 constexpr uint32_t access_reads_data = 0x00000001 | 0x00000020 | 0x80000000 | 0x20000000 | 0x10000000 | 0x02000000;
 // What WRITE needs (3.3.5.13): FILE_WRITE_DATA or FILE_APPEND_DATA, or a right that holds one; writing attributes,
@@ -2577,6 +2579,7 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
         ask.uses = fs::uses_of_access(rec.access, rec.writable);
         ask.shares = rec.share_access & fs::use_all;
         ask.not_stat = (rec.access & ~stat_access) != 0;
+        ask.not_stat_oplock = (rec.access & ~stat_access_oplock) != 0;
         ask.may_wait = false;
         if (rec.leased || rec.oplock)
         {
@@ -4019,6 +4022,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             ask.overwrite = fresh2 && !dir;
             ask.directory = dir;
             ask.not_stat = (q.desired_access & ~stat_access) != 0;
+            ask.not_stat_oplock = (q.desired_access & ~stat_access_oplock) != 0;
             ask.delete_on_close = !dir && (q.options & opt_delete_on_close);
             // A CREATE may wait anywhere in its compound: the related requests after it wait with it.
             ask.may_wait = true;

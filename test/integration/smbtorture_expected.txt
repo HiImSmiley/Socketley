@@ -67,15 +67,12 @@ smb2.lock.cancel-logoff	open (share-lead, 2026-11-24): lock.c:1166: status was N
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
 smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
 smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
-smb2.oplock.exclusive6	open (share-lead, 2026-11-24): oplock.c:732: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
 smb2.oplock.batch9	open (share-lead, 2026-11-24): oplock.c:1511: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
 smb2.oplock.batch9a	open (share-lead, 2026-11-24): oplock.c:1637: status was NT_STATUS_SHARING_VIOLATION, expected NT_STATUS_OK: Incorrect status
 smb2.oplock.batch12	open (share-lead, 2026-11-24): (oplock.c:1942): wrong value for break_info.level got 0x1 - should be 0x0
 smb2.oplock.batch13	open (share-lead, 2026-11-24): (oplock.c:2022): wrong value for break_info.failures got 0x1 - should be 0x0
 smb2.oplock.batch14	open (share-lead, 2026-11-24): (oplock.c:2102): wrong value for break_info.failures got 0x1 - should be 0x0
 smb2.oplock.batch16	open (share-lead, 2026-11-24): (oplock.c:2256): wrong value for break_info.failures got 0x1 - should be 0x0
-smb2.oplock.batch19	open (share-lead, 2026-11-24): oplock.c:2351: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
-smb2.oplock.batch20	open (share-lead, 2026-11-24): oplock.c:2433: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: Incorrect status
 smb2.oplock.batch21	open (share-lead, 2026-11-24): (oplock.c:2557): wrong value for break_info.count got 0x1 - should be 0x0
 smb2.oplock.batch22b	open (share-lead, 2026-11-24): oplock.c:2706: Expression `block_ok' failed: test_block_smb2_transport
 smb2.oplock.batch26	open (share-lead, 2026-11-24): oplock.c:3026: status was NT_STATUS_ACCESS_DENIED, expected NT_STATUS_OK: Error opening stream file
@@ -83,11 +80,7 @@ smb2.oplock.stream1	open (share-lead, 2026-11-24): (oplock.c:3212): wrong value 
 smb2.oplock.brl1	open (share-lead, 2026-11-24): (oplock.c:3400): wrong value for break_info.handle.data[0] got 0x0 - should be 0x77108eb
 smb2.oplock.brl3	open (share-lead, 2026-11-24): (oplock.c:3625): wrong value for break_info.handle.data[0] got 0x0 - should be 0x605897dd
 smb2.oplock.levelii500	open (share-lead, 2026-11-24): oplock.c:3725: break_info.failure_status was NT_STATUS_INVALID_DEVICE_STATE, expected NT_STATUS_INVALID_OPLOCK_PROTOCOL: Incorrect status
-smb2.oplock.statopen1	open (share-lead, 2026-11-24): test 2: access_mask: , expect_stat_open: no
 smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
-smb2.rename.share_delete_and_delete_access	open (share-lead, 2026-11-24): (rename.c:413) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
-smb2.rename.no_share_delete_but_delete_access	open (share-lead, 2026-11-24): (rename.c:540) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
-smb2.rename.no_share_delete_no_delete_access	open (share-lead, 2026-11-24): (rename.c:804) Incorrect status NT_STATUS_OK - should be NT_STATUS_SHARING_VIOLATION
 smb2.rw.invalid	open (share-lead, 2026-11-24): read_write.c:226: status was NT_STATUS_END_OF_FILE, expected NT_STATUS_OK: Incorrect status
 smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user

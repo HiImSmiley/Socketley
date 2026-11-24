@@ -489,8 +489,10 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     bool wait = false;
     const auto ls = m_leases.find(k);
     const auto other = [&](const lease& l) { return ask.lease.key.empty() || l.key != ask.lease.key; };
-    if ((uses != 0 || ask.not_stat) && ls != m_leases.end())
+    if ((uses != 0 || ask.not_stat || ask.not_stat_oplock) && ls != m_leases.end())
     {
+        // A stat open of this kind of lease breaks nothing of it.
+        const auto stat_for = [&](const lease& l) { return uses == 0 && !(l.level_only ? ask.not_stat_oplock : ask.not_stat); };
         // What a lease's break from `from` to `to` takes that this open needs gone, so the open waits for its
         // acknowledgment: another's writes, or the handles a share-mode conflict or a delete at close needs gone;
         // an oplock's break always. An overwrite of an RH lease is answered while its break to none goes on, and
@@ -506,14 +508,14 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         constexpr uint32_t batch = cache_read | cache_handle | cache_write;
         if (!wait)
             for (lease& l : ls->second)
-                if (other(l) && !l.breaking && l.level_only && l.state == batch)
+                if (other(l) && !l.breaking && l.level_only && l.state == batch && !stat_for(l))
                     break_to(l, cache_read, now_ms, breaks);
         for (const lease& l : ls->second)
             wait = wait || waits_on(l);
         if (!wait)
             for (lease& l : ls->second)
             {
-                if (!other(l))
+                if (!other(l) || stat_for(l))
                     continue;
                 uint32_t to = l.state;
                 if (conflict)
@@ -725,6 +727,22 @@ bool handle_table::moving(std::string_view key) const
 fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,
                               std::vector<lease_break>& breaks)
 {
+    // Refused while another open of the file's folder may delete it or does not share deleting, as Windows refuses it
+    // (smbtorture smb2.rename.share_delete_and_delete_access, .no_share_delete_*); an open of attributes alone has no
+    // share modes to keep.
+    if (const size_t nul = key.find('\0'); nul != std::string_view::npos)
+    {
+        std::string_view path = key.substr(nul + 1);
+        if (!path.empty() && path.back() == '/')
+            path.remove_suffix(1);
+        const size_t slash = path.rfind('/');
+        const std::string parent = std::string(key.substr(0, nul + 1)) +
+                                   std::string(slash == std::string_view::npos ? std::string_view{} : path.substr(0, slash + 1));
+        if (const auto op = m_opens.find(parent); op != m_opens.end())
+            for (const open_entry& e : op->second)
+                if (e.uses != 0 && ((e.uses & use_delete) || !(e.shares & use_delete)))
+                    return fs_err::sharing;
+    }
     const auto ls = m_leases.find(std::string(key));
     if (ls == m_leases.end())
         return fs_err::ok;

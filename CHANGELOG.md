@@ -488,6 +488,10 @@ Three more come with the fleet:
     related one after a request whose session was not found. Before, an
     unrelated CLOSE of the related FileId closed the file the CREATE before it
     opened.
+  - Over SMB, a file can no longer be renamed while another open of its folder
+    may delete it or does not share deleting; the rename is refused with
+    SHARING_VIOLATION, as Windows refuses it. An open asking READ_CONTROL alone
+    now breaks another client's oplock, as Windows does (a lease keeps it).
   - SMB leases follow Windows in more cases (smbtorture `smb2.lease`, 33 of
     38 now). An open with more than a stat open's access (FILE_READ_EA,
     WRITE_DAC, ...) breaks other clients' write caching. An open to delete at

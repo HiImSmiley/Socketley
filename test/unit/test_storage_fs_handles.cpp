@@ -508,3 +508,57 @@ TEST_CASE("leases: a break under way is acknowledged as it was told; an open tha
     CHECK(br[0].from == R);
     CHECK(br[0].to == 0);
 }
+
+TEST_CASE("READ_CONTROL alone is a stat open to a lease, not to an oplock")
+{
+    // smbtorture smb2.oplock.statopen1 against smb2.lease.statopen4.
+    open_got got;
+    std::vector<lease_break> br;
+    open_ask rc = asking(0, use_all);
+    rc.not_stat = false;
+    rc.not_stat_oplock = true;
+    handle_table t;
+    t.grant_handles(true);
+    open_ask batch = asking(use_read | use_write, use_all, "O", R | H | W);
+    batch.lease.level_only = true;
+    REQUIRE(t.admit("b/c", 1, batch, 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | H | W));
+    br.clear();
+    CHECK(t.admit("b/c", 2, rc, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    handle_table u;
+    u.grant_handles(true);
+    REQUIRE(u.admit("b/c", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(u.admit("b/c", 2, rc, 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+}
+
+TEST_CASE("a file's rename is refused while another open of its folder may delete it or does not share deleting")
+{
+    // smbtorture smb2.rename.share_delete_and_delete_access, no_share_delete_but_delete_access,
+    // no_share_delete_no_delete_access; share_delete_no_delete_access renames.
+    open_got got;
+    std::vector<lease_break> br;
+    const std::string folder = std::string("b") + '\0' + "d/", file = std::string("b") + '\0' + "d/f.txt";
+    const auto rename_with = [&](uint32_t uses, uint32_t shares)
+    {
+        handle_table t;
+        REQUIRE(t.admit(folder, 1, asking(uses, shares), 0, got, br) == fs_err::ok);
+        REQUIRE(t.admit(file, 2, asking(use_read | use_write | use_delete, 0), 0, got, br) == fs_err::ok);
+        return t.renaming(file, {}, 0, br);
+    };
+    CHECK(rename_with(use_read | use_delete, use_all) == fs_err::sharing);
+    CHECK(rename_with(use_read | use_delete, use_read | use_write) == fs_err::sharing);
+    CHECK(rename_with(use_read, use_read | use_write) == fs_err::sharing);
+    CHECK(rename_with(use_read, use_all) == fs_err::ok);
+    // An open of attributes alone is in no one's way.
+    CHECK(rename_with(0, 0) == fs_err::ok);
+    // A file at the top of its bucket: the root's opens.
+    handle_table r;
+    const std::string root = std::string("b") + '\0', top = std::string("b") + '\0' + "top.txt";
+    REQUIRE(r.admit(root, 1, asking(use_read | use_delete, use_all), 0, got, br) == fs_err::ok);
+    REQUIRE(r.admit(top, 2, asking(use_read | use_delete, use_all), 0, got, br) == fs_err::ok);
+    CHECK(r.renaming(top, {}, 0, br) == fs_err::sharing);
+}
