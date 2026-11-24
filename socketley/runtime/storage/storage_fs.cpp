@@ -4352,6 +4352,8 @@ void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string 
         m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, w, s, key, attributes, attrs = fs.attrs, cb](st r, std::string)
         {
             const fs::fs_err e = r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r);
+            if (e == fs::fs_err::ok)
+                m_run.fs_attrs_changed(s.bucket, key);
             if (attributes && s.audit)
             {
                 char hex[11];
@@ -4416,8 +4418,10 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
     ch.what  = header_change::kind::meta;
     ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value(written_ns);
     ch.who   = m_run.origin_of(*c);
-    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [live, cb](st r, std::string)
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, bucket = s.bucket, key, live, cb](st r, std::string)
     {
+        if (r == st::ok)
+            m_run.fs_attrs_changed(bucket, key);
         // A file made here and not committed yet has no object for the header: its staging holds the time.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);

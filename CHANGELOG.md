@@ -422,6 +422,13 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB change notifications: a change of a file's times or attributes (and a
+  modify time set) is reported to a watch of attributes, write time or
+  creation; a watched folder that is removed ends its waiting notifications
+  with DELETE_PENDING, as on Windows, where before they waited for ever.
+- SMB share modes follow the access an open was granted: a file made by an
+  open that only reads no longer counts as being written by it.
+
 - SMB: FileAccessInformation gives the access an open was granted, not the
   share's most. A too-small buffer for a fixed-size information class answers
   INFO_LENGTH_MISMATCH. FileNormalizedNameInformation and

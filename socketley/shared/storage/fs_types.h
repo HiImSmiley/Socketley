@@ -123,7 +123,8 @@ inline const char* name_of(fs_err e)
 }
 
 // A change to a key, as a watcher of a folder it is below is told of it.
-enum class change_action : uint8_t { added = 1, removed = 2, modified = 3, renamed = 4 };
+// attributes: a file's times, attributes or modify time set (its header), its bytes as they were.
+enum class change_action : uint8_t { added = 1, removed = 2, modified = 3, renamed = 4, attributes = 5 };
 struct key_change
 {
     change_action action{change_action::modified};

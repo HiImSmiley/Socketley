@@ -2121,6 +2121,10 @@ private:
     void unwatch(uint64_t id);
     // A change the owner of its key made, sent to every shard that watches its bucket.
     void fs_changed(const change_note& n);
+    // A key's header changed (times, attributes, a modify time set) without its bytes: told to the watches as such.
+    void fs_attrs_changed(const std::string& bucket, const std::string& key);
+    // A change to the watches of `bucket` on each shard named.
+    void fs_send(const std::string& bucket, const fs::key_change& c, const std::vector<uint32_t>& shards);
     // A change told to this shard's watches of its bucket.
     void changed_here(const std::string& bucket, const fs::key_change& c);
     // This shard's watches of a bucket went from none to some or from some to none, which shard 0 is told, and

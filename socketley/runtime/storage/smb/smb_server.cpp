@@ -3921,7 +3921,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // The share modes first: what another open refuses, or refuses it, is a sharing violation.
             const std::string held = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
             fs::open_ask ask;
-            ask.uses = fs::uses_of_access(q.desired_access, !ro) | (fresh2 && !dir ? fs::use_write : 0);
+            // Share modes see what the open was granted (smbtorture smb2.sharemode); an existing file it empties is
+            // written by it all the same, which another shard's open flushes for (a file made new is committed at
+            // its CREATE, so there is nothing to flush of it).
+            ask.uses = fs::uses_of_access(q.desired_access, !ro) |
+                       (fresh2 && !dir && action != action_created ? fs::use_write : 0);
             ask.shares = q.share_access & fs::use_all;
             ask.overwrite = fresh2 && !dir;
             ask.directory = dir;
@@ -5013,6 +5017,13 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
     std::string folder = o->key;
     if (!folder.empty() && folder.back() != '/')
         folder += '/';
+    // The folder watched is gone: what waits on it ends with DELETE_PENDING, as on Windows (smbtorture
+    // smb2.notify.rmdir), rather than waiting for a change that cannot come.
+    if (c.action == fs::change_action::removed && c.key == folder)
+    {
+        end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::delete_pending);
+        return;
+    }
     // A name as the watch sees it: below its folder, a child of it unless it watches the tree; empty when not seen.
     const auto seen = [&](const std::string& key, bool& dir) -> std::string
     {
@@ -5056,6 +5067,12 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
             break;
         case fs::change_action::modified:
             if (!name.empty() && !dir && (o->watch_filter & (notify_size | notify_last_write)))
+                got.emplace_back(action_modified, name);
+            break;
+        // Its times or attributes: a watch of those, or of the last write a client may have set (smbtorture
+        // smb2.notify.mask-change).
+        case fs::change_action::attributes:
+            if (!name.empty() && (o->watch_filter & (notify_attributes | notify_last_write | notify_creation)))
                 got.emplace_back(action_modified, name);
             break;
         case fs::change_action::renamed:

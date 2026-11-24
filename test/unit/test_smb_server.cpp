@@ -2485,3 +2485,21 @@ TEST_CASE("a file is never set a folder, and a hidden file is overwritten only b
     REQUIRE(c.create("hid.txt", disp_overwrite_if, 0, f, 0x0012019f, 7, attr_hidden) == status::success);
     REQUIRE(c.close(f) == status::success);
 }
+
+TEST_CASE("a file made by an open that reads only is shared as one that reads (smbtorture smb2.sharemode)")
+{
+    client a;
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(a.connect("files") == status::success);
+    client b(&a.store);
+    b.negotiate({dialect_311});
+    REQUIRE(b.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(b.connect("files") == status::success);
+    file_id fa, fb;
+    // The first makes the file asking FILE_READ_DATA; a second that lets others only read is not in its way.
+    REQUIRE(a.create("shared.txt", disp_open_if, 0, fa, 0x00000001, 7) == status::success);
+    CHECK(b.create("shared.txt", disp_open, 0, fb, 0x001f01ff, 1) == status::success);
+    REQUIRE(b.close(fb) == status::success);
+    REQUIRE(a.close(fa) == status::success);
+}

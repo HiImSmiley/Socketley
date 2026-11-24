@@ -273,7 +273,7 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             std::string bucket;
             uint8_t action = 0;
             fs::key_change c;
-            if (!r.bytes(bucket, 255) || !r.u8(action) || action < 1 || action > 4 || !r.bytes(c.key, 4096) ||
+            if (!r.bytes(bucket, 255) || !r.u8(action) || action < 1 || action > 5 || !r.bytes(c.key, 4096) ||
                 !r.bytes(c.old_key, 4096))
             {
                 reply(false, {});
@@ -1087,16 +1087,32 @@ void storage_run::fs_changed(const change_note& n)
     }
     else
         c.action = n.existed ? fs::change_action::modified : fs::change_action::added;
+    fs_send(n.bucket, c, it->second);
+}
+
+void storage_run::fs_attrs_changed(const std::string& bucket, const std::string& key)
+{
+    const auto it = m_watch_shards.find(bucket);
+    if (it == m_watch_shards.end())
+        return;
+    fs::key_change c;
+    c.action = fs::change_action::attributes;
+    c.key = key;
+    fs_send(bucket, c, it->second);
+}
+
+void storage_run::fs_send(const std::string& bucket, const fs::key_change& c, const std::vector<uint32_t>& shards)
+{
     bytes::writer w;
-    w.bytes(n.bucket);
+    w.bytes(bucket);
     w.u8(static_cast<uint8_t>(c.action));
     w.bytes(c.key);
     w.bytes(c.old_key);
     const std::string body = "n" + w.take();
-    for (const uint32_t sh : it->second)
+    for (const uint32_t sh : shards)
     {
         if (sh == m_store.shard())
-            changed_here(n.bucket, c);
+            changed_here(bucket, c);
         else
             m_node.fs_call(sh, body, [](bool, std::string_view) {});
     }
@@ -1139,7 +1155,9 @@ void storage_run::changed_here(const std::string& bucket, const fs::key_change& 
     for (const auto& [id, w] : m_watches)
         if (w.bucket == bucket &&
             (watched_by(w.folder, w.tree, c.key) ||
-             (c.action == fs::change_action::renamed && watched_by(w.folder, w.tree, c.old_key))))
+             (c.action == fs::change_action::renamed && watched_by(w.folder, w.tree, c.old_key)) ||
+             // The folder itself removed: what waits on it ends (SMB: DELETE_PENDING).
+             (c.action == fs::change_action::removed && c.key == w.folder)))
             ids.push_back(id);
     // A sink may end its watch, or another's.
     for (const uint64_t id : ids)
