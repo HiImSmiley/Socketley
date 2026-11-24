@@ -12424,6 +12424,16 @@ counts the two as
 and
 .BR tag_rewrites .
 .PP
+User metadata changed alone (an extended attribute or the mtime a drive's client
+sets) is written into the same slots, and S3's bound of 2 KB of user metadata
+holds over every protocol
+.RB ( MetadataTooLarge );
+an object of 1 MiB or more has a header of 20 KiB whose two slots of 8 KiB lie
+past its first 4 KiB (a drive's file keeps the room from its start as a hole,
+which takes no block until a slot is written), so no change of its tags or user
+metadata writes its bytes again, and a socketley older than these slots reads it
+with the metadata it was written with.
+.PP
 A tag change goes to the shard that owns the key, and waits behind the key's other
 writes in the key's lane. It is answered once the file holds the change and every
 shard has dropped what it holds of the key. A GET or a GetObjectTagging on any

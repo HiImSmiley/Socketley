@@ -32,7 +32,6 @@ namespace
 {
 
 constexpr uint64_t small_body_limit = 4ull << 20;
-constexpr size_t   user_meta_limit  = 2048;
 // A form asking for temporary credentials, read before anyone is known to have sent it.
 constexpr uint64_t sts_max_body     = 16 * 1024;
 
@@ -1253,7 +1252,7 @@ bool storage_run::object_meta_from_headers(const std::shared_ptr<conn>& c, objec
         if (take)
             m.extra.emplace_back(name, value);
     }
-    if (user > user_meta_limit)
+    if (user > max_user_meta_bytes)
     {
         err = make_error("MetadataTooLarge");
         return false;
@@ -1413,7 +1412,7 @@ void storage_run::start_put(const std::shared_ptr<conn>& c, std::string key, obj
 
     st why = st::ok;
     auto op = m_store.begin_put(r.bucket, key, std::move(meta), expected, known, why, !committer && !cond.any(), seal,
-                                c->cluster || c->replica);
+                                c->cluster || c->replica, !committer);
     if (!op)
     {
         // The body is not read, so the connection cannot be reused.

@@ -310,18 +310,35 @@ def mode_main(port):
                                            TaggingDirective="REPLACE", Tagging="a=1&a=2"))
     check("a REPLACE with a bad x-amz-tagging is refused", code == ("InvalidArgument", 400), code)
 
-    # ── a set too big for the header's slots writes the object again ──
+    # ── the longest set: in the wide slots of an object of 1 MiB or more, past the slots of a smaller one ──
+    full = [("k" * 127 + str(i), "v" * 256) for i in range(10)]
     c.put_object(Bucket=B, Key="big", Body=os.urandom(3 << 20))
     bbefore = identity(c, "big")
-    rewrites0 = stat_total("tag_rewrites")
-    full = [("k" * 127 + str(i), "v" * 256) for i in range(10)]
+    # `stats` is what the worker last published: the changes before this one are counted first.
+    counts = lambda: (stat_total("tag_writes"), stat_total("tag_rewrites"))  # noqa: E731
+    for _ in range(20):
+        was = counts()
+        time.sleep(1.5)
+        if counts() == was:
+            break
+    writes0, rewrites0 = counts()
     code = boto_code(lambda: put_tags(c, "big", full))
     check("ten tags of the longest key and value are taken", code == (None, 200), code)
     check("and read back", tags(c, "big") == full, len(tags(c, "big")))
-    check("by writing the object again", wait_for(lambda: stat_total("tag_rewrites") - rewrites0 == 1, 10),
-          stat_total("tag_rewrites") - rewrites0)
+    check("on a 3 MiB object in its header's wide slots, nothing written again",
+          wait_for(lambda: (stat_total("tag_writes") - writes0, stat_total("tag_rewrites") - rewrites0) == (1, 0), 10),
+          (stat_total("tag_writes") - writes0, stat_total("tag_rewrites") - rewrites0))
     check("whose bytes, ETag and Last-Modified are those from before", identity(c, "big") == bbefore,
           (bbefore, identity(c, "big")))
+    c.put_object(Bucket=B, Key="mid", Body=os.urandom(512 << 10))
+    mbefore = identity(c, "mid")
+    rewrites0 = stat_total("tag_rewrites")
+    code = boto_code(lambda: put_tags(c, "mid", full))
+    check("on a 512 KiB object, past its slots' room", code == (None, 200) and tags(c, "mid") == full, code)
+    check("by writing the object again", wait_for(lambda: stat_total("tag_rewrites") - rewrites0 == 1, 10),
+          stat_total("tag_rewrites") - rewrites0)
+    check("whose bytes, ETag and Last-Modified are those from before", identity(c, "mid") == mbefore,
+          (mbefore, identity(c, "mid")))
 
     # ── lifecycle by tag, by And and by size ──
     c.create_bucket(Bucket=LB)

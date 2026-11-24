@@ -469,6 +469,14 @@ Three more come with the fleet:
   show over S3 as before (`x-amz-meta-mtime`). Objects written before read as
   they did; a header slot that carries user metadata is of a new kind (5), which an
   older socketley reads past, showing the entries the header was written with.
+  An object of 1 MiB or more is written with a 20 KiB header whose two slots of
+  8 KiB lie past its first 4 KiB (a drive's file keeps that room from its start, a
+  hole that takes no block until a slot is written), so 2 KB of user metadata and
+  ten tags change without writing it again; an older socketley reads such an
+  object with the metadata it was written with.
+- storage: S3's bound of 2 KB of user metadata holds over every protocol: an
+  extended attribute over SMB or NFS that takes an object past it is refused, as a
+  PUT is (`MetadataTooLarge`); before, the drives took up to 8 KB.
 - SMB: re-authentication on a session works. A client signing in again on its
   session (as Windows does when its Kerberos ticket is renewed) keeps the
   session, its keys and its open files; a re-authentication that fails ends

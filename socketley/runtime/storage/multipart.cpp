@@ -142,7 +142,9 @@ uint64_t place_base_of(std::string_view key, const object_meta& meta, checksum_a
     // and with no algorithm the room that one number leaves holds the default checksum.
     m.extra.emplace_back(std::string(part_layout_extra), std::string(20 + 1 + 64 + 1 + 2, '9'));
     m.extra.emplace_back(std::string(upload_id_extra), std::string(32, '0'));
-    return completed_header_len(key, m);
+    // Room for wide slots (object_format.h): an upload's object is of parts of 5 MiB, and one under 1 MiB has them
+    // as room alone.
+    return std::max<uint64_t>(completed_header_len(key, m), wide_header_len(key, m));
 }
 
 // The list a completed object records of `parts`, with their checksums when each has one in the object's algorithm.
@@ -1393,7 +1395,8 @@ void multipart_store::assemble_copy(std::shared_ptr<assemble_state> a)
                 return;
             }
             a->dst = hold_fd(m_loop, m_alive, static_cast<int>(r));
-            const auto header = std::make_shared<std::string>(encode_object_header(a->key, a->meta));
+            const auto header = std::make_shared<std::string>(encode_object_header(
+                a->key, a->meta, a->meta.size >= wide_slots_from_bytes ? wide_header_len(a->key, a->meta) : 0));
             a->hdr_len = header->size();
             a->dst_off = 0;
             const bool qh = m_io->pwrite(*a->dst, header->data(), static_cast<uint32_t>(header->size()), 0,

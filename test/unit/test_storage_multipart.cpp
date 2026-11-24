@@ -1455,20 +1455,26 @@ TEST_CASE("a completed upload keeps each part's checksum, in the header copied o
         std::string id;
         if (!s.after)
             id = r->create("bkt", s.key, s.algo);
-        // Tags that leave the room reserved in front of part 1 short of a header holding 3 SHA-256 checksums.
-        for (size_t tags = 3500; s.after && id.empty() && tags < 4096; tags += 8)
+        // The room reserved in front of part 1 short of a header holding 3 SHA-256 checksums, as an upload begun by a
+        // socketley before wide slots reserved it (they leave room for any): tags that take the header past one block,
+        // and the room one block short of it.
+        for (size_t tags = 3500; s.after && id.empty() && tags < 8192; tags += 8)
         {
             object_meta meta;
             meta.extra.emplace_back("x-amz-tagging", std::string(tags, 't'));
-            const std::string cand = r->create("bkt", s.key, s.algo, meta);
             object_meta full = meta;
             full.parts = 3;
             reserve_checksum(full, checksum_algo::sha256, 3);
             full.extra.emplace_back(std::string(part_sizes_extra), std::to_string(P));
             full.extra.emplace_back(std::string(part_checksums_extra), std::string(128, 'A'));
-            full.extra.emplace_back(std::string(upload_id_extra), cand);
-            if (object_header_len(s.key, full) > r->mp->find("bkt", cand)->place_base)
-                id = cand;
+            full.extra.emplace_back(std::string(upload_id_extra), std::string(32, '0'));
+            if (object_header_len(s.key, full) <= object_header_align)
+                continue;
+            const std::string cand = r->create("bkt", s.key, s.algo, meta);
+            auto* up = const_cast<mpu_upload*>(r->mp->find("bkt", cand));
+            REQUIRE(up);
+            up->place_base = object_header_len(s.key, full) - object_header_align;
+            id = cand;
         }
         REQUIRE(!id.empty());
         std::vector<complete_part> list;

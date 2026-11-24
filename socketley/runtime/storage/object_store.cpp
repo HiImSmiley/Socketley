@@ -2627,6 +2627,8 @@ st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
             {
                 erase_if(m.extra, [](const auto& e) { return e.first == mtime_extra; });
                 m.extra.emplace_back(std::string(mtime_extra), mtime_meta_value(written));
+                if (user_meta_bytes(m) > max_user_meta_bytes)
+                    return st::metadata_too_large;
             }
             break;
         }
@@ -2672,11 +2674,8 @@ st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
             erase_if(m.extra, [&name](const auto& e) { return e.first == name; });
             if (nul != std::string::npos)
                 m.extra.emplace_back(name, c.value.substr(nul + 1));
-            size_t total = 0;
-            for (const auto& [n, v] : m.extra)
-                if (n.starts_with("x-amz-meta-"))
-                    total += n.size() + v.size();
-            if (total > max_meta_bytes)
+            // S3's bound, through every protocol: what the slot holds whole.
+            if (user_meta_bytes(m) > max_user_meta_bytes)
                 return st::metadata_too_large;
             break;
         }
@@ -3324,7 +3323,7 @@ void object_store::open_file(int dir_fd, std::string rel, std::string key, size_
 std::shared_ptr<put_op> object_store::begin_put(std::string_view bucket_name, std::string_view key,
                                                 object_meta meta, uint64_t expected,
                                                 bool size_known, st& why, bool plain, const sse_seal_spec* seal,
-                                                bool whole)
+                                                bool whole, bool wide)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
@@ -3373,7 +3372,8 @@ std::shared_ptr<put_op> object_store::begin_put(std::string_view bucket_name, st
     }
     std::shared_ptr<put_op> op(new put_op);
     op->m_limit = limit;
-    op->begin(this, std::string(bucket_name), std::string(key), std::move(meta), expected, size_known, plain, seal);
+    op->begin(this, std::string(bucket_name), std::string(key), std::move(meta), expected, size_known, plain, seal,
+              wide && size_known && expected >= wide_slots_from_bytes);
     why = st::ok;
     return op;
 }
@@ -3539,8 +3539,11 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                         return;
                     }
                     cs->dst_fd = static_cast<int>(tfd);
-                    auto header = std::make_shared<std::string>(
-                        encode_object_header(cs->dst_key, cs->meta));
+                    // A large copy's header with wide slots (object_format.h); the one written after the body is
+                    // as long.
+                    auto header = std::make_shared<std::string>(encode_object_header(
+                        cs->dst_key, cs->meta,
+                        cs->meta.size >= wide_slots_from_bytes ? wide_header_len(cs->dst_key, cs->meta) : 0));
                     cs->hdr_len = header->size();
 
                     // Header first, then the body a megabyte at a time: the
@@ -3558,7 +3561,7 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                                 cs->meta.md5 = cs->digest.finish();
                             if (cs->ck)
                                 set_checksum(cs->meta, cs->algo, cs->ck->peek_raw());
-                            cs->header = encode_object_header(cs->dst_key, cs->meta);
+                            cs->header = encode_object_header(cs->dst_key, cs->meta, cs->hdr_len);
                             const bool qh = cs->header.size() == cs->hdr_len &&
                                 m_io->pwrite(cs->dst_fd, cs->header.data(), static_cast<uint32_t>(cs->header.size()), 0,
                                     [alive, cs, finish, self](int64_t rh)

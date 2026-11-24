@@ -427,7 +427,7 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
                 meta.extra.emplace_back(std::string(user_prefix) + k, v);
                 user += k.size() + v.size();
             }
-            if (user > 2048)
+            if (user > max_user_meta_bytes)
             {
                 answer(rq.kind, refusal_for(st::metadata_too_large));
                 return true;

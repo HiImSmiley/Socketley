@@ -665,7 +665,7 @@ private:
     void hash_staged(bool last);
     void finish_now();
     void begin(object_store* store, std::string bucket, std::string key, object_meta meta,
-               uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal);
+               uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal, bool wide = false);
     void pump();
     void flush(stage& s);
     // The bytes a buffer takes before it is written: an encrypted body's are whole chunks.
@@ -1000,10 +1000,12 @@ public:
     // committer, which may take a file from the pool.  `seal`, when given, is
     // the key the body is encrypted with, whose record `meta` already carries.  `whole` is a body that is an object
     // made elsewhere, another node's or a replica, bounded as an object is rather than as one put.
+    // `wide`: an object of a known size (wide_slots_from_bytes or more) whose header is to have wide slots; never a
+    // part of an upload, whose place in the object its plain header's length gives.
     std::shared_ptr<put_op> begin_put(std::string_view bucket, std::string_view key,
                                       object_meta meta, uint64_t expected, bool size_known,
                                       st& why, bool plain = false, const sse_seal_spec* seal = nullptr,
-                                      bool whole = false);
+                                      bool whole = false, bool wide = false);
 
     // The largest body a pooled file takes, since a start reads it whole to roll it forward.
     static constexpr uint64_t pooled_max = 1u << 20;

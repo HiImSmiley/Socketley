@@ -1905,8 +1905,15 @@ private:
             const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
             // A commit commit_visible() asked syncs nothing; the next syncs this file's object and its folder.
             const bool relaxed = std::exchange(m_relaxed_now, false);
-            if (!m_run.m_io.pwrite(m_fd, header->data(), static_cast<uint32_t>(header->size()), 0,
-                [this, self, header, meta, parts, part, give, target, relaxed](int64_t w)
+            // The header's own fields alone, to the 4 KiB they end in: the room behind them (wide slots' 16 KiB) stays
+            // the hole the staging file began with, which takes no block until a slot is written into it. A rename
+            // slot (a conflict copy) is written with them.
+            const uint32_t len = target != m_key ? static_cast<uint32_t>(header->size())
+                                 : static_cast<uint32_t>(std::min<uint64_t>(header->size(), (decode_object_header(
+                                       *header).meta_end + object_header_align - 1) / object_header_align *
+                                       object_header_align));
+            if (!m_run.m_io.pwrite(m_fd, header->data(), len, 0,
+                [this, self, header, meta, parts, part, give, target, relaxed, len](int64_t w)
                 {
                     if (!*m_alive)
                         return;
@@ -1956,7 +1963,7 @@ private:
                                 give(err_of(pr.status));
                             });
                         };
-                    if (w != static_cast<int64_t>(header->size()))
+                    if (w != static_cast<int64_t>(len))
                     {
                         give(fs::fs_err::io);
                         return;
@@ -5462,7 +5469,11 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
         sized.extra.emplace_back(std::string(part_sizes_extra), std::string(20, '9'));
         if (versioned)
             set_version_extra(sized, version_tag{0, std::string(32, '0'), false});
-        const uint64_t hdr = in_place ? object_header_len(key, sized) : 0;
+        // Room for wide slots (object_format.h) whatever the file comes to, its size unknown until its commit: the commit
+        // writes the header's own fields and leaves the rest the hole it is, so a small file's object takes no block
+        // more, and a large one's has them without its bytes ever moved.
+        const uint64_t hdr =
+            in_place ? std::max<uint64_t>(object_header_len(key, sized), wide_header_len(key, sized)) : 0;
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
                                                      versioned);
         stg->set_writer(writer);

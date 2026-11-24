@@ -30,7 +30,7 @@ st write_status(int64_t res)
 }   // namespace
 
 void put_op::begin(object_store* store, std::string bucket, std::string key, object_meta meta,
-                   uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal)
+                   uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal, bool wide)
 {
     m_store  = store;
     m_alive  = store->m_alive;
@@ -51,6 +51,10 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
     if (const object_store::bucket* vb = store->find_bucket(m_bucket); vb && vb->vstate != versioning::off)
         set_version_extra(m_meta, version_tag{0, std::string(32, '0'), false});
     m_header_len = object_header_len(m_key, m_meta);
+    // Room for wide slots (object_format.h) in front of a large body whose size is known; the header written at the
+    // end has them, its size being the body's then.
+    if (wide)
+        m_header_len = std::max(m_header_len, wide_header_len(m_key, m_meta));
     clear_version_extra(m_meta);
 
     // Sized to the object when it is known and small, so a 4 KiB object does

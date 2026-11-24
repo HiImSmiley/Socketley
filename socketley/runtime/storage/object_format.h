@@ -585,6 +585,21 @@ std::string encode_object_header(std::string_view key, const object_meta& m, siz
 // meta, so a writer can reserve exactly that much before the etag is known.
 size_t object_header_len(std::string_view key, const object_meta& m);
 
+// Wide slots: an object of wide_slots_from_bytes or more whose writer reserved wide_header_len() has its two slots
+// past its header's first 4 KiB, wide_slot_room each -- room for 2 KB of user metadata, ten tags, a rename's key and
+// the fs part -- so a change of them never writes the object's bytes again. Its header says so in its own fields
+// (x-socketley-slots, which decoding takes out of the meta: no caller sees it); a reader older than them looks for
+// slots in the first 4 KiB alone, finds none there, and reads the header as it was written.
+inline constexpr uint64_t wide_slots_from_bytes = 1ull << 20;
+inline constexpr size_t   wide_slot_room        = 8192;
+// The header length that gives `m` wide slots: encode_object_header(key, m, it) makes them when m.size is
+// wide_slots_from_bytes or more.
+size_t wide_header_len(std::string_view key, const object_meta& m);
+
+// S3's bound on an object's user metadata: the bytes of each x-amz-meta-* name past its prefix and of its value.
+inline constexpr size_t max_user_meta_bytes = 2048;
+size_t user_meta_bytes(const object_meta& m);
+
 enum class header_status : uint8_t
 {
     ok,
@@ -602,6 +617,8 @@ struct decoded_header
     object_meta   meta;
     // Where the header's own fields end and its zero padding begins.
     size_t        meta_end{0};
+    // Its slots are wide (wide_slots_from_bytes): past the first 4 KiB.
+    bool          wide{false};
     // The slot in that padding whose tags replaced the ones the header was written with, -1 for none.
     int8_t        tag_slot{-1};
     uint64_t      tag_seq{0};
@@ -671,7 +688,9 @@ enum class slot_field : uint8_t
 // into one of two slots in the padding of its header's first 4 KiB, whole
 // 512-byte sectors written in turn and checksummed with a sequence number, so a
 // torn write of one leaves the other and the object's bytes, ETag and time never move.
-decoded_header decode_object_header(std::string_view bytes);
+// `wide_slots` false reads it as a reader older than wide slots does (a test's view of that): the marker left in the
+// meta and the slots looked for in the first 4 KiB alone.
+decoded_header decode_object_header(std::string_view bytes, bool wide_slots = true);
 
 // The bytes that make `want`'s tags, retention and legal hold those of the object `d` decoded, and the offset
 // they go at, or empty when its header has no room for them.

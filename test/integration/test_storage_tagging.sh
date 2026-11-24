@@ -96,7 +96,7 @@ if ! "$BIN" create storage tg -p "$P1" --dir "$DATA" --access-key "$AK" --secret
     exit 1
 fi
 wait_up "$P1" || bad "the runtime comes up" "no answer on $P1"
-HW=88 run_lib "the main half ran" tg main "$P1"
+HW=91 run_lib "the main half ran" tg main "$P1"
 
 "$BIN" stop tg >/dev/null 2>&1
 sleep 0.5

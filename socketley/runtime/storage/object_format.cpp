@@ -52,9 +52,52 @@ struct slot_layout
     size_t room{0};
 };
 
-slot_layout layout_of(size_t meta_end, size_t header_len)
+size_t align_up(size_t n)
+{
+    return (n + object_header_align - 1) / object_header_align * object_header_align;
+}
+
+// Where wide slots begin: past the first 4 KiB, and past the header's own fields where those are longer.
+size_t wide_begin(size_t meta_end)
+{
+    return std::max(object_header_align, (meta_end + sector - 1) / sector * sector);
+}
+
+size_t wide_len_of(size_t meta_end)
+{
+    return align_up(wide_begin(meta_end) + 2 * wide_slot_room);
+}
+
+// The marker of a header with wide slots, in its own fields.
+constexpr std::string_view wide_extra = "x-socketley-slots";
+
+std::string meta_body(std::string_view key, const object_meta& m, bool wide)
+{
+    std::string body;
+    if (!wide)
+    {
+        encode_meta(body, key, m);
+        return body;
+    }
+    object_meta w = m;
+    w.extra.emplace_back(std::string(wide_extra), "wide");
+    encode_meta(body, key, w);
+    return body;
+}
+
+slot_layout layout_of(size_t meta_end, size_t header_len, bool wide = false)
 {
     slot_layout l;
+    if (wide)
+    {
+        const size_t begin = wide_begin(meta_end);
+        if (header_len < begin + 2 * sector)
+            return l;
+        l.room   = (header_len - begin) / 2 / sector * sector;
+        l.off[0] = begin;
+        l.off[1] = begin + l.room;
+        return l;
+    }
     const size_t begin = (meta_end + sector - 1) / sector * sector;
     const size_t end   = std::min(header_len, object_header_align);
     if (end < begin + 2 * sector)
@@ -1073,15 +1116,40 @@ size_t object_header_len(std::string_view key, const object_meta& m)
     return (used + object_header_align - 1) / object_header_align * object_header_align;
 }
 
+size_t wide_header_len(std::string_view key, const object_meta& m)
+{
+    return wide_len_of(prelude_len + meta_body(key, m, true).size());
+}
+
+size_t user_meta_bytes(const object_meta& m)
+{
+    size_t n = 0;
+    for (const auto& [k, v] : m.extra)
+        if (k.starts_with("x-amz-meta-"))
+            n += k.size() - 11 + v.size();
+    return n;
+}
+
 std::string encode_object_header(std::string_view key, const object_meta& m, size_t min_len)
 {
+    // Wide slots where the writer reserved their room, for an object large enough that writing it again costs.
     std::string body;
-    encode_meta(body, key, m);
+    bool wide = false;
+    if (m.size >= wide_slots_from_bytes && min_len)
+    {
+        std::string wb = meta_body(key, m, true);
+        if (align_up(min_len) >= wide_len_of(prelude_len + wb.size()))
+        {
+            body = std::move(wb);
+            wide = true;
+        }
+    }
+    if (!wide)
+        body = meta_body(key, m, false);
 
-    size_t len = (prelude_len + body.size() + object_header_align - 1) /
-                 object_header_align * object_header_align;
+    size_t len = align_up(prelude_len + body.size());
     if (len < min_len)
-        len = (min_len + object_header_align - 1) / object_header_align * object_header_align;
+        len = align_up(min_len);
 
     std::string h;
     h.reserve(len);
@@ -1156,7 +1224,7 @@ void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view 
 
 }   // namespace
 
-decoded_header decode_object_header(std::string_view bytes)
+decoded_header decode_object_header(std::string_view bytes, bool wide_slots)
 {
     decoded_header d;
     if (bytes.size() < prelude_len)
@@ -1194,9 +1262,27 @@ decoded_header decode_object_header(std::string_view bytes)
     d.header_len = header_len;
     d.meta_end   = prelude_len + body_len;
     d.status     = header_status::ok;
+    // The marker of wide slots is the format's alone.
+    if (wide_slots)
+        for (auto it = d.meta.extra.begin(); it != d.meta.extra.end(); ++it)
+            if (it->first == wide_extra)
+            {
+                d.wide = true;
+                d.meta.extra.erase(it);
+                break;
+            }
+
+    // Wide slots lie past the first 4 KiB: a reader of fewer bytes than the header is told to read it whole, never
+    // given the header as it was written while a slot past what it read says otherwise.
+    if (d.wide && bytes.size() < header_len)
+    {
+        d.status = header_status::need_more;
+        d.need   = header_len;
+        return d;
+    }
 
     // The newest whole slot within the bytes given wins over the tags the header was written with.
-    const slot_layout l = layout_of(d.meta_end, header_len);
+    const slot_layout l = layout_of(d.meta_end, header_len, d.wide);
     std::string_view tags;
     for (int i = 0; i < 2 && l.room; ++i)
     {
@@ -1326,7 +1412,7 @@ namespace
 std::string slot_with(const decoded_header& d, const object_meta& want, uint8_t kind, std::string_view fields,
                       uint64_t& at)
 {
-    const slot_layout l = layout_of(d.meta_end, d.header_len);
+    const slot_layout l = layout_of(d.meta_end, d.header_len, d.wide);
     // A slot whose sequence is the last there is has no successor the decoder would take over it.
     if (d.status != header_status::ok || l.room == 0 || d.tag_seq == UINT64_MAX)
         return {};

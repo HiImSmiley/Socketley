@@ -781,6 +781,90 @@ TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps i
     CHECK(encode_meta_slot(decode_object_header(written), fat, at).empty());
 }
 
+TEST_CASE("wide slots: a large object's slots past the first 4 KiB hold 2 KB of metadata and ten tags; an older reader sees the header as written")
+{
+    object_meta m;
+    m.size     = 1ull << 30;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("big");
+    m.extra.emplace_back("x-amz-meta-mtime", "1700000000.000000000");
+    const auto meta_of = [](const object_meta& o, std::string_view n) {
+        for (const auto& [k, v] : o.extra)
+            if (k == n)
+                return v;
+        return std::string("(none)");
+    };
+
+    // Reserved, the header has them; the marker is the format's and never in the meta a caller gets.
+    const size_t wlen = wide_header_len("big.bin", m);
+    CHECK(wlen == 4096 + 2 * wide_slot_room);
+    const std::string written = encode_object_header("big.bin", m, wlen);
+    REQUIRE(written.size() == wlen);
+    decoded_header d = decode_object_header(written);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.wide);
+    CHECK(d.meta == m);
+    CHECK(meta_of(d.meta, "x-socketley-slots") == "(none)");
+
+    // 2 KB of user metadata, the most S3 takes, and ten tags of the longest: one slot, past the first 4 KiB.
+    object_meta want = d.meta;
+    erase_if(want.extra, [](const auto& e) { return e.first.starts_with("x-amz-meta-"); });
+    want.extra.emplace_back("x-amz-meta-mtime", "1800000000.000000000");
+    want.extra.emplace_back("x-amz-meta-big", std::string(max_user_meta_bytes - 25 - 3, 'b'));
+    CHECK(user_meta_bytes(want) == max_user_meta_bytes);
+    std::string tags;
+    for (int i = 0; i < 10; ++i)
+    {
+        tags.append(127, static_cast<char>('a' + i));
+        tags.push_back('\0');
+        tags.append(256, 'v');
+        tags.push_back('\0');
+    }
+    set_tags_extra(want, tags);
+    uint64_t at = 0;
+    std::string slot = encode_meta_slot(d, want, at);
+    REQUIRE_FALSE(slot.empty());
+    CHECK(at >= object_header_align);
+    CHECK(at + slot.size() <= wlen);
+    std::string h = written;
+    h.replace(at, slot.size(), slot);
+    // The first 4 KiB are as written: an older reader's slots are found there or nowhere.
+    CHECK(h.substr(0, object_header_align) == written.substr(0, object_header_align));
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.000000000");
+    CHECK(meta_of(d.meta, "x-amz-meta-big").size() == max_user_meta_bytes - 28);
+    slot = encode_tag_slot(d, tags, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(tags_of(d.meta) == tags);
+    CHECK(meta_of(d.meta, "x-amz-meta-big").size() == max_user_meta_bytes - 28);
+
+    // As a reader older than wide slots reads it: no slot, the metadata of the time it was written.
+    const decoded_header old = decode_object_header(h, false);
+    REQUIRE(old.status == header_status::ok);
+    CHECK(old.tag_slot == -1);
+    CHECK(meta_of(old.meta, "x-amz-meta-mtime") == "1700000000.000000000");
+    CHECK(meta_of(old.meta, "x-amz-meta-big") == "(none)");
+    CHECK(old.meta.size == m.size);
+    CHECK(old.meta.md5 == m.md5);
+
+    // Read short of its slots, the header is to be read whole, never given as it was written.
+    const decoded_header part = decode_object_header(std::string_view(h).substr(0, object_header_align));
+    CHECK(part.status == header_status::need_more);
+    CHECK(part.need == wlen);
+
+    // No room reserved, or a small object: the slots of the first 4 KiB, as before.
+    CHECK_FALSE(decode_object_header(encode_object_header("big.bin", m)).wide);
+    CHECK_FALSE(decode_object_header(encode_object_header("big.bin", m, object_header_align)).wide);
+    object_meta small = m;
+    small.size = (1u << 20) - 1;
+    const decoded_header sd = decode_object_header(encode_object_header("s.bin", small, wlen));
+    CHECK_FALSE(sd.wide);
+    CHECK(sd.header_len == wlen);
+}
+
 TEST_CASE("a file's times set together: the fs part and the write time in one slot, the streams kept")
 {
     int64_t c = 0, a = 0, ch = 0, w = 0;
