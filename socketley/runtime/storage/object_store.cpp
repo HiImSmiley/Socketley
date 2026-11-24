@@ -1271,7 +1271,7 @@ void object_store::note_change(const bucket& b, const std::string& key)
 {
     const auto it = b.objects.find(key);
     m_changes.push_back({++m_change_seq, b.name, key, it == b.objects.end() || is_delete_marker(it->second)});
-    if (m_changes.size() > changes_kept)
+    if (m_changes.size() > m_opts.changes_kept)
     {
         m_changes_lost[m_changes.front().bucket] = m_changes.front().seq;
         m_changes.pop_front();

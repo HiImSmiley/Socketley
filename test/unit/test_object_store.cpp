@@ -70,7 +70,7 @@ struct rig : io_handler
     bool                          plain{false};
 
     explicit rig(const std::string& dir, uint64_t compact_floor = 4096, uint64_t max_bytes = 0,
-                 unsigned hash_threads = 0, uint32_t shard = 0, uint32_t nshards = 1)
+                 unsigned hash_threads = 0, uint32_t shard = 0, uint32_t nshards = 1, size_t changes_kept = 0)
     {
         REQUIRE(loop.init());
         io = std::make_unique<file_io>(loop, this);
@@ -85,6 +85,8 @@ struct rig : io_handler
         o.max_bytes     = max_bytes;
         o.shard         = shard;
         o.nshards       = nshards;
+        if (changes_kept)
+            o.changes_kept = changes_kept;
         store = std::make_unique<object_store>(loop, *io, o);
         if (pool)
             store->set_hash_pool(pool.get());
@@ -1027,7 +1029,9 @@ TEST_CASE("a delete removes the object and a later put brings it back")
 TEST_CASE("the ring of changes gives a shard's changes in order, a removal as removed, and none past what it kept")
 {
     tmpdir d;
-    rig r(d.path);
+    // A ring of 64 rather than the runtime's 65,536: the same steps, without 65,536 synced puts to pass its end.
+    rig r(d.path, 4096, 0, 0, 0, 1, 64);
+    REQUIRE(r.store->changes_kept() == 64);
     REQUIRE(r.make_bucket("bkt") == st::ok);
     REQUIRE(r.make_bucket("other") == st::ok);
     const uint64_t start = r.store->changes_mark("bkt", "");
@@ -1076,7 +1080,7 @@ TEST_CASE("the ring of changes gives a shard's changes in order, a removal as re
 
     // Past changes_kept changes, a number from before the bucket's own changes left the ring is answered "list
     // again"; the mark it then has stays good while only other buckets' changes go on leaving it.
-    for (size_t i = 0; i < object_store::changes_kept; ++i)
+    for (size_t i = 0; i < r.store->changes_kept(); ++i)
         REQUIRE(r.put("other", "k", "v").status == st::ok);
     CHECK_FALSE(r.store->changes_after("bkt", "", start, 100, got, more));
     const uint64_t now_mark = r.store->changes_mark("bkt", "");

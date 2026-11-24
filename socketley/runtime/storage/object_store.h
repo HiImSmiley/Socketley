@@ -353,6 +353,9 @@ struct store_options
     // lower them.
     uint64_t    max_put_bytes{5ull << 30};
     uint64_t    max_object_bytes{5ull << 40};
+    // The last changes a shard keeps for its listings' watchers (changes_after); one asked about before the oldest is
+    // answered "list again". Named so a test can lower it.
+    size_t      changes_kept{65536};
     // A journal is rewritten once it holds this many records more than the
     // live objects need, and no sooner than the floor below.
     uint64_t    compact_floor{4096};
@@ -1161,8 +1164,9 @@ public:
         std::string key;
         bool        removed{false};
     };
-    // The last changes this shard keeps; one asked about before the oldest is answered "list again".
-    static constexpr size_t changes_kept = 65536;
+    // The last changes this shard keeps (store_options::changes_kept); one asked about before the oldest is answered
+    // "list again".
+    size_t changes_kept() const { return m_opts.changes_kept; }
     // The changes of `bucket` under `prefix` numbered after `after`, oldest first, at most `max` (`more` where there
     // are others); false where this shard no longer keeps all of them (`after` before the bucket's newest change
     // let go of, or a number it never gave).
