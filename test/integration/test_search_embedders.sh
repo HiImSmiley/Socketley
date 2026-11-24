@@ -49,7 +49,7 @@ embedded() { local p=""; for _ in $(seq 1 ${2:-100}); do p=$(pending "$1"); [ "$
 wait_task "$P" "$(api "$P" POST /indexes/e/documents --data '[{"id":1,"title":"Red Apple"},{"id":2,"title":"Green Apple"},{"id":3,"title":"Blue Sky"},{"id":4,"title":"zzz zzz"}]' | task_of)" >/dev/null
 t=$(api "$P" PATCH /indexes/e/settings --data "{\"embedders\":{\"o\":{\"source\":\"ollama\",\"model\":\"m\",\"url\":\"http://127.0.0.1:$FP/api/embed\",\"apiKey\":\"sk-secretsecretsecret123\",\"documentTemplate\":\"{{ doc.title | downcase }}\"}}}" | task_of)
 wait_task "$P" "$t" >/dev/null
-same "the key is redacted in the task and the settings" "$(api "$P" GET "/tasks/$t" | grep -o '"apiKey":"[^"]*"') $(api "$P" GET /indexes/e/settings/embedders | grep -o '"apiKey":"[^"]*"')" '"apiKey":"sk-..." "apiKey":"sk-..."'
+same "the key is redacted in the task and the settings" "$(api "$P" GET "/tasks/$t" | grep -o '"apiKey":"[^"]*"') $(api "$P" GET /indexes/e/settings/embedders | grep -o '"apiKey":"[^"]*"')" '"apiKey":"sk-XXXXX..." "apiKey":"sk-XXXXX..."'
 same "every document is embedded" "$(embedded e)" "0 4"
 same "in one request, with the key and the template" "$(wc -l < "$LOG") $(head -1 "$LOG" | jq_py 'print(d["auth"], d["body"]["input"])')" "1 Bearer sk-secretsecretsecret123 ['red apple', 'green apple', 'blue sky', 'zzz zzz']"
 h() { api "$P" POST /indexes/e/search --data "$1"; }

@@ -1688,13 +1688,7 @@ void remove_tree(const std::string& path)
 // Settings as answers and dumps show them: an embedder's apiKey redacted, the rest as kept.
 std::string hidden_secret(const std::string& s)
 {
-    if (s.size() < 10)
-        return "XXX...";
-    if (s.size() < 20)
-        return s.substr(0, 2) + "XXXX...";
-    if (s.size() < 30)
-        return s.substr(0, 3) + "XXXXX...";
-    return s.substr(0, 5) + "XXXXXX...";
+    return redacted_key(s);
 }
 
 std::string shown_settings(const std::string& kept)

@@ -1580,9 +1580,22 @@ bool embed_answer_vectors(const embedder_config& e, std::string_view body, size_
 
 std::string redacted_key(std::string_view key)
 {
-    if (key.size() < 16)
+    // Meilisearch's hide_secret: by the key's bytes, none of it kept under 10, then its first 2, 3 or 5 bytes, each
+    // carried to the end of the character it falls in.
+    const size_t n = key.size();
+    const auto keep = [&](size_t bytes, const char* tail) {
+        size_t at = std::min(bytes, n);
+        while (at < n && (static_cast<unsigned char>(key[at]) & 0xC0) == 0x80)
+            ++at;
+        return std::string(key.substr(0, at)) + tail;
+    };
+    if (n < 10)
         return "XXX...";
-    return std::string(key.substr(0, 3)) + "...";
+    if (n < 20)
+        return keep(2, "XXXX...");
+    if (n < 30)
+        return keep(3, "XXXXX...");
+    return keep(5, "XXXXXX...");
 }
 
 void redact_embedder_keys(jvalue& embedders)

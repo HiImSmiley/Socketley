@@ -96,7 +96,8 @@ std::string embed_request_body(const embedder_config& e, std::span<const std::st
 bool embed_answer_vectors(const embedder_config& e, std::string_view body, size_t texts,
                           std::vector<std::vector<float>>& out, std::string& why);
 
-// A key as answers show it: its first three characters and "...", as Meilisearch shows one.
+// A key as answers show it, as Meilisearch's hide_secret shows one: "XXX..." under 10 bytes, else its first 2, 3 or 5
+// bytes (under 20, under 30, longer) and "XXXX...", "XXXXX..." or "XXXXXX...".
 std::string redacted_key(std::string_view key);
 // The `embedders` setting with every apiKey redacted, for anything shown (settings, tasks, dumps, logs).
 void redact_embedder_keys(jvalue& embedders);
