@@ -67,8 +67,10 @@ snaps=$(ls "$dir"/*.snapshot 2>/dev/null | sort)
 [ -n "$snaps" ] && ok || bad "rolls wrote producer snapshots" "$(ls "$dir")"
 newest=$(basename "$(tail -1 <<<"$snaps")" .snapshot); newest=$((10#$newest))
 
-# A power loss: the newest sealed segment (the one ending at the newest snapshot) lost its last two batches, the
-# recovery point had not reached them, no clean mark. The snapshot, written at the roll, survived.
+# A power loss: the newest sealed segment (the one ending at the newest snapshot) kept only part of its last two
+# batches (the second-to-last half on the disk), the recovery point had not reached them, no clean mark. The snapshot,
+# written at the roll, survived. The start tears the segment there and lets the later one go: its end is below the
+# snapshot. (Cut at a batch's boundary instead, the segment would read whole and the next one stay: a gap, not this.)
 cut=$(python3 - "$dir" "$newest" <<'PY'
 import os, sys, struct
 d, newest = sys.argv[1], int(sys.argv[2])
@@ -82,7 +84,7 @@ while pos + 12 <= len(data):
     starts.append((pos, base))
     pos += 12 + length
 pos, base = starts[-2]
-os.truncate(path, pos)
+os.truncate(path, pos + 20)
 print(base)
 PY
 )
