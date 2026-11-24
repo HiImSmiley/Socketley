@@ -83,7 +83,10 @@ TEST_CASE("FILETIME and milliseconds since 1970")
     CHECK(filetime_of_ms(0) == filetime_epoch);
     CHECK(filetime_of_ms(1'700'000'000'123) == 116444736000000000ull + 17000000001230000ull);
     CHECK(ms_of_filetime(filetime_of_ms(1'700'000'000'123)) == 1'700'000'000'123);
-    CHECK(ms_of_filetime(5) == 0);
+    // Before 1970 a negative count of ms, rounded toward 1601: 5 ticks after 1601 is that far before 1970.
+    CHECK(ms_of_filetime(5) == -11644473600000);
+    CHECK(ms_of_filetime(filetime_of_ms(-86'400'000)) == -86'400'000);
+    CHECK(filetime_of_ms(-1) == filetime_epoch - 10000);
 }
 
 TEST_CASE("a client's seconds as ns since 1970, held to what 64 bits hold rather than wrapped")
