@@ -81,6 +81,17 @@ uint32_t resolver::wall_now() const
 
 bool resolver::retry_elsewhere(job& j, int64_t now_ms)
 {
+    // What a referral gave, bogus: the DS question asked of the parent itself.
+    if (j.from_referral && !j.via)
+    {
+        j.from_referral = false;
+        ++m_c.bogus_retried;
+        j.settling = false;
+        j.final_answer.clear();
+        j.final_auth.clear();
+        start(j, now_ms);
+        return true;
+    }
     if (j.via || j.bogus_retries >= 2 || j.srv >= j.servers.size() || j.addr >= j.servers[j.srv].tries.size())
         return false;
     j.servers[j.srv].tries[j.addr] = 2;
@@ -583,7 +594,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
                 }
                 else if (too_many)
                     worse(security::insecure, ede::unsupported_nsec3_iterations);
-                else if (opt_out && proven && !positive)
+                else if (opt_out && proven)
                     worse(security::insecure, ede::none);
                 else if (!proven)
                     worse(security::bogus, ede::nsec_missing);

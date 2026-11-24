@@ -51,36 +51,54 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 echo "=== Integration: Deckard's scenarios ==="
 python3 -c 'import dns.message' 2>/dev/null || { echo "  SKIP: dnspython is required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 
-# The scenarios the resolver plays whole (126 of the 149 this replayer plays, x86, 2026-11-24); a change that breaks
-# one of them is a FAIL. The rest are printed: a line each, with the answer that did not hold.
+# The scenarios the resolver plays whole (139 of the 149 this replayer plays, x86, 2026-11-24; the other 10 differ by
+# choice, DIFFERS below); a change that breaks one of them is a FAIL. The rest are printed: a line each, with the answer
+# that did not hold.
 PASSING="
-black_data black_dnskey black_prime iter_cname_double iter_cname_nx iter_cname_qnamecopy iter_cycle
-iter_dnsseclame_ds_ok iter_dnsseclame_ta_ok iter_donotq127 iter_ds_locate_ns iter_ds_locate_ns_nosoa
-iter_escape_bailiwick iter_hint_lame iter_lame_aaaa iter_lame_nosoa iter_lame_root iter_lamescrub iter_mod
-iter_multiple_A iter_ns_badaa iter_ns_badglue iter_ns_noglue iter_ns_spoof iter_pc_a iter_pc_aaaa iter_pcdiff
-iter_pcdirect iter_pcname iter_pcnamech iter_pcnamechrec iter_pcnamerec iter_reclame_one iter_reclame_two
-iter_req_qname iter_resolve iter_unexpectedrrtype iter_validate iter_validate_child_zone_noaddr
-iter_validate_extradata iter_validate_nsec_nxdomain nsec3_wildcard_no_data_response nsec_name_error_response
-nsec_name_error_response-part2 nsec_no_data_response nsec_ref_to_unsigned1 nsec_ref_to_unsigned2
-nsec_ref_to_unsigned3 nsec_wildcard_no_data_response nsec_wildcard_no_data_response-part2 val_adbit val_adcopy
-val_anchor_nx_nosig val_ans_dsent val_ans_nx val_cname_loop1 val_cname_loop1_3 val_cname_loop3 val_cname_new_signer
-val_cname_oob val_cname_to_unsigned val_cname_to_unsigned_fake_rrsig val_cname_trust_domains val_cnamenx_dblnsec
-val_cnameqtype val_deleg_nons val_ds_afterprime val_ds_cname val_ds_cnamesub val_faildnskey val_iter_high
-val_mal_wc val_minimal_anotherdomainsignature val_minimal_anotherrrtypesignature val_minimal_baddnskeyalgorithm
-val_minimal_baddnskeyflags val_minimal_baddnskeyprotocol val_minimal_baddsalgorithm val_minimal_baddsdigest
-val_minimal_baddskeytag val_minimal_badpublickey val_minimal_badrrsigalgorithm val_minimal_badrrsigexpiration
-val_minimal_badrrsiginception val_minimal_badrrsiglabels val_minimal_badrrsigsignature val_minimal_badrrsigtag
-val_minimal_badrrsigttl val_minimal_beforeinception val_minimal_expiredsignature val_minimal_noerror
-val_negcache_ds val_noadwhennodo val_nodata_hasdata val_nodata_zonecut val_nodatawc_badce val_nokeyprime
-val_nsec3_b1_nameerror val_nsec3_b1_nameerror_noce val_nsec3_b1_nameerror_nonc val_nsec3_b1_nameerror_nowc
-val_nsec3_b21_nodataent val_nsec3_b21_nodataent_wr val_nsec3_b2_nodata val_nsec3_b2_nodata_nons val_nsec3_b3_optout
-val_nsec3_b3_optout_noce val_nsec3_b3_optout_nonc val_nsec3_b5_wcnodata val_nsec3_b5_wcnodata_noce
-val_nsec3_b5_wcnodata_nonc val_nsec3_b5_wcnodata_nowc val_nsec3_entnodata_optout_badopt val_nsec3_nods_badsig
-val_nsec3_nods_soa val_nsec3_noopt_ref val_nsec3_optout_ns_ad val_nx val_nx_nodeny val_nx_nowc val_pos_truncns
-val_qds_oneanc val_qds_twoanc val_referral_nods val_root_ds val_rrsig val_secds val_unalgo_ds val_unsecds
-val_unsecds_qtypeds val_wild_pos
+black_data black_dnskey black_ds black_ent black_prime iter_badglue iter_cname_badauth iter_cname_double
+iter_cname_nx iter_cname_qnamecopy iter_cycle iter_dnsseclame_ds_ok iter_dnsseclame_ta_ok iter_donotq127
+iter_ds_locate_ns iter_ds_locate_ns_nosoa iter_escape_bailiwick iter_hint_lame iter_lame_aaaa iter_lame_nosoa
+iter_lame_root iter_lamescrub iter_mod iter_multiple_A iter_ns_badaa iter_ns_badglue iter_ns_noglue iter_ns_spoof
+iter_pc_a iter_pc_aaaa iter_pcdiff iter_pcdirect iter_pcname iter_pcnamech iter_pcnamechrec iter_pcnamerec
+iter_reclame_one iter_reclame_two iter_req_qname iter_resolve iter_unexpectedrrtype iter_validate
+iter_validate_child_zone_noaddr iter_validate_extradata iter_validate_nsec_nxdomain nsec3_wildcard_no_data_response
+nsec_name_error_response nsec_name_error_response-part2 nsec_no_data_response nsec_ref_to_unsigned1
+nsec_ref_to_unsigned2 nsec_ref_to_unsigned3 nsec_wildcard_no_data_response nsec_wildcard_no_data_response-part2
+val_adbit val_adcopy val_anchor_nx_nosig val_ans_dsent val_ans_nx val_cname_loop1 val_cname_loop1_3 val_cname_loop3
+val_cname_new_signer val_cname_oob val_cname_to_unsigned val_cname_to_unsigned_fake_rrsig val_cname_trust_domains
+val_cnamenx_dblnsec val_cnameqtype val_deleg_nons val_ds_afterprime val_ds_cname val_ds_cnamesub val_faildnskey
+val_iter_high val_mal_wc val_minimal_anotherdomainsignature val_minimal_anotherrrtypesignature
+val_minimal_baddnskeyalgorithm val_minimal_baddnskeyflags val_minimal_baddnskeyprotocol val_minimal_baddsalgorithm
+val_minimal_baddsdigest val_minimal_baddskeytag val_minimal_badpublickey val_minimal_badrrsigalgorithm
+val_minimal_badrrsigexpiration val_minimal_badrrsiginception val_minimal_badrrsiglabels
+val_minimal_badrrsigsignature val_minimal_badrrsigtag val_minimal_badrrsigttl val_minimal_beforeinception
+val_minimal_expiredsignature val_minimal_noerror val_negcache_ds val_noadwhennodo val_nodata_hasdata
+val_nodata_zonecut val_nodatawc_badce val_nokeyprime val_nsec3_b1_nameerror val_nsec3_b1_nameerror_noce
+val_nsec3_b1_nameerror_nonc val_nsec3_b1_nameerror_nowc val_nsec3_b21_nodataent val_nsec3_b21_nodataent_wr
+val_nsec3_b2_nodata val_nsec3_b2_nodata_nons val_nsec3_b3_optout val_nsec3_b3_optout_negcache
+val_nsec3_b3_optout_noce val_nsec3_b3_optout_nonc val_nsec3_b4_wild val_nsec3_b5_wcnodata
+val_nsec3_b5_wcnodata_noce val_nsec3_b5_wcnodata_nonc val_nsec3_b5_wcnodata_nowc val_nsec3_entnodata_optout_badopt
+val_nsec3_nods_badsig val_nsec3_nods_soa val_nsec3_noopt_ref val_nsec3_optout_ad val_nsec3_optout_ns_ad val_nx
+val_nx_nodeny val_nx_nowc val_pos_truncns val_qds_oneanc val_qds_twoanc val_referral_nods val_root_ds val_rrsig
+val_secds val_unalgo_ds val_unsecds val_unsecds_negcache val_unsecds_qtypeds val_wild_pos
 "
 
+# The scenarios the resolver answers otherwise by choice, each with why; printed as such, not judged.
+#   val_ad_qtype_ds, val_bogus_nodata  ask test. of the internet: the resolver answers test. itself, as RFC 6761 6.2
+#                                      asks of caching servers (special_use.h)
+#   val_secds_nosig, val_positive_nosigs
+#                                      a chain of DSA keys, which RFC 8624 3.1 says a validator MUST NOT trust: its
+#                                      zone is insecure (RFC 4035 5.2), not bogus
+#   iter_cycle_noh                     resolves a name from an address given outside the bailiwick of the server
+#                                      that gave it, which the resolver never takes (RFC 2181 5.4.1)
+#   val_nsec3_cnametocnamewctoposwc   wants the zone's NS set in a positive answer's authority section ("may or may
+#                                      not be present", its own comment says, but its MATCH holds it): the resolver
+#                                      gives minimal responses, the answer and its proof
+#   iter_minim_a, iter_minim_a_nxdomain, iter_minim_nonempty, iter_minim_ns
+#                                      script only NS questions for the names between, and nothing for the whole
+#                                      name: the resolver asks its minimised questions as type A (RFC 9156 2.1)
+DIFFERS="val_ad_qtype_ds val_bogus_nodata val_secds_nosig val_positive_nosigs iter_cycle_noh
+iter_minim_a iter_minim_a_nxdomain iter_minim_nonempty iter_minim_ns val_nsec3_cnametocnamewctoposwc"
 ip addr add 127.0.0.250/32 dev lo 2>/dev/null
 W=$(mktemp -d /tmp/socketley-deckard-XXXXXX)
 cleanup() { [ -n "${PLAYER:-}" ] && kill "$PLAYER" 2>/dev/null; daemon_stop 2>/dev/null; rm -rf "$W"; }
@@ -123,7 +141,8 @@ for f in "$DECKARD_DIR"/*.rpl; do
     [ $rc -eq 0 ] && whole=$((whole + 1))
     case " $(echo $PASSING) " in
         *" $n "*) if [ $rc -eq 0 ]; then ok "$n"; else bad "$n" "$(tail -3 <<<"$result" | tr '\n' ' ')"; fi ;;
-        *) if [ $rc -eq 0 ]; then echo "  whole (not yet in PASSING): $n"; else
+        *) if [[ " $(echo $DIFFERS) " == *" $n "* ]]; then echo "  differs by choice: $n"
+           elif [ $rc -eq 0 ]; then echo "  whole (not yet in PASSING): $n"; else
                echo "  not whole: $n -- $(tail -2 <<<"$result" | tr '\n' ' ' | cut -c1-300)"; fi ;;
     esac
 done

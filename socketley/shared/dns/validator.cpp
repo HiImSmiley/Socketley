@@ -566,7 +566,12 @@ nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bo
     // A wildcard's expansion: the closest encloser is what the RRSIG's labels say, and only the next closer name below
     // it need be covered (RFC 5155 7.2.6, 8.8); no record of the encloser comes with it.
     if (!d.proven && positive && wildcard_labels >= 0 && wildcard_labels < labels)
-        d.proven = covers(last_labels(name, wildcard_labels + 1)) != nullptr;
+        if (const nsec3_fields* nc = covers(last_labels(name, wildcard_labels + 1)))
+        {
+            d.proven = true;
+            // An opt-out span over it may hide an unsigned delegation the name lies under (RFC 5155 9.2).
+            d.opt_out = nc->opt_out();
+        }
     if (!d.proven && !positive)
         for (int l = labels - 1; l >= 0 && !d.proven && !d.spent; --l)
         {

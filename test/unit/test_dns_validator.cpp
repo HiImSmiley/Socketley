@@ -844,7 +844,10 @@ TEST_CASE("validator, RFC 5155: Appendix A's keys sign B's NSEC3 records, and th
     const verdict w = check(wild, "a.z.w.example.", type::MX, keys, "example.", now);
     CHECK(w.state == security::secure);
     CHECK(w.wildcard_labels == 2);
-    CHECK(nsec3_deny(name_wire("a.z.w.example."), type::MX, true, true, 2, nsec3s(wild), b).proven);
+    const nsec3_denial wd = nsec3_deny(name_wire("a.z.w.example."), type::MX, true, true, 2, nsec3s(wild), b);
+    CHECK(wd.proven);
+    // The span over the next closer name is opt-out: the expansion is proven, but not secure (RFC 5155 9.2).
+    CHECK(wd.opt_out);
     // B.5: a.z.w.example. AAAA -- the encloser w.example., the next closer covered, *.w.example. there without AAAA.
     const auto wnd_rr = records(rfc5155_wildcard_no_data);
     const auto wnd = nsec3s(wnd_rr);

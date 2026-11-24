@@ -122,7 +122,9 @@ def rrs(texts, section):
             rest = [x for x in w[1:] if x.upper() != "IN"]
             out.append((dns.name.from_text(name), dns.rdataclass.IN, dns.rdatatype.from_text(rest[0] if rest else "A")))
             continue
-        out.append(dns.rrset.from_text_list(w[0], *ttl_and_rest(w[1:])))
+        # A name without its final dot is read from the root, as Deckard's own parser reads it ("bla" is "bla.").
+        out.append(dns.rrset.from_text_list(dns.name.from_text(w[0]), *ttl_and_rest(w[1:]), origin=dns.name.root,
+                                            relativize=False))
     return out
 
 
@@ -413,7 +415,7 @@ def play_it(path, target):
                 print("  step %d: no answer" % s["id"])
             elif not matches(e, last, query_side=False):
                 failed += 1
-                print("  step %d: got %s" % (s["id"], last.to_text().replace("\n", " | ")[:600]))
+                print("  step %d: got %s" % (s["id"], last.to_text().replace("\n", " | ")[:int(os.environ.get("RPL_SHOW", "600"))]))
     print("checks %d failed %d" % (checks, failed))
     return 0 if failed == 0 and checks > 0 else 1
 

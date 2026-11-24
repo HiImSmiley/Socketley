@@ -320,10 +320,12 @@ private:
     std::unordered_map<std::string, uint64_t, string_hash, string_equal> m_by_question;
     std::unordered_map<uint64_t, uint64_t> m_by_ticket;
     std::unordered_map<std::string, std::unique_ptr<trust>, string_hash, string_equal> m_trust;
-    // The DS set (with its RRSIG) a referral gave for each child, until its DS question takes it or a minute passes.
+    // The DS set (with its RRSIG) a referral gave for each child, or its proof of none (`denial`), until its DS
+    // question takes it or a minute passes.
     struct referral_ds
     {
         std::vector<rr> rrs;
+        std::vector<rr> denial;
         int64_t until{0};
     };
     std::unordered_map<std::string, referral_ds, string_hash, string_equal> m_referral_ds;

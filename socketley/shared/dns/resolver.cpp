@@ -2,6 +2,8 @@
 #include "resolver_parts.h"
 #include "message.h"
 #include "wire.h"
+#include "canonical.h"
+#include "validator.h"
 #include "../net/endpoint.h"
 #include "../util/random_id.h"
 
@@ -321,18 +323,20 @@ bool resolver::from_cache(job& j, int64_t now_ms)
 
 void resolver::start(job& j, int64_t now_ms)
 {
-    // A DS a referral already gave, with its signature: the answer, judged by the parent's keys as any answer is.
+    // A DS a referral already gave, with its signature, or the proof it gave that there is none: the answer, judged
+    // by the parent's keys as any answer is.
     if (j.qtype == type::DS && m_o.validate && !j.via)
         if (const auto it = m_referral_ds.find(j.qname); it != m_referral_ds.end())
         {
-            std::vector<rr> answer = std::move(it->second.rrs);
+            std::vector<rr> answer = std::move(it->second.rrs), denial = std::move(it->second.denial);
             const bool fresh = now_ms < it->second.until;
             m_referral_ds.erase(it);
             if (fresh)
             {
                 ++m_c.referral_ds;
+                j.from_referral = true;
                 j.zone = std::string(parent(std::string_view(j.qname)));
-                settle(j, rcode::NOERROR, std::move(answer), {}, now_ms);
+                settle(j, rcode::NOERROR, std::move(answer), std::move(denial), now_ms);
                 return;
             }
         }
@@ -1120,7 +1124,54 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
             {
                 if (m_referral_ds.size() >= 4096)
                     m_referral_ds.clear();
-                m_referral_ds[std::string(cut)] = referral_ds{std::move(ds), now_ms + 60000};
+                m_referral_ds[std::string(cut)] = referral_ds{std::move(ds), {}, now_ms + 60000};
+            }
+            else
+            {
+                // Without a DS, the proof that there is none (RFC 4035 3.1.4.1): the NSEC of the cut, or the NSEC3
+                // records of an unsigned or opted-out delegation, with their signatures -- the DS question's
+                // NODATA answer, judged as any denial is.
+                std::vector<rr> denial;
+                for (const rr& r : au)
+                    if (in_zone(r) &&
+                        ((r.type == type::NSEC && r.owner == cut) || r.type == type::NSEC3 ||
+                         (r.type == type::RRSIG && r.rdata.size() >= 2 &&
+                          ((r.owner == cut && rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::NSEC) ||
+                           rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type::NSEC3))))
+                        denial.push_back(r);
+                // The cut's own record with SOA in its bitmap is the child's apex, never the parent's proof of no
+                // DS: such a referral's DS is asked of the parent itself. (The closest encloser's may be the parent's
+                // apex, and is its proof.)
+                const auto apex = [&](const rr& r) {
+                    if (r.type == type::NSEC3)
+                    {
+                        nsec3_fields f;
+                        if (!parse_nsec3(r.rdata, f))
+                            return true;
+                        if (!bitmap_has(f.bitmap, type::SOA))
+                            return false;
+                        // One past the iterations hashed for is not judged here.
+                        if (f.iterations > max_nsec3_iterations)
+                            return true;
+                        // Hashed on the question's own budget, as its proofs are; spent, the referral is not taken.
+                        const std::string h = nsec3_hash(cut, f.salt, f.iterations, j.b->checks);
+                        return h.empty() || h == nsec3_owner_hash(r.owner);
+                    }
+                    if (r.type != type::NSEC)
+                        return false;
+                    size_t i = 0;
+                    while (i < r.rdata.size() && r.rdata[i])
+                        i += 1 + static_cast<uint8_t>(r.rdata[i]);
+                    return i >= r.rdata.size() || bitmap_has(std::string_view(r.rdata).substr(i + 1), type::SOA);
+                };
+                if (std::any_of(denial.begin(), denial.end(),
+                                [](const rr& r) { return r.type == type::NSEC || r.type == type::NSEC3; }) &&
+                    std::none_of(denial.begin(), denial.end(), apex))
+                {
+                    if (m_referral_ds.size() >= 4096)
+                        m_referral_ds.clear();
+                    m_referral_ds[std::string(cut)] = referral_ds{{}, std::move(denial), now_ms + 60000};
+                }
             }
         }
         std::vector<job::ns> servers;
