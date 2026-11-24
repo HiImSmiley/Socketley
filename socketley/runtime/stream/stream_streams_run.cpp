@@ -190,11 +190,20 @@ bool stream_run::streams_group_heartbeat(const std::shared_ptr<kconn>& c, int16_
                 st.repartition_sources.push_back(info_of(ti));
             if (st.sources.empty() && st.source_regex.empty() && st.repartition_sources.empty())
                 return fail(streams_invalid_topology, "subtopology " + st.id + " reads no topic");
-            // The internal topics a topology names are made for it only where its member may make them.
+            // The internal topics a topology names are made for it only where its member may make them, and only with
+            // the settings a client's CreateTopics may give: one naming an address, a file or a secret of the
+            // operator's (source, source.key, inbox.*, mirror.*) would make the stream dial out, read a file of its
+            // own as a key, or take webhooks -- at a member's word (R13-S13).
             for (const auto* list : {&st.changelogs, &st.repartition_sources})
                 for (const auto& ti : *list)
+                {
                     if (!m_topics.find(ti.name) && !may(*c, acl_op::create, acl_resource::topic, ti.name))
                         return fail(29, "the member may not create internal topic " + ti.name);
+                    for (const auto& [key, value] : ti.configs)
+                        if (config_is_operators(key))
+                            return fail(streams_invalid_topology, "internal topic " + ti.name + ": " + key +
+                                                                      " is the operator's: socketley <stream> topic create --config");
+                }
             t.subs.push_back(std::move(st));
         }
         if (g.has_topology && t.epoch < g.topo.epoch)
