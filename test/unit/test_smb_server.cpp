@@ -2386,3 +2386,36 @@ TEST_CASE("a lease is its client's: a break acknowledged on another connection o
     REQUIRE(parse_header(b.sent[0].substr(4), done));
     CHECK(done.status == status::success);
 }
+
+TEST_CASE("a rename breaks the other leases' handles as it is taken, before its file is committed")
+{
+    // smbtorture smb2.lease.rename_wait: the client copies the break when the next answer comes, the rename still
+    // waiting; a commit that takes its time is not to hold the break back.
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    const std::string key1(16, '\x11'), key2(16, '\x22');
+    constexpr uint32_t R = 1, H = 2;
+    header h;
+    // Opened with DELETE, which a rename needs.
+    std::string body = a.create_leased("readme.txt", disp_open, h, 0, key1, R | H, 0x0013019f);
+    REQUIRE(h.status == status::success);
+    const file_id fa{g64(body, 64), g64(body, 72)};
+    REQUIRE(a.write(fa, 0, "written") == status::success);
+    b.create_leased("readme.txt", disp_open, h, 0, key2, R | H);
+    REQUIRE(h.status == status::success);
+    a.store.hold_commits = true;
+    b.sent.clear();
+    CHECK(a.rename(fa, "moved.txt", false) == status::pending);
+    a.store.wake();
+    const auto breaks = breaks_in(b.sent);
+    REQUIRE(breaks.size() == 1);
+    CHECK(breaks[0].first == key2);
+    CHECK(breaks[0].second == R);
+    a.store.release_commits();
+}

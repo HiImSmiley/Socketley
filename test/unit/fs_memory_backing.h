@@ -222,6 +222,12 @@ public:
         }
         void commit(std::function<void(fs_err)> cb) override
         {
+            // Held until release_commits(), as a commit to disk takes its time.
+            if (b->hold_commits)
+            {
+                b->held_commits.push_back([this, cb]() { commit(cb); });
+                return;
+            }
             b->objects[key] = bytes;
             ++b->commits;
             b->child_touched(key, parent);
@@ -230,6 +236,14 @@ public:
     };
     size_t commits{0};
     bool hold_writes{false};
+    bool hold_commits{false};
+    std::vector<std::function<void()>> held_commits;
+    void release_commits()
+    {
+        hold_commits = false;
+        for (auto& c : std::exchange(held_commits, {}))
+            c();
+    }
     std::vector<std::function<void()>> held_writes;
     void release_writes()
     {

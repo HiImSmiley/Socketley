@@ -6575,36 +6575,38 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     }
                     answer(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
                 };
-                // A file's other leases give up their handles first (the renamer's own lease is never broken); a
-                // folder's rename breaks nothing, refused while a file under it is open.
-                const auto move = [this, alive, vid, share, to, replace, moved](fs::fs_err e)
+                // A file's other leases give up their handles first (the renamer's own lease is never broken), told
+                // as the rename is taken, before its commit (smbtorture smb2.lease.rename_wait copies the break as
+                // its next CREATE is answered); then the file is committed and moved, so the next write stages from
+                // the new name. A folder's rename breaks nothing, refused while a file under it is open.
+                const auto move = [this, alive, vid, share, to, replace, moved, answer](fs::fs_err e)
                 {
                     if (!*alive)
                         return;
-                    open* q = open_of(vid);
-                    if (e != fs::fs_err::ok || !q)
+                    if (e != fs::fs_err::ok || !open_of(vid))
                     {
-                        moved(q ? e : fs::fs_err::stale);
+                        moved(open_of(vid) ? e : fs::fs_err::stale);
                         return;
                     }
-                    m_store.move(who_of(*q), share, q->key, to, replace, moved);
+                    commit(vid, [this, alive, vid, share, to, replace, moved, answer](uint32_t st)
+                    {
+                        if (!*alive)
+                            return;
+                        open* q = open_of(vid);
+                        if (st != status::success || !q)
+                        {
+                            answer(q ? st : status::file_closed, {});
+                            return;
+                        }
+                        m_store.move(who_of(*q), share, q->key, to, replace, moved);
+                    });
                 };
                 if (!p->directory && p->handle)
                     p->handle->renaming(move);
                 else
                     move(fs::fs_err::ok);
             };
-            commit(vid, [this, alive, vid, r, attempt](uint32_t st)
-            {
-                if (!*alive)
-                    return;
-                if (st != status::success || !open_of(vid))
-                {
-                    r(open_of(vid) ? st : status::file_closed, {});
-                    return;
-                }
-                (*attempt)(0);
-            });
+            (*attempt)(0);
             return;
         }
         default:

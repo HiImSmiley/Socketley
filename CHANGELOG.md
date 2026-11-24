@@ -451,7 +451,7 @@ Three more come with the fleet:
     related one after a request whose session was not found. Before, an
     unrelated CLOSE of the related FileId closed the file the CREATE before it
     opened.
-  - SMB leases follow Windows in more cases (smbtorture `smb2.lease`, 32 of
+  - SMB leases follow Windows in more cases (smbtorture `smb2.lease`, 33 of
     38 now). An open with more than a stat open's access (FILE_READ_EA,
     WRITE_DAC, ...) breaks other clients' write caching. An open to delete at
     close breaks their handle caching, and waits for the acknowledgment. An
@@ -460,7 +460,9 @@ Three more come with the fleet:
     lease answers in the version it was made with, epoch included. A break
     acknowledged on another connection of the same client and user is taken. An
     overwrite of an RH lease no longer waits for its break to none. A client's
-    rename of its own leased file no longer breaks its own lease.
+    rename of its own leased file no longer breaks its own lease, and the other
+    clients' leases are broken as the rename is taken, not once its file is
+    committed.
   - NFS over Kerberos with integrity or privacy (`sec=krb5i`, `sec=krb5p`): a
     READ of 64 KiB or more is now signed or sealed as every other reply.
     Before, it went from the file unprotected, and the client refused it (the
