@@ -904,7 +904,7 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
         std::string f = "Features:\n";
         if (tls)
             f += "AUTH TLS\nPBSZ\nPROT\n";
-        f += "EPRT\nEPSV\nMDTM\nMLST type*;size*;modify*;perm*;\nREST STREAM\nSIZE\nTVFS\nUTF8\nEnd";
+        f += "EPRT\nEPSV\nMDTM\nMFMT\nMLST type*;size*;modify*;perm*;\nREST STREAM\nSIZE\nTVFS\nUTF8\nEnd";
         say(c, 211, f);
         return;
     }
@@ -932,7 +932,7 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
     if (v == "HELP")
     {
         say(c, 214, "Commands: USER PASS AUTH PBSZ PROT FEAT OPTS SYST PWD CWD CDUP MKD RMD DELE RNFR RNTO SIZE\n"
-                    "MDTM REST RETR STOR APPE LIST NLST MLSD MLST PASV EPSV PORT EPRT TYPE MODE STRU ABOR STAT\n"
+                    "MDTM MFMT REST RETR STOR APPE LIST NLST MLSD MLST PASV EPSV PORT EPRT TYPE MODE STRU ABOR STAT\n"
                     "NOOP QUIT\nEnd");
         return;
     }
@@ -1079,6 +1079,62 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
     if (v == "STOR" || v == "APPE")
     {
         do_stor(c, a, v == "APPE");
+        return;
+    }
+    // A file's modify time set (draft-somers-ftp-mfxx MFMT, and MDTM with a time before the path as ProFTPD and
+    // FileZilla's older uploads send it): FileZilla and WinSCP keep a file's time so, which the next sync compares.
+    if (const bool set_form = v == "MDTM" && a.size() > 15 && a[14] == ' ' &&
+                              std::all_of(a.begin(), a.begin() + 14, [](char ch) { return ch >= '0' && ch <= '9'; });
+        v == "MFMT" || set_form)
+    {
+        const size_t sp = a.find(' ');
+        int64_t ms = 0;
+        if (sp == std::string::npos || !parse_mdtm_time(std::string_view(a).substr(0, sp), ms))
+        {
+            say(c, 501, "MFMT wants a time as YYYYMMDDHHMMSS[.sss], then the path.");
+            return;
+        }
+        const std::string path = a.substr(sp + 1);
+        place p;
+        if (!arg_place(c, path, p))
+            return;
+        if (p.root || p.share_root)
+        {
+            say(c, 550, "Not the shares themselves.");
+            return;
+        }
+        if (p.share.read_only || (c->who.guest && !p.share.guest_writes))
+        {
+            say(c, 550, "This share is read only.");
+            return;
+        }
+        c->busy = true;
+        auto alive_l = alive;
+        std::weak_ptr<ctl> weak = c;
+        const fs::who w = c->who;
+        stat_place(c, p, [this, alive_l, weak, w, ms, path](place q, fs::node n)
+        {
+            auto c = weak.lock();
+            if (!*alive_l || !c)
+                return;
+            if (n.err != fs::fs_err::ok || n.directory)
+            {
+                say(c, n.directory ? 550 : reply_of(n.err), n.directory ? "A folder keeps no time here." : text_of(n.err));
+                done_waiting(c);
+                return;
+            }
+            store.set_written(w, q.share, q.key, ms * 1000000, [this, alive_l, weak, ms, path](fs::fs_err e)
+            {
+                auto c2 = weak.lock();
+                if (!*alive_l || !c2)
+                    return;
+                if (e != fs::fs_err::ok)
+                    say(c2, reply_of(e), text_of(e));
+                else
+                    say(c2, 213, "Modify=" + mdtm_time(ms) + "; " + path);
+                done_waiting(c2);
+            });
+        });
         return;
     }
     if (v == "SIZE" || v == "MDTM")

@@ -16,7 +16,7 @@
 #   * PORT/EPRT to another host or to a port below 1024 taken (FXP, bounce)
 #   * a TLS data connection that resumes no session taken (resumes() true)
 #   * a wrong secret signed in
-#   * MDTM, SIZE, MLSD and MLST not saying what the file is
+#   * MDTM, SIZE, MLSD and MLST not saying what the file is; MFMT not setting the file's modify time
 #   * a TLS data connection closed without close_notify: curl ends a listing with "unexpected eof" (rc 56) and never
 #     sends the commands queued after it
 # suite: isolated
@@ -97,6 +97,14 @@ check "a range is the part asked" "$(ftps -r 0-4 "$E/fotos/s3.txt")" "hello"
 printf ' and more' > "$T/more"
 ftps -T "$T/more" --append "$E/fotos/s3.txt" -o /dev/null
 check "APPE adds to the end" "$(s3 "$ANN" "$U/fotos/s3.txt")" "hello from s3 and more"
+# MFMT (FileZilla and WinSCP keep an upload's time so): the file's modify time from then on, as S3 and MDTM say it.
+ftps -o /dev/null -Q "MFMT 20200102030405 /fotos/s3.txt" --list-only "$E/"
+check "MFMT sets the file's modify time (x-amz-meta-mtime)" \
+    "$(s3 "$ANN" -I "$U/fotos/s3.txt" | tr -d '\r' | sed -n 's/^x-amz-meta-mtime: //Ip')" "1577934245.000000000"
+check "and MDTM gives it back (curl -I's Last-Modified)" \
+    "$(ftps -I "$E/fotos/s3.txt" | tr -d '\r' | sed -n 's/^Last-Modified: //p')" "Thu, 02 Jan 2020 03:04:05 GMT"
+check "MFMT with no time it reads is 501" \
+    "$(curl -s -m 60 "${TLSC[@]}" -u "$KA:$SA" -o /dev/null -Q "MFMT yesterday /fotos/s3.txt" --list-only "$E/"; echo $?)" 21
 
 ftps -o /dev/null -Q "-RNFR s3.txt" -Q "-RNTO renamed.txt" --list-only "$E/fotos/"
 check "RNFR and RNTO rename the file" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/s3.txt") $(s3 "$ANN" "$U/fotos/renamed.txt")" \
