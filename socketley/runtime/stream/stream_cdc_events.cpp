@@ -30,7 +30,8 @@ std::string schema_db(std::string_view db)
 }
 
 // The envelope's schema as Kafka Connect's JsonConverter writes one (schemas.enable): a struct named
-// <db>.<collection>.Envelope, before and after Json strings, Debezium's source struct, op and ts_ms.
+// <db>.<collection>.Envelope, before and after Json strings, MongoDB's optional updateDescription (always null here:
+// a change is the whole document), Debezium's source struct, op and ts_ms.
 void envelope_schema(std::string& out, std::string_view db, std::string_view collection)
 {
     const auto field = [&](const char* name, const char* type, bool optional, const char* logical = nullptr) {
@@ -57,6 +58,16 @@ void envelope_schema(std::string& out, std::string_view db, std::string_view col
     field("before", "string", true, "io.debezium.data.Json");
     out += ",";
     field("after", "string", true, "io.debezium.data.Json");
+    // As Debezium's MongoDB connector's change events have it, so its ExtractNewDocumentState finds the field.
+    out += ",{\"field\":\"updateDescription\",\"type\":\"struct\",\"optional\":true,"
+           "\"name\":\"io.debezium.connector.mongodb.changestream.updatedescription\",\"version\":1,\"fields\":["
+           "{\"field\":\"removedFields\",\"type\":\"array\",\"items\":{\"type\":\"string\",\"optional\":false},"
+           "\"optional\":true},"
+           "{\"field\":\"updatedFields\",\"type\":\"string\",\"optional\":true,\"name\":\"io.debezium.data.Json\","
+           "\"version\":1},"
+           "{\"field\":\"truncatedArrays\",\"type\":\"array\",\"items\":{\"type\":\"struct\",\"optional\":false,"
+           "\"fields\":[{\"field\":\"field\",\"type\":\"string\",\"optional\":false},"
+           "{\"field\":\"size\",\"type\":\"int32\",\"optional\":false}]},\"optional\":true}]}";
     out += ",{\"field\":\"source\",\"type\":\"struct\",\"optional\":false,\"name\":\"io.debezium.connector.socketley.Source\","
            "\"fields\":[";
     field("version", "string", false);
@@ -109,6 +120,8 @@ void debezium_record(const db_change& c, std::string_view db, std::string_view s
     env += doc(c.before);
     env += ",\"after\":";
     env += c.del ? std::string("null") : doc(c.doc);
+    if (schemas)
+        env += ",\"updateDescription\":null";
     env += ",\"source\":{\"version\":\"" SOCKETLEY_VERSION "\",\"connector\":\"socketley-db\",\"name\":";
     json::quote_into(env, logical);
     env += ",\"ts_ms\":" + std::to_string(now_ms) + ",\"db\":";

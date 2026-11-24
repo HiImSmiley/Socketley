@@ -240,7 +240,8 @@ for p, o, key, v in recs:
     after = pay.get("after")
     good = good and k.get("schema", {}).get("name") == "shop.orders.Key" and v["schema"]["name"] == "shop.orders.Envelope" \
         and pay.get("op") == "r" and isinstance(after, str) and isinstance(json.loads(after), dict) \
-        and [f["field"] for f in v["schema"]["fields"]] == ["before", "after", "source", "op", "ts_ms"]
+        and [f["field"] for f in v["schema"]["fields"]] == ["before", "after", "updateDescription", "source", "op", "ts_ms"] \
+        and "updateDescription" in pay and pay["updateDescription"] is None
     # The id as JSON text, as Debezium MongoDB connector writes a key: "\"o1\"".
     ids.append(json.loads(k.get("payload", {}).get("id") or "null"))
 sys.exit(0 if good and sorted(ids) == ["o1", "o3", "o4", "o5"] else 1)' "$got" \

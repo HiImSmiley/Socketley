@@ -23703,7 +23703,10 @@ and
 are strings of the documents' JSON
 .RB ( io.debezium.data.Json ),
 as Debezium's MongoDB connector writes a document, since a schemaless db's
-documents have no struct schema to give; so the MongoDB connector's
+documents have no struct schema to give, and the envelope has that connector's
+optional
+.B updateDescription
+(always null: each change is the whole document); so the MongoDB connector's
 .B ExtractNewDocumentState
 unwraps the topic's records in a Connect sink, where
 .BR ExtractNewRecordState ,
