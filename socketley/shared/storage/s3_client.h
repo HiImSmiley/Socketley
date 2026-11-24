@@ -53,8 +53,10 @@ public:
     };
     using done_fn = std::function<void(result)>;
 
+    // `lanes` connections, each one request at a time: reads (GET, HEAD, a listing) taken before the rest, and with
+    // more than one lane one always left to them, so a part of a large upload does not hold a read back.
     s3_client(event_loop& loop, file_io& io, hash_pool& resolver, socketley::http_target target,
-              storage_credentials cred, std::string agent, std::string what);
+              storage_credentials cred, std::string agent, std::string what, unsigned lanes = 1);
     ~s3_client();
     s3_client(const s3_client&) = delete;
     s3_client& operator=(const s3_client&) = delete;
@@ -78,13 +80,20 @@ public:
 
     void tick(std::chrono::steady_clock::time_point now);
     void stop();
-    bool idle() const { return !m_busy && m_queue.empty(); }
+    bool idle() const;
 
 private:
     struct job
     {
         socketley::http_request rq;
         std::function<void(socketley::http_answer)> then;
+        bool read{false};
+    };
+    struct lane
+    {
+        std::unique_ptr<socketley::http_peer> peer;
+        bool busy{false};
+        bool write{false};
     };
     void send(std::string method, const std::string& path, const std::string& query,
               std::vector<std::pair<std::string, std::string>> headers, std::string body, int answer_secs,
@@ -100,9 +109,9 @@ private:
     socketley::http_target m_target;
     storage_credentials m_cred;
     std::string m_agent;
-    std::unique_ptr<socketley::http_peer> m_peer;
-    std::deque<job> m_queue;
-    bool m_busy{false};
+    std::vector<lane> m_lanes;
+    // Reads, and everything else, each in the order asked.
+    std::deque<job> m_reads, m_queue;
     bool m_stopped{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };

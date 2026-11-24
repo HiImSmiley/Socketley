@@ -1,5 +1,7 @@
 #include "s3_client.h"
 
+#include <algorithm>
+
 #include <ctime>
 
 #include <unistd.h>
@@ -11,10 +13,20 @@ namespace socketley::storage
 {
 
 s3_client::s3_client(event_loop& loop, file_io& io, hash_pool& resolver, socketley::http_target target,
-                     storage_credentials cred, std::string agent, std::string what)
-    : m_loop(loop), m_target(target), m_cred(std::move(cred)), m_agent(std::move(agent)),
-      m_peer(std::make_unique<socketley::http_peer>(loop, io, resolver, std::move(target), std::string{}, std::move(what)))
+                     storage_credentials cred, std::string agent, std::string what, unsigned lanes)
+    : m_loop(loop), m_target(target), m_cred(std::move(cred)), m_agent(std::move(agent))
 {
+    m_lanes.resize(std::max(1u, lanes));
+    for (auto& l : m_lanes)
+        l.peer = std::make_unique<socketley::http_peer>(loop, io, resolver, target, std::string{}, what);
+}
+
+bool s3_client::idle() const
+{
+    for (const auto& l : m_lanes)
+        if (l.busy)
+            return false;
+    return m_reads.empty() && m_queue.empty();
 }
 
 s3_client::~s3_client()
@@ -26,15 +38,16 @@ void s3_client::stop()
 {
     m_stopped = true;
     *m_alive = false;
+    m_reads.clear();
     m_queue.clear();
-    if (m_peer)
-        m_peer->stop();
+    for (auto& l : m_lanes)
+        l.peer->stop();
 }
 
 void s3_client::tick(std::chrono::steady_clock::time_point now)
 {
-    if (m_peer)
-        m_peer->tick(now);
+    for (auto& l : m_lanes)
+        l.peer->tick(now);
 }
 
 s3_client::result s3_client::of(const socketley::http_answer& a)
@@ -70,25 +83,41 @@ void s3_client::enqueue(job j)
 {
     if (m_stopped)
         return;
-    m_queue.push_back(std::move(j));
+    (j.read ? m_reads : m_queue).push_back(std::move(j));
     next();
 }
 
 void s3_client::next()
 {
-    if (m_busy || m_queue.empty() || m_stopped)
-        return;
-    m_busy = true;
-    job j = std::move(m_queue.front());
-    m_queue.pop_front();
-    m_peer->exchange(std::move(j.rq), [this, alive = m_alive, then = std::move(j.then)](socketley::http_answer a) {
-        if (!*alive)
+    while (!m_stopped)
+    {
+        size_t writing = 0;
+        lane* free = nullptr;
+        for (auto& l : m_lanes)
+        {
+            writing += l.busy && l.write;
+            if (!l.busy && !free)
+                free = &l;
+        }
+        if (!free)
             return;
-        m_busy = false;
-        then(std::move(a));
-        if (*alive)
-            next();
-    });
+        const bool write = m_reads.empty();
+        if (write && (m_queue.empty() || (m_lanes.size() > 1 && writing + 1 >= m_lanes.size())))
+            return;
+        std::deque<job>& from = write ? m_queue : m_reads;
+        job j = std::move(from.front());
+        from.pop_front();
+        free->busy = true;
+        free->write = write;
+        free->peer->exchange(std::move(j.rq), [this, alive = m_alive, free, then = std::move(j.then)](socketley::http_answer a) {
+            if (!*alive)
+                return;
+            free->busy = false;
+            then(std::move(a));
+            if (*alive)
+                next();
+        });
+    }
 }
 
 void s3_client::send(std::string method, const std::string& path, const std::string& query,
@@ -103,6 +132,7 @@ void s3_client::send(std::string method, const std::string& path, const std::str
     j.rq.answer_secs = answer_secs;
     j.rq.max_answer = max_answer;
     j.then = std::move(then);
+    j.read = method == "GET" || method == "HEAD";
     enqueue(std::move(j));
 }
 
