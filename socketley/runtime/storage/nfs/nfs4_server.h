@@ -79,6 +79,9 @@ public:
     struct session
     {
         uint64_t          client{0};
+        // The minor version CREATE_SESSION came in: a callback says the same, as a client finds its session by it (a
+        // Linux client among its clients of that minor version alone).
+        uint32_t          minor{1};
         // The back channel (CREATE_SESSION with CONN_BACK_CHAN, or BIND_CONN_TO_SESSION): the connection it is on, the
         // client's callback program, the security it asked for, and the sequence of its one slot.
         std::function<void(std::string record)> back_send;

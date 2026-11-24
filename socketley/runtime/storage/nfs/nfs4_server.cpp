@@ -1367,6 +1367,7 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     m_st.record(cl->second.owner);
     state_table::session s;
     s.client = client_id;
+    s.minor = c->minor;
     const bool back_chan = (flags & session_conn_back_chan) && cb_flavor != ~0u;
     if (back_chan)
     {
@@ -3968,7 +3969,7 @@ void connection::recall(const std::string& other)
     w.u32(oncrpc::auth_none);
     w.opaque({});
     w.opaque({});   // tag
-    w.u32(1);       // minor version
+    w.u32(ss.minor);   // the session's minor version, which a 4.2 client looks its session up under
     w.u32(0);       // callback_ident (not used in 4.1)
     w.u32(2);
     w.u32(11);      // OP_CB_SEQUENCE

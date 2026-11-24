@@ -174,7 +174,7 @@ struct client
 
     // With `back`, a back channel on this connection (CONN_BACK_CHAN, AUTH_NONE callbacks), which delegations need;
     // AUTH_SYS callbacks as `cb_uid` and `cb_uid` + 2 where it is given.
-    void open_session(uint32_t slots = 4, bool back = false, uint32_t cb_uid = ~0u)
+    void open_session(uint32_t slots = 4, bool back = false, uint32_t cb_uid = ~0u, uint32_t minor = 1)
     {
         xdr::writer w;
         op(w, op_exchange_id);
@@ -183,7 +183,7 @@ struct client
         w.u32(0);
         w.u32(0);
         w.u32(0);
-        result r = run(w.out(), 1);
+        result r = run(w.out(), 1, minor);
         REQUIRE(r.next(op_exchange_id, ok));
         client_id = r.r->u64();
         xdr::writer s;
@@ -211,7 +211,7 @@ struct client
         }
         else
             s.u32(0);
-        result cs = run(s.out(), 1);
+        result cs = run(s.out(), 1, minor);
         REQUIRE(cs.next(op_create_session, ok));
         session.assign(cs.r->fixed(16));
         REQUIRE(cs.r->ok());
@@ -1201,6 +1201,32 @@ TEST_CASE("a file removed while open (as a RENAME over it removes it): its fileh
         result r = a.run(w.out(), 2);
         skip_sequence(r);
         CHECK(r.next(op_putfh, stale));
+    }
+}
+
+TEST_CASE("delegations: a recall says the minor version the session was made in, which a 4.2 client finds its "
+          "session under (Linux answers BADSESSION to a CB_COMPOUND of another)")
+{
+    for (const uint32_t minor : {1u, 2u})
+    {
+        client a;
+        a.open_session(4, true, ~0u, minor);
+        client b(a, "another client");
+        b.open_session();
+        REQUIRE(open_file(a, "a.txt", share_access_read, 0, false).deleg == 1);
+        a.sent.clear();
+        CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == delay);
+        REQUIRE(a.sent.size() == 1);
+        xdr::reader cb(a.sent.front());
+        for (int i = 0; i < 6; ++i)
+            cb.u32();   // xid, CALL, RPC version, program, version, procedure
+        for (int i = 0; i < 2; ++i)
+        {
+            cb.u32();
+            cb.opaque(400);   // credential, verifier
+        }
+        cb.opaque(64);   // tag
+        CHECK(cb.u32() == minor);
     }
 }
 
