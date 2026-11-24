@@ -5209,6 +5209,8 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
     bw.flag(ask.overwrite);
     bw.flag(ask.directory);
     bw.flag(ask.may_wait);
+    bw.flag(ask.not_stat);
+    bw.flag(ask.delete_on_close);
     bw.bytes(ask.app);
     bw.flag(ask.app_versioned);
     bw.u64(ask.app_high);
@@ -5671,6 +5673,18 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
     }
 }
 
+namespace
+{
+// An SMB rename of a file, as its change is told (change_origin::drive_move): SMB's rename broke the handles other
+// clients cache first (handle_table::renaming), and the renamer's lease goes to the new name. Another protocol's
+// rename breaks the leases of the file as any change of it does.
+change_origin moved_origin(change_origin o, const fs::who& w)
+{
+    o.drive_move = w.protocol == "smb";
+    return o;
+}
+}   // namespace
+
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
@@ -5818,9 +5832,9 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                     cb(fs::fs_err::not_supported);
                     return;
                 }
-                const auto copy = [this, c, s, from, to, cb]()
+                const auto copy = [this, w, c, s, from, to, cb]()
                 {
-                    m_run.m_store.open_object(s.bucket, from, 0, [this, c, s, from, to, cb](open_result o)
+                    m_run.m_store.open_object(s.bucket, from, 0, [this, w, c, s, from, to, cb](open_result o)
                     {
                         if (o.fd >= 0)
                             m_run.m_loop.close_fd(o.fd);
@@ -5854,7 +5868,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                                     m_run.notify_delete(s.bucket, from);
                                 cb(err_of(rr.status));
                             });
-                        }, m_run.origin_of(*c), object_store::copy_as::same_file);
+                        }, moved_origin(m_run.origin_of(*c), w), object_store::copy_as::same_file);
                     });
                 };
                 if (replace)
@@ -5871,7 +5885,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                 });
                 return;
             }
-            m_run.m_store.move(s.bucket, from, to, replace, m_run.origin_of(*c), [this, s, from, to, m, cb](st r2)
+            m_run.m_store.move(s.bucket, from, to, replace, moved_origin(m_run.origin_of(*c), w), [this, s, from, to, m, cb](st r2)
             {
                 if (r2 == st::ok)
                 {

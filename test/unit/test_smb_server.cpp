@@ -2351,3 +2351,38 @@ TEST_CASE("compounds (MS-SMB2 3.3.5.2.7, as smbtorture smb2.compound): the relat
                                 {cmd::close, close_related_body(), true, ~uint64_t{0}}}) ==
           st{status::success, status::success, status::user_session_deleted, status::invalid_parameter});
 }
+
+TEST_CASE("a lease is its client's: a break acknowledged on another connection of the same client and user is taken")
+{
+    // smbtorture smb2.lease.v2_complex2: the client's second connection acknowledges what the first holds.
+    client a;
+    client b(&a.store);
+    const auto registry = std::make_shared<session_registry>();
+    for (client* c : {&a, &b})
+    {
+        c->cfg.sessions = registry;
+        c->conn = std::make_unique<connection>(c->cfg, c->store, "127.0.0.1:1234",
+                                               [c](std::string f) { c->sent.push_back(std::move(f)); },
+                                               [c] { return c->now_ft; });
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    const std::string key1(16, '\x11'), key2(16, '\x22');
+    constexpr uint32_t R = 1, H = 2, W = 4;
+    header h;
+    a.create_leased("readme.txt", disp_open, h, 0, key1, R | H | W);
+    REQUIRE(h.status == status::success);
+    b.create_leased("readme.txt", disp_open, h, 0, key2, R | H);
+    REQUIRE(h.status == status::pending);
+    a.store.wake();
+    // Not b's lease before the break is acknowledged on it: the key is unknown on b alone, a's open is found.
+    CHECK(b.ack_lease(std::string(16, '\x33'), R) == status::object_name_not_found);
+    REQUIRE(b.ack_lease(key1, R | H) == status::success);
+    b.sent.clear();
+    a.store.wake();
+    REQUIRE(b.sent.size() == 1);
+    header done;
+    REQUIRE(parse_header(b.sent[0].substr(4), done));
+    CHECK(done.status == status::success);
+}

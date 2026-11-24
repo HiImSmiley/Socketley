@@ -1139,7 +1139,7 @@ public:
     {
         // A drive's own commit ends no client's lease: its writer's breaks went with each WRITE. Its folder's
         // directory leases see any change of a name in it, a drive's too.
-        if (!n.who.drive)
+        if (!n.who.drive && !n.who.drive_move)
             fs_touched(n.bucket, n.key);
         fs_folder_touched(n.bucket, n.key, n.who.parent_lease);
         fs_changed(n);

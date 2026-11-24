@@ -584,6 +584,9 @@ private:
     void do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, create_req q,
                          reply r);
     void do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
+    // Another connection of this client (its ClientGuid) whose open holds lease `key` under a session of the same user
+    // as `sid`, and that session; null for none.
+    std::pair<connection*, uint64_t> lease_elsewhere(const std::array<uint8_t, 16>& key, uint64_t sid) const;
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);
     void do_close(uint64_t vid, std::string_view msg, reply r);

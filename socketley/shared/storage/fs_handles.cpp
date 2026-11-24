@@ -489,17 +489,27 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     bool wait = false;
     const auto ls = m_leases.find(k);
     const auto other = [&](const lease& l) { return ask.lease.key.empty() || l.key != ask.lease.key; };
-    if (uses != 0 && ls != m_leases.end())
+    if ((uses != 0 || ask.not_stat) && ls != m_leases.end())
     {
+        // What a lease's break from `from` to `to` takes that this open needs gone, so the open waits for its
+        // acknowledgment: another's writes, or the handles a share-mode conflict or a delete at close needs gone;
+        // an oplock's break always. An overwrite of an RH lease is answered while its break to none goes on, and
+        // while one already does (smbtorture smb2.lease.breaking4).
+        const auto in_way = [&](const lease& l, uint32_t from, uint32_t to)
+        {
+            return l.level_only || (from & ~to & cache_write) ||
+                   ((from & ~to & cache_handle) && (conflict || ask.delete_on_close));
+        };
+        const auto waits_on = [&](const lease& l) { return other(l) && l.breaking && in_way(l, l.state, l.breaking_to); };
         for (const lease& l : ls->second)
-            wait = wait || (other(l) && l.breaking);
+            wait = wait || waits_on(l);
         constexpr uint32_t batch = cache_read | cache_handle | cache_write;
         if (!wait)
             for (lease& l : ls->second)
-                if (other(l) && l.level_only && l.state == batch)
+                if (other(l) && !l.breaking && l.level_only && l.state == batch)
                     break_to(l, cache_read, now_ms, breaks);
         for (const lease& l : ls->second)
-            wait = wait || (other(l) && l.breaking);
+            wait = wait || waits_on(l);
         if (!wait)
             for (lease& l : ls->second)
             {
@@ -508,6 +518,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                 uint32_t to = l.state;
                 if (conflict)
                     to = l.state & ~cache_handle;
+                else if (ask.delete_on_close)
+                    to = l.state & ~(cache_handle | cache_write | (ask.overwrite ? cache_read : 0));
                 else if (ask.overwrite)
                     to = l.state & ~(cache_read | cache_write);
                 else
@@ -518,10 +530,17 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                     to = to & cache_read ? (to == l.state ? to : cache_read) : 0;
                 else
                     to = grantable(to);
+                // One being broken already is not broken again: it is to end at no more than this one leaves too.
+                if (l.breaking)
+                {
+                    l.breaking_to = l.level_only ? std::min(l.breaking_to, to) : grantable(l.breaking_to & to);
+                    continue;
+                }
                 if (to == l.state)
                     continue;
+                const uint32_t from = l.state;
                 break_to(l, to, now_ms, breaks);
-                wait = wait || l.breaking;
+                wait = wait || (l.breaking && in_way(l, from, to));
             }
     }
     if (wait && ask.may_wait)
@@ -538,6 +557,22 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         uint32_t g = grantable(ask.lease.want & ~no_h);
         if (others)
             g = grantable(g & ~cache_write);
+        // An oplock and another client's lease that caches handles do not meet on a file: the oplock is granted
+        // none beside such a lease, and a lease beside an oplock no handles (smbtorture smb2.lease.oplock). Writes
+        // are cached by one lease alone, though the other's opens be stat opens (smb2.lease.statopen).
+        if (ls != m_leases.end())
+            for (const lease& l : ls->second)
+            {
+                if (!other(l))
+                    continue;
+                const uint32_t held = l.breaking ? l.breaking_to : l.state;
+                if (held != 0)
+                    g = grantable(g & ~cache_write);
+                if (ask.lease.level_only && !l.level_only && (held & cache_handle))
+                    g = 0;
+                else if (!ask.lease.level_only && l.level_only && held != 0)
+                    g = grantable(g & ~cache_handle);
+            }
         // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4).
         if (ask.lease.level_only && uses == 0)
             g = 0;

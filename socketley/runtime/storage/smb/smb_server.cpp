@@ -40,6 +40,8 @@ constexpr uint32_t access_maximum = 0x02000000;
 constexpr uint32_t access_list_directory = 0x00000001, access_generic_read = 0x80000000, access_generic_all = 0x10000000;
 // DELETE, which a rename needs of the open it is made through (MS-FSA 2.1.5.15.12).
 constexpr uint32_t access_delete = 0x00010000;
+// A stat open's access: FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE (MS-FSA 2.1.5.1.2).
+constexpr uint32_t stat_access = 0x00000080 | 0x00000100 | 0x00020000 | 0x00100000;
 // What READ needs of the open's access (MS-SMB2 3.3.5.12): FILE_READ_DATA or FILE_EXECUTE, or a right that holds one.
 constexpr uint32_t access_reads_data = 0x00000001 | 0x00000020 | 0x80000000 | 0x20000000 | 0x10000000 | 0x02000000;
 // What WRITE needs (3.3.5.13): FILE_WRITE_DATA or FILE_APPEND_DATA, or a right that holds one; writing attributes,
@@ -2450,6 +2452,7 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
         fs::open_ask ask;
         ask.uses = fs::uses_of_access(rec.access, rec.writable);
         ask.shares = rec.share_access & fs::use_all;
+        ask.not_stat = (rec.access & ~stat_access) != 0;
         ask.may_wait = false;
         if (rec.leased || rec.oplock)
         {
@@ -3877,6 +3880,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             ask.shares = q.share_access & fs::use_all;
             ask.overwrite = fresh2 && !dir;
             ask.directory = dir;
+            ask.not_stat = (q.desired_access & ~stat_access) != 0;
+            ask.delete_on_close = !dir && (q.options & opt_delete_on_close);
             // A CREATE may wait anywhere in its compound: the related requests after it wait with it.
             ask.may_wait = true;
             // A lease is the client's GUID and its key; an oplock a lease of its own named by this connection.
@@ -4105,7 +4110,10 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             if (leased)
             {
                 a.oplock = oplock_lease;
+                // In the lease's version, which its first open set: a v1 context on a v2 lease is answered v2, its
+                // epoch with it (MS-SMB2 3.3.5.9.11; smbtorture smb2.lease.v2_epoch2).
                 lease_ctx l = asked;
+                l.v2 = o.lease_v2;
                 l.state = got.lease_state;
                 l.flags = (got.breaking ? 2 : 0) | (asked.v2 ? asked.flags & lease_flag_parent_key : 0);
                 l.epoch = got.epoch;
@@ -4610,6 +4618,27 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
     push_any(std::move(out));
 }
 
+std::pair<connection*, uint64_t> connection::lease_elsewhere(const std::array<uint8_t, 16>& key, uint64_t sid) const
+{
+    const auto me = m_sessions.find(sid);
+    if (!m_cfg.sessions || me == m_sessions.end() || !me->second.valid || me->second.guest)
+        return {nullptr, 0};
+    for (const auto& [id, c] : m_cfg.sessions->by_id)
+    {
+        if (c == this || c->m_offer.client_guid != m_offer.client_guid)
+            continue;
+        for (const auto& [vid, x] : c->m_opens)
+        {
+            if (!x.leased || x.lease.key != key || !x.handle)
+                continue;
+            const auto s = c->m_sessions.find(x.session);
+            if (s != c->m_sessions.end() && s->second.valid && !s->second.guest && s->second.who.user == me->second.who.user)
+                return {c, x.session};
+        }
+    }
+    return {nullptr, 0};
+}
+
 void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t, std::string_view msg, reply r)
 {
     break_ack q;
@@ -4627,6 +4656,13 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
                 o = &x;
         if (!o)
         {
+            // A lease is its client's, not a connection's (MS-SMB2 3.3.1.4): acknowledged on another connection of
+            // the client by the same user, it is taken where the lease's open is (smbtorture smb2.lease.v2_complex2).
+            if (const auto [peer, psid] = lease_elsewhere(q.key, sid); peer)
+            {
+                peer->do_break_ack(w, psid, 0, msg, std::move(r));
+                return;
+            }
             r(status::object_name_not_found, {});
             return;
         }

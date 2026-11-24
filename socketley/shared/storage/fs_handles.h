@@ -94,6 +94,13 @@ struct open_ask
     bool      directory{false};
     // It may wait for its breaks to be acknowledged; one that may not is admitted while they go on.
     bool      may_wait{true};
+    // Not a stat open though it reads, writes and deletes nothing: SMB's access beyond FILE_READ_ATTRIBUTES,
+    // FILE_WRITE_ATTRIBUTES, READ_CONTROL and SYNCHRONIZE (FILE_READ_EA, WRITE_DAC, ...), which breaks what other
+    // clients cache as any open does (MS-FSA 2.1.5.1.2; smbtorture smb2.lease.statopen4).
+    bool      not_stat{false};
+    // It is to remove the file at its close (SMB's FILE_DELETE_ON_CLOSE): the handles other clients cache are broken
+    // first, as Windows and Samba do (smbtorture smb2.lease.unlink), so none holds an open the removal waits for.
+    bool      delete_on_close{false};
     // The application instance it is made under (SMB2_CREATE_APP_INSTANCE_ID, 16 bytes; empty for none), its version
     // where one is given, and the client making it (its ClientGuid): an open of the same key and instance by another
     // client is closed for it, every shard's alike, or this one refused when that one's version is not older.

@@ -369,3 +369,115 @@ TEST_CASE("an open under an application instance closes another client's open of
     CHECK(breaks.size() == 1);
     CHECK(got.flush.empty());   // the old open was on this shard: one staging, nothing to flush
 }
+
+TEST_CASE("leases: an open beyond a stat open's access breaks writes, one to delete at its close breaks handles too")
+{
+    open_got got;
+    std::vector<lease_break> br;
+    // smbtorture smb2.lease.statopen4: an open that reads, writes and deletes nothing but asks FILE_READ_EA (not a
+    // stat open) breaks another client's RWH to RH and waits, as any open; a stat open breaks nothing.
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/s", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit("b/s", 2, asking(0, use_all), 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+    open_ask ea = asking(0, use_all);
+    ea.not_stat = true;
+    CHECK(t.admit("b/s", 3, ea, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == (R | H | W));
+    CHECK(br[0].to == (R | H));
+    CHECK(br[0].ack);
+    // smb2.lease.unlink: another client's open to delete the file at its close breaks the handles of an RH lease
+    // (RH -> R, acknowledged), and waits for that.
+    handle_table u;
+    u.grant_handles(true);
+    REQUIRE(u.admit("b/u", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    br.clear();
+    REQUIRE(u.admit("b/u", 2, asking(use_delete, use_all), 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+    u.release(2);
+    open_ask del = asking(use_delete, use_all);
+    del.delete_on_close = true;
+    CHECK(u.admit("b/u", 3, del, 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == (R | H));
+    CHECK(br[0].to == R);
+    CHECK(br[0].ack);
+    std::string key;
+    REQUIRE(u.ack(1, "L1", R, key) == fs_err::ok);
+    CHECK(u.admit("b/u", 3, del, 0, got, br) == fs_err::ok);
+}
+
+TEST_CASE("leases and oplocks on one file: an oplock beside a lease that caches handles is none, a lease beside an "
+          "oplock caches no handles")
+{
+    open_got got;
+    std::vector<lease_break> br;
+    const auto oplock = [](uint64_t, uint32_t want)
+    {
+        open_ask a = asking(use_read, use_all, "O", want);
+        a.lease.level_only = true;
+        return a;
+    };
+    // smbtorture smb2.lease.oplock, first table: RH held, a level II oplock asked -- none.
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/o", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit("b/o", 2, oplock(2, R), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == 0);
+    CHECK(br.empty());
+    // R held: the oplock is level II.
+    handle_table u;
+    u.grant_handles(true);
+    REQUIRE(u.admit("b/o", 1, asking(use_read, use_all, "L1", R), 0, got, br) == fs_err::ok);
+    REQUIRE(u.admit("b/o", 2, oplock(2, R), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == R);
+    // Second table: a level II oplock held, a lease of RHW asked -- R.
+    handle_table v;
+    v.grant_handles(true);
+    REQUIRE(v.admit("b/o", 1, oplock(1, R), 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == R);
+    REQUIRE(v.admit("b/o", 2, asking(use_read, use_all, "L2", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == R);
+    // smb2.lease.statopen: a lease held through a stat open alone still keeps another client's lease from writes.
+    handle_table w;
+    w.grant_handles(true);
+    REQUIRE(w.admit("b/st", 1, asking(0, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | H | W));
+    br.clear();
+    CHECK(w.admit("b/st", 2, asking(use_read | use_write, use_all, "L2", R | H | W), 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == (R | H));
+    std::string key;
+    REQUIRE(w.ack(1, "L1", R | H, key) == fs_err::ok);
+    REQUIRE(w.admit("b/st", 2, asking(use_read | use_write, use_all, "L2", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H));
+}
+
+TEST_CASE("leases: an overwrite of an RH lease is answered while the break to none goes on; of RWH it waits")
+{
+    // smbtorture smb2.lease.breaking4: nothing the overwrite needs gone is in the lease, so it does not wait.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    REQUIRE(t.admit("b/w", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    open_ask over = asking(use_write, use_all);
+    over.overwrite = true;
+    CHECK(t.admit("b/w", 2, over, 0, got, br) == fs_err::ok);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == (R | H));
+    CHECK(br[0].to == 0);
+    CHECK(br[0].ack);
+    // Another overwrite while that break goes on is not held by it either, and breaks nothing more.
+    br.clear();
+    CHECK(t.admit("b/w", 3, over, 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+    // RWH: the writes are in its way.
+    handle_table u;
+    u.grant_handles(true);
+    REQUIRE(u.admit("b/w", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(u.admit("b/w", 2, over, 0, got, br) == fs_err::breaking);
+}

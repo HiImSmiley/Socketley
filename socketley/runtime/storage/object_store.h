@@ -408,6 +408,10 @@ struct change_origin
     std::string stamp{};
     // A drive's commit of a file its client wrote, whose writes told shard 0 of the leases they break as they came.
     bool        drive{false};
+    // A drive's rename of a file: the renamer's lease goes with it to the new name, and no other client's open is on
+    // either (a rename over an open file is refused), so the leases of neither name are broken by its change. Not
+    // `drive`, which a commit alone is: a rename is still refused over a file a retention holds.
+    bool        drive_move{false};
     // The directory lease the change's own client holds on the key's folder, which the change does not break.
     std::string parent_lease{};
 };
