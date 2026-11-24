@@ -2975,6 +2975,24 @@ project "fuzz_amqp"
 
     fuzz_target_settings()
 
+project "fuzz_sasl_scram"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+    links { "crypto" }
+
+    files {
+        "test/fuzz/fuzz_sasl_scram.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/crypto/sasl.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_nats"
     kind "ConsoleApp"
     language "C++"

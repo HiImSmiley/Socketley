@@ -357,6 +357,7 @@ fuzz_corpus_of() {
         fuzz_metrics_otlp)   corpus=metricsotlp ;;
         fuzz_amqp)           corpus=amqp ;;
         fuzz_nats)           corpus=nats ;;
+        fuzz_sasl_scram)     corpus=sasl_scram ;;
         *)                   corpus= ;;
     esac
 }
