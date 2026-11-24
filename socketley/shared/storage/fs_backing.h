@@ -240,6 +240,14 @@ public:
     }
     virtual void truncate(uint64_t size, std::function<void(fs_err)> cb) = 0;
     virtual uint64_t size() const = 0;
+    // The modify time its file has now in `ns` (since 1970, negative before): one a client set while it was open, else
+    // its last write's; false for none (nothing written through it). What a stat of a file another open is writing
+    // shows, with size(), until the commit.
+    virtual bool mtime_ns(int64_t& ns) const
+    {
+        (void)ns;
+        return false;
+    }
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
     // The same into the `len` bytes at `dst`, which outlive the call: how many it read, 0 past the end.
     virtual void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)

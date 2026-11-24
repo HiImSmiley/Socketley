@@ -280,6 +280,16 @@ public:
     }
 
     uint64_t size() const override { return m_size; }
+    bool mtime_ns(int64_t& ns) const override
+    {
+        if (m_client_mtime_set)
+            ns = fs::ns_of_filetime_held(m_client_mtime_ft) + m_client_mtime_sub;
+        else if (m_written_ns)
+            ns = m_written_ns;
+        else
+            return false;
+        return true;
+    }
 
 private:
     // show_open()'s entry: the size it has as the drives see it, and gone once an object is there or the file is not.
@@ -554,6 +564,7 @@ public:
             cb(fs::fs_err::too_large);
             return;
         }
+        m_written_ns = static_cast<int64_t>(m_run.m_store.now_ms()) * 1000000;
         // The file being committed, or the object now, takes no write: it waits, for a staging made anew after.
         if (held())
         {
@@ -964,6 +975,7 @@ public:
             cb(fs::fs_err::io);
             return;
         }
+        m_written_ns = static_cast<int64_t>(m_run.m_store.now_ms()) * 1000000;
         if (n > largest())
         {
             cb(fs::fs_err::too_large);
@@ -2938,6 +2950,8 @@ private:
     int64_t      m_client_mtime_ft{0};   // a FILETIME, and the ns past its 100
     uint8_t      m_client_mtime_sub{0};
     bool         m_client_mtime_set{false};
+    // When its last write or size change was (ns since 1970), 0 before any: the time a stat shows of it (mtime_ns).
+    int64_t      m_written_ns{0};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
@@ -5402,6 +5416,21 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         if (r == st::ok && !is_delete_marker(m))
         {
             fs::node n = file_node(s.bucket, key, m);
+            // Another open of the key on this shard writing it: its size and time are the file's until its commit,
+            // as its bytes are to a read (read_into) -- close-to-open: a client sees another's writes once that one
+            // closed, and on this server before. An open on another shard is asked for its writes by an open, not by
+            // a stat.
+            if (const auto live = m_run.live_staging(s.bucket, key); live && !live->settled())
+            {
+                n.size = live->size();
+                if (int64_t ns = 0; live->mtime_ns(ns))
+                {
+                    n.mtime_ms = ns / 1000000 - (ns % 1000000 < 0 ? 1 : 0);
+                    n.mtime_sub_ns = static_cast<uint32_t>(ns - n.mtime_ms * 1000000);
+                    // The change attribute's time: never older than the object's, a time set back included.
+                    n.version_ms = std::max(n.version_ms, n.mtime_ms);
+                }
+            }
             if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
                 n.err = fs::fs_err::access;
             dot_hidden(s, key, n);
