@@ -107,9 +107,12 @@ sudo -n rm "$MNT/link.txt"
 
 # Two processes: the second cannot take the lock the first holds.
 echo lockme | sudo -n tee "$MNT/lock.txt" >/dev/null
-sudo -n flock -x "$MNT/lock.txt" sleep 3 &
+# The first says it holds the lock (a marker beside the mount) and holds it 3 s more: a fixed wait read "taken" when
+# its OPEN and LOCK took longer than the wait on a loaded box.
+rm -f "$T/locked"
+sudo -n flock -x "$MNT/lock.txt" sh -c "touch '$T/locked'; sleep 3" &
 LP=$!
-sleep 1
+for _ in $(seq 1 100); do [ -e "$T/locked" ] && break; sleep 0.1; done
 got=$(sudo -n flock -x -n "$MNT/lock.txt" echo taken 2>/dev/null || echo refused)
 check "a lock one process holds is refused to another" "$got" refused
 wait "$LP"
