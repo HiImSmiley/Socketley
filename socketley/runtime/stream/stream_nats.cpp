@@ -104,6 +104,12 @@ std::string js_error(std::string_view type, int code, int err_code, std::string_
     return "{\"type\":" + q(type) + ",\"error\":{\"code\":" + std::to_string(code) + ",\"err_code\":" +
            std::to_string(err_code) + ",\"description\":" + q(description) + "}}";
 }
+// A publish's error ack as nats-server sends it: the error, the stream it was for, sequence 0, and no type.
+std::string pub_ack_error(std::string_view stream, int code, int err_code, std::string_view description)
+{
+    return "{\"error\":{\"code\":" + std::to_string(code) + ",\"err_code\":" + std::to_string(err_code) +
+           ",\"description\":" + q(description) + "},\"stream\":" + q(stream) + ",\"seq\":0}";
+}
 // "NATS/1.0\r\nK: V\r\n\r\n" from a record's headers, or none.
 std::string nats_headers(const std::vector<std::pair<std::string, std::string>>& h)
 {
@@ -1077,7 +1083,7 @@ void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, cons
     (void)from;
     const auto headers = parse_headers(hdr);
     const auto ack_error = [&](int code, int err_code, std::string_view why) {
-        reply_json(reply, js_error("io.nats.jetstream.api.v1.pub_ack_response", code, err_code, why));
+        reply_json(reply, pub_ack_error(s.name, code, err_code, why));
     };
     partition* p = m_run.local(s.topic, 0);
     if (!p || !p->log || !p->leader)
@@ -1178,7 +1184,7 @@ void nats_front::js_store(js_stream& s, const std::shared_ptr<nconn>& from, cons
         if (!*alive)
             return;
         if (!okd)
-            return reply_json(reply, js_error("io.nats.jetstream.api.v1.pub_ack_response", 503, 10077, "storage failed"));
+            return reply_json(reply, pub_ack_error(name, 503, 10077, "storage failed"));
         reply_json(reply, "{\"stream\":" + q(name) + ",\"seq\":" + std::to_string(seq) + "}");
         if (js_stream* st = stream_named(name))
         {
