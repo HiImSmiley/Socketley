@@ -24,6 +24,8 @@ BIN=$(readlink -f "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
 PYUSER="${PYTHONUSERBASE:-$HOME/.local}"
+# Before daemon_isolate gives the test a HOME of its own.
+DEBEZIUM_DIR="${DEBEZIUM_DIR:-$HOME/socketley-perf/stream/compet/debezium-3.7.1}"
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
 
@@ -306,7 +308,6 @@ grep -q 'source state: no runtime called nosuchdb is running' <<<"$st" && ok || 
 # (debezium-connect-plugins, DEBEZIUM_DIR; ~/socketley-perf/stream/compet/debezium-3.7.1/fetch.sh puts the jars there,
 # checked against Maven Central): what it writes must be the documents themselves, unwrapped from the envelope.
 KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
-DEBEZIUM_DIR="${DEBEZIUM_DIR:-$HOME/socketley-perf/stream/compet/debezium-3.7.1}"
 if [ -x "$KAFKA_HOME/bin/connect-standalone.sh" ] && command -v java >/dev/null 2>&1 \
    && ls "$DEBEZIUM_DIR"/debezium-connect-plugins-*.jar >/dev/null 2>&1; then
     mkdir -p "$T/plugins/file" && cp "$KAFKA_HOME"/libs/connect-file-*.jar "$T/plugins/file/"
