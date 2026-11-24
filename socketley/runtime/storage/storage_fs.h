@@ -50,6 +50,8 @@ public:
                     int64_t changed_ns, bool set_attrs, uint32_t attrs, std::function<void(fs::fs_err)> cb) override;
     void set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ns,
                      std::function<void(fs::fs_err)> cb) override;
+    void set_times(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
+                   int64_t changed_ns, int64_t written_ns, std::function<void(fs::fs_err)> cb) override;
     void xattrs(const fs::who& w, const fs::share& s, std::string key,
                 std::function<void(fs::fs_err, std::vector<std::pair<std::string, std::string>>)> cb) override;
     void set_xattr(const fs::who& w, const fs::share& s, std::string key, std::string name, std::string value,

@@ -706,6 +706,9 @@ std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fie
 // The slot that makes `want`'s user metadata (its x-amz-meta-* entries) the object's, keeping every other field of
 // `d`'s slot; empty when the header has no room for them, and the header is then written again.
 std::string encode_meta_slot(const decoded_header& d, const object_meta& want, uint64_t& at);
+// Both at once: the fs part `fs` and, with `with_meta`, `want`'s user metadata, in one slot.
+std::string encode_fs_meta_slot(const decoded_header& d, const decoded_header::fs_fields& fs, const object_meta& want,
+                                bool with_meta, uint64_t& at);
 
 // ─── The index journal ──────────────────────────────────────────────────────
 inline constexpr std::string_view journal_magic = std::string_view("SKLIDX\x01\x00", 8);

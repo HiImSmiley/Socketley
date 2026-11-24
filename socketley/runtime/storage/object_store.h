@@ -422,18 +422,27 @@ struct change_origin
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.
 struct header_change
 {
-    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl, fs, meta };
+    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl, fs, meta, times };
     kind        what{kind::tags};
     // The tags in the encoding of tags_of(), the retention in retention_extra's (empty to remove it), ON or OFF, the
     // replication status a version's replication came to, the ACL in encode_acl()'s (empty for the default), or the
     // file layer's fields in encode_fs_part()'s, which replace the header's whole fs part (8.2.1: file id, attributes,
     // times, mode/uid/gid, link target, small streams), or a user metadata entry (x-amz-meta-<name>, a file's
-    // extended attribute user.<name>): "<name>\0<value>" to set it, "<name>" alone to remove it.
+    // extended attribute user.<name>): "<name>\0<value>" to set it, "<name>" alone to remove it; or a file's times
+    // (times_change_value), the creation, access and change times into the fs part and the write time as
+    // x-amz-meta-mtime, in one slot of the header, from the fs part the header has (a node of a cluster sends its
+    // fs and meta changes on instead, which every version of it takes).
     std::string value;
     // The caller may shorten, remove or change a GOVERNANCE retention.
     bool        bypass{false};
     change_origin who{};
 };
+
+// A kind::times change's value: four i64 in nanoseconds since 1970, created, accessed, changed, written, 0 for one left
+// as it is.
+std::string times_change_value(int64_t created_ns, int64_t accessed_ns, int64_t changed_ns, int64_t written_ns);
+bool decode_times_change(std::string_view v, int64_t& created_ns, int64_t& accessed_ns, int64_t& changed_ns,
+                         int64_t& written_ns);
 
 // What made a change, which decides the event a bucket's notification configuration is told of it as.
 enum class change_cause : uint8_t

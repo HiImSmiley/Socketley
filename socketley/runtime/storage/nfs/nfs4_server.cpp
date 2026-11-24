@@ -3129,7 +3129,14 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
                     answer(e2 == fs::fs_err::not_supported ? fs::fs_err::ok : e2);
             });
         };
-        if (mtime && !f.directory)
+        // Both on a file (touch, cp -p, rsync -t): one change of the header.
+        if (mtime && atime && !f.directory)
+            m_store.set_times(who, f.share, f.key, 0, atime * 1000000, 0, mtime, [alive, answer](fs::fs_err e)
+            {
+                if (*alive)
+                    answer(e == fs::fs_err::not_supported ? fs::fs_err::ok : e);
+            });
+        else if (mtime && !f.directory)
             m_store.set_written(who, f.share, f.key, mtime, access);
         else
             access(fs::fs_err::ok);

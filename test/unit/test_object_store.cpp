@@ -781,6 +781,71 @@ TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps i
     CHECK(encode_meta_slot(decode_object_header(written), fat, at).empty());
 }
 
+TEST_CASE("a file's times set together: the fs part and the write time in one slot, the streams kept")
+{
+    int64_t c = 0, a = 0, ch = 0, w = 0;
+    REQUIRE(decode_times_change(times_change_value(1, 2, 3, 4), c, a, ch, w));
+    CHECK((c == 1 && a == 2 && ch == 3 && w == 4));
+    CHECK_FALSE(decode_times_change("short", c, a, ch, w));
+
+    object_meta m;
+    m.size     = 5;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("hello");
+    m.extra.emplace_back("x-amz-meta-owner", "ann");
+    std::string h = encode_object_header("f.txt", m);
+    decoded_header d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    // A stream and a time in the fs part first, as a client left them.
+    decoded_header::fs_fields fs;
+    fs.created_ns = 1500000000000000000;
+    fs.streams.emplace_back("Zone.Identifier", "[ZoneTransfer]");
+    uint64_t at = 0;
+    std::string slot = encode_fs_slot(d, fs, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    REQUIRE(d.slot_kind == 4);
+
+    // The access time into the fs part and the write time as x-amz-meta-mtime, one slot of kind 5.
+    decoded_header::fs_fields now = d.fs;
+    now.accessed_ns = 1800000000000000000;
+    object_meta want = d.meta;
+    want.extra.emplace_back("x-amz-meta-mtime", "1800000000.000000000");
+    slot = encode_fs_meta_slot(d, now, want, true, at);
+    REQUIRE_FALSE(slot.empty());
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x05\x00", 8));
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.fs.accessed_ns == 1800000000000000000);
+    CHECK(d.fs.created_ns == 1500000000000000000);
+    REQUIRE(d.fs.streams.size() == 1);
+    CHECK(d.fs.streams[0].second == "[ZoneTransfer]");
+    const auto meta_of = [](const object_meta& o, std::string_view n) {
+        for (const auto& [k, v] : o.extra)
+            if (k == n)
+                return v;
+        return std::string("(none)");
+    };
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.000000000");
+    CHECK(meta_of(d.meta, "x-amz-meta-owner") == "ann");
+
+    // The access time alone after it: the slot's user metadata stays as it was.
+    now.accessed_ns = 1900000000000000000;
+    slot = encode_fs_meta_slot(d, now, d.meta, false, at);
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.fs.accessed_ns == 1900000000000000000);
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.000000000");
+    CHECK(d.slot_kind == 5);
+
+    // And on a header with no user metadata in its slot, times alone keep the slot of kind 4, its entries its own.
+    decoded_header plain = decode_object_header(encode_object_header("f.txt", m));
+    slot = encode_fs_meta_slot(plain, now, plain.meta, false, at);
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x04\x00", 8));
+}
+
 TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps the other, a rename keeps it")
 {
     object_meta m;

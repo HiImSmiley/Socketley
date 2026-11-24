@@ -1304,6 +1304,21 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
             written();
             return;
         }
+        // Both, as rclone and sftp's put -p set them: one change of the header.
+        if (a.mtime)
+        {
+            m_store.set_times(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0,
+                              static_cast<int64_t>(a.mtime) * 1000000000, [this, alive, q, finish](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
+                    status_of(q, e);
+                else
+                    finish();
+            });
+            return;
+        }
         m_store.set_basics(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0, false, 0,
                            [this, alive, q, written](fs::fs_err e)
         {

@@ -550,6 +550,22 @@ public:
         (void)w, (void)s, (void)key, (void)written_ns;
         cb(fs_err::not_supported);
     }
+    // set_basics' times (no attributes) and set_written's together, as SFTP's and NFS's atime and mtime and SMB's
+    // FileBasicInformation set them, 0 for a time left: a backing that keeps both in one place writes it once.
+    virtual void set_times(const who& w, const share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
+                           int64_t changed_ns, int64_t written_ns, std::function<void(fs_err)> cb)
+    {
+        set_basics(w, s, key, created_ns, accessed_ns, changed_ns, false, 0,
+                   [this, w, s, key, written_ns, cb](fs_err e)
+        {
+            if ((e != fs_err::ok && e != fs_err::not_supported) || !written_ns)
+            {
+                cb(e);
+                return;
+            }
+            set_written(w, s, key, written_ns, cb);
+        });
+    }
     // A file's POSIX mode and owner kept in the header's fs part, `set_mode` and `set_owner` saying which: what
     // `chmod`, `chown`, `cp -a`, `rsync -a` and `tar -p` set over NFS and SFTP, shown back as they set it, while what
     // the file's users may do stays the share's and IAM's.

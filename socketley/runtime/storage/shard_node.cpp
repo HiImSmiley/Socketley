@@ -1294,7 +1294,7 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
             uint8_t what = 0;
             if (!wire::decode_set_tags(payload, bucket, key, version_id, change.value, &what, &change.bypass,
                                        &change.who) ||
-                what > static_cast<uint8_t>(header_change::kind::meta))
+                what > static_cast<uint8_t>(header_change::kind::times))
             {
                 reply(false, {});
                 return;

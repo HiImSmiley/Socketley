@@ -1555,6 +1555,28 @@ std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fie
     return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
 }
 
+namespace
+{
+
+void put_user_meta(std::string& fields, const object_meta& want)
+{
+    std::string user;
+    for (const auto& [n, v] : want.extra)
+        if (n.starts_with("x-amz-meta-"))
+        {
+            put_str(user, n);
+            put_str(user, v);
+        }
+    put_field(fields, static_cast<uint8_t>(slot_field::user_meta), user);
+}
+
+bool is_fs_field(uint8_t t)
+{
+    return t >= static_cast<uint8_t>(slot_field::file_id) && t <= static_cast<uint8_t>(slot_field::written);
+}
+
+}   // namespace
+
 std::string encode_meta_slot(const decoded_header& d, const object_meta& want, uint64_t& at)
 {
     std::string fields;
@@ -1565,15 +1587,31 @@ std::string encode_meta_slot(const decoded_header& d, const object_meta& want, u
         if (tag != static_cast<uint8_t>(slot_field::user_meta))
             put_field(fields, tag, v);
     }
-    std::string user;
-    for (const auto& [n, v] : want.extra)
-        if (n.starts_with("x-amz-meta-"))
-        {
-            put_str(user, n);
-            put_str(user, v);
-        }
-    put_field(fields, static_cast<uint8_t>(slot_field::user_meta), user);
+    put_user_meta(fields, want);
     return slot_with(d, want, std::max(d.slot_kind, meta_slot_kind), fields, at);
+}
+
+std::string encode_fs_meta_slot(const decoded_header& d, const decoded_header::fs_fields& fs, const object_meta& want,
+                                bool with_meta, uint64_t& at)
+{
+    std::string fields;
+    bool had_meta = false;
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (tag == static_cast<uint8_t>(slot_field::user_meta))
+            had_meta = true;
+        else if (!is_fs_field(tag))
+            put_field(fields, tag, v);
+    }
+    fields += encode_fs_part(fs);
+    // The user metadata as `want` has it when it changes or the slot held it already (a header's own entries stay
+    // where no slot named them).
+    const bool meta = with_meta || had_meta;
+    if (meta)
+        put_user_meta(fields, want);
+    return slot_with(d, want, std::max(d.slot_kind, meta ? meta_slot_kind : fields_slot_kind), fields, at);
 }
 
 std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint64_t& at)

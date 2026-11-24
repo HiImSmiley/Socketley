@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../shared/util/byte_codec.h"
 #include "bucket_policy.h"
 #include "disk_chain.h"
 #include "drive_parts.h"
@@ -2553,6 +2554,26 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
 
 // ─── Tags, retention and legal hold ─────────────────────────────────────────
 
+std::string times_change_value(int64_t created_ns, int64_t accessed_ns, int64_t changed_ns, int64_t written_ns)
+{
+    std::string v;
+    for (const int64_t t : {created_ns, accessed_ns, changed_ns, written_ns})
+        bytes::append64(v, static_cast<uint64_t>(t));
+    return v;
+}
+
+bool decode_times_change(std::string_view v, int64_t& created_ns, int64_t& accessed_ns, int64_t& changed_ns,
+                         int64_t& written_ns)
+{
+    if (v.size() != 32)
+        return false;
+    created_ns  = static_cast<int64_t>(bytes::load64(v.data()));
+    accessed_ns = static_cast<int64_t>(bytes::load64(v.data() + 8));
+    changed_ns  = static_cast<int64_t>(bytes::load64(v.data() + 16));
+    written_ns  = static_cast<int64_t>(bytes::load64(v.data() + 24));
+    return true;
+}
+
 struct object_store::tag_change
 {
     std::shared_ptr<bool>    alive;
@@ -2575,12 +2596,40 @@ struct object_store::tag_change
 namespace
 {
 
+// The times of a kind::times change on `fs`, each one given.
+void apply_times(decoded_header::fs_fields& fs, int64_t created, int64_t accessed, int64_t changed)
+{
+    if (created)
+        fs.created_ns = created;
+    if (accessed)
+        fs.accessed_ns = accessed;
+    if (changed)
+        fs.changed_ns = changed;
+}
+
 // Makes `c` of the version `m` is at `now_ms`, or answers why its lock refuses it; the entries a lock slot holds
 // end the metadata in the order the slot gives them, so the index and the file agree.
 st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
 {
     switch (c.what)
     {
+        case header_change::kind::times:
+        {
+            int64_t created = 0, accessed = 0, changed = 0, written = 0;
+            if (!decode_times_change(c.value, created, accessed, changed, written))
+                return st::io_error;
+            // The index keeps the fs part without its streams, which the header's slot keeps whole.
+            decoded_header::fs_fields fs;
+            fs_fields_of(m, fs);
+            apply_times(fs, created, accessed, changed);
+            set_fs_extra(m, fs);
+            if (written)
+            {
+                erase_if(m.extra, [](const auto& e) { return e.first == mtime_extra; });
+                m.extra.emplace_back(std::string(mtime_extra), mtime_meta_value(written));
+            }
+            break;
+        }
         case header_change::kind::tags:
             set_tags_extra(m, c.value);
             break;
@@ -2747,7 +2796,7 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
             return;
         }
         if (tc->change.what != header_change::kind::fs && tc->change.what != header_change::kind::meta &&
-            tags_of(tc->meta) == tags_of(*found) && retention_of(tc->meta) == retention_of(*found) &&
+            tc->change.what != header_change::kind::times && tags_of(tc->meta) == tags_of(*found) && retention_of(tc->meta) == retention_of(*found) &&
             legal_hold_of(tc->meta) == legal_hold_of(*found) &&
             replication_status_of(tc->meta) == replication_status_of(*found) &&
             object_acl_value(tc->meta) == object_acl_value(*found))
@@ -2796,6 +2845,21 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
                         return;
                     }
                     uint64_t at = 0;
+                    // Times: the header's fs part (streams and all) with them, and the write time with the user
+                    // metadata, in one slot; with no room the caller takes the two changes it stands for.
+                    if (tc->change.what == header_change::kind::times)
+                    {
+                        int64_t created = 0, accessed = 0, changed = 0, written = 0;
+                        decode_times_change(tc->change.value, created, accessed, changed, written);
+                        decoded_header::fs_fields fs = d.fs;
+                        apply_times(fs, created, accessed, changed);
+                        std::string slot = encode_fs_meta_slot(d, fs, tc->meta, written != 0, at);
+                        if (slot.empty())
+                            tags_written(tc, st::metadata_too_large, false);
+                        else
+                            tags_in_place(tc, std::move(slot), at);
+                        return;
+                    }
                     // The fs part goes into the slot or nowhere: a header written again has no room for it either,
                     // and its streams go to streams/ instead, which the caller decides on this refusal.
                     if (tc->change.what == header_change::kind::fs)

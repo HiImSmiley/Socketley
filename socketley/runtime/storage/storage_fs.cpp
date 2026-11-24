@@ -405,6 +405,20 @@ public:
         m_client_mtime_ns = ns;
         m_client_mtime_set = true;
     }
+    // Times set on the key while this staging is open, each one given (0 left), into the fs part its commit writes.
+    void take_times(int64_t created_ns, int64_t accessed_ns, int64_t changed_ns)
+    {
+        decoded_header::fs_fields fs;
+        if (!m_under_fs.empty() && !decode_fs_part(m_under_fs, fs))
+            return;
+        if (created_ns)
+            fs.created_ns = created_ns;
+        if (accessed_ns)
+            fs.accessed_ns = accessed_ns;
+        if (changed_ns)
+            fs.changed_ns = changed_ns;
+        take_fs(fs);
+    }
     // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
     // it began with.
     void take_fs(const decoded_header::fs_fields& fs)
@@ -4437,6 +4451,50 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
             cb(fs::fs_err::ok);
         else
             cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+    });
+}
+
+void storage_backing::set_times(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
+                                int64_t accessed_ns, int64_t changed_ns, int64_t written_ns,
+                                std::function<void(fs::fs_err)> cb)
+{
+    // A node of a cluster sends the fs part and the write time on as the two changes every version of it takes.
+    if (m_run.m_store.mirror())
+    {
+        fs::backing::set_times(w, s, std::move(key), created_ns, accessed_ns, changed_ns, written_ns, std::move(cb));
+        return;
+    }
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    // One change of the header's slot for all of them, its fs part as the header has it, where set_basics read the
+    // header first and set_written made a second change (rclone's SETSTAT after every upload: 3 opens, 3 reads and
+    // 2 writes of the header). A file being written takes them into its commit too.
+    const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
+    if (live)
+    {
+        live->take_times(created_ns, accessed_ns, changed_ns);
+        if (written_ns)
+            live->take_mtime(written_ns);
+    }
+    header_change ch;
+    ch.what  = header_change::kind::times;
+    ch.value = times_change_value(created_ns, accessed_ns, changed_ns, written_ns);
+    ch.who   = m_run.origin_of(*c);
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
+        [this, w, s, key, created_ns, accessed_ns, changed_ns, written_ns, live, cb](st r, std::string)
+    {
+        // A file made here and not committed yet has no object for the header: its staging holds the times.
+        if (live && r == st::no_such_key)
+            cb(fs::fs_err::ok);
+        // No room in the slot for them together: the two changes they stand for, each with its own way.
+        else if (r == st::metadata_too_large)
+            fs::backing::set_times(w, s, key, created_ns, accessed_ns, changed_ns, written_ns, cb);
+        else
+            cb(err_of(r));
     });
 }
 

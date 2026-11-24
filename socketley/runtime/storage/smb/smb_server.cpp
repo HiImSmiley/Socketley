@@ -6540,6 +6540,17 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             const fs::share share = *sh;
             const std::string key = o->key;
             const fs::who who = who_of(*o);
+            // Times and the write time with no attributes: one change of the header. Attributes keep their own,
+            // which the audit tells of.
+            if (written && !attrs)
+            {
+                m_store.set_times(who, share, key, created, accessed, changed, written, [alive, basics](fs::fs_err e)
+                {
+                    if (*alive)
+                        basics(e);
+                });
+                return;
+            }
             m_store.set_basics(who, share, key, created, accessed, changed, attrs != 0, attrs,
                                [this, alive, share, key, who, written, basics](fs::fs_err e)
             {
