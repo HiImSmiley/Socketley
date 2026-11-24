@@ -1549,6 +1549,18 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
             const auto a = ids(*ix->current(), fast);
             CHECK(!a.empty());
             CHECK(a == ids(*ix->current(), each));
+            // And each hit's ranking score: the ranks and maxima the quick paths give each group are rank_of()'s.
+            const auto scored = [&](search_request r) {
+                r.show_score = true;
+                search_result res;
+                search_error err;
+                REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+                std::vector<std::pair<std::string, double>> out;
+                for (const auto& h : res.hits)
+                    out.emplace_back(value_at(parse(h.json), "id")->s, h.score);
+                return out;
+            };
+            CHECK(scored(fast) == scored(each));
         }
 }
 
