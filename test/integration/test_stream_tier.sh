@@ -11,6 +11,10 @@
 #   * a read below the local start answered OFFSET_OUT_OF_RANGE instead of from the bucket, or with other bytes
 #   * a manifest that does not name every uploaded segment, so a restore loses records
 #   * ListOffsets earliest giving the local start for a tiered topic
+#   * a topic written faster than the tier first looks at it losing its first segments to local retention, never
+#     uploaded (seen in W17: earliest 64-129k of retention -1)
+#   * an answer from the bucket that begins at the index's entry before the offset and is cut at the partition's
+#     limit, so it holds no whole batch at the offset: librdkafka's MESSAGE_TOO_LARGE, asked again without end (W17)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -111,6 +115,59 @@ out=$("$BIN" fresh tier restore 2>&1)
 grep -q '^1 topics restored from the bucket' <<<"$out" && ok || bad "tier restore makes the topic from its manifest" "$out"
 sleep 2
 tally < <(check_all "$P2" "a fresh stream restored from the bucket")
+
+# A tiered topic filled at once, faster than the tier's look (every five seconds): local retention lets go of nothing
+# the bucket does not hold, from the first segment on, so the earliest stays 0. A second, filled once the tier has
+# looked, is read back through the bucket with a partition limit of 64 KiB, a quarter of a batch: each answer begins
+# with the whole batch that holds the offset.
+for tp in fast big; do
+    "$BIN" fresh topic create "$tp" --config remote.storage.enable=true --config segment.bytes=1048576 \
+        --config local.retention.bytes=1048576 --config retention.ms=-1 >/dev/null 2>&1 && ok || bad "the tiered topic $tp is made" ""
+done
+fill() {   # <topic>: 64 batches of 16 records of 16 KiB, 16 MiB, a 1 MiB segment every four batches, in well under a second
+    python3 - "$P2" "$HERE" "$1" <<'PY' >/dev/null 2>&1
+import sys
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(port)
+for i in range(64):
+    k.produce(c, sys.argv[3], 0, k.batch([(None, (b"%06d" % (i * 16 + j)) * 2730, []) for j in range(16)]))
+PY
+}
+fill fast
+sleep 6
+fill big
+for _ in $(seq 1 300); do
+    n=$(S "http://127.0.0.1:$PB/tier?list-type=2" | grep -o '<Key>[^<]*/big-[^<]*\.log</Key>' | wc -l)
+    [ "$n" -ge 12 ] && [ "$(ls "$T"/f/big-0/*.log 2>/dev/null | wc -l)" -le 3 ] && break
+    sleep 0.2
+done
+[ "$n" -ge 12 ] && ok || bad "the second topic's segments go up and leave the disk" "$n .log objects"
+tally < <(timeout 180 python3 - "$P2" "$HERE" 2>&1 <<'PY'
+import sys
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:300]))
+c = k.Conn(port)
+e, earliest, _ = k.list_offsets(c, "fast", 0, -2)
+check("a topic filled faster than the tier looks keeps its first segments: earliest 0", e == 0 and earliest == 0, (e, earliest))
+got, at, stuck = [], 0, 0
+while at < 1024 and stuck < 20:
+    e, part = k.fetch(c, "big", 0, at, max_wait=2000, max_bytes=64 << 10)
+    if e or part[1]:
+        break
+    recs = [r for b in k.read_batches(part[4]) for r in b[2] if r[0] >= at]
+    if not recs:
+        stuck += 1
+        continue
+    got += [(r[0], r[2]) for r in recs]
+    at = recs[-1][0] + 1
+check("read through the bucket at 64 KiB a partition, each answer begins with the whole batch: every record in order",
+      [g[0] for g in got] == list(range(1024)) and all(v == (b"%06d" % o) * 2730 for o, v in got),
+      (len(got), got[-1][0] if got else None, at, stuck))
+PY
+)
 
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="

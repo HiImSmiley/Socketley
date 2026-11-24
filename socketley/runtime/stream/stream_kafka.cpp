@@ -4295,7 +4295,12 @@ void stream_run::topics_saved()
         if (const topic_meta* t = m_topics.find(name))
             for (const auto& p : parts)
                 if (p && p->log)
+                {
                     p->log->set_options(log_options(*t, m_defaults));
+                    // A topic made tiered: its log guarded at once, not at the tier's next look.
+                    if (m_tier && tiered(*t))
+                        m_tier->watch(*t, *p, p->leader);
+                }
     tell_siblings();
 }
 

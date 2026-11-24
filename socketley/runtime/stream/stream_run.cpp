@@ -1724,6 +1724,10 @@ bool stream_run::open_partitions(std::string& why)
             // the newest one at or below it and the batches after it (from the log's start when there is none).
             if (snapped && snap_at > p->log->end())
                 rebuild_producers(*raw, dir);
+            // A tiered topic's log lets go of nothing the bucket does not hold from its first byte, not from the
+            // tier's next look (5 s): its local retention would drop sealed segments never uploaded.
+            if (m_tier && tiered(t))
+                m_tier->watch(t, *p, p->leader);
             // At each roll the producers as of the log's end (Kafka's <offset>.snapshot), the newest two kept.
             p->log->on_sealed([this, raw, dir](int64_t base, int64_t end, const std::string& path) {
                 if (!raw->producers.empty())
@@ -1946,7 +1950,12 @@ void stream_run::topics_changed()
         if (const topic_meta* t = m_topics.find(name))
             for (const auto& p : parts)
                 if (p && p->log)
+                {
                     p->log->set_options(log_options(*t, m_defaults));
+                    // A topic made tiered: guarded at once, as one opened tiered is.
+                    if (m_tier && tiered(*t))
+                        m_tier->watch(*t, *p, p->leader);
+                }
 }
 
 void stream_run::write_partition_map()
