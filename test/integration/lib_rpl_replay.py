@@ -287,8 +287,11 @@ def build(e, q):
     r.flags = e.flags()
     r.set_opcode(e.opcode())
     r.set_rcode(e.rcode())
-    if "copy_query" in e.adjust or not e.question():
+    if "copy_query" in e.adjust:
         r.question = list(q.question)
+    elif not e.question():
+        # An entry with no question replies with none, which a resolver must not take (iter_req_qname).
+        r.question = []
     else:
         for name, cls, typ in rrs(e.question(), "QUESTION"):
             # A server's reply repeats the question as it was asked, letters' case and all.

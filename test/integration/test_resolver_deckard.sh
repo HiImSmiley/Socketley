@@ -51,13 +51,13 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 echo "=== Integration: Deckard's scenarios ==="
 python3 -c 'import dns.message' 2>/dev/null || { echo "  SKIP: dnspython is required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 
-# The scenarios the resolver plays whole (106 of the 149 this replayer plays, x86, 2026-11-24); a change that breaks
+# The scenarios the resolver plays whole (107 of the 149 this replayer plays, x86, 2026-11-24); a change that breaks
 # one of them is a FAIL. The rest are printed: a line each, with the answer that did not hold.
 PASSING="
 iter_cname_double iter_cname_nx iter_cname_qnamecopy iter_cycle iter_dnsseclame_ta_ok iter_donotq127
 iter_ds_locate_ns iter_ds_locate_ns_nosoa iter_escape_bailiwick iter_hint_lame iter_lame_root iter_lamescrub
 iter_mod iter_multiple_A iter_ns_badaa iter_ns_badglue iter_ns_noglue iter_ns_spoof iter_pc_a iter_pc_aaaa
-iter_pcname iter_pcnamech iter_pcnamechrec iter_reclame_one iter_reclame_two iter_resolve
+iter_pcname iter_pcnamech iter_pcnamechrec iter_reclame_one iter_reclame_two iter_req_qname iter_resolve
 nsec3_wildcard_no_data_response nsec_name_error_response-part2 nsec_ref_to_unsigned1 nsec_ref_to_unsigned2
 nsec_ref_to_unsigned3 nsec_wildcard_no_data_response nsec_wildcard_no_data_response-part2 val_adbit val_adcopy
 val_cname_loop1 val_cname_loop1_3 val_cname_loop3 val_cname_new_signer val_cname_to_unsigned
