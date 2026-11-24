@@ -61,8 +61,10 @@ layout layout_for(uint64_t size)
     uint64_t bl = 700;
     if (size > 700ull * 700ull)
     {
+        // Past 2^32 r * r would wrap and the loop never end, on a size a client's signature names (the block is at
+        // most 128 KiB well before).
         uint64_t r = 1;
-        while (r * r < size)
+        while (r < (uint64_t{1} << 32) && r * r < size)
             r <<= 1;
         while ((r >> 1) * (r >> 1) >= size)
             r >>= 1;

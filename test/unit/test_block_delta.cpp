@@ -67,6 +67,9 @@ TEST_CASE("rsync's block layout: 700 bytes up to 490,000, then about the square 
     CHECK(mid.block == 4096);
     CHECK(mid.block % 8 == 0);
     CHECK(layout_for(1ull << 40).block == 128u << 10);
+    // Sizes past 2^64 / 4 as a signature may name them: a layout, not a loop without end.
+    CHECK(layout_for(1ull << 63).block == 128u << 10);
+    CHECK(layout_for(~0ull).block == 128u << 10);
     const layout l = layout_for(1000);
     CHECK(l.offset(1) == 700);
     CHECK(l.length(0) == 700);

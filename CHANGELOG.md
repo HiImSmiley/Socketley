@@ -757,6 +757,9 @@ Three more come with the fleet:
 - **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
   DoT connection is: a connection to the resolver's DoH port that asked nothing,
   or never finished its TLS handshake, was held for ever.
+- sync: a target whose delta signature (`?x-socketley-delta`) names a size of
+  2^64 / 4 bytes or more no longer hangs the sync for ever. The block layout of
+  such a size never finished being worked out. Found by fuzz_storage_parsers.
 - SMB: a handle can no longer read or write bytes it was not opened for. READ
   needs FILE_READ_DATA or FILE_EXECUTE, and WRITE FILE_WRITE_DATA or
   FILE_APPEND_DATA (MS-SMB2 3.3.5.12 and 3.3.5.13). Before, any open could
