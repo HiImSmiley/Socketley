@@ -1881,117 +1881,148 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
         return;
     }
     c->rel = object_rel_path(rq.key);
-    ensure_dirs(rq.bucket, c->rel, [this, c](int leaf, st why)
+    // The object's directory is opened for the sync of its entry after the rename; with no sync to make (a relaxed
+    // commit, --fsync interval or never) nor a pooled body's link, the rename goes in without it (10,000 small files
+    // through SFTP opened it twice each), and a directory found missing then is made as before.
+    if (!c->req.pooled && (c->req.relaxed || m_io->relaxed()))
     {
-        if (!*c->alive)
-            return;
-        bucket* bq = find_bucket(c->req.bucket);
-        if (!bq || why != st::ok)
+        commit_into(c, -1, st::ok);
+        return;
+    }
+    ensure_dirs(rq.bucket, c->rel, [this, c](int leaf, st why) { commit_into(c, leaf, why); });
+}
+
+void object_store::commit_into(const commit_ptr& c, int leaf, st why)
+{
+    if (!*c->alive)
+        return;
+    bucket* bq = find_bucket(c->req.bucket);
+    if (!bq || why != st::ok)
+    {
+        commit_refuse(c, why == st::ok ? st::no_such_bucket : why);
+        return;
+    }
+    const auto let_leaf_go = [this](int fd)
+    {
+        if (fd >= 0)
+            m_loop->close_fd(fd);
+    };
+    // Over an object that is there, a body that is not pooled is swapped in (RENAME_EXCHANGE) and the old file,
+    // in tmp/ now, unlinked after: ext4 writes out a file renamed over another (auto_da_alloc) before the rename
+    // returns, which held a 1 GiB drive commit over the empty object its CREATE made for seconds, the ring's
+    // other file work behind it. A crash between the two leaves the old file in tmp/, which recovery removes. A
+    // swap refused (no object there after all, a file system without it) is the rename as before. Pooled bodies
+    // keep the rename: their names in pool/ are what a restart rolls forward. A small body keeps it too: its
+    // flush is next to nothing, and the swap's second name and the unlink after cost more (10,000 x 16 KiB
+    // through SFTP: 0.1 ms more CPU a file, 20-30 % fewer files a second).
+    const bool swap = !c->req.pooled && c->req.meta.size >= swap_from_bytes && bq->objects.contains(c->req.key);
+    auto renamed = std::make_shared<std::function<void(int64_t, bool)>>(
+        [this, c, leaf, let_leaf_go](int64_t r, bool swapped)
         {
-            commit_refuse(c, why == st::ok ? st::no_such_bucket : why);
-            return;
-        }
-        // Over an object that is there, a body that is not pooled is swapped in (RENAME_EXCHANGE) and the old file,
-        // in tmp/ now, unlinked after: ext4 writes out a file renamed over another (auto_da_alloc) before the rename
-        // returns, which held a 1 GiB drive commit over the empty object its CREATE made for seconds, the ring's
-        // other file work behind it. A crash between the two leaves the old file in tmp/, which recovery removes. A
-        // swap refused (no object there after all, a file system without it) is the rename as before. Pooled bodies
-        // keep the rename: their names in pool/ are what a restart rolls forward. A small body keeps it too: its
-        // flush is next to nothing, and the swap's second name and the unlink after cost more (10,000 x 16 KiB
-        // through SFTP: 0.1 ms more CPU a file, 20-30 % fewer files a second).
-        const bool swap = !c->req.pooled && c->req.meta.size >= swap_from_bytes && bq->objects.contains(c->req.key);
-        auto renamed = std::make_shared<std::function<void(int64_t, bool)>>([this, c, leaf](int64_t r, bool swapped)
+            if (!*c->alive)
+                return;
+            bucket* br = find_bucket(c->req.bucket);
+            if (!br)
+            {
+                let_leaf_go(leaf);
+                commit_done(c, st::no_such_bucket);
+                return;
+            }
+            // Gone without its directory opened: the directory is made (or found) as ensure_dirs does, and the rename
+            // tried again with it.
+            if (leaf < 0 && r == -ENOENT)
+            {
+                ensure_dirs(c->req.bucket, c->rel, [this, c](int l, st w)
+                {
+                    if (l < 0 && w == st::ok)
+                        w = st::io_error;
+                    commit_into(c, l, w);
+                });
+                return;
+            }
+            if (r < 0)
+            {
+                let_leaf_go(leaf);
+                commit_refuse(c, errno_status(r));
+                return;
+            }
+            if (swapped)
+                if (!m_io->unlinkat(br->tmp_fd, c->req.tmp_name, 0, [](int64_t) {})) {}
+            if (!m_kill_after_rename.empty() && c->req.key.starts_with(m_kill_after_rename))
+                ::raise(SIGKILL);
+            if (c->req.pooled)
+            {
+                commit_pooled(*br, c, leaf);
+                return;
+            }
+            // The rename is in the directory now and durable once the
+            // directory is synced; only then may the journal say so. A relaxed commit leaves that sync to the
+            // commit after it, whose rename is in the same directory.
+            const auto synced_leaf = [this, c, leaf, let_leaf_go](int64_t r2)
             {
                 if (!*c->alive)
                     return;
-                bucket* br = find_bucket(c->req.bucket);
-                if (!br)
+                ++m_totals.fsyncs;
+                let_leaf_go(leaf);
+                bucket* bs = find_bucket(c->req.bucket);
+                if (!bs)
                 {
                     commit_done(c, st::no_such_bucket);
                     return;
                 }
-                if (r < 0)
+                if (r2 < 0)
                 {
-                    m_loop->close_fd(leaf);
-                    commit_refuse(c, errno_status(r));
-                    return;
-                }
-                if (swapped)
-                    if (!m_io->unlinkat(br->tmp_fd, c->req.tmp_name, 0, [](int64_t) {})) {}
-                if (!m_kill_after_rename.empty() && c->req.key.starts_with(m_kill_after_rename))
-                    ::raise(SIGKILL);
-                if (c->req.pooled)
-                {
-                    commit_pooled(*br, c, leaf);
-                    return;
-                }
-                // The rename is in the directory now and durable once the
-                // directory is synced; only then may the journal say so. A relaxed commit leaves that sync to the
-                // commit after it, whose rename is in the same directory.
-                const auto synced_leaf = [this, c, leaf](int64_t r2)
-                {
-                    if (!*c->alive)
-                        return;
-                    ++m_totals.fsyncs;
-                    m_loop->close_fd(leaf);
-                    bucket* bs = find_bucket(c->req.bucket);
-                    if (!bs)
-                    {
-                        commit_done(c, st::no_such_bucket);
-                        return;
-                    }
-                    if (r2 < 0)
-                    {
-                        commit_done(c, st::io_error);
-                        return;
-                    }
-                    // The object is durable: its file is synced, renamed and its
-                    // directory synced.  The journal record is only the index
-                    // of it, written behind the answer and synced in a group.
-                    std::string rec;
-                    encode_put_record(rec, c->req.key, c->req.meta);
-                    journal_append(*bs, rec, nullptr);
-                    apply_put(*bs, c->req.key, c->req.meta);
-                    invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
-                };
-                if (c->req.relaxed)
-                {
-                    synced_leaf(0);
-                    return;
-                }
-                const bool q2 = m_io->sync(leaf, false, synced_leaf);
-                if (!q2)
-                {
-                    m_loop->close_fd(leaf);
                     commit_done(c, st::io_error);
+                    return;
                 }
-            });
-        const bool q = swap
-            ? m_io->renameat(bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel, [this, c, leaf, renamed](int64_t r)
+                // The object is durable: its file is synced, renamed and its
+                // directory synced.  The journal record is only the index
+                // of it, written behind the answer and synced in a group.
+                std::string rec;
+                encode_put_record(rec, c->req.key, c->req.meta);
+                journal_append(*bs, rec, nullptr);
+                apply_put(*bs, c->req.key, c->req.meta);
+                invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
+            };
+            // No directory opened: there was no sync to make (commit_staged).
+            if (c->req.relaxed || leaf < 0)
+            {
+                synced_leaf(0);
+                return;
+            }
+            const bool q2 = m_io->sync(leaf, false, synced_leaf);
+            if (!q2)
+            {
+                let_leaf_go(leaf);
+                commit_done(c, st::io_error);
+            }
+        });
+    const bool q = swap
+        ? m_io->renameat(bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel,
+              [this, c, leaf, renamed, let_leaf_go](int64_t r)
+              {
+                  if (!*c->alive)
+                      return;
+                  bucket* br = find_bucket(c->req.bucket);
+                  if (!br || (r != -ENOENT && r != -EINVAL && r != -EOPNOTSUPP))
                   {
-                      if (!*c->alive)
-                          return;
-                      bucket* br = find_bucket(c->req.bucket);
-                      if (!br || (r != -ENOENT && r != -EINVAL && r != -EOPNOTSUPP))
-                      {
-                          (*renamed)(r, r == 0);
-                          return;
-                      }
-                      if (!m_io->renameat(br->tmp_fd, c->req.tmp_name, br->data_fd, c->rel,
-                                          [renamed](int64_t r2) { (*renamed)(r2, false); }))
-                      {
-                          m_loop->close_fd(leaf);
-                          commit_refuse(c, st::io_error);
-                      }
-                  }, RENAME_EXCHANGE)
-            : m_io->renameat(c->req.pooled ? bq->pool_fd : bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel,
-                             [renamed](int64_t r) { (*renamed)(r, false); });
-        if (!q)
-        {
-            m_loop->close_fd(leaf);
-            commit_refuse(c, st::io_error);
-        }
-    });
+                      (*renamed)(r, r == 0);
+                      return;
+                  }
+                  if (!m_io->renameat(br->tmp_fd, c->req.tmp_name, br->data_fd, c->rel,
+                                      [renamed](int64_t r2) { (*renamed)(r2, false); }))
+                  {
+                      let_leaf_go(leaf);
+                      commit_refuse(c, st::io_error);
+                  }
+              }, RENAME_EXCHANGE)
+        : m_io->renameat(c->req.pooled ? bq->pool_fd : bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel,
+                         [renamed](int64_t r) { (*renamed)(r, false); });
+    if (!q)
+    {
+        let_leaf_go(leaf);
+        commit_refuse(c, st::io_error);
+    }
 }
 
 // ─── Commits in place ───────────────────────────────────────────────────────

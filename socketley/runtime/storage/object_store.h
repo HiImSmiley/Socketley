@@ -1386,6 +1386,8 @@ private:
     void commit_release(const commit_state& c, bool made);
     // The commit's own steps once its events are staged and its body is synced.
     void commit_staged(const commit_ptr& c, bool restamp);
+    // commit_staged's rename into the object's directory, `leaf` the directory opened for its sync (-1: none to make).
+    void commit_into(const commit_ptr& c, int leaf, st why);
     // Gives a versioned commit the version it writes, true when that is not the one its header was written with.
     bool decide_version(const bucket& b, commit_request& rq) const;
     // The change a commit makes, as its events describe it.
