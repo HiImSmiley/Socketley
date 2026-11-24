@@ -233,6 +233,19 @@ struct term_place_sets
     std::vector<std::pair<uint32_t, bitmap>> at;
 };
 
+// A word's documents by where it stands near a field's start: per field and place (fid << 8 | place, place below
+// 16), the documents with the word there.  What the exactness rule asks of a query's words, the k-th at place k.
+struct start_sets
+{
+    std::vector<std::pair<uint32_t, bitmap>> at;
+    const bitmap* of(uint16_t fid, uint32_t place) const
+    {
+        const uint32_t key = uint32_t{fid} << 8 | place;
+        const auto it = std::lower_bound(at.begin(), at.end(), key, [](const auto& x, uint32_t k) { return x.first < k; });
+        return it != at.end() && it->first == key ? &it->second : nullptr;
+    }
+};
+
 // The documents holding a word and, after it, a word (or a start and the words under it), by the least proximity cost
 // of the two (0, 1, 2; a document of cost 3 is in none).
 struct pair_sets
@@ -592,6 +605,52 @@ public:
         auto out = std::make_unique<term_place_sets>();
         for (auto& [b, docs] : at)
             out->at.emplace_back(b, std::move(docs));
+        it->second = std::move(out);
+        return *it->second;
+    }
+    // A word's start sets over every segment, this view's deletions out.
+    const start_sets& word_starts(const std::string& w)
+    {
+        auto [it, made] = m_starts.try_emplace(w);
+        if (!made)
+            return *it->second;
+        std::map<uint32_t, bitmap> at;
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const std::string key = "starts:" + w + '\0' + fields_key();
+            auto one = kept_derived<start_sets>(s, key);
+            if (!one)
+            {
+                std::map<uint32_t, std::vector<ordinal>> by;
+                if (const size_t at0 = s.first_word_at_or_after(w); at0 < s.words.size() && s.words[at0] == w)
+                {
+                    const segment::posting pv = s.posting_of(at0);
+                    for (size_t e = 0; e < pv.docs.size(); ++e)
+                        for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                            if (pos_at(*p) < 16 && searchable(*p))
+                            {
+                                auto& v = by[uint32_t{pos_fid(*p)} << 8 | pos_at(*p)];
+                                if (v.empty() || v.back() != pv.docs[e])
+                                    v.push_back(pv.docs[e]);
+                            }
+                }
+                auto made_one = std::make_shared<start_sets>();
+                size_t bytes = key.size() + 64;
+                for (auto& [k, docs] : by)
+                {
+                    made_one->at.emplace_back(k, bitmap::from_sorted(docs));
+                    bytes += made_one->at.back().second.memory();
+                }
+                one = keep_derived(s, key, std::move(made_one), bytes);
+            }
+            const bitmap& gone = *m_v.deleted[i];
+            for (const auto& [k, docs] : one->at)
+                at[k] |= gone.empty() ? docs : docs - gone;
+        }
+        auto out = std::make_unique<start_sets>();
+        for (auto& [k, docs] : at)
+            out->at.emplace_back(k, std::move(docs));
         it->second = std::move(out);
         return *it->second;
     }
@@ -1094,6 +1153,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<term_place_sets>> m_term_places;
     std::unordered_map<std::string, std::unique_ptr<pair_sets>> m_pairs_kept;
     std::unordered_map<std::string, std::unique_ptr<bitmap>> m_alone;
+    std::unordered_map<std::string, std::unique_ptr<start_sets>> m_starts;
     std::string m_fields_key;   // the searchable fields and their weights, a segment's kept ranks are for
 };
 
@@ -3470,6 +3530,92 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
             if (kind == rule_kind::proximity)
             {
                 descend(here, rank_of(r, kind, here.min(), true), rule, stack);
+                return true;
+            }
+        }
+    // The exactness rule over a bucket of the first k words alone, each typed as one word: a field holding the k-th at
+    // place k for every k (exactly them where the field is that long, a few documents, looked at one by one), and the
+    // rest by how many of the words they hold as typed -- the groups as rank_of() scores them, from sets.
+    if (kind == rule_kind::exactness && !legacy)
+        if (const run_terms* run = run_of(bucket_now()); run && all_level0(here, run->nodes))
+        {
+            const size_t k = run->t.size();
+            bool one_word = k <= 16;
+            for (size_t t = 0; t < k && one_word; ++t)
+                one_word = m_q.terms[t].words.size() == 1 && !m_q.terms[t].words[0].empty() && m_nodes[t].words == 1 &&
+                           !m_nodes[t].derivs.empty() && m_nodes[t].derivs.front().words.size() == 1;
+            if (one_word)
+            {
+                std::vector<const start_sets*> starts;
+                std::vector<const bitmap*> typed;
+                for (size_t t = 0; t < k; ++t)
+                {
+                    starts.push_back(&m_words.word_starts(m_q.terms[t].words[0]));
+                    typed.push_back(&m_words.docs(m_q.terms[t].words[0], false));
+                }
+                // Per field the documents with every word at its place; exact where that field is k words long.
+                bitmap start, exact;
+                for (const auto& [key0, first] : starts[0]->at)
+                {
+                    if ((key0 & 0xff) != 0)
+                        continue;
+                    const uint16_t fid = static_cast<uint16_t>(key0 >> 8);
+                    bitmap in = first & here;
+                    for (size_t t = 0; t < k && !in.empty(); ++t)
+                    {
+                        const bitmap* at = starts[t]->of(fid, static_cast<uint32_t>(t));
+                        in = at ? (t ? in & *at : in) & *typed[t] : bitmap();
+                    }
+                    if (in.empty())
+                        continue;
+                    start |= in;
+                    in.each([&](uint32_t o) {
+                        if (exact.contains(o))
+                            return true;
+                        size_t seg = 0, local = 0;
+                        if (m_v.locate(o, seg, local))
+                            for (const uint32_t x : m_v.segs[seg]->fields_of(local))
+                                if ((x >> 16) == fid && (x & 0xffff) == k)
+                                    exact.add(o);
+                        return true;
+                    });
+                }
+                start -= exact;
+                const auto take = [&](const bitmap& g, uint64_t rank, uint64_t max_rank) {
+                    if (g.empty() || m_stop || m_out.size() >= m_need)
+                        return;
+                    score_part part;
+                    part.key = r;
+                    part.rank = rank;
+                    part.max_rank = max_rank;
+                    descend(g, std::move(part), rule, stack);
+                };
+                take(exact, 3, 3);
+                take(start, 2, 3);
+                // The rest by how many words they hold as typed (the first derivation of each term's node).
+                bitmap rest = here - exact - start;
+                std::vector<bitmap> by_got(k + 1);
+                std::vector<std::pair<bitmap, size_t>> parts{{rest, 0}};
+                for (size_t t = 0; t < k; ++t)
+                {
+                    const deriv& d = m_nodes[t].derivs.front();
+                    const bitmap& holds = m_words.docs(d.words[0], false);
+                    std::vector<std::pair<bitmap, size_t>> next;
+                    for (auto& [b, got] : parts)
+                    {
+                        bitmap yes = b & holds;
+                        bitmap no = b - yes;
+                        if (!yes.empty())
+                            next.emplace_back(std::move(yes), got + 1);
+                        if (!no.empty())
+                            next.emplace_back(std::move(no), got);
+                    }
+                    parts = std::move(next);
+                }
+                for (auto& [b, got] : parts)
+                    by_got[got] |= b;
+                for (size_t got = k + 1; got-- > 0;)
+                    take(by_got[got], got + 1, 3 * (k + 1));
                 return true;
             }
         }
