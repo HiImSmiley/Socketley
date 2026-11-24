@@ -572,7 +572,8 @@ void resolver::lookup_ns(job& j, size_t s, int64_t now_ms)
     }
 }
 
-void resolver::ns_found(uint64_t parent_id, const std::string& ns_name, const resolution& r, int64_t now_ms)
+void resolver::ns_found(uint64_t parent_id, const std::string& ns_name, const resolution& r, int64_t now_ms,
+                        const server* reached)
 {
     job* j = find(parent_id);
     if (!j)
@@ -598,6 +599,23 @@ void resolver::ns_found(uint64_t parent_id, const std::string& ns_name, const re
                 if (server s = from_rdata(v.type, data, m_o.port); s.len)
                     addrs.push_back(s);
     }
+    // The parent-side address, as this lookup reached it or as an earlier one did (kept an hour: the name's own
+    // answer comes from the cache after, without it).
+    const auto add = [&](const server& g) {
+        if (std::none_of(addrs.begin(), addrs.end(), [&](const server& a) {
+                return a.len == g.len && std::memcmp(&a.addr, &g.addr, a.len) == 0;
+            }))
+            addrs.push_back(g);
+    };
+    if (reached)
+    {
+        if (m_parent_side.size() >= 4096)
+            m_parent_side.clear();
+        m_parent_side[ns_name] = parent_side{*reached, now_ms + 3600000};
+        add(*reached);
+    }
+    else if (const auto it = m_parent_side.find(ns_name); it != m_parent_side.end() && now_ms < it->second.until)
+        add(it->second.addr);
     for (auto& n : j->servers)
         if (n.name == ns_name)
         {
@@ -922,6 +940,10 @@ void resolver::attempt_failed(job& j, int64_t now_ms)
 void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
 {
     const server& from = j.servers[j.srv].addrs[j.addr];
+    // A server name's question answered by that server itself, at the address its zone's parent gave: kept for the
+    // job that looked it up, whatever the answer says of the name.
+    if (!j.reached && j.servers[j.srv].name == j.qname)
+        j.reached = from;
     // The answer to this question: its ID, QR, the question as it went out, letter for letter (RFC 5452, 0x20).
     if (len < header_len || rd16(msg) != j.qid || !(msg[2] & 0x80) || ((msg[2] >> 3) & 0x0F) != 0 ||
         rd16(msg + 4) != 1 || len < header_len + j.sent_name.size() + 4 ||
@@ -1240,9 +1262,19 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         follow_referral();
         return;
     }
-    // No answer and no referral: NODATA from a server that says so with its SOA, or from a forwarder.
+    // No answer and no referral: NODATA from a server that says so with its SOA, or from a forwarder; or from one that
+    // answered the name with records of another type only (an A for an AAAA question), which are not taken and are
+    // the name's NODATA, not a lame server's silence.
     const std::vector<rr> soa = soa_of(au);
-    if (!soa.empty() || j.recursive || (msg[2] & 0x04))
+    const bool other_type = std::any_of(an.begin(), an.end(), [&](const rr& r) {
+        return r.owner == cur && in_zone(r) && r.type != j.qtype && r.type != type::CNAME && r.type != type::RRSIG;
+    });
+    // An AA answer with nothing in it but NS records above the zone, no SOA, is an upward referral -- a lame server
+    // (one that no longer serves the zone, or an AAAA-lame one), not the name's NODATA.
+    const bool upward = std::any_of(au.begin(), au.end(), [&](const rr& r) {
+        return r.type == type::NS && !is_subdomain(r.owner, bailiwick);
+    });
+    if (!soa.empty() || j.recursive || ((msg[2] & 0x04) && !upward) || other_type)
     {
         settle(j, rcode::NOERROR, j.chain, proof_of(au), now_ms);
         return;
@@ -1396,6 +1428,10 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
         case security::bogus: ++m_c.bogus; break;
         default: break;
     }
+    // A server name looked up for a parent's zone and answered by that very server, reached by the glue its own
+    // zone's parent gave: that address is the name's too, beside what the child says (a parent and a child that
+    // differ -- the child's own address may be the one that no longer answers).
+    const std::optional<server> reached = j.reached;
     std::vector<waiter> ws = std::move(j.waiters);
     // What a step of finding trust is handed outlives the job.
     std::vector<rr> kept_answer, kept_auth;
@@ -1415,7 +1451,7 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
         if (x.trust_stage)
             trust_step(x.trust_zone, x.trust_stage, rc, kept_answer, kept_auth, sec, code, now_ms);
         else if (x.parent)
-            ns_found(x.parent, x.ns_name, r, now_ms);
+            ns_found(x.parent, x.ns_name, r, now_ms, reached ? &*reached : nullptr);
         else if (x.done)
             x.done(r);
 }

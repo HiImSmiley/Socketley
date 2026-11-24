@@ -292,7 +292,9 @@ private:
     void remember_delegation(std::string_view zone, const std::vector<rr>& ns, const std::vector<rr>& glue,
                              uint32_t now_s);
     void lookup_ns(job& j, size_t server_index, int64_t now_ms);
-    void ns_found(uint64_t parent, const std::string& ns_name, const resolution& r, int64_t now_ms);
+    // `reached`: the address that answered the lookup when it was the name's own server (its parent's glue).
+    void ns_found(uint64_t parent, const std::string& ns_name, const resolution& r, int64_t now_ms,
+                  const server* reached = nullptr);
     uint64_t spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms,
                    const server* via = nullptr, std::string_view ecs = {});
     // A denial cache's records as the records an answer is written from.
@@ -320,6 +322,14 @@ private:
         int64_t until{0};
     };
     std::unordered_map<std::string, referral_ds, string_hash, string_equal> m_referral_ds;
+    // A server name's parent-side address (the glue its zone's parent gave, which answered for it), kept beside the
+    // child's own answer for the name, which may name an address that does not answer.
+    struct parent_side
+    {
+        server addr;
+        int64_t until{0};
+    };
+    std::unordered_map<std::string, parent_side, string_hash, string_equal> m_parent_side;
     std::vector<uint64_t> m_woken;
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;

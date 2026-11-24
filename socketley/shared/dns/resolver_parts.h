@@ -78,6 +78,8 @@ struct resolver::job
     // Answers that did not validate and were asked again of another of the zone's servers (RFC 4035 4.3: a bogus
     // answer may be one server's, the zone's others may hold the good data).
     int bogus_retries{0};
+    // For a server name's lookup: the address of that server that answered it (its parent-side glue).
+    std::optional<server> reached;
 
     uint64_t ticket{0};
     int64_t ticket_deadline{0};

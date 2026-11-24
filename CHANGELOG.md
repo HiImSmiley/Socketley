@@ -25,6 +25,11 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
+  own answer for the name, which may name an address that no longer answers; takes an answer that
+  carries the name in another type only as the name's NODATA; and counts an AA answer that is an
+  upward referral as a lame server, not as NODATA.
+
 - A validating resolver asks a bogus answer again of another of the zone's servers, at most twice
   (`validated_bogus_retried`), takes a child's DS from the referral that carries it instead of asking for
   it again (`referral_ds`), and treats the root as insecure from any depth when no anchor of it can be
