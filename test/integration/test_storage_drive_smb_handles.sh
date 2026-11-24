@@ -16,6 +16,7 @@
 #   * a WebDAV PUT over a file an SMB client holds without sharing writes; an SMB write under a WebDAV lock
 #   * a file S3 replaced while an SMB client wrote it: one of the two versions lost (no conflict copy)
 #   * a file open and written that S3 sees before commit_after's quiet, or not after it
+#   * commits in place on one open that each make and sync a journal name of their own, or leave one behind
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -276,6 +277,29 @@ print("at_1s=" + s3(U + "/fotos/quiet.txt").decode())
 time.sleep(3.5)
 print("at_5s=" + s3(U + "/fotos/quiet.txt").decode())
 o.close()
+# Three quiets on one open of a 1 MiB file, each a commit in place: one apply journal kept in tmp/ for all of them
+# (emptied between, its name synced once), none once the file is closed, and the file the writes made.
+TMP = os.path.join(os.environ["SOCKETLEY_TMPD"], "d", "fotos", "tmp")
+journals = lambda: {n for n in os.listdir(TMP) if ".apply-" in n}
+big = bytearray(os.urandom(1 << 20))
+src = os.path.join(os.environ["SOCKETLEY_TMPD"], "inplace.bin")
+open(src, "wb").write(big)
+s3("-X", "PUT", "--data-binary", "@" + src, U + "/fotos/inplace.bin")
+o, _ = d2.open("inplace.bin", access=READ | WRITE)
+seen = set()
+for k in range(3):
+    chunk = os.urandom(4096)
+    at = 4096 + k * 65536
+    o.write(chunk, at)
+    big[at:at + 4096] = chunk
+    time.sleep(4)
+    seen |= journals()
+print("inplace_journals_open=%d" % len(seen))
+print("inplace_mid=" + str(s3(U + "/fotos/inplace.bin") == bytes(big)))
+o.close()
+time.sleep(1)
+print("inplace_journals_closed=%d" % len(journals()))
+print("inplace_end=" + str(s3(U + "/fotos/inplace.bin") == bytes(big)))
 PY
 )
 grep -vE "^[a-z_0-9]+=" <<<"$out" | head -12 | sed "s/^/    | /"
@@ -289,5 +313,9 @@ check "and the SMB edit is a conflict copy beside it" "$(v conflict_copies)" 1
 check "holding what SMB wrote" "$(v copy_bytes)" "smb's edital"
 check "commit_after = 3s: S3 has the old bytes a second after the write" "$(v at_1s)" before
 check "and the new ones after the quiet" "$(v at_5s)" after!
+check "three commits in place on one open: one apply journal kept for all of them" "$(v inplace_journals_open)" 1
+check "and the file is what the writes made" "$(v inplace_mid)" True
+check "no journal left once the file is closed" "$(v inplace_journals_closed)" 0
+check "and the file is still what they made" "$(v inplace_end)" True
 [ -n "$(v dav_put_unshared)" ] || echo "$out" | tail -8
 drive_done

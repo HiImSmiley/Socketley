@@ -2105,8 +2105,12 @@ int64_t apply_taken(apply_work& w)
     ::fcntl(w.fd, F_SETLEASE, F_UNLCK);
     ::close(w.fd);
     w.fd = -1;
-    // A journal that was applied is not needed again; one that was not stays for the next start.
-    if (r == 0 && ::unlinkat(w.tmp_fd, w.journal.c_str(), 0) != 0) {}
+    // A journal that was applied is not needed again: emptied, as its staging writes the next commit's into it (its
+    // name kept in tmp/ saves a sync of the directory a commit) and removes it when it ends; an empty one a start finds
+    // is not sound and goes. One that was not applied stays for the next start.
+    if (r == 0)
+        if (const int t = ::openat(w.tmp_fd, w.journal.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC); t >= 0)
+            ::close(t);
     return r;
 }
 
