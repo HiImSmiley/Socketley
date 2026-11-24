@@ -396,3 +396,79 @@ TEST_CASE("the io_uring writer leaves exactly the node's state behind, one fsync
     h.w.retire();
     h.loop.shutdown_ring();
 }
+
+TEST_CASE("a ring with no room at the moment defers a ready rather than ending the WAL, and the same ready lands after")
+{
+    // A full submission queue is a moment's (completions not yet reaped under load), and a WAL that took it for a
+    // failure stopped its raft for good: the daemon's raft_host fail_stop()s on it.
+    tmpdir d;
+    std::string err;
+    REQUIRE(st::initialize(d.path, fresh({1}), err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+
+    harness h;
+    REQUIRE(h.loop.init());
+    REQUIRE(h.w.open(h.loop, d.path, rec, err));
+    raft::options o;
+    o.id = 1;
+    h.n  = std::make_unique<raft::node>(o, rec.state);
+    for (int i = 0; i < 40 && h.n->current_role() != raft::role::leader; ++i)
+    {
+        h.n->tick();
+        h.pump();
+    }
+    REQUIRE(h.n->current_role() == raft::role::leader);
+    for (int i = 0; i < 6; ++i)
+        REQUIRE(h.n->propose("p" + std::to_string(i)).status == raft::propose_status::ok);
+    h.pump();
+
+    // Both of persist's paths: an append, then a compaction's rotation into a new segment.
+    for (int round = 0; round < 2; ++round)
+    {
+        CAPTURE(round);
+        if (round == 0)
+            for (int i = 0; i < 3; ++i)
+                REQUIRE(h.n->propose("q" + std::to_string(i)).status == raft::propose_status::ok);
+        else
+            REQUIRE(h.n->compact(h.applied - 1, "sm-state"));
+        REQUIRE(h.n->has_ready());
+        raft::ready r = h.n->take_ready();
+        h.w.room_for_test = [](unsigned) { return false; };
+        bool called = false;
+        CHECK_FALSE(h.w.persist(r, *h.n, [&](bool) { called = true; }));
+        CHECK_FALSE(h.w.failed());
+        CHECK_FALSE(called);
+        CHECK_FALSE(h.w.busy());
+        // Nothing of the rotation left behind: no temporary, no next segment begun.
+        for (const std::string& f : names_in(d.path))
+            CHECK_FALSE(f.ends_with(".tmp"));
+        h.w.room_for_test = nullptr;
+        bool ok = false;
+        REQUIRE(h.w.persist(r, *h.n, [&](bool k) {
+            ok     = k;
+            called = true;
+        }));
+        h.drain();
+        CHECK(called);
+        CHECK(ok);
+        for (const raft::entry& e : r.committed)
+            h.applied = e.index;
+        h.pump();
+    }
+    h.drain();
+    for (int i = 0; i < 50; ++i)
+        h.loop.poll_completions(1);
+
+    st::recovery back;
+    REQUIRE(st::recover(d.path, back, err));
+    const raft::index_t snap_index = h.n->current_snapshot().index;
+    CHECK(back.state.snap.index == snap_index);
+    CHECK(back.state.snap.data == "sm-state");
+    REQUIRE(back.state.log.size() == h.n->last_index() - snap_index);
+    for (raft::index_t i = snap_index + 1; i <= h.n->last_index(); ++i)
+        CHECK(back.state.log[i - snap_index - 1] == *h.n->entry_at(i));
+
+    h.w.retire();
+    h.loop.shutdown_ring();
+}

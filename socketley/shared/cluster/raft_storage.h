@@ -88,6 +88,9 @@ public:
 
     void on_cqe(struct io_uring_cqe* cqe) override;
 
+    // For tests: asked before the ring whether it has room for `n` submissions, so a full ring can be had at will.
+    std::function<bool(unsigned)> room_for_test;
+
     // Counters for status output.
     uint64_t fsyncs() const { return m_fsyncs; }
     uint64_t bytes_written() const { return m_bytes; }
@@ -101,6 +104,7 @@ private:
     };
 
     io_request* chain_req(uint8_t kind);
+    bool room(unsigned n);
     void finish();
     void sweep_old(uint64_t keep_seq, index_t keep_snap);
 

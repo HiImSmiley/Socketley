@@ -570,6 +570,11 @@ bool wal::open(event_loop& loop, const std::string& dir, const recovery& rec, st
     return true;
 }
 
+bool wal::room(unsigned n)
+{
+    return (!room_for_test || room_for_test(n)) && m_loop->reserve_sqes(n);
+}
+
 io_request* wal::chain_req(uint8_t kind)
 {
     io_request* r = &m_reqs[m_used++];
@@ -602,7 +607,7 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
         if (m_buf.empty())
             return false;
         // Refusing here, rather than writing nothing, is what keeps the caller from sending what was never made durable.
-        if (!m_loop->reserve_sqes(2))
+        if (!room(2))
         {
             m_failed = true;
             m_error  = "the ring has no room for a WAL write";
@@ -636,7 +641,7 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     m_tmp_fd = ::open(m_tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     const std::string next_path = m_dir + "/" + segment_name(m_next_seq);
     m_next_fd = ::open(next_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (m_tmp_fd < 0 || m_next_fd < 0 || !m_loop->reserve_sqes(6))
+    if (m_tmp_fd < 0 || m_next_fd < 0 || !room(6))
     {
         m_failed = true;
         m_error  = "cannot start a WAL segment in " + m_dir + ": " + std::strerror(errno);
