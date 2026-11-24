@@ -103,12 +103,19 @@ def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:300]))
 cut = int(sys.argv[4])
 pid, epoch = map(int, open(sys.argv[3] + "/producer").read().split())
-c = k.Conn(port)
-again = [k.produce(c, "ids", 0, k.batch([(None, b"v%d-" % i + b"x" * 2000, [])], producer_id=pid, epoch=epoch, base_seq=i), v=9)
-         for i in (cut, cut + 1)]
-check("the two batches sent again are taken at the end (%d, %d)" % (cut, cut + 1),
-      [(g[1], g[2]) for g in again] == [(0, cut), (0, cut + 1)], again)
+import socket
+def send_again(i):
+    # Each on a connection of its own, its answer awaited 15 s: none is an answer too ("no answer").
+    c = k.Conn(port)
+    c.s.settimeout(15)
+    try:
+        return k.produce(c, "ids", 0, k.batch([(None, b"v%d-" % i + b"x" * 2000, [])], producer_id=pid, epoch=epoch, base_seq=i), v=9)[1:]
+    except (socket.timeout, TimeoutError):
+        return "no answer"
+again = [send_again(i) for i in (cut, cut + 1)]
+check("the two batches sent again are taken at the end (%d, %d)" % (cut, cut + 1), again == [(0, cut), (0, cut + 1)], again)
 # What reads back from the cut: the records sent again, whole, and nothing else.
+c = k.Conn(port)
 e, part = k.fetch(c, "ids", 0, cut, max_wait=500)
 vals = [(o, v[:len(b"v%d-" % o)]) for base, last, recs in k.read_batches(part[4] if part else b"") for o, _, v, _ in recs]
 check("the batches sent again read back at the cut", e == 0 and vals == [(cut, b"v%d-" % cut), (cut + 1, b"v%d-" % (cut + 1))],
