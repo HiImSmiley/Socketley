@@ -51,7 +51,6 @@ constexpr uint32_t access_reads_data = 0x00000001 | 0x00000020 | 0x80000000 | 0x
 constexpr uint32_t access_writes_data = 0x00000002 | 0x00000004 | 0x40000000 | 0x10000000 | 0x02000000;
 // A listing is read from the store a page at a time.
 constexpr size_t list_page = 1000;
-constexpr uint16_t credits_max = 256;
 
 void put16(std::string& out, uint16_t v)
 {
@@ -706,7 +705,9 @@ uint16_t connection::grant(uint32_t channel, uint16_t asked)
     uint64_t& high = channel ? ch->second.seq_high : m_seq_high;
     std::deque<bool>& used = channel ? ch->second.seq_used : m_seq_used;
     const uint64_t room = credits_window - (high - low);
-    const auto g = static_cast<uint16_t>(std::min<uint64_t>({std::max<uint16_t>(asked, 1), credits_max, room}));
+    // As many as asked, up to what keeps the window within credits_window, as Windows and Samba grant them (smbtorture
+    // smb2.credits asks 8192 in one SESSION_SETUP).
+    const auto g = static_cast<uint16_t>(std::min<uint64_t>({std::max<uint16_t>(asked, 1), room, uint64_t{0xffff}}));
     high += g;
     used.resize(static_cast<size_t>(high - low), false);
     return g;
@@ -867,6 +868,7 @@ void connection::close_by_server(uint64_t vid)
     if (it == m_opens.end())
         return;
     end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
+    end_waiting([vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
     end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::file_closed);
     let_go(it->second);
     drop_open(vid);
@@ -1619,6 +1621,36 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
         p.after();
 }
 
+size_t connection::pending_on(uint32_t channel) const
+{
+    size_t n = 0;
+    for (const auto& [aid, p] : m_pending)
+        n += p.channel == channel && !p.done;
+    return n;
+}
+
+void connection::serve_pipe_reads(uint64_t vid)
+{
+    open* o = open_of(vid);
+    while (o && !o->pipe_out.empty())
+    {
+        // The oldest read of this pipe that waits.
+        uint64_t aid = 0;
+        for (const auto& [id, p] : m_pending)
+            if (p.pipe_read && p.vid == vid && !p.done && (aid == 0 || id < aid))
+                aid = id;
+        if (aid == 0)
+            return;
+        const uint32_t len = m_pending.at(aid).read_length;
+        const size_t n = std::min<size_t>(len, o->pipe_out.size());
+        std::string body = build_read_head(static_cast<uint32_t>(n));
+        body.append(o->pipe_out, 0, n);
+        o->pipe_out.erase(0, n);
+        complete(aid, o->pipe_out.empty() ? status::success : status::buffer_overflow, std::move(body));
+        o = open_of(vid);
+    }
+}
+
 void connection::end_waiting(const std::function<bool(const waiting&)>& which, uint32_t st)
 {
     std::vector<uint64_t> ids;
@@ -1962,8 +1994,9 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::success, {});
         return;
     }
-    // What may wait is bounded, since each interim answer grants credits again (share_P76 9.3).
-    if ((c == cmd::create || c == cmd::lock || c == cmd::change_notify) && m_pending.size() >= max_pending)
+    // What may wait is bounded, since each interim answer grants credits again (share_P76 9.3): on each channel, as
+    // Windows and Samba count asynchronous credits per connection.
+    if ((c == cmd::create || c == cmd::lock || c == cmd::change_notify) && pending_on(w->channel) >= max_pending)
     {
         r(status::insufficient_resources, {});
         return;
@@ -2078,7 +2111,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     switch (c)
     {
         case cmd::close:           do_close(vid, msg, std::move(r)); return;
-        case cmd::read:            do_read(w, vid, msg, std::move(r)); return;
+        case cmd::read:            do_read(w, h, vid, msg, std::move(r)); return;
         case cmd::change_notify:   do_change_notify(w, h, vid, msg, std::move(r)); return;
         case cmd::write:           do_write(w, vid, msg, std::move(r)); return;
         case cmd::flush:           do_flush(vid, std::move(r)); return;
@@ -4364,8 +4397,10 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 set_eas();
                 return;
             }
-            // A file made is so at once, as on Windows: a stat by its name before the close finds it.
-            commit(vid, [this, alive, vid, a, answer, set_eas, with_attrs](uint32_t st)
+            // A file made is so at once, as on Windows: a stat by its name before the close finds it. Its times are
+            // the ones that commit gave it, which a listing then gives too (smbtorture smb2.dir.find compares them),
+            // not the clock read before it.
+            commit(vid, [this, alive, vid, a, answer, set_eas, with_attrs, who, share, key](uint32_t st)
             {
                 if (!*alive)
                     return;
@@ -4375,10 +4410,29 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     answer(st, {});
                     return;
                 }
-                with_attrs([a, answer, set_eas]()
+                m_store.stat(who, share, key, [this, alive, vid, a, answer, set_eas, with_attrs](fs::node made) mutable
                 {
-                    answer(status::success, build_create(a));
-                    set_eas();
+                    if (!*alive)
+                        return;
+                    if (made.err == fs::fs_err::ok && !made.directory)
+                    {
+                        const file_basics b = basics_of(made);
+                        a.basics.creation = b.creation;
+                        a.basics.last_access = b.last_access;
+                        a.basics.last_write = b.last_write;
+                        a.basics.change = b.change;
+                        if (open* p = open_of(vid))
+                        {
+                            p->n.mtime_ms = made.mtime_ms;
+                            p->n.mtime_sub_ns = made.mtime_sub_ns;
+                            p->n.version_ms = made.version_ms;
+                        }
+                    }
+                    with_attrs([a, answer, set_eas]()
+                    {
+                        answer(status::success, build_create(a));
+                        set_eas();
+                    });
                 });
             }, true);
             });
@@ -5251,6 +5305,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             // A lock that waits on this open ends with it, never having been granted (smbtorture's cancel).
             // A CHANGE_NOTIFY on it ends with NOTIFY_CLEANUP (MS-SMB2 3.3.5.10), a lock that waited unlocked.
             end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
+            end_waiting([vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
             end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
             drop_open(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
@@ -5325,7 +5380,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
     });
 }
 
-void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r)
+void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r)
 {
     read_req q;
     open* o = open_of(vid);
@@ -5336,10 +5391,28 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
     }
     if (o->pipe)
     {
-        // A message longer than the read is given in parts, each but the last with BUFFER_OVERFLOW.
+        // A message longer than the read is given in parts, each but the last with BUFFER_OVERFLOW. A pipe with
+        // nothing in it has the read wait for its next answer (as Windows' and Samba's do, smbtorture smb2.credits'
+        // ipc reads), within what may wait at once.
         if (o->pipe_out.empty())
         {
-            r(status::pipe_empty, {});
+            if (pending_on(w->channel) >= max_pending)
+            {
+                r(status::insufficient_resources, {});
+                return;
+            }
+            const uint64_t aid = m_next_async++;
+            waiting p;
+            p.req = h;
+            p.sealed = w->sealed;
+            p.channel = w->channel;
+            p.vid = vid;
+            p.pipe_read = true;
+            p.read_length = q.length;
+            m_pending.emplace(aid, std::move(p));
+            w->async_id = aid;
+            w->went_async.push_back(aid);
+            r(status::pending, {});
             return;
         }
         const size_t n = std::min<size_t>(q.length, o->pipe_out.size());
@@ -5489,6 +5562,7 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         }
         o->pipe_out += a;
         r(status::success, build_write(static_cast<uint32_t>(q.data.size())));
+        serve_pipe_reads(vid);
         return;
     }
     if (o->directory || !o->writable || !(o->access & access_writes_data))

@@ -49,6 +49,8 @@ struct client
     uint64_t mid{0}, session{0};
     // The CreditCharge each request is sent with.
     uint16_t charge{0};
+    // The credits each request asks for.
+    uint16_t ask_credits{32};
     uint32_t tree{0};
     uint16_t dialect{0};
     std::string preauth = preauth_start();
@@ -80,7 +82,7 @@ struct client
         h.command    = static_cast<uint16_t>(c);
         h.message_id    = mid++;
         h.credit_charge = charge;
-        h.credits       = 32;
+        h.credits       = ask_credits;
         h.session_id = sid;
         h.tree_id    = tid;
         std::string m;
@@ -96,8 +98,16 @@ struct client
             ::socketley::storage::smb::sign(dialect, signing, keys.signing, m);
         sent.clear();
         conn->take(m);
-        REQUIRE(sent.size() == 1);
-        const std::string& f = sent[0];
+        // Its own answer: an asynchronous one's final answer it made ready goes beside it (a pipe's waiting read).
+        REQUIRE(!sent.empty());
+        size_t own = 0;
+        for (size_t i = 0; i < sent.size(); ++i)
+            if (header x; sent[i].size() > 4 + header_size && parse_header(sent[i].substr(4), x) && x.message_id == mid - 1)
+            {
+                own = i;
+                break;
+            }
+        const std::string& f = sent[own];
         REQUIRE(f.size() > 4 + header_size);
         const std::string answer = f.substr(4);
         REQUIRE(parse_header(answer, h));
@@ -873,10 +883,56 @@ TEST_CASE("IPC$'s \\srvsvc lists the shares over IOCTL and over WRITE and READ, 
     CHECK(answer.find(u16("files")) != std::string::npos);
     CHECK(answer.find(u16("test files")) != std::string::npos);
     CHECK(answer.find(u16("IPC$")) != std::string::npos);
-    CHECK(c.read(pipe_id, 0, 65536, rest) == status::pipe_empty);
-    // A fragment the pipe does not take disconnects it, and a file of a disk share is no pipe.
+    // A read of the pipe with nothing in it waits, as Windows' and Samba's do (smbtorture smb2.credits' ipc reads):
+    // STATUS_PENDING now, and the pipe's next answer is its final one.
+    const auto read_async = [&c, &pipe_id](header& rh)
+    {
+        std::string rb;
+        p16(rb, 49);
+        rb += '\0';
+        rb += '\0';
+        p32(rb, 65536);
+        p64(rb, 0);
+        rb += client::id_bytes(pipe_id);
+        rb += std::string(17, '\0');
+        c.send(cmd::read, rb, rh);
+    };
+    const auto final_of = [&c](const header& rh, std::string* data = nullptr)
+    {
+        for (const auto& m : c.sent)
+        {
+            header fh;
+            if (parse_header(m.substr(4), fh) && (fh.flags & flag_async) && fh.async_id == rh.async_id &&
+                fh.status != status::pending)
+            {
+                if (data && m.size() >= 4 + 64 + 16)
+                    *data = m.substr(4 + 64 + 16);
+                return fh.status;
+            }
+        }
+        return uint32_t{0};
+    };
+    header rh;
+    read_async(rh);
+    CHECK(rh.status == status::pending);
+    CHECK(rh.async_id != 0);
+    CHECK(c.conn->pending() == 1);
+    c.sent.clear();
+    CHECK(c.write(pipe_id, 0, rpc_request(15, std::string(4, '\0') + std::string("\x01\0\0\0\x01\0\0\0", 8))) ==
+          status::success);
+    std::string waited;
+    CHECK(final_of(rh, &waited) == status::success);
+    CHECK(waited.find(u16("IPC$")) != std::string::npos);
+    CHECK(c.conn->pending() == 0);
+    // Another waits again; a fragment the pipe does not take disconnects it, and its CLOSE ends the read with
+    // PIPE_BROKEN. A file of a disk share is no pipe.
+    read_async(rh);
+    CHECK(rh.status == status::pending);
     CHECK(c.write(pipe_id, 0, "not dce/rpc at all") == status::pipe_disconnected);
+    c.sent.clear();
     CHECK(c.close(pipe_id) == status::success);
+    CHECK(final_of(rh) == status::pipe_broken);
+    CHECK(c.conn->pending() == 0);
     REQUIRE(c.connect("files") == status::success);
     file_id f;
     REQUIRE(c.create("readme.txt", disp_open, 0, f) == status::success);
@@ -945,6 +1001,27 @@ TEST_CASE("CANCEL has no answer, MAXIMUM_ALLOWED reads a read-only share, and a 
     REQUIRE(c.close(f) == status::success);
     CHECK(c.store.objects["after.txt"] == "again");
     CHECK_FALSE(c.store.objects.contains("before.txt"));
+}
+
+TEST_CASE("credits as many as asked, up to the window of 8192 (smbtorture smb2.credits, as Windows and Samba grant)")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    header h;
+    c.ask_credits = 4096;
+    c.send(cmd::echo, std::string("\x04\0\0\0", 4), h);
+    CHECK(h.status == status::success);
+    CHECK(h.credits == 4096);
+    // The next asks past the window: given what keeps every unused id within 8192.
+    c.ask_credits = 8000;
+    header h2;
+    c.send(cmd::echo, std::string("\x04\0\0\0", 4), h2);
+    CHECK(h2.credits > 0);
+    CHECK(h2.credits < 8000);
+    header h3;
+    c.send(cmd::echo, std::string("\x04\0\0\0", 4), h3);
+    CHECK(h3.credits == 1);
 }
 
 TEST_CASE("each message id is taken once and only from the credits granted, and a large READ pays for its size")
@@ -1046,8 +1123,9 @@ TEST_CASE("what a session holds is bounded, a CANCEL acts only when signed, a VA
     CHECK(b.sent.empty());
     b.cancel(ih.async_id);
     CHECK(b.conn->pending() == 0);
-    // At most 1,024 requests wait on a connection; one more is refused rather than kept.
-    for (int i = 0; i < 1024; ++i)
+    // At most 511 requests wait on a connection's channel (Windows' and Samba's 512 asynchronous credits); one more is
+    // refused rather than kept.
+    for (int i = 0; i < 511; ++i)
         REQUIRE(b.lock(wb, {{0, 1, lock_exclusive}}) == status::pending);
     CHECK(b.lock(wb, {{0, 1, lock_exclusive}}) == status::insufficient_resources);
 

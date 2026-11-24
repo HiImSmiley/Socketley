@@ -83,6 +83,7 @@ inline constexpr uint32_t network_name_deleted    = 0xC00000C9;
 inline constexpr uint32_t bad_network_name        = 0xC00000CC;
 inline constexpr uint32_t request_not_accepted    = 0xC00000D0;
 inline constexpr uint32_t pipe_empty              = 0xC00000D9;
+inline constexpr uint32_t pipe_broken             = 0xC000014B;
 inline constexpr uint32_t not_same_device         = 0xC00000D4;
 inline constexpr uint32_t directory_not_empty     = 0xC0000101;
 inline constexpr uint32_t not_a_directory         = 0xC0000103;

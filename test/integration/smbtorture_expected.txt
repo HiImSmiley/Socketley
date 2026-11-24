@@ -13,16 +13,6 @@ smb2.create.nulldacl	no DACL per file: what a user may do is the share's rights 
 smb2.create.mkdir-dup	open (share-lead, 2026-11-24): create.c:1651: num_created == 2
 smb2.create.mkdir-visible	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.quota-fake-file	no $Extend\$Quota fake file: quotas are the share's and the bucket's
-smb2.credits.session_setup_credits_granted	open (share-lead, 2026-11-24): Server only granted 1021 credits
-smb2.credits.single_req_credits_granted	open (share-lead, 2026-11-24): Server only granted 256 credits
-smb2.credits.skipped_mid	open (share-lead, 2026-11-24): Server only granted 1021 credits
-smb2.credits.ipc_max_data_zero	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
-smb2.credits.1conn_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
-smb2.credits.2conn_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
-smb2.credits.multichannel_ipc_max_async_credits	open (share-lead, 2026-11-24): credits.c:632: Expression `!state->stop' failed:
-smb2.credits.1conn_notify_max_async_credits	open (share-lead, 2026-11-24): credits.c:1345: state->num_status_pending was 514 (0x202), expected 511 (0x1FF):
-smb2.credits.2conn_notify_max_async_credits	open (share-lead, 2026-11-24): credits.c:1197: cur_credits was 286 (0x11E), expected 514 (0x202): Invalid number of granted credits
-smb2.credits.multichannel_max_async_credits	open (share-lead, 2026-11-24): credits.c:1345: state->num_status_pending was 510 (0x1FE), expected 511 (0x1FF):
 smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
@@ -31,9 +21,7 @@ smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no 
 smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.READONLY	open (share-lead, 2026-11-24): (delete-on-close.c:192) Incorrect status NT_STATUS_ACCESS_DENIED - should be NT_STATUS_OK
-smb2.dir.find	open (share-lead, 2026-11-24): dir.c:174: files[j].create_time was 134399559701270000 (0x1DD7BAFFDF68DF0), expected 134399559701280000 (0x1DD7BAFFDF6B500): file[83]
 smb2.dir.one	open (share-lead, 2026-11-24): dir.c:519: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: RAW_FILEINFO_ALT_NAME_INFO failed
-smb2.dir.many	open (share-lead, 2026-11-24): dir.c:909: result.count was 701 (0x2BD), expected 700 (0x2BC):
 smb2.dosmode.dosmode	open (share-lead, 2026-11-24): dosmode.c:100: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: smb2_create failed
 smb2.getinfo.complex	open (share-lead, 2026-11-24): getinfo.c:774: status was NT_STATUS_INVALID_PARAMETER, expected NT_STATUS_OK: setup complex dir testsmb2_dir
 smb2.getinfo.qfs_buffercheck	open (share-lead, 2026-11-24): getinfo.c:528: status was STATUS_BUFFER_OVERFLOW, expected NT_STATUS_INFO_LENGTH_MISMATCH: Wrong error code small buffer

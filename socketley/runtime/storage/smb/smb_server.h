@@ -235,7 +235,9 @@ public:
     static constexpr size_t   max_opens         = 16384;
     static constexpr size_t   max_trees         = 1024;
     static constexpr size_t   max_sessions      = 64;
-    static constexpr size_t   max_pending       = 1024;
+    // What waits at once on a connection's channel (a CREATE behind a break, a lock, a CHANGE_NOTIFY, a read of an
+    // empty pipe): one fewer than Windows' and Samba's 512 asynchronous credits, the next INSUFFICIENT_RESOURCES.
+    static constexpr size_t   max_pending       = 511;
     static constexpr size_t   max_lock_elements = 64;
     // The named streams' bytes all of a connection's opens hold at once (each stream is held whole while open).
     static constexpr uint64_t max_stream_bytes_held = 256ull << 20;
@@ -524,6 +526,10 @@ private:
         std::function<void()> after;
         // A CHANGE_NOTIFY waiting for changes, which its open's CLOSE ends with STATUS_NOTIFY_CLEANUP.
         bool notify{false};
+        // A READ of a named pipe with nothing in it, answered once the pipe has an answer (its length the most it
+        // takes); the pipe's CLOSE ends it with PIPE_BROKEN.
+        bool pipe_read{false};
+        uint32_t read_length{0};
     };
     // An answer's body, with `room` bytes at its front for its header and what goes before that on the wire (the frame's
     // length, a transform header), so a large one is sent from where it was read into.
@@ -595,7 +601,7 @@ private:
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);
     void do_close(uint64_t vid, std::string_view msg, reply r);
-    void do_read(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r);
+    void do_read(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_change_notify(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     // A change under a folder an open watches, and the answer that gives it what was kept.
     void notified(uint64_t vid, const fs::key_change& c);
@@ -628,6 +634,9 @@ private:
     void do_lock(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     // A request gone asynchronous answered at last, in a frame of its own signed or sealed as its request was.
     void complete(uint64_t async_id, uint32_t status, std::string body);
+    // How many wait on `channel` (max_pending); the reads of pipe `vid` that wait given what it has.
+    size_t pending_on(uint32_t channel) const;
+    void serve_pipe_reads(uint64_t vid);
     // Every waiting request that `which` picks answered with `status`, as a CLOSE or a CANCEL ends it.
     void end_waiting(const std::function<bool(const waiting&)>& which, uint32_t status);
     // Each lock and CREATE that waits tried again, after another open's locks or leases changed.
