@@ -190,6 +190,44 @@ std::string parent_key(std::string_view key)
     return slash == std::string_view::npos ? std::string() : std::string(key.substr(0, slash + 1));
 }
 
+// callback_sec_parms4<> (CREATE_SESSION, BACKCHANNEL_CTL): each a flavor and its body; the first of AUTH_NONE and
+// AUTH_SYS is the one callbacks are made with, AUTH_SYS's credential kept for them. ~0u: neither was offered.
+uint32_t read_cb_sec(xdr::reader& r, state_table::session& to)
+{
+    uint32_t chosen = ~0u;
+    for (uint32_t n = r.count(8); n && r.ok(); --n)
+    {
+        const uint32_t flavor = r.u32();
+        const bool take = chosen == ~0u && (flavor == oncrpc::auth_none || flavor == oncrpc::auth_sys);
+        if (take)
+            chosen = flavor;
+        if (flavor == oncrpc::auth_sys)
+        {
+            r.u32();   // stamp
+            std::string machine(r.opaque(255));
+            const uint32_t uid = r.u32();
+            const uint32_t gid = r.u32();
+            std::vector<uint32_t> gids;
+            for (uint32_t g = r.count(16); g && r.ok(); --g)
+                gids.push_back(r.u32());
+            if (take)
+            {
+                to.cb_machine = std::move(machine);
+                to.cb_uid = uid;
+                to.cb_gid = gid;
+                to.cb_gids = std::move(gids);
+            }
+        }
+        else if (flavor == oncrpc::rpcsec_gss)
+        {
+            r.u32();
+            r.opaque(1024);
+            r.opaque(1024);
+        }
+    }
+    return chosen;
+}
+
 }   // namespace
 
 connection::connection(const nfs_config& cfg, state_table& st, fs::backing& store, std::string peer, send_fn send)
@@ -1209,29 +1247,8 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     for (uint32_t n = r.count(1); n && r.ok(); --n)
         r.u32();
     const uint32_t cb_program = r.u32();
-    // callback security parameters: each a flavor and its body; the first of AUTH_NONE and AUTH_SYS is used.
-    uint32_t cb_flavor = ~0u;
-    for (uint32_t n = r.count(8); n && r.ok(); --n)
-    {
-        const uint32_t flavor = r.u32();
-        if (cb_flavor == ~0u && (flavor == oncrpc::auth_none || flavor == oncrpc::auth_sys))
-            cb_flavor = flavor;
-        if (flavor == oncrpc::auth_sys)
-        {
-            r.u32();
-            r.opaque(255);
-            r.u32();
-            r.u32();
-            for (uint32_t g = r.count(16); g && r.ok(); --g)
-                r.u32();
-        }
-        else if (flavor == oncrpc::rpcsec_gss)
-        {
-            r.u32();
-            r.opaque(1024);
-            r.opaque(1024);
-        }
-    }
+    state_table::session sec;
+    const uint32_t cb_flavor = read_cb_sec(r, sec);
     if (!r.ok())
     {
         done(c, op_create_session, badxdr);
@@ -1304,6 +1321,10 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
         s.back_alive = m_alive;
         s.cb_program = cb_program;
         s.cb_flavor = cb_flavor;
+        s.cb_uid = sec.cb_uid;
+        s.cb_gid = sec.cb_gid;
+        s.cb_machine = std::move(sec.cb_machine);
+        s.cb_gids = std::move(sec.cb_gids);
     }
     const uint32_t slots = std::clamp<uint32_t>(fore[5], 1, state_table::max_slots);
     s.slots.resize(slots);
@@ -3793,10 +3814,12 @@ void connection::recall(const std::string& other)
     {
         xdr::writer cred;
         cred.u32(static_cast<uint32_t>(socketley::wall::now_sec()));
-        cred.opaque("socketley");
-        cred.u32(0);
-        cred.u32(0);
-        cred.u32(0);
+        cred.opaque(ss.cb_machine.empty() ? std::string_view("socketley") : std::string_view(ss.cb_machine));
+        cred.u32(ss.cb_uid);
+        cred.u32(ss.cb_gid);
+        cred.u32(static_cast<uint32_t>(ss.cb_gids.size()));
+        for (const uint32_t g : ss.cb_gids)
+            cred.u32(g);
         w.u32(oncrpc::auth_sys);
         w.opaque(cred.out());
     }

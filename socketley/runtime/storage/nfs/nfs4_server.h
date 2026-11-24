@@ -83,6 +83,11 @@ public:
         std::weak_ptr<bool> back_alive;
         uint32_t          cb_program{0};
         uint32_t          cb_flavor{0};
+        // AUTH_SYS callbacks: the credential the client asked them made with (callback_sec_parms4).
+        uint32_t          cb_uid{0};
+        uint32_t          cb_gid{0};
+        std::string       cb_machine;
+        std::vector<uint32_t> cb_gids;
         uint32_t          cb_seq{0};
         std::vector<slot> slots;
         uint32_t          max_ops{16};

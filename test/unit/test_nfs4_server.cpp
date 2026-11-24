@@ -151,6 +151,17 @@ struct client
 
     static void op(xdr::writer& w, uint32_t n) { w.u32(n); }
 
+    // callback_sec_parms4 of AUTH_SYS: machine "cb host", uid `uid`, gid `uid` + 2, no more groups.
+    static void sys_cred(xdr::writer& w, uint32_t uid)
+    {
+        w.u32(oncrpc::auth_sys);
+        w.u32(13);
+        w.opaque("cb host");
+        w.u32(uid);
+        w.u32(uid + 2);
+        w.u32(0);
+    }
+
     void sequence(xdr::writer& w, uint32_t s, uint32_t slot = 0)
     {
         op(w, op_sequence);
@@ -161,8 +172,9 @@ struct client
         w.boolean(true);
     }
 
-    // With `back`, a back channel on this connection (CONN_BACK_CHAN, AUTH_NONE callbacks), which delegations need.
-    void open_session(uint32_t slots = 4, bool back = false)
+    // With `back`, a back channel on this connection (CONN_BACK_CHAN, AUTH_NONE callbacks), which delegations need;
+    // AUTH_SYS callbacks as `cb_uid` and `cb_uid` + 2 where it is given.
+    void open_session(uint32_t slots = 4, bool back = false, uint32_t cb_uid = ~0u)
     {
         xdr::writer w;
         op(w, op_exchange_id);
@@ -187,7 +199,12 @@ struct client
             s.u32(v);
         s.u32(0);
         s.u32(0x40000000);
-        if (back)
+        if (back && cb_uid != ~0u)
+        {
+            s.u32(1);
+            sys_cred(s, cb_uid);
+        }
+        else if (back)
         {
             s.u32(1);
             s.u32(oncrpc::auth_none);
@@ -998,6 +1015,35 @@ TEST_CASE("delegations: none while another client has the file open to write, on
     const opened again = open_file(a, "a.txt", share_access_read, 0, false, "owner 2");
     REQUIRE(again.status == ok);
     CHECK(again.deleg == 1);
+}
+
+// The AUTH_SYS credential of a CB_COMPOUND the server sent: its machine name, uid and gid.
+std::string callback_cred(const std::string& call)
+{
+    xdr::reader cb(call);
+    for (int i = 0; i < 6; ++i)
+        cb.u32();   // xid, CALL, RPC version, program, version, procedure
+    if (cb.u32() != oncrpc::auth_sys)
+        return "not AUTH_SYS";
+    xdr::reader body(cb.opaque(400));
+    body.u32();
+    std::string out(body.opaque(255));
+    const uint32_t uid = body.u32();
+    const uint32_t gid = body.u32();
+    return out + " " + std::to_string(uid) + " " + std::to_string(gid);
+}
+
+TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SESSION asked for (pynfs DELEG5)")
+{
+    client a;
+    a.open_session(4, true, 17);
+    client b(a, "another client");
+    b.open_session();
+    REQUIRE(open_file(a, "a.txt", share_access_read, 0, false).deleg == 1);
+    a.sent.clear();
+    REQUIRE(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
+    REQUIRE(a.sent.size() == 1);
+    CHECK(callback_cred(a.sent.front()) == "cb host 17 19");
 }
 
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
