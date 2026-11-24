@@ -126,6 +126,104 @@ std::vector<std::string> batches_of(const std::string& bytes)
     return out;
 }
 
+struct batch_info
+{
+    int64_t base, last, max_ts;
+};
+
+std::vector<batch_info> golden_batches()
+{
+    std::vector<batch_info> out;
+    for (const std::string& name : golden_names(".log"))
+        for (const std::string& b : batches_of(golden(name)))
+        {
+            sl::batch_view v;
+            const char* why = nullptr;
+            REQUIRE(sl::batch_view::parse(b.data(), b.size(), v, why));
+            out.push_back({v.base_offset, v.last_offset(), v.max_ts});
+        }
+    return out;
+}
+
+// Every offset read through the log's indexes is its batch's, and offset_for_time at each batch's timestamp is the
+// first batch stamped at or past it.
+void reads_right(sl::log& l)
+{
+    const auto bs = golden_batches();
+    for (int64_t off = 0; off < l.end(); ++off)
+    {
+        sl::span s;
+        REQUIRE(l.read(off, 1, s) == sl::read_status::ok);
+        REQUIRE(s.len > 0);
+        std::string buf(s.len, '\0');
+        REQUIRE(::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) == static_cast<ssize_t>(s.len));
+        sl::batch_view b;
+        const char* bad = nullptr;
+        REQUIRE(sl::batch_view::parse(buf.data(), buf.size(), b, bad));
+        INFO("offset " << off);
+        CHECK(b.base_offset <= off);
+        CHECK(b.last_offset() >= off);
+    }
+    for (const batch_info& at : bs)
+    {
+        int64_t want = l.end();
+        for (const batch_info& b : bs)
+            if (b.max_ts >= at.max_ts)
+            {
+                want = b.base;
+                break;
+            }
+        INFO("timestamp " << at.max_ts);
+        CHECK(l.offset_for_time(at.max_ts) == want);
+    }
+}
+
+// A segment's indexes as the stream wrote them before Kafka's rule: an entry for the first batch and then each
+// `interval` bytes or more, keyed by the batch's base offset; the newest timestamp kept at the last entry's offset.
+std::pair<std::string, std::string> old_form_indexes(const std::string& log_bytes, int64_t base, uint32_t interval)
+{
+    std::string idx, tidx;
+    uint64_t since = 0, pos = 0;
+    int64_t max_ts = -1;
+    const auto put = [](std::string& out, uint64_t v, int n) {
+        for (int i = n - 1; i >= 0; --i)
+            out += static_cast<char>((v >> (8 * i)) & 0xff);
+    };
+    for (const std::string& b : batches_of(log_bytes))
+    {
+        sl::batch_view v;
+        const char* why = nullptr;
+        REQUIRE(sl::batch_view::parse(b.data(), b.size(), v, why));
+        const auto rel = static_cast<uint32_t>(v.base_offset - base);
+        const bool at_interval = idx.empty() || since >= interval;
+        if (at_interval)
+        {
+            put(idx, rel, 4);
+            put(idx, pos, 4);
+            since = 0;
+        }
+        since += b.size();
+        if (v.max_ts > max_ts)
+        {
+            max_ts = v.max_ts;
+            if (at_interval || tidx.empty())
+            {
+                put(tidx, static_cast<uint64_t>(v.max_ts), 8);
+                put(tidx, rel, 4);
+            }
+            else
+            {
+                std::string last_rel = tidx.substr(tidx.size() - 4);
+                tidx.resize(tidx.size() - 12);
+                put(tidx, static_cast<uint64_t>(v.max_ts), 8);
+                tidx += last_rel;
+            }
+        }
+        pos += b.size();
+    }
+    return {idx, tidx};
+}
+
 }   // namespace
 
 TEST_CASE("a start reads Kafka 4.4.0's partition: every batch and record, its indexes, its epochs")
@@ -178,6 +276,7 @@ TEST_CASE("a start reads Kafka 4.4.0's partition: every batch and record, its in
         }, bad));
         CHECK(found);
     }
+    reads_right(*l);
     // By time: the first batch stamped at or past batch 16's time is batch 16.
     int64_t first16 = 0;
     for (int b = 0; b < 16; ++b)
@@ -219,4 +318,47 @@ TEST_CASE("the same batches written by the stream are Kafka's files, byte for by
             CHECK(file(dir + "/" + name) == golden(name));
         }
     CHECK(file(dir + "/leader-epoch-checkpoint") == golden("leader-epoch-checkpoint"));
+}
+
+TEST_CASE("a data directory with the stream's old indexes (keyed by a batch's base offset) reads right, the files kept")
+{
+    tmpdir d;
+    const std::string dir = d.path + "/golden-0";
+    fs::create_directories(dir);
+    std::vector<std::pair<std::string, std::string>> old;
+    for (const std::string& name : golden_names(".log"))
+    {
+        const std::string bytes = golden(name);
+        const int64_t base = std::stoll(name.substr(0, 20));
+        const auto [idx, tidx] = old_form_indexes(bytes, base, 600);
+        const std::string stem = dir + "/" + name.substr(0, 20);
+        std::ofstream(stem + ".log", std::ios::binary) << bytes;
+        std::ofstream(stem + ".index", std::ios::binary) << idx;
+        std::ofstream(stem + ".timeindex", std::ios::binary) << tidx;
+        old.emplace_back(stem + ".index", idx);
+        old.emplace_back(stem + ".timeindex", tidx);
+    }
+    std::ofstream(dir + "/leader-epoch-checkpoint", std::ios::binary) << golden("leader-epoch-checkpoint");
+    // As a clean stop of the old code left it: its mark and its recovery point at the end.
+    std::ofstream(dir + "/.clean", std::ios::binary) << "";
+    std::ofstream(dir + "/recovery-point-offset-checkpoint", std::ios::binary) << "0\n1\n" << golden_batches().back().last + 1 << "\n";
+    harness h;
+    sl::options o;
+    o.index_interval = 600;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, dir, o, rec, why);
+    REQUIRE(l);
+    CHECK(rec.torn_bytes == 0);
+    CHECK(l->end() == golden_batches().back().last + 1);
+    // The sealed segment's old files taken as they are, not rebuilt.
+    const auto logs = golden_names(".log");
+    for (size_t k = 0; k + 1 < logs.size(); ++k)
+        for (const auto& [path, bytes] : old)
+            if (path.find(logs[k].substr(0, 20)) != std::string::npos)
+            {
+                INFO(path);
+                CHECK(file(path) == bytes);
+            }
+    reads_right(*l);
 }
