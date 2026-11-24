@@ -402,13 +402,67 @@ public:
         }
         return out;
     }
+    // A join of every segment's kept groups: this search's if it made it, else the view's (kept for the searches after,
+    // by the search's fields too), else made now and left with both.
+    static size_t memory_of(const bitmap& b) { return b.memory(); }
+    static size_t memory_of(const prefix_rank_sets& x)
+    {
+        size_t n = 0;
+        for (const auto& [v, b] : x.weight)
+            n += b.memory();
+        for (const auto& [v, b] : x.place)
+            n += b.memory();
+        return n;
+    }
+    static size_t memory_of(const term_place_sets& x)
+    {
+        size_t n = 0;
+        for (const auto& [v, b] : x.at)
+            n += b.memory();
+        return n;
+    }
+    static size_t memory_of(const start_sets& x)
+    {
+        size_t n = 0;
+        for (const auto& [v, b] : x.at)
+            n += b.memory();
+        return n;
+    }
+    static size_t memory_of(const pair_sets& x) { return x.cost[0].memory() + x.cost[1].memory() + x.cost[2].memory(); }
+    template <typename T, typename Make>
+    const T& joined(std::unordered_map<std::string, std::shared_ptr<const T>>& mine, const std::string& key, Make make)
+    {
+        if (const auto it = mine.find(key); it != mine.end())
+            return *it->second;
+        const std::string kept = key + '\x01' + fields_key();
+        auto& memo = m_v.joined_kept;
+        std::shared_ptr<const T> got;
+        {
+            std::lock_guard lock(memo.mu);
+            if (const auto it = memo.made.find(kept); it != memo.made.end())
+                got = std::static_pointer_cast<const T>(it->second);
+        }
+        if (!got)
+        {
+            got = make();
+            const size_t bytes = memory_of(*got) + kept.size() + 64;
+            std::lock_guard lock(memo.mu);
+            if (memo.bytes + bytes > (size_t{256} << 20))
+            {
+                memo.made.clear();
+                memo.bytes = 0;
+            }
+            if (memo.made.try_emplace(kept, got).second)
+                memo.bytes += bytes;
+        }
+        return *mine.emplace(key, std::move(got)).first->second;
+    }
     // A word's documents by rank (prefix_rank_sets) over every segment, with every word it starts where `range`,
     // made once a search from each segment's, which the segment keeps for the next search of the same fields.
     const prefix_rank_sets& prefix_ranks(const std::string& prefix, bool range)
     {
-        auto [it, made] = m_prefix_ranks.try_emplace((range ? "r" : "w") + prefix);
-        if (!made)
-            return *it->second;
+        return joined<prefix_rank_sets>(m_prefix_ranks, "pr:" + (range ? std::string("r") : std::string("w")) + prefix,
+                           [&]() -> std::shared_ptr<const prefix_rank_sets> {
         std::map<uint32_t, bitmap> weight, place;
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
@@ -426,8 +480,8 @@ public:
             out->weight.emplace_back(w, std::move(b));
         for (auto& [d, b] : place)
             out->place.emplace_back(d, std::move(b));
-        it->second = std::move(out);
-        return *it->second;
+        return std::shared_ptr<const prefix_rank_sets>(std::move(out));
+        });
     }
     std::shared_ptr<const prefix_rank_sets> segment_prefix_ranks(size_t i, const std::string& prefix, bool range)
     {
@@ -565,9 +619,8 @@ public:
     // A term's place sets over every segment, this view's deletions out.
     const term_place_sets& term_places(const std::string& w, bool range)
     {
-        auto [it, made] = m_term_places.try_emplace((range ? "r" : "w") + w);
-        if (!made)
-            return *it->second;
+        return joined<term_place_sets>(m_term_places, "tp:" + (range ? std::string("r") : std::string("w")) + w,
+                           [&]() -> std::shared_ptr<const term_place_sets> {
         std::map<uint32_t, bitmap> at;
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
@@ -605,15 +658,14 @@ public:
         auto out = std::make_unique<term_place_sets>();
         for (auto& [b, docs] : at)
             out->at.emplace_back(b, std::move(docs));
-        it->second = std::move(out);
-        return *it->second;
+        return std::shared_ptr<const term_place_sets>(std::move(out));
+        });
     }
     // A word's start sets over every segment, this view's deletions out.
     const start_sets& word_starts(const std::string& w)
     {
-        auto [it, made] = m_starts.try_emplace(w);
-        if (!made)
-            return *it->second;
+        return joined<start_sets>(m_starts, "st:" + w,
+                           [&]() -> std::shared_ptr<const start_sets> {
         std::map<uint32_t, bitmap> at;
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
@@ -651,16 +703,15 @@ public:
         auto out = std::make_unique<start_sets>();
         for (auto& [k, docs] : at)
             out->at.emplace_back(k, std::move(docs));
-        it->second = std::move(out);
-        return *it->second;
+        return std::shared_ptr<const start_sets>(std::move(out));
+        });
     }
     // The documents with a searchable field that is `w` alone (the word at its place 0, the field one word long):
     // what the exactness rule calls an exact match of a one-word query.  Over every segment, this view's deletions out.
     const bitmap& alone_in_field(const std::string& w)
     {
-        auto [it, made] = m_alone.try_emplace(w);
-        if (!made)
-            return *it->second;
+        return joined<bitmap>(m_alone, "al:" + w,
+                           [&]() -> std::shared_ptr<const bitmap> {
         auto out = std::make_unique<bitmap>();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
@@ -696,15 +747,14 @@ public:
             const bitmap& gone = *m_v.deleted[i];
             *out |= gone.empty() ? *one : *one - gone;
         }
-        it->second = std::move(out);
-        return *it->second;
+        return std::shared_ptr<const bitmap>(std::move(out));
+        });
     }
     // A word followed by a term: the documents by the least proximity cost of the two, over every segment.
     const pair_sets& pair_costs(const std::string& left, const std::string& right, bool range)
     {
-        auto [it, made] = m_pairs_kept.try_emplace(left + '\0' + (range ? "r" : "w") + right);
-        if (!made)
-            return *it->second;
+        return joined<pair_sets>(m_pairs_kept, "pc:" + left + '\0' + (range ? "r" : "w") + right,
+                           [&]() -> std::shared_ptr<const pair_sets> {
         auto out = std::make_unique<pair_sets>();
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
@@ -778,8 +828,8 @@ public:
         // A document of a lower cost in one segment and a higher in another is one document twice: the lower kept.
         out->cost[1] -= out->cost[0];
         out->cost[2] -= out->cost[0] | out->cost[1];
-        it->second = std::move(out);
-        return *it->second;
+        return std::shared_ptr<const pair_sets>(std::move(out));
+        });
     }
     // How many distinct words start with `prefix` and are not it, counted no further than `enough`.
     size_t range_count(const std::string& prefix, size_t enough) const
@@ -1149,11 +1199,11 @@ private:
     std::unordered_map<std::string, std::vector<int64_t>> m_word_at;
     bool m_all_plain{false}, m_any_typo_off{false};
     std::unordered_map<std::string, std::vector<std::pair<ordinal, uint32_t>>> m_pairs;
-    std::unordered_map<std::string, std::unique_ptr<prefix_rank_sets>> m_prefix_ranks;   // by start, this search's
-    std::unordered_map<std::string, std::unique_ptr<term_place_sets>> m_term_places;
-    std::unordered_map<std::string, std::unique_ptr<pair_sets>> m_pairs_kept;
-    std::unordered_map<std::string, std::unique_ptr<bitmap>> m_alone;
-    std::unordered_map<std::string, std::unique_ptr<start_sets>> m_starts;
+    std::unordered_map<std::string, std::shared_ptr<const prefix_rank_sets>> m_prefix_ranks;   // by start, this search's
+    std::unordered_map<std::string, std::shared_ptr<const term_place_sets>> m_term_places;
+    std::unordered_map<std::string, std::shared_ptr<const pair_sets>> m_pairs_kept;
+    std::unordered_map<std::string, std::shared_ptr<const bitmap>> m_alone;
+    std::unordered_map<std::string, std::shared_ptr<const start_sets>> m_starts;
     std::string m_fields_key;   // the searchable fields and their weights, a segment's kept ranks are for
 };
 

@@ -219,6 +219,25 @@ struct view
         size_t bytes{0};
     };
     mutable docs_memo docs_kept;
+    // What a search joins from every segment's kept groups (search.cpp: a start's ranks, a word's places and starts,
+    // a pair's proximity), kept with the view for the next search: joining them was an eighth of a keystroke.  At most
+    // 256 MiB, then begun again; a copy of the view starts with none.
+    struct joined_memo
+    {
+        joined_memo() = default;
+        joined_memo(const joined_memo&) {}
+        joined_memo& operator=(const joined_memo&)
+        {
+            std::lock_guard lock(mu);
+            made.clear();
+            bytes = 0;
+            return *this;
+        }
+        std::mutex mu;
+        std::unordered_map<std::string, std::shared_ptr<const void>> made;
+        size_t bytes{0};
+    };
+    mutable joined_memo joined_kept;
 };
 
 // The live fields' values at one moment: per field, its values as values_ref() gives them, the one place a live
