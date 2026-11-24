@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Four refusals are new, and a setup that relied on what they refuse needs a change:
+Five refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -18,7 +18,10 @@ Four refusals are new, and a setup that relied on what they refuse needs a chang
   addresses (100.64.0.0/10) are served;
 - a broker's `--persistent on` is refused: `--persistent` alone keeps its snapshot
   under the state directory, and `--persistent /path` names a file of its own
-  (in a setup's Lua, `persistent = true` and `persistent = "/path"`).
+  (in a setup's Lua, `persistent = true` and `persistent = "/path"`);
+- `socketley.cache.command` sends to a cache runtime alone: a script that names a
+  runtime of another type is answered nil and the reason, and that runtime is not
+  sent the bytes.
 
 ### Fixed
 
@@ -45,6 +48,11 @@ Four refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Security
 
+- **A script reaches no runtime but a cache through `socketley.cache.command`**:
+  it sent any bytes to any runtime, so a script could ask a storage runtime for
+  its users and their password hashes, which `socketley.storage` keeps from
+  scripts. Now a runtime known to be of another type is refused by name, and the
+  request goes as a client's bytes passed on, which only a cache serves.
 - **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
   requests and byte-range locks had no limit. Now a session holds 16,384 opens and
   1,024 trees, a connection 64 sessions and 1,024 waiting requests, a LOCK 64 ranges

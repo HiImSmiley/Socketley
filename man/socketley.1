@@ -25129,7 +25129,9 @@ the value or
 for a
 .BR get .
 nil and the reason when the answer is not coming, as for no runtime of that
-name. Inside a callback that can wait, and in a web page, it waits; anywhere
+name. It is sent to a cache runtime alone: a runtime of another type is
+refused, with nil and a reason that names it, and is not sent the command.
+Inside a callback that can wait, and in a web page, it waits; anywhere
 else the last argument is a function that is called with the answer. A server
 with
 .B \-\-cache

@@ -1,6 +1,7 @@
 #pragma once
 // socketley.cache.command(runtime, line [, callback]): one command of a cache runtime's text protocol, answered with
-// what the cache said, from any runtime that has a script, as a server's self.cache asks the cache it links.
+// what the cache said, from any runtime that has a script, as a server's self.cache asks the cache it links. It is
+// sent to a cache alone: a runtime of another type is refused, so a script cannot write another's request bytes.
 #ifndef SOCKETLEY_NO_LUA
 
 #include <string>

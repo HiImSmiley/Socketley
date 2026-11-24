@@ -81,7 +81,8 @@ lua_request_client::mode lua_request_client::refuse(std::string why)
     return mode::refused;
 }
 
-lua_request_client::mode lua_request_client::send(lua_State* L, int tag, std::string_view target, std::string payload)
+lua_request_client::mode lua_request_client::send(lua_State* L, int tag, std::string_view target, std::string payload,
+                                                 bool relayed)
 {
     auto* mgr = m_owner.get_runtime_manager();
     if (!mgr)
@@ -109,7 +110,7 @@ lua_request_client::mode lua_request_client::send(lua_State* L, int tag, std::st
                           "else");
     }
     const uint64_t cookie = m_next++;
-    if (!mgr->requests().post(this, cookie, target, std::move(payload), request_class::client))
+    if (!mgr->requests().post(this, cookie, target, std::move(payload), request_class::client, relayed))
     {
         if (p.ref != LUA_NOREF)
             luaL_unref(L, LUA_REGISTRYINDEX, p.ref);

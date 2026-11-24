@@ -57,8 +57,9 @@ protected:
 
     mode refuse(std::string why);
     // Posts `payload` to `target` and keeps what its reply goes to: the callback passed last, or the coroutine that
-    // waits.
-    mode send(lua_State* L, int tag, std::string_view target, std::string payload);
+    // waits. `relayed` stamps it as a client's bytes passed on, which only a cache serves (request_sink::takes_relayed)
+    // and no verb: the target judges, in whatever process it lives.
+    mode send(lua_State* L, int tag, std::string_view target, std::string payload, bool relayed = false);
 
     lua_context&      m_ctx;
     runtime_instance& m_owner;

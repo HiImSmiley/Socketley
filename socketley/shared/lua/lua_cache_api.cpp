@@ -2,6 +2,9 @@
 
 #include "lua_cache_api.h"
 
+#include "../runtime/runtime_instance.h"
+#include "../runtime/runtime_manager.h"
+
 namespace
 {
 
@@ -32,7 +35,16 @@ lua_cache_client::mode lua_cache_client::begin(lua_State* L, int)
     const char* c = lua_tolstring(L, 2, &cn);
     if (tn == 0 || cn == 0)
         return refuse(command_usage);
-    return send(L, 0, std::string_view(t, tn), std::string(c, cn));
+    const std::string_view target(t, tn);
+    // A cache's command line, and nothing else's: bytes to a storage runtime would be its storage_rpc, the users
+    // and their password hashes that socketley.storage keeps from a script among them. A runtime the map knows to be
+    // another type is refused here, by name; one it does not know yet, or wrongly, the target refuses itself, since
+    // the request goes stamped as a client's bytes passed on, which only a cache takes (as a server's --cache).
+    if (auto* mgr = m_owner.get_runtime_manager())
+        if (const runtime_instance* rt = mgr->get(target); rt && rt->get_type() != runtime_cache)
+            return refuse(std::string(target) + " is a " + type_to_string(rt->get_type()) +
+                          " runtime; socketley.cache.command sends only to a cache runtime");
+    return send(L, 0, target, std::string(c, cn), true);
 }
 
 int lua_cache_client::push_values(lua_State* L, int, request_status st, std::string_view reply)
