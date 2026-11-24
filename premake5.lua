@@ -3601,6 +3601,39 @@ project "fuzz_proxy_tunnel"
 -- stays three translation units.  liburing is a link dependency only — the
 -- target never opens a ring.
 
+-- ─── Fuzz: a stream partition's start after a crash (segment log recovery) ───
+
+project "fuzz_segment_recover"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+    links { "uring:static" }
+
+    files {
+        "test/fuzz/fuzz_segment_recover.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/persist/segment_log.cpp",
+        "socketley/shared/persist/segment_log_batch.cpp",
+        "socketley/shared/persist/segment_log_codec.cpp",
+        "socketley/shared/persist/segment_log_files.cpp",
+        "socketley/shared/persist/segment_log_index.cpp",
+        "socketley/shared/persist/segment_log_recover.cpp",
+        "socketley/shared/loop/event_loop.cpp",
+        "socketley/shared/net/orderly_close.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/gzip.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/util/snappy.cpp",
+        "socketley/shared/util/zstd.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_event_loop"
     kind "ConsoleApp"
     language "C++"

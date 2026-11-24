@@ -320,6 +320,7 @@ fuzz_corpus_of() {
         fuzz_stream_routes)  corpus=streamroutes ;;
         fuzz_decompress)     corpus=decompress ;;
         fuzz_body_coding)    corpus=bodycoding ;;
+        fuzz_segment_recover) corpus=segmentlog ;;
         fuzz_protobuf_wire)  corpus=protobufwire ;;
         fuzz_worker_chan)    corpus=workerchan ;;
         fuzz_search_tokenizer) corpus=searchtokenizer ;;

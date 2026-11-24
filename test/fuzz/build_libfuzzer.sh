@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram fuzz_segment_recover"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -468,6 +468,24 @@ want fuzz_proxy_tunnel && build fuzz_proxy_tunnel "$ROOT/test/fuzz/fuzz_proxy_tu
 # fuzz_event_loop is premake's three translation units and one system library,
 # and it never opens a ring, so -luring is a link-time dependency only and the
 # binary runs anywhere.
+want fuzz_segment_recover && build fuzz_segment_recover "$ROOT/test/fuzz/fuzz_segment_recover.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_batch.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_codec.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_files.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_index.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_recover.cpp" \
+    "$ROOT/socketley/shared/loop/event_loop.cpp" \
+    "$ROOT/socketley/shared/net/orderly_close.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" \
+    "$ROOT/socketley/shared/util/gzip.cpp" \
+    "$ROOT/socketley/shared/util/inflate.cpp" \
+    "$ROOT/socketley/shared/util/deflate.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" \
+    "$ROOT/socketley/shared/util/snappy.cpp" \
+    "$ROOT/socketley/shared/util/zstd.cpp" \
+    -luring
+
 want fuzz_event_loop && build fuzz_event_loop \
     "$ROOT/test/fuzz/fuzz_event_loop.cpp" "$ROOT/socketley/shared/loop/event_loop.cpp" \
     "$ROOT/socketley/shared/net/orderly_close.cpp" -luring
