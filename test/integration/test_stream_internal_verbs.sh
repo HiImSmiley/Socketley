@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
-# The verbs a stream's own shards and nodes send each other are refused from any other runtime of the daemon (B.90):
-# another runtime's script reaches a stream through the request channel (socketley.cache.command names any runtime
-# and sends its bytes as they are), and the channel stamps who asks. A web runtime's .lua page sends the stream the
-# command marker and a verb.
+# Another runtime of the daemon asks a stream as itself, stamped by the request channel, and is judged as such (B.90):
+# a web runtime's .lua page makes a topic through socketley.stream.create_topic, refused without an --acl that grants
+# it, at the node it asked and at one that does not lead the controller alike. The verbs a stream's own shards and
+# nodes send each other are no script's to send at all since socketley.cache.command reaches caches alone; the gate
+# that refuses them to another runtime is test_stream's ("a stream's internal verbs are taken from ...").
 #
 # What each part would catch:
-#   * another runtime writing a transaction's markers, releasing a partition, forging a lease or overwriting a share
-#     group's state (the gate taken out of stream_run::command)
-#   * a stream's public verbs refused to another runtime as well (the gate too wide)
+#   * a topic made by another runtime that no --acl allows
 #   * a topic made by another runtime through a node that does not lead the controller: the node forwarded the
 #     command as its own (the node link's) instead of judging the runtime that asked (B.90, a P2 defect)
+#   * a stream's public verbs refused to another runtime (the topics it lists)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -31,18 +31,16 @@ PS=$((SL_PORT_BASE + 1650))
 PW=$((SL_PORT_BASE + 1651))
 trap 'daemon_stop' EXIT
 W="$T/site"; mkdir -p "$W"
-# The verb's number from the query, the stream's command marker before it and zeros after (the gate answers before
-# the arguments are read).
-cat > "$W/verb.lua" <<'EOF'
-local v, err = socketley.cache.command("s", "\2skl-stream\n" .. string.char(tonumber(req.get.v)) .. string.rep("\0", 64))
+# A topic of the query's name made at the runtime the query names, through the script API.
+cat > "$W/topic.lua" <<'EOF'
+local v, err = socketley.stream.create_topic(req.get.rt, req.get.name)
 echo(tostring(v or err))
 EOF
-# topic_create of a name, as the CLI encodes it (little-endian lengths), to the runtime the query names.
-cat > "$W/topic.lua" <<'EOF'
-local function le32(n) return string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256, math.floor(n / 16777216) % 256) end
-local name = req.get.name
-local v, err = socketley.cache.command(req.get.rt, "\2skl-stream\n" .. string.char(2) .. le32(#name) .. name .. le32(1) .. le32(0))
-echo(tostring(v or err))
+# The topics of the runtime the query names, a public verb.
+cat > "$W/topics.lua" <<'EOF'
+local v, err = socketley.stream.topics(req.get.rt)
+-- A table of name -> partitions.
+if type(v) == "table" then local names = {} for name in pairs(v) do names[#names + 1] = name end echo(table.concat(names, " ")) else echo(tostring(v or err)) end
 EOF
 echo 'echo("quick")' > "$W/quick.lua"
 daemon_start "$BIN"
@@ -52,14 +50,8 @@ daemon_start "$BIN"
 for _ in $(seq 1 50); do [ "$(curl -s "http://127.0.0.1:$PW/quick.lua")" = quick ] && break; sleep 0.1; done
 "$BIN" s topic create orders --partitions 1 >/dev/null 2>&1
 
-verb() { curl -s --max-time 10 "http://127.0.0.1:$PW/verb.lua?v=$1"; }
-for v in "48 txn_marker" "38 partition_release" "45 lease" "53 share_state_write"; do
-    set -- $v
-    out=$(verb "$1")
-    grep -q "may not send" <<<"$out" && ok || bad "another runtime sending $2 ($1) is refused" "$out"
-done
-out=$(verb 1)
-grep -q "orders" <<<"$out" && ok || bad "and a public verb (topics) is answered it all the same" "$out"
+out=$(curl -s --max-time 10 "http://127.0.0.1:$PW/topics.lua?rt=s")
+grep -q "orders" <<<"$out" && ok || bad "another runtime is answered a public verb (topics)" "$out"
 out=$(curl -s --max-time 10 "http://127.0.0.1:$PW/topic.lua?rt=s&name=made-by-w")
 grep -q "may not change the topics" <<<"$out" && ok || bad "another runtime without an --acl for it makes no topic" "$out"
 

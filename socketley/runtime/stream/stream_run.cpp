@@ -3836,22 +3836,11 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     {
         const std::string& from = request_channel::serving().from;
         m_actor = from.empty() ? "Runtime:socketley" : "Runtime:" + from;
-        // What the stream's own shards and nodes say to each other is taken from them (and the daemon) alone: another
-        // runtime's script naming one would write a transaction's markers, let a partition go, or forge a lease.
-        switch (static_cast<verb>(v))
-        {
-            case verb::topics_changed: case verb::cluster_isr: case verb::producer_ids: case verb::partition_release:
-            case verb::shard_load: case verb::lease: case verb::relay: case verb::txn_allow: case verb::txn_marker:
-            case verb::txn_group_marker: case verb::txn_topic: case verb::internal_topic: case verb::share_state_read:
-            case verb::share_state_write: case verb::share_reset: case verb::txn_add: case verb::replica_sizes:
-            case verb::node_sizes:
-                if (!from.empty() && from != m_owner.get_name())
-                    return answer("error: Runtime:" + from + " may not send " + std::string(m_owner.get_name()) +
-                                  " what only its own shards and nodes do");
-                break;
-            default:
-                break;
-        }
+        // What the stream's own shards and nodes say to each other is taken from them (and the daemon) alone
+        // (stream_command.h may_send).
+        if (!may_send(static_cast<verb>(v), from, m_owner.get_name()))
+            return answer("error: Runtime:" + from + " may not send " + std::string(m_owner.get_name()) +
+                          " what only its own shards and nodes do");
     }
     // In a cluster, topics are made, changed and deleted at the controller's node: a command for that here, at a node
     // that does not lead it, goes there.

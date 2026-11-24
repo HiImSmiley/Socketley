@@ -17,6 +17,7 @@
 #include "runtime/stream/stream_partitioner.h"
 #include "runtime/stream/stream_quota.h"
 #include "runtime/stream/stream_topics.h"
+#include "shared/ipc/stream_command.h"
 #include "shared/persist/segment_log_batch.h"
 
 namespace k = socketley::kafka;
@@ -959,4 +960,38 @@ TEST_CASE("the disk guard takes a filesystem that reports no size for one it kno
     // With 1 GiB free: not low.
     fs.f_bavail = (1u << 30) / 4096;
     CHECK_FALSE(ss::disk_low(fs, 256u << 20));
+}
+
+TEST_CASE("a stream's internal verbs are taken from its own shards and nodes and the daemon alone (B.90)")
+{
+    namespace ss = socketley::stream;
+    using ss::verb;
+    // Every internal verb: refused to another runtime, taken from the stream itself and from the daemon (empty).
+    const verb internal[] = {verb::topics_changed, verb::cluster_isr, verb::producer_ids, verb::partition_release,
+                             verb::shard_load, verb::lease, verb::relay, verb::txn_allow, verb::txn_marker,
+                             verb::txn_group_marker, verb::txn_topic, verb::internal_topic, verb::share_state_read,
+                             verb::share_state_write, verb::share_reset, verb::txn_add, verb::replica_sizes,
+                             verb::node_sizes};
+    for (const verb v : internal)
+    {
+        CAPTURE(static_cast<int>(v));
+        CHECK(ss::internal_verb(v));
+        CHECK_FALSE(ss::may_send(v, "w", "s"));
+        CHECK_FALSE(ss::may_send(v, "s2", "s"));
+        CHECK(ss::may_send(v, "s", "s"));
+        CHECK(ss::may_send(v, "", "s"));
+    }
+    // Every other verb of the 255 is a public one any runtime may send (its own checks, the ACL, still apply).
+    size_t public_verbs = 0;
+    for (int i = 1; i < 256; ++i)
+    {
+        const auto v = static_cast<verb>(i);
+        if (ss::internal_verb(v))
+            continue;
+        ++public_verbs;
+        CHECK(ss::may_send(v, "w", "s"));
+    }
+    CHECK(public_verbs == 255 - std::size(internal));
+    CHECK(ss::may_send(verb::topics, "w", "s"));
+    CHECK(ss::may_send(verb::topic_create, "w", "s"));
 }

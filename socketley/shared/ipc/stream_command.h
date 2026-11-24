@@ -90,6 +90,30 @@ enum class verb : uint8_t
                          // -> a line each in order, "<p> <offset>" or "error: ..."
 };
 
+// What a stream's own shards and nodes say to each other, taken from them (and the daemon) alone: another runtime
+// naming one would write a transaction's markers, let a partition go, or forge a lease (B.90).
+constexpr bool internal_verb(verb v)
+{
+    switch (v)
+    {
+        case verb::topics_changed: case verb::cluster_isr: case verb::producer_ids: case verb::partition_release:
+        case verb::shard_load: case verb::lease: case verb::relay: case verb::txn_allow: case verb::txn_marker:
+        case verb::txn_group_marker: case verb::txn_topic: case verb::internal_topic: case verb::share_state_read:
+        case verb::share_state_write: case verb::share_reset: case verb::txn_add: case verb::replica_sizes:
+        case verb::node_sizes:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Whether the runtime the request channel stamped (`from`, empty for the daemon) may send `v` to the stream `owner`:
+// a public verb any runtime, an internal one the stream's own shards and nodes (stamped with its name) and the daemon.
+inline bool may_send(verb v, std::string_view from, std::string_view owner)
+{
+    return !internal_verb(v) || from.empty() || from == owner;
+}
+
 inline std::string command(verb v)
 {
     socketley::bytes::writer w(command_prefix);
