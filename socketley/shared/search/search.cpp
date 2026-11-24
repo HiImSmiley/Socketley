@@ -584,6 +584,51 @@ public:
         it->second = std::move(out);
         return *it->second;
     }
+    // The documents with a searchable field that is `w` alone (the word at its place 0, the field one word long):
+    // what the exactness rule calls an exact match of a one-word query.  Over every segment, this view's deletions out.
+    const bitmap& alone_in_field(const std::string& w)
+    {
+        auto [it, made] = m_alone.try_emplace(w);
+        if (!made)
+            return *it->second;
+        auto out = std::make_unique<bitmap>();
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const std::string key = "alone:" + w + '\0' + fields_key();
+            auto one = kept_derived<bitmap>(s, key);
+            if (!one)
+            {
+                std::vector<ordinal> docs;
+                if (const size_t at = s.first_word_at_or_after(w); at < s.words.size() && s.words[at] == w)
+                {
+                    const segment::posting pv = s.posting_of(at);
+                    for (size_t e = 0; e < pv.docs.size(); ++e)
+                        for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                        {
+                            if (pos_at(*p) != 0 || !searchable(*p))
+                                continue;
+                            const int64_t l = s.local(pv.docs[e]);
+                            bool alone = false;
+                            if (l >= 0)
+                                for (const uint32_t x : s.fields_of(static_cast<size_t>(l)))
+                                    alone = alone || ((x >> 16) == pos_fid(*p) && (x & 0xffff) == 1);
+                            if (alone)
+                            {
+                                docs.push_back(pv.docs[e]);
+                                break;
+                            }
+                        }
+                }
+                auto made_one = std::make_shared<bitmap>(bitmap::from_sorted(docs));
+                one = keep_derived(s, key, made_one, key.size() + 64 + made_one->memory());
+            }
+            const bitmap& gone = *m_v.deleted[i];
+            *out |= gone.empty() ? *one : *one - gone;
+        }
+        it->second = std::move(out);
+        return *it->second;
+    }
     // A word followed by a term: the documents by the least proximity cost of the two, over every segment.
     const pair_sets& pair_costs(const std::string& left, const std::string& right, bool range)
     {
@@ -1037,6 +1082,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<prefix_rank_sets>> m_prefix_ranks;   // by start, this search's
     std::unordered_map<std::string, std::unique_ptr<term_place_sets>> m_term_places;
     std::unordered_map<std::string, std::unique_ptr<pair_sets>> m_pairs_kept;
+    std::unordered_map<std::string, std::unique_ptr<bitmap>> m_alone;
     std::string m_fields_key;   // the searchable fields and their weights, a segment's kept ranks are for
 };
 
@@ -3545,6 +3591,42 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                 stack.pop_back();
                 return;
             }
+        }
+    // The exactness rule over a bucket of one word alone, typed as one word: a field that is the word alone, a field
+    // that starts with it, the word as typed, and none -- the groups as rank_of() scores them, from sets.
+    if (kind == rule_kind::exactness && !legacy)
+        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()) &&
+                                                       m_q.terms[0].words.size() == 1 && !m_q.terms[0].words[0].empty())
+        {
+            const std::string& w = m_q.terms[0].words[0];
+            bitmap rest = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+            const bitmap& typed = m_words.docs(w, false);
+            bitmap at0;
+            for (const auto& [b, set] : m_words.term_places(w, false).at)
+                if (b == 0)
+                    at0 = set & typed;
+            bitmap groups[4];
+            groups[0] = m_words.alone_in_field(w) & typed & rest;
+            rest -= groups[0];
+            groups[1] = at0 & rest;
+            rest -= groups[1];
+            groups[2] = typed & rest;
+            groups[3] = rest - groups[2];
+            const uint64_t ranks[4][2] = {{3, 3}, {2, 3}, {2, 6}, {1, 6}};   // (rank, max) as rank_of() gives them
+            for (int g = 0; g < 4 && !m_stop && m_out.size() < m_need; ++g)
+            {
+                if (groups[g].empty())
+                    continue;
+                std::vector<ordinal> group = groups[g].to_vector();
+                score_part part;
+                part.key = r;
+                part.rank = ranks[g][0];
+                part.max_rank = ranks[g][1];
+                stack.push_back(std::move(part));
+                bucket_sort(group, rule + 1, stack);
+                stack.pop_back();
+            }
+            return;
         }
     if ((kind == rule_kind::attribute_rank || kind == rule_kind::word_position) && !legacy)
         if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()) &&
