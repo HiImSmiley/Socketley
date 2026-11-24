@@ -787,23 +787,27 @@ bool parse_zone(std::string_view text, std::string_view origin_hint, zone& z, st
             return false;
         }
     }
-    for (const auto& [name, nd] : z.names)
-        for (const auto& c : cuts)
-        {
-            if (!is_subdomain(name, c))
-                continue;
-            for (const auto& s : nd.sets)
+    // Each name against the cuts at or above it, found by walking its parents to the apex: against every cut it
+    // was names x cuts (a TLD of 100,000 delegations: 2*10^10 comparisons, minutes at load).
+    if (!cuts.empty())
+        for (const auto& [name, nd] : z.names)
+            for (std::string_view c = name; c.size() > z.origin.size(); c = parent(c))
             {
-                const bool glue = s.type == type::A || s.type == type::AAAA;
-                const bool at_cut = name == c && (s.type == type::NS || s.type == type::DS);
-                if (!glue && !at_cut)
+                const auto at = z.names.find(c);
+                if (at == z.names.end() || !at->second.cut)
+                    continue;
+                for (const auto& s : nd.sets)
                 {
-                    why = to_text(name) + " is delegated by the NS records of " + to_text(c) +
-                          ", so it can hold only addresses for those servers";
-                    return false;
+                    const bool glue = s.type == type::A || s.type == type::AAAA;
+                    const bool at_cut = name == c && (s.type == type::NS || s.type == type::DS);
+                    if (!glue && !at_cut)
+                    {
+                        why = to_text(name) + " is delegated by the NS records of " + to_text(c) +
+                              ", so it can hold only addresses for those servers";
+                        return false;
+                    }
                 }
             }
-        }
 
     // The names between each name and the apex exist too, empty.
     std::vector<std::string> owners;
@@ -1085,8 +1089,42 @@ size_t add_extra(zone& z, const extra_records& x)
     return added;
 }
 
+void zone_set::index()
+{
+    m_by_origin.clear();
+    m_by_origin.reserve(zones.size());
+    for (const auto& z : zones)
+        m_by_origin.emplace(std::string_view(z->origin), z.get());
+    m_indexed = zones.size();
+}
+
+const zone* zone_set::of_origin(std::string_view origin) const
+{
+    if (m_indexed == zones.size())
+    {
+        const auto it = m_by_origin.find(origin);
+        return it == m_by_origin.end() ? nullptr : it->second;
+    }
+    for (const auto& z : zones)
+        if (z->origin == origin)
+            return z.get();
+    return nullptr;
+}
+
 const zone* zone_set::find(std::string_view name) const
 {
+    if (m_indexed == zones.size())
+    {
+        // The longest suffix of the name that is a zone's origin: the name itself, then each parent up to the root.
+        for (std::string_view s = name;;)
+        {
+            if (const auto it = m_by_origin.find(s); it != m_by_origin.end())
+                return it->second;
+            if (s.size() <= 1)
+                return nullptr;
+            s = parent(s);
+        }
+    }
     const zone* best = nullptr;
     for (const auto& z : zones)
         if (is_subdomain(name, z->origin) && (!best || z->origin.size() > best->origin.size()))

@@ -181,16 +181,19 @@ bool load_all(const std::vector<std::string>& paths, zone_set& out, std::string&
               const zone_reuse* reuse = nullptr)
 {
     out.zones.clear();
+    // The origins so far, for the check that none is served twice: a walk over the zones for each was quadratic.
+    std::unordered_map<std::string_view, const zone*> seen;
+    seen.reserve(paths.size());
     for (const auto& p : paths)
     {
         if (const auto it = reuse ? reuse->find(p) : zone_reuse::const_iterator{}; reuse && it != reuse->end())
         {
-            for (const auto& other : out.zones)
-                if (other->origin == it->second->origin)
-                {
-                    why = p + ": " + to_text(it->second->origin) + " is already served from " + other->path;
-                    return false;
-                }
+            if (const auto other = seen.find(it->second->origin); other != seen.end())
+            {
+                why = p + ": " + to_text(it->second->origin) + " is already served from " + other->second->path;
+                return false;
+            }
+            seen.emplace(std::string_view(it->second->origin), it->second.get());
             out.zones.push_back(it->second);
             continue;
         }
@@ -204,14 +207,15 @@ bool load_all(const std::vector<std::string>& paths, zone_set& out, std::string&
             why = p + ": " + why;
             return false;
         }
-        for (const auto& other : out.zones)
-            if (other->origin == z->origin)
-            {
-                why = p + ": " + to_text(z->origin) + " is already served from " + other->path;
-                return false;
-            }
+        if (const auto other = seen.find(z->origin); other != seen.end())
+        {
+            why = p + ": " + to_text(z->origin) + " is already served from " + other->second->path;
+            return false;
+        }
+        seen.emplace(std::string_view(z->origin), z.get());
         out.zones.push_back(std::move(z));
     }
+    out.index();
     return true;
 }
 
@@ -1994,10 +1998,18 @@ void dns_run::read_zones(reload_job& j, const zone_signer* sign)
         return;
     }
     j.next->zones.clear();
+    // The origins taken so far, and the prior set's by origin with its path, for the checks that no zone is served
+    // twice: walks over every zone for each were quadratic.
+    std::unordered_map<std::string_view, bool> taken;
+    std::unordered_map<std::string_view, const std::string*> prior;
+    taken.reserve(j.paths.size());
+    for (const auto& o : j.prior->zones)
+        prior.emplace(std::string_view(o->origin), &o->path);
     for (const auto& p : j.paths)
     {
         if (const auto it = j.reuse.find(p); it != j.reuse.end())
         {
+            taken.emplace(std::string_view(it->second->origin), true);
             j.next->zones.push_back(it->second);
             continue;
         }
@@ -2009,15 +2021,14 @@ void dns_run::read_zones(reload_job& j, const zone_signer* sign)
             add_extra(*z, j.extra);
             if (sign && *sign && !(*sign)(*z, ignored))
                 sound = false;
-            for (const auto& other : j.next->zones)
-                if (other->origin == z->origin)
-                    sound = false;
-            for (const auto& o : j.prior->zones)
-                if (o->path != p && o->origin == z->origin)
-                    sound = false;
+            if (taken.contains(z->origin))
+                sound = false;
+            if (const auto o = prior.find(z->origin); o != prior.end() && *o->second != p)
+                sound = false;
         }
         if (sound)
         {
+            taken.emplace(std::string_view(z->origin), true);
             j.next->zones.push_back(std::move(z));
             continue;
         }
@@ -2030,6 +2041,7 @@ void dns_run::read_zones(reload_job& j, const zone_signer* sign)
                     j.broken.emplace_back(p, now);
             }
     }
+    j.next->index();
     note_reused();
 }
 

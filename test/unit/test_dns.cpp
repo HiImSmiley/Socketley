@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "shared/dns/svcb.h"
+#include <chrono>
 #include <array>
 
 #include <algorithm>
@@ -1459,4 +1460,77 @@ TEST_CASE("validator: a parent's no-DS proof -- the cut found, records of 65,535
     CHECK_FALSE(p.matched);
     CHECK(p.spent);
     CHECK(b.hashes == 0);
+}
+
+TEST_CASE("zones: a set finds the longest zone a name is in, by its index as by a walk, and 100,000 zones are found at once")
+{
+    const auto mk = [](const std::string& origin) {
+        zone z;
+        std::string why;
+        const std::string text = "$ORIGIN " + origin + "\n$TTL 60\n@ SOA ns h 1 1 1 1 1\n@ NS ns\nns A 192.0.2.1\n";
+        REQUIRE_MESSAGE(parse_zone(text, {}, z, why), why);
+        return std::make_shared<zone>(std::move(z));
+    };
+    zone_set zs;
+    for (const char* o : {"lab.", "example.lab.", "sub.example.lab.", "other.lab."})
+        zs.zones.push_back(mk(o));
+    std::string w;
+    const auto found = [&](const char* name) {
+        REQUIRE(name_from_text(name, {}, w));
+        const zone* z = zs.find(w);
+        return z ? to_text(z->origin) : std::string("none");
+    };
+    // Unindexed: the walk.
+    CHECK(found("www.sub.example.lab.") == "sub.example.lab.");
+    CHECK(found("www.example.lab.") == "example.lab.");
+    CHECK(found("x.lab.") == "lab.");
+    CHECK(found("www.example.com.") == "none");
+    zs.index();
+    CHECK(found("www.sub.example.lab.") == "sub.example.lab.");
+    CHECK(found("a.b.c.sub.example.lab.") == "sub.example.lab.");
+    CHECK(found("www.example.lab.") == "example.lab.");
+    CHECK(found("example.lab.") == "example.lab.");
+    CHECK(found("x.lab.") == "lab.");
+    CHECK(found("www.example.com.") == "none");
+    REQUIRE(name_from_text("other.lab.", {}, w));
+    REQUIRE(zs.of_origin(w) != nullptr);
+    // A zone added after the index: the walk again, until index() sees it.
+    zs.zones.push_back(mk("new.lab."));
+    CHECK(found("www.new.lab.") == "new.lab.");
+
+    zone_set big;
+    for (int i = 0; i < 100000; ++i)
+        big.zones.push_back(mk("z" + std::to_string(i) + ".cold."));
+    big.index();
+    const auto t0 = std::chrono::steady_clock::now();
+    int hits = 0;
+    for (int i = 0; i < 100000; ++i)
+    {
+        REQUIRE(name_from_text(("www.z" + std::to_string(i) + ".cold.").c_str(), {}, w));
+        hits += big.find(w) != nullptr;
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(hits == 100000);
+    // 100,000 finds over 100,000 zones: by the walk, 10^10 comparisons; by the index, well under a second.
+    CHECK(ms < 2000);
+}
+
+TEST_CASE("zones: a TLD of 100,000 delegations reads in a moment, and a record below a cut that is not glue is still refused")
+{
+    std::string text = "$ORIGIN cold.\n$TTL 60\n@ SOA ns h 1 1 1 1 1\n@ NS ns\nns A 192.0.2.1\n";
+    for (int i = 0; i < 100000; ++i)
+        text += "z" + std::to_string(i) + " NS ns.z" + std::to_string(i) + "\nns.z" + std::to_string(i) + " A 192.0.2.2\n";
+    zone z;
+    std::string why;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE_MESSAGE(parse_zone(text, {}, z, why), why);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    // Each name against every cut was 2*10^10 comparisons; against the cuts above it, a few each.
+    CHECK(ms < 3000);
+    CHECK(z.has_cuts);
+    zone bad;
+    CHECK_FALSE(parse_zone("$ORIGIN cold.\n$TTL 60\n@ SOA ns h 1 1 1 1 1\n@ NS ns\nns A 192.0.2.1\nz1 NS ns.z1\n"
+                           "ns.z1 A 192.0.2.2\nwww.z1 TXT \"not glue\"\n",
+                           {}, bad, why));
+    CHECK(why.find("delegated by the NS records of z1.cold.") != std::string::npos);
 }

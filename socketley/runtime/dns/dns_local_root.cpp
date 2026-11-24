@@ -225,10 +225,12 @@ void resolve_role::load_root()
     {
         m_root_zone.reset();
         m_root_set.zones.clear();
+        m_root_set.index();
         return;
     }
     m_root_zone = z;
     m_root_set.zones = {z};
+    m_root_set.index();
 }
 
 void resolve_role::follow_root()
@@ -244,6 +246,7 @@ void resolve_role::follow_root()
                   "servers are asked until a new one is transferred").c_str());
         m_root_zone.reset();
         m_root_set.zones.clear();
+        m_root_set.index();
     }
     if (!m_lists_leader || m_root_busy || m_root_next_ms == 0 || now_ms() < m_root_next_ms)
         return;

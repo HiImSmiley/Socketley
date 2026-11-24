@@ -168,8 +168,17 @@ std::string extra_within(const zone& z, const extra_records& x);
 struct zone_set
 {
     std::vector<std::shared_ptr<const zone>> zones;
-    // The zone `name` is in, or none.
+    // The zone `name` is in, or none: by the index, a lookup for each of the name's suffixes, once index() has seen
+    // every zone; else by a walk over them all (100,000 zones were 100,000 comparisons a question).
     const zone* find(std::string_view name) const;
+    // The zone of exactly this origin, or none.
+    const zone* of_origin(std::string_view origin) const;
+    // Builds the index for `zones` as they are now; called whenever they change.
+    void index();
+
+private:
+    std::unordered_map<std::string_view, const zone*> m_by_origin;
+    size_t m_indexed{static_cast<size_t>(-1)};
 };
 
 }   // namespace socketley::dns

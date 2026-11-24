@@ -25,6 +25,12 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Fixed
 
+- A dns runtime with many zones is fast to start and to ask: a name's zone is found by an index
+  and not by comparing it with every zone, a zone file with many delegations is read in a moment
+  (each name checked against the cuts above it, not against every cut), and a runtime whose
+  configuration is larger than 4 MiB (100,000 zone files) is handed it. 100,000 zones are served
+  4 s after the start; one TLD of 100,000 delegations was 37 s and kept the daemon busy for minutes.
+
 - A referral that names many servers without glue (NXNS) costs at most three lookups of them for each
   delegation; a resolver asked about one went on to look up twelve of a hundred.
 

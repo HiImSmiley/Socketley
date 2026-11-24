@@ -815,7 +815,10 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
             m_map_gen_held = gen;
     }
 
-    if (!write_frame(worker_proto::frame(worker_proto::frame_type::config, m_config_json)))
+    // The config is what the child waits for, and may be larger than the backlog a frame nobody waits on is held to
+    // (a dns runtime of 100,000 zones: 5 MB of paths behind the map and the cluster view): admitted as one owed.
+    if (std::string cfg = worker_proto::frame(worker_proto::frame_type::config, m_config_json);
+        !write_frame(cfg, owed_cap(cfg.size())))
     {
         LOG_ERROR("proxy supervisor: could not send config to worker");
         shutdown();
@@ -969,7 +972,8 @@ void proxy_supervisor::send_config(std::string_view json)
     // in it.  What the worker does with a second one is its decision and not
     // this side's: it takes the limits it reads per operation and leaves the
     // rest for the next start.
-    if (!write_frame(worker_proto::frame(worker_proto::frame_type::config, json))) {}
+    if (std::string cfg = worker_proto::frame(worker_proto::frame_type::config, json);
+        !write_frame(cfg, owed_cap(cfg.size()))) {}
 }
 
 void proxy_supervisor::send_publish_interest(bool on)
