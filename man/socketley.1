@@ -23759,6 +23759,36 @@ access lets every account of
 .B \-\-idp
 search the rest. The provider numbers its changes anew at each start, so a
 start of it sends every account once again.
+.BI source=storage:// storage / bucket
+makes the index follow a bucket's names on a storage runtime whose
+.B \-\-search
+names this runtime, each shard of it asked on its own: a document a key, of
+.BR key ,
+.BR name ,
+.BR folder ,
+.BR dir ,
+.B type
+(as the web interface's facet),
+.B size
+and
+.BR modified ,
+under an id of the shard and the key's digest. Each carries
+.BI "_acl [\(dqb:" storage / bucket \(dq]\fR,
+a token an account of
+.B \-\-idp
+holds only while the storage lets it list the bucket, asked of the storage and
+kept 5 seconds. Each hit of such an account's
+.BI /indexes/ uid /search
+is also checked as a GET of its key would be judged there (a policy's Deny,
+its conditions), kept 5 seconds too, and left out where refused: a page can
+then come short of its limit, and
+.B estimatedTotalHits
+and the facets count what the bucket's token lets in, not what the check
+leaves. Every other way of searching (multi\-search, the Elasticsearch and
+Typesense APIs) holds no
+.B b:
+token and finds none of the bucket's files with an idp token; the master key
+finds them all.
 .B stats
 gives each source's state.
 .BI embedder=ollama: model\fR[\fB@\fIurl\fR]

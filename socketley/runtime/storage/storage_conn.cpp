@@ -152,12 +152,25 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     // --fsync interval and never answer a write without the syncs only a crash of the machine needs.
     m_io.set_relaxed(m_store.options().sync != sync_mode::always);
     m_store.set_drop_guard([this](std::string_view bucket) { return m_mpu.bucket_uploads_busy(bucket); });
+    // A search runtime follows each shard's names where --search names one; its numbers start at this start's
+    // microsecond, above any an earlier run gave.  It rests while --search-builtin is given.
+    if (!m_owner.get_search_builtin() && !m_owner.get_search_runtime().empty())
+        m_feed = std::make_unique<search_feed>(std::string(m_owner.get_name()), m_owner.get_shard_index(),
+                                               std::max<uint32_t>(1, m_owner.get_shards()),
+                                               static_cast<uint64_t>(socketley::wall::now_ms()) * 1000);
     m_store.set_forget_listener([this](const std::string& bucket)
     {
         m_mpu.drop_bucket(bucket);
         m_names.forget(bucket);
+        if (m_feed)
+            m_feed->reload();
     });
-    m_store.set_key_listener([this](const std::string& bucket, const std::string& key) { m_names.changed(bucket, key); });
+    m_store.set_key_listener([this](const std::string& bucket, const std::string& key)
+    {
+        m_names.changed(bucket, key);
+        if (m_feed)
+            m_feed->changed(bucket, key);
+    });
     m_node.set_search_handler([this](std::string_view body, shard_node::fs_reply reply)
     {
         m_names.answer(body, [reply = std::move(reply)](std::string a)

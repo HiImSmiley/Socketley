@@ -629,6 +629,11 @@ private:
     struct db_source
     {
         std::string runtime, collection;
+        // The index it fills, and whom it asks: the runtime, or one shard of it (`<runtime>#<shard>`) where each shard
+        // keeps its own (source=storage://), whose documents' ids begin with the shard and a '-'.
+        std::string index_uid, target;
+        uint32_t shard{0};
+        bool sharded{false};
         std::unique_ptr<socketley::stream::cdc_reader> reader;
         bool asking{false};
         int64_t ask_at_ms{0};
@@ -648,7 +653,41 @@ private:
     void ask_source(const std::string& uid, db_source& s);
     void took_source(const std::string& uid, request_status st, std::string_view reply);
     void apply_source(const std::string& uid, db_source& s);
+    // Keyed by the index, and `<index>#<shard>` for a shard after the first.
     std::map<std::string, db_source> m_sources;
+    // How many shards a sharded source's runtime has, as its shard 0 says; one until it has.
+    std::map<std::string, uint32_t> m_source_shards;
+    // A storage's rights over an index that follows it (source=storage://), for an account of --idp searching it
+    // through /indexes/<uid>/search: the b:<storage>/<bucket> tokens of the buckets the storage lets it list, and
+    // whether it may read each key a hit holds, each asked of the storage and kept 5 seconds (8.4.3).  Every other
+    // way of searching holds no b: token, and finds none of the index's documents.
+    struct storage_check
+    {
+        bool on{false};
+        std::string storage, username;
+        // The keys a hit held that no verdict was kept for, left out of this answer and asked about for the next.
+        std::vector<std::pair<std::string, std::string>> unchecked;   // bucket, key
+    };
+    storage_check m_storage_check;
+    struct kept_rights
+    {
+        std::vector<std::string> tokens;
+        int64_t until_ms{0};
+    };
+    std::map<std::string, kept_rights> m_storage_rights;   // "<storage>\n<username>"
+    std::map<std::string, std::pair<bool, int64_t>> m_storage_verdicts;   // "<storage>\n<username>\n<bucket>\n<key>"
+    std::map<uint64_t, std::function<void(request_status, std::string_view)>> m_storage_asks;
+    // The rounds an answer has been run again for the storage: at most two, the tokens and then the hits' verdicts.
+    int m_storage_rounds{0};
+    // The storage line of `uid`, null for an index that follows none.
+    const schema_line* storage_line(const std::string& uid) const;
+    // Asks the storage for what an answer to `r` lacks -- the asker's tokens, or the verdicts of the keys the last run
+    // left unchecked -- and runs `r` again once it came; true when the answer waits for that.
+    bool storage_wait(const request& r, const std::string& uid, bool verdicts);
+    // The asker's b: tokens for `uid`, as kept; none where they are not.
+    void storage_tokens(const std::string& uid, std::vector<std::string>& tokens) const;
+    // Whether the hit `doc` (its text) of `uid` stays in the answer: only with a kept verdict that it may be read.
+    bool storage_keeps(const std::string& uid, std::string_view doc);
     std::map<uint64_t, std::string> m_source_asks;
     // An index following a stream topic (source=stream://, search_sources.cpp): each partition read from where the
     // index stands, a page at a time, the next asked once the page's tasks are done, where it stands then saved.

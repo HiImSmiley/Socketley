@@ -1278,8 +1278,6 @@ void storage_run::ui_access_body(const std::shared_ptr<conn>& c)
 // letters, in every library the user lists or the one named: folders first, at most 200, each file only where the user
 // may read it. A library every shard's name index answers for is searched there, each shard its own keys, and merged
 // in key order; any other is listed whole, up to the bound an application lists to, one after the other.
-namespace
-{
 
 // What a file is, for the search's type facet: by its content type, else by its name's extension.
 std::string search_family(std::string_view type, std::string_view key)
@@ -1306,8 +1304,6 @@ std::string search_family(std::string_view type, std::string_view key)
             return std::string(f);
     return "other";
 }
-
-}   // namespace
 
 namespace
 {

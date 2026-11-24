@@ -1,4 +1,5 @@
 #include "storage_instance.h"
+#include "../../shared/ipc/call_markers.h"
 #include "sync_runners.h"
 
 #include <algorithm>
@@ -203,6 +204,12 @@ bool storage_instance::tls_offloaded_blocks(std::vector<socketley::storage::buck
 
 bool storage_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    // A search runtime following the names (source=storage://), with the db's call, by the name it asks under.
+    if (m_run && payload.starts_with(socketley::db::call_marker))
+    {
+        m_run->search_call(ticket, request_channel::serving().from, payload.substr(socketley::db::call_marker.size()));
+        return true;
+    }
     // A sibling shard's request opens with the magic of the shard protocol, and
     // a script's with the version byte of storage_rpc, so one payload is never both.
     socketley::storage::wire::op sibling{};

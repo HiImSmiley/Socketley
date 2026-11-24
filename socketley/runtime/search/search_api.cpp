@@ -2106,6 +2106,8 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     if (!w.master)
     {
         tokens = acl_tokens_of(w);
+        // The buckets a storage the index follows lets the asker list, on the one way that checks each hit after.
+        storage_tokens(uid, tokens);
         req.acl_tokens = &tokens;
     }
     // An idp token's search is held to the index's tenantFilter, which may_index() found set.
@@ -2272,6 +2274,12 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         const jvalue* rv = value_at(q, "retrieveVectors");
         return rv && rv->k == jvalue::kind::boolean && rv->b;
     }();
+    // A hit of an index following a storage is answered only where the storage said its key may be read.
+    // The key is read from the stored document where one view holds the index, else from the hit as answered.
+    if (m_storage_check.on)
+        std::erase_if(res.hits, [&](const hit& h) {
+            return !storage_keeps(uid, v && job.views.size() <= 1 ? v->doc(h.o).text : std::string_view(h.json));
+        });
     out = "{\"hits\":[";
     for (size_t i = 0; i < res.hits.size(); ++i)
     {
@@ -2551,6 +2559,29 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
             return out;
         }
     }
+    // An account of --idp searching an index that follows a storage holds the storage's rights: the tokens of the
+    // buckets it lists first, and each hit checked as a GET of its key would be before it is answered (8.4.3).
+    struct check_scope
+    {
+        storage_check& c;
+        ~check_scope()
+        {
+            c.on = false;
+            c.unchecked.clear();
+        }
+    } scope{m_storage_check};
+    if (const schema_line* sl = w.idp ? storage_line(uid) : nullptr)
+    {
+        m_storage_check.on = true;
+        m_storage_check.storage = sl->source_runtime;
+        m_storage_check.username = w.account.username;
+        m_storage_check.unchecked.clear();
+        if (storage_wait(r, uid, false))
+        {
+            out.deferred = true;
+            return out;
+        }
+    }
     // A query whose embedder computes vectors gets its vector first, the search answered once it came.
     if (embed_queries(r, {{uid, &q}}))
     {
@@ -2570,7 +2601,7 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
         return false;
     };
     if (const api_index* big = find_index(uid);
-        m_query_pool && m_serving && big && (big->documents() >= 100000 || on_disk(*big)))
+        m_query_pool && m_serving && big && !m_storage_check.on && (big->documents() >= 100000 || on_disk(*big)))
     {
         auto job = std::make_shared<search_job>();
         if (!prepare_search(q, w, uid, false, *job, err))
@@ -2612,6 +2643,12 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
     {
         out.status = err.status;
         out.body = err.json();
+        return out;
+    }
+    // Hits the storage was not asked about yet were left out: asked now, and the search run again with the answer.
+    if (storage_wait(r, uid, true))
+    {
+        out.deferred = true;
         return out;
     }
     return search_answer(q, uid, r.include_metadata, res, std::move(body), t0);

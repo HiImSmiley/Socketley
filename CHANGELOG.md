@@ -220,6 +220,10 @@ file holding one keeps the lines read before it, as any refused file does.
   in step as accounts are made, changed, hidden and removed. The provider's rights come along: a hidden or disabled
   account is found only by the master key and an admin's access token, and the e-mail, which the provider shows its
   admins alone, is not sent. Only the search runtime the idp names is given the accounts.
+- **A search runtime follows a storage bucket's names** (`source=storage://<storage>/<bucket>`, `--search <search>`
+  on the storage), each shard followed on its own. An account of the idp finds a bucket's files only while the
+  storage lets it list the bucket, and each hit is checked as a GET of its key would be judged before it is
+  answered; a page can then come short, and the totals count what the bucket's rights let in.
 
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the

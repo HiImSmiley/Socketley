@@ -163,6 +163,23 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                     return fail("partitions= takes a count from 1 to 64");
                 l.partitions = n;
             }
+            else if (k == "source" && v.starts_with("storage://"))
+            {
+                // source=storage://<storage runtime>/<bucket>: a bucket's names, each shard's followed as a db
+                // collection, each document's _acl the bucket's token (b:<storage>/<bucket>).
+                const std::string_view rest = v.substr(10);
+                const size_t slash = rest.find('/');
+                const std::string_view rt = rest.substr(0, slash);
+                const std::string_view bucket = slash == std::string_view::npos ? std::string_view() : rest.substr(slash + 1);
+                constexpr std::string_view name_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+                if (rt.empty() || bucket.empty() || bucket.size() > 63 || rt.find_first_not_of(name_chars) != std::string_view::npos ||
+                    bucket.find_first_not_of(name_chars) != std::string_view::npos)
+                    return fail("source=storage:// takes storage://<storage runtime>/<bucket>");
+                l.source_runtime = std::string(rt);
+                l.source_collection = std::string(bucket);
+                l.source_stream = false;
+                l.source_sharded = true;
+            }
             else if (k == "source" && v.starts_with("idp://"))
             {
                 // source=idp://<idp runtime>/users: the provider's accounts, followed as a db collection is, the
@@ -188,7 +205,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                         v, {socketley::kind_bit(stream ? socketley::target_kind::stream : socketley::target_kind::db), false, 0},
                         t, why) ||
                     t.name.empty() || t.keyed || t.name.find('%') != std::string::npos)
-                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic> or idp://<idp runtime>/users" +
+                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic>, idp://<idp runtime>/users or storage://<storage runtime>/<bucket>" +
                                 (why.empty() ? std::string() : ": " + why));
                 l.source_runtime = t.runtime;
                 l.source_collection = t.name;

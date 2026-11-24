@@ -43,6 +43,7 @@
 #include "scrubber.h"
 #include "tierer.h"
 #include "name_index.h"
+#include "search_feed.h"
 #include "s3_federation.h"
 #include "s3_auth.h"
 #include "s3_users.h"
@@ -921,6 +922,9 @@ public:
     // What another runtime's script asked of this one, answered on a later turn
     // through the ticket; false means it was not taken.
     bool serve_rpc(uint64_t ticket, std::string_view payload);
+    // A search runtime's call (source=storage://): `cdc` for a bucket's names on this shard, `rights` for the buckets
+    // an account lists, `check` for which of a bucket's keys it may read; from `asker`, answered under `ticket`.
+    void search_call(uint64_t ticket, std::string_view asker, std::string_view call);
     void stop_rpc();
     // The operation an S3 request is, by the name S3 gives it.
     static std::string_view operation_name(const s3_request& r);
@@ -1585,6 +1589,8 @@ private:
     tierer            m_tier;
     // The names of this shard's keys, for the web interface's search.
     name_index        m_names;
+    // The names' change stream where --search names a search runtime (and --search-builtin is not given).
+    std::unique_ptr<search_feed> m_feed;
     std::vector<bucket_policy::cidr> m_tls_offloaded;
     bool              m_acls_default{false};
     std::unique_ptr<federation_config> m_fed;
