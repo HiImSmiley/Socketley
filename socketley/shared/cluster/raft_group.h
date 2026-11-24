@@ -65,6 +65,8 @@ public:
 
     // Applied entries between snapshots.
     uint64_t compact_every{1000};
+    // For tests: the WAL, to have its ring reported full (storage::wal::room_for_test).
+    storage::wal& wal_for_test() { return *m_wal; }
     // Stopped for good: the WAL retired from the loop, so what of a chain is still on the ring finishes unheard (a
     // member started again on the same directory sweeps that chain's .tmp, and the old rename would fail).
     void stop();

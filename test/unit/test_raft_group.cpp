@@ -19,6 +19,7 @@
 #include "shared/cluster/raft.h"
 #include "shared/cluster/raft_group.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -436,5 +437,41 @@ TEST_CASE("a member stopped with its snapshot's chain on the ring and opened aga
     {
         INFO("member " << id);
         CHECK(x.sm == expected({{"a", 5}}));
+    }
+}
+
+TEST_CASE("a leader whose ring has no room defers its ready: nothing of it is sent or applied until it is written")
+{
+    // A WAL that finds the ring full this moment defers (storage::wal::deferred()); a group that took that for "nothing
+    // to write" sent the ready's messages and went on as though it were durable, so followers could commit an entry
+    // the leader's own disk did not hold.
+    cluster c;
+    for (raft::node_id id : {1, 2, 3})
+        REQUIRE(c.open(id));
+    for (int i = 0; i < 400 && c.leader() == raft::no_node; ++i)
+        c.run(1);
+    const raft::node_id l = c.leader();
+    REQUIRE(l != raft::no_node);
+    c.caught_up();
+
+    raft::raft_group& g = *c.m[l].g;
+    g.wal_for_test().room_for_test = [](unsigned) { return false; };
+    REQUIRE(g.propose("held").status == raft::propose_status::ok);
+    for (int i = 0; i < 20; ++i)
+        c.run(1);
+    for (auto& [id, x] : c.m)
+    {
+        CAPTURE(id);
+        CHECK_FALSE(x.fatal);
+        CHECK(std::find(x.sm.begin(), x.sm.end(), "held") == x.sm.end());
+    }
+
+    g.wal_for_test().room_for_test = nullptr;
+    c.caught_up();
+    for (auto& [id, x] : c.m)
+    {
+        CAPTURE(id);
+        CHECK_FALSE(x.fatal);
+        CHECK(std::find(x.sm.begin(), x.sm.end(), "held") != x.sm.end());
     }
 }
