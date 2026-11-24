@@ -133,7 +133,9 @@ async def main():
     # ─── ACL ───
     errs = []
     ro = await conn("ro", "ro-pencil-longer", errs)
-    feed = await ro.subscribe("feed.>")
+    # Flushed before the publish: nats-py sends the SUB from its buffer, and a message published before the server has
+    # it is no subscriber's (core NATS keeps nothing).
+    feed = await ro.subscribe("feed.>"); await ro.flush()
     await nc.publish("feed.a", b"f"); await nc.flush()
     check("a subscription the ACL allows gets its messages", [x.data for x in await drain(feed, 1)] == [b"f"])
     await ro.publish("feed.a", b"from-ro"); await ro.flush(); await asyncio.sleep(0.3)
