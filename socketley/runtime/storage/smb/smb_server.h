@@ -432,6 +432,11 @@ private:
         file_id last_id{related_id};
         uint64_t last_session{0};
         uint32_t last_tree{0};
+        // What the related messages after it are answered (MS-SMB2 3.3.5.2.7.2, as Samba does): a CREATE's failure, or
+        // INVALID_PARAMETER for a first message that says it is related; and whether the last message's session was
+        // not found, after which a related one is INVALID_PARAMETER.
+        uint32_t chain_err{0};
+        bool session_failed{false};
         bool sealed{false};
         uint64_t sealed_session{0};
         // A READ's answer the client asked compressed, or one of a share that compresses.

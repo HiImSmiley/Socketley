@@ -2228,3 +2228,126 @@ TEST_CASE("re-authentication keeps the session and its opens; one that fails end
     CHECK(c.sign_in("ann", "not-the-secret-of-twenty-chars-x", false, false, true) == status::logon_failure);
     CHECK(c.read(f, 0, 5, got) == status::user_session_deleted);
 }
+
+namespace
+{
+// One message of a compound: its command and body, whether it says it is related, and the session it names (the
+// client's own when 0).
+struct part
+{
+    cmd c;
+    std::string body;
+    bool related{false};
+    uint64_t session{0};
+};
+
+// The compound of `parts` as one frame, each message 8-byte aligned before the next and signed; the status of each
+// answer, in order.
+std::vector<uint32_t> compound_statuses(client& c, const std::vector<part>& parts)
+{
+    std::string frame;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        std::string m = c.request(parts[i].c, parts[i].body, parts[i].session ? parts[i].session : c.session, c.tree);
+        if (parts[i].related)
+            m[16] = static_cast<char>(static_cast<uint8_t>(m[16]) | flag_related);
+        if (i + 1 < parts.size())
+        {
+            while (m.size() % 8)
+                m += '\0';
+            const auto next = static_cast<uint32_t>(m.size());
+            for (int k = 0; k < 4; ++k)
+                m[20 + k] = static_cast<char>((next >> (8 * k)) & 0xFF);
+        }
+        if (!c.keys.signing.empty())
+            ::socketley::storage::smb::sign(c.dialect, c.signing, c.keys.signing, m);
+        frame += m;
+    }
+    c.sent.clear();
+    c.conn->take(frame);
+    std::vector<uint32_t> out;
+    for (const std::string& f : c.sent)
+    {
+        std::string_view rest = std::string_view(f).substr(4);
+        for (header h; parse_header(rest, h);)
+        {
+            out.push_back(h.status);
+            if (!h.next || h.next > rest.size())
+                break;
+            rest.remove_prefix(h.next);
+        }
+    }
+    return out;
+}
+
+std::string create_body(const std::string& name, uint32_t disposition)
+{
+    const std::string n = u16(name);
+    std::string b;
+    p16(b, 57);
+    b += '\0';
+    b += '\0';
+    p32(b, 2);
+    p64(b, 0);
+    p64(b, 0);
+    p32(b, 0x0012019f);
+    p32(b, 0);
+    p32(b, 7);
+    p32(b, disposition);
+    p32(b, 0);
+    p16(b, static_cast<uint16_t>(64 + 56));
+    p16(b, static_cast<uint16_t>(n.size()));
+    p32(b, 0);
+    p32(b, 0);
+    b += n;
+    return b;
+}
+
+// A CLOSE of the related FileId (all ones).
+std::string close_related_body()
+{
+    std::string b;
+    p16(b, 24);
+    p16(b, 0);
+    p32(b, 0);
+    b += std::string(16, '\xFF');
+    return b;
+}
+}   // namespace
+
+TEST_CASE("compounds (MS-SMB2 3.3.5.2.7, as smbtorture smb2.compound): the related FileId only in a related message, "
+          "a failed CREATE's status for the related ones after it, a related first message or one after a lost "
+          "session INVALID_PARAMETER")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    using st = std::vector<uint32_t>;
+    // unrelated1: a CREATE, then unrelated CLOSEs of the related FileId -- no open of their own, FILE_CLOSED.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("u1.txt", disp_open_if)},
+                                {cmd::close, close_related_body()},
+                                {cmd::close, close_related_body()}}) ==
+          st{status::success, status::file_closed, status::file_closed});
+    // related: CREATE and a related CLOSE close what it opened, as before.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("u1.txt", disp_open_if)},
+                                {cmd::close, close_related_body(), true}}) == st{status::success, status::success});
+    // related8: a CREATE of a name that is not there; the related messages after it are told the same.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("not-there.txt", disp_open)},
+                                {cmd::close, close_related_body(), true},
+                                {cmd::close, close_related_body(), true}}) ==
+          st{status::object_name_not_found, status::object_name_not_found, status::object_name_not_found});
+    // invalid1: the first message related -- INVALID_PARAMETER, and the related one after it; an unrelated one after
+    // that is answered as itself.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("i1.txt", disp_open_if), true},
+                                {cmd::close, close_related_body(), true},
+                                {cmd::close, close_related_body()}}) ==
+          st{status::invalid_parameter, status::invalid_parameter, status::file_closed});
+    // invalid2: a related message takes its predecessor's session; unrelated ones of a session that is not there are
+    // USER_SESSION_DELETED, and a related one after them INVALID_PARAMETER.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("i2.txt", disp_open_if)},
+                                {cmd::close, close_related_body(), true, ~uint64_t{0}},
+                                {cmd::close, close_related_body(), false, ~uint64_t{0}},
+                                {cmd::close, close_related_body(), true, ~uint64_t{0}}}) ==
+          st{status::success, status::success, status::user_session_deleted, status::invalid_parameter});
+}

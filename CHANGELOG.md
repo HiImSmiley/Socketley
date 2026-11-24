@@ -444,6 +444,13 @@ Three more come with the fleet:
   reclaimed.
 
 - Network drives (SMB, NFS, SFTP):
+  - An SMB compound now answers as MS-SMB2 3.3.5.2.7 and Samba do. An
+    unrelated request that names the related FileId closes nothing (it is
+    FILE_CLOSED). The related requests after a failed CREATE get the CREATE's
+    error, a first request marked related is INVALID_PARAMETER, and so is a
+    related one after a request whose session was not found. Before, an
+    unrelated CLOSE of the related FileId closed the file the CREATE before it
+    opened.
   - NFS over Kerberos with integrity or privacy (`sec=krb5i`, `sec=krb5p`): a
     READ of 64 KiB or more is now signed or sealed as every other reply.
     Before, it went from the file unprotected, and the client refused it (the

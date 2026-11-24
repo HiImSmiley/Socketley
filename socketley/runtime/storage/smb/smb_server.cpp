@@ -1120,14 +1120,18 @@ void connection::next(const std::shared_ptr<work>& w)
         finish(w);
         return;
     }
-    // A related message takes the session and tree its predecessor named.
-    if (h.flags & flag_related)
+    // A related message takes the session and tree its predecessor named. An unrelated one names no file by the
+    // related FileId (all ones): it is no open of its own, FILE_CLOSED.
+    const bool related = h.flags & flag_related;
+    if (related)
     {
         if (!h.session_id || h.session_id == ~uint64_t{0})
             h.session_id = w->last_session;
         if (!h.tree_id || h.tree_id == ~uint32_t{0})
             h.tree_id = w->last_tree;
     }
+    else
+        w->last_id = related_id;
     w->last_session = h.session_id;
     w->last_tree    = h.tree_id;
     // Work against the store waits while the listener's connections have as much under way as the store can ask its
@@ -1161,6 +1165,21 @@ void connection::next(const std::shared_ptr<work>& w)
             end();
         finish(w);
         return;
+    }
+    // A related message where there is nothing to relate to: the first of its frame, after a message whose session
+    // was not found, or after a CREATE that failed (its status, so the client learns why).
+    if (related && h.command != static_cast<uint16_t>(cmd::cancel))
+    {
+        if (w->at == 0)
+            w->chain_err = status::invalid_parameter;
+        const uint32_t err = w->at == 0 || w->session_failed ? status::invalid_parameter : w->chain_err;
+        if (err)
+        {
+            answer(w, h, err, {});
+            ++w->at;
+            next(w);
+            return;
+        }
     }
     // A multi-credit request pays for its size in 64 KiB units (MS-SMB2 3.3.5.2.5).
     if (const uint64_t size = charged_payload(msg);
@@ -1212,6 +1231,12 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
     if (req.command == static_cast<uint16_t>(cmd::cancel))
         return;
     count_answer(req.command, status);
+    if (status != status::pending)
+    {
+        w->session_failed = status == status::user_session_deleted;
+        if (req.command == static_cast<uint16_t>(cmd::create))
+            w->chain_err = status == status::success ? 0 : status;
+    }
     header h;
     h.command       = req.command;
     h.status        = status;
