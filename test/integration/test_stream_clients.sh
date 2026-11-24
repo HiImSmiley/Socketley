@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
-# Real Kafka clients against a stream, the same matrix for each: kcat (librdkafka), kafka-python and confluent-kafka.
+# Real Kafka clients against a stream, the same matrix for each: kcat (librdkafka), kafka-python and confluent-kafka;
+# franz-go and Sarama (Go, kafka_clients/build.sh builds them) produce, read back and commit as a group member.
 # A client that is not installed is a SKIP that names it.
 #
 # What each part would catch:
@@ -193,6 +194,24 @@ if command -v kcat >/dev/null 2>&1; then
 else
     echo "  SKIP: kcat is not installed; the librdkafka command-line arm did not run"
 fi
+
+# ─── franz-go and Sarama ────────────────────────────────────────────────────
+# The Go clients' own producer, partition consumer and group member (kafka_clients/), a SKIP each where not built.
+B="127.0.0.1:$P"
+for c in franz sarama; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+        echo "  SKIP: $c is not built (kafka_clients/build.sh <dir> with go, that dir on PATH)"
+        continue
+    fi
+    topics "$c"
+    got=$(timeout 60 "$c" rw "$B" "$c-rw" 2>"$T/$c.err")
+    [ "$got" = "$(seq 1 20 | sed 's/^/r/')" ] && ok || bad "$c produces twenty and reads them back in order" "$got $(cat "$T/$c.err")"
+    timeout 60 "$c" rw "$B" "$c-c" >/dev/null 2>"$T/$c.err" || bad "$c fills its commit topic" "$(cat "$T/$c.err")"
+    got=$(timeout 60 "$c" group "$B" "$c-c" "$c-grp" 4 2>"$T/$c.err")
+    [ "$got" = $'r1\nr2\nr3\nr4' ] && ok || bad "$c's group member reads the first four from the start" "$got $(cat "$T/$c.err")"
+    out=""; for _ in $(seq 1 20); do out=$("$BIN" cl lag "$c-grp" 2>&1); grep -q "committed 4 end 20" <<<"$out" && break; sleep 0.25; done
+    grep -q "^$c-grp $c-c/0 committed 4 end 20 lag 16$" <<<"$out" && ok || bad "the stream has $c's group commit at 4" "$out"
+done
 
 # ─── kafka-python and confluent-kafka ───────────────────────────────────────
 for mod in kafka confluent_kafka; do

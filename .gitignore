@@ -24,6 +24,8 @@
 
 # Fortran module files
 *.mod
+# The Go test clients' modules (test_stream_clients.sh), which pin what they are built from.
+!test/integration/kafka_clients/*/go.mod
 *.smod
 
 # Compiled Static libraries
