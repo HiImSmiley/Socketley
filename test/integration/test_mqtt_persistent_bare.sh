@@ -35,6 +35,9 @@ daemon_start "$BIN"
 STATE=$("$BIN" ls >/dev/null 2>&1; grep -o 'state directory: .*' "$SOCKETLEY_DLOG" | tail -1 | sed 's/^state directory: //')
 path_of() { "$BIN" show "$1" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("persistent_path", ""))'; }
 # The snapshot a broker writes at its stop, once it holds a retained message.
+# `stop` answers once the worker is told to go; the worker writes its last snapshot before it exits, which a slower
+# disk makes a moment later (red 19/21 on the laptop VM, the file looked for at once).
+written_to() { for _ in $(seq 1 100); do [ -s "$1" ] && return; sleep 0.1; done; }
 stopped_with() {
     ready_tcp 127.0.0.1 "$2" || bad "$1 listens" "$(tail -3 "$SOCKETLEY_DLOG")"
     "$BIN" mqtt-pub "$1" --retain kept/one held >/dev/null 2>&1
@@ -47,6 +50,7 @@ check "a bare --persistent, the next flag after it, is taken" "$rc:$out" "0:"
 DEF=$STATE/mqtt/a.snapshot
 check "and asks for the file under the state directory, which show names" "$(path_of a)" "$DEF"
 stopped_with a "$P"
+written_to "$DEF"
 check "where the broker writes its snapshot" "$([ -s "$DEF" ] && echo written)" "written"
 
 # With a path.
@@ -54,6 +58,7 @@ out=$("$BIN" create mqtt b -p $((P+1)) --anonymous --persistent "$T/b.snap" -s 2
 check "--persistent with an absolute path is taken" "$rc:$out" "0:"
 check "and is that file" "$(path_of b)" "$T/b.snap"
 stopped_with b $((P+1))
+written_to "$T/b.snap"
 check "which the snapshot is written to" "$([ -s "$T/b.snap" ] && echo written)" "written"
 mkdir -p "$T/here"
 out=$(cd "$T/here" && "$BIN" create mqtt c -p $((P+2)) --anonymous --persistent rel.snap 2>&1); rc=$?
