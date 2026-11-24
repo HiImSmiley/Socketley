@@ -1,7 +1,3 @@
 # meilisearch-rust v0.33.0: the tests the runtime fails, each with its reason; OPEN marks a gap still to close.
 documents::tests::test_get_documents_with_error_hint_meilisearch_api_error   # the SDK's test expects an older wording of Meilisearch's error; Meilisearch 1.56.2 fails it too
 errors::test::test_error_message_parsing   # the SDK's test expects an older wording of Meilisearch's error; Meilisearch 1.56.2 fails it too
-search::tests::test_hybrid   # OPEN (search-h2): hybrid with a userProvided embedder: a vector without `hybrid`, a q without a vector, queryVector in the answer
-search::tests::test_query_customized_crop_marker   # OPEN (search-h2): cropping with a custom marker crops another window than Meilisearch
-similar::tests::test_query_show_ranking_score_threshold   # OPEN (search-h2): /similar orders the neighbours otherwise than Meilisearch and does not hold rankingScoreThreshold
-similar::tests::test_similar_results   # OPEN (search-h2): /similar orders the neighbours otherwise than Meilisearch and does not hold rankingScoreThreshold

@@ -1,44 +1,20 @@
 # meilisearch-go v0.37.0: the tests the runtime fails, each with its reason; OPEN marks a gap still to close.
-TestIndex_GetStats   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages; the runtime's segment files hold other bytes, on purpose
-TestIndex_GetStats/TestIndexBasicGetStats   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages; the runtime's segment files hold other bytes, on purpose
-TestIndex_GetStats/TestIndexBasicGetStatsWithHumanFormat   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages; the runtime's segment files hold other bytes, on purpose
-TestIndex_GetStats/TestIndexBasicGetStatsWithRawFormat   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages; the runtime's segment files hold other bytes, on purpose
-TestIndex_GetStats/TestIndexGetStatsWithCustomClient   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages; the runtime's segment files hold other bytes, on purpose
-TestIndex_SearchWithInlineRule   # inlineRule (pins, condition outcomes): Meilisearch Enterprise; the Community reference fails it too, and it is not built
-TestIndex_SearchWithInlineRule/search_with_inline_rule_from_builder_and_metadata_header   # inlineRule (pins, condition outcomes): Meilisearch Enterprise; the Community reference fails it too, and it is not built
-TestIndex_SearchWithMetadataHeader   # OPEN (search-h2): a search's metadata asked by Meili-Include-Metadata is not answered as the SDK reads it
-TestIndex_SearchWithVectorStore   # OPEN (search-h2): hybrid with a userProvided embedder: a vector without `hybrid`, a q without a vector, queryVector in the answer
-TestIndex_SearchWithVectorStore/basic_hybrid_test   # OPEN (search-h2): hybrid with a userProvided embedder: a vector without `hybrid`, a q without a vector, queryVector in the answer
+TestIndex_GetStats   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages (4096 for six small documents); the runtime reports its own segments' bytes, and imitating LMDB's page accounting is no goal
+TestIndex_GetStats/TestIndexBasicGetStats   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages (4096 for six small documents); the runtime reports its own segments' bytes, and imitating LMDB's page accounting is no goal
+TestIndex_GetStats/TestIndexBasicGetStatsWithHumanFormat   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages (4096 for six small documents); the runtime reports its own segments' bytes, and imitating LMDB's page accounting is no goal
+TestIndex_GetStats/TestIndexBasicGetStatsWithRawFormat   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages (4096 for six small documents); the runtime reports its own segments' bytes, and imitating LMDB's page accounting is no goal
+TestIndex_GetStats/TestIndexGetStatsWithCustomClient   # rawDocumentDbSize and avgDocumentSize are the bytes of Meilisearch's LMDB pages (4096 for six small documents); the runtime reports its own segments' bytes, and imitating LMDB's page accounting is no goal
 TestIndex_UpdateEmbedders   # indexingFragments and searchFragments (experimental multimodal): not built
 TestIndex_UpdateEmbedders/update_indexingFragments_&_searchFragments   # indexingFragments and searchFragments (experimental multimodal): not built
-TestIndex_UpdateSettingsEmbedders   # huggingFace runs a model inside the server: socketley runs none in its own process, on purpose (serve it with TEI or Ollama as rest or ollama)
-TestIndex_UpdateSettingsEmbedders/TestIndexUpdateSettingsEmbeddersComposite   # composite embedders (experimental compositeEmbedders): not built
-TestIndex_UpdateSettingsEmbedders/TestIndexUpdateSettingsEmbeddersHuggingFace   # huggingFace runs a model inside the server: socketley runs none in its own process, on purpose (serve it with TEI or Ollama as rest or ollama)
-TestIndex_WaitForTask   # the test waits with a timeout of a millisecond or so and expects it to expire; the runtime has answered or finished the task by then (Meilisearch has not)
-TestIndex_WaitForTask/TestWaitForTaskWithTimeout   # the test waits with a timeout of a millisecond or so and expects it to expire; the runtime has answered or finished the task by then (Meilisearch has not)
-TestRenderTemplate   # /render-template (experimental renderRoute): not built
-TestRenderTemplate/rendering_a_document_from_an_index_on_an_inline_document_template   # /render-template (experimental renderRoute): not built
-TestRenderTemplate/rendering_an_inline_document_on_an_inline_indexing_fragment   # /render-template (experimental renderRoute): not built
-Test_DeleteSearchRule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_DeleteSearchRule/bulk_delete   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_DeleteSearchRule/delete_with_a_uid   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_GetNetwork   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
-Test_GetSearchRule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_ListSearchRule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateNetwork   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
-Test_UpdateNetwork/RemoveNetworkLeader   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
-Test_UpdateNetwork/SetNetworkLeader   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
-Test_UpdateNetwork/UpdateRemoteAndSelf   # /network (Meilisearch's network of remotes, its leader Enterprise-only): the runtime's clusters are --nodes and --replicate, no /network route
-Test_UpdateSearchRule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/clear_actions   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/create_new_rule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/reject_reserved_rule_uid   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/replace_actions_with_scale_actions   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/replace_actions_with_scale_actions/boost_by_ids_without_index_uid   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/replace_actions_with_scale_actions/demote_by_filter   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/replace_actions_with_scale_actions/hide_by_ids_and_array_filter   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/replace_actions_with_scale_actions/pin_and_scale_together   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/update_description_preserves_actions   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_UpdateSearchRule/update_existing_rule   # dynamic search rules (experimental dynamicSearchRules): no /dynamic-search-rules routes are built
-Test_WaitForTask   # the test waits with a timeout of a millisecond or so and expects it to expire; the runtime has answered or finished the task by then (Meilisearch has not)
-Test_WaitForTask/TestWaitForTaskWithTimeout   # the test waits with a timeout of a millisecond or so and expects it to expire; the runtime has answered or finished the task by then (Meilisearch has not)
+TestIndex_UpdateSettingsEmbedders   # deliberately not: huggingFace runs a model inside the server; it is refused with a 400 and a hint to serve the model with TEI or Ollama as rest or ollama (socketley(1), EMBEDDERS)
+TestIndex_UpdateSettingsEmbedders/TestIndexUpdateSettingsEmbeddersComposite   # deliberately not: the test's composite is made of huggingFace embedders, refused as huggingFace is; composite embedders of openAi, ollama and rest are built
+TestIndex_UpdateSettingsEmbedders/TestIndexUpdateSettingsEmbeddersHuggingFace   # deliberately not: huggingFace runs a model inside the server; it is refused with a 400 and a hint to serve the model with TEI or Ollama as rest or ollama (socketley(1), EMBEDDERS)
+TestIndex_WaitForTask   # timing test: it expects a timeout of a millisecond to expire before the answer comes; becoming slower on purpose is no goal
+TestIndex_WaitForTask/TestWaitForTaskWithTimeout   # timing test: it expects a timeout of a millisecond to expire before the answer comes; becoming slower on purpose is no goal
+Test_GetNetwork   # deliberately not: Meilisearch's network of remotes; /network answers feature_not_enabled as Meilisearch does with the feature off, socketley's clusters are --nodes and --shards (socketley(1), SEARCH FLAGS)
+Test_UpdateNetwork   # deliberately not: Meilisearch's network of remotes; /network answers feature_not_enabled as Meilisearch does with the feature off, socketley's clusters are --nodes and --shards (socketley(1), SEARCH FLAGS)
+Test_UpdateNetwork/RemoveNetworkLeader   # deliberately not: Meilisearch's network of remotes; /network answers feature_not_enabled as Meilisearch does with the feature off, socketley's clusters are --nodes and --shards (socketley(1), SEARCH FLAGS)
+Test_UpdateNetwork/SetNetworkLeader   # deliberately not: Meilisearch's network of remotes; /network answers feature_not_enabled as Meilisearch does with the feature off, socketley's clusters are --nodes and --shards (socketley(1), SEARCH FLAGS)
+Test_UpdateNetwork/UpdateRemoteAndSelf   # deliberately not: Meilisearch's network of remotes; /network answers feature_not_enabled as Meilisearch does with the feature off, socketley's clusters are --nodes and --shards (socketley(1), SEARCH FLAGS)
+Test_WaitForTask   # timing test: it expects a timeout of a millisecond to expire before the answer comes; becoming slower on purpose is no goal
+Test_WaitForTask/TestWaitForTaskWithTimeout   # timing test: it expects a timeout of a millisecond to expire before the answer comes; becoming slower on purpose is no goal
