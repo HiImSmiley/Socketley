@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mail_text.h"
@@ -23,6 +24,12 @@ namespace socketley::mail
 class imap_store;
 struct imap_folder;
 class mail_run;
+
+// The shard of `shards` that writes what is kept of user `name`: the one the name hashes to, as for push.
+uint32_t writer_of(std::string_view name, uint32_t shards);
+// The users whose journal is in `dir` (<name>.log, each byte past the safe ones as %XX), each with its file's name
+// without the .log.
+std::vector<std::pair<std::string, std::string>> journal_users(const std::string& dir);
 
 class mail_search
 {

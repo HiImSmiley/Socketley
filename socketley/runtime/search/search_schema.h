@@ -34,11 +34,14 @@ struct schema_line
     // source=db://<runtime>/<collection>: the db and collection the index follows, its documents the collection's;
     // source=stream://<runtime>/<topic>, with source_stream set: the stream and topic, a document a record.
     // source=idp://<runtime>/users: the idp's accounts, followed as a db collection named users;
-    // source=storage://<runtime>/<bucket>: a bucket's names, each shard's followed as a collection named the bucket.
+    // source=storage://<runtime>/<bucket>: a bucket's names, each shard's followed as a collection named the bucket;
+    // source=mail://<runtime>: the users' messages, each shard's followed as a collection named messages.
     std::string source_runtime, source_collection;
     bool source_stream{false};
-    // source=storage://<runtime>/<bucket>: each shard of the storage followed on its own, as each keeps its own keys.
+    // source=storage:// and source=mail://: each shard of the runtime followed on its own, as each keeps its own.
     bool source_sharded{false};
+    // A sharded source's kind, "storage" or "mail", whose rights the asker's tokens are asked for.
+    std::string source_kind;
     // The line as written, which tells a changed line from one read again unchanged.
     std::string text;
 };

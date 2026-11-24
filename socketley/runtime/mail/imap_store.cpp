@@ -1,6 +1,7 @@
 #include "imap_store.h"
 #include "mail_delivery.h"
 #include "mail_search.h"
+#include "mail_feed.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -612,17 +613,17 @@ std::vector<std::string> imap_store::push_users()
     return live_lines(list_path(".push-users"));
 }
 
-std::vector<std::pair<std::string, std::string>> imap_store::shared_with(const std::string& who)
+std::vector<std::pair<std::string, std::string>> imap_store::shared_with(const std::string& who, char right)
 {
     // An owner's ACL is read from its index where this shard holds it, and from its files without one elsewhere.
     const auto may_list = [&](const std::string& owner, const std::string& folder) {
         if (const auto u = m_users.find(owner); u != m_users.end() && u->second.loaded)
-            return rights(owner, folder, who).find('l') != std::string::npos;
+            return rights(owner, folder, who).find(right) != std::string::npos;
         const auto* acls = folder_acls(owner);
         if (!acls)
             return false;
         const auto f = acls->find(canonical(folder));
-        return f != acls->end() && granted(f->second, who).find('l') != std::string::npos;
+        return f != acls->end() && granted(f->second, who).find(right) != std::string::npos;
     };
     std::vector<std::pair<std::string, std::string>> out;
     std::unordered_set<std::string, string_hash, string_equal> owners;
@@ -657,7 +658,13 @@ imap_message* imap_folder::by_uid(uint32_t uid)
     return it != msgs.end() && it->uid == uid ? &*it : nullptr;
 }
 
-imap_store::imap_store(mail_run& run) : m_run(run), m_search(std::make_unique<mail_search>(*this, run)) {}
+imap_store::imap_store(mail_run& run) : m_run(run), m_search(std::make_unique<mail_search>(*this, run))
+{
+    // A search runtime follows the messages where --search names one, the numbers from this start's microsecond on;
+    // it rests while --search-builtin is given.
+    if (!run.owner().get_search_builtin() && !run.owner().get_search_runtime().empty())
+        m_feed = std::make_unique<mail_feed>(*this, run, static_cast<uint64_t>(socketley::wall::now_ms()) * 1000);
+}
 
 void imap_store::later(std::function<void()> f)
 {
@@ -1763,6 +1770,8 @@ void imap_store::tick(int64_t)
         }
     }
     m_search->tick(now);
+    if (m_feed)
+        m_feed->tick(now);
     // Past what every user's filters may take together, the least lately searched user's are read again when asked.
     while (m_filter_bytes > filters_most_bytes)
     {

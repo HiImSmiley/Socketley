@@ -23789,6 +23789,36 @@ Typesense APIs) holds no
 .B b:
 token and finds none of the bucket's files with an idp token; the master key
 finds them all.
+.BI source=mail:// mail
+makes the index follow the users' messages on a mail runtime whose
+.B \-\-search
+names this runtime, each shard of it asked on its own: a document a message,
+however many of its user's folders hold it, of
+.BR user ,
+.BR folders ,
+.BR subject ,
+.BR from ,
+.BR to ,
+.BR cc ,
+.BR date ,
+.B size
+and
+.B body
+(its text parts decoded, 64 KiB at most), read from the bucket as it is
+sent. Each carries
+.BI "_acl [\(dqm:" mail / user "\(dq, \(dqf:" mail / user / folder \(dq,
+\&...]\fR: an account of
+.B \-\-idp
+searching
+.BI /indexes/ uid /search
+holds its own mailbox's token and the token of each folder another user
+shares with it to read, asked of the mail runtime and kept 5 seconds, so a
+change of an ACL sends no message again; a folder renamed sends its messages
+again under its new token. The mail runtime keeps no index of its own then:
+IMAP
+.B SEARCH
+reads the messages, as it asks for substrings a search runtime's words do not
+answer.
 .B stats
 gives each source's state.
 .BI embedder=ollama: model\fR[\fB@\fIurl\fR]

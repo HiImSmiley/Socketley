@@ -224,6 +224,11 @@ file holding one keeps the lines read before it, as any refused file does.
   on the storage), each shard followed on its own. An account of the idp finds a bucket's files only while the
   storage lets it list the bucket, and each hit is checked as a GET of its key would be judged before it is
   answered; a page can then come short, and the totals count what the bucket's rights let in.
+- **A search runtime follows a mail runtime's messages** (`source=mail://<mail>`, `--search <search>` on the mail
+  runtime), each shard followed on its own: a document a message with its user, folders, subject, sender,
+  recipients, date and text. An account of the idp finds its own mailbox and the folders shared with it to read,
+  and a renamed folder's messages are sent again under its new name. IMAP SEARCH reads the messages, as without an
+  index.
 
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the

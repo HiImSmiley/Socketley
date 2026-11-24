@@ -32,6 +32,7 @@ namespace socketley::mail
 
 class mail_run;
 class mail_search;
+class mail_feed;
 
 enum : uint8_t
 {
@@ -123,6 +124,8 @@ public:
     void freshen(const std::string& user, std::function<void()> done);
     // The user's search index, and the directory it is kept in.
     mail_search& search() { return *m_search; }
+    // The messages' change stream where --search names a search runtime (and --search-builtin is not given); else null.
+    mail_feed* feed() { return m_feed.get(); }
     // `f` on a later turn of the loop, so a long walk gives the loop back now and then.
     void later(std::function<void()> f);
     // A user's search index; the number says how its runs are folded, so an index of another is made again.
@@ -186,8 +189,9 @@ public:
     // The rights of `who` on the owner's folder made `rights`, none taking them away; false where there is no folder.
     bool set_acl(const std::string& owner, const std::string& folder, const std::string& who, const std::string& rights);
     std::map<std::string, std::string> acl(const std::string& owner, const std::string& folder);
-    // The folders others gave `who`, or anyone, a right on, as owner and folder, from the runtime's list of shares.
-    std::vector<std::pair<std::string, std::string>> shared_with(const std::string& who);
+    // The folders others gave `who`, or anyone, `right` (l, to list, unless named) on, as owner and folder, from the
+    // runtime's list of shares.
+    std::vector<std::pair<std::string, std::string>> shared_with(const std::string& who, char right = 'l');
     // A runtime-wide file beside the users' indexes, which no user's name can be (".shares", ".push-users").
     std::string list_path(std::string_view name) const;
     // The users with a JMAP PushSubscription, whose states the runtime watches to push their changes.
@@ -479,6 +483,7 @@ private:
     static constexpr size_t cache_max = 64u << 20;
     // Made last, as it reads the rest of the store.
     std::unique_ptr<mail_search> m_search;
+    std::unique_ptr<mail_feed> m_feed;
 };
 
 }   // namespace socketley::mail

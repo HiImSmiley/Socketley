@@ -86,6 +86,9 @@ public:
 
     // A command of the CLI, a script or a notification, answered through the channel.
     void command(uint64_t ticket, std::string_view payload);
+    // A search runtime's call (source=mail://): `cdc` for this shard's messages, `rights` for the tokens of the
+    // mailboxes and shared folders an account reads; from `asker`, answered under `ticket`.
+    void search_call(uint64_t ticket, std::string_view asker, std::string_view call);
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
     // This runtime's name, which the request channel stamps on what it asks.
     std::string_view request_from() const override;

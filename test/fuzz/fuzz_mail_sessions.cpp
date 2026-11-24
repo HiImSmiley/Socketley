@@ -40,6 +40,7 @@
 #include "../../socketley/runtime/mail/imap_session.h"
 #include "../../socketley/runtime/mail/imap_store.h"
 #include "../../socketley/runtime/mail/mail_search.h"
+#include "../../socketley/runtime/mail/mail_feed.h"
 #include "../../socketley/runtime/mail/mail_text.h"
 #include "../../socketley/runtime/mail/jmap_session.h"
 #include "../../socketley/runtime/mail/dav.h"
@@ -446,13 +447,13 @@ std::map<std::string, std::string> imap_store::acl(const std::string& owner, con
     return it == fs.end() ? std::map<std::string, std::string>() : it->second->acl;
 }
 
-std::vector<std::pair<std::string, std::string>> imap_store::shared_with(const std::string& who)
+std::vector<std::pair<std::string, std::string>> imap_store::shared_with(const std::string& who, char right)
 {
     std::vector<std::pair<std::string, std::string>> out;
     for (const auto& [owner, u] : m_users)
         if (owner != who)
             for (const auto& [n, f] : u.folders)
-                if (!granted(f->acl, who).empty())
+                if (const std::string g = granted(f->acl, who); right == 'l' ? !g.empty() : g.find(right) != std::string::npos)
                     out.emplace_back(owner, n);
     return out;
 }

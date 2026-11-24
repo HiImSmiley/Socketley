@@ -45,6 +45,7 @@
 #include "../../shared/persist/paths.h"
 #include "../../shared/ipc/call_markers.h"
 #include "../../shared/json/json_doc.h"
+#include "mail_feed.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/dns_feed.h"
@@ -3413,6 +3414,56 @@ std::string mail_run::show_text(const std::string& id) const
                (r.state == rcpt_state::waiting ? "waiting" : r.state == rcpt_state::delivered ? "delivered" : "failed") +
                (r.why.empty() ? std::string() : "\t" + r.why) + "\n";
     return out;
+}
+
+void mail_run::search_call(uint64_t ticket, std::string_view asker, std::string_view call)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    const auto reply = [mgr, ticket](std::string body) { mgr->requests().complete_deferred(ticket, request_status::ok, body); };
+    const auto refuse = [&](int status, std::string_view code, const std::string& msg) {
+        std::string body = "{\"status\":" + std::to_string(status) + ",\"body\":{\"code\":";
+        json::quote_into(body, code);
+        body += ",\"message\":";
+        json::quote_into(body, msg);
+        reply(body + "}}");
+    };
+    // The messages go to the one search runtime --search names, and to no other runtime of the daemon.
+    const std::string_view to = m_owner.get_search_runtime();
+    if (to.empty() || asker != to)
+        return refuse(403, "forbidden", std::string(m_owner.get_name()) + " gives its messages to " +
+                                            (to.empty() ? std::string("no search runtime (--search names one)")
+                                                        : "the search runtime " + std::string(to) + " alone"));
+    if (m_owner.get_search_builtin())
+        return refuse(403, "forbidden", std::string(m_owner.get_name()) +
+                                            " keeps its search index itself (--search-builtin): --search rests");
+    mail_feed* feed = m_imap ? m_imap->feed() : nullptr;
+    if (!feed)
+        return refuse(503, "unavailable", "the mailboxes are not open");
+    json::jvalue req;
+    if (!json::json_reader(call, json::json_policy{16, true, false, false}).document(req))
+        return refuse(400, "bad_call", "a call to a mail runtime from a search runtime is a JSON object");
+    if (json::member(req, "cdc"))
+        return feed->answer(call, reply);
+    const json::jvalue* rights = json::member(req, "rights");
+    if (!rights)
+        return refuse(400, "bad_call", "a mail runtime answers cdc or rights");
+    // The account's own mailbox, and each folder another user shares with it to read.
+    const std::string who(json::string_of(*rights, "username"));
+    std::string out = "{\"status\":200,\"body\":{\"tokens\":[";
+    if (!who.empty())
+    {
+        bool first = true;
+        for (const std::string& t : feed->tokens_of(who))
+        {
+            if (!first)
+                out += ',';
+            first = false;
+            json::quote_into(out, t);
+        }
+    }
+    reply(out + "]}}");
 }
 
 void mail_run::command(uint64_t ticket, std::string_view payload)

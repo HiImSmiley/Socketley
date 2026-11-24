@@ -656,8 +656,9 @@ void search_run::storage_tokens(const std::string& uid, std::vector<std::string>
 
 bool search_run::storage_keeps(const std::string& uid, std::string_view doc)
 {
+    // A mail runtime's tokens are its rights whole (each folder its own); a storage's are checked per hit after.
     const schema_line* l = storage_line(uid);
-    if (!l || !m_storage_check.on)
+    if (!l || !m_storage_check.on || l->source_kind != "storage")
         return true;
     json::jvalue d;
     if (!json::json_reader(doc, json::json_policy{64, true, false, false}).document(d))
@@ -746,6 +747,11 @@ bool search_run::storage_wait(const request& r, const std::string& uid, bool ver
                 for (const auto& n : b->items)
                     if (n.k == json::jvalue::kind::string)
                         k.tokens.push_back("b:" + storage + "/" + n.s);
+            // A mail runtime names the tokens themselves, its mailbox's and its shared folders'.
+            if (const json::jvalue* t = read ? value_at(*body, "tokens") : nullptr; t && t->k == json::jvalue::kind::array)
+                for (const auto& n : t->items)
+                    if (n.k == json::jvalue::kind::string)
+                        k.tokens.push_back(n.s);
         }
         else
         {

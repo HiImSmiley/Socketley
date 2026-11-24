@@ -179,6 +179,21 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 l.source_collection = std::string(bucket);
                 l.source_stream = false;
                 l.source_sharded = true;
+                l.source_kind = "storage";
+            }
+            else if (k == "source" && v.starts_with("mail://"))
+            {
+                // source=mail://<mail runtime>: the users' messages, each shard's followed as a db collection, each
+                // document's _acl its mailbox's and its folders' tokens.
+                const std::string_view rt = v.substr(7);
+                if (rt.empty() || rt.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+                                      std::string_view::npos)
+                    return fail("source=mail:// takes mail://<mail runtime>");
+                l.source_runtime = std::string(rt);
+                l.source_collection = "messages";
+                l.source_stream = false;
+                l.source_sharded = true;
+                l.source_kind = "mail";
             }
             else if (k == "source" && v.starts_with("idp://"))
             {
@@ -205,7 +220,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                         v, {socketley::kind_bit(stream ? socketley::target_kind::stream : socketley::target_kind::db), false, 0},
                         t, why) ||
                     t.name.empty() || t.keyed || t.name.find('%') != std::string::npos)
-                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic>, idp://<idp runtime>/users or storage://<storage runtime>/<bucket>" +
+                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic>, idp://<idp runtime>/users, storage://<storage runtime>/<bucket> or mail://<mail runtime>" +
                                 (why.empty() ? std::string() : ": " + why));
                 l.source_runtime = t.runtime;
                 l.source_collection = t.name;

@@ -657,10 +657,11 @@ private:
     std::map<std::string, db_source> m_sources;
     // How many shards a sharded source's runtime has, as its shard 0 says; one until it has.
     std::map<std::string, uint32_t> m_source_shards;
-    // A storage's rights over an index that follows it (source=storage://), for an account of --idp searching it
-    // through /indexes/<uid>/search: the b:<storage>/<bucket> tokens of the buckets the storage lets it list, and
-    // whether it may read each key a hit holds, each asked of the storage and kept 5 seconds (8.4.3).  Every other
-    // way of searching holds no b: token, and finds none of the index's documents.
+    // A storage's or mail runtime's rights over an index that follows it (source=storage://, mail://), for an account
+    // of --idp searching it through /indexes/<uid>/search: the tokens the source gives it -- b:<storage>/<bucket> for
+    // each bucket it lists; m:<mail>/<user> for its mailbox, f:<mail>/<owner>/<folder> for each folder shared with it
+    // to read -- and for a storage whether it may read each key a hit holds, each asked of the source and kept 5
+    // seconds (8.4.3).  Every other way of searching holds none of those tokens and finds none of the documents.
     struct storage_check
     {
         bool on{false};
@@ -679,7 +680,7 @@ private:
     std::map<uint64_t, std::function<void(request_status, std::string_view)>> m_storage_asks;
     // The rounds an answer has been run again for the storage: at most two, the tokens and then the hits' verdicts.
     int m_storage_rounds{0};
-    // The storage line of `uid`, null for an index that follows none.
+    // The storage or mail line of `uid`, null for an index that follows neither.
     const schema_line* storage_line(const std::string& uid) const;
     // Asks the storage for what an answer to `r` lacks -- the asker's tokens, or the verdicts of the keys the last run
     // left unchecked -- and runs `r` again once it came; true when the answer waits for that.

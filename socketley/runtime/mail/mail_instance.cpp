@@ -1,4 +1,5 @@
 #include "mail_instance.h"
+#include "../../shared/ipc/call_markers.h"
 
 #include <charconv>
 #include <cstdlib>
@@ -285,6 +286,12 @@ void mail_instance::on_loop_turn()
 
 bool mail_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    // A search runtime following the messages (source=mail://), with the db's call, by the name it asks under.
+    if (m_run && payload.starts_with(socketley::db::call_marker))
+    {
+        m_run->search_call(ticket, request_channel::serving().from, payload.substr(socketley::db::call_marker.size()));
+        return true;
+    }
     if (!m_run || !payload.starts_with(socketley::mail::command_prefix))
         return false;
     m_run->command(ticket, payload);

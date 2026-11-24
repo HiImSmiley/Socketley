@@ -64,13 +64,18 @@ mail_search::~mail_search()
     *m_alive = false;
 }
 
-bool mail_search::writes(const std::string& name) const
+uint32_t writer_of(std::string_view name, uint32_t shards)
 {
-    const size_t shards = std::max<size_t>(1, m_run.owner().get_shards());
     uint64_t h = 1469598103934665603ull;
     for (const unsigned char c : name)
         h = (h ^ c) * 1099511628211ull;
-    return shards <= 1 || h % shards == m_run.shard();
+    return shards <= 1 ? 0 : static_cast<uint32_t>(h % shards);
+}
+
+bool mail_search::writes(const std::string& name) const
+{
+    const uint32_t shards = std::max<uint32_t>(1, m_run.owner().get_shards());
+    return shards <= 1 || writer_of(name, shards) == m_run.shard();
 }
 
 bool mail_search::on() const
@@ -206,10 +211,9 @@ void mail_search::refresh(const std::string& name, user& u)
         });
 }
 
-std::vector<std::string> mail_search::listed_users() const
+std::vector<std::pair<std::string, std::string>> journal_users(const std::string& dir)
 {
-    std::vector<std::string> out;
-    const std::string dir = m_store.list_path("");
+    std::vector<std::pair<std::string, std::string>> out;
     if (DIR* d = ::opendir(dir.c_str()))
     {
         while (const dirent* e = ::readdir(d))
@@ -231,11 +235,20 @@ std::vector<std::string> mail_search::listed_users() const
                 }
                 else if (n[i] != '%')
                     name += n[i];
-            if (writes(name) && m_store.search_dir(name) == dir + n + std::string(imap_store::search_suffix))
-                out.push_back(std::move(name));
+            out.emplace_back(std::move(name), std::move(n));
         }
         ::closedir(d);
     }
+    return out;
+}
+
+std::vector<std::string> mail_search::listed_users() const
+{
+    std::vector<std::string> out;
+    const std::string dir = m_store.list_path("");
+    for (auto& [name, file] : journal_users(dir))
+        if (writes(name) && m_store.search_dir(name) == dir + file + std::string(imap_store::search_suffix))
+            out.push_back(std::move(name));
     return out;
 }
 
