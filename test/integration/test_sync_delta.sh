@@ -12,6 +12,7 @@
 #   * literals sent for blocks the storage has: delta_literal_bytes near the file's size
 #   * a file written to while its difference was read sent whole, or carried twice: carried counts it more than once
 #   * a target without the extension sent tokens it cannot read, or nothing: the object there differs or is old
+#   * a client from before (no =2) answered XXH64's sums it cannot read, or a PUT's XXH64 not checked before the commit
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -135,6 +136,29 @@ place "$T/src2/disk.img"
 until_ge 60 other carried 2 || bad "past the proxy, the changed file is carried" "$(st other last_error)"
 expect "whole, the target saying nothing of the extension" "$(st other delta_carried)" 0
 expect "and the object there is the file" "$(remote_sha "$P" plain/disk.img)" "$(sha "$T/src2/disk.img")"
+
+# The framing's two versions, as a client from before and one of now ask for them: MD5's sums (version 1) without a
+# value, XXH64's (version 2, kind 1) with =2; and a PUT whose XXH64 is not the rebuilt object's commits nothing (400),
+# while one with the MD5 of a client from before still rebuilds.
+printf 'small object, its first copy' > "$T/small"
+S -o /dev/null -X PUT --data-binary @"$T/small" "http://127.0.0.1:$P/vms/small"
+head8() { S -H 'range: bytes=0-0' "http://127.0.0.1:$P/vms/disk.img?x-socketley-delta$1" | head -c 36 |
+          python3 -c 'import sys,struct; b=sys.stdin.buffer.read(); print(b[:4].decode(), *struct.unpack("<I",b[4:8]), *(struct.unpack("<I",b[32:36]) if b[4:8]==b"\x02\0\0\0" else ()))'; }
+expect "a client from before gets MD5's sums" "$(head8 '=')" "SKDS 1"
+expect "one that asks =2 gets XXH64's" "$(head8 '=2')" "SKDS 2 1"
+etag=$(S -sI "http://127.0.0.1:$P/vms/small" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')
+python3 - "$T/toks" <<'TOK'
+import struct, sys
+new = b"rebuilt by tokens"
+open(sys.argv[1], "wb").write(b"SKDT" + b"L" + struct.pack("<I", len(new)) + new + b"E")
+TOK
+D() { S -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$T/toks" -H "x-socketley-delta-base: \"$etag\"" \
+        -H "x-socketley-delta-size: 17" "$@" "http://127.0.0.1:$P/vms/small?x-socketley-delta=2"; }
+expect "a PUT whose XXH64 is not the object's is refused" "$(D -H 'x-socketley-delta-xxh64: 0123456789abcdef')" 400
+expect "and commits nothing" "$(S "http://127.0.0.1:$P/vms/small")" "small object, its first copy"
+expect "one with the MD5 of a client from before rebuilds" \
+    "$(D -H "x-socketley-delta-md5: $(printf 'rebuilt by tokens' | md5sum | cut -d' ' -f1)")" 200
+expect "the object it said" "$(S "http://127.0.0.1:$P/vms/small")" "rebuilt by tokens"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

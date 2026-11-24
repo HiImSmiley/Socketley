@@ -7,6 +7,7 @@
 
 #include "../../shared/storage/s3_delta.h"
 #include "../../shared/util/hex.h"
+#include "../../shared/util/xxhash.h"
 #include <charconv>
 #include <cstring>
 
@@ -82,7 +83,11 @@ void storage_run::op_delta_head(const std::shared_ptr<conn>& c)
 void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
 {
     std::weak_ptr<conn> weak = c;
-    m_store.open_object(c->req.bucket, c->req.key, 0, [this, weak](open_result o)
+    // `=2` asks for the sums by XXH64; a client from before asks with no value and gets MD5's.
+    const block_delta::sum_kind kind = c->req.get_query(delta::query) == delta::xxh64_version
+                                           ? block_delta::sum_kind::xxh64
+                                           : block_delta::sum_kind::md5;
+    m_store.open_object(c->req.bucket, c->req.key, 0, [this, weak, kind](open_result o)
     {
         auto cc = weak.lock();
         if (!cc || cc->dead || o.status != st::ok)
@@ -101,7 +106,7 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
         }
         struct pass
         {
-            explicit pass(block_delta::layout l, uint32_t seed) : sig(l, seed) {}
+            pass(block_delta::layout l, uint32_t seed, block_delta::sum_kind k) : sig(l, seed, k) {}
             int fd{-1};
             size_t data_off{0};
             uint64_t size{0}, off{0};
@@ -114,13 +119,14 @@ void storage_run::op_delta_signature(const std::shared_ptr<conn>& c)
         if (RAND_bytes(reinterpret_cast<unsigned char*>(&seed), sizeof seed) != 1 || seed == 0)
             seed = 0x5eed5eed;
         const block_delta::layout l = block_delta::layout_for(o.meta.size);
-        auto p = std::make_shared<pass>(l, seed);
+        auto p = std::make_shared<pass>(l, seed, kind);
         p->fd = o.fd;
         p->data_off = o.data_off;
         p->size = o.meta.size;
         p->etag = o.meta.etag();
-        p->strong = static_cast<uint32_t>(block_delta::strong_length(p->size, l.block));
-        p->out = delta::signature_head(p->size, l, seed, p->strong);
+        p->strong = static_cast<uint32_t>(
+            std::min(block_delta::strong_length(p->size, l.block), block_delta::strong_max(kind)));
+        p->out = delta::signature_head(p->size, l, seed, p->strong, kind);
         p->out.reserve(p->out.size() + l.count * (4 + p->strong));
         p->buf.resize(piece);
         std::weak_ptr<bool> alive = m_store.alive_token();
@@ -181,16 +187,25 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
     s3_request& r = c->req;
     const std::string base = unquoted(http_trim_ows(r.header(delta::base_header)));
     uint64_t size = 0;
-    std::string md5_raw;
+    std::string md5_raw, xxh_raw;
     md5_t want{};
     const std::string_view size_text = http_trim_ows(r.header(delta::size_header));
+    // The new object's MD5, or its XXH64 (a client that signed by XXH64 need not take an MD5 of the file as well).
+    const std::string_view md5_text = http_trim_ows(r.header(delta::md5_header));
+    const std::string_view xxh_text = http_trim_ows(r.header(delta::xxh64_header));
+    const bool by_md5 = !md5_text.empty();
     if (base.empty() || size_text.empty() || std::from_chars(size_text.data(), size_text.data() + size_text.size(), size).ec != std::errc{} ||
-        !hex_decode(http_trim_ows(r.header(delta::md5_header)), md5_raw) || md5_raw.size() != want.size())
+        (by_md5 ? !hex_decode(md5_text, md5_raw) || md5_raw.size() != want.size()
+                : !hex_decode(xxh_text, xxh_raw) || xxh_raw.size() != 8))
     {
         send_error(c, make_error("InvalidRequest"));
         return;
     }
-    std::memcpy(want.data(), md5_raw.data(), want.size());
+    if (by_md5)
+        std::memcpy(want.data(), md5_raw.data(), want.size());
+    uint64_t want_xxh = 0;
+    for (const char ch : xxh_raw)
+        want_xxh = want_xxh << 8 | static_cast<unsigned char>(ch);
     if (size > m_store.options().max_put_bytes)
     {
         send_error(c, make_error("EntityTooLarge"));
@@ -204,7 +219,7 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
         return;
     }
     std::weak_ptr<conn> weak = c;
-    m_store.open_object(r.bucket, r.key, 0, [this, weak, base, size, want, meta = std::move(meta)](open_result o) mutable
+    m_store.open_object(r.bucket, r.key, 0, [this, weak, base, size, want, by_md5, want_xxh, meta = std::move(meta)](open_result o) mutable
     {
         auto cc = weak.lock();
         if (!cc || cc->dead || o.status != st::ok)
@@ -245,6 +260,9 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
             size_t at{0}, fill{0};
             bool reading{false}, finishing{false}, done{false};
             md5_t want{};
+            bool by_md5{true};
+            uint64_t want_xxh{0};
+            xxhash::xxh64_state xxh{0};
             std::function<void()> step;
         };
         auto p = std::make_shared<pass>();
@@ -256,6 +274,8 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
         p->data_off = o.data_off;
         p->l = l;
         p->want = want;
+        p->by_md5 = by_md5;
+        p->want_xxh = want_xxh;
         // Answered with `s` where it failed; the state let go of either way.
         const auto end = [this, weak](const std::shared_ptr<pass>& q, st s)
         {
@@ -322,8 +342,14 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
                 }
                 if (p->t == p->toks.size())
                 {
+                    // Rebuilt from other bytes than the client's file: nothing is committed.
+                    if (!p->by_md5 && p->xxh.digest() != p->want_xxh)
+                    {
+                        end(p, st::bad_digest);
+                        return;
+                    }
                     p->finishing = true;
-                    p->op->finish(&p->want, [this, wp, weak, end](put_result pr)
+                    p->op->finish(p->by_md5 ? &p->want : nullptr, [this, wp, weak, end](put_result pr)
                     {
                         auto q = wp.lock();
                         if (!q)
@@ -352,6 +378,8 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
                 {
                     const size_t n = std::min<size_t>(piece, t.bytes.size() - p->in_tok);
                     std::memcpy(p->buf.data(), t.bytes.data() + p->in_tok, n);
+                    if (!p->by_md5)
+                        p->xxh.update(p->buf.data(), n);
                     p->fill = n;
                     p->in_tok += n;
                     if (p->in_tok == t.bytes.size())
@@ -379,6 +407,8 @@ void storage_run::op_delta_put(const std::shared_ptr<conn>& c)
                             end(q, st::io_error);
                             return;
                         }
+                        if (!q->by_md5)
+                            q->xxh.update(q->buf.data(), n);
                         q->fill = n;
                         q->in_tok += n;
                         if (q->in_tok == len)

@@ -991,7 +991,9 @@ Three more come with the fleet:
   rebuilt into the object and committed whole) and the sync runtime on it: a changed file of 4 MiB or more goes to
   a socketley storage as its difference from the copy there (`delta_carried`, `delta_literal_bytes` in `stats`);
   any other S3 gets the whole file as before. The rolling-checksum delta is shared with rsync
-  (`shared/storage/block_delta`).
+  (`shared/storage/block_delta`). The sync runtime asks for the blocks' strong sums by XXH64
+  (`?x-socketley-delta=2`) and checks the rebuilt object by its XXH64, so neither side takes an MD5 of every block
+  or of the file for the delta; a client that asks without `=2` gets MD5's sums as before.
 - **NFSv4.1 and 4.2 on `--nfs`**: the shares that name `nfs`, beside SMB and S3 on
   the same files with the same share modes and locks -- sessions with exactly-once
   slots, filehandles that survive renames and restarts, a grace period in which

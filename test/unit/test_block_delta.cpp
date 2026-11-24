@@ -32,11 +32,12 @@ struct outcome
 };
 
 // The old copy signed, the new searched in pieces of `piece`, and rebuilt from what the search said.
-outcome roundtrip(const std::string& old_copy, const std::string& now, size_t piece, uint32_t seed = 0x1234)
+outcome roundtrip(const std::string& old_copy, const std::string& now, size_t piece, uint32_t seed = 0x1234,
+                  sum_kind kind = sum_kind::md5)
 {
     const layout l = layout_for(old_copy.size());
     std::vector<block_sum> sums;
-    signer sig(l, seed);
+    signer sig(l, seed, kind);
     for (size_t at = 0; at < old_copy.size(); at += piece)
         sig.add(std::string_view(old_copy).substr(at, piece), [&](const block_sum& s) { sums.push_back(s); });
     sig.finish([&](const block_sum& s) { sums.push_back(s); });
@@ -44,7 +45,7 @@ outcome roundtrip(const std::string& old_copy, const std::string& now, size_t pi
     outcome o;
     matcher m(sums, l.block, l.remainder, seed, 16, 32 << 10,
               [&](std::string_view bytes) { o.rebuilt.append(bytes); },
-              [&](uint32_t k) { o.rebuilt.append(old_copy, l.offset(k), l.length(k)); });
+              [&](uint32_t k) { o.rebuilt.append(old_copy, l.offset(k), l.length(k)); }, kind);
     for (size_t at = 0; at < now.size(); at += piece)
         m.feed(std::string_view(now).substr(at, piece));
     m.finish();
@@ -196,4 +197,72 @@ TEST_CASE("?x-socketley-delta's framing: a signature round-trips, runs of blocks
     CHECK_FALSE(d::decode_tokens(toks.substr(0, toks.size() - 1), 8, got));   // no end
     CHECK_FALSE(d::decode_tokens(toks + "x", 8, got));                  // bytes after the end
     CHECK_FALSE(d::decode_tokens("SKDTQ", 8, got));
+}
+
+TEST_CASE("strong sums by XXH64: 8 bytes of the seeded hash, a file rebuilt as by MD5's, and a version 2 signature")
+{
+    namespace d = socketley::s3::delta;
+    const std::string a = noise(4096, 3);
+    std::string b = a;
+    b[2000] = static_cast<char>(b[2000] ^ 1);
+    const std::string sa = strong_sum(a.data(), a.size(), 5, sum_kind::xxh64);
+    CHECK(sa.size() == 8);
+    CHECK(strong_max(sum_kind::xxh64) == 8);
+    CHECK(sa != strong_sum(b.data(), b.size(), 5, sum_kind::xxh64));
+    CHECK(sa != strong_sum(a.data(), a.size(), 6, sum_kind::xxh64));   // the seed counts
+    CHECK(sa != strong_sum(a.data(), a.size(), 5).substr(0, 8));       // and is not MD5's
+
+    // The same rebuilds as by MD5: a change, an insertion, a short last block, the weak sum's blind spot.
+    const std::string old_copy = noise(300000, 11);
+    std::string now = old_copy;
+    for (size_t i = 150000; i < 151000; ++i)
+        now[i] = static_cast<char>(now[i] ^ 0x5a);
+    for (const size_t piece : {size_t{1}, size_t{700}, size_t{65536}})
+    {
+        const outcome by_xxh = roundtrip(old_copy, now, piece, 0x77, sum_kind::xxh64);
+        const outcome by_md5 = roundtrip(old_copy, now, piece, 0x77);
+        CHECK(by_xxh.rebuilt == now);
+        CHECK(by_xxh.matched == by_md5.matched);
+        CHECK(by_xxh.literal == by_md5.literal);
+    }
+    CHECK(roundtrip(old_copy, old_copy.substr(0, 1234) + "inserted" + old_copy.substr(1234), 4096, 1, sum_kind::xxh64).rebuilt ==
+          old_copy.substr(0, 1234) + "inserted" + old_copy.substr(1234));
+    std::string blind(700, 'm');
+    std::string other = blind;
+    other[100] = static_cast<char>(other[100] + 1);
+    other[101] = static_cast<char>(other[101] - 2);
+    other[102] = static_cast<char>(other[102] + 1);
+    const outcome o = roundtrip(blind, other, 700, 7, sum_kind::xxh64);
+    CHECK(o.rebuilt == other);
+    CHECK(o.matched == 0);
+
+    // Version 2 carries the kind; a strong length past 8 for XXH64, or a kind it does not know, is refused.
+    d::signature sig;
+    sig.size = old_copy.size();
+    sig.layout = layout_for(sig.size);
+    sig.seed = 9;
+    sig.kind = sum_kind::xxh64;
+    sig.strong = 8;
+    signer sg(sig.layout, sig.seed, sig.kind);
+    sg.add(old_copy, [&](const block_sum& s) { sig.sums.push_back(s); });
+    sg.finish([&](const block_sum& s) { sig.sums.push_back(s); });
+    const std::string bytes = d::encode_signature(sig);
+    CHECK(bytes.substr(4, 4) == std::string("\x02\0\0\0", 4));
+    d::signature back;
+    REQUIRE(d::decode_signature(bytes, back));
+    CHECK(back.kind == sum_kind::xxh64);
+    CHECK(back.strong == 8);
+    CHECK(back.sums[7].strong == sig.sums[7].strong);
+    CHECK(d::encode_signature(back) == bytes);
+    // u32 strong at 28, u32 kind at 32.
+    std::string too_long = bytes;
+    too_long[28] = 9;
+    CHECK_FALSE(d::decode_signature(too_long, back));
+    std::string unknown = bytes;
+    unknown[32] = 7;
+    CHECK_FALSE(d::decode_signature(unknown, back));
+    // Version 1 is MD5's still.
+    sig.kind = sum_kind::md5;
+    REQUIRE(d::decode_signature(d::encode_signature(sig), back));
+    CHECK(back.kind == sum_kind::md5);
 }

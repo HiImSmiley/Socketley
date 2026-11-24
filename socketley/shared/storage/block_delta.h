@@ -18,8 +18,17 @@ namespace socketley::block_delta
 {
 
 uint32_t weak_sum(const char* p, size_t n);
-// 16 bytes.
-std::string strong_sum(const char* p, size_t n, uint32_t seed);
+// The strong sum's kind: rsync's MD5 (16 bytes; rsync_server's wire), or XXH64 of the block seeded with the seed
+// (8 bytes, little-endian), a tenth of MD5's cost -- the storage's ?x-socketley-delta=2 and the sync runtime. Either
+// way a false match is caught by the whole file's check, after which the file goes whole.
+enum class sum_kind : uint8_t
+{
+    md5 = 0,
+    xxh64 = 1,
+};
+std::string strong_sum(const char* p, size_t n, uint32_t seed, sum_kind kind = sum_kind::md5);
+// The most bytes a strong sum of `kind` has.
+inline size_t strong_max(sum_kind kind) { return kind == sum_kind::xxh64 ? 8 : 16; }
 
 // How a copy of `size` bytes is cut: rsync's block length -- 700 bytes up to 490,000, else about the square root, a
 // multiple of 8, at most 128 KiB -- the number of blocks and the length of the last where it is short (0 for none).
@@ -48,7 +57,7 @@ struct block_sum
 class signer
 {
 public:
-    signer(layout l, uint32_t seed) : m_layout(l), m_seed(seed) {}
+    signer(layout l, uint32_t seed, sum_kind kind = sum_kind::md5) : m_layout(l), m_seed(seed), m_kind(kind) {}
     void add(std::string_view bytes, const std::function<void(const block_sum&)>& each);
     // The short last block, where there is one.
     void finish(const std::function<void(const block_sum&)>& each);
@@ -56,6 +65,7 @@ public:
 private:
     layout m_layout;
     uint32_t m_seed;
+    sum_kind m_kind;
     std::string m_block;
 };
 
@@ -64,9 +74,10 @@ private:
 class matcher
 {
 public:
-    // `strong_len`: how much of each strong sum the other side keeps (rsync's sum2 length, 16 at most).
+    // `strong_len`: how much of each strong sum the other side keeps (rsync's sum2 length, strong_max at most).
     matcher(std::vector<block_sum> sums, uint32_t block, uint32_t remainder, uint32_t seed, size_t strong_len,
-            size_t literal_max, std::function<void(std::string_view)> literal, std::function<void(uint32_t)> found);
+            size_t literal_max, std::function<void(std::string_view)> literal, std::function<void(uint32_t)> found,
+            sum_kind kind = sum_kind::md5);
     void feed(std::string_view bytes);
     void finish();
     uint64_t matched_bytes() const { return m_matched; }
@@ -81,6 +92,7 @@ private:
     std::unordered_multimap<uint32_t, size_t> m_by;
     size_t m_block, m_last_len, m_strong_len, m_literal_max;
     uint32_t m_seed;
+    sum_kind m_kind;
     std::function<void(std::string_view)> m_on_literal;
     std::function<void(uint32_t)> m_on_found;
     std::string m_buf;

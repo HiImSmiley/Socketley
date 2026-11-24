@@ -4,6 +4,8 @@
 
 #include <openssl/evp.h>
 
+#include "../util/xxhash.h"
+
 namespace socketley::block_delta
 {
 
@@ -28,8 +30,16 @@ uint32_t weak_sum(const char* p, size_t n)
     return (s1 & 0xffff) + (s2 << 16);
 }
 
-std::string strong_sum(const char* p, size_t n, uint32_t seed)
+std::string strong_sum(const char* p, size_t n, uint32_t seed, sum_kind kind)
 {
+    if (kind == sum_kind::xxh64)
+    {
+        const uint64_t h = xxhash::xxh64(p, n, seed);
+        std::string out(8, '\0');
+        for (int i = 0; i < 8; ++i)
+            out[static_cast<size_t>(i)] = static_cast<char>(h >> (8 * i));
+        return out;
+    }
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
     EVP_MD_CTX* c = EVP_MD_CTX_new();
@@ -86,7 +96,7 @@ void signer::add(std::string_view bytes, const std::function<void(const block_su
         bytes.remove_prefix(take);
         if (m_block.size() == bl)
         {
-            each({weak_sum(m_block.data(), bl), strong_sum(m_block.data(), bl, m_seed)});
+            each({weak_sum(m_block.data(), bl), strong_sum(m_block.data(), bl, m_seed, m_kind)});
             m_block.clear();
         }
     }
@@ -95,15 +105,16 @@ void signer::add(std::string_view bytes, const std::function<void(const block_su
 void signer::finish(const std::function<void(const block_sum&)>& each)
 {
     if (!m_block.empty())
-        each({weak_sum(m_block.data(), m_block.size()), strong_sum(m_block.data(), m_block.size(), m_seed)});
+        each({weak_sum(m_block.data(), m_block.size()), strong_sum(m_block.data(), m_block.size(), m_seed, m_kind)});
     m_block.clear();
 }
 
 matcher::matcher(std::vector<block_sum> sums, uint32_t block, uint32_t remainder, uint32_t seed, size_t strong_len,
-                 size_t literal_max, std::function<void(std::string_view)> literal, std::function<void(uint32_t)> found)
+                 size_t literal_max, std::function<void(std::string_view)> literal, std::function<void(uint32_t)> found,
+                 sum_kind kind)
     : m_sums(std::move(sums)), m_block(block), m_last_len(remainder ? remainder : block),
-      m_strong_len(std::min<size_t>(strong_len, 16)), m_literal_max(std::max<size_t>(literal_max, 1)), m_seed(seed),
-      m_on_literal(std::move(literal)), m_on_found(std::move(found))
+      m_strong_len(std::min(strong_len, strong_max(kind))), m_literal_max(std::max<size_t>(literal_max, 1)), m_seed(seed),
+      m_kind(kind), m_on_literal(std::move(literal)), m_on_found(std::move(found))
 {
     if (m_block == 0)
         m_sums.clear();
@@ -122,7 +133,7 @@ int64_t matcher::find(size_t at, size_t len, uint32_t weak) const
             continue;
         const std::string& strong = m_sums[k].strong;
         const size_t n = std::min(strong.size(), m_strong_len);
-        if (strong_sum(m_buf.data() + at, len, m_seed).compare(0, n, strong, 0, n) == 0)
+        if (strong_sum(m_buf.data() + at, len, m_seed, m_kind).compare(0, n, strong, 0, n) == 0)
             return static_cast<int64_t>(k);
     }
     return -1;
