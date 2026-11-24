@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <set>
 
@@ -176,7 +177,18 @@ std::string with_vectors(std::string json, bool retrieve)
     {
         // Each embedder's as Meilisearch shows it, {"embeddings": [[...]], "regenerate": bool}, whatever form the
         // document gave; the tag a computed vector carries is the index's own, not shown.
-        const auto nested = [](jvalue& v) {
+        // Each number as the f32 Meilisearch keeps it and writes it back: 3 as 3.0, 0.80 as 0.8.
+        const auto as_f32 = [](jvalue& n) {
+            if (n.k != jvalue::kind::number)
+                return;
+            const float f = std::strtof(n.s.c_str(), nullptr);
+            char b[32];
+            const auto r = std::to_chars(b, b + sizeof b, f);
+            n.s.assign(b, r.ptr);
+            if (n.s.find_first_of(".eEn") == std::string::npos)
+                n.s += ".0";
+        };
+        const auto nested = [&](jvalue& v) {
             if (v.k == jvalue::kind::array && !v.items.empty() && v.items[0].k != jvalue::kind::array)
             {
                 jvalue outer;
@@ -184,6 +196,11 @@ std::string with_vectors(std::string json, bool retrieve)
                 outer.items.push_back(std::move(v));
                 v = std::move(outer);
             }
+            if (v.k == jvalue::kind::array)
+                for (auto& one : v.items)
+                    if (one.k == jvalue::kind::array)
+                        for (auto& n : one.items)
+                            as_f32(n);
         };
         for (auto& [name, all] : d.members)
             if (name == "_vectors")
@@ -2130,6 +2147,14 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
         // An embedder that computes vectors had the query's made before the search began (embed_queries); where
         // that failed or took too long the search is by words alone.
         if (req.vector.empty() && req.semantic_ratio > 0 && role->tmpl)
+        {
+            req.semantic_ratio = 0;
+            job.words_only = true;
+        }
+        // As Meilisearch decides it: with words to search and a ratio short of 1 a search that gets no vector is by
+        // the words alone (its hybrid falls back so), as one with no words is; only a ratio of 1 with words refuses.
+        const bool placeholder = !req.q || req.q->find_first_not_of(" \t\r\n") == std::string::npos;
+        if (req.vector.empty() && req.semantic_ratio > 0 && (placeholder || req.semantic_ratio < 1.0))
         {
             req.semantic_ratio = 0;
             job.words_only = true;

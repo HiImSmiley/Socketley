@@ -4286,8 +4286,12 @@ std::string crop_text(const text_cutter& cut, const matcher& m, std::string_view
             words.push_back(i);
     if (words.size() <= n || n == 0)
         return highlight_text(text, ms, 0, text.size(), r.pre_tag, r.post_tag, mark);
-    // The window of n words holding the most matches, the first such.
-    size_t first = 0;
+    const auto is_word = [&](size_t i) {
+        return ps[i].kind == piece_kind::word || ps[i].kind == piece_kind::stop_word;
+    };
+    // The window of n words holding the most matches, the first such; with none, the text's start.
+    size_t lo_piece = 0, hi_piece = 0;
+    bool matched = false;
     if (!at.empty())
     {
         size_t best = 0, best_n = 0;
@@ -4306,25 +4310,91 @@ std::string crop_text(const text_cutter& cut, const matcher& m, std::string_view
         size_t hi = lo;
         for (size_t i = best; i < at.size() && at[i] < lo + n; ++i)
             hi = at[i];
-        // What is left spread around the matches, the left side first.
-        size_t spare = n - (hi - lo + 1);
-        size_t left = lo;
-        size_t right = hi;
-        bool turn_left = true;
-        while (spare > 0 && (left > 0 || right + 1 < words.size()))
-        {
-            if ((turn_left && left > 0) || right + 1 >= words.size())
-                --left;
-            else
-                ++right;
-            --spare;
-            turn_left = !turn_left;
-        }
-        first = left;
+        lo_piece = words[lo];
+        hi_piece = words[hi];
+        matched = true;
     }
-    const size_t last = std::min(words.size() - 1, first + n - 1);
-    const size_t from = ps[words[first]].start;
-    const size_t to = ps[words[last]].start + ps[words[last]].len;
+    size_t in_matches = 0;
+    if (matched)
+        for (size_t i = lo_piece; i <= hi_piece; ++i)
+            in_matches += is_word(i) ? 1 : 0;
+    size_t from = 0, to = text.size();
+    if (matched && in_matches > n)
+    {
+        // A match longer than the window (a phrase): its first n words.
+        size_t left = n, i = lo_piece;
+        for (; i < ps.size() && left; ++i)
+            left -= is_word(i) ? 1 : 0;
+        from = ps[lo_piece].start;
+        to = ps[i - 1].start + ps[i - 1].len;
+    }
+    else
+    {
+        // Grown from the matches as Meilisearch's crop_bounds grows it: toward a word before a separator, past
+        // separators of one kind on both sides at once (the right one only while words remain, so no separator
+        // ends the window), toward the soft side of a hard separator, a word before, then a word after.
+        size_t remaining = matched ? n - in_matches : n;
+        // Pieces before the window counting down from `before` (none at 0), after it counting up from `after`.
+        size_t before = matched ? lo_piece : 0, after = matched ? hi_piece + 1 : 0;
+        const auto sep_kind = [&](size_t i) { return ps[i].kind; };
+        while (remaining > 0)
+        {
+            const bool can_before = before > 0, can_after = after < ps.size();
+            if (can_before && can_after)
+            {
+                const bool wb = is_word(before - 1), wa = is_word(after);
+                if (!wb && !wa)
+                {
+                    if (sep_kind(before - 1) == sep_kind(after))
+                    {
+                        --before;
+                        if (remaining > 1)
+                            ++after;
+                    }
+                    else if (sep_kind(before - 1) == piece_kind::hard_separator)
+                        ++after;
+                    else
+                        --before;
+                }
+                else if (wb && !wa)
+                {
+                    --before;
+                    --remaining;
+                }
+                else if (!wb && wa)
+                {
+                    ++after;
+                    --remaining;
+                }
+                else
+                {
+                    --before;
+                    --remaining;
+                    if (remaining > 0)
+                    {
+                        ++after;
+                        --remaining;
+                    }
+                }
+            }
+            else if (can_before)
+            {
+                --before;
+                if (is_word(before))
+                    --remaining;
+            }
+            else if (can_after)
+            {
+                if (is_word(after))
+                    --remaining;
+                ++after;
+            }
+            else
+                break;
+        }
+        from = before > 0 ? ps[before - 1].start + ps[before - 1].len : 0;
+        to = after < ps.size() ? ps[after].start : text.size();
+    }
     std::string out;
     if (from > 0)
         out += r.crop_marker;
@@ -5032,7 +5102,9 @@ bool searcher::run(search_result& out, search_error& err)
                 for (const auto& [o, s] : near)
                     sem.push_back({(static_cast<double>(s) + 1.0) / 2.0, o});
             }
-        std::sort(sem.begin(), sem.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        // The nearest first, and those as near in the order they were written, as Meilisearch's vector store answers.
+        std::sort(sem.begin(), sem.end(),
+                  [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
         const double ratio = std::clamp(m_r.semantic_ratio, 0.0, 1.0);
         const bool words = !m_placeholder && ratio < 1.0;
         struct mixed

@@ -1391,6 +1391,57 @@ bool search_from_query(std::string_view query, jvalue& out, api_error& err)
         }
         else if (name == "rankingScoreThreshold")
             out.members.emplace_back(name, num(s));
+        // As Meilisearch's GET search: a vector comma-separated, and the hybrid object's two fields as parameters.
+        else if (name == "vector")
+        {
+            jvalue v;
+            v.k = jvalue::kind::array;
+            size_t at = 0;
+            while (at <= s.size() && !s.empty())
+            {
+                const size_t c = s.find(',', at);
+                const std::string part = s.substr(at, c == std::string::npos ? std::string::npos : c - at);
+                double d = 0;
+                const auto r = std::from_chars(part.data(), part.data() + part.size(), d);
+                if (part.empty() || r.ptr != part.data() + part.size())
+                {
+                    err = api_fail("invalid_search_vector", "Invalid value in parameter `vector`: could not parse `" + part +
+                                                                "` as a number");
+                    return false;
+                }
+                v.items.push_back(num(part));
+                if (c == std::string::npos)
+                    break;
+                at = c + 1;
+            }
+            out.members.emplace_back(name, std::move(v));
+        }
+        else if (name == "hybridEmbedder" || name == "hybridSemanticRatio")
+        {
+            jvalue* hybrid = nullptr;
+            for (auto& [k, x] : out.members)
+                if (k == "hybrid")
+                    hybrid = &x;
+            if (!hybrid)
+            {
+                out.members.emplace_back("hybrid", obj());
+                hybrid = &out.members.back().second;
+            }
+            if (name == "hybridEmbedder")
+                hybrid->members.emplace_back("embedder", str(s));
+            else
+            {
+                double d = 0;
+                const auto r = std::from_chars(s.data(), s.data() + s.size(), d);
+                if (s.empty() || r.ptr != s.data() + s.size())
+                {
+                    err = api_fail("invalid_search_semantic_ratio", "Invalid value in parameter `hybridSemanticRatio`: "
+                                                                    "could not parse `" + s + "` as a number");
+                    return false;
+                }
+                hybrid->members.emplace_back("semanticRatio", num(s));
+            }
+        }
         else if (name == "filter")
         {
             jvalue j;
