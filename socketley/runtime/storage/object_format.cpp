@@ -36,6 +36,8 @@ constexpr std::string_view lock_slot_magic = std::string_view("SKLTAG\x02\x00", 
 constexpr std::string_view repl_slot_magic = std::string_view("SKLTAG\x03\x00", 8);
 // SKLTAG\x04 and every later kind: the replication slot's payload, then fields an older reader carries unread.
 constexpr uint8_t          fields_slot_kind = 4;
+// The kind of a slot that carries the user metadata (slot_field::user_meta).
+constexpr uint8_t          meta_slot_kind = 5;
 constexpr std::string_view part_list_magic = std::string_view("SKLPRT\x01\x00", 8);
 // A part list that carries each part's checksum after its number and size.
 constexpr std::string_view part_list_sums_magic = std::string_view("SKLPRT\x02\x00", 8);
@@ -1252,6 +1254,8 @@ decoded_header decode_object_header(std::string_view bytes)
     }
     if (d.tag_slot < 0)
         return d;
+    bool user_meta = false;
+    std::vector<std::pair<std::string, std::string>> user;
     for (reader f{d.slot_fields}; !f.in.empty();)
     {
         const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
@@ -1260,8 +1264,35 @@ decoded_header decode_object_header(std::string_view bytes)
             d.key.assign(v);
         else if (tag == static_cast<uint8_t>(slot_field::moved_from))
             d.moved_from.assign(v);
+        else if (tag == static_cast<uint8_t>(slot_field::user_meta))
+        {
+            // Whole or not at all: a list that does not parse leaves the header's own entries.
+            std::vector<std::pair<std::string, std::string>> got;
+            reader u{v};
+            while (u.ok && !u.in.empty())
+            {
+                const std::string_view n = u.str();
+                const std::string_view val = u.str();
+                if (u.ok && n.starts_with("x-amz-meta-"))
+                    got.emplace_back(std::string(n), std::string(val));
+                else
+                    u.ok = false;
+            }
+            if (u.ok)
+            {
+                user_meta = true;
+                user = std::move(got);
+            }
+        }
         else
             read_fs_field(d.fs, tag, v);
+    }
+    // The slot's user metadata is the object's: the header's own entries give way to it.
+    if (user_meta)
+    {
+        erase_if(d.meta.extra, [](const auto& e) { return e.first.starts_with("x-amz-meta-"); });
+        for (auto& e : user)
+            d.meta.extra.push_back(std::move(e));
     }
     // A rename writes the id into the slot alone, the header's own fields staying the old key's: the index takes it
     // from there, so a start that reads the headers keeps it.
@@ -1381,7 +1412,9 @@ std::string slot_fields_to_carry(const decoded_header& d)
     {
         const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
         const std::string_view v = f.str();
-        if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from))
+        // The user metadata is in the new header's own fields.
+        if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from) &&
+            tag != static_cast<uint8_t>(slot_field::user_meta))
             put_field(fields, tag, v);
     }
     return fields;
@@ -1520,6 +1553,27 @@ std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fie
     }
     fields += encode_fs_part(fs);
     return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
+}
+
+std::string encode_meta_slot(const decoded_header& d, const object_meta& want, uint64_t& at)
+{
+    std::string fields;
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (tag != static_cast<uint8_t>(slot_field::user_meta))
+            put_field(fields, tag, v);
+    }
+    std::string user;
+    for (const auto& [n, v] : want.extra)
+        if (n.starts_with("x-amz-meta-"))
+        {
+            put_str(user, n);
+            put_str(user, v);
+        }
+    put_field(fields, static_cast<uint8_t>(slot_field::user_meta), user);
+    return slot_with(d, want, std::max(d.slot_kind, meta_slot_kind), fields, at);
 }
 
 std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint64_t& at)

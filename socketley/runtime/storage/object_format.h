@@ -660,6 +660,11 @@ enum class slot_field : uint8_t
     link       = 7,   // the target
     stream     = 8,   // u16 name length, the name, the bytes
     written    = 9,   // once a client's write time, now x-amz-meta-mtime: read past, dropped when written again
+    // Every x-amz-meta-* of the object, over the header's own: name and value each a u32 length and bytes. A change of
+    // user metadata alone (a drive's mtime, an extended attribute) is written here, the body never; a header written
+    // again carries the entries in its own fields and drops this one. In a slot of kind 5 (SKLTAG\x05), which a
+    // reader of kind 4 takes as a slot of fields and carries unread.
+    user_meta  = 10,
 };
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go
@@ -698,6 +703,9 @@ bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs);
 // tags, lock, replication status and every field this version does not know; empty when there is no room (the
 // caller then keeps the large part elsewhere: streams go to streams/).
 std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fields& fs, uint64_t& at);
+// The slot that makes `want`'s user metadata (its x-amz-meta-* entries) the object's, keeping every other field of
+// `d`'s slot; empty when the header has no room for them, and the header is then written again.
+std::string encode_meta_slot(const decoded_header& d, const object_meta& want, uint64_t& at);
 
 // ─── The index journal ──────────────────────────────────────────────────────
 inline constexpr std::string_view journal_magic = std::string_view("SKLIDX\x01\x00", 8);

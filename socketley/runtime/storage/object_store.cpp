@@ -2778,11 +2778,12 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
                             tags_in_place(tc, std::move(slot), at);
                         return;
                     }
-                    // An ACL and user metadata have no slot of their own, so their change writes the header again.
-                    std::string slot = tc->change.what == header_change::kind::acl ||
-                                               tc->change.what == header_change::kind::meta
-                                           ? std::string()
-                                           : encode_tag_slot(d, tc->meta, at);
+                    // User metadata goes into the slot (a drive's mtime that rclone sets after every upload, an
+                    // extended attribute), so the change writes 512-byte sectors, never the body; only entries past
+                    // the slot's room write the header again. An ACL has no slot of its own.
+                    std::string slot = tc->change.what == header_change::kind::acl    ? std::string()
+                                       : tc->change.what == header_change::kind::meta ? encode_meta_slot(d, tc->meta, at)
+                                                                                      : encode_tag_slot(d, tc->meta, at);
                     if (slot.empty())
                     {
                         tc->carry = slot_fields_to_carry(d);

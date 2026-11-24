@@ -682,6 +682,105 @@ TEST_CASE("a rename slot gives the header its new key, and every later slot keep
     CHECK(encode_rename_slot(decode_object_header(encode_object_header("key", fat)), "other", "key", at).empty());
 }
 
+TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps it, a header written again drops it")
+{
+    object_meta m;
+    m.size     = 5;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("hello");
+    m.extra.emplace_back("x-amz-meta-mtime", "1700000000.5");
+    m.extra.emplace_back("x-amz-meta-owner", "ann");
+    set_tags_extra(m, std::string("a\0" "1\0", 4));
+    const std::string written = encode_object_header("dir/f.txt", m);
+    std::string h = written;
+    decoded_header d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+
+    // A drive's mtime changed, and an entry gone: the slot is of kind 5 and the header's own entries give way to it.
+    object_meta want = d.meta;
+    erase_if(want.extra, [](const auto& e) { return e.first.starts_with("x-amz-meta-"); });
+    want.extra.emplace_back("x-amz-meta-mtime", "1800000000.25");
+    uint64_t at = 0;
+    std::string slot = encode_meta_slot(d, want, at);
+    REQUIRE_FALSE(slot.empty());
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x05\x00", 8));
+    CHECK(at % 512 == 0);
+    CHECK(at + slot.size() <= object_header_align);
+    h.replace(at, slot.size(), slot);
+    // Only the slot's sectors changed; the header's own fields and everything after the first 4 KiB are as written.
+    CHECK(h.size() == written.size());
+    CHECK(h.substr(0, d.meta_end) == written.substr(0, d.meta_end));
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.slot_kind == 5);
+    const auto meta_of = [](const object_meta& o, std::string_view n) {
+        for (const auto& [k, v] : o.extra)
+            if (k == n)
+                return v;
+        return std::string("(none)");
+    };
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
+    CHECK(meta_of(d.meta, "x-amz-meta-owner") == "(none)");
+    CHECK(tags_of(d.meta) == std::string("a\0" "1\0", 4));
+    CHECK(same_version(d.meta, m));
+
+    // A tag change, a rename and the fs part after it keep the user metadata, and the slot's kind.
+    slot = encode_tag_slot(d, std::string("b\0" "2\0", 4), at);
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.slot_kind == 5);
+    CHECK(tags_of(d.meta) == std::string("b\0" "2\0", 4));
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
+    slot = encode_rename_slot(d, "dir/g.txt", {}, at);
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.key == "dir/g.txt");
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
+    decoded_header::fs_fields fs;
+    fs.accessed_ns = 1800000000123456789;
+    slot = encode_fs_slot(d, fs, at);
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.fs.accessed_ns == 1800000000123456789);
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
+    CHECK(d.slot_kind == 5);
+
+    // Torn, the slot before holds: the rename, with the slot's mtime.
+    h[at + 30] ^= 0x01;
+    d = decode_object_header(h);
+    CHECK(d.key == "dir/g.txt");
+    CHECK(d.fs.accessed_ns == 0);
+    CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
+
+    // A header written again carries the entries in its own fields: the field is not carried into its slot.
+    const std::string carry = slot_fields_to_carry(d);
+    CHECK(carry.find("x-amz-meta-") == std::string::npos);
+    bool carried = false;
+    const decoded_header again = decode_object_header(encode_object_header_carrying(d.key, d.meta, carry, carried));
+    REQUIRE(again.status == header_status::ok);
+    CHECK(carried);
+    CHECK(meta_of(again.meta, "x-amz-meta-mtime") == "1800000000.25");
+    CHECK(meta_of(again.meta, "x-amz-meta-owner") == "(none)");
+
+    // An object written before, with a slot of kind 4 and no such field, reads as it did: its own entries.
+    std::string old = written;
+    decoded_header od = decode_object_header(old);
+    slot = encode_rename_slot(od, "dir/f.txt", {}, at);
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x04\x00", 8));
+    old.replace(at, slot.size(), slot);
+    od = decode_object_header(old);
+    REQUIRE(od.status == header_status::ok);
+    CHECK(od.slot_kind == 4);
+    CHECK(meta_of(od.meta, "x-amz-meta-mtime") == "1700000000.5");
+    CHECK(meta_of(od.meta, "x-amz-meta-owner") == "ann");
+    CHECK(od.meta == m);
+
+    // Entries past the slot's room: no slot, and the change writes the header again.
+    object_meta fat = want;
+    fat.extra.emplace_back("x-amz-meta-big", std::string(2500, 'm'));
+    CHECK(encode_meta_slot(decode_object_header(written), fat, at).empty());
+}
+
 TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps the other, a rename keeps it")
 {
     object_meta m;

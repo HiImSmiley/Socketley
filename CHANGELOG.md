@@ -459,6 +459,16 @@ Three more come with the fleet:
   hidden or system file without asking to keep those attributes, as Windows
   refuses both.
 
+- storage drives: a large file put over SFTP, SMB or NFS onto ext4 no longer waits
+  for the disk at its close. Its commit renamed it over the empty file its create
+  made, and ext4 writes a file out before such a rename returns: a 1 GiB SFTP put
+  ran at 126 MB/s and now at 1,800 MB/s, SMB and NFS 8-13x faster.
+- storage: a change of an object's user metadata alone (the mtime rclone sets after
+  every upload, an extended attribute) writes its header's slot and never the
+  object's bytes again; a 1 GiB file's new mtime wrote the whole file. The entries
+  show over S3 as before (`x-amz-meta-mtime`). Objects written before read as
+  they did; a header slot that carries user metadata is of a new kind (5), which an
+  older socketley reads past, showing the entries the header was written with.
 - SMB: re-authentication on a session works. A client signing in again on its
   session (as Windows does when its Kerberos ticket is renewed) keeps the
   session, its keys and its open files; a re-authentication that fails ends
