@@ -1,4 +1,5 @@
 #include "stream_amqp10.h"
+#include "amqp/amqp10_credit.h"
 
 #include <algorithm>
 
@@ -796,7 +797,9 @@ void amqp10_session::flow(session& s, const val& p)
     // The credit as the receiver counts it: what it offers past the deliveries it has seen.
     const uint32_t their_count = p.field(5).is_null() ? 0 : static_cast<uint32_t>(p.field(5).as_u());
     const uint32_t credit = static_cast<uint32_t>(p.field(6).as_u());
-    l.credit = their_count + credit > l.delivery_count ? their_count + credit - l.delivery_count : 0;
+    // Sequence numbers, which wrap after 2^32 deliveries: compared as such, or a link stalls for good once its count
+    // wraps (about 71 minutes at a million deliveries a second).
+    l.credit = socketley::amqp::link_credit(their_count, credit, l.delivery_count);
     l.drain = p.field(8).truthy();
     pump(s, l);
 }
