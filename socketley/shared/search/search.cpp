@@ -3399,47 +3399,78 @@ void searcher::take_by_sums(const std::vector<costed>& terms, uint64_t max, cons
     {
         if (m_stop || m_out.size() >= m_need)
             break;
+        // A group of one term's one cost is that term's set as it is; else each way's intersection, the first
+        // moved into the group, not copied.
+        const bitmap* as_is = nullptr;
         bitmap g;
+        bool any = false;
         for (const auto& way : ways)
         {
-            bitmap one = terms[0][way[0]].second;
-            for (size_t t = 1; t < terms.size() && !one.empty(); ++t)
+            if (terms.size() == 1 && ways.size() == 1)
+            {
+                as_is = &terms[0][way[0]].second;
+                break;
+            }
+            bitmap one = terms.size() == 1 ? terms[0][way[0]].second : terms[0][way[0]].second & terms[1][way[1]].second;
+            for (size_t t = 2; t < terms.size() && !one.empty(); ++t)
                 one &= terms[t][way[t]].second;
-            g |= one;
+            if (!any)
+                g = std::move(one);
+            else
+                g |= one;
+            any = true;
         }
-        if (g.empty())
+        const bitmap& group = as_is ? *as_is : g;
+        if (group.empty())
             continue;
         score_part part;
         part.key = rule_name;
         part.max_rank = 1 + max;
         part.rank = part.max_rank - sum;
-        descend(g, std::move(part), rule, stack);
+        descend(group, std::move(part), rule, stack);
     }
 }
 
 bool searcher::typo_by_levels(const bitmap& here, const std::vector<size_t>& nodes, const std::string& rule_name,
                               size_t rule, std::vector<score_part>& stack)
 {
+    const doc_match& m = match_of(here.min());
+    (void)rank_of(rule_name, rule_kind::typo, here.min(), false);   // the bucket's most typos, made once
+    const size_t bucket = static_cast<size_t>(std::max(0, m.words_bucket));
+    const uint64_t most = bucket < m_typo_most.size() ? static_cast<uint64_t>(std::max<int64_t>(0, m_typo_most[bucket])) : 0;
+    // Every document at level 0 of every node (as typed, the usual page): one group, the set itself, none made.
+    bool all0 = true;
+    uint64_t base = 0;
+    for (const size_t k : nodes)
+    {
+        all0 = all0 && m_nodes[k].level[0].and_size(here) == here.size();
+        base += m_nodes[k].base;
+    }
+    if (all0)
+    {
+        score_part part;
+        part.key = rule_name;
+        part.max_rank = 1 + most;
+        part.rank = part.max_rank - std::min(base, most);
+        descend(here, std::move(part), rule, stack);
+        return true;
+    }
     std::vector<costed> terms;
     for (const size_t k : nodes)
     {
         const node& nd = m_nodes[k];
         costed c;
-        bitmap seen;
+        uint64_t seen = 0;   // the levels are disjoint: their sizes add up to every document's
         for (uint8_t l = 0; l < 3; ++l)
             if (bitmap g = nd.level[l] & here; !g.empty())
             {
-                seen |= g;
+                seen += g.size();
                 c.emplace_back(uint64_t{nd.base} + l, std::move(g));
             }
-        if (seen.size() != here.size())
+        if (seen != here.size())
             return false;
         terms.push_back(std::move(c));
     }
-    const doc_match& m = match_of(here.min());
-    (void)rank_of(rule_name, rule_kind::typo, here.min(), false);   // the bucket's most typos, made once
-    const size_t bucket = static_cast<size_t>(std::max(0, m.words_bucket));
-    const uint64_t most = bucket < m_typo_most.size() ? static_cast<uint64_t>(std::max<int64_t>(0, m_typo_most[bucket])) : 0;
     take_by_sums(terms, most, rule_name, rule, stack);
     return true;
 }
