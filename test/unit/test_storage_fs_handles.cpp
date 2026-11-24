@@ -481,3 +481,30 @@ TEST_CASE("leases: an overwrite of an RH lease is answered while the break to no
     br.clear();
     CHECK(u.admit("b/w", 2, over, 0, got, br) == fs_err::breaking);
 }
+
+TEST_CASE("leases: a break under way is acknowledged as it was told; an open that needs it lower waits and breaks it on")
+{
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    t.grant_handles(true);
+    // L1 shares reads and writes, not deletes.
+    REQUIRE(t.admit("b/n", 1, asking(use_read, use_read | use_write, "L1", R | H), 0, got, br) == fs_err::ok);
+    // An open to delete conflicts: L1's handles are broken (RH -> R), and it waits.
+    CHECK(t.admit("b/n", 2, asking(use_delete, use_all), 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    br.clear();
+    // An overwrite meanwhile needs the reads gone too: it waits rather than leave L1 caching what it replaces.
+    open_ask over = asking(use_write, use_all);
+    over.overwrite = true;
+    CHECK(t.admit("b/n", 3, over, 0, got, br) == fs_err::breaking);
+    CHECK(br.empty());
+    // The acknowledgment of R, as told, is taken; the overwrite asked again breaks R to none.
+    std::string key;
+    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    CHECK(t.admit("b/n", 3, over, 0, got, br) == fs_err::ok);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].from == R);
+    CHECK(br[0].to == 0);
+}

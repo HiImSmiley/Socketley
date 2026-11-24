@@ -530,10 +530,12 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                     to = to & cache_read ? (to == l.state ? to : cache_read) : 0;
                 else
                     to = grantable(to);
-                // One being broken already is not broken again: it is to end at no more than this one leaves too.
+                // One being broken already is not broken again before its acknowledgment, which is of the state it
+                // was told; an open that needs it lower than that waits for it, and asked again breaks it further.
                 if (l.breaking)
                 {
-                    l.breaking_to = l.level_only ? std::min(l.breaking_to, to) : grantable(l.breaking_to & to);
+                    const uint32_t lower = l.level_only ? std::min(l.breaking_to, to) : grantable(l.breaking_to & to);
+                    wait = wait || lower != l.breaking_to;
                     continue;
                 }
                 if (to == l.state)
