@@ -245,6 +245,7 @@ public:
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
     size_t opens() const { return m_opens.size(); }
+    size_t leased_keys() const { return m_lease_opens.size(); }
     size_t pending() const { return m_pending.size(); }
     uint16_t dialect() const { return m_dialect; }
     // Its signed-in sessions and their open files, as the CLI lists them.
@@ -811,6 +812,12 @@ private:
     uint32_t             m_capabilities{0};
     std::map<uint64_t, session> m_sessions;
     std::map<uint64_t, open>    m_opens;
+    // The leased opens of each lease key (its 16 bytes), so a CREATE finds its lease's other opens without looking at
+    // every open of the connection (share_P76 W5: a CREATE cost O(opens), and cifs keeps handles open under leases).
+    // Kept with m_opens: index_lease where an open is kept, unindex_lease wherever one goes.
+    std::unordered_map<std::string, std::vector<uint64_t>> m_lease_opens;
+    void index_lease(const open& o);
+    void unindex_lease(const open& o);
     uint64_t             m_next_session{1};
     uint64_t             m_signins_begun{0};
     uint32_t             m_next_tree{1};

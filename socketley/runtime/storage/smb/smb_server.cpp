@@ -593,7 +593,34 @@ void connection::keep_open(open o)
 {
     if (const auto s = m_sessions.find(o.session); s != m_sessions.end())
         ++s->second.opens;
+    index_lease(o);
     m_opens.emplace(o.id.volatile_id, std::move(o));
+}
+
+namespace
+{
+std::string lease_index_key(const lease_ctx& l)
+{
+    return std::string(reinterpret_cast<const char*>(l.key.data()), l.key.size());
+}
+}   // namespace
+
+void connection::index_lease(const open& o)
+{
+    if (o.leased)
+        m_lease_opens[lease_index_key(o.lease)].push_back(o.id.volatile_id);
+}
+
+void connection::unindex_lease(const open& o)
+{
+    if (!o.leased)
+        return;
+    const auto it = m_lease_opens.find(lease_index_key(o.lease));
+    if (it == m_lease_opens.end())
+        return;
+    std::erase(it->second, o.id.volatile_id);
+    if (it->second.empty())
+        m_lease_opens.erase(it);
 }
 
 bool connection::stream_room(uint64_t more) const
@@ -614,6 +641,7 @@ void connection::drop_open(uint64_t vid)
         m_cfg.durable->persistent_dirty = true;
     if (const auto s = m_sessions.find(it->second.session); s != m_sessions.end() && s->second.opens)
         --s->second.opens;
+    unindex_lease(it->second);
     m_opens.erase(it);
 }
 
@@ -1887,6 +1915,7 @@ void connection::end_session(uint64_t sid)
             continue;
         }
         park_or_let_go(it->second, now);
+        unindex_lease(it->second);
         it = m_opens.erase(it);
     }
     if (const auto s = m_sessions.find(sid); s != m_sessions.end())
@@ -1912,6 +1941,7 @@ void connection::closing()
     for (auto& [vid, o] : m_opens)
         park_or_let_go(o, now);
     m_opens.clear();
+    m_lease_opens.clear();
     m_sessions.clear();
 }
 
@@ -2014,6 +2044,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
             if (p.second.session != sid)
                 return false;
             let_go(p.second);
+            unindex_lease(p.second);
             return true;
         });
         // The answer is signed with the session's key, so the session goes once it is made.
@@ -2057,6 +2088,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
             if (p.second.session != sid || p.second.tree != tid)
                 return false;
             let_go(p.second);
+            unindex_lease(p.second);
             --se.opens;
             return true;
         });
@@ -4197,12 +4229,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             o.posix = posix_asked(q);
             if (o.posix)
                 m_store.ids_of(who, o.posix_uid, o.posix_gid);
-            for (const auto& [v, x] : m_opens)
-                if (leased && x.leased && x.lease.key == asked.key)
-                {
-                    o.lease_v2 = x.lease_v2;
-                    break;
-                }
+            // An open of the same lease is told as that lease was made (v1 or v2): found by its key, not by every open.
+            if (leased)
+                if (const auto li = m_lease_opens.find(lease_index_key(asked)); li != m_lease_opens.end())
+                    if (const auto x = m_opens.find(li->second.front()); x != m_opens.end())
+                        o.lease_v2 = x->second.lease_v2;
             o.cached = got.lease_state;
             o.channel_seq = m_dialect >= dialect_300 ? static_cast<uint16_t>(h.status & 0xFFFF) : 0;
             o.client_guid = app.client_guid;
@@ -4737,6 +4768,7 @@ void connection::tick()
             if (p.second.session != sid)
                 return false;
             let_go(p.second);
+            unindex_lease(p.second);
             return true;
         });
         m_sessions.erase(sid);

@@ -4,6 +4,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <chrono>
+#include <cstring>
+
 #include <string>
 #include <vector>
 
@@ -1485,6 +1488,60 @@ TEST_CASE("two opens of one file read each other's writes before either is commi
     for (const file_id& f : {x, y, z})
         CHECK(a.close(f) == status::success);
     CHECK(a.store.objects["w.bin"] == "z");
+}
+
+TEST_CASE("a CREATE finds its lease's other opens by the key, not by every open: its cost stays flat as opens grow")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    constexpr uint32_t R = 1;
+    header h;
+    // The same key twice on its file: both are the lease's, and the index lets each go with its close.
+    const std::string key(16, '\x31');
+    std::string body = c.create_leased("readme.txt", disp_open, h, 0, key, R);
+    REQUIRE(h.status == status::success);
+    const file_id f1{g64(body, 64), g64(body, 72)};
+    body = c.create_leased("readme.txt", disp_open, h, 0, key, R);
+    REQUIRE(h.status == status::success);
+    const file_id f2{g64(body, 64), g64(body, 72)};
+    CHECK(c.conn->leased_keys() == 1);
+    REQUIRE(c.close(f1) == status::success);
+    CHECK(c.conn->leased_keys() == 1);
+    REQUIRE(c.close(f2) == status::success);
+    CHECK(c.conn->leased_keys() == 0);
+    // 15,000 leased opens, each a file of its own made by its CREATE and kept open (mdtest's and an unpack's pattern
+    // over a client that caches handles): the last thousand CREATEs cost about what the first thousand did (a look at
+    // every open per CREATE made them 15 times dearer).
+    using clock = std::chrono::steady_clock;
+    const auto batch = [&c, &h](int from)
+    {
+        const auto t = clock::now();
+        for (int i = from; i < from + 1000; ++i)
+        {
+            std::string k(16, '\0');
+            std::memcpy(k.data(), &i, sizeof i);
+            c.create_leased("f" + std::to_string(i) + ".txt", disp_overwrite_if, h, 0, k, R);
+            REQUIRE(h.status == status::success);
+        }
+        return std::chrono::duration<double>(clock::now() - t).count();
+    };
+    const double first = batch(0);
+    for (int from = 1000; from < 14000; from += 1000)
+        batch(from);
+    const double last = batch(14000);
+    CHECK(c.conn->opens() == 15000);
+    CHECK(c.conn->leased_keys() == 15000);
+    INFO("first thousand " << first << " s, last thousand " << last << " s");
+    CHECK(last < first * 4);
+    // A LOGOFF lets them all go, and their keys with them.
+    header lh;
+    std::string lb;
+    p16(lb, 4);
+    p16(lb, 0);
+    c.send(cmd::logoff, lb, lh);
+    CHECK(c.conn->leased_keys() == 0);
 }
 
 TEST_CASE("leases and oplocks: granted, broken for another client, the other's CREATE waits for the acknowledgment")
