@@ -6207,7 +6207,14 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
     });
 }
 
-// A folder's rename: every key under it, its marker too, renamed in the store, sixteen at a time.
+// A folder's rename: every key under it, its marker too, renamed in the store, tree_move_inflight at a time.
+// Each object's rename is a chain of steps on the ring and the shard (its header read and its slot written, a link, a
+// commit, the old name removed), so what a folder's rename takes is that chain's wait divided by how many run at once;
+// where syncs are made, a journaling file system (XFS, ext4) also folds the many at once into one flush of its log.
+// 16 at a time made a folder of 10,000 files 7.9 s over SMB, 128 makes it 0.37 s (share_P76 W7, Z5 wants under one);
+// each in flight holds its header's 64 KiB while it is read.
+constexpr size_t tree_move_inflight = 128;
+
 struct tree_move
 {
     std::shared_ptr<conn>   c;
@@ -6257,7 +6264,7 @@ void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume
 
 void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 {
-    while (t->inflight < 16 && t->at < t->keys.size() && t->err == fs::fs_err::ok)
+    while (t->inflight < tree_move_inflight && t->at < t->keys.size() && t->err == fs::fs_err::ok)
     {
         const list_entry e = t->keys[t->at++];
         const std::string dst = t->to + e.key.substr(t->from.size());
