@@ -179,8 +179,18 @@ void raft_group::pump()
     after_persist(true);
 }
 
+void raft_group::stop()
+{
+    m_stopped = true;
+    if (m_wal)
+        m_wal->retire();
+}
+
 void raft_group::after_persist(bool ok)
 {
+    // A chain that ends after the stop is no failure of this group's: its directory may be another's by now.
+    if (m_stopped)
+        return;
     if (!ok)
     {
         m_stopped = true;

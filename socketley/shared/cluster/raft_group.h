@@ -65,7 +65,9 @@ public:
 
     // Applied entries between snapshots.
     uint64_t compact_every{1000};
-    void stop() { m_stopped = true; }
+    // Stopped for good: the WAL retired from the loop, so what of a chain is still on the ring finishes unheard (a
+    // member started again on the same directory sweeps that chain's .tmp, and the old rename would fail).
+    void stop();
 
 private:
     void pump();
