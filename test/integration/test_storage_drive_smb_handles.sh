@@ -46,7 +46,7 @@ drive_start smbhnd --shards 2 --shares "$SOCKETLEY_TMPD/shares"
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 for f in a b c d e f g; do s3 "$ANN" -o /dev/null -X PUT --data-binary "file $f" "$U/fotos/$f.txt"; done
 s3 "$ANN" -o /dev/null -X PUT --data-binary '' "$U/fotos/album/"
-export HERE PS KA SA KB SB U
+export HERE PS KA SA KB SB U SOCKETLEY_TMPD
 code() { s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/$1"; }
 
 run() { "$PY" - "$@" 2>&1; }
