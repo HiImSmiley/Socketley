@@ -108,9 +108,26 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
         };
         for (size_t i = 2; i < w.size(); ++i)
         {
+            // A switch is a bare word, given for on: typos are forgiven unless no-typo says not, and stemming and
+            // compound words are split only where the word is given.
+            if (w[i] == "no-typo")
+            {
+                add("typoTolerance", "{\"enabled\":false}");
+                continue;
+            }
+            if (w[i] == "stemming")
+            {
+                stem_on = true;
+                continue;
+            }
+            if (w[i] == "decompound")
+            {
+                add("x-socketley-decompound", "true");
+                continue;
+            }
             const size_t eq = w[i].find('=');
             if (eq == std::string_view::npos || eq == 0 || eq + 1 == w[i].size())
-                return fail("`" + std::string(w[i]) + "` is not key=value");
+                return fail("`" + std::string(w[i]) + "` is not key=value nor a switch: no-typo, stemming, decompound");
             const std::string_view k = w[i].substr(0, eq), v = w[i].substr(eq + 1);
             if (k == "pk")
                 l.pk = std::string(v);
@@ -129,25 +146,9 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 langs = std::string(v.substr(0, v.find(',')));
                 add("localizedAttributes", "[{\"attributePatterns\":[\"*\"],\"locales\":" + list_json(v) + "}]");
             }
-            else if (k == "typo")
-            {
-                if (v != "on" && v != "off")
-                    return fail("typo= takes on or off");
-                add("typoTolerance", std::string("{\"enabled\":") + (v == "on" ? "true" : "false") + "}");
-            }
-            else if (k == "stemming")
-            {
-                if (v != "off" && v != "on")
-                    return fail("stemming= takes on or off");
-                stem_on = v == "on";
-            }
-            else if (k == "decompound")
-            {
-                if (v != "on" && v != "off")
-                    return fail("decompound= takes on or off");
-                if (v == "on")
-                    add("x-socketley-decompound", "true");
-            }
+            else if (k == "typo" || k == "stemming" || k == "decompound")
+                return fail(std::string(k) + "= is gone: a switch is a bare word, given for on (" +
+                            (k == "typo" ? "no-typo turns typos off" : std::string(k) + " turns it on") + ")");
             else if (k == "segmentation")
             {
                 if (v.empty() || v[0] == '.' || v.size() > 128 ||
@@ -211,14 +212,14 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             }
             else
                 return fail("`" + std::string(k) +
-                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, decompound, "
-                            "segmentation, partitions, source, embedder, max_docs, max_bytes");
+                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, segmentation, partitions, source, "
+                            "embedder, max_docs, max_bytes");
         }
         // Stemming in the line's first language, which Snowball (or a light stemmer) must know.
         if (stem_on)
         {
             if (langs.empty() || !stemmer::snowball_name(langs))
-                return fail("stemming=on takes the language from lang=, one Snowball stems (en, de, fr, ...)");
+                return fail("stemming takes the language from lang=, one Snowball stems (en, de, fr, ...)");
             add("x-socketley-stemming", json::quote(langs));
         }
         // A facet is filtered by, as in Meilisearch: facets= names filterable attributes too.

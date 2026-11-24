@@ -31,6 +31,10 @@ and rests while `--search-builtin` is given. An idp's people search (`GET /users
 way, also off unless `--search-builtin` is given. A saved runtime is read as it was saved: `"search":"off"` as no
 index, and one saved before with its index on loses it, so give it `--search-builtin` again with `edit`.
 
+A search runtime's `--schema` line takes its switches as bare words: `no-typo`, `stemming` and `decompound`
+where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are refused with the word to use, and a
+file holding one keeps the lines read before it, as any refused file does.
+
 ### Fixed
 
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's

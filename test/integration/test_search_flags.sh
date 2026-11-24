@@ -10,6 +10,7 @@
 #   * a flag lost when the daemon starts again
 #   * a --schema line not making its index and settings, a restart adding tasks, a changed line not applied, a removed
 #     line deleting its index, a bad file replacing the good one read before
+#   * a switch (no-typo, stemming, decompound) not taken as a bare word, or the old typo=off taken
 #   * a private index answered without a key, or a public one refused
 #   * a page of an origin --origins does not name answered, or a preflight refused
 #   * a client guessing keys never made to wait
@@ -68,9 +69,18 @@ printf 'movies public pk=id search=title,genre filter=genre\nnotes private pk=id
 for _ in $(seq 1 100); do [ "$(api "$P" GET '/tasks?limit=1000' | jq_py 'print(d["total"])')" != "$n0" ] && break; sleep 0.1; done
 wait_idle "$P"
 same "a changed line is one settings task" "$(( $(api "$P" GET '/tasks?limit=1000' | jq_py 'print(d["total"])') - n0 )) $(api "$P" GET /indexes/movies/settings | jq_py 'print(d["searchableAttributes"])')" "1 ['title', 'genre']"
+# A switch is a bare word: no-typo, stemming and decompound, and the old key=on|off refused with the word to use.
+printf 'movies public pk=id search=title,genre filter=genre\nnotes private pk=id max_docs=2\nwords public pk=id lang=de no-typo stemming decompound\n' > "$T/schema"
+for _ in $(seq 1 100); do [ "$(api "$P" GET /indexes/words/settings | jq_py 'print("typoTolerance" in d)')" = True ] && break; sleep 0.1; done
+wait_idle "$P"
+same "the switches no-typo, stemming and decompound are bare words" \
+    "$(api "$P" GET /indexes/words/settings | jq_py 'print(d["typoTolerance"]["enabled"], d.get("x-socketley-stemming"), d.get("x-socketley-decompound"))')" "False de True"
+printf 'movies public pk=id search=title,genre filter=genre\nnotes private pk=id max_docs=2\nwords public pk=id typo=off\n' > "$T/schema"
+for _ in $(seq 1 100); do grep -q 'typo= is gone' "$SOCKETLEY_DLOG" && break; sleep 0.1; done
+same "typo=off is refused, naming no-typo" "$(grep -c 'typo= is gone: a switch is a bare word, given for on (no-typo turns typos off)' "$SOCKETLEY_DLOG" | awk '$1 > 0 {print "yes"}')" "yes"
 printf 'notes private pk=id max_docs=2\nthis is not a line\n' > "$T/schema"
 sleep 6
-same "a bad file keeps what was read, a removed line deletes nothing" "$(api "$P" GET /indexes | jq_py 'print(",".join(sorted(r["uid"] for r in d["results"])))')" "movies,notes"
+same "a bad file keeps what was read, a removed line deletes nothing" "$(api "$P" GET /indexes | jq_py 'print(",".join(sorted(r["uid"] for r in d["results"])))')" "movies,notes,words"
 
 wait_task "$P" "$(api "$P" POST /indexes/movies/documents --data '[{"id":1,"title":"Dune","genre":"sf"}]' | task_of)" >/dev/null
 same "a public index answers without a key" "$(curl -s "http://127.0.0.1:$P/indexes/movies/search?q=dune" | hit_ids)" "1"
@@ -96,4 +106,4 @@ same "a Typesense path --apis leaves out is not found" "$(curl -s -o /dev/null -
 same "a Meilisearch path answers Meilisearch" "$(curl -s "http://127.0.0.1:$P/version" -H "Authorization: Bearer $SKEY" | jq_py 'print("pkgVersion" in d)')" "True"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 19 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 21 ] || exit 1

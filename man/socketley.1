@@ -23536,8 +23536,8 @@ do it where the build has them
 light ones of socketley's own for German, Spanish, Italian, Swedish and
 English otherwise. A
 .B \-\-schema
-line asks for it with
-.B stemming=on
+line asks for it with the word
+.B stemming
 and
 .BR lang= .
 Changing it cuts every document again.
@@ -23545,7 +23545,7 @@ Changing it cuts every document again.
 With
 .B x\-socketley\-decompound
 true (or
-.B decompound=on
+.B decompound
 in a
 .B \-\-schema
 line) a compound is also kept by its parts, split by the words the index
@@ -23701,15 +23701,19 @@ and
 .BR distinct= ,
 .B lang=
 (locales),
-.BR typo=on|off ,
 .B max_docs=
 and
 .B max_bytes=
-(writes fail past them); lists are comma\-separated.
-.B stemming=on
-(in
+(writes fail past them); lists are comma\-separated. A switch is a bare
+word, given for on:
+.B no\-typo
+forgives no typos,
+.B decompound
+splits compound words, and
+.B stemming
+stems words in
 .BR lang= 's
-first language),
+first language.
 .B segmentation=
 (a dictionary, above) and
 .BR partitions= ,
