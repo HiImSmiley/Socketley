@@ -856,6 +856,37 @@ void connection::step(std::shared_ptr<compound> c)
             done(c, opnum, ok);
             return;
         }
+        case op_backchannel_ctl:
+        {
+            // RFC 8881 18.33: the session's callback program and the security its callbacks are made with, anew.
+            const uint32_t program = c->args.u32();
+            state_table::session sec;
+            const uint32_t flavor = read_cb_sec(c->args, sec);
+            if (!c->args.ok())
+            {
+                done(c, opnum, badxdr);
+                return;
+            }
+            const auto ss = m_st.sessions.find(c->session);
+            if (ss == m_st.sessions.end())
+            {
+                done(c, opnum, badsession);
+                return;
+            }
+            if (flavor == ~0u)
+            {
+                done(c, opnum, encr_alg_unsupp);
+                return;
+            }
+            ss->second.cb_program = program;
+            ss->second.cb_flavor = flavor;
+            ss->second.cb_uid = sec.cb_uid;
+            ss->second.cb_gid = sec.cb_gid;
+            ss->second.cb_machine = std::move(sec.cb_machine);
+            ss->second.cb_gids = std::move(sec.cb_gids);
+            done(c, opnum, ok);
+            return;
+        }
         case op_bind_conn_to_session:
         {
             const std::string id(c->args.fixed(16));

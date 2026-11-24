@@ -1033,9 +1033,11 @@ std::string callback_cred(const std::string& call)
     return out + " " + std::to_string(uid) + " " + std::to_string(gid);
 }
 
-TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SESSION asked for (pynfs DELEG5)")
+TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SESSION asked for, and with the one "
+          "BACKCHANNEL_CTL changed it to (pynfs DELEG5, DELEG7)")
 {
     client a;
+    a.store.objects["b.txt"] = "beta";
     a.open_session(4, true, 17);
     client b(a, "another client");
     b.open_session();
@@ -1044,6 +1046,22 @@ TEST_CASE("delegations: a recall is made with the AUTH_SYS credential CREATE_SES
     REQUIRE(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
     REQUIRE(a.sent.size() == 1);
     CHECK(callback_cred(a.sent.front()) == "cb host 17 19");
+    {
+        xdr::writer w;
+        a.sequence(w, ++a.seq);
+        w.u32(op_backchannel_ctl);
+        w.u32(0x40000000);
+        w.u32(1);
+        client::sys_cred(w, 29);
+        result r = a.run(w.out(), 2);
+        skip_sequence(r);
+        REQUIRE(r.next(op_backchannel_ctl, ok));
+    }
+    REQUIRE(open_file(a, "b.txt", share_access_read, 0, false).deleg == 1);
+    a.sent.clear();
+    REQUIRE(open_file(b, "b.txt", share_access_write, 0, false).status == ok);
+    REQUIRE(a.sent.size() == 1);
+    CHECK(callback_cred(a.sent.front()) == "cb host 29 31");
 }
 
 TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
