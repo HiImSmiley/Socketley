@@ -784,3 +784,19 @@ TEST_CASE("leases: opens waiting on one lease are broken for in steps, handles a
     CHECK_FALSE(br[0].ack);
     CHECK(br[0].epoch == first + 1);
 }
+
+TEST_CASE("oplocks: a level II held as RH (granted beside another open) is ended by its own writer's write too")
+{
+    // smbtorture smb2.oplock.batch9: the writer's own level II, kept in the table as R|H, broken to none.
+    open_got got;
+    std::vector<lease_break> br;
+    handle_table t;
+    open_ask two = asking(use_read, use_all, "O1", R | H);
+    two.lease.level_only = true;
+    REQUIRE(t.admit("b/o", 1, two, 0, got, br) == fs_err::ok);
+    REQUIRE((got.lease_state & W) == 0);
+    REQUIRE(got.lease_state != 0);
+    br = t.written("b/o", "O1", 0);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == 0);
+}

@@ -45,8 +45,6 @@ smb2.lease.v2_complex1	which of a client's connections carries a lease break is 
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
 smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
 smb2.lock.replay_smb3_specification_multi	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
-smb2.oplock.batch9	open (share-h2, 2026-11-24): the refused write through the attributes-only handle breaks level II oplocks now (decided: before the refusal, as Windows); of the two the case wants broken, one is told -- the writer's own, broken from batch to level II before, not yet found why
-smb2.oplock.batch9a	open (share-h2, 2026-11-24): as smb2.oplock.batch9
 smb2.oplock.batch22b	the case blocks its own transport with iptables (torture/smb2/block.c), which needs root; the suite runs as a user, so block_ok fails before the drive is asked anything
 smb2.oplock.batch26	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request), so an oplock would be one nothing breaks
 smb2.oplock.stream1	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request)

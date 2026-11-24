@@ -712,7 +712,8 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
     for (lease& l : ls->second)
     {
         // The writer's own lease or oplock stays, save a level II oplock (smbtorture smb2.oplock.batch1 and batch21).
-        if (!mine.empty() && l.key == mine && (!l.level_only || l.state != cache_read))
+        // A level II is any oplock without writes (RH as one beside other opens is granted).
+        if (!mine.empty() && l.key == mine && (!l.level_only || (l.state & cache_write)))
             continue;
         if (l.breaking)
         {
