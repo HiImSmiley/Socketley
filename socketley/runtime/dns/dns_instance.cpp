@@ -63,6 +63,7 @@
 #include "../../shared/util/text_list.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/util/invariants.h"
 
 namespace socketley::dns
 {
@@ -2294,6 +2295,21 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
         read_done(c, cqe);
     else if (req == &c->wr)
         write_done(c, cqe->res);
+#ifdef SOCKETLEY_INVARIANTS
+    // Invariant (1) for a TCP or DoT connection, which is its own pair: one still here must be owed a completion --
+    // its read, its write -- or answers the resolver owes it (`resolving`), which arrive through the resolver's own
+    // sockets and are what this oracle cannot see (AGENTS.md, what_the_invariants_cannot_see).
+    if (const auto it = m_conns.find(c->id); it != m_conns.end() && !c->dead)
+    {
+        skl_inv::half h{};
+        h.present = true;
+        h.in_flight = c->rd.pending || c->wr_pending || c->resolving > 0;
+        h.queued = c->waiting() > 0;
+        h.closing = c->eof_seen;
+        h.fd = c->fd;
+        SKL_INV_PAIR("dns::on_cqe", h, skl_inv::half{});
+    }
+#endif
 }
 
 }   // namespace socketley::dns
