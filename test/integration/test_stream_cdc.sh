@@ -311,6 +311,9 @@ KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
 if [ -x "$KAFKA_HOME/bin/connect-standalone.sh" ] && command -v java >/dev/null 2>&1 \
    && ls "$DEBEZIUM_DIR"/debezium-connect-plugins-*.jar >/dev/null 2>&1; then
     mkdir -p "$T/plugins/file" && cp "$KAFKA_HOME"/libs/connect-file-*.jar "$T/plugins/file/"
+    # One plugin of Debezium's jars together: a jar directly in plugin.path is a plugin of its own, its own class
+    # loader, and the SMT's classes in the other jars (debezium-connector-common's) would not be found.
+    mkdir -p "$T/plugins/debezium" && cp "$DEBEZIUM_DIR"/*.jar "$T/plugins/debezium/"
     cat > "$T/worker.properties" <<CONF
 bootstrap.servers=127.0.0.1:$P
 key.converter=org.apache.kafka.connect.json.JsonConverter
@@ -319,7 +322,7 @@ key.converter.schemas.enable=false
 value.converter.schemas.enable=false
 offset.storage.file.filename=$T/connect.offsets
 listeners=http://127.0.0.1:$((SL_PORT_BASE + 1834))
-plugin.path=$DEBEZIUM_DIR,$T/plugins/file
+plugin.path=$T/plugins
 CONF
     cat > "$T/sink.properties" <<CONF
 name=orders-unwrapped
