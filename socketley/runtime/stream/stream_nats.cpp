@@ -1497,6 +1497,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                 return fail(type, 400, 10010, "message delete not permitted");
             if (!p || !p->log || seq <= p->log->start() || seq > p->log->end())
                 return fail(type, 400, 10057, "no message found");
+            // One deleted already, or purged by subject, is no message to delete (nats-server's 10043).
+            if (s->deleted.contains(static_cast<uint64_t>(seq)))
+                return fail(type, 400, 10043, "sequence " + std::to_string(seq) + " not found");
             forget_seq(*s, static_cast<uint64_t>(seq));
             save_deleted(*s);
             return reply_json(reply, "{\"type\":" + q(type) + ",\"success\":true}");
