@@ -29,5 +29,16 @@ socketley home lookup ads.example --trace</pre>
 <div><b>Seeing it work</b><p>A query log to search with <code>log</code> or LogQL, dnstap, <a href="#/man/dns-flags.stats">stats</a> and <code>/metrics</code>, health for anycast (<code>--health</code>).</p></div>
 </div>
 
+<h2>Your router</h2>
+<p>A home network's devices ask whatever DNS server the router hands out, so the router names the resolver's machine. On a FRITZ!Box, put the machine's address under Home Network → Network → Network Settings → IPv4 Settings → "Local DNS server". Do the same for IPv6 under IPv6 Settings → "Local DNSv6 server", using a ULA or link-local address of the machine. Otherwise devices ask the router over IPv6 and go around the resolver; Android takes IPv6 DNS only from router advertisements (RDNSS). With no machine at home, the FRITZ!Box (FRITZ!OS 7.20 and later) can forward to a resolver on a VPS over DoT: Internet → Account Information → DNS Server, encrypted name resolution, with certificate checking on and the fallback off. The resolver then sees the router as its only client, so groups and statistics per device are gone. Some providers' routers cannot set any of this; then each device names the resolver itself, or a phone uses DoT, DoH or the profile.</p>
+
+<h2>What DNS cannot block</h2>
+<ul>
+<li>Ads served from the same names as the content: video ads from the video's own servers, sponsored posts in a feed. Only a filter in the browser removes those.</li>
+<li>Devices with DNS built in that ask 8.8.8.8 themselves, such as some TVs and streaming sticks. Only the router can stop that, by blocking or redirecting outgoing ports 53 and 853.</li>
+<li>Browsers with their own DoH. The resolver answers <code>use-application-dns.net</code> with NXDOMAIN, so Firefox does not turn DoH on by itself. A user who turned it on goes around the resolver, unless the browser is given this resolver's own DoH address.</li>
+<li>A list sometimes breaks something, such as a payment page or a login through a tracker's name. Allow the name from the log, or pause the group.</li>
+</ul>
+
 <h2>Works with</h2>
 <p>Its entrance is a <a href="#/rt/proxy">proxy</a>. A <a href="#/rt/mail">mail</a> runtime publishes its records through it. Named as <code>daemon.resolver</code>, it resolves for every runtime of the daemon, which read its cache in place; a <a href="#/rt/metrics">metrics</a> runtime reads its query log, and a mesh runtime's members are answered by name.</p>
