@@ -219,22 +219,23 @@ done
 # source) and KafkaJS (kafka_clients/kafkajs/install.sh <dir>, KAFKAJS_DIR naming it), a SKIP each where missing.
 KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
 KAFKAJS_DIR="${KAFKAJS_DIR:-$COMPAT/../kafkajs}"
+# The client's command as an array: timeout runs a program, not a shell function.
 for c in java kafkajs; do
     case $c in
         java)
             { command -v java >/dev/null 2>&1 && ls "$KAFKA_HOME"/libs/kafka-clients-*.jar >/dev/null 2>&1; } \
                 || { echo "  SKIP: the Java client needs java and Kafka's libs at $KAFKA_HOME"; continue; }
-            run() { java -cp "$KAFKA_HOME/libs/*" "$HERE/kafka_clients/java/Client.java" "$@"; } ;;
+            run=(java -cp "$KAFKA_HOME/libs/*" "$HERE/kafka_clients/java/Client.java") ;;
         kafkajs)
             { command -v node >/dev/null 2>&1 && [ -d "$KAFKAJS_DIR/node_modules/kafkajs" ]; } \
                 || { echo "  SKIP: kafkajs needs node and kafka_clients/kafkajs/install.sh $KAFKAJS_DIR"; continue; }
-            run() { KAFKAJS_DIR="$KAFKAJS_DIR" node "$HERE/kafka_clients/kafkajs/client.js" "$@"; } ;;
+            run=(env KAFKAJS_DIR="$KAFKAJS_DIR" node "$HERE/kafka_clients/kafkajs/client.js") ;;
     esac
     topics "$c"
-    got=$(timeout 90 run rw "$B" "$c-rw" 2>"$T/$c.err")
+    got=$(timeout 90 "${run[@]}" rw "$B" "$c-rw" 2>"$T/$c.err")
     [ "$got" = "$(seq 1 20 | sed 's/^/r/')" ] && ok || bad "$c produces twenty and reads them back in order" "$got $(tail -5 "$T/$c.err")"
-    timeout 90 run rw "$B" "$c-c" >/dev/null 2>"$T/$c.err" || bad "$c fills its commit topic" "$(tail -5 "$T/$c.err")"
-    got=$(timeout 90 run group "$B" "$c-c" "$c-grp" 4 2>"$T/$c.err")
+    timeout 90 "${run[@]}" rw "$B" "$c-c" >/dev/null 2>"$T/$c.err" || bad "$c fills its commit topic" "$(tail -5 "$T/$c.err")"
+    got=$(timeout 90 "${run[@]}" group "$B" "$c-c" "$c-grp" 4 2>"$T/$c.err")
     [ "$got" = $'r1\nr2\nr3\nr4' ] && ok || bad "$c's group member reads the first four from the start" "$got $(tail -5 "$T/$c.err")"
     out=""; for _ in $(seq 1 20); do out=$("$BIN" cl lag "$c-grp" 2>&1); grep -q "committed 4 end 20" <<<"$out" && break; sleep 0.25; done
     grep -q "^$c-grp $c-c/0 committed 4 end 20 lag 16$" <<<"$out" && ok || bad "the stream has $c's group commit at 4" "$out"
