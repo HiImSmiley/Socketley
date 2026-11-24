@@ -119,7 +119,7 @@ if at_sink "for u@u.other.lab" >/dev/null; then ok "a TLSA record of an unsigned
 sleep 1.5
 logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
 expect "rs's log has the TLSA question, asked through the mailbox" \
-    "$(grep -a -c "client=unix proto=unix q=_$SINK._tcp.mx.dane.example.lab. t=52" "$logf" 2>/dev/null)" 1
+    "$(grep -a -c "client=runtime:t proto=unix q=_$SINK._tcp.mx.dane.example.lab. t=52" "$logf" 2>/dev/null)" 1
 
 # ── socketley.http() through the mailbox ────────────────────────────────────
 HP=2527

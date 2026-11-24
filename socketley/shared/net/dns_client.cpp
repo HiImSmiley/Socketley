@@ -33,10 +33,11 @@ namespace socketley
 namespace
 {
 
-// This process's runtime, as the daemon names it to each worker (SOCKETLEY_NAME), at most 63 bytes; empty without.
-std::string_view runtime_name()
+// This process's runtime, at most 63 bytes: the one a worker was made for (name_runtime), else the one an `add`
+// runtime is told it is (SOCKETLEY_NAME); empty without either.
+std::string& named_runtime()
 {
-    static const std::string name = [] {
+    static std::string name = [] {
         const char* n = std::getenv("SOCKETLEY_NAME");
         std::string v = n ? n : "";
         if (v.size() > 63)
@@ -45,6 +46,8 @@ std::string_view runtime_name()
     }();
     return name;
 }
+
+std::string_view runtime_name() { return named_runtime(); }
 
 }   // namespace
 
@@ -79,6 +82,11 @@ std::string lower_copy(std::string_view s)
 }
 
 }  // namespace
+
+void dns_client::name_runtime(std::string_view name)
+{
+    named_runtime().assign(name.substr(0, 63));
+}
 
 dns_client& dns_client::here()
 {

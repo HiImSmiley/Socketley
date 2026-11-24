@@ -1004,6 +1004,8 @@ private:
             m_done      = true;
             return;
         }
+        // Its lookups name it to daemon.resolver, whose query log says which runtime asked.
+        socketley::dns_client::name_runtime(cfg.name);
         logger::g_prefix = cfg.type_name + " '" + cfg.name + "'" +
             (cfg.shards > 1 ? " shard " + std::to_string(cfg.shard_index) : std::string{}) + ": ";
         m_owned = std::move(inst);

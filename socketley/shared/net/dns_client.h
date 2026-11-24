@@ -83,6 +83,9 @@ public:
     using cache_reader = size_t (*)(std::string_view wire, uint16_t qtype, uint8_t* out, size_t question_end,
                                     size_t cap, uint8_t& rcode, bool& ad);
     static void use_cache_reader(cache_reader r);
+    // The runtime this process serves, named to daemon.resolver's mailbox with each question (opt_runtime), which its
+    // query log gives as the client. A worker says it once, before its first lookup.
+    static void name_runtime(std::string_view name);
     const counters& counted() const { return m_c; }
 
     dns_client() = default;
