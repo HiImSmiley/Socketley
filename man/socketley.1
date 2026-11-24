@@ -23667,6 +23667,27 @@ Where it stands is the db's change number, kept in
 .B <state>/stream/<name>/meta/cdc\-<topic>
 over a restart; a db that no longer holds the changes after it sends its whole
 copy again, as a snapshot.
+With
+.B source.schemas=true
+key and value are written as Kafka Connect's JsonConverter writes them with
+.BR schemas.enable :
+.B {"schema":...,"payload":...},
+the value's schema a struct named
+.B <db>.<collection>.Envelope
+and the key's
+.B <db>.<collection>.Key
+(the db named by its address's host or runtime: db://shop/orders gives
+.BR shop.orders.Envelope ),
+so Debezium's
+.B ExtractNewRecordState
+unwraps the topic's records in a Connect sink (it unwraps only an Envelope);
+.B before
+and
+.B after
+are then strings of the documents' JSON
+.RB ( io.debezium.data.Json ,
+as Debezium's MongoDB connector writes them), since a schemaless db's documents
+have no struct schema to give.
 The
 .B source
 settings, like the

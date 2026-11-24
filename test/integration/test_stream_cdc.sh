@@ -222,6 +222,26 @@ sys.exit(0 if [r[3]["op"] for r in recs if r[2] == "{\"id\":\"o5\"}"] == ["c"] a
     && ok || bad "a change of the named db comes after its snapshot, once" "$got"
 grep -q 'source state: following shop/orders' <<<"$("$BIN" ev topic show named.cdc 2>&1)" && ok \
     || bad "topic show says the named db is followed" "$("$BIN" ev topic show named.cdc 2>&1)"
+# source.schemas: key and value as Kafka Connect's JsonConverter writes them with schemas.enable, so Debezium's
+# ExtractNewRecordState unwraps them: the same snapshot, each {"schema","payload"}, the documents strings of JSON.
+"$BIN" ev topic create named-s.cdc --config source=db://shop/orders --config source.schemas=true >/dev/null 2>&1 \
+    && ok || bad "a topic following db://shop/orders with source.schemas is made" ""
+got=$(read_all 4 named-s.cdc)
+python3 -c '
+import json, sys
+recs = json.loads(sys.argv[1])
+good = len(recs) == 4
+ids = []
+for p, o, key, v in recs:
+    k = json.loads(key)
+    pay = v and v.get("payload") or {}
+    after = pay.get("after")
+    good = good and k.get("schema", {}).get("name") == "shop.orders.Key" and v["schema"]["name"] == "shop.orders.Envelope" \
+        and pay.get("op") == "r" and isinstance(after, str) and isinstance(json.loads(after), dict) \
+        and [f["field"] for f in v["schema"]["fields"]] == ["before", "after", "source", "op", "ts_ms"]
+    ids.append(k.get("payload", {}).get("id"))
+sys.exit(0 if good and sorted(ids) == ["o1", "o3", "o4", "o5"] else 1)' "$got" \
+    && ok || bad "with source.schemas the snapshot comes as schema and payload, the documents strings of JSON" "$got"
 # The db stopped, moved to another port and started: its name is what the topic follows, so it goes on.
 "$BIN" stop shop >/dev/null 2>&1
 st=""; for _ in $(seq 1 50); do st=$("$BIN" ev topic show named.cdc 2>&1); grep -q 'no runtime called shop' <<<"$st" && break; sleep 0.2; done

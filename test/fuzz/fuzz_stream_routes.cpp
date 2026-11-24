@@ -121,13 +121,33 @@ void events(uint8_t cut, std::string_view text)
             FUZZ_CHECK(json::json_reader(ev.data).document(v) && json::string_of(v, "collection") == "orders",
                        "a change of another collection given");
             std::string key, value;
-            st::debezium_record(c, "http://db", "orders", 1, key, value);
+            st::debezium_record(c, "http://db", "orders", 1, false, key, value);
             json::jvalue k, e;
             FUZZ_CHECK(json::json_reader(key).document(k) && json::string_of(k, "id") == c.id,
                        "an envelope's key is not {\"id\": ...}");
             FUZZ_CHECK(json::json_reader(value).document(e), "an envelope does not read as JSON");
             const std::string_view op = json::string_of(e, "op");
             FUZZ_CHECK(op == "r" || op == "c" || op == "u" || op == "d", "an envelope's op is not Debezium's");
+            // With source.schemas: {"schema","payload"} for key and value, the payload the same envelope with its
+            // documents as strings of JSON that read back as the documents.
+            std::string skey, svalue;
+            st::debezium_record(c, "http://db", "orders", 1, true, skey, svalue);
+            json::jvalue sk, sv;
+            FUZZ_CHECK(json::json_reader(skey).document(sk) && json::member(sk, "schema") && json::member(sk, "payload") &&
+                           json::string_of(*json::member(sk, "payload"), "id") == c.id,
+                       "a schema'd key is not {\"schema\", \"payload\": {\"id\": ...}}");
+            FUZZ_CHECK(json::json_reader(svalue).document(sv), "a schema'd envelope does not read as JSON");
+            const json::jvalue* pay = json::member(sv, "payload");
+            const json::jvalue* sch = json::member(sv, "schema");
+            FUZZ_CHECK(pay && sch && json::string_of(*sch, "name") == "db.orders.Envelope" &&
+                           json::string_of(*pay, "op") == op,
+                       "a schema'd envelope lacks its schema's name or its payload's op");
+            if (!c.del && !c.doc.empty())
+            {
+                const std::string after(json::string_of(*pay, "after"));
+                json::jvalue d;
+                FUZZ_CHECK(json::json_reader(after).document(d), "a schema'd after is not a document's JSON");
+            }
         }
         if (mark)
             FUZZ_CHECK(!reader.in_snapshot(), "a synced mark left the snapshot going");

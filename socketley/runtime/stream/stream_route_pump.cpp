@@ -740,6 +740,8 @@ void stream_run::pump_cdc(int64_t now_ms)
                 ct.reader = std::make_unique<cdc_reader>(coll, since);
             it = m_cdc.emplace(name, std::move(ct)).first;
         }
+        // Only the form of what is written: taken up at the next record, where the topic stands kept.
+        it->second.schemas = get("source.schemas") == "true";
     }
     std::erase_if(m_cdc, [&](const auto& e) { return !m_topics.find(e.first); });
     pump_bucket_sources(now_ms);
@@ -862,7 +864,7 @@ void stream_run::cdc_next(const std::string& topic)
     const db_change& c = ct.pending.front();
     std::string key, value;
     // The db is named by its address in the envelope's source, as Debezium names a server.
-    debezium_record(c, ct.url, ct.collection, wall::now_ms(), key, value);
+    debezium_record(c, ct.url, ct.collection, wall::now_ms(), ct.schemas, key, value);
     const std::string lines = "socketley-db-seq=" + std::to_string(c.seq) + "\n";
     const bool tombstone = ct.tombstone_due;
     std::string record = tombstone ? publish_request(topic, key, false, {}, lines, true)
