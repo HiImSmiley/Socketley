@@ -58,6 +58,8 @@ namespace
 
 // What a staging copies and a commit streams at a time.
 constexpr uint32_t chunk = 1u << 20;
+// Below this, an object of one part keeps no parts/ file of its digests (write_part_digests).
+constexpr uint64_t small_without_digests = 1u << 20;
 
 fs::fs_err err_of(st s)
 {
@@ -2149,7 +2151,10 @@ private:
     void write_part_digests(const object_meta& meta, uint64_t part, const std::shared_ptr<std::vector<part_digest>>& parts)
     {
         const int dirfd = m_run.m_store.bucket_dir_fd(m_bucket);
-        if (dirfd < 0 || meta.parts == 0)
+        // A file of one short part is hashed again whole by the next commit for less than writing this file costs
+        // every commit (10,000 small files through SFTP: a hash-pool trip and five calls each). No file is no harm:
+        // a reader that finds none hashes, and one left of an older version names that version and is not taken.
+        if (dirfd < 0 || meta.parts == 0 || (meta.parts == 1 && meta.size < small_without_digests))
             return;
         auto bytes = std::make_shared<std::string>(encode_part_digests(meta, part, *parts));
         const std::string rel = part_digests_rel_path(m_key);
