@@ -119,7 +119,9 @@ check "a connection that never negotiates is closed within 15 s" \
 check "and a client signs in and lists afterwards" "$(smb "$ANN" fotos SMB3_11 'ls' | grep -c 'blocks')" 1
 
 # Sign-ins begun and finished with real NTLM: of five begun on one connection the oldest is given up, the newest
-# goes through; one finished after the sign-in time is refused, one finished at once is not.
+# goes through; one finished after the sign-in time is refused, one finished at once is not. A sign-in given up is a
+# session the server no longer has: its AUTHENTICATE is USER_SESSION_DELETED (MS-SMB2 3.3.5.5, as Windows and Samba
+# answer), not taken into a new session.
 PY=$(drive_python)
 if [ -n "$PY" ]; then
     export KA SA
@@ -175,9 +177,9 @@ print("prompt %#x" % finish(c3, *begin(c3)))
 PYTHON
 )
     echo "$out" | sed 's/^/  /'
-    check "of five sign-ins begun on one connection the oldest is given up" "$(echo "$out" | sed -n 's/^oldest //p')" 0xc000006d
+    check "of five sign-ins begun on one connection the oldest is given up" "$(echo "$out" | sed -n 's/^oldest //p')" 0xc0000203
     check "and the newest goes through" "$(echo "$out" | sed -n 's/^newest //p')" 0x0
-    check "a sign-in finished after its time is refused" "$(echo "$out" | sed -n 's/^late //p')" 0xc000006d
+    check "a sign-in finished after its time is refused" "$(echo "$out" | sed -n 's/^late //p')" 0xc0000203
     check "and one finished at once is not" "$(echo "$out" | sed -n 's/^prompt //p')" 0x0
 fi
 

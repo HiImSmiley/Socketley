@@ -428,6 +428,17 @@ Three more come with the fleet:
   sign-in that names a session the connection does not have is refused with
   USER_SESSION_DELETED, as on Windows and Samba, instead of starting a new
   session under another id.
+- SMB multichannel binding follows Windows and Samba on signing: a session
+  signed with AES-GMAC binds only a channel that signs with AES-GMAC
+  (REQUEST_OUT_OF_SEQUENCE, or NOT_SUPPORTED when only the channel signs with
+  it), while HMAC-SHA256 and AES-CMAC bind each other. A channel's cipher has to
+  match the session's. A channel may come from another ClientGuid on the same
+  shard, and one whose session is on another shard is REQUEST_NOT_ACCEPTED.
+- SMB sign-in bounds: of more sign-ins begun on one connection than it holds,
+  the first begun is given up. Before, the one with the smallest id was, which
+  is a random one.
+- SMB delete-on-close of a file the user's policies do not let them delete is
+  answered ACCESS_DENIED at the close, not UNEXPECTED_IO_ERROR; the file stays.
 - SMB change notifications: a change of a file's times or attributes (and a
   modify time set) is reported to a watch of attributes, write time or
   creation; a watched folder that is removed ends its waiting notifications
@@ -780,6 +791,11 @@ Three more come with the fleet:
 - **A quiet DoH connection is closed after `--idle-timeout`** (default 30s), as a
   DoT connection is: a connection to the resolver's DoH port that asked nothing,
   or never finished its TLS handshake, was held for ever.
+- SMB re-authentication: a sign-in leg naming an existing session must be
+  signed with the key of the channel it came by, as smbd requires; an unsigned
+  or forged one is refused with ACCESS_DENIED and the session stays. Before,
+  such a leg was never checked, and anyone who knew a session's id could end
+  that session with one.
 - sync: a target whose delta signature (`?x-socketley-delta`) names a size of
   2^64 / 4 bytes or more no longer hangs the sync for ever. The block layout of
   such a size never finished being worked out. Found by fuzz_storage_parsers.

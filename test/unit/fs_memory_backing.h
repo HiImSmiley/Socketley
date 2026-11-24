@@ -6,6 +6,7 @@
 // being its marker or what lies under it, every answer given before the call returns.
 #include <array>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 
@@ -24,6 +25,8 @@ public:
     uint64_t total{1u << 30}, free{1u << 29};
     // The largest file, as the storage's --max-object-bytes: what a protocol refuses before a write reaches it.
     uint64_t max_bytes{256u << 20};
+    // Keys whose removal the store refuses, as a policy that lets a user open a file but not delete it.
+    std::set<std::string> no_remove;
 
     // The Kerberos tokens a test hands out: an AP-REQ's bytes and what accepting it gives (none: refused).
     std::map<std::string, kerberos_check> tickets;
@@ -287,6 +290,11 @@ public:
 
     void remove(const who&, const share&, std::string key, bool tree, std::function<void(fs_err)> cb) override
     {
+        if (no_remove.contains(key))
+        {
+            cb(fs_err::access);
+            return;
+        }
         if (!key.empty() && key.back() != '/' && objects.erase(key))
         {
             cb(fs_err::ok);

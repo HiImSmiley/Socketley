@@ -306,6 +306,8 @@ private:
         bool       binding{false};
         // When its sign-in began, which it has a bound to finish in.
         uint64_t   began_ms{0};
+        // Which of the connection's sign-ins it was (1 the first): the one given up for another is the first begun.
+        uint64_t   begun{0};
         std::string key;
         session_keys keys;
         uint64_t   nonce{0};
@@ -798,6 +800,7 @@ private:
     std::map<uint64_t, session> m_sessions;
     std::map<uint64_t, open>    m_opens;
     uint64_t             m_next_session{1};
+    uint64_t             m_signins_begun{0};
     uint32_t             m_next_tree{1};
     uint64_t             m_next_open{1};
     // The names of the SIDs descriptors gave, which \lsarpc tells a Security tab: the shard's (server_config::sid_names),

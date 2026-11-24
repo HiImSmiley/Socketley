@@ -2170,28 +2170,46 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     m_setup_previous = (q.flags & setup_binding) ? 0 : q.previous_session;
     m_setup_session = (q.flags & setup_binding) ? 0 : h.session_id;
     m_bind_next = 0;
-    // Binding (multichannel, MS-SMB2 3.3.5.5.2): a session of another connection of this client, on SMB 3, joined
-    // by this connection once it signs in again; the request signed with the session's key.
+    // Binding (multichannel, MS-SMB2 3.3.5.5.2): a session of another connection on this shard, on SMB 3, joined by
+    // this connection once it signs in again; the request signed with the session's key.
     if ((q.flags & setup_binding) && !m_sessions.contains(h.session_id))
     {
         // Answered signed with the session's key, as the client checks it, also when it is refused (MS-SMB2
         // 3.3.4.1.1: no channel yet, Session.SigningKey).
         w->elsewhere = h.session_id;
         connection* primary = holder_of(h.session_id);
+        if (!primary || primary == this)
+        {
+            // A session another shard gave (a connection of another ClientGuid is handed elsewhere at NEGOTIATE)
+            // cannot be joined from here: not accepted, rather than deleted, which would have the client begin a new
+            // one (as Samba answers a session of another node).
+            r(shard_of_session(h.session_id) != m_cfg.shard ? status::request_not_accepted
+                                                            : status::user_session_deleted, {});
+            return;
+        }
+        // The signing algorithms meet as Windows and Samba have them meet: one of them AES-GMAC, and the other not,
+        // is out of sequence when the session's is GMAC and not supported when this connection's is; HMAC-SHA256 and
+        // AES-CMAC join each other.
+        const auto algorithm = [](uint16_t dialect, uint16_t signing)
+        {
+            return dialect < dialect_300 ? sign_hmac_sha256 : dialect == dialect_311 ? signing : sign_aes_cmac;
+        };
+        const uint16_t theirs = algorithm(primary->m_dialect, primary->m_signing), ours = algorithm(m_dialect, m_signing);
+        if (theirs != ours && (theirs == sign_aes_gmac || ours == sign_aes_gmac))
+        {
+            r(theirs == sign_aes_gmac ? status::request_out_of_sequence : status::not_supported, {});
+            return;
+        }
         if (m_dialect < dialect_300 || !(m_capabilities & cap_multi_channel))
         {
             r(status::request_not_accepted, {});
             return;
         }
-        // Every connection of a client is on its ClientGuid's shard (the listener hands it there at NEGOTIATE), so
-        // the session is here or gone.
-        if (!primary || primary == this)
-        {
-            r(status::user_session_deleted, {});
-            return;
-        }
-        if (primary->m_dialect != m_dialect || primary->m_offer.client_guid != m_offer.client_guid ||
-            !signature_holds(m_dialect, primary->m_signing, primary->m_sessions.at(h.session_id).keys.signing, msg))
+        // The same dialect and cipher as the session's connection, and signed with the session's key; of the same
+        // client or another (a ClientGuid is no proof of anything, the key is).
+        if (primary->m_dialect != m_dialect || primary->m_cipher != m_cipher ||
+            !signature_holds(primary->m_dialect, primary->m_signing, primary->m_sessions.at(h.session_id).keys.signing,
+                             msg))
         {
             r(status::invalid_parameter, {});
             return;
@@ -2216,6 +2234,28 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         w->elsewhere = h.session_id;
         r(status::user_session_deleted, {});
         return;
+    }
+    // A re-authentication's leg is checked as any request of its session (MS-SMB2 3.3.5.2.4, as smbd does), with the
+    // key of the channel it came by: one unsigned, or signed with another key, is not the session's -- ACCESS_DENIED,
+    // the session left as it was (smbtorture smb2.session.bind_negative_smb3signCtoH*: a sign-in on a bound channel
+    // signed with the session's key; before, any leg naming a session began its re-authentication, and one that then
+    // failed ended it).
+    if (!(q.flags & setup_binding) && h.session_id && !w->sealed)
+    {
+        std::string_view key;
+        if (const auto it = m_sessions.find(h.session_id); it != m_sessions.end() && it->second.valid && !it->second.guest)
+            key = signing_key(w->channel, h.session_id);
+        else if (const auto rs = m_reauth_saved.find(h.session_id); rs != m_reauth_saved.end())
+        {
+            const auto ch = w->channel ? m_channels.find(w->channel) : m_channels.end();
+            key = ch != m_channels.end() && ch->second.session == h.session_id ? std::string_view(ch->second.signing)
+                                                                               : std::string_view(rs->second.keys.signing);
+        }
+        if (!key.empty() && (!(h.flags & flag_signed) || !signature_holds(m_dialect, m_signing, key, msg)))
+        {
+            r(status::access_denied, {});
+            return;
+        }
     }
     spnego::client_token tok;
     std::string ntlm_msg;
@@ -2267,14 +2307,18 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             return;
         }
         // A few sign-ins may be under way on one connection; one more ends the oldest.
+        // The oldest by when it was begun: an id's middle is random, so the smallest is any of them.
         size_t begun = 0;
-        uint64_t oldest = 0;
+        uint64_t oldest = 0, first = 0;
         for (const auto& [id, se] : m_sessions)
             if (!se.valid)
             {
                 ++begun;
-                if (!oldest || id < oldest)
+                if (!oldest || se.begun < first)
+                {
                     oldest = id;
+                    first = se.begun;
+                }
             }
         if (m_sessions.size() - begun >= max_sessions)
         {
@@ -2286,6 +2330,7 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         // A new session, which the CHALLENGE answers.
         session s;
         s.began_ms = m_now() / 10000;
+        s.begun = ++m_signins_begun;
         // The shard on top, random bits below it (no session of another connection is guessed), a count at the bottom
         // so two of this connection's never meet.
         {
@@ -2409,13 +2454,16 @@ std::string connection::offered_mechs()
 uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::string_view msg)
 {
     size_t signing_in = 0;
-    uint64_t oldest = 0;
+    uint64_t oldest = 0, first = 0;
     for (const auto& [id, se] : m_sessions)
         if (!se.valid)
         {
             ++signing_in;
-            if (!oldest || id < oldest)
+            if (!oldest || se.begun < first)
+            {
                 oldest = id;
+                first = se.begun;
+            }
         }
     if (m_sessions.size() - signing_in >= max_sessions)
         return 0;
@@ -2423,6 +2471,7 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
         m_sessions.erase(oldest);
     session s;
     s.began_ms = m_now() / 10000;
+    s.begun = ++m_signins_begun;
     {
         const std::string rnd = random_bytes(8);
         uint64_t v = 0;
@@ -5207,10 +5256,12 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
                 });
                 return;
             }
-            m_store.remove(who_of(*p), *sh, p->key, false, [alive, done](fs::fs_err e)
+            // Refused as the store refuses it: a removal the user's policies do not allow is ACCESS_DENIED, not an
+            // I/O error (test_storage_drive_smb_auth "ben's del is refused").
+            m_store.remove(who_of(*p), *sh, p->key, false, [this, alive, done](fs::fs_err e)
             {
                 if (*alive)
-                    done(e == fs::fs_err::ok ? status::success : status::unexpected_io_error);
+                    done(e == fs::fs_err::ok ? status::success : status_of(e));
             });
         };
         // A file is removed when its last open closes, whichever open it was set to be removed through (MS-FSA

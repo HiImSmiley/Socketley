@@ -109,6 +109,9 @@ struct client
     }
     std::string last_request, last_answer;
 
+    // What NEGOTIATE offers, and the ClientGuid's every byte.
+    uint32_t offer_caps{cap_large_mtu};
+    char guid_byte{'\x42'};
     // With `posix`, the SMB3 POSIX extensions' context beside the others (3.1.1).
     void negotiate(std::vector<uint16_t> dialects, bool posix = false)
     {
@@ -117,8 +120,8 @@ struct client
         p16(b, static_cast<uint16_t>(dialects.size()));
         p16(b, security_signing_enabled);
         p16(b, 0);
-        p32(b, cap_large_mtu);
-        b += std::string(16, '\x42');
+        p32(b, offer_caps);
+        b += std::string(16, guid_byte);
         const size_t ctx_field = b.size();
         p32(b, 0);
         p16(b, 0);
@@ -210,7 +213,8 @@ struct client
         if (failed && !reauth)
             session = 0;
         header h;
-        std::string body = send(cmd::session_setup, setup(token), h, false);
+        // A re-authentication's legs are signed with the session's key, as a client signs them.
+        std::string body = send(cmd::session_setup, setup(token), h, reauth);
         REQUIRE(h.status == status::more_processing_required);
         session = h.session_id;
         CHECK(session != 0);
@@ -265,7 +269,9 @@ struct client
             fields += d::tlv(d::context(3), d::tlv(d::octets, mic));
         }
         const std::string resp_token = d::tlv(d::context(1), d::tlv(d::sequence, fields));
-        const std::string req = request(cmd::session_setup, setup(resp_token), session, 0);
+        std::string req = request(cmd::session_setup, setup(resp_token), session, 0);
+        if (reauth && !keys.signing.empty())
+            ::socketley::storage::smb::sign(dialect, signing, keys.signing, req);
         if (dialect == dialect_311)
             preauth = preauth_next(preauth, req);
         sent.clear();
@@ -2509,14 +2515,11 @@ TEST_CASE("a file made by an open that reads only is shared as one that reads (s
     REQUIRE(a.close(fa) == status::success);
 }
 
-TEST_CASE("a binding refused, and a sign-in again of a session the connection does not have, are answered signed with the "
-          "session's key, which the client checks them with")
+namespace
 {
-    // smbtorture smb2.session.bind_negative_*: a 2.02 connection binding a session of another one is
-    // REQUEST_NOT_ACCEPTED -- signed with the session's key and algorithm, or the client takes it for a forged answer
-    // (ACCESS_DENIED).
-    client a;
-    client b(&a.store);
+// Two connections on one shard's session registry, as the listener has them.
+void two_on_one_shard(client& a, client& b)
+{
     const auto registry = std::make_shared<session_registry>();
     for (client* c : {&a, &b})
     {
@@ -2525,14 +2528,17 @@ TEST_CASE("a binding refused, and a sign-in again of a session the connection do
                                                [c](std::string f) { c->sent.push_back(std::move(f)); },
                                                [c] { return c->now_ft; });
     }
-    a.negotiate({dialect_311});
-    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
-    b.negotiate({dialect_202});
+}
+
+// A SESSION_SETUP leg on b naming `sid`, with `flags` (setup_binding or none), signed as Samba's client signs a
+// binding's: with a's session key and a's algorithm. Its answer, the header read into `h`.
+std::string bind_leg(client& a, client& b, uint64_t sid, uint8_t flags, header& h)
+{
     std::string neg("NTLMSSP\0\x01\0\0\0", 12);
     p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
     std::string body;
     p16(body, 25);
-    body += static_cast<char>(setup_binding);
+    body += static_cast<char>(flags);
     body += '\x01';
     p32(body, 0);
     p32(body, 0);
@@ -2540,30 +2546,40 @@ TEST_CASE("a binding refused, and a sign-in again of a session the connection do
     p16(body, static_cast<uint16_t>(neg.size()));
     p64(body, 0);
     body += neg;
-    // Signed as Samba's client signs a binding's legs, and checked as it checks their answers: with the session's own
-    // key, its algorithm the first connection's (3.1.1, AES-CMAC), not the 2.02 connection's HMAC-SHA256.
-    std::string m = b.request(cmd::session_setup, body, a.session, 0);
+    std::string m = b.request(cmd::session_setup, body, sid, 0);
     sign(a.dialect, a.signing, a.keys.signing, m);
     b.sent.clear();
     b.conn->take(m);
     REQUIRE(b.sent.size() == 1);
     const std::string answer = b.sent[0].substr(4);
-    header h;
     REQUIRE(parse_header(answer, h));
+    return answer;
+}
+}   // namespace
+
+TEST_CASE("a binding refused, and a sign-in again of a session the connection does not have, are answered signed with the "
+          "session's key, which the client checks them with")
+{
+    // smbtorture smb2.session.bind_negative_*: a 2.02 connection binding a session of another one is
+    // REQUEST_NOT_ACCEPTED -- signed with the session's key and algorithm, or the client takes it for a forged answer
+    // (ACCESS_DENIED).
+    client a;
+    client b(&a.store);
+    two_on_one_shard(a, b);
+    a.negotiate({dialect_300});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    b.negotiate({dialect_202});
+    // Signed as Samba's client signs a binding's legs, and checked as it checks their answers: with the session's own
+    // key, its algorithm the first connection's (3.0, AES-CMAC), not the 2.02 connection's HMAC-SHA256.
+    header h;
+    const std::string answer = bind_leg(a, b, a.session, setup_binding, h);
     CHECK(h.status == status::request_not_accepted);
     CHECK(signature_holds(a.dialect, a.signing, a.keys.signing, answer));
     // Without the flag it is no new session under another id: the session is not this connection's, said with its
     // key -- and of one no connection has, said all the same.
     for (const uint64_t sid : {a.session, static_cast<uint64_t>(a.session ^ 0x0000123400000000ull)})
     {
-        body[2] = '\0';
-        m = b.request(cmd::session_setup, body, sid, 0);
-        sign(a.dialect, a.signing, a.keys.signing, m);
-        b.sent.clear();
-        b.conn->take(m);
-        REQUIRE(b.sent.size() == 1);
-        const std::string again = b.sent[0].substr(4);
-        REQUIRE(parse_header(again, h));
+        const std::string again = bind_leg(a, b, sid, 0, h);
         CHECK(h.status == status::user_session_deleted);
         CHECK(h.session_id == sid);
         if (sid == a.session)
@@ -2571,4 +2587,133 @@ TEST_CASE("a binding refused, and a sign-in again of a session the connection do
     }
     // a's session is a's still.
     REQUIRE(a.connect("files") == status::success);
+}
+
+TEST_CASE("a binding meets the session's signing as Windows and Samba have it: AES-GMAC only with AES-GMAC, another "
+          "ClientGuid alike")
+{
+    // smbtorture smb2.session.bind_negative_smb3signGtoC*, CtoG*, CtoH*: the session's GMAC against the channel's
+    // CMAC is REQUEST_OUT_OF_SEQUENCE, the channel's GMAC against the session's CMAC NOT_SUPPORTED.
+    for (const bool session_gmac : {true, false})
+    {
+        client a;
+        client b(&a.store);
+        two_on_one_shard(a, b);
+        a.offer_caps = b.offer_caps = cap_large_mtu | cap_multi_channel;
+        a.negotiate({session_gmac ? dialect_311 : dialect_300});
+        REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        b.negotiate({session_gmac ? dialect_300 : dialect_311});
+        header h;
+        bind_leg(a, b, a.session, setup_binding, h);
+        CHECK(h.status == (session_gmac ? status::request_out_of_sequence : status::not_supported));
+    }
+    // Another ClientGuid, the same dialect and signing: taken (the key is the proof), its sign-in begun.
+    client a;
+    client b(&a.store);
+    two_on_one_shard(a, b);
+    a.offer_caps = b.offer_caps = cap_large_mtu | cap_multi_channel;
+    b.guid_byte = '\x43';
+    a.negotiate({dialect_300});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    b.negotiate({dialect_300});
+    header h;
+    bind_leg(a, b, a.session, setup_binding, h);
+    CHECK(h.status == status::more_processing_required);
+    CHECK(h.session_id == a.session);
+}
+
+TEST_CASE("a re-authentication's leg is the session's only signed, and only when its signature holds")
+{
+    // smbtorture smb2.session.bind_negative_smb3signCtoH*: a sign-in signed with a key that is not the one the
+    // connection checks the session with is ACCESS_DENIED, and so is one not signed (as smbd answers), the session
+    // left as it was; one signed with it begins.
+    client a;
+    client b(&a.store);
+    two_on_one_shard(a, b);
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    header h;
+    client other(&a.store);
+    other.dialect = a.dialect;
+    other.signing = a.signing;
+    other.keys.signing = std::string(16, '\x5a');
+    bind_leg(other, a, a.session, 0, h);
+    CHECK(h.status == status::access_denied);
+    REQUIRE(a.connect("files") == status::success);
+    {
+        std::string neg("NTLMSSP\0\x01\0\0\0", 12);
+        p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
+        std::string body;
+        p16(body, 25);
+        body += '\0';
+        body += '\x01';
+        p32(body, 0);
+        p32(body, 0);
+        p16(body, 64 + 24);
+        p16(body, static_cast<uint16_t>(neg.size()));
+        p64(body, 0);
+        a.sent.clear();
+        a.conn->take(a.request(cmd::session_setup, body + neg, a.session, 0));
+        REQUIRE(a.sent.size() == 1);
+        REQUIRE(parse_header(a.sent[0].substr(4), h));
+        CHECK(h.status == status::access_denied);
+    }
+    REQUIRE(a.connect("files") == status::success);
+    bind_leg(a, a, a.session, 0, h);
+    CHECK(h.status == status::more_processing_required);
+    CHECK(h.session_id == a.session);
+}
+
+TEST_CASE("a delete-on-close the store refuses is ACCESS_DENIED at the close, and the file stays")
+{
+    // test_storage_drive_smb_auth "ben's del is refused": a user whose policies let him open a file but not delete
+    // it is told so, not given an I/O error.
+    client c;
+    c.store.no_remove.insert("readme.txt");
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, opt_delete_on_close, f, 0x00010000) == status::success);
+    CHECK(c.close(f) == status::access_denied);
+    CHECK(c.store.objects.contains("readme.txt"));
+}
+
+TEST_CASE("of more sign-ins begun on one connection than it holds, the first begun is given up")
+{
+    // test_storage_drive_smb_signin_bounds (audit R12-H1): the oldest is the first begun -- not the smallest id, whose
+    // middle is random, so that the first was given up one time in five. Ten connections, the first each time.
+    for (int round = 0; round < 10; ++round)
+    {
+        client c;
+        c.negotiate({dialect_311});
+        const auto leg = [&c](uint64_t sid, header& h)
+        {
+            std::string neg("NTLMSSP\0\x01\0\0\0", 12);
+            p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
+            std::string body;
+            p16(body, 25);
+            body += '\0';
+            body += '\x01';
+            p32(body, 0);
+            p32(body, 0);
+            p16(body, 64 + 24);
+            p16(body, static_cast<uint16_t>(neg.size()));
+            p64(body, 0);
+            c.sent.clear();
+            c.conn->take(c.request(cmd::session_setup, body + neg, sid, 0));
+            REQUIRE(c.sent.size() == 1);
+            REQUIRE(parse_header(c.sent[0].substr(4), h));
+        };
+        std::vector<uint64_t> begun;
+        header h;
+        for (size_t i = 0; i <= connection::max_signing_in; ++i)
+        {
+            leg(0, h);
+            REQUIRE(h.status == status::more_processing_required);
+            begun.push_back(h.session_id);
+        }
+        leg(begun.front(), h);
+        CHECK(h.status == status::user_session_deleted);
+    }
 }
