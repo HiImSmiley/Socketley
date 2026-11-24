@@ -432,6 +432,8 @@ bool search_run::start(std::string& why)
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
     m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
+    load_rules();
+    load_features();
     // The indexes as the last run left them.
     std::string meta;
     if (read_whole_file(m_dir + "/indexes.json", meta))

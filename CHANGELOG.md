@@ -223,6 +223,11 @@ file holding one keeps the lines read before it, as any refused file does.
 - A cache answers `ZADD ... INCR`, `CLIENT INFO` and `CLIENT LIST`, and `CLIENT SETNAME` keeps
   the name `CLIENT GETNAME` then answers.
 
+- **A search runtime keeps Meilisearch's dynamic search rules** (`/dynamic-search-rules`, with the experimental
+  `dynamicSearchRules` on): rules made, changed, listed, deleted and cleared as Meilisearch's tasks `dsrUpdate`
+  and `dsrClear`, kept over a restart.
+- The experimental features a search runtime turns on are kept over a restart. `Meili-Include-Metadata` gives each
+  result of a multi-search its metadata.
 - **A search runtime follows an idp's accounts** (`source=idp://<idp>/users` in its `--schema`, `--search <search>`
   on the idp): each account a document of its id, username, name, picture and its hidden and disabled flags, kept
   in step as accounts are made, changed, hidden and removed. The provider's rights come along: a hidden or disabled

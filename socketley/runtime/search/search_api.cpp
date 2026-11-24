@@ -976,6 +976,7 @@ search_run::response search_run::route(request& r)
                 else if (v.k != jvalue::kind::null)
                     return fail(api_fail("bad_request", "Invalid value type at `." + name + "`: expected a boolean, but found " + found(v)));
             }
+            save_features();
         }
         std::string out = "{";
         for (const char* f : {"metrics", "logsRoute", "tasksStreamingRoute", "editDocumentsByFunction", "containsFilter",
@@ -987,6 +988,8 @@ search_run::response search_run::route(request& r)
     }
     if (p[0] == "chats")
         return r_chats(r, w);
+    if (p[0] == "dynamic-search-rules")
+        return r_rules(r, w);
     if (p[0] == "webhooks")
     {
         if (auto e = auth(m == "GET" ? "webhooks.get" : m == "POST" ? "webhooks.create" : m == "PATCH" ? "webhooks.update" : "webhooks.delete"))

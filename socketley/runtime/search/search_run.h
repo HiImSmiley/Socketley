@@ -235,6 +235,15 @@ private:
     response r_keys(request& r, who& w);
     // The chat workspaces (search_chats.cpp).
     response r_chats(request& r, who& w);
+    // Dynamic search rules (search_rules.cpp): the routes, a rule as answers show it, the task that changes them.
+    response r_rules(request& r, who& w);
+    std::string rule_json(const jvalue& rule) const;
+    std::string apply_rules_task(const task& t);
+    void load_rules();
+    void save_rules();
+    // The experimental features as last set, in <dir>/features.json, which Meilisearch keeps over a restart too.
+    void load_features();
+    void save_features();
     response r_stats(request& r, who& w, const std::string* uid);
     response enqueue(task t, int status = 202);
     std::string index_json(const api_index& ix) const;
@@ -910,6 +919,8 @@ private:
     std::map<std::string, bool> m_features;
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
+    // The dynamic search rules by uid, each as kept in <dir>/rules.json.
+    std::map<std::string, jvalue> m_rules;
     // The chat workspaces' settings by uid, the apiKey as given (search_chats.cpp).
     std::map<std::string, json::jvalue> m_chats;
 

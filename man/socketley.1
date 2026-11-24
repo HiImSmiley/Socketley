@@ -23087,6 +23087,44 @@ Meilisearch derives them from its master key, so the SDKs' default search and
 admin keys and their tenant tokens work. A key of the file that is not admin
 searches and reads every index.
 .PP
+.B EXPERIMENTAL FEATURES.
+.B PATCH /experimental\-features
+turns Meilisearch's experimental features on and off, kept in
+.B <dir>/features.json
+over a restart. With
+.B dynamicSearchRules
+on,
+.B /dynamic\-search\-rules
+keeps rules in
+.BR <dir>/rules.json :
+.B PATCH /dynamic\-search\-rules/<uid>
+sets a rule's
+.BR description ,
+.BR precedence ,
+.BR active ,
+.B conditions
+and
+.B actions
+(each given field replaced, null taking it back) as a
+.B dsrUpdate
+task of no index,
+.B DELETE
+takes one or all away (all is a
+.B dsrClear
+task),
+.B GET
+reads one, and
+.B POST /dynamic\-search\-rules
+lists them, the latest changed first, paged by
+.B offset
+and
+.B limit
+and filtered by
+.B active
+and by the words of their uid, description and query condition. The uid
+.B __meilisearch_metadata
+is refused.
+.PP
 .B TYPESENSE.
 With
 .B \-\-apis

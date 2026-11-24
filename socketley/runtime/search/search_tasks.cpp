@@ -482,6 +482,13 @@ void search_run::run_batch(std::vector<task*> batch)
         return;
     }
 
+    if (head.type == "dsrUpdate" || head.type == "dsrClear")
+    {
+        std::string details = apply_rules_task(head);
+        finish(head, std::move(details), {});
+        done_all(batch);
+        return;
+    }
     if (head.type == "export")
     {
         run_export(head, [this, batch, done_all](std::string details, std::string error) mutable {
