@@ -23034,12 +23034,20 @@ shard, so syncing a batch changes neither the file's size nor its blocks and
 ext4 commits no journal transaction for it: an append and fdatasync measured
 14.9 ms against 6.4 ms into written space. A batch never goes where the zeros
 are still being written. The room is cut when the segment rolls and at a clean
-stop; after a crash the start cuts it, and does not count it as torn.
+stop; after a crash the start cuts it, and does not count it as torn. No room
+is begun while the stream's shards together have written more than 64 MiB a
+second for two seconds (each tells the others its rate every quarter of a
+second; a shorter burst keeps its rooms): at that rate the disk's
+bandwidth binds, and the zeros would be every byte written twice.
 .B stats
 gives
-.B log_room_bytes
+.BR log_room_bytes ,
+.BR log_rooms ,
+.BR log_rooms_skipped ,
+.B log_write_rate
 and
-.BR log_rooms .
+.B log_stream_write_rate
+(bytes a second, the shard's and all the shards' together).
 A write or sync that fails takes that partition's log offline until a restart
 (clients are answered KAFKA_STORAGE_ERROR), since after a failed sync what the
 page cache holds is unknown.

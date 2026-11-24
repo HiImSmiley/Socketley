@@ -340,6 +340,26 @@ bool stream_run::start(std::string& why)
         m_cleaner.stop();
     if (m_shard == 0)
         sweep_doomed();
+    // The shards write side by side on the same disks: each tells the others its rate over its last window (250 ms),
+    // in its slot of the daemon's shard table (its two words, the rate and when), and counts theirs told in the last
+    // half second; a shard stopped, gone or quiet tells nothing and is not counted.
+    if (m_shards > 1 && m_owner.shard_stats_table().writable())
+        m_ring.others_rate = [this](uint64_t own) {
+            auto& t = m_owner.shard_stats_table();
+            const auto now = static_cast<uint64_t>(wall::now_ms_coarse());
+            t.publish_words(own, now);
+            uint64_t sum = 0;
+            for (uint32_t i = 0; i < t.count(); ++i)
+            {
+                if (i == t.index() || !t.live_at(i))
+                    continue;
+                const uint64_t rate = t.word_at(i, 0);
+                const uint64_t at = t.word_at(i, 1);
+                if (at + 500 >= now)
+                    sum += rate;
+            }
+            return sum;
+        };
     m_rooms.name("stream-room");
     if (m_rooms.attach(m_io))
         m_ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
@@ -5199,6 +5219,9 @@ std::string stream_run::stats() const
     st::put(out, "log_bytes", log_bytes);
     st::put(out, "log_room_bytes", room);
     st::put(out, "log_rooms", m_ring.rooms);
+    st::put(out, "log_rooms_skipped", m_ring.rooms_skipped);
+    st::put(out, "log_write_rate", m_ring.write_rate());
+    st::put(out, "log_stream_write_rate", m_ring.owner_rate());
     st::put(out, "log_inline_writes", m_ring.inline_writes);
     st::put(out, "log_ring_writes", m_ring.ring_writes);
     st::put(out, "log_slow_inline", m_ring.slow_inline);

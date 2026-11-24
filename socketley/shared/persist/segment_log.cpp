@@ -1163,6 +1163,7 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
         m_recent.pop_front();
         m_recent_from_base = false;
     }
+    m_ring.note_append(p.len, now_ms);
     m_queued.push_back(std::move(p));
     m_ring.want_turn(this);
     return true;
@@ -1422,6 +1423,11 @@ void log::plan_room()
     // broker's CPU on batched 100 B and batched 16 KB acks=all both better without, the unbatched 16 KB tail the same).
     if (m_sync_bytes_avg > m_opt.room_sync_bytes_max)
         return;
+    if (m_opt.room_rate_max && m_ring.sustained_rate() > m_opt.room_rate_max)
+    {
+        ++m_ring.rooms_skipped;
+        return;
+    }
     segment& s = m_segs.back();
     const uint64_t size = m_opt.room_bytes;
     if (s.sealed || s.size < m_opt.room_after || m_alloc >= m_opt.segment_bytes || m_alloc >= s.size + size / 2)

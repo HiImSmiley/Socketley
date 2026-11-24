@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <atomic>
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -56,6 +57,10 @@ struct options
     // the filesystem an allocation, which is much of a small sync's cost. Above it the zeros would be every byte
     // written twice for little, and the log appends.
     uint64_t room_sync_bytes_max = 256u << 10;
+    // No room begun while the owner's logs, all its shards together (ring_owner::owner_rate), take more than this a
+    // second: at that rate the disk's bandwidth is what binds, and the zeros would halve it (W2k under --fsync always:
+    // 1.88 bytes to the disk for each byte written).
+    uint64_t room_rate_max = 64u << 20;
 };
 
 // Where bytes of the log lie: `len` bytes of `fd` at `pos`, the descriptor valid until the log's next retain() after
@@ -115,8 +120,58 @@ public:
     // which the ring writes them all for ten seconds.
     uint64_t inline_writes{0}, ring_writes{0}, slow_inline{0};
     int64_t inline_off_until_ms{0};
+    // What this shard's logs take a second, counted over windows of rate_window_ms: the last whole window's, or the
+    // current one's once it is larger, as a rate a second. A short window, so a burst past room_rate_max is let go of
+    // within half a second after it and the rooms of the quieter writes after it begin again (the 16 KB fsync tail
+    // row after its 650 MB/s burst).
+    static constexpr int64_t rate_window_ms = 250;
+    void note_append(uint64_t n, int64_t now_ms)
+    {
+        if (now_ms - m_rate_since_ms >= rate_window_ms)
+        {
+            m_rate_last = now_ms - m_rate_since_ms < 2 * rate_window_ms ? m_rate_now * (1000 / rate_window_ms) : 0;
+            m_rate_now = 0;
+            m_rate_since_ms = now_ms;
+            if (others_rate)
+                m_others = others_rate(m_rate_last);
+            m_window_rates[m_window_at] = m_rate_last + m_others;
+            m_window_at = (m_window_at + 1) % sustained_windows;
+            if (m_window_count < sustained_windows)
+                ++m_window_count;
+        }
+        m_rate_now += n;
+    }
+    uint64_t write_rate() const
+    {
+        const uint64_t now = m_rate_now * (1000 / rate_window_ms);
+        return now > m_rate_last ? now : m_rate_last;
+    }
+    // What the rings beside this one write a second (a stream's other shards, on the same disks), asked once a window
+    // with this ring's last whole window's rate, which the owner gives them in turn; unset for a ring that writes alone.
+    std::function<uint64_t(uint64_t own_last)> others_rate;
+    // What the owner's logs take a second, all its shards together: this ring's own and the others' last told.
+    uint64_t owner_rate() const { return write_rate() + m_others; }
+    // The owner's rate held through each of the last sustained_windows whole windows (2 s), the least of them: what
+    // the room bound looks at, so a burst (the 16 KB fsync tail row's 0.4 s at 650 MB/s) never stops the rooms its
+    // quieter writes after it need, while a load at the disk's speed (W2k) does, and the first quiet window ends it.
+    static constexpr size_t sustained_windows = 8;
+    uint64_t sustained_rate() const
+    {
+        if (m_window_count < sustained_windows)
+            return 0;
+        uint64_t least = m_window_rates[0];
+        for (const uint64_t r : m_window_rates)
+            least = r < least ? r : least;
+        return least;
+    }
+    // Rooms not begun while the shard writes past room_rate_max a second (bounded by the disk, not the syncs).
+    uint64_t rooms_skipped{0};
 
 private:
+    uint64_t m_rate_now{0}, m_rate_last{0}, m_others{0};
+    std::array<uint64_t, sustained_windows> m_window_rates{};
+    size_t m_window_at{0}, m_window_count{0};
+    int64_t m_rate_since_ms{0};
     void interval_sync(int64_t now_ms);
     std::vector<log*> m_unsynced;
     // The logs a running syncfs covers and what each had written when it began.

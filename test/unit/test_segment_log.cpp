@@ -469,6 +469,117 @@ TEST_CASE("a log written under always is given a room of zeros, and batches sync
     CHECK(file_size(file) == l->bytes());
 }
 
+TEST_CASE("room_rate_max is the stream's rate: this shard's own and what the others told it")
+{
+    for (const uint64_t others : {uint64_t{0}, uint64_t{100} << 20})
+    {
+        tmpdir d;
+        harness h;
+        room_runner rooms;
+        rooms.attach(*h.ring);
+        uint64_t told = 0;
+        int asked = 0;
+        h.ring->others_rate = [&](uint64_t own) {
+            told = own;
+            ++asked;
+            return others;
+        };
+        // A window (250 ms) goes by: the others are asked once, told this shard's last whole window as a rate a second.
+        h.ring->note_append(4096, 0);
+        CHECK(asked == 0);
+        h.ring->note_append(10, 300);
+        CHECK(asked == 1);
+        CHECK(told == 4096 * 4);
+        CHECK(h.ring->owner_rate() == h.ring->write_rate() + others);
+        // Eight more windows: the stream's rate held for two seconds, which is what the bound looks at.
+        for (int w = 1; w <= 8; ++w)
+            h.ring->note_append(10, 300 + w * 260);
+        CHECK(h.ring->sustained_rate() >= others);
+        sl::log::recovered rec;
+        std::string why;
+        auto opts = room_options();
+        opts.room_rate_max = 64u << 20;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", opts, rec, why);
+        REQUIRE(l);
+        write_values(h, rooms, *l, 0, 40);
+        CAPTURE(others);
+        // This shard alone writes far below 64 MiB a second: its rooms are made unless the others make it more.
+        if (others == 0)
+        {
+            CHECK(h.ring->rooms > 0);
+            CHECK(h.ring->rooms_skipped == 0);
+        }
+        else
+        {
+            CHECK(h.ring->rooms == 0);
+            CHECK(h.ring->rooms_skipped > 0);
+        }
+        const auto vals = read_values(*l, 0);
+        REQUIRE(vals.size() == 40);
+        for (int i = 0; i < 40; ++i)
+            CHECK(vals[static_cast<size_t>(i)] == value_of(i));
+    }
+}
+
+TEST_CASE("a burst past room_rate_max is let go of within half a second")
+{
+    harness h;
+    // A burst: 64 MiB in one window, 256 MiB/s.
+    h.ring->note_append(64u << 20, 0);
+    CHECK(h.ring->write_rate() == (256ull << 20));
+    h.ring->note_append(4096, 260);
+    CHECK(h.ring->write_rate() == (256ull << 20));   // the last whole window's
+    // Quiet after it: two windows later only the quiet one counts.
+    h.ring->note_append(4096, 520);
+    CHECK(h.ring->write_rate() < (1u << 20));
+}
+
+TEST_CASE("the room bound looks at a rate held for two seconds: a burst does not stop the rooms, a load does")
+{
+    harness h;
+    // A burst of one window at 256 MiB/s, quiet before and after: never held for eight windows.
+    h.ring->note_append(64u << 20, 0);
+    for (int w = 1; w <= 10; ++w)
+        h.ring->note_append(4096, w * 260);
+    CHECK(h.ring->sustained_rate() < (1u << 20));
+    // Eight windows in a row at 256 MiB/s: held, past a 64 MiB/s bound.
+    for (int w = 11; w <= 19; ++w)
+        h.ring->note_append(64u << 20, w * 260);
+    CHECK(h.ring->sustained_rate() >= (256ull << 20));
+    // The first quiet window ends it.
+    h.ring->note_append(4096, 20 * 260);
+    h.ring->note_append(4096, 21 * 260);
+    CHECK(h.ring->sustained_rate() < (1u << 20));
+}
+
+TEST_CASE("a log on a shard written past room_rate_max a second begins no room, the disk's bandwidth not halved by zeros")
+{
+    tmpdir d;
+    harness h;
+    room_runner rooms;
+    rooms.attach(*h.ring);
+    sl::log::recovered rec;
+    std::string why;
+    auto opts = room_options();
+    opts.room_rate_max = 1024;
+    // Past the bound for two seconds first (eight windows of 16 KiB a second); the test's appends then come at time 0,
+    // inside the last window.
+    for (int w = 0; w <= 8; ++w)
+        h.ring->note_append(4096, w * 260);
+    REQUIRE(h.ring->sustained_rate() > 1024);
+    auto l = sl::log::open(*h.ring, d.path + "/p0", opts, rec, why);
+    REQUIRE(l);
+    write_values(h, rooms, *l, 0, 40);
+    CHECK(h.ring->rooms == 0);
+    CHECK(h.ring->rooms_skipped > 0);
+    CHECK(h.ring->write_rate() > 1024);
+    CHECK(l->room_ahead() == 0);
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == 40);
+    for (int i = 0; i < 40; ++i)
+        CHECK(vals[static_cast<size_t>(i)] == value_of(i));
+}
+
 TEST_CASE("a log whose syncs carry large writes makes no room, and has one again once they grow small")
 {
     tmpdir d;
