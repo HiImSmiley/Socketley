@@ -98,12 +98,15 @@ check("a 33rd code is given", bool(code), True)
 
 # Which process holds each of our connections' far ends, by the socket's inode; the runtime's processes are the
 # daemon's children, one per shard, and listen on the port.
+# Read off every process's parent in /proc/<pid>/stat, since task/<tid>/children needs CONFIG_PROC_CHILDREN, which
+# Tegra's kernel lacks: there no process was found, none stopped and no connection's holder known.
 def children():
     out = []
-    for t in os.listdir("/proc/%d/task" % pid):
+    for e in os.listdir("/proc"):
         try:
-            out += [int(x) for x in open("/proc/%d/task/%s/children" % (pid, t)).read().split()]
-        except OSError:
+            if e.isdigit() and int(open("/proc/%s/stat" % e).read().rsplit(")", 1)[1].split()[1]) == pid:
+                out.append(int(e))
+        except (OSError, IndexError, ValueError):
             pass
     return out
 def far_ends(locals_):

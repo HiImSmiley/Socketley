@@ -63,7 +63,8 @@ for _ in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && brea
 
 # The worker's CPU per ping-pong on one connection, and its p50 for the record, while 500 and then 10000 others sit
 # open and silent.
-W=$(cat /proc/"$SOCKETLEY_DPID"/task/*/children 2>/dev/null | tr ' ' '\n' | grep . | head -1 || true)
+# By the parent ps reads in /proc/<pid>/stat: task/<tid>/children needs CONFIG_PROC_CHILDREN, absent on Tegra.
+W=$(ps -o pid= --ppid "$SOCKETLEY_DPID" 2>/dev/null | tr -d ' ' | head -1 || true)
 OUT=$(python3 - "$PORT" "${W:-0}" "$BIN" <<'PY'
 import os, resource, socket, struct, subprocess, sys, time
 port, worker, binary = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
