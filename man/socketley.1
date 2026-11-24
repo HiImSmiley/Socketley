@@ -33463,6 +33463,14 @@ after the first changed range is written into the object's file and before its
 header, so the next start must apply the commit's journal again. Unset by
 default.
 .TP
+.B SOCKETLEY_STORAGE_APPLY_NO_LEASE
+A test hook for a file system that takes no lease, such as a FUSE file system
+like LazyFS, which the crash test of a network drive's commits in place runs
+on. When set to 1, a commit in place writes into the object's file without the
+write lease that otherwise keeps every other open of it waiting; where the
+lease is refused for another reason, the commit is a rename as before. Off by
+default.
+.TP
 .B SOCKETLEY_STORAGE_ORPHAN_SWEEP
 A test hook for the sweep of named streams whose file is gone:
 .IR first : age

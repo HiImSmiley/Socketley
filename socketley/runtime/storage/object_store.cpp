@@ -118,6 +118,7 @@ object_store::object_store(event_loop& loop, file_io& io, store_options opts)
         m_kill_after_rename = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_MID_APPLY"))
         m_kill_mid_apply = e;
+    m_apply_no_lease = settings::flag("SOCKETLEY_STORAGE_APPLY_NO_LEASE", false);
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_AFTER_EVENT"))
         m_kill_after_event = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_IN_MOVE"))
@@ -2105,6 +2106,11 @@ struct apply_work
     int         fd{-1};
     int64_t     result{0};
     bool        kill{false};
+    // Written in and not synced, the journal left as it is: its staging syncs the file in its next round, and a start
+    // applies the journal again till then.
+    bool        relaxed{false};
+    // A test's (SOCKETLEY_STORAGE_APPLY_NO_LEASE): a file system that takes no lease (EINVAL) is written into without.
+    bool        no_lease{false};
 };
 
 std::once_flag sigio_ignored;
@@ -2120,7 +2126,8 @@ int64_t take_for_apply(apply_work& w)
     if (fd < 0)
         return errno == ENOENT ? -EBUSY : -errno;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_ino != w.ino || st.st_dev != w.dev || ::fcntl(fd, F_SETLEASE, F_WRLCK) != 0)
+    if (::fstat(fd, &st) != 0 || st.st_ino != w.ino || st.st_dev != w.dev ||
+        (::fcntl(fd, F_SETLEASE, F_WRLCK) != 0 && !(w.no_lease && errno == EINVAL)))
     {
         ::close(fd);
         return -EBUSY;
@@ -2159,16 +2166,16 @@ int64_t apply_taken(apply_work& w)
     uint64_t data_at = 0;
     if (jfd >= 0 && read_apply_journal(jfd, p, data_at) && p.key == w.key && p.ino == w.ino && p.dev == w.dev &&
         same_version(p.from, w.base))
-        r = apply_journal(jfd, data_at, w.fd, p, w.kill);
+        r = apply_journal(jfd, data_at, w.fd, p, w.kill, !w.relaxed);
     if (jfd >= 0)
         ::close(jfd);
     ::fcntl(w.fd, F_SETLEASE, F_UNLCK);
     ::close(w.fd);
     w.fd = -1;
-    // A journal that was applied is not needed again: emptied, as its staging writes the next commit's into it (its
-    // name kept in tmp/ saves a sync of the directory a commit) and removes it when it ends; an empty one a start finds
-    // is not sound and goes. One that was not applied stays for the next start.
-    if (r == 0)
+    // A journal applied and synced is not needed again: emptied, and its staging removes it when it ends (an empty one
+    // a start finds is not sound and goes). One applied unsynced (relaxed) is what a start applies until its staging
+    // syncs the file; one that was not applied stays for the next start.
+    if (r == 0 && !w.relaxed)
         if (const int t = ::openat(w.tmp_fd, w.journal.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC); t >= 0)
             ::close(t);
     return r;
@@ -2205,6 +2212,8 @@ void object_store::commit_apply(const commit_ptr& c)
     w->dev      = rq.base_dev;
     w->base     = rq.base;
     w->kill     = !m_kill_mid_apply.empty() && rq.key.starts_with(m_kill_mid_apply);
+    w->relaxed  = rq.relaxed;
+    w->no_lease = m_apply_no_lease;
     const uint32_t lane = m_hash->next_lane();
     m_hash->submit(lane, [w]() { w->result = take_for_apply(*w); }, [this, c, w, lane]()
     {

@@ -239,7 +239,7 @@ bool read_apply_journal(int fd, apply_plan& out, uint64_t& data_at)
     return decode_apply_head(head, total, out, data_at);
 }
 
-int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, bool die_after_first)
+int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, bool die_after_first, bool sync)
 {
     uint64_t from = data_at;
     for (size_t i = 0; i < p.ranges.size(); ++i)
@@ -275,12 +275,18 @@ int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, b
         return -errno;
     if (static_cast<uint64_t>(st.st_size) < p.file_len && ::ftruncate(ffd, static_cast<off_t>(p.file_len)) != 0)
         return -errno;
-    return ::fdatasync(ffd) == 0 ? 0 : -errno;
+    // Unsynced where the journal stays until a later sync of the file (a drive's commits in place in turn).
+    return !sync || ::fdatasync(ffd) == 0 ? 0 : -errno;
 }
 
 bool apply_matches(const apply_plan& p, const object_meta& now)
 {
     return same_bytes(now, p.from) || same_bytes(now, p.to);
+}
+
+bool apply_reaches(const apply_plan& p, const object_meta& now)
+{
+    return same_bytes(now, p.to);
 }
 
 }   // namespace socketley::storage

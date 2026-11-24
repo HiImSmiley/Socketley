@@ -208,6 +208,8 @@ inline constexpr setting table[] = {
      "step:prefix, a rename of a key with the prefix kills the worker at that step"},
     {"SOCKETLEY_STORAGE_KILL_MID_APPLY", kind::text, audience::test, 0, 0, "none",
      "a commit in place of a key with this prefix kills the worker after its first range"},
+    {"SOCKETLEY_STORAGE_APPLY_NO_LEASE", kind::flag, audience::test, 0, 0, "off",
+     "a commit in place goes on without a lease where the file system takes none (the crash test on LazyFS)"},
     {"SOCKETLEY_STORAGE_KILL_AFTER_EVENT", kind::text, audience::test, 0, 0, "none",
      "an event of a key with this prefix kills the worker"},
     {"SOCKETLEY_STORAGE_ORPHAN_SWEEP", kind::text, audience::test, 0, 0, "600:86400",

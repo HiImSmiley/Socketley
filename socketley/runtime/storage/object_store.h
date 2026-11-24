@@ -1593,6 +1593,7 @@ private:
     void kill_in_move(std::string_view step, std::string_view from) const;
     // A test's: the worker dies after the first range of a commit in place of a key under this prefix is written.
     std::string m_kill_mid_apply;
+    bool        m_apply_no_lease{false};
     // Test hooks for a change of a key with these prefixes: killed once its events are durable, and never confirmed.
     std::string m_kill_after_event;
     std::string m_hold_confirm;

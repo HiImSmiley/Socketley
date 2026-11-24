@@ -277,8 +277,8 @@ print("at_1s=" + s3(U + "/fotos/quiet.txt").decode())
 time.sleep(3.5)
 print("at_5s=" + s3(U + "/fotos/quiet.txt").decode())
 o.close()
-# Three quiets on one open of a 1 MiB file, each a commit in place: one apply journal kept in tmp/ for all of them
-# (emptied between, its name synced once), none once the file is closed, and the file the writes made.
+# Three quiets on one open of a 1 MiB file, each a commit in place: two apply journals kept in tmp/ and written in
+# turn (each name synced once), none once the file is closed (the object synced first), and the file the writes made.
 TMP = os.path.join(os.environ["SOCKETLEY_TMPD"], "d", "fotos", "tmp")
 journals = lambda: {n for n in os.listdir(TMP) if ".apply-" in n}
 big = bytearray(os.urandom(1 << 20))
@@ -313,7 +313,7 @@ check "and the SMB edit is a conflict copy beside it" "$(v conflict_copies)" 1
 check "holding what SMB wrote" "$(v copy_bytes)" "smb's edital"
 check "commit_after = 3s: S3 has the old bytes a second after the write" "$(v at_1s)" before
 check "and the new ones after the quiet" "$(v at_5s)" after!
-check "three commits in place on one open: one apply journal kept for all of them" "$(v inplace_journals_open)" 1
+check "three commits in place on one open: two apply journals written in turn" "$(v inplace_journals_open)" 2
 check "and the file is what the writes made" "$(v inplace_mid)" True
 check "no journal left once the file is closed" "$(v inplace_journals_closed)" 0
 check "and the file is still what they made" "$(v inplace_end)" True

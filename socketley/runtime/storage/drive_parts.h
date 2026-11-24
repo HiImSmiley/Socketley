@@ -94,10 +94,14 @@ bool decode_apply(std::string_view whole, apply_plan& out, uint64_t& data_at);
 // The same of the journal open on `fd`, read through once.
 bool read_apply_journal(int fd, apply_plan& out, uint64_t& data_at);
 // Writes the plan's ranges, from the journal open on `jfd`, into the file open on `ffd`, grows the file to the plan's
-// length and syncs it: 0, or -errno. `die_after_first` is a test's: the process is killed after the first range.
-int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, bool die_after_first = false);
+// length and syncs it (unless `sync` is false): 0, or -errno. `die_after_first` is a test's: the process is killed
+// after the first range.
+int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, bool die_after_first = false,
+                      bool sync = true);
 // Whether a file whose header says `now` may take the plan: it is the version the plan goes from, or already the one
 // it goes to.
 bool apply_matches(const apply_plan& p, const object_meta& now);
+// Whether the file reads as the version the plan goes to already (its header written, its bytes maybe not all).
+bool apply_reaches(const apply_plan& p, const object_meta& now);
 
 }   // namespace socketley::storage

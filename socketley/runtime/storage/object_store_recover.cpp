@@ -1711,16 +1711,24 @@ uint64_t object_store::replay_apply_journals(bucket& b, const std::string& tmp_p
     for (const auto& e : fs::directory_iterator(tmp_path, ec))
         if (const std::string n = e.path().filename().string(); n.find(apply_infix) != std::string::npos)
             names.push_back(n);
-    uint64_t applied = 0;
+    struct found
+    {
+        std::string name;
+        int jfd{-1};
+        apply_plan p;
+        uint64_t data_at{0};
+        bool done{false}, keep{false};
+    };
+    std::vector<found> js;
     for (const std::string& name : names)
     {
         const int jfd = ::openat(b.tmp_fd, name.c_str(), O_RDONLY | O_CLOEXEC);
         if (jfd < 0)
             continue;
-        apply_plan p;
-        uint64_t data_at = 0;
-        const bool sound = read_apply_journal(jfd, p, data_at);
-        if (!sound)
+        found f;
+        f.name = name;
+        f.jfd = jfd;
+        if (!read_apply_journal(jfd, f.p, f.data_at))
         {
             // Nothing was written from it; the shard its name names removes it, or shard 0 when none of this split is.
             uint32_t who = 0;
@@ -1730,42 +1738,63 @@ uint64_t object_store::replay_apply_journals(bucket& b, const std::string& tmp_p
             ::close(jfd);
             continue;
         }
-        if (owner_of(b.name, p.key) != m_opts.shard)
+        if (owner_of(b.name, f.p.key) != m_opts.shard)
         {
             ::close(jfd);
             continue;
         }
-        bool keep = false;
-        const int fd = ::openat(b.data_fd, object_rel_path(p.key).c_str(), O_RDWR | O_CLOEXEC);
-        if (fd >= 0)
+        js.push_back(std::move(f));
+    }
+    // A journal is applied where the file is the version it goes from or already the one it goes to. A drive's commits
+    // in place leave two of a file in turn (the later one's from is the earlier one's to), and the later one may be
+    // durable while the earlier one's writes into the file are not, its header already there: so a journal the file
+    // reads as having reached is applied again before one that goes on from there, and after each the file is read
+    // again -- the chain in its order, whatever order the directory lists them in.
+    uint64_t applied = 0;
+    for (bool progress = true; progress;)
+    {
+        progress = false;
+        for (int phase = 0; phase < 2 && !progress; ++phase)
+        for (found& f : js)
         {
+            if (f.done || progress)
+                continue;
+            const int fd = ::openat(b.data_fd, object_rel_path(f.p.key).c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0)
+                continue;
             std::string head(64 * 1024, '\0');
             struct stat st{};
             const ssize_t n = ::pread(fd, head.data(), head.size(), 0);
-            if (n > 0 && ::fstat(fd, &st) == 0 && st.st_ino == p.ino && st.st_dev == p.dev)
+            if (n > 0 && ::fstat(fd, &st) == 0 && st.st_ino == f.p.ino && st.st_dev == f.p.dev)
             {
                 head.resize(static_cast<size_t>(n));
                 const decoded_header d = decode_object_header(head);
-                if (d.status == header_status::ok && d.key == p.key && apply_matches(p, d.meta))
+                if (d.status == header_status::ok && d.key == f.p.key &&
+                    (phase == 0 ? apply_reaches(f.p, d.meta) : apply_matches(f.p, d.meta)))
                 {
-                    if (const int64_t r = apply_journal(jfd, data_at, fd, p); r == 0)
+                    f.done = true;
+                    progress = true;
+                    if (const int64_t r = apply_journal(f.jfd, f.data_at, fd, f.p); r == 0)
                     {
                         ++applied;
-                        LOG_INFO(("storage: " + b.name + "/" + p.key + " was being written in place when the worker "
+                        LOG_INFO(("storage: " + b.name + "/" + f.p.key + " was being written in place when the worker "
                                   "stopped; its journal is applied").c_str());
                     }
                     else
                     {
-                        keep = true;
-                        LOG_ERROR(("storage: applying the journal of " + b.name + "/" + p.key + " failed: " +
+                        f.keep = true;
+                        LOG_ERROR(("storage: applying the journal of " + b.name + "/" + f.p.key + " failed: " +
                                    errstr(static_cast<int>(-r)) + "; it is applied again at the next start").c_str());
                     }
                 }
             }
             ::close(fd);
         }
-        if (!keep && ::unlinkat(b.tmp_fd, name.c_str(), 0) != 0) {}
-        ::close(jfd);
+    }
+    for (found& f : js)
+    {
+        if (!f.keep && ::unlinkat(b.tmp_fd, f.name.c_str(), 0) != 0) {}
+        ::close(f.jfd);
     }
     return applied;
 }

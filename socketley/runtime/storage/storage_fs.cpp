@@ -247,8 +247,28 @@ public:
             m_run.m_loop.close_fd(fd);
         if (!m_dropped)
             m_run.m_store.drop_tmp(m_bucket, m_tmp);
-        if (!m_jname.empty())
-            if (const int td = m_run.m_store.tmp_dir_fd(m_bucket); td >= 0 && ::unlinkat(td, m_jname.c_str(), 0) != 0) {}
+        // The journals go once what the last of them wrote into the object is durable; until then they are what a
+        // start applies. A descriptor of the object's own, as this staging's is closed below.
+        if (!m_jnames[0].empty() || !m_jnames[1].empty())
+            if (const int td = m_run.m_store.tmp_dir_fd(m_bucket); td >= 0)
+            {
+                const int obj = m_apply_unsynced && m_under >= 0 ? ::fcntl(m_under, F_DUPFD_CLOEXEC, 0) : -1;
+                const bool owed = m_apply_unsynced;
+                // Where this staging let go of its descriptor of the object, the object's file by its name.
+                const int dir = obj < 0 && owed ? m_run.m_store.bucket_dir_fd(m_bucket) : -1;
+                const std::string rel = "data/" + object_rel_path(m_key);
+                std::string names[2] = {m_jnames[0], m_jnames[1]};
+                m_run.m_hash.submit(m_lane, [td, obj, owed, names, dir, rel]()
+                {
+                    const int fd = obj >= 0 ? obj : dir >= 0 ? ::openat(dir, rel.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+                    const bool synced = !owed || (fd >= 0 && ::fdatasync(fd) == 0);
+                    if (fd >= 0)
+                        ::close(fd);
+                    if (synced)
+                        for (const std::string& n : names)
+                            if (!n.empty() && ::unlinkat(td, n.c_str(), 0) != 0) {}
+                }, []() {});
+            }
         if (const auto it = m_run.m_live_stagings.find(m_bucket + '\0' + m_key);
             it != m_run.m_live_stagings.end() && it->second.expired())
             m_run.m_live_stagings.erase(it);
@@ -2093,9 +2113,10 @@ private:
         m_lent = true;
         drained([this, self, meta, parts, part, cb, header, plan, src]() mutable
         {
-            // The journal of a commit before this one is written again, in place: its name is in tmp/ already.
-            const bool again = !m_jname.empty();
-            auto opened = [this, self, meta, parts, part, cb, header, plan, src, again](
+            // This commit's slot; a journal written there before is written again, in place: its name is in tmp/.
+            const unsigned slot = m_jslot;
+            const bool again = !m_jnames[slot].empty();
+            auto opened = [this, self, meta, parts, part, cb, header, plan, src, again, slot](
                 int jfd, std::string jname) mutable
             {
                 if (!*m_alive)
@@ -2120,42 +2141,63 @@ private:
                 std::string keep = m_run.m_store.tmp_name();
                 keep.insert(keep.find('.') + 1, "keep-");
                 auto ok = std::make_shared<bool>(false);
-                const int tmpfd = m_fd, under = m_under;
-                m_run.m_hash.submit(m_lane, [=]()
+                // The journal written and synced on a hash thread, and beside it the object's file synced through
+                // the ring where the last commit in place wrote into it unsynced: both are this round's, together.
+                struct round
                 {
-                    // A name made now is synced into tmp/ with the journal; one made before was then.
-                    const int fd = again ? ::openat(tmpdir, jname.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC) : jfd;
-                    *ok = fd >= 0 && write_journal(fd, tmpfd, *plan, *src, *header) && ::fdatasync(fd) == 0 &&
-                          (again || ::fsync(tmpdir) == 0);
-                    if (fd >= 0)
-                        ::close(fd);
-                    // The object's file outlives this staging's descriptor of it, which it lets go of next.
-                    const std::string proc = "/proc/self/fd/" + std::to_string(under);
-                    *ok = *ok && ::linkat(AT_FDCWD, proc.c_str(), tmpdir, keep.c_str(), AT_SYMLINK_FOLLOW) == 0;
-                }, [this, self, meta, parts, part, cb, plan, jname, keep, ok, tmpdir, again]() mutable
+                    int left{1};
+                    bool object_ok{true};
+                    std::function<void()> then;
+                };
+                auto rd = std::make_shared<round>();
+                const bool owed = m_apply_unsynced;
+                const int tmpfd = m_fd, under = m_under;
+                // The round's end, once both are in; the callback let go of as it runs, which holds the round.
+                const auto joined = [rd]()
+                {
+                    if (--rd->left != 0 || !rd->then)
+                        return;
+                    auto then = std::move(rd->then);
+                    rd->then = nullptr;
+                    then();
+                };
+                rd->then = [this, self, meta, parts, part, cb, plan, jname, keep, ok, tmpdir, again, slot, rd, owed]() mutable
                 {
                     if (!*m_alive)
                         return;
+                    // What the last commit in place wrote is durable now, its journal (the other slot) no longer
+                    // needed; where that sync failed, the other journal is left to the next start, its name given up.
+                    if (owed && rd->object_ok)
+                        m_apply_unsynced = false;
+                    if (owed && !rd->object_ok)
+                    {
+                        m_jnames[slot ^ 1u].clear();
+                        *ok = false;
+                    }
                     if (!*ok)
                     {
                         if (::unlinkat(tmpdir, keep.c_str(), 0) != 0) {}
                         if (again)
                         {
                             if (::unlinkat(tmpdir, jname.c_str(), 0) != 0) {}
-                            m_jname.clear();
+                            m_jnames[slot].clear();
                         }
                         else
                             m_run.m_store.drop_tmp(m_bucket, jname);
                         release_reads();
+                        if (owed && !rd->object_ok)
+                        {
+                            end_in_place(cb, fs::fs_err::io);
+                            return;
+                        }
                         ++m_run.m_c.drive_rename_journal;
                         rename_commit(std::move(meta), parts, part, std::move(cb));
                         return;
                     }
-                    // The journal's name is the commit's from here, whatever its answer, and this staging's for the
-                    // next.
+                    // The journal's name is the commit's from here, whatever its answer, and this staging's slot.
                     if (!again)
                         m_run.m_store.drop_tmp(m_bucket, {});
-                    m_jname = jname;
+                    m_jnames[slot] = jname;
                     let_go(m_under);
                     m_under = -1;
                     m_run.unpin(m_bucket + '\0' + m_key);
@@ -2169,14 +2211,22 @@ private:
                     req.base     = m_under_meta;
                     req.base_ino = plan->ino;
                     req.base_dev = plan->dev;
-                    m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, cb, keep, tmpdir](
+                    // Written into the object and not synced: the journal holds it until the next round syncs it.
+                    req.relaxed  = true;
+                    m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, cb, keep, tmpdir, slot](
                         put_result pr) mutable
                     {
                         if (!*m_alive)
                             return;
-                        // A journal not applied stays for the next start, and the next commit makes a name of its own.
+                        // A journal not applied stays for the next start, and the next commit writes the other slot
+                        // anew; one applied is the next round's to sync behind.
                         if (pr.status != st::ok)
-                            m_jname.clear();
+                            m_jnames[slot].clear();
+                        else
+                        {
+                            m_apply_unsynced = true;
+                            m_jslot = slot ^ 1u;
+                        }
                         // The file again, through the link, written into or not.
                         m_under = ::openat(tmpdir, keep.c_str(), O_RDONLY | O_CLOEXEC);
                         if (::unlinkat(tmpdir, keep.c_str(), 0) != 0) {}
@@ -2201,10 +2251,35 @@ private:
                         release_reads();
                         end_in_place(cb, err_of(pr.status));
                     });
-                });
+                };
+                if (owed)
+                {
+                    ++rd->left;
+                    if (!m_run.m_io.sync(under, true, [rd, joined](int64_t r)
+                        {
+                            rd->object_ok = r >= 0;
+                            joined();
+                        }))
+                    {
+                        rd->object_ok = false;
+                        --rd->left;
+                    }
+                }
+                m_run.m_hash.submit(m_lane, [=]()
+                {
+                    // A name made now is synced into tmp/ with the journal; one made before was then.
+                    const int fd = again ? ::openat(tmpdir, jname.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC) : jfd;
+                    *ok = fd >= 0 && write_journal(fd, tmpfd, *plan, *src, *header) && ::fdatasync(fd) == 0 &&
+                          (again || ::fsync(tmpdir) == 0);
+                    if (fd >= 0)
+                        ::close(fd);
+                    // The object's file outlives this staging's descriptor of it, which it lets go of next.
+                    const std::string proc = "/proc/self/fd/" + std::to_string(under);
+                    *ok = *ok && ::linkat(AT_FDCWD, proc.c_str(), tmpdir, keep.c_str(), AT_SYMLINK_FOLLOW) == 0;
+                }, [joined]() { joined(); });
             };
             if (again)
-                opened(-1, m_jname);
+                opened(-1, m_jnames[slot]);
             else
                 m_run.m_store.open_apply_journal(m_bucket, m_key, std::move(opened));
         });
@@ -2609,10 +2684,15 @@ private:
     std::string  m_bucket, m_key;
     int          m_fd{-1};
     std::string  m_tmp;
-    // The apply journal this staging's commits in place write, kept from the first (whose name was synced into tmp/)
-    // for the next: each a commit's journal, emptied by its owner once applied (N2: no tmp/ sync and no new name a
-    // commit). Removed with the staging; an empty one a restart finds is not sound and goes.
-    std::string  m_jname;
+    // The two apply journals this staging's commits in place write in turn (N2, option b): commit k writes slot k % 2
+    // and syncs it beside the object's file, which makes commit k - 1's writes into the object durable -- one round of
+    // the log, not a journal's sync and then the object's. The owner writes a journal into the object and syncs nothing;
+    // commit k's bytes are then durable as its journal until commit k + 1 (or this staging's end) syncs the object, and
+    // a start applies the journals it finds in their order. Slot k % 2 is written over only once commit k - 1 synced
+    // what k - 2 wrote. A name is synced into tmp/ when it is made; both go when the staging ends, the object synced.
+    std::string  m_jnames[2];
+    unsigned     m_jslot{0};
+    bool         m_apply_unsynced{false};
     uint64_t     m_size{0};
     // The room before the bytes, and the meta the commit writes into it.
     uint64_t     m_hdr{0};
