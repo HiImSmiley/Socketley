@@ -128,6 +128,12 @@ struct search_error
 // a typo, as Meilisearch counts.  The typo derivations walk it; exposed for its test against a naive distance.
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
                        std::vector<std::pair<const std::string*, uint32_t>>& out);
+// One word's distance to the query's code points `a` as typo_walk_segment() finds it -- the least over its starts
+// where `prefix`, a first code point other than the query's spending a typo -- or max + 1 where it is out of reach.
+// A query one code point longer is never nearer a word than the shorter one (dropping the last query code point
+// from an alignment costs nothing more), so a keystroke's words within `max` are among the last keystroke's, and are
+// found by this over them rather than by a walk of every word.
+uint32_t typo_distance(const std::vector<uint32_t>& a, std::string_view w, uint32_t max, bool prefix);
 
 bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
                 const std::string& index_uid);

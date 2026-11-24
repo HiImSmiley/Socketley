@@ -754,6 +754,69 @@ TEST_CASE("the typo walk finds exactly the words a naive distance finds, as word
     }
 }
 
+TEST_CASE("a keystroke's typo words are the last keystroke's measured again: typo_distance against the walk")
+{
+    std::mt19937 rng(29);
+    const std::string letters = "abcde";
+    for (int dict = 0; dict < 8; ++dict)
+    {
+        std::set<std::string> words;
+        while (words.size() < 300)
+        {
+            std::string w(1 + rng() % 9, 'a');
+            for (char& ch : w)
+                ch = letters[rng() % letters.size()];
+            words.insert(w);
+        }
+        std::string why;
+        auto ix = search_index::create({}, std::string("id"), why);
+        std::vector<write_op> ops;
+        int id = 0;
+        for (const auto& w : words)
+        {
+            write_op op;
+            const std::string doc = "{\"id\":" + std::to_string(id++) + ",\"t\":\"" + w + "\"}";
+            REQUIRE(socketley::json::json_reader(doc, socketley::json::json_policy{8, true, false, false}).document(op.doc));
+            ops.push_back(std::move(op));
+        }
+        staged_batch st = ix->stage(ops, std::nullopt);
+        built_batch b = ix->build(st);
+        ix->publish(st, b);
+        const segment& seg = *ix->current()->segs.at(0);
+        for (int qn = 0; qn < 40; ++qn)
+        {
+            std::string q(2 + rng() % 8, 'a');
+            for (char& ch : q)
+                ch = letters[rng() % letters.size()];
+            const std::vector<uint32_t> a(q.begin(), q.end()), shorter(q.begin(), q.end() - 1);
+            for (const uint32_t max : {1u, 2u})
+                for (const bool prefix : {false, true})
+                {
+                    std::vector<std::pair<const std::string*, uint32_t>> walked;
+                    typo_walk_segment(seg, a, max, prefix, walked);
+                    std::map<std::string, uint32_t> want, each;
+                    for (const auto& [w, d] : walked)
+                        want[*w] = d;
+                    // Every word measured alone gives what the walk gives.
+                    for (const auto& w : seg.words)
+                        if (const uint32_t d = typo_distance(a, w, max, prefix); d <= max)
+                            each[w] = d;
+                    CHECK_MESSAGE(each == want, "query " << q << " max " << max << " prefix " << prefix);
+                    if (!prefix)
+                        continue;
+                    // And the last keystroke's words, measured again, are all of them.
+                    std::vector<std::pair<const std::string*, uint32_t>> before;
+                    typo_walk_segment(seg, shorter, max, true, before);
+                    std::map<std::string, uint32_t> narrowed;
+                    for (const auto& [w, d] : before)
+                        if (const uint32_t nd = typo_distance(a, *w, max, true); nd <= max)
+                            narrowed[*w] = nd;
+                    CHECK_MESSAGE(narrowed == want, "query " << q << " max " << max);
+                }
+        }
+    }
+}
+
 TEST_CASE("a damaged segment file is refused, never read past its end")
 {
     std::vector<staged_doc> docs(1);

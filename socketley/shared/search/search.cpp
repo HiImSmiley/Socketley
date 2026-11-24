@@ -1201,6 +1201,66 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
     }
 }
 
+uint32_t typo_distance(const std::vector<uint32_t>& a, std::string_view w, uint32_t max, bool prefix)
+{
+    const size_t n = a.size(), stride = n + 1;
+    const uint32_t cap = max + 1;
+    // Kept a thread, so measuring a keystroke's thousands of words again allocates nothing.
+    thread_local std::vector<uint32_t> c, rows;
+    c.clear();
+    for (size_t at = 0; at < w.size();)
+    {
+        const auto b0 = static_cast<unsigned char>(w[at]);
+        const size_t len = b0 < 0x80 ? 1 : (b0 >> 5) == 6 ? 2 : (b0 >> 4) == 14 ? 3 : (b0 >> 3) == 30 ? 4 : 1;
+        uint32_t cp = len == 1 ? b0 : len == 2 ? (b0 & 0x1fu) : len == 3 ? (b0 & 0x0fu) : (b0 & 0x07u);
+        for (size_t k = 1; k < len && at + k < w.size(); ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(w[at + k]) & 0x3fu);
+        c.push_back(cp);
+        at += len;
+    }
+    const int64_t limit = !c.empty() && n > 0 && c[0] != a[0] ? int64_t{max} - 1 : int64_t{max};
+    if (limit < 0)
+        return cap;
+    // A whole word farther in length than `max` cannot be within it.
+    if (!prefix && (c.size() > n + max || n > c.size() + max))
+        return cap;
+    rows.resize((c.size() + 1) * stride);
+    for (size_t j = 0; j <= n; ++j)
+        rows[j] = std::min<uint32_t>(static_cast<uint32_t>(j), cap);
+    uint32_t best = rows[n];
+    for (size_t d = 1; d <= c.size(); ++d)
+    {
+        // The band within `max` of the diagonal, as the walk computes it (Ukkonen), a cap either side for the next.
+        uint32_t* row = &rows[d * stride];
+        const uint32_t* up = row - stride;
+        const size_t lo = d > max + 1 ? d - max : 1, hi = std::min(n, d + max);
+        row[lo - 1] = lo == 1 ? std::min<uint32_t>(static_cast<uint32_t>(d), cap) : cap;
+        uint32_t least = row[lo - 1];
+        for (size_t j = lo; j <= hi; ++j)
+        {
+            uint32_t v = std::min({up[j] + 1, row[j - 1] + 1, up[j - 1] + (c[d - 1] == a[j - 1] ? 0u : 1u), cap});
+            if (d >= 2 && j >= 2 && c[d - 1] == a[j - 2] && c[d - 2] == a[j - 1])
+                v = std::min(v, rows[(d - 2) * stride + (j - 2)] + 1);
+            row[j] = v;
+            least = std::min(least, v);
+        }
+        if (hi < n)
+            row[hi + 1] = cap;
+        if (hi + 1 < n)
+            row[hi + 2] = cap;
+        best = std::min(best, hi == n ? row[n] : cap);
+        // As the walk: no longer start comes nearer once every cell of a row is past reach.
+        if (static_cast<int64_t>(least) > limit)
+        {
+            if (!prefix)
+                return cap;
+            break;
+        }
+    }
+    const uint32_t dist = prefix ? best : (c.size() + max >= n ? rows[c.size() * stride + n] : cap);
+    return static_cast<int64_t>(dist) <= limit ? dist : cap;
+}
+
 namespace
 {
 
@@ -1225,11 +1285,47 @@ void typo_walk(word_docs& words, const std::string& q, uint32_t max, bool prefix
     {
         const std::vector<uint32_t> a = cps_of(q);
         auto found = std::make_shared<std::vector<std::pair<const std::string*, uint32_t>>>();
-        for (const auto& seg : v.segs)
-            typo_walk_segment(*seg, a, max, prefix, *found);
-        std::sort(found->begin(), found->end(), [](const auto& x, const auto& y) { return *x.first < *y.first; });
-        found->erase(std::unique(found->begin(), found->end(), [](const auto& x, const auto& y) { return *x.first == *y.first; }),
-                     found->end());
+        // A start typed one code point longer than one already walked at the same reach: its words are among that
+        // one's (typo_distance()), each measured again, so a person typing walks the dictionary once per reach.
+        std::shared_ptr<const std::vector<std::pair<const std::string*, uint32_t>>> shorter;
+        if (prefix && a.size() >= 2)
+        {
+            size_t cut = q.size() - 1;
+            while (cut > 0 && (static_cast<unsigned char>(q[cut]) & 0xC0) == 0x80)
+                --cut;
+            std::string parent = q.substr(0, cut);
+            parent += '\0';
+            parent += static_cast<char>('0' + max);
+            parent += 'p';
+            std::lock_guard lock(v.typos_kept.mu);
+            if (const auto it = v.typos_kept.made.find(parent); it != v.typos_kept.made.end())
+                shorter = it->second;
+        }
+        // Measuring again pays where the last keystroke's words are few against the dictionary; else the walk, whose
+        // shared starts and skipped blocks are cheaper than a word at a time.
+        if (shorter)
+        {
+            size_t words = 0;
+            for (const auto& seg : v.segs)
+                words += seg->words.size();
+            if (shorter->size() * 16 > words)
+                shorter.reset();
+        }
+        if (shorter)
+        {
+            for (const auto& [w, d] : *shorter)
+                if (const uint32_t dist = typo_distance(a, *w, max, true); dist <= max)
+                    found->emplace_back(w, dist);
+        }
+        else
+        {
+            for (const auto& seg : v.segs)
+                typo_walk_segment(*seg, a, max, prefix, *found);
+            std::sort(found->begin(), found->end(), [](const auto& x, const auto& y) { return *x.first < *y.first; });
+            found->erase(std::unique(found->begin(), found->end(),
+                                     [](const auto& x, const auto& y) { return *x.first == *y.first; }),
+                         found->end());
+        }
         kept = found;
         std::lock_guard lock(v.typos_kept.mu);
         if (v.typos_kept.made.size() >= 4096)
