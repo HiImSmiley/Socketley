@@ -19,6 +19,7 @@
 #include "../../shared/util/logging.h"
 #include "search_instance.h"
 #include "search_json.h"
+#include "search_source_reply.h"
 
 namespace socketley::search
 {
@@ -178,87 +179,52 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
         s.live_synced = false;
         return;
     }
-    json::jvalue v;
-    const json::jvalue* body = nullptr;
-    if (!json::json_reader(reply, json::json_policy{64, true, false, false}).document(v) ||
-        !(body = value_at(v, "body")))
+    source_reply page;
+    read_source_reply(reply, page);
+    if (page.k == source_reply::kind::not_json)
     {
         s.state = s.runtime + " is neither a db nor an idp";
         return;
     }
-    if (const json::jvalue* status = value_at(v, "status"); !status || status->s != "200")
+    if (page.k == source_reply::kind::refused)
     {
-        const json::jvalue* msg = value_at(*body, "message");
-        s.state = s.runtime + " refused: " + (msg ? msg->s : std::string("status ") + (status ? status->s : "?"));
+        s.state = s.runtime + " refused: " + (!page.message.empty() ? page.message : "status " + page.status);
         return;
     }
     // A runtime whose shards each keep their own says how many it has; each is then followed on its own.
-    if (s.sharded && s.shard == 0)
-        if (const json::jvalue* n = value_at(*body, "shards"))
-        {
-            uint32_t shards = 0;
-            std::from_chars(n->s.data(), n->s.data() + n->s.size(), shards);
-            if (shards >= 1 && shards <= 256)
-                m_source_shards[s.index_uid] = shards;
-        }
+    if (s.sharded && s.shard == 0 && page.shards)
+        m_source_shards[s.index_uid] = *page.shards;
     std::vector<live_change> live;
-    const json::jvalue* events = value_at(*body, "events");
-    const json::jvalue* next = value_at(*body, "next");
     size_t changes = 0;
-    if (events && events->k == json::jvalue::kind::array)
-        for (const auto& e : events->items)
+    for (const source_event& e : page.events)
+    {
+        // A reset begins a copy of the whole collection.
+        if (e.ev.name == "reset")
         {
-            socketley::http::sse::received ev;
-            if (const json::jvalue* id = value_at(e, "id"))
-                ev.id = id->s;
-            if (const json::jvalue* name = value_at(e, "event"))
-                ev.name = name->s;
-            // A reset begins a copy of the whole collection.
-            if (ev.name == "reset")
-            {
-                s.copying = true;
-                s.seen.clear();
-            }
-            // A live field's value (x-socketley-live) flipped at once, beside the documents' tasks: {"id", "field",
-            // "value"}, a string, a boolean or null.
-            if (ev.name == "live")
-            {
-                const json::jvalue* d = value_at(e, "data");
-                const json::jvalue* id = d ? value_at(*d, "id") : nullptr;
-                const json::jvalue* field = d ? value_at(*d, "field") : nullptr;
-                const json::jvalue* value = d ? value_at(*d, "value") : nullptr;
-                const json::jvalue* all = d ? value_at(*d, "all") : nullptr;
-                const bool every = all && all->k == json::jvalue::kind::boolean && all->b;
-                const json::jvalue* snap = d ? value_at(*d, "snapshot") : nullptr;
-                const bool snapshot = snap && snap->k == json::jvalue::kind::boolean && snap->b;
-                uint64_t at = 0;
-                std::from_chars(ev.id.data(), ev.id.data() + ev.id.size(), at);
-                // A snapshot speaks for every live value as of its number; a change of the history before it is old.
-                if (snapshot && every)
-                    s.live_at = at;
-                if (!snapshot && at <= s.live_at)
-                    continue;
-                if ((every || (id && id->k == json::jvalue::kind::string)) && field && field->k == json::jvalue::kind::string)
-                {
-                    live_change c{every ? std::string() : id->s, field->s, std::nullopt};
-                    if (value && value->k == json::jvalue::kind::string)
-                        c.value = value->s;
-                    else if (value && value->k == json::jvalue::kind::boolean)
-                        c.value = value->b ? "true" : "false";
-                    live.push_back(std::move(c));
-                }
-                continue;
-            }
-            if (const json::jvalue* d = value_at(e, "data"))
-                write_json(ev.data, *d);
-            std::vector<socketley::stream::db_change> got;
-            s.reader->take(ev, got);
-            for (auto& c : got)
-            {
-                changes += c.synced ? 0 : 1;
-                s.pending.push_back(std::move(c));
-            }
+            s.copying = true;
+            s.seen.clear();
         }
+        // A live field's value (x-socketley-live) flipped at once, beside the documents' tasks: {"id", "field",
+        // "value"}, a string, a boolean or null.
+        if (e.live)
+        {
+            // A snapshot speaks for every live value as of its number; a change of the history before it is old.
+            if (e.snapshot && e.every)
+                s.live_at = e.at;
+            if (!e.snapshot && e.at <= s.live_at)
+                continue;
+            if (e.usable)
+                live.push_back(live_change{e.id, e.field, e.value});
+            continue;
+        }
+        std::vector<socketley::stream::db_change> got;
+        s.reader->take(e.ev, got);
+        for (auto& c : got)
+        {
+            changes += c.synced ? 0 : 1;
+            s.pending.push_back(std::move(c));
+        }
+    }
     if (!live.empty())
         live_everywhere(s.index_uid, live);
     // The live values asked for came with this answer: the searches waiting for them go on.
@@ -268,18 +234,9 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
         s.live_synced = true;
         live_came(s.index_uid);
     }
-    s.after.clear();
-    s.at = 0;
-    bool more = false;
-    if (next)
-    {
-        if (const json::jvalue* a = value_at(*next, "after"))
-            s.after = a->s;
-        if (const json::jvalue* at = value_at(*next, "at"))
-            std::from_chars(at->s.data(), at->s.data() + at->s.size(), s.at);
-        if (const json::jvalue* m = value_at(*next, "more"))
-            more = m->k == json::jvalue::kind::boolean && m->b;
-    }
+    s.after = page.after;
+    s.at = page.at;
+    const bool more = page.more;
     s.state = s.reader->in_snapshot() ? "copying " + s.runtime + "/" + s.collection
                                       : "following " + s.runtime + "/" + s.collection;
     s.changes += changes;
