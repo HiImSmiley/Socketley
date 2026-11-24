@@ -38,7 +38,9 @@ public:
     bool openat(int dirfd, std::string path, int flags, mode_t mode, done cb);
     bool mkdirat(int dirfd, std::string path, mode_t mode, done cb);
     bool unlinkat(int dirfd, std::string path, int flags, done cb);
-    bool renameat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb);
+    // `flags` as renameat2(2)'s: RENAME_EXCHANGE swaps the two names (both must exist), RENAME_NOREPLACE refuses one
+    // that exists.
+    bool renameat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb, unsigned flags = 0);
     bool linkat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb);
     bool fsync(int fd, bool datasync, done cb);
     // The same for a sync that only makes an answered write survive a crash of the machine, which a runtime that

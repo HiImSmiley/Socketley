@@ -1889,8 +1889,14 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
             commit_refuse(c, why == st::ok ? st::no_such_bucket : why);
             return;
         }
-        const bool q = m_io->renameat(c->req.pooled ? bq->pool_fd : bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel,
-            [this, c, leaf](int64_t r)
+        // Over an object that is there, a body that is not pooled is swapped in (RENAME_EXCHANGE) and the old file,
+        // in tmp/ now, unlinked after: ext4 writes out a file renamed over another (auto_da_alloc) before the rename
+        // returns, which held a 1 GiB drive commit over the empty object its CREATE made for seconds, the ring's
+        // other file work behind it. A crash between the two leaves the old file in tmp/, which recovery removes. A
+        // swap refused (no object there after all, a file system without it) is the rename as before. Pooled bodies
+        // keep the rename: their names in pool/ are what a restart rolls forward.
+        const bool swap = !c->req.pooled && bq->objects.contains(c->req.key);
+        auto renamed = std::make_shared<std::function<void(int64_t, bool)>>([this, c, leaf](int64_t r, bool swapped)
             {
                 if (!*c->alive)
                     return;
@@ -1906,6 +1912,8 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
                     commit_refuse(c, errno_status(r));
                     return;
                 }
+                if (swapped)
+                    if (!m_io->unlinkat(br->tmp_fd, c->req.tmp_name, 0, [](int64_t) {})) {}
                 if (!m_kill_after_rename.empty() && c->req.key.starts_with(m_kill_after_rename))
                     ::raise(SIGKILL);
                 if (c->req.pooled)
@@ -1954,6 +1962,26 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
                     commit_done(c, st::io_error);
                 }
             });
+        const bool q = swap
+            ? m_io->renameat(bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel, [this, c, leaf, renamed](int64_t r)
+                  {
+                      if (!*c->alive)
+                          return;
+                      bucket* br = find_bucket(c->req.bucket);
+                      if (!br || (r != -ENOENT && r != -EINVAL && r != -EOPNOTSUPP))
+                      {
+                          (*renamed)(r, r == 0);
+                          return;
+                      }
+                      if (!m_io->renameat(br->tmp_fd, c->req.tmp_name, br->data_fd, c->rel,
+                                          [renamed](int64_t r2) { (*renamed)(r2, false); }))
+                      {
+                          m_loop->close_fd(leaf);
+                          commit_refuse(c, st::io_error);
+                      }
+                  }, RENAME_EXCHANGE)
+            : m_io->renameat(c->req.pooled ? bq->pool_fd : bq->tmp_fd, c->req.tmp_name, bq->data_fd, c->rel,
+                             [renamed](int64_t r) { (*renamed)(r, false); });
         if (!q)
         {
             m_loop->close_fd(leaf);

@@ -76,7 +76,7 @@ bool file_io::submit(op* o)
             break;
         case op_rename:
             queued = m_loop->submit_renameat(o->fd, o->path.c_str(), o->fd2, o->path2.c_str(),
-                                             &o->req, false);
+                                             &o->req, false, static_cast<unsigned>(o->flags));
             break;
         case op_link:
             queued = m_loop->submit_linkat(o->fd, o->path.c_str(), o->fd2, o->path2.c_str(), &o->req);
@@ -168,10 +168,11 @@ bool file_io::unlinkat(int dirfd, std::string path, int flags, done cb)
     return true;
 }
 
-bool file_io::renameat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb)
+bool file_io::renameat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb, unsigned flags)
 {
     auto* o = new op;
     o->kind = op_rename;
+    o->flags = static_cast<int>(flags);
     o->fd = olddirfd;
     o->fd2 = newdirfd;
     o->path = std::move(oldpath);

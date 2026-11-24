@@ -2412,12 +2412,12 @@ bool event_loop::submit_fallocate(int fd, int mode, uint64_t offset, uint64_t le
 }
 
 bool event_loop::submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
-                                 io_request* req, bool link)
+                                 io_request* req, bool link, unsigned flags)
 {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return false;
 
-    io_uring_prep_renameat(sqe, olddir, oldpath, newdir, newpath, 0);
+    io_uring_prep_renameat(sqe, olddir, oldpath, newdir, newpath, flags);
     if (link)
         sqe->flags |= IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe, req);

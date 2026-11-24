@@ -355,8 +355,9 @@ public:
     bool submit_fsync(int fd, bool datasync, io_request* req, bool link);
     // fallocate(2) of `len` bytes at `offset` with `mode` (0, FALLOC_FL_KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE).
     bool submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req);
+    // `flags` as renameat2(2)'s (RENAME_EXCHANGE, RENAME_NOREPLACE).
     bool submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
-                         io_request* req, bool link);
+                         io_request* req, bool link, unsigned flags = 0);
     bool submit_unlinkat(int dir, const char* path, io_request* req, int flags = 0);
     bool submit_linkat(int olddir, const char* oldpath, int newdir, const char* newpath, io_request* req);
     // Completes with the new descriptor or a negative errno, and the path must
