@@ -782,7 +782,8 @@ TEST_CASE("leases: opens waiting on one lease are broken for in steps, handles a
     CHECK(br[0].from == R);
     CHECK(br[0].to == 0);
     CHECK_FALSE(br[0].ack);
-    CHECK(br[0].epoch == first + 1);
+    // Asked by an open that waited: still the same break, the same epoch.
+    CHECK(br[0].epoch == first);
 }
 
 TEST_CASE("oplocks: a level II held as RH (granted beside another open) is ended by its own writer's write too")

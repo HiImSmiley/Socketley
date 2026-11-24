@@ -583,10 +583,12 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                 if (!other(l) || stat_for(l) || l.breaking)
                     continue;
                 uint32_t to = need(l);
-                // What an open that came during its last break needs, now that it was acknowledged.
-                const bool next = l.has_required;
-                if (next)
+                // What an open that came during its last break needs, now that it was acknowledged; a break that
+                // goes on from that one, or that an open which waited for it asks, keeps its epoch (smbtorture
+                // smb2.lease.v2_breaking3).
+                if (l.has_required)
                     to = l.level_only ? std::min(to, l.required) : grantable(to & l.required);
+                const bool next = l.has_required || ask.waited;
                 if (to == l.state)
                     continue;
                 const uint32_t from = l.state;

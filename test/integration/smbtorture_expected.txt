@@ -40,7 +40,6 @@ smb2.ioctl.sparse_qar_ob1	open (share-lead, 2026-11-24): ioctl.c:5453: far_rsp[0
 smb2.ioctl.bug14769	open (share-lead, 2026-11-24): ioctl.c:7131: status was NT_STATUS_NOT_SUPPORTED, expected NT_STATUS_OK: smb2_ioctl_recv failed
 smb2.ioctl.bug14788.NETWORK_INTERFACE	open (share-lead, 2026-11-24): ioctl.c:7376: status was NT_STATUS_OK, expected NT_STATUS_INVALID_PARAMETER: FSCTL_QUERY_NETWORK_INTERFACE_INFO
 smb2.lease.request	no lease on a named stream: a stream's opens are not in the handle table, so a lease would be one nothing breaks
-smb2.lease.v2_breaking3	open (share-h2, 2026-11-24): the steps of smb2.lease.breaking3 are as Windows now (RWH -> RH, then RH -> R, then R -> none, the opens waiting together); a break's epoch is still not as the case wants at a later step
 smb2.lease.v2_complex1	which of a client's connections carries a lease break is left to the server (MS-SMB2 3.3.4.7): the drive uses the one of the open holding the lease, the case wants the client's oldest
 smb2.lock.replay_broken_windows	open (share-lead, 2026-11-24): lock.c:3030: status was NT_STATUS_LOCK_NOT_GRANTED, expected NT_STATUS_OK: (lock.c:3030)
 smb2.lock.replay_smb3_specification_durable	open (share-lead, 2026-11-24): lock.c:3235: status was NT_STATUS_INVALID_NETWORK_RESPONSE, expected NT_STATUS_OK: (lock.c:3235)
