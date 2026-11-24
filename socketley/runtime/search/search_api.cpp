@@ -992,6 +992,29 @@ search_run::response search_run::route(request& r)
         return r_rules(r, w);
     if (p[0] == "render-template" && p.size() == 1)
         return r_render(r, w);
+    // Meilisearch's network of remotes is not built: socketley's clusters are --nodes and --shards.  /network answers
+    // as Meilisearch answers with the feature off, and says so with it on.
+    if (p[0] == "network")
+    {
+        response out;
+        if (auto e = authenticate(r, r.method == "GET" ? "network.get" : "network.update", w))
+        {
+            out.status = e->status;
+            out.body = e->json();
+            return out;
+        }
+        const std::string route = p.size() > 1 && p[1] == "control" ? "/network/control" : "/network";
+        const api_error e = api_fail(
+            "feature_not_enabled",
+            "Using the " + route + " route requires enabling the `network` experimental feature. See "
+            "https://github.com/orgs/meilisearch/discussions/805" +
+                (m_features["network"] ? std::string(". socketley builds no network of remotes: its clusters are "
+                                                     "--nodes and --shards, socketley(1) under CLUSTERS.")
+                                       : std::string()));
+        out.status = e.status;
+        out.body = e.json();
+        return out;
+    }
     if (p[0] == "webhooks")
     {
         if (auto e = auth(m == "GET" ? "webhooks.get" : m == "POST" ? "webhooks.create" : m == "PATCH" ? "webhooks.update" : "webhooks.delete"))

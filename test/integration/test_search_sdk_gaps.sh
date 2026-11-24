@@ -4,7 +4,8 @@
 # suite asks it -- an NDJSON body of objects not apart by lines (meilisearch-rust), a synonym's words in the order
 # given (-ruby), an empty attributesToSearchOn (-ruby), queryVector (-ruby, -rust), a federated hit's _vectors only
 # where asked (-rust), a webhook's headers cleared by null (-rust), /similar's performanceDetails (-js, -python), a
-# locale Meilisearch does not know (-go), a multi-search's results with their metadata (-go).
+# locale Meilisearch does not know (-go), /network and a huggingFace embedder answered as not built (-js, -go,
+# -python, -php), a multi-search's results with their metadata (-go).
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -16,6 +17,8 @@
 #   * `headers: null` leaving a webhook's headers
 #   * /similar without its performanceDetails
 #   * `locales: ["foo"]` taken
+#   * /network answered otherwise than as Meilisearch with the feature off, or handed to the Elasticsearch API
+#   * a huggingFace embedder taken, or refused without the hint
 #   * a multi-search result without its metadata where Meili-Include-Metadata asks for it
 #   * a federated search's performanceDetails empty (-java)
 set -uo pipefail
@@ -68,10 +71,16 @@ same "a webhook's headers are cleared by null" \
 same "a locale Meilisearch does not know is refused, one it knows taken" \
     "$(api "$P" PUT /indexes/m/settings/localized-attributes --data '[{"locales":["foo"],"attributePatterns":["*_ja"]}]' | code) $(wait_task "$P" "$(api "$P" PUT /indexes/m/settings/localized-attributes --data '[{"locales":["jpn","eng"],"attributePatterns":["*_ja"]}]' | task_of)")" \
     "invalid_settings_localized_attributes succeeded"
+same "/network is not built, and answers as Meilisearch with the feature off" \
+    "$(api "$P" GET /network | code) $(api "$P" PATCH /network --data '{"self":"a"}' -w ' %{http_code}' | sed 's/.*}//')" \
+    "feature_not_enabled  400"
+same "a huggingFace embedder is refused with a hint" \
+    "$(api "$P" PATCH /indexes/m/settings --data '{"embedders":{"h":{"source":"huggingFace","model":"x"}}}' | jq_py 'print(d["code"], "Text Embeddings Inference" in d["message"])')" \
+    "invalid_settings_embedders True"
 same "each result of a multi-search has its metadata where asked" \
     "$(api "$P" POST /multi-search -H 'Meili-Include-Metadata: true' --data '{"queries":[{"indexUid":"m","q":"x"}]}' | jq_py 'print(d["results"][0]["metadata"]["indexUid"])')" "m"
 same "a federated search's performanceDetails say what it took" \
     "$(api "$P" POST /multi-search --data '{"federation":{"limit":2,"showPerformanceDetails":true},"queries":[{"indexUid":"m","q":"x"}]}' | jq_py 'print(len(d["performanceDetails"]) > 0)')" "True"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 13 ] || exit 1

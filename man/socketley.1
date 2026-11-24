@@ -23167,7 +23167,14 @@ on,
 renders a template \(em one given inline, an embedder's
 .B documentTemplate
 or fragment, an index's chat template \(em on a document given inline or read
-from an index by its id.
+from an index by its id. Meilisearch's
+.B /network
+of remotes is not built and answers
+.B feature_not_enabled
+as Meilisearch does with its feature off: socketley's clusters are
+.B \-\-nodes
+and
+.BR \-\-shards .
 .PP
 .B TYPESENSE.
 With
@@ -23529,7 +23536,8 @@ Text Embeddings Inference is
 .B \(dqresponse\(dq: [\(dq{{embedding}}\(dq, \(dq{{..}}\(dq]}.
 Source
 .B huggingFace
-is refused with a hint to serve the model with TEI or Ollama. With
+is refused with a 400 and a hint to serve the model with TEI or Ollama, on
+purpose: socketley runs no model in its own process. With
 .B compositeEmbedders
 on, source
 .B composite

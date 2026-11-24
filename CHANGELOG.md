@@ -235,7 +235,8 @@ file holding one keeps the lines read before it, as any refused file does.
   the documents with one embedder and the queries with another; a `rest` embedder takes `indexingFragments` and
   `searchFragments` (experimental `multimodal`), JSON templates sent where its request says `"{{fragment}}"`.
 - The experimental features a search runtime turns on are kept over a restart. `Meili-Include-Metadata` gives each
-  result of a multi-search its metadata.
+  result of a multi-search its metadata. `/network` answers `feature_not_enabled`, as Meilisearch with the feature
+  off: Meilisearch's network of remotes is not built, socketley's clusters are `--nodes` and `--shards`.
 - **A search runtime follows an idp's accounts** (`source=idp://<idp>/users` in its `--schema`, `--search <search>`
   on the idp): each account a document of its id, username, name, picture and its hidden and disabled flags, kept
   in step as accounts are made, changed, hidden and removed. The provider's rights come along: a hidden or disabled
