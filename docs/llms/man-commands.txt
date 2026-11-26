@@ -98,6 +98,8 @@ The pid of the process behind this runtime. The daemon records it so that **sock
 
 The pid must belong to the user who issues the command. The daemon signals the process on the caller's behalf, and it will not do that for a process the caller could not signal themselves. On the packaged daemon, whose socket is shared with the **socketley** group, doing so would lend out the daemon user's privileges. A daemon running as root has no such restriction, since root can signal any process anyway.
 
+The daemon holds the process and not its number. Once the process has ended the runtime is shown stopped and nothing is signalled. After the daemon restarts, the runtime keeps its process only while that same process still runs: a later process that was given the number is never signalled, and the runtime comes back stopped.
+
 ### `add path [--name name] [-s]`
 
 Register an external binary (built with the C++ SDK) and manage it. The daemon will fork+exec the binary and manage its full lifecycle: it restarts the binary after a crash, launches it again when the daemon boots, and handles the normal start/stop/remove commands.
