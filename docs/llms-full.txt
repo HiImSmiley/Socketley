@@ -2,7 +2,7 @@
 
 > One Linux daemon and CLI that runs your servers, proxies, caches, storage, databases, DNS, sign-in, MQTT, mail, metrics, tunnels and MCP: each a runtime made with one command.
 
-socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 15 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
+socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 16 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
 
 Every page below is plain Markdown. llms-full.txt is all of them in one file (large).
 
@@ -39,6 +39,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [metrics](rt-metrics.txt): Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs (compared with Prometheus, VictoriaMetrics)
 - [mqtt](rt-mqtt.txt): MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rules (compared with Mosquitto)
 - [proxy](rt-proxy.txt): HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI (compared with HAProxy, nginx)
+- [search](rt-search.txt): Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs (compared with Meilisearch, Elasticsearch, Typesense)
 - [server](rt-server.txt): TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path (compared with Node.js (ws, uWebSockets.js), Go, nginx)
 - [storage](rt-storage.txt): S3 object storage over a directory, with versioning, replication, a web drive and git (compared with MinIO)
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)
@@ -851,7 +852,7 @@ Called when the member count of a group changes (cluster only).
 
 - More in the manual: **Runtime Methods (in Lua)** (man-lua-configuration.txt): -- Every type self.name -- Runtime name (read-only) self.port -- Port number (read-only) self.state -- Current state (read-only) self.type -- Runtime type (read-only) self.connections() -- Current con
 
-- More in the manual: **Global Functions** (man-lua-configuration.txt): socketley.log(msg) # Writes one line to the daemon's log at INFO level, prefixed with the name of the runtime that wrote it: [12:04:31] [INFO] [lua my-server] ...
+- More in the manual: **Global Functions** (man-lua-configuration.txt): socketley.idp.find_users( idp , text [, {limit = n }] [, callback ]) # Finds accounts of the idp runtime named idp as its people search does ( GET /users ), seen as an admin sees them: a list of table
 
 - More in the manual: **Runtime Management API** (man-lua-configuration.txt): Create, start, stop, and remove runtimes from Lua scripts: socketley.create(type, name, config) -- Create runtime socketley.start(name) -- Start runtime socketley.stop(name) -- Stop runtime socketley.
 
@@ -1786,6 +1787,10 @@ Deletes an index and its documents, and waits until it is gone (**search-drop**)
 
 Rewrites an index's segment files into one, and waits until it is done (**search-repair**).
 
+#### `search repartition index partitions`
+
+Makes an index again in another number of partitions, 1 to 64, from its documents, beside the one searches still read, then puts it in its place and has every shard open it; waits until it is done (**search-repartition**).
+
 #### `search search index [query]`
 
 The same as *search* **search** *index*, the search runtime named after the command.
@@ -1797,6 +1802,18 @@ The same as *search* **drop** *index*.
 #### `search-repair search index`
 
 The same as *search* **repair** *index*.
+
+#### `search-repartition search index partitions`
+
+The same as *search* **repartition** *index partitions*.
+
+#### `mail reindex [user]` / `storage reindex`
+
+Makes a mail runtime's search index of every user (or of one), or a storage runtime's name index of every library, again from what it holds, each shard its share, and says how many it took. Each index is taken away and filled anew in the background; until a user's or a library's is full again, its searches are answered as without **--search-builtin**.
+
+#### `search-reindex runtime [user]`
+
+The same as *runtime* **reindex**.
 
 #### `metrics query promql [--at time] | query_range promql [--start] [--end] [--step] | series selector | targets | rules | alerts [--recent] | logs [logql] [--since] [--limit] | stats [--json]`
 
@@ -2156,6 +2173,12 @@ Inherited by worker processes, which have no command line of their own.
 #### `SOCKETLEY_STORAGE_PART_LIST_MAX`
 
 A test hook that limits how many bytes a multipart object's part lists may take in its header. The limit applies separately to the part sizes, to the part numbers of an encrypted object, and to the parts' checksums. A list that would take more is stored after the object's body instead. Default: **4096**, which takes some five hundred parts of unequal sizes to exceed. A small value lets a test reach a list stored after the body with only a few parts.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_STORAGE_SEARCH_INDEX`
+
+A test aid: 0 keeps a storage runtime from making and reading its name indexes, so the web interface's search lists every library whole, as it did before them. Default: 1, the indexes on.
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -2696,6 +2719,22 @@ So the variable is for measuring, not for speed. A TLS listener or TLS backend n
 #### `SOCKETLEY_FAST_LO`
 
 Set by a daemon started with **--fast-lo** once the shortcut is attached; it is not a setting. The value is **own**, **all** or **trust**. It tells the daemon's workers to keep a proxied pair with a 127.0.0.1 leg off splice. The daemon clears any inherited value at startup.
+
+#### `SOCKETLEY_SEARCH_DOC_CACHE`
+
+Mebibytes of search documents a process keeps opened in memory, 64 by default. A search index on disk keeps its documents in a file beside each segment, in compressed blocks, and reads a block when a search or a hit needs it; the blocks read most recently are kept, every index of the process sharing this bound.
+
+#### `SOCKETLEY_SEARCH_THREADS`
+
+Threads each shard of a search runtime runs a search on when its index has a segment on disk or holds 100,000 documents or more, as many as the CPUs the shard may run on by default (at most 64); the loop meanwhile goes on with other requests, and the answer is made on the loop again. 0 runs every search on the loop.
+
+#### `SOCKETLEY_SEARCH_QUERY_CACHE`
+
+MiB one search may add to that cache, 64 by default: what it reads past that is used and not kept, so a search over much of an index leaves the pages other searches read where they are. A merge keeps none of what it reads.
+
+#### `SOCKETLEY_SEARCH_RAFT_COMPACT`
+
+Entries a search cluster's Raft log (**--nodes**) holds before a node compacts it to a snapshot, 10000 by default. A node behind a snapshot copies every index from its leader.
 
 #### `SOCKETLEY_NAPI_BUSY_POLL_US`
 
@@ -3498,6 +3537,13 @@ Every flag a idp runtime takes, by group.
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. |
 
+**Mail**
+
+| flag | value | what it does |
+|---|---|---|
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
+
 ## Benchmarks
 
 A ratio (×) is how many times better socketley did: more per second, or less time, memory or CPU; above 1× socketley is ahead. The range in brackets is the lowest and highest ratio across the passes.
@@ -3602,6 +3648,8 @@ Every flag a mail runtime takes, by group.
 | `--mail-domain` | list | Mail domains: The domains whose mail it takes; the zones of --dns where none is given. |
 | `--dns` | text | DNS runtime: The dns runtime whose zones are its domains, given their MX, SPF, DKIM and DMARC records. |
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. |
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. |
@@ -4235,6 +4283,143 @@ Every flag in full, and Sharding, Health Check Flags, Circuit Breaker Flags, Ret
 
 ---
 
+# search runtime
+
+Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
+
+A **search** runtime answers full-text, faceted, geo and vector searches over JSON documents. It speaks the Meilisearch API, the Elasticsearch API and the Typesense API on one port, so their clients, SDKs and InstantSearch widgets talk to it unchanged.
+
+```
+socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
+curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
+curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+```
+
+## What it does
+
+- **Finds as you type**: Prefixes from the first letter, typos by Meilisearch's rules, stemming, compound words, CJK dictionaries; ranking rules, synonyms and stop words.
+- **Facets and filters**: Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's `_acl` shows it only to who may see it.
+- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.
+- **Stays on disk**: Segments read in pages through a bounded cache, a journal that loses no acknowledged write, `--keep` for day indexes and `--archive` to S3.
+- **Feeds itself**: `source=db://`, `stream://`, `idp://`, `storage://` and `mail://` keep an index in step with a runtime, each source's rights carried along; `--notify-targets` takes a runtime's events.
+- **Live fields**: `live=online` keeps a value its source changes often (an idp's sessions) as a bitmap a change flips, with no task and no text indexed again.
+- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a Raft cluster of full copies.
+
+## Built into other runtimes
+
+The same library indexes a [mail](rt-mail.txt) runtime's messages for IMAP `SEARCH`, `SORT` and JMAP, a [storage](rt-storage.txt)'s file names for its web search, a [metrics](rt-metrics.txt) runtime's logs for LogQL line filters, an [idp](rt-idp.txt)'s accounts for its people search, and a [cache](rt-cache.txt)'s hashes for `FT.SEARCH`. Each answers only what its asker may read; each keeps it only with `--search-builtin`, or gives its changes to a search runtime with `--search <runtime>`.
+
+## Moving from Meilisearch
+
+Point the SDK or InstantSearch at the runtime's port with a key from `--keys`; tenant tokens are signed with a key as Meilisearch signs them. Copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `POST /indexes/<uid>/documents/fetch` and `POST /indexes/<uid>/documents`; a Meilisearch dump is not read. The runtime's own settings and search parameters start with `x-socketley-`: stemming, compound words and CJK dictionaries per index, disjunctive and hierarchical facets per search.
+
+Request bodies may come compressed (`Content-Encoding` gzip, deflate or br) or chunked, as the SDKs send them; one that opens past `--max-packet` is refused. Of the experimental features, `editDocumentsByFunction` runs the part of Rhai the SDKs use (assignments, templates, `if`/`else`, `doc = ()`, the string, map and array methods), and `chatCompletions` keeps each workspace's settings and an index's `chat` setting, but no model is called: a chat completion answers with an error event. Chat workspaces and webhooks are held in memory and are gone after a restart.
+
+## Works with
+
+A [db](rt-db.txt) or a stream as a source, the [idp](rt-idp.txt) for tenant tokens and its people search, [mail](rt-mail.txt) for its message index, [metrics](rt-metrics.txt) for its log index, and a [storage](rt-storage.txt) for its archive. Coming from Elasticsearch: [Moving from Elasticsearch](elasticsearch.txt).
+
+## Flags
+
+Every flag a search runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keys` | path | Keys: The keys that may call it, one per line: name and secret, plus admin for Meilisearch's master key. |
+| `--anonymous` |  | Anonymous: Anyone may call it without a key, as Meilisearch without a master key; only for a port no other machine reaches. |
+| `--origins` | list | Origins: The web origins a browser may call it from; * (any) unless given. |
+| `--dir` | path | Directory: Where the indexes, tasks and keys are kept; <state>/search/<name> unless given. |
+| `--max-packet` | size | Max request: The largest request body a client may send; 100M unless given. |
+| `--query-timeout` | duration | Query timeout: The longest one search may take; 5s unless given. |
+| `--apis` | list | APIs: The search APIs the port answers in, each request told apart by its path: meilisearch, elasticsearch, typesense; meilisearch and elasticsearch unless given. |
+
+**Replication**
+
+| flag | value | what it does |
+|---|---|---|
+| `--replicate` | text | Copy of: The http or https address of the search runtime this one follows; a copy answers searches and refuses writes. |
+| `--replicate-key` | path | Its key: A file holding an admin key of that search runtime. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each index's files are copied to; with --keep an old day index is kept there and read back when asked for. |
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: Make it a node of a search cluster whose writes go through one Raft log. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--scrub` | duration | Scrub every: Read every segment file back once in this long and check it; never unless given. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keep` | duration | Keep day indexes: How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given. |
+| `--cache` | size | Cache: Memory for the documents opened from disk most recently; 256M unless given. |
+| `--max-bytes` | size | Quota: The most bytes every index takes on the disk together; a write past it fails. |
+| `--notify-targets` | path | Event targets: Who is told of each task that ends and of the quota reached, one `name url` a line. |
+| `--schema` | path | Schema: Indexes declared a line each: name, access, then pk=, search=, filter=, sort=, facets= and the like; read again when it changes. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens act as tenant tokens. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes as tenant tokens. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: When a write is on the disk before its task succeeds: always, every second, or never. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-search-flags.txt
+
+
+---
+
 # server runtime
 
 TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path
@@ -4554,6 +4739,13 @@ Every flag a storage runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--idp` | text | Identity provider: The idp runtime the web interface signs in with; its users are the users of the same name here. |
+
+**Mail**
+
+| flag | value | what it does |
+|---|---|---|
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
 
 ## Benchmarks
 
@@ -4901,8 +5093,8 @@ Every flag of every runtime type, with the types that take it.
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns. |
-| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search. |
+| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search. |
 
 **Network**
 
@@ -5224,6 +5416,45 @@ Every flag of every runtime type, with the types that take it.
 | `--dir` | path | Directory: Where the indexes, tasks and keys are kept; <state>/search/<name> unless given. Types: search. |
 | `--max-packet` | size | Max request: The largest request body a client may send; 100M unless given. Types: search. |
 | `--query-timeout` | duration | Query timeout: The longest one search may take; 5s unless given. Types: search. |
+| `--apis` | list | APIs: The search APIs the port answers in, each request told apart by its path: meilisearch, elasticsearch, typesense; meilisearch and elasticsearch unless given. Types: search. |
+
+**Replication**
+
+| flag | value | what it does |
+|---|---|---|
+| `--replicate` | text | Copy of: The http or https address of the search runtime this one follows; a copy answers searches and refuses writes. Types: search. |
+| `--replicate-key` | path | Its key: A file holding an admin key of that search runtime. Types: search. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each index's files are copied to; with --keep an old day index is kept there and read back when asked for. Types: search. |
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: search. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: Make it a node of a search cluster whose writes go through one Raft log. Types: search. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--scrub` | duration | Scrub every: Read every segment file back once in this long and check it; never unless given. Types: search. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keep` | duration | Keep day indexes: How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given. Types: search. |
+| `--cache` | size | Cache: Memory for the documents opened from disk most recently; 256M unless given. Types: search. |
+| `--max-bytes` | size | Quota: The most bytes every index takes on the disk together; a write past it fails. Types: search. |
+| `--notify-targets` | path | Event targets: Who is told of each task that ends and of the quota reached, one `name url` a line. Types: search. |
+| `--schema` | path | Schema: Indexes declared a line each: name, access, then pk=, search=, filter=, sort=, facets= and the like; read again when it changes. Types: search. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens act as tenant tokens. Types: search. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes as tenant tokens. Types: search. |
 
 **Durability**
 
@@ -5370,6 +5601,8 @@ Every flag of every runtime type, with the types that take it.
 | `--mail-domain` | list | Mail domains: The domains whose mail it takes; the zones of --dns where none is given. Types: mail. |
 | `--dns` | text | DNS runtime: The dns runtime whose zones are its domains, given their MX, SPF, DKIM and DMARC records. Types: mail. |
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. Types: mail. |
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. Types: mail, storage, idp. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. Types: mail, storage, idp. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. Types: mail. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. Types: mail. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. Types: mail. |
@@ -6005,6 +6238,14 @@ Every script and program in the repository's examples/, sdk/examples/, sdk/rust/
 - `examples/proxy/tcp-proxy.sh`: Raw TCP Proxy -- Creates a TCP proxy that forwards raw bytes without HTTP parsing. Useful for non-HTTP protocols or when you need transparent forwarding.
 - `examples/proxy/tls-proxy.sh`: A proxy that terminates TLS, and one that dials it
 - `examples/proxy/unix-socket-sidecar.sh`: Proxy to a backend over AF_UNIX, not loopback TCP -- A sidecar proxy and the process it fronts run on the same host, and loopback TCP charges that pair for a whole stack - handshake, sequence numbers, checksums, windows - on a connection that never sees a wire.
+- `examples/search/archive-logs.sh`: Daily log indexes (Fluent Bit, Vector) kept two weeks on this disk and for good in a bucket: a search naming an -- older day reads it back. The bucket here is a storage runtime of the same daemon.
+- `examples/search/cjk-dictionaries.sh`: Chinese, Japanese and Thai cut by dictionaries rather than in pairs of characters.  socketley ships none: take -- jieba's dict.txt (MIT), MeCab's IPADIC CSVs (a BSD-style licence) and a Thai word list, and put them in the runtime's dictionaries directory.
+- `examples/search/cluster.sh`: Three search nodes as one cluster: every write goes through one Raft log, so a task that succeeded survives the -- loss of any one node. Run on each machine with its own name: bash cluster.sh a|b|c
+- `examples/search/declared.sh`: Indexes declared in a file rather than made through the API, a script that shapes documents and searches, an idp's -- accounts searching their own documents, and four shards answering searches side by side.
+- `examples/search/hybrid-ollama.sh`: Hybrid search with Ollama as the embedder: the documents are found by their words at once and get their vectors -- from the model beside them; a search mixes the two by semanticRatio.
+- `examples/search/notes.lua`: The search runtime's callbacks (declared.sh): a document shaped before it is indexed, a search held to a rule, -- and each task's end written to the log.
+- `examples/search/people-and-tags.lua`: "@" finds people, "#" finds posts by tag: a server runtime's script that answers a client's typing. -- socketley create idp auth -p 9000 --clients /etc/socketley/clients -s socketley create search find --keys /etc/socketley/search.keys -s socketley create server app -p 8000 --lua people-and-tags.lua -s
+- `examples/search/replica.sh`: A copy of a search runtime on a second machine: it answers searches near its readers and takes over if the -- source is lost. Run the first half on the source, the second on the copy.
 - `examples/search/shop.sh`: A shop's product search over the Meilisearch API: typos forgiven, facets for brand and colour, sorting by price, -- a search-only key for the browser.
 - `examples/server/auth-ip-allowlist.lua`: IP allowlist using on_auth + self.peer_ip -- Rejects any client whose IP does not start with the allowed prefix. Rejected clients are disconnected before on_connect fires.
 - `examples/server/auth-token.lua`: First-message token authentication using self.disconnect -- Clients must send the secret token as their first message. Authenticated clients get broadcast access; others are dropped.
@@ -6075,27 +6316,27 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Name](man-name.txt)
 - [Synopsis](man-synopsis.txt)
 - [Description](man-description.txt)
-- [Commands](man-commands.txt) (77 entries)
+- [Commands](man-commands.txt) (81 entries)
 - [Daemon flags](man-daemon-flags.txt) (2 entries)
 - [Common flags](man-common-flags.txt) (26 entries)
 - [Server flags](man-server-flags.txt) (18 entries)
 - [Client flags](man-client-flags.txt) (5 entries)
 - [Proxy flags](man-proxy-flags.txt) (11 entries)
 - [Cache flags](man-cache-flags.txt) (13 entries)
-- [Storage flags](man-storage-flags.txt) (24 entries)
+- [Storage flags](man-storage-flags.txt) (26 entries)
 - [DNS flags](man-dns-flags.txt) (28 entries)
 - [Sync flags](man-sync-flags.txt) (11 entries)
-- [IDP flags](man-idp-flags.txt) (6 entries)
+- [IDP flags](man-idp-flags.txt) (8 entries)
 - [DB flags](man-db-flags.txt) (13 entries)
 - [MQTT flags](man-mqtt-flags.txt) (16 entries)
-- [Mail flags](man-mail-flags.txt) (43 entries)
+- [Mail flags](man-mail-flags.txt) (45 entries)
 - [Tunnel flags](man-tunnel-flags.txt) (9 entries)
 - [Metrics flags](man-metrics-flags.txt) (19 entries)
 - [MCP flags](man-mcp-flags.txt) (7 entries)
 - [Web flags](man-web-flags.txt) (6 entries)
 - [Stream flags](man-stream-flags.txt) (32 entries)
-- [Search flags](man-search-flags.txt) (7 entries)
-- [Mesh flags](man-mesh-flags.txt) (22 entries)
+- [Search flags](man-search-flags.txt) (20 entries)
+- [Mesh flags](man-mesh-flags.txt) (23 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -6105,7 +6346,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (119 entries)
+- [Environment](man-environment.txt) (124 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -6632,6 +6873,10 @@ Deletes an index and its documents, and waits until it is gone (**search-drop**)
 
 Rewrites an index's segment files into one, and waits until it is done (**search-repair**).
 
+### `search repartition index partitions`
+
+Makes an index again in another number of partitions, 1 to 64, from its documents, beside the one searches still read, then puts it in its place and has every shard open it; waits until it is done (**search-repartition**).
+
 ### `search search index [query]`
 
 The same as *search* **search** *index*, the search runtime named after the command.
@@ -6643,6 +6888,18 @@ The same as *search* **drop** *index*.
 ### `search-repair search index`
 
 The same as *search* **repair** *index*.
+
+### `search-repartition search index partitions`
+
+The same as *search* **repartition** *index partitions*.
+
+### `mail reindex [user]` / `storage reindex`
+
+Makes a mail runtime's search index of every user (or of one), or a storage runtime's name index of every library, again from what it holds, each shard its share, and says how many it took. Each index is taken away and filled anew in the background; until a user's or a library's is full again, its searches are answered as without **--search-builtin**.
+
+### `search-reindex runtime [user]`
+
+The same as *runtime* **reindex**.
 
 ### `metrics query promql [--at time] | query_range promql [--start] [--end] [--step] | series selector | targets | rules | alerts [--recent] | logs [logql] [--since] [--limit] | stats [--json]`
 
@@ -9193,6 +9450,10 @@ MULTI, EXEC, DISCARD, WATCH, UNWATCH
 
 EVAL, EVALSHA, SCRIPT LOAD, SCRIPT EXISTS, SCRIPT FLUSH
 
+**Search over hashes (the Redis Query Engine)**
+
+FT.CREATE (ON HASH, PREFIX, SCHEMA of TEXT [WEIGHT] [SORTABLE], NUMERIC, TAG [SEPARATOR] [CASESENSITIVE] and VECTOR FLAT|HNSW of FLOAT32 with DIM and DISTANCE_METRIC), FT.SEARCH (words, prefix*, %fuzzy%, "phrase", @field:, @num:[lo hi], @tag:{a|b}, -not, ~optional, |, and =>[KNN k @v $p AS name]; NOCONTENT, WITHSCORES, FILTER, RETURN, SORTBY, LIMIT, PARAMS), FT.AGGREGATE (GROUPBY with REDUCE COUNT, SUM, AVG, MIN, MAX; SORTBY; LIMIT), FT.INFO, FT._LIST, FT.DROPINDEX [DD], FT.ALTER SCHEMA ADD, FT.SYNUPDATE, FT.SYNDUMP, FT.DICTADD, FT.DICTDEL, FT.DICTDUMP, FT.EXPLAIN. Each index is the search runtime's engine in memory, scored by BM25, taken up with each write of its hashes before it answers; its definition is kept beside the dump and the index made again from the hashes after a start. A SCHEMA field named **$.***f***.***a***.***b* (best with AS) reads the JSON document the hash field *f* holds at indexing and indexes what the path reaches, as a hash field is indexed; an array it ends at gives each item (each a tag, for TAG). A value that is no JSON document gives the field nothing. A cache of several shards refuses FT.* for now.
+
 **Connection and server**
 
 PING, ECHO, AUTH, HELLO, SELECT, QUIT, RESET, CLIENT (GETNAME, SETNAME, ID, INFO, LIST, TRACKING, CACHING, TRACKINGINFO, GETREDIR, REPLY, SETINFO), CONFIG GET/SET, COMMAND, INFO, CLUSTER
@@ -9326,6 +9587,14 @@ Like every other runtime, it runs in a worker process of its own. It speaks HTTP
 
 Sets the directory that holds the buckets. It is required, is created if it does not exist, and is made absolute against the caller's directory. Under the systemd unit, which lets the daemon write only under **/var/lib/socketley** and **/run/socketley**, a directory elsewhere needs **ReadWritePaths=** in a drop-in. A runtime is one process on one directory or, with **--shards**, several processes that share it. Two runtimes on one path would append to each other's journals. What the runtime keeps there is readable by its own account alone: a directory it creates is mode 0700, every bucket's folder is 0700 (a bucket made by an older version is narrowed when the runtime starts), and its files — objects, indexes naming every key with its metadata and tags, policies and other bucket configuration — are 0600. A directory that already existed keeps its own mode.
 
+### `--search-builtin`
+
+Keeps a search index of each bucket's objects in the runtime itself (names, metadata and the text of documents), which the UI's search reads. Off unless given.
+
+### `--search search`
+
+Gives the buckets' changes to the search runtime named *search* instead, whose **--schema** line (**source=storage://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names.
+
 ### `--access-key key` / `--secret-key secret`
 
 Sets the one pair of credentials that requests are signed with (AWS Signature Version 4). The two flags go together: one without the other is refused. The pair is kept in the state file and printed by **show**; prefer **--credentials** where that matters.
@@ -9403,6 +9672,7 @@ A url may also name another runtime of the daemon:
 - **mqtt://***runtime***/***topic* publishes each event on that broker's topic at QoS 1. The delivery counts as answered once the broker holds the event.
 - **stream://***runtime***/***topic* appends each event to that stream's topic as a record whose value is the event's JSON and whose key is what it is about (the object, the mailbox, the alert), so a compacted topic keeps the latest of each. The delivery counts as answered once the record is durable. A topic named **socketley.*** is made on first use.
 - **mail://***runtime***/***address*[,*address*...] mails each event to those addresses through that mail runtime, with a subject that says what the event is. The delivery counts as answered once the message is in the spool.
+- **search://***runtime***/***index* adds each event to that index of a search runtime as a document keyed by **id** (the event's number where it carries none), so the events can be searched, filtered and counted. The delivery counts as answered once the document's task is enqueued.
 
    Such a line takes no **ca=**. An event that a cache refuses, or one for a runtime that is not running, is retried like a webhook that does not answer. A configuration names a target as **arn:socketley:webhook:::***name*.
 
@@ -11095,7 +11365,7 @@ An admin can also invite people. An invitation is a link, **/~ui/#invite=***toke
 
 **GET /~ui/progress** lists the films the signed-in user has partly watched, most recent first, with the position, the length, the size and the type. It lists only films the user may still read, in the version watched. A film replaced or removed since, or one whose access was taken away, is left out. **POST /~ui/progress** with **{"bucket", key , t , d }** stores where the user left a film; a t below 0 forgets the position. Each user's positions are a file of their own in *dir*/.ui/progress/. The file is changed entry by entry under a lock, so two devices watching different films both keep their positions. The latest 200 are kept. Nodes of a cluster keep their own positions.
 
-**GET /~ui/search?q=***text*[**&bucket=***name*] lists the files and folders whose own name contains the text, matching ASCII letters in any case. It searches every library the user lists, or only the one named. It returns folders first, at most 200 results, with **more** set to true when there were more or a library was too large to list whole. A file is listed only where the user may read it. Each library is listed whole for the search.
+**GET /~ui/search?q=***text*[**&bucket=***name*] lists the files and folders whose own name contains the text, matching ASCII letters in any case. It searches every library the user lists, or only the one named. It returns folders first, at most 200 results, with **more** set to true when there were more or a library was too large to list whole. A file is listed only where the user may read it. Each result carries **match**, the byte ranges of its key where the text stands in its name, which the page marks. With **&versions** every version is searched instead, the older ones and delete markers too, each with its **version**, **latest** and **deleted**; without it only the current files are. Each library's names are kept in a search index per shard, in *dir*/.search/*bucket*/*shard*/, written only by the shard that owns the keys: each key put, replaced, renamed or removed, a delete marker among them, is gathered for up to a second into one batch, staged and written on a thread of the shard's own, without a sync, since every start brings the index up to the keys again. A stop begins no more of it and waits only for the batch under way, which it does not sync. A start brings every library's index up to the keys the shard holds, a page of keys at a time, which fills in a store made before the indexes. A search asks every shard at once; each answers the folder and file names of its own keys that hold the text, found by the text's trigrams in the keys, a text of two bytes by a look at every name, and the answers are merged in key order. A library whose index a shard has not brought up to its keys yet is listed whole for the search instead, as before the indexes; the answer is the same either way. The indexes are kept only with **--search-builtin**; without it every search lists the libraries, as before them. **--search** *search* gives the changes to that search runtime instead, whose **--schema** line (**source=storage://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names, so a search runtime cannot be called on or off: a setup written for the old switch would otherwise come up without an index and say nothing. Before 2026-11-24 the indexes were on unless **--search off** was given: a setup that relied on that needs **--search-builtin** now.
 
 **GET /~ui/taken?bucket=***name***&prefix=***folder/* says when and where the photos directly in a folder were taken, from their EXIF data. It covers each JPEG, TIFF or HEIF (HEIC) the user may read. For each it gives the key, the **taken** time as the camera's clock wrote it ("2021-07-14T18:03:22", with "+02:00" where the camera wrote its offset), and the **lat** and **lon**. The runtime reads the first 64 KiB of each file, and a HEIF's Exif item where it lies further in. What was read is kept in the shard's memory, keyed by the object's ETag. An object stored encrypted, compressed or in a tier is left out. So is everything past the folder's first thousand keys (**more**). The page groups a folder's pictures by the month they were taken, and shows the time in the viewer. It links to the place on openstreetmap.org, which the page never loads itself. It shows a HEIF as its thumbnail, which ffmpeg makes from version 7.1 on.
 
@@ -11293,15 +11563,15 @@ TLS, credentials, the credentials file, scripts and the metrics are each shard's
 - a script's **socketley.storage** call is answered by whichever shard the daemon relays it to, and reaches the other shards as any request does;
 - the **socketley_storage_** series add the shards together (a bucket that every shard holds is counted once).
 
-**stats** reports these fields. For contents and traffic: **buckets**, **objects**, **bytes**, **requests**, **gets**, **heads**, **puts**, **deletes**, **copies**, **lists**, **client_errors** and **server_errors**. For reads and the journal: **zero_copy_gets**, **copied_gets**, **hot_gets** (the copied GETs answered from the hot copy), **hot_bytes** (what the hot copies hold), **zero_copy_bytes**, **journal_records** and **journal_compactions**. For syncs and starts: **fsyncs** (of files and directories alike, that ran), **fsyncs_skipped** (those **--fsync interval** or **never** skipped), **syncfs_rounds** and **syncfs_failed** (the filesystem syncs of **--fsync interval**), **start_files_read** (object and version files whose headers the last start read: 0 when every journal was trusted), **pool_ready** (empty files the buckets' pools hold durable for small puts, 0 after a start until the first put). For uploads, lifecycle and connections: **multipart_uploads**, **multipart_parts**, **multipart_bytes**, **multipart_created**, **multipart_completed**, **multipart_aborted**, **lifecycle_expired**, **lifecycle_aborted**, **timeouts**, **tls** (1 when the listener is TLS), **tls_handshakes**, **tls_failures**, **body_recvs** (receives that brought bytes of an upload's body) and **hash_handoffs** (pieces of digest work handed to the hashing threads). For encryption and media: **sse** (1 when the runtime has a master key), **sse_puts** and **sse_gets** (bodies written encrypted, and GETs answered by opening an object's chunks), **media_made**, **media_failed** and **media_served** (thumbnails and streams ffmpeg made and failed to make, and the answers served from them), **media_direct** (ffmpeg jobs that read the object's file rather than through the listener), **media_hw** (rendition jobs encoded on the GPU). There is also one line **error_***Code* for every S3 error code the runtime has answered, such as **error_NoSuchKey**. Bytes in and out and **total_messages** (requests) are the common fields. The runtime closes a connection whose request head is unfinished after ten seconds, or whose body has not moved for a minute, and removes its temporary file.
+**stats** reports these fields. For contents and traffic: **buckets**, **objects**, **bytes**, **requests**, **gets**, **heads**, **puts**, **deletes**, **copies**, **lists**, **client_errors** and **server_errors**. For reads and the journal: **zero_copy_gets**, **copied_gets**, **hot_gets** (the copied GETs answered from the hot copy), **hot_bytes** (what the hot copies hold), **zero_copy_bytes**, **journal_records** and **journal_compactions**. For syncs and starts: **fsyncs** (of files and directories alike, that ran), **fsyncs_skipped** (those **--fsync interval** or **never** skipped), **syncfs_rounds** and **syncfs_failed** (the filesystem syncs of **--fsync interval**), **start_files_read** (object and version files whose headers the last start read: 0 when every journal was trusted), **pool_ready** (empty files the buckets' pools hold durable for small puts, 0 after a start until the first put). For uploads, lifecycle and connections: **multipart_uploads**, **multipart_parts**, **multipart_bytes**, **multipart_created**, **multipart_completed**, **multipart_aborted**, **lifecycle_expired**, **lifecycle_aborted**, **timeouts**, **tls** (1 when the listener is TLS), **tls_handshakes**, **tls_failures**, **body_recvs** (receives that brought bytes of an upload's body) and **hash_handoffs** (pieces of digest work handed to the hashing threads). For encryption and media: **sse** (1 when the runtime has a master key), **sse_puts** and **sse_gets** (bodies written encrypted, and GETs answered by opening an object's chunks), **media_made**, **media_failed** and **media_served** (thumbnails and streams ffmpeg made and failed to make, and the answers served from them), **media_direct** (ffmpeg jobs that read the object's file rather than through the listener), **media_hw** (rendition jobs encoded on the GPU). For the name indexes: **search_indexed** (names the shard's indexes hold), **search_unready** (libraries whose index on the shard does not answer yet), **search_answered** (libraries a search the shard took was answered for from the indexes) and **search_batches** (batches written to them). There is also one line **error_***Code* for every S3 error code the runtime has answered, such as **error_NoSuchKey**. Bytes in and out and **total_messages** (requests) are the common fields. The runtime closes a connection whose request head is unfinished after ten seconds, or whose body has not moved for a minute, and removes its temporary file.
 
 ## Metrics
 
 With the metrics endpoint on, each running storage runtime adds these series, all labelled **name**: **socketley_storage_buckets**, **socketley_storage_objects**, **socketley_storage_bytes_stored**, **socketley_storage_bytes_received_total**, **socketley_storage_bytes_sent_total**, **socketley_storage_zero_copy_bytes_total**, **socketley_storage_tls_handshakes_total** and **socketley_storage_tls_failures_total**. It also adds **socketley_storage_requests_total** (label **op** = get, head, put, delete, list, copy) and **socketley_storage_errors_total** (label **code** = the S3 error code).
 
-The subsystems have families of their own when a runtime runs them: event notifications (**socketley_storage_notify_***), replication (**socketley_storage_replication_***), a cluster (**socketley_storage_cluster_***), the scrub (**socketley_storage_scrub_***), compression (**socketley_storage_compressed_***), tiers (**socketley_storage_tier_***), and lifecycle, multipart, media and fsyncs. Every other **stats** figure is exported as **socketley_storage_stat** with its name as the label **stat**, so nothing a runtime counts is missing from a scrape.
+The subsystems have families of their own when a runtime runs them: event notifications (**socketley_storage_notify_***), replication (**socketley_storage_replication_***), a cluster (**socketley_storage_cluster_***), the scrub (**socketley_storage_scrub_***), compression (**socketley_storage_compressed_***), tiers (**socketley_storage_tier_***), lifecycle, multipart, media and fsyncs, and the name index (**socketley_storage_search_***). Every other **stats** figure is exported as **socketley_storage_stat** with its name as the label **stat**, so nothing a runtime counts is missing from a scrape.
 
-A mail runtime's figures are **socketley_mail_received_total**, **_delivered_total**, **_deferred_total**, **_bounced_total**, **_stored_total**, **_quarantined_total**, **_auth_failed_total** and the gauges **socketley_mail_queued** and **_queued_bytes**. Its other figures are **socketley_mail_stat** by name. A tunnel's gauges are **socketley_tunnel_links**, **_agents**, **_shares** and **_flows** (UDP visitors). Its counters are **socketley_tunnel_streams_total**, **_refused_total**, **_visitors_refused_total** (requests a protected service's auth refused), **_bytes_in_total**, **_bytes_out_total**, **_datagrams_total** and **_datagrams_dropped_total**.
+A mail runtime's figures are **socketley_mail_received_total**, **_delivered_total**, **_deferred_total**, **_bounced_total**, **_stored_total**, **_quarantined_total**, **_auth_failed_total**, the search index's **socketley_mail_search_documents_indexed_total** and **_judged_total** and the gauges **socketley_mail_queued** and **_queued_bytes**. Its other figures are **socketley_mail_stat** by name. A tunnel's gauges are **socketley_tunnel_links**, **_agents**, **_shares** and **_flows** (UDP visitors). Its counters are **socketley_tunnel_streams_total**, **_refused_total**, **_visitors_refused_total** (requests a protected service's auth refused), **_bytes_in_total**, **_bytes_out_total**, **_datagrams_total** and **_datagrams_dropped_total**.
 
 ## Lua
 
@@ -11827,7 +12097,9 @@ Tokens are signed ES256 with a P-256 key. The key is made at the first start and
 
 A mail runtime checks passwords for some clients that it does not guard itself: a client on its own machine, or one behind a forwarder there. These checks are counted at the account apart from its sign-ins. Ten failures hold up the next check in the same way. At most 64 password checks wait at a shard. A sign-in past them is told to try again in a moment (503).
 
-**On several cores.** With **--shards** *N* the provider is served by *N* worker processes on its one port (**SO_REUSEPORT**). Each shard signs in, gives tokens and answers **/userinfo** with the same key. Shard 0 writes the accounts, as a provider with one shard does. Every other shard reads shard 0's journal from the same files before it answers. So a change made with **idp-user** or on the account page holds at every shard once it is answered. A change made at another shard is sent to shard 0. A code is redeemed at the shard that gave it, which the code names, wherever the exchange arrives. It is good once there, and a second exchange at any shard revokes what the first one gave. A sign-in is counted at every shard while it is being checked. A failed sign-in is answered only once every shard counts it against its address and its account. So guesses sent at once over the shards share one budget. The number of shards may change across a restart.
+**On several cores.** With **--shards** *N* the provider is served by *N* worker processes on its one port (**SO_REUSEPORT**). Each shard signs in, gives tokens and answers **/userinfo** with the same key. Shard 0 writes the accounts, as a provider with one shard does.
+
+**People search.** Kept with **--search-builtin** (without it the answer is 404); **--search** *search* gives the accounts' changes to that search runtime instead (**source=idp://**), resting while **--search-builtin** is given. **GET /users?q=***text***&limit=***n* (up to 50, 10 unless given) with an access token of the provider finds accounts as a person types their name: from the first character, with typos forgiven, an exact username first, then the usernames it begins, then typos, then display names. An account sees each found account's **sub**, **username**, **name** and **picture**, searched by username and name, and only accounts that show themselves; an admin (group **admins**) also their **email**, **hidden** and **disabled**, and every account. The account page's **Show me in people search** hides an account from everyone but admins. An account searches at most 60 times a minute (429 past it); without a token the answer is 401. The accounts are kept in an index of the search library in memory, made at the first search and brought up to each change of an account before the next. **GET /groups?q=***text***&limit=***n* finds the groups the accounts are in (each account's **groups** field) the same way, with the same token, limit and budget; an account finds only a group an account it could find is in, an admin every group and its **members** count. Every other shard reads shard 0's journal from the same files before it answers. So a change made with **idp-user** or on the account page holds at every shard once it is answered. A change made at another shard is sent to shard 0. A code is redeemed at the shard that gave it, which the code names, wherever the exchange arrives. It is good once there, and a second exchange at any shard revokes what the first one gave. A sign-in is counted at every shard while it is being checked. A failed sign-in is answered only once every shard counts it against its address and its account. So guesses sent at once over the shards share one budget. The number of shards may change across a restart.
 
 A sign-in is a cookie of the provider's. Three kinds of runtime verify it themselves: a proxy with **--auth idp:**, a storage with **--idp**, and the dashboard with **daemon.dashboard_idp**. They verify it against the key the provider publishes beside its state, once for each session until it expires. They also check each account's standing, which the provider publishes there too. So a session ended at the provider ends there at once, and at those runtimes within a second. A session ends when the user signs out at **/logout**, signs out everywhere, or when the account is disabled.
 
@@ -11838,6 +12110,14 @@ A sign-in is a cookie of the provider's. Three kinds of runtime verify it themse
 The applications that sign in through the provider, one per line. Each line is *id secret redirect* [*redirect*...]. A secret of **-** marks a public client, which must then send a PKCE challenge. A redirect is an https address, compared whole, or an http address on this machine (localhost, 127.0.0.1). An http address on this machine is taken at any port, since an application on the machine picks its port as it runs.
 
 In place of a redirect, **device** lets the client sign a person in by the device grant, as **socketley login** does. One address, or one IPv6 /48, may hold at most twenty grants waiting at a shard. **ssh** lets the client's access tokens ask for SSH certificates. **service** lets a confidential client have tokens of its own by the client credentials grant, as a service signing in as itself; a public client is refused it. The file is read again when it changes. If it breaks while the runtime runs, the clients read before stay in use.
+
+### `--search-builtin`
+
+Keeps the people search in the runtime itself: **GET /users?q=** and **GET /groups?q=** find accounts and their groups as a name is typed (see above). Off unless given.
+
+### `--search search`
+
+Gives the accounts' changes to the search runtime named *search* instead, whose **--schema** line (**source=idp://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names.
 
 ### `--ssh-ca hours`
 
@@ -12370,7 +12650,7 @@ FUZZY before a text key (RFC 6203) looks for its words rather than its string, c
 
 Searches use a filter of each message's trigrams. The filter is made when a delivery or an APPEND stores the message. For a delivered message over one mebibyte, it is made the first time a search reads the message instead. The filter is as large as the number of different trigrams the message holds. It is kept in *state***/mail/***name***.imap/***user***.fts** for every shard. The filter rules out the messages that cannot hold the string asked for, so a search reads only the messages that may.
 
-Each user's messages are also kept in a search index of their own, in *state***/mail/***name***.imap/***user***.search/***.* It holds what a search reads of each message: the header, the values of Subject, From, To, Cc and Bcc, the text parts as written and decoded, their words, every trigram of them and every stretch of letters and digits. One shard writes a user's index, the one the user's name hashes to. It adds the messages the user's folders gained and drops those they lost, a delivery, an APPEND, a COPY or an expunge alike, within a second while the user is in use there. Mailboxes made before the index are filled in after a start, one user at a time. The other shards read the index as that shard writes it. SEARCH and JMAP's Email/query judge a message the index holds by what it kept, without reading the message from the storage, and give the same answers. A string of letters and digits is answered by the stretches of them the index holds for each field, the named headers among them, without reading anything it kept; any other string is looked up by its trigrams and checked on what was kept. FUZZY BODY is answered by the words of the text parts and their typos, its RELEVANCY score among them. A message the index does not hold yet, or one over 64 MiB, is searched as before.
+Each user's messages are also kept in a search index of their own, in *state***/mail/***name***.imap/***user***.search2/***.* It holds what a search reads of each message: the header, the values of Subject, From, To, Cc and Bcc, the text parts as written and decoded, their words and every stretch of letters and digits; the text itself stays on disk, read in compressed blocks when a search checks it (**SOCKETLEY_SEARCH_DOC_CACHE** bounds the blocks kept in memory). One shard writes a user's index, the one the user's name hashes to. It adds the messages the user's folders gained and drops those they lost, a delivery, an APPEND, a COPY or an expunge alike, within a second while the user is in use there. Mailboxes made before the index are filled in after a start, one user at a time. The other shards read the index as that shard writes it. SEARCH and JMAP's Email/query judge a message the index holds by what it kept, without reading the message from the storage, and give the same answers. A string of letters and digits is answered by the stretches of them the index holds for each field, the named headers among them, without reading anything it kept; any other string is looked up by the stretches between its separators and checked on what was kept. FUZZY BODY is answered by the words of the text parts and their typos, its RELEVANCY score among them. A message the index does not hold yet, or one over 64 MiB, is searched as before. The indexes are kept only with **--search-builtin**; without it every search reads the messages it judges, as before them. **--search** *search* gives the changes to that search runtime instead, whose **--schema** line (**source=mail://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names, so a search runtime cannot be called on or off: a setup written for the old switch would otherwise come up without an index and say nothing. Before 2026-11-24 the indexes were on unless **--search off** was given: a setup that relied on that needs **--search-builtin** now.
 
 A user's **mail_quota** field in the idp runtime (**socketley idp-user** ... **--set mail_quota=500M**) limits what their mailboxes hold. IMAP reports it as one quota root over every folder. An APPEND or a COPY past the quota is refused with OVERQUOTA. A delivery past it is refused with 552 5.2.2, as Dovecot refuses one. A user with no **mail_quota** gets **--default-quota**.
 
@@ -12384,7 +12664,7 @@ IMAP also offers:
 - UTF8=ACCEPT, under which folder names travel as UTF-8 and a message may be a literal8;
 - CREATE-SPECIAL-USE, which accepts a special use only for the folder whose name has it;
 - BINARY, which returns a part with its transfer encoding undone;
-- OBJECTID, whose MAILBOXID a RENAME keeps;
+- OBJECTID, whose MAILBOXID a RENAME keeps and whose THREADID is the message's conversation, the same as JMAP's threadId, for FETCH and SEARCH;
 - METADATA (RFC 5464): entries of the server and of each folder, kept in the index, at most 1000 per user of 64 KiB each, and at most 256 named in one GETMETADATA;
 - NOTIFY (RFC 5465), which tells a session within a second of changes. It reports new mail, expunges and flags in the folders it watches as STATUS, folders made and removed as LIST, and the selected folder between commands;
 - ACL (RFC 4314), by which a user gives others rights on a folder. The others see the folder under **Other Users/***owner***/** with what those rights allow (l r s w i k x t e a);
@@ -12403,7 +12683,7 @@ RENAME takes the folders under a name along with it. RENAME INBOX moves its mess
 - Identity/get and set;
 - EmailSubmission/set, with its onSuccessUpdateEmail and onSuccessDestroyEmail.
 
-Email/get and Email/parse take at most 256 properties, each once, and an Email/query filter at most 256 conditions; an IMAP FETCH names at most 256 items. A /get takes at most 1000 ids and answers each once, however often it is given. What the back-references of one request copy is at most its maxSizeRequest, 10 MiB; a call past that is answered requestTooLarge.
+Email/get and Email/parse take at most 256 properties, each once, and an Email/query filter at most 256 conditions; an IMAP FETCH names at most 256 items. Email/queryChanges answers what moved since a queryState of the user's last 16 queries (removed and added, as RFC 8620 5.6 has them); an older state is cannotCalculateChanges, which a client answers by querying again. A /get takes at most 1000 ids and answers each once, however often it is given. What the back-references of one request copy is at most its maxSizeRequest, 10 MiB; a call past that is answered requestTooLarge.
 
 **/jmap/upload** and **/jmap/download** move blobs, and **/jmap/eventsource** reports state changes. An upload is kept for a day; what a user keeps counts with their mail against their quota, and at most 1000 are kept at once, so one past either is answered 413. A user signs in with HTTP Basic and their idp password, over TLS or from 127.0.0.1, or with a bearer token the idp gave a client that **--idp-audience** names.
 
@@ -12430,6 +12710,7 @@ The entries are objects in the **--storage** bucket under *.dav/***user***/*, ap
 - moving, archiving, flags and deletion, and selecting or emptying a whole folder;
 - a message's headers, and a print view;
 - sending that can be undone within seconds or put off until a set time, as plain text or formatted;
+- recipients offered as they are typed: the addresses written to before, and the idp's people (its people search, without hidden or disabled accounts), each at its user name under the first domain;
 - a sender chosen from the user's addresses, with the address a message was sent to used for its reply;
 - a name, a signature, and an out-of-office answer between two dates;
 - filters for arriving mail, kept as a Sieve script;
@@ -12495,6 +12776,14 @@ A recipient that **on_rcpt** accepts, and that no mailbox or alias has, belongs 
 ### `--mail-domain domain[,domain...]`
 
 The domains the runtime accepts mail for.
+
+### `--search-builtin`
+
+Keeps a search index of each user's messages in the runtime itself, which IMAP SEARCH (SUBJECT, FROM, BODY, TEXT, FUZZY BODY and the rest) and JMAP Email/query answer from without reading the messages they judge. Off unless given.
+
+### `--search search`
+
+Gives the mailboxes' changes to the search runtime named *search* instead, whose **--schema** line (**source=mail://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names.
 
 ### `--dns runtime`
 
@@ -12908,7 +13197,7 @@ A file with the bucket's **access_key** and **secret_key**, and also **region** 
 
 - **/api/v1/query**, **query_range**, **series**, **labels**, **label/***name***/values**, **metadata**, **targets**, **rules**, **alerts**, **status/buildinfo**, **status/runtimeinfo** and **query_exemplars**, by GET or a POSTed form, answered in Prometheus's envelope;
 - **/-/healthy** and **/-/ready**;
-- with **--logs**, **/loki/api/v1/query_range**, **query**, **labels** and **label/***name***/values**;
+- with **--logs**, **/loki/api/v1/query_range**, **query**, **labels** and **label/***name***/values**; a line filter **|=** or **|~** reads only the lines whose trigrams hold its text's (or the regex's required ones), kept per day file as it is first read and beside a day that is over (*day*.log.grams); **!=** and **!~** read every line; **| json** and **| logfmt** make a line's fields its labels (nested JSON joined by **_**, a name a stream already has given **_extracted**, a line that is no JSON marked **__error__=JSONParserErr**), for label filters after them (**| status >= 500**, **| path =~ "/api.*"**) and for the groupings of metric queries;
 - **/metrics**, with the runtime's own figures.
 
 A Grafana data source of type Prometheus is pointed at **https://***domain* or **http://127.0.0.1:***port*, with the key as Basic auth or a Bearer header. The PromQL is Prometheus's:
@@ -13142,10 +13431,11 @@ orders     db://shop/orders/%k
 sensors.*  cache://live/stream/%t              from=earliest
 alerts     mqtt://broker/alerts/%k
 audit      stream://archive/audit
+orders     search://find/orders                from=earliest
 chat       server://chat                       attempts=3
 ```
 
-A topic is a name, a prefix ending in *, or * for every topic but the broker's own; **%k**, **%t** and **%p** are the record's key, topic and partition. A webhook is sent a record a POST as JSON (its value and key as JSON, text or base64, its headers), signed as Standard Webhooks with **secret=**; a db rule writes the value when it is a JSON object, else the record; a stream rule carries the key and headers. Each rule reads each partition the shard leads one record at a time, from its end, or its start with **from=earliest**, so a partition's order holds, and where it stands is kept in **<state>/stream/<name>/meta/routes-<shard>** over a restart: a record may come twice after a crash, never not at all. A record not taken is tried again after 0.25 s doubling to 8 s; after **attempts=** tries (10), or at once when the target refuses it for good, it goes to *topic***.dlq** (made on first use) with the headers **socketley-dlq-reason**, **socketley-origin**, **socketley-attempts** and **socketley-route**, and the rule goes on. A record that has passed eight stream or mqtt rules is a loop and goes to the dead letters too. A file that does not read stops the start; one changed while the runtime runs is read again within a second. **stats** counts **route_delivered**, **route_retried** and **route_dead_letters**.
+A topic is a name, a prefix ending in *, or * for every topic but the broker's own; **%k**, **%t** and **%p** are the record's key, topic and partition. A webhook is sent a record a POST as JSON (its value and key as JSON, text or base64, its headers), signed as Standard Webhooks with **secret=**; a db rule writes the value when it is a JSON object, else the record; a search rule indexes it as one document, its key the id where the value has none, and counts it delivered only once the index holds it, a failed task sending it to the dead letters; a stream rule carries the key and headers. Each rule reads each partition the shard leads one record at a time, from its end, or its start with **from=earliest**, so a partition's order holds, and where it stands is kept in **<state>/stream/<name>/meta/routes-<shard>** over a restart: a record may come twice after a crash, never not at all. A record not taken is tried again after 0.25 s doubling to 8 s; after **attempts=** tries (10), or at once when the target refuses it for good, it goes to *topic***.dlq** (made on first use) with the headers **socketley-dlq-reason**, **socketley-origin**, **socketley-attempts** and **socketley-route**, and the rule goes on. A record that has passed eight stream or mqtt rules is a loop and goes to the dead letters too. A file that does not read stops the start; one changed while the runtime runs is read again within a second. **stats** counts **route_delivered**, **route_retried** and **route_dead_letters**.
 
 ### `--origins list`
 
@@ -13315,11 +13605,45 @@ curl -H 'Authorization: Bearer 0123456789abcdef0123' -H 'Content-Type: applicati
 curl -H 'Authorization: Bearer 0123456789abcdef0123' 'localhost:7700/indexes/movies/search?q=wonder'
 ```
 
-Documents are split into words as Meilisearch splits them: at its separators, a hard one (a full stop, a semicolon, a question mark) putting the next word eight positions on; each word is folded to lower case and loses its accents by the rules of its script. A run of Han or kana is taken in overlapping pairs of characters rather than by a dictionary, so Chinese and Japanese text is found by any two characters it holds. Results are ranked by Meilisearch's rules — the words matched, typos, how near the words stand, the attribute and position they stand in, sort, exactness — with its scores and score details, and ties fall in the order the documents were added.
+Documents are split into words as Meilisearch splits them: at its separators, a hard one (a full stop, a semicolon, a question mark) putting the next word eight positions on; each word is folded to lower case and loses its accents by the rules of its script. A run of Han or kana is taken in overlapping pairs of characters unless the index names a dictionary (below), so Chinese and Japanese text is found by any two characters it holds. Results are ranked by Meilisearch's rules — the words matched, typos, how near the words stand, the attribute and position they stand in, sort, exactness — with its scores and score details, and ties fall in the order the documents were added.
 
 Each index is a directory of segment files under **--dir**: each batch of writes is a new segment, written and synced on a thread of its own before its task succeeds, and the smallest neighbours are merged once an index has more than ten. Writes are tasks as in Meilisearch, kept in a log that a restart finishes from; the next document writes to the same index are applied with the first in one segment. Dumps are written as the directory layout of a version 6 dump under **<dir>/dumps**.
 
-The keys of **--keys** are the master key: an admin key may do everything, **/keys** included, and the keys made there are derived from the first admin key as Meilisearch derives them from its master key, so the SDKs' default search and admin keys and their tenant tokens work. A key of the file that is not admin searches and reads every index. Semantic and hybrid search, embedders and the Elasticsearch API come later; an embedder is refused with a message.
+A segment on disk keeps little in memory: its words, its keys and the place of each of its parts. The postings, their positions and each document's field lengths are read in pages of 4096 values, each with its CRC32C, and a facet field, the geo points, the trigram and the run postings each as a part read whole when a search first needs it; the documents in 16 KiB blocks. All of them go through one cache whose bound is **--cache**, the coldest let go first. A search of an index with segments on disk runs on one of the search threads (**SOCKETLEY_SEARCH_THREADS**, as many as the CPUs the shard may run on unless set), so a cold read never holds up the other clients. Segments written by an older version are read whole and rewritten by the next merge.
+
+The keys of **--keys** are the master key: an admin key may do everything, **/keys** included, and the keys made there are derived from the first admin key as Meilisearch derives them from its master key, so the SDKs' default search and admin keys and their tenant tokens work. A key of the file that is not admin searches and reads every index.
+
+**EXPERIMENTAL FEATURES.** **PATCH /experimental-features** turns Meilisearch's experimental features on and off, kept in **<dir>/features.json** over a restart. With **dynamicSearchRules** on, **/dynamic-search-rules** keeps rules in **<dir>/rules.json**: **PATCH /dynamic-search-rules/<uid>** sets a rule's **description**, **precedence**, **active**, **conditions** and **actions** (each given field replaced, null taking it back) as a **dsrUpdate** task of no index, **DELETE** takes one or all away (all is a **dsrClear** task), **GET** reads one, and **POST /dynamic-search-rules** lists them, the latest changed first, paged by **offset** and **limit** and filtered by **active** and by the words of their uid, description and query condition. The uid **__meilisearch_metadata** is refused. A search applies each active rule whose conditions it meets: the **time** window (**start**, **end**, RFC 3339) holds now, the query is empty or not (**isEmpty**), it holds every word of **words** (the first ten of its words counted), and each field of the filter condition's **values** is constrained by the search's filter, in one of its OR groups, so that one of the values meets it (CONTAINS, STARTS WITH and the geo rules never do). Its **pin** actions place a document the search may find at a position counted from 0, whatever its score, the rule of lowest precedence placing it where two do; its **scale** actions take the documents of their **ids**, their **filter** or both, hide them with a weight of 0, or rank them by their scores times the weights, each combination of scales searched on its own and merged with the rest as Meilisearch merges them (at most 100 pins, 10 scales and 10 combinations a search). A pinned hit scores 1.0 with **pin** as its details; a scaled hit's details begin with **scale**. A query's **inlineRule** is applied beside the saved rules, in the place of the one of its uid, and with **Meili-Include-Metadata** the metadata says how each of its conditions came out (**inlineRuleConditionOutcomes**), as Meilisearch Enterprise does. With **renderRoute** on, **POST /render-template** renders a template — one given inline, an embedder's **documentTemplate** or fragment, an index's chat template — on a document given inline or read from an index by its id. Meilisearch's **/network** of remotes is not built and answers **feature_not_enabled** as Meilisearch does with its feature off: socketley's clusters are **--nodes** and **--shards**.
+
+**TYPESENSE.** With **--apis** naming **typesense**, the port answers Typesense's clients (its SDKs, Laravel Scout's driver, typesense-instantsearch-adapter), told apart by the **X-TYPESENSE-API-KEY** header and the paths **/collections**, **/multi_search** and **/aliases**: collections with their fields (checked on every write as Typesense checks them), documents one by one or by **import** (JSONL, a line of answer each, **action=create|upsert|update|emplace**) and **export**, deletion by **filter_by**, searches with **q**, **query_by**, **filter_by**, **sort_by**, **facet_by**, **group_by**, paging and highlights, **/multi_search** (with **union**), synonyms, overrides (pinned and hidden documents per query, with a filter and a time), aliases, and **/keys** with Typesense's scoped keys, whose embedded **filter_by** joins every search's. A search runs as a Meilisearch search of the same index, so keys, tenant tokens and rights hold alike; a **sort_by** without **_text_match** first still ranks by the words before its fields.
+
+**ELASTICSEARCH.** The same port answers Elasticsearch's clients (the official ones of version 7.14 to 9, Gitea, Mastodon, Fluent Bit, Vector, Grafana): **GET /** names the version a client's **compatible-with** asks for (8 unless it asks) and every answer carries **X-Elastic-Product: Elasticsearch**. Served: the cluster's health and state, **_nodes**, **_license**, **_cat/indices** and **_cat/health**; indexes made with **mappings** (kept with the index; a **date** field's ISO dates are numbers too, for ranges, sorting and histograms; an index made by its first document takes ISO strings anywhere as dates), **_mapping**, **_settings**, aliases and index templates (applied to indexes made by a write); **_doc**, **_create**, **_update** (doc, upsert, doc_as_upsert), **_source**, **_bulk** (an error per item), **_mget**, **_delete_by_query**, **_update_by_query** and **_reindex** (no scripts); **_analyze**; versions: **if_seq_no** and **version_type=external** refuse a stale write with 409; **_search**, **_count** and **_msearch** over an index, a list or a pattern, with **query**, **from**, **size**, **sort**, **search_after**, **post_filter**, **min_score**, **track_total_hits**, **_source** filtering, **highlight**, **aggs**, **retriever** (**standard**, **knn**, **rrf** fusing their ranked lists by reciprocal rank), **collapse** (the first hit of each value of a field), **suggest** (term: words within two edits that live documents hold), scroll and point in time. The Query DSL: **match**, **match_phrase**, **match_phrase_prefix**, **match_bool_prefix**, **multi_match**, **query_string**, **simple_query_string**, **bool**, **term**, **terms**, **ids**, **exists**, **range** (date math such as **now-1d/d**), **prefix**, **wildcard**, **regexp**, **fuzzy**, **constant_score**, **dis_max**, **boosting**, **function_score** (weight, field_value_factor, gauss, exp, linear, random_score), **nested** and **knn**, scored by BM25 per field as Lucene scores. Aggregations: **terms**, **filter**, **filters**, **range**, **date_range**, **histogram**, **date_histogram** (calendar or fixed intervals, offset time zones), **min**, **max**, **avg**, **sum**, **value_count**, **stats**, **cardinality** (exact), **missing**, **global** and **top_hits**, nested four deep. A write is a task; **refresh=true** or **wait_for** answers once it is done. Keys: Basic (*name*:*secret* of **--keys**, only from this machine or the entrance, since it would cross the network readable), **ApiKey** (base64 of *id*:*key*) and **Bearer**, each with the reach the key has in the Meilisearch API. Not served: scripts of any kind (Painless, **script_score**), ingest pipelines, snapshots, ILM, SQL and the security API beyond **_security/_authenticate**; an analyzer, tokenizer or filter the index's own cutting cannot be is refused with its name. A mapping's **dense_vector** field is searched by **knn** (as a query, or beside one with the scores summed) and its first **geo_point** by **geo_distance**, **geo_bounding_box** and **geo_polygon**. A A search sorted by score alone, of words in one field and with no aggregation, post_filter, collapse or scroll, reads only as much of each word's postings as its best **from + size** can come from: each segment keeps, for every 128 entries of a word, the most times one of them holds it, and every document whose bound cannot reach the last of the best so far is passed over (block-max WAND), as Lucene does. The hits, their scores and the total are those of a full search. **keyword** compares as Meilisearch's facets do, regardless of case, and time zones are offsets such as **+01:00**.
+
+Semantic and hybrid search take the vectors documents bring: an embedder of source **userProvided** with its **dimensions** in the **embedders** setting, each document's vectors in **_vectors.***name* (an array, or **{"embeddings": ...}** holding one or several). They are kept per segment in a graph (HNSW) beside it and searched with **vector** and **hybrid** (**embedder**, **semanticRatio**), among the documents the filters and the asker's rights leave; the words' hits and the vectors' are mixed by the ratio, and **semanticHitCount** says how many the vectors gave. **_vectors** is shown only with **retrieveVectors**. A graph walks its vectors' int8 codes, each dimension calibrated on the segment's least and greatest, and orders what it found by the f32 vectors, which stay in the segment's **.v** file and are read through the block cache (**SOCKETLEY_SEARCH_DOC_CACHE**). **binaryQuantized** (or **x-socketley-quantization** **binary**) walks one sign bit a dimension instead and orders three times as many, for embedders of several hundred dimensions and more; **x-socketley-quantization none** walks the f32 in memory, and **x-socketley-diskFormat f16** halves the file. A mapping's **dense_vector** takes **index_options.type** the same way: **hnsw** walks the f32, **bbq_hnsw** the bits, the others the int8 codes. **/indexes/{uid}/similar** (POST, or GET with its parameters in the query string) finds the documents nearest to one by its own vector: **id** and **embedder** name it, and **filter**, **limit**, **offset**, **retrieveVectors** and **showRankingScore** work as in a search; the document itself is left out.
+
+A request body may come compressed, as Meilisearch's clients send it: **Content-Encoding gzip** or **deflate** is opened, and held to **--max-packet** as opened; **br** and any other are answered 415. **documents/edit** (Meilisearch's edit by a Rhai function) is answered 501: the runtime runs no scripts.
+
+Moving an application from Elasticsearch: point its URL at the runtime's port (Basic auth over the entrance, or an **ApiKey** or **Bearer** key of **--keys**), and its index templates and mappings are taken as they come. What differs: **keyword** compares regardless of case; time zones are offsets; analyzers beyond what the index's own cutting does are refused by name rather than replaced; scores are BM25 as Lucene's but idf is a partition's own; there are no scripts, ingest pipelines, snapshots, ILM (use **--keep**), SQL or **_geo_distance** sorting; a write is visible once its task is done (**refresh=wait_for** waits for it).
+
+**GET /tasks/events** (a key that may read tasks) is a stream of Server-Sent Events: each task as it ends, an event named by its status (**succeeded**, **failed**, **canceled**) whose data is the task as **/tasks** shows it, numbered in the order they end. A stream that broke resumes with **Last-Event-ID** (or **?since=**) from the last 10,000; one older is told **reset**. At most 32 streams an address, a comment every few seconds, and a reader that takes nothing is let go, as the db's feeds.
+
+**EMBEDDERS.** An embedder may also compute vectors itself, from a service socketley sends the documents' text to; socketley runs no model in its own process. Source **openAi** posts **{"input": [...], "model": ...}** to **url** (OpenAI's own by default, or any service speaking that API: Azure, Mistral, Voyage, Jina, vLLM, llama.cpp's **llama-server**, LM Studio); **ollama** posts to **http://localhost:11434/api/embed** unless **url** names another (one ending in **/api/embeddings** is sent a text at a time); **rest** sends the owner's own **request**, where **"{{text}}"** stands for a text and **"{{..}}"** after an array's one item for as many as a batch holds, and reads the vectors where **response** says **"{{embedding}}"**. Text Embeddings Inference is **{"source": "rest", "url": "http://127.0.0.1:8080/embed",** **"request": {"inputs": ["{{text}}", "{{..}}"]},** **"response": ["{{embedding}}", "{{..}}"]}.** Source **huggingFace** is refused with a 400 and a hint to serve the model with TEI or Ollama, on purpose: socketley runs no model in its own process. With **compositeEmbedders** on, source **composite** embeds the documents with its **indexingEmbedder** and the queries with its **searchEmbedder** (each **openAi**, **ollama** or **rest**, of the same dimensions). With **multimodal** on, a **rest** embedder may take **indexingFragments** and **searchFragments** in place of a template: JSON whose strings are templates, the first indexing fragment rendered on each document and the first search fragment on the query (**{{q}}**), sent where its **request** says **"{{fragment}}"**. **apiKey** goes out as a bearer token and is shown only as its first three characters (settings, task details, dumps), never logged.
+
+A document becomes text by the embedder's **documentTemplate**, a part of Liquid: **{{ doc.title | downcase }}** and the filters **downcase**, **upcase**, **capitalize**, **strip**, **truncate**, **truncatewords**, **default**, **join**, **size**, **first**, **last**, **append**, **prepend**, **replace** and **remove**; **{% for field in fields %}**, **{% if %}**, **{% unless %}**, **{%- -%}** and comparisons joined by **and** and **or**. Without one each searchable field is a **name: value** line, as Meilisearch's default, cut to **documentTemplateMaxBytes** (400). A template that names anything but **doc** and **fields** is refused.
+
+Documents are found by their words as soon as their task succeeds; their vectors follow, sent in batches of up to 128 texts, four requests at a time a service, tried again after a failure (a 429's **Retry-After** heeded, else from half a second doubling, six times), and kept in a cache of 64 MiB by text, so the same text is never sent twice. The index's stats show **numberOfEmbeddings** and, per embedder, **x-socketley-pendingEmbeddings** still waiting. A vector made for text a document no longer renders to (the document changed, or the template, model or dimensions did) is passed over and made again; nothing else is. A search's **q** is turned into its vector first, from the cache or by the service within **searchCutoffMs** (1500 ms unset); one that comes too late leaves the search to words alone, with **semanticHitCount** 0 and **X-Socketley-Semantic: unavailable**. An embedder's **url** may name this machine or a private network, never a cloud's metadata address (169.254.0.0/16, **fd00:ec2::254**, 100.100.100.200), whatever its name resolves to.
+
+The index setting **x-socketley-stemming** (a language such as **en**, **de** or **fra**, or null) stems its words: each word is also kept by its stem, so a search for **runs** finds **running**, the form as written ranked first, as one typo after it. Snowball's stemmers do it where the build has them (**scripts/build-thirdparty.sh stemmer**), light ones of socketley's own for German, Spanish, Italian, Swedish and English otherwise. A **--schema** line asks for it with the word **stemming** and **lang=**. Changing it cuts every document again.
+
+With **x-socketley-decompound** true (or **decompound** in a **--schema** line) a compound is also kept by its parts, split by the words the index already holds, with German's linking elements between them: **Hausboot** is found by **Haus** and **Boot**.
+
+The index setting **x-socketley-storedAttributes** names the fields a document is stored with (null or **["*"]** for every one, the default). The others are indexed as before, found by a search and counted in facets, but not shown by a GET or in a hit, not kept by an update that merges, and not cut again: a change of the text rules of an index that does not store every field is refused, and its documents are sent again instead. The primary key is always stored. **[]** stores the keys alone, as Tantivy's indexed-only fields do. An Elasticsearch mapping's **_source** takes the same way: **enabled: false** stores no field, **includes** and **excludes** name those stored or left out.
+
+The index setting **x-socketley-segmentation** names a dictionary that runs of Han, kana, Hangul and Thai are cut by instead of pairs: a file in the runtime's **dictionaries** directory (under **--dir** or the state directory), named without a path, or null for pairs again. Three formats are read, told by each line: jieba's (*word frequency tag*, for Chinese), a MeCab dictionary's CSV (IPADIC, UniDic or mecab-ko-dic, the CSV files concatenated, for Japanese and Korean) and a list of words, one a line (Thai, Lao, Khmer, Myanmar). A run is cut by its most probable words, as jieba cuts; characters no word covers stay single for Han and are joined while they are of one script else. A MeCab word's reading is kept beside it, so **とうきょう** finds **東京**. No dictionary comes with socketley (their licences and sizes vary); one that cannot be read is logged and the index cuts in pairs. A file is read once, the first time an index names it, and a changed one at the next start. A **--schema** line asks for it with **segmentation=**, and on the Elasticsearch API an analysis that names **kuromoji**, **nori** or **smartcn** (as an analyzer or a *_tokenizer type) names the dictionary of that name. Changing it cuts every document again.
+
+Two search parameters of socketley's own: **x-socketley-disjunctiveFacets** (a list of facets each counted as if its own filter were not there, as a refinement list wants) and **x-socketley-hierarchicalFacets** (fields whose values are paths such as **Shoes > Running**, each prefix counted, given back in **x-socketley-facetHierarchy**).
+
+A document may name who finds it in **_acl**, a list of tokens: **anyone** (any asker), **signed-in** (any account of **--idp**), **u:***id* (one account) and **k:***key* (the asker of one key, by its name). A search, its count and its facets then take only the documents whose **_acl** holds one of the asker's tokens; a document without **_acl** is found as before, and the master key finds every one. **_acl** is kept only from a write with the master key and dropped from any other.
 
 ### `--keys file`
 
@@ -13329,9 +13653,79 @@ The keys that may call it, absolute, one a line: name, secret of at least 16 cha
 
 Anyone may call it without a key, as Meilisearch without a master key: **/keys** then answers **missing_master_key**. Only for a port no other machine reaches; not with **--keys**.
 
+### `--idp runtime` / `--idp-audience clients`
+
+Accounts of that idp runtime search with the access token it gave one of **--idp-audience** (comma-separated client ids), as Meilisearch's tenant tokens search: an index answers them only once its settings hold **x-socketley-tenantFilter**, a filter with **{sub}**, **{username}**, **{email}**, **{groups}** and **{admin}** put in for the account, which every search of theirs is held to, such as **owner = {sub}**. The setting is socketley's own: a Meilisearch client that does not set it never sees it. An account is in no group yet. With **--idp** alone, no key is given and only searches are answered.
+
+### `--schema file`
+
+The indexes it holds whatever the API does, absolute, one a line: *index* *access* [*key*=*value* ...], with # starting a comment. The access is one of db's words: **private** (keys, and idp accounts held to the index's tenantFilter; an index made through the API is private), **owner** (as private for now), **shared** (every account of **--idp** searches it whole), **public** and **catalog** (anyone searches it, with no key). The keys: **pk=**, **search=** (searchable fields, by weight), **filter=**, **facets=**, **sort=**, **distinct=**, **lang=** (locales), **max_docs=** and **max_bytes=** (writes fail past them); lists are comma-separated. A switch is a bare word, given for on: **no-typo** forgives no typos, **decompound** splits compound words, and **stemming** stems words in **lang=**'s first language. **segmentation=** (a dictionary, above) and **partitions=**, 1 to 64, are taken. **source=db://***db***/***collection* makes the index follow that collection of a db runtime of the daemon: shard 0 asks the db for its changes by name (no key), each page a task in order, an owner's document given its owner's token in an index of **owner** access, and where the index stands kept in **sources/***index* under **--dir**, so a start goes on from there; a db that no longer holds the changes after it sends the collection whole, and what that copy does not bring is deleted. **source=stream://***stream***/***topic* makes the index follow a topic of a stream runtime instead, from its start: each partition read a page of up to 500 records at a time, a JSON object record the document (its key the document's id where it has none, its place in the topic where it has no key), any other value kept as **value**, and an empty value deleting its key's document. Where each partition stands is kept in **sources/***index***.stream** once the page's tasks are done, so a crash reads a page again rather than losing one. **source=idp://***idp***/users** makes the index follow the accounts of an idp runtime whose **--search** names this runtime (any other is refused), as a db collection is followed: each account a document of its id, username, name, picture, **hidden** and **disabled**, without its e-mail, which the provider shows its admins alone. A hidden or disabled account carries **_acl ["g:admins"]**, found only by the master key and by an access token of an admin of **--idp**; an index of **shared** access lets every account of **--idp** search the rest. The provider numbers its changes anew at each start, so a start of it sends every account once again. **source=storage://***storage***/***bucket* makes the index follow a bucket's names on a storage runtime whose **--search** names this runtime, each shard of it asked on its own: a document a key, of **key**, **name**, **folder**, **dir**, **type** (as the web interface's facet), **size** and **modified**, under an id of the shard and the key's digest. Each carries **_acl ["b:***storage***/***bucket***"]**, a token an account of **--idp** holds only while the storage lets it list the bucket, asked of the storage and kept 5 seconds. Each hit of such an account's **/indexes/***uid***/search** is also checked as a GET of its key would be judged there (a policy's Deny, its conditions), kept 5 seconds too, and left out where refused: a page can then come short of its limit, and **estimatedTotalHits** and the facets count what the bucket's token lets in, not what the check leaves. Every other way of searching (multi-search, the Elasticsearch and Typesense APIs) holds no **b:** token and finds none of the bucket's files with an idp token; the master key finds them all. **source=mail://***mail* makes the index follow the users' messages on a mail runtime whose **--search** names this runtime, each shard of it asked on its own: a document a message, however many of its user's folders hold it, of **user**, **folders**, **subject**, **from**, **to**, **cc**, **date**, **size** and **body** (its text parts decoded, 64 KiB at most), read from the bucket as it is sent. Each carries **_acl ["m:***mail***/***user***", "f:***mail***/***user***/***folder***",** ...]: an account of **--idp** searching **/indexes/***uid***/search** holds its own mailbox's token and the token of each folder another user shares with it to read, asked of the mail runtime and kept 5 seconds, so a change of an ACL sends no message again; a folder renamed sends its messages again under its new token. The mail runtime keeps no index of its own then: IMAP **SEARCH** reads the messages, as it asks for substrings a search runtime's words do not answer. **stats** gives each source's state. **live=***fields* makes those fields live (**x-socketley-live**): filterable and counted in facets as any, each value a bitmap of its documents that a change flips a bit of, with no task, no text indexed again and no new view, so what searches keep of the index stays. **PATCH /indexes/***uid***/x-socketley-live** takes **[{"***pk***":** *id***, "***field***":** *value***}, ...]** (a string, a boolean, or null for none; **_id** names the document whatever its key is named) and answers how many it applied; a source sends them as **live** events, and a script of any runtime with **socketley.search.live** (LUA, below). A search reads the values as they stood when it began. A live field is its source's: a document written again keeps its live value whatever its text says, on every shard, and only a new live value changes it; a new document takes the value its text gives. On more than one shard a change goes through shard 0, as a write does, to every shard's copy. The values live in memory: a source is asked for all of them first whenever it is followed anew (a start, a source that answered again), and the index's searches wait for them, 3 seconds at most. An idp following (**source=idp://**) gives each account **online**, true while it holds a session signed in since the idp started that is neither signed out nor expired; declare it with **live=online**. **embedder=ollama:***model*[**@***url*] or **embedder=openAi:***model***@***url* gives the index the embedder **default**. Read again when it changes: an index a new line names is made, a changed line's settings are applied as a task, and a line taken out deletes nothing. A file that is not one is refused at start, and after a change keeps what was read before.
+
+```
+movies public pk=id search=title,overview filter=genre facets=year sort=year
+mail   private pk=id max_docs=1000000 max_bytes=10G
+shop   public search=name filter=color source=db://data/products embedder=ollama:nomic-embed-text
+```
+
 ### `--origins list`
 
-The web origins a browser may call it from, comma-separated, or * (any), which is what it answers unless given, as Meilisearch does.
+The web origins a browser may call it from, comma-separated, or * (any), which is what it answers unless given, as Meilisearch does. A request from an origin the list does not name is refused with 403, its preflight as well. Read again when an edit changes it.
+
+### `--apis list`
+
+The search APIs its port speaks, comma-separated: **meilisearch**, **elasticsearch** and **typesense**; **meilisearch,elasticsearch** unless given; **meilisearch** always named. Each request is judged by what it is: the **X-TYPESENSE-API-KEY** header or the paths **/collections**, **/multi_search** and **/aliases** are Typesense's, the paths of the Meilisearch API are Meilisearch's, and **GET /**, a path starting with **/_** or **/<index>/_**, and **PUT** or **DELETE** of **/<index>** are Elasticsearch's. A request of an API the list leaves out is 404; one of an API it names that this version does not answer yet is 501.
+
+### `--keep duration`
+
+How long an index named by a day (**logs-2026.11.22**, **events_2026-11-22**) is kept after that day, at least **1h**, as **14d**, or **forever** (unless given): past it the whole index goes, as the daily indexes of Fluent Bit and Vector roll over without ILM.
+
+### `--replicate url`
+
+Makes the runtime a copy of the search runtime at *url* (http or https), as a db's **--replicate**: it follows that runtime's **/~replicate** stream, with the admin key in **--replicate-key**, and runs every write that succeeded there as a task of its own, in the same order. A new copy, one of another source, or one behind tasks the source has since deleted is first sent every index's settings and documents. The source's id and the last task taken are kept in *dir***/replica***,* so a restart of either side goes on where it stopped. A copy answers searches, the task and index lists and its own **/keys**; it refuses every write with 403 and a **Location** of the same path at the source, in the shape of the API asked. Each side indexes for itself, so a copy's embedders embed its documents again, and an index's **source=** in **--schema** is followed by the source alone. Removing **--replicate** (**import --restart**) makes the copy a search runtime of its own. With **--shards**, shard 0 answers the stream and the others answer 503 to connect again.
+
+### `--replicate-key file`
+
+A file whose first line is an admin key of the runtime **--replicate** names.
+
+### `--nodes file`
+
+Makes the runtime a node of a search cluster in which every node holds every index. The file has a storage cluster's form: this node, every node (this one included) by the URL the others reach it at, and the key the nodes speak with, the same in every node's file:
+
+```
+self  a
+node  a  http://10.0.0.1:7700
+node  b  http://10.0.0.2:7700
+node  c  http://10.0.0.3:7700
+key   a-long-secret-the-nodes-share
+```
+
+Every write task is an entry of one Raft log the nodes keep in *dir***/raft**: the leader proposes it as it is enqueued, and each node runs it, under the same task uid and in the log's order, only once a majority holds it. A task that succeeded is therefore on most nodes' disks and outlives any fewer of them; a write the leader took but could not commit before it lost the leadership fails with a message to send it again. Every node answers searches and the task list from its own copy; a write sent to a node that does not lead is answered **307** with the leader's **Location**, which keeps the method and the body (curl needs **--location-trusted** to send the key on), or 503 while no node leads. The **--schema** lines are made by whichever node leads. API keys made through **/keys** are the leader's, sent to every node through the log (a follower answers a **/keys** write 307 too); give every node the same **--keys**.
+
+The log is compacted to a snapshot every **SOCKETLEY_SEARCH_RAFT_COMPACT** entries (10000); a node behind it takes from the leader over **/~replicate** (with the nodes' key) the writes after the last task it ran, under their task uids, then runs the entries after the snapshot. A node with nothing (one joining) or behind a task the leader has since deleted is sent a copy of every index instead (**stats**: **cluster_restores**, **cluster_restore_copies**, **cluster_restore_tasks**). Nodes are added and removed by the file: the leader makes the members what the file names, one node at a time. A node that joins a cluster that runs has the line **join** in its own file, and every node's file names it; a node taken out of the files leaves, the leader handing over first where it is the one leaving. Not served beside **--shards** or **--replicate**. **stats** gives the node's **cluster_role**, term, commit and applied index. Start a cluster from empty nodes.
+
+### `--archive url`
+
+An S3 bucket, with an optional key prefix, that each index's files are copied to, as a metrics runtime's **--archive**: **http[s]://***host***/***bucket*[/*prefix*], a storage runtime of this daemon or any S3. Once an index has had no write for ten minutes, its segment files and its **MANIFEST** are put under *prefix*/*index*/*partition*/*,* each segment file once (they never change) and the **MANIFEST** last; what was copied is kept in *dir***/archived**. With **--keep**, a day index past its time is dropped here only once its copy is whole, and is kept in the bucket alone: it leaves the index list, and a request that names it reads it back and opens it, answered 503 with **Retry-After: 5** until then. One read back stays a day before **--keep** drops it again. A refused copy is tried again each tick and logged once.
+
+### `--archive-credentials file`
+
+A file with the bucket's **access_key** and **secret_key**, and **region** and **session_token** where it takes them, one *key* **=** *value* a line, as a sync runtime's **--credentials** holds them; mode 0600.
+
+### `--scrub duration`
+
+Reads every segment file back once in this period (**30d**, **7d**), one file a tick, off the event loop, and checks its CRC32C. A damaged file is logged once and counted in **scrub_errors**; where **--archive** holds it, it is put back from there (**scrub_repaired**). Without this flag, nothing is read in the background.
+
+### `--cache size`
+
+The documents and index pages read from the indexes' files kept in memory, the most recently used first, 1M to 1T. Unless given, an eighth of the memory the process may use (the machine's, or its cgroup's **memory.max**), at least 256M and at most 8G: an index of a million documents reads more pages a search than 256M hold. It fills only as pages are read. Applied when an edit changes it.
+
+### `--max-bytes size`
+
+The most the indexes may take on the disk together. A document or settings write made once they take that much fails with **no_space_left_on_device**, as Meilisearch fails one on a full disk; reads and deletions go on.
+
+### `--notify-targets file`
+
+Where each task's end is told, in the format of storage's **--notify-targets** (a webhook, or another runtime's stream, channel or topic): an event **task.succeeded** or **task.failed** with the index, the task's uid and type and, when it failed, its error, and **quota.reached** when **--max-bytes** turned a write away. Events wait in an outbox under **--dir** until delivered.
 
 ### `--dir directory`
 
@@ -13339,7 +13733,7 @@ Where the indexes, the task log and the keys made through the API are kept, abso
 
 ### `--fsync always|interval|never`
 
-When a write is on the disk before its task succeeds: synced before (**always**, the default), or left to the page cache (**interval**, **never**).
+When a write is on the disk before its task succeeds: synced before (**always**, the default), synced within 5 seconds after (**interval**), or left to the page cache (**never**). A stop syncs what is not.
 
 ### `--max-packet size`
 
@@ -13347,9 +13741,22 @@ The largest request body, 100M unless given, Meilisearch's limit; a larger one i
 
 ### `--query-timeout duration`
 
-The longest one search may take, 1s to 2m, 5s unless given.
+The longest one search may take, 1s to 2m, 5s unless given. Ranking stops at an index's **searchCutoffMs** (1500 ms where it is not set, as in Meilisearch) or at this, whichever comes first: the hits ranked by then come first and the rest follow unranked, and the answer carries the header **X-Socketley-Cutoff: true**.
 
-**--shards** and **--lua** are refused for now: one process holds every index.
+With **--shards** *n* each index made from then on is kept in *n* partitions (or as many as its **--schema** line's **partitions=**, 1 to 64), a document in the one its primary key hashes to. Shard *i* writes the partitions *k* with *k* mod *n* = *i*, and reads the others as their shards write them, so each shard answers a search, a multi-search and a facet search over every partition itself, the hits merged as a federated search merges them. Shard 0 keeps the tasks, the keys and the list of indexes: every other request a shard takes is handed to shard 0, which runs each task over all the partitions and answers it once every shard reads what it did. Each shard holds every partition in memory. **--shards** changes only while the runtime is stopped, and moves no document: the partitions are shared out again at the next start. An index made before keeps its partitions; swapping or renaming an index kept in more than one partition is refused for now.
+
+The script of **--lua** may define four callbacks:
+
+```
+function on_index(index, doc)          -- the document to index, or nil to drop it
+function on_search(index, query, who)  -- the query to run (a filter added), or nil to keep it
+function on_results(index, query, r)   -- the answer to give, or nil to keep it
+function on_task(task)                 -- told each task done, as GET /tasks/<uid> shows it
+```
+
+The first three run inline, on the path of each document and each search, so they cannot wait: a call that waits is given a function to answer. One that raises fails the task or the search with **internal**. *who* is the asker: **master**, **key** (its name), **tenant**, **anyone** (no key, a public index) and **account** (the idp account's sub, username, email and admin, or nil). A field that is null comes back from a callback absent. **on_task** runs on a coroutine and may wait.
+
+With the metrics endpoint on, a search runtime adds, labelled **name**: **socketley_search_indexes**, **socketley_search_searches_total**, **socketley_search_writes_total**, **socketley_search_tasks_pending**, **socketley_search_tasks_failed_total**, **socketley_search_refused_total**, **socketley_search_merges_total**, **socketley_search_merge_bytes_total**, the embedders' **socketley_search_embed_requests_total**, **_failures_total**, **_retries_total**, **_texts_total**, **_cache_hits_total**, **_cache_misses_total**, **_queries_late_total**, **socketley_search_embed_cache_bytes** and **socketley_search_embed_pending**, **socketley_search_keys_refused_total**, the block cache's **socketley_search_cache_hits_total**, **_misses_total**, **_bytes**, **_passed_total** (pages a search read past its budget, used and not kept) and **socketley_search_fetch_bytes_total**, and the histograms **socketley_search_request_seconds** (searches) and **socketley_search_task_seconds**. Each index has **socketley_search_documents**, **socketley_search_segments**, **socketley_search_index_disk_bytes**, **socketley_search_index_memory_bytes** and **socketley_search_queries_no_hits_total** (label **index**); **socketley_search_requests_total** is labelled **op** (search, multi, facet, settings, get, write), **socketley_search_api_requests_total** **api** (meilisearch, elasticsearch, typesense, lua), **socketley_search_responses_total** **code** (the HTTP status) and **socketley_search_tasks** **status**. **stats** shows the same figures.
 
 A script of any runtime reaches a search runtime's indexes:
 
@@ -13363,9 +13770,11 @@ socketley.search.facet_search("find", "movies", "genre", "dra")
 socketley.search.multi("find", { { indexUid = "movies", q = "x" } }, { federation = true })
 socketley.search.settings("find", "movies", { filterableAttributes = { "genre" } }, { wait = true })
 socketley.search.task("find", uid)
+socketley.search.live("find", "people", "u42", "online", true)
+socketley.search.live("find", "people", { { _id = "u42", online = false }, { _id = "u7", online = true } })
 ```
 
-Each is the Meilisearch API's request, its parameters named as there, and answers its result as a table, or nil, Meilisearch's error code and its message. **delete** takes ids, or **{ filter = ... }** for the documents a filter matches. A write answers its task once it is enqueued, or, with **wait = true**, once the task is done. A script is the operator's own code and needs no key. Inside a callback that can wait, the call waits; anywhere else the last argument is a function that is called with the answer.
+Each is the Meilisearch API's request, its parameters named as there, and answers its result as a table, or nil, Meilisearch's error code and its message. **delete** takes ids, or **{ filter = ... }** for the documents a filter matches. A write answers its task once it is enqueued, or, with **wait = true**, once the task is done. A script is the operator's own code and needs no key. Inside a callback that can wait, the call waits; anywhere else the last argument is a function that is called with the answer. **live** sets live fields (**live=**, **x-socketley-live**) as **PATCH /indexes/***uid***/x-socketley-live** does, at once and with no task: one document's field (a string, a boolean, or nil for none), or a table of tables each naming its document by **_id** (or the index's primary key), and answers **{**applied**=**n**}**. So any runtime says presence: a server or game script sets **online** as a client connects and takes it back as the client goes.
 
 
 ---
@@ -13484,7 +13893,11 @@ A pre-auth key, printed once; the coordination keeps only its SHA-256. It is goo
 
 ### `socketley mesh member add name [--hub node] [--public-key key] [--format conf|qr] [--link] [--keepalive seconds] [--tags tags] [--user name]`
 
-A static member and its configuration, as above; the first hub unless **--hub** names one.
+A static member and its configuration, as above; the first hub unless **--hub** names one. With **--idp**, **--user** must name an account of that idp that is not disabled; one it does not know is refused with the accounts nearest to it.
+
+### `socketley mesh member find text`
+
+The idp's accounts whose user name or name starts with or is near *text* (its people search), each with its name and whether it is disabled, to find whom to add a member for.
 
 ### `socketley mesh member list|remove name`
 
@@ -14741,6 +15154,14 @@ Making **get** return **nil** for an absent key would answer the question, but i
 **self.owner_send()** accepts only a client_id that this runtime was actually given: one that arrived through **self.route()** and was reported by **on_connect()**. It returns **false** for any other id, including a client_id whose connection has since closed. A script that holds an id after its connection has ended therefore cannot write to whichever client later received that descriptor.
 
 ## Global Functions
+
+#### `socketley.idp.find_users(idp, text [, {limit = n}] [, callback])`
+
+Finds accounts of the idp runtime named *idp* as its people search does (**GET /users**), seen as an admin sees them: a list of tables with **sub**, **username**, **name**, **picture**, **email**, **hidden** and **disabled**, or nil and why. With a callback it returns at once and the callback gets the same; without, the script waits while the runtime goes on serving.
+
+#### `socketley.idp.find_groups(idp, text [, {limit = n}] [, callback])`
+
+The same for the groups the accounts are in (**GET /groups**): a list of tables with **name** and **members**.
 
 #### `socketley.log(msg)`
 
@@ -16003,6 +16424,12 @@ A test hook that limits how many bytes a multipart object's part lists may take 
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_STORAGE_SEARCH_INDEX`
+
+A test aid: 0 keeps a storage runtime from making and reading its name indexes, so the web interface's search lists every library whole, as it did before them. Default: 1, the indexes on.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_STORAGE_DOC_FAULT`
 
 A test hook that makes a sharded storage runtime drop one phase of a bucket document change. The value is a directory. While a file named *shard***.***phase* (**prepare**, **commit** or **abort**) exists in it, that shard answers the message for that phase as an unreachable sibling would, without acting on it. A test can thus lose a message at each step of the change. Unset by default.
@@ -16540,6 +16967,22 @@ So the variable is for measuring, not for speed. A TLS listener or TLS backend n
 ### `SOCKETLEY_FAST_LO`
 
 Set by a daemon started with **--fast-lo** once the shortcut is attached; it is not a setting. The value is **own**, **all** or **trust**. It tells the daemon's workers to keep a proxied pair with a 127.0.0.1 leg off splice. The daemon clears any inherited value at startup.
+
+### `SOCKETLEY_SEARCH_DOC_CACHE`
+
+Mebibytes of search documents a process keeps opened in memory, 64 by default. A search index on disk keeps its documents in a file beside each segment, in compressed blocks, and reads a block when a search or a hit needs it; the blocks read most recently are kept, every index of the process sharing this bound.
+
+### `SOCKETLEY_SEARCH_THREADS`
+
+Threads each shard of a search runtime runs a search on when its index has a segment on disk or holds 100,000 documents or more, as many as the CPUs the shard may run on by default (at most 64); the loop meanwhile goes on with other requests, and the answer is made on the loop again. 0 runs every search on the loop.
+
+### `SOCKETLEY_SEARCH_QUERY_CACHE`
+
+MiB one search may add to that cache, 64 by default: what it reads past that is used and not kept, so a search over much of an index leaves the pages other searches read where they are. A merge keeps none of what it reads.
+
+### `SOCKETLEY_SEARCH_RAFT_COMPACT`
+
+Entries a search cluster's Raft log (**--nodes**) holds before a node compacts it to a snapshot, 10000 by default. A node behind a snapshot copies every index from its leader.
 
 ### `SOCKETLEY_NAPI_BUSY_POLL_US`
 

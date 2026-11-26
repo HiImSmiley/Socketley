@@ -9680,6 +9680,26 @@ objects, indexes naming every key with its metadata and tags, policies and other
 bucket configuration \(em are 0600.
 A directory that already existed keeps its own mode.
 .TP
+.B \-\-search\-builtin
+Keeps a search index of each bucket's objects in the runtime itself (names, metadata and the
+text of documents), which the UI's search reads.
+Off unless given.
+.TP
+.BI \-\-search " search"
+Gives the buckets' changes to the search runtime named
+.I search
+instead, whose
+.B \-\-schema
+line
+.RB ( source=storage:// )
+decides how they are indexed; it rests while
+.B \-\-search\-builtin
+is given.
+.B "\-\-search on"
+and
+.B "\-\-search off"
+are refused rather than read as runtime names.
+.TP
 .BI \-\-access\-key " key"
 .TQ
 .BI \-\-secret\-key " secret"
@@ -18266,6 +18286,29 @@ grant, as a service signing in as itself; a public client is refused it. The fil
 when it changes. If it breaks while the runtime runs, the clients read before
 stay in use.
 .TP
+.B \-\-search\-builtin
+Keeps the people search in the runtime itself:
+.B GET /users?q=
+and
+.B GET /groups?q=
+find accounts and their groups as a name is typed (see above).
+Off unless given.
+.TP
+.BI \-\-search " search"
+Gives the accounts' changes to the search runtime named
+.I search
+instead, whose
+.B \-\-schema
+line
+.RB ( source=idp:// )
+decides how they are indexed; it rests while
+.B \-\-search\-builtin
+is given.
+.B "\-\-search on"
+and
+.B "\-\-search off"
+are refused rather than read as runtime names.
+.TP
 .BI "\-\-ssh\-ca " hours
 Runs an SSH certificate authority that gives user certificates lasting
 .I hours
@@ -20477,6 +20520,27 @@ holds the whole message if it is under one mebibyte.
 .TP
 .BI "\-\-mail\-domain " domain\fR[,\fIdomain\fR...]
 The domains the runtime accepts mail for.
+.TP
+.B \-\-search\-builtin
+Keeps a search index of each user's messages in the runtime itself, which IMAP SEARCH
+(SUBJECT, FROM, BODY, TEXT, FUZZY BODY and the rest) and JMAP Email/query answer from
+without reading the messages they judge.
+Off unless given.
+.TP
+.BI \-\-search " search"
+Gives the mailboxes' changes to the search runtime named
+.I search
+instead, whose
+.B \-\-schema
+line
+.RB ( source=mail:// )
+decides how they are indexed; it rests while
+.B \-\-search\-builtin
+is given.
+.B "\-\-search on"
+and
+.B "\-\-search off"
+are refused rather than read as runtime names.
 .TP
 .BI "\-\-dns " runtime
 The dns runtime whose zones are the runtime's domains.

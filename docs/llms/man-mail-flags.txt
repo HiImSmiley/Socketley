@@ -178,7 +178,7 @@ FUZZY before a text key (RFC 6203) looks for its words rather than its string, c
 
 Searches use a filter of each message's trigrams. The filter is made when a delivery or an APPEND stores the message. For a delivered message over one mebibyte, it is made the first time a search reads the message instead. The filter is as large as the number of different trigrams the message holds. It is kept in *state***/mail/***name***.imap/***user***.fts** for every shard. The filter rules out the messages that cannot hold the string asked for, so a search reads only the messages that may.
 
-Each user's messages are also kept in a search index of their own, in *state***/mail/***name***.imap/***user***.search/***.* It holds what a search reads of each message: the header, the values of Subject, From, To, Cc and Bcc, the text parts as written and decoded, their words, every trigram of them and every stretch of letters and digits. One shard writes a user's index, the one the user's name hashes to. It adds the messages the user's folders gained and drops those they lost, a delivery, an APPEND, a COPY or an expunge alike, within a second while the user is in use there. Mailboxes made before the index are filled in after a start, one user at a time. The other shards read the index as that shard writes it. SEARCH and JMAP's Email/query judge a message the index holds by what it kept, without reading the message from the storage, and give the same answers. A string of letters and digits is answered by the stretches of them the index holds for each field, the named headers among them, without reading anything it kept; any other string is looked up by its trigrams and checked on what was kept. FUZZY BODY is answered by the words of the text parts and their typos, its RELEVANCY score among them. A message the index does not hold yet, or one over 64 MiB, is searched as before.
+Each user's messages are also kept in a search index of their own, in *state***/mail/***name***.imap/***user***.search2/***.* It holds what a search reads of each message: the header, the values of Subject, From, To, Cc and Bcc, the text parts as written and decoded, their words and every stretch of letters and digits; the text itself stays on disk, read in compressed blocks when a search checks it (**SOCKETLEY_SEARCH_DOC_CACHE** bounds the blocks kept in memory). One shard writes a user's index, the one the user's name hashes to. It adds the messages the user's folders gained and drops those they lost, a delivery, an APPEND, a COPY or an expunge alike, within a second while the user is in use there. Mailboxes made before the index are filled in after a start, one user at a time. The other shards read the index as that shard writes it. SEARCH and JMAP's Email/query judge a message the index holds by what it kept, without reading the message from the storage, and give the same answers. A string of letters and digits is answered by the stretches of them the index holds for each field, the named headers among them, without reading anything it kept; any other string is looked up by the stretches between its separators and checked on what was kept. FUZZY BODY is answered by the words of the text parts and their typos, its RELEVANCY score among them. A message the index does not hold yet, or one over 64 MiB, is searched as before. The indexes are kept only with **--search-builtin**; without it every search reads the messages it judges, as before them. **--search** *search* gives the changes to that search runtime instead, whose **--schema** line (**source=mail://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names, so a search runtime cannot be called on or off: a setup written for the old switch would otherwise come up without an index and say nothing. Before 2026-11-24 the indexes were on unless **--search off** was given: a setup that relied on that needs **--search-builtin** now.
 
 A user's **mail_quota** field in the idp runtime (**socketley idp-user** ... **--set mail_quota=500M**) limits what their mailboxes hold. IMAP reports it as one quota root over every folder. An APPEND or a COPY past the quota is refused with OVERQUOTA. A delivery past it is refused with 552 5.2.2, as Dovecot refuses one. A user with no **mail_quota** gets **--default-quota**.
 
@@ -192,7 +192,7 @@ IMAP also offers:
 - UTF8=ACCEPT, under which folder names travel as UTF-8 and a message may be a literal8;
 - CREATE-SPECIAL-USE, which accepts a special use only for the folder whose name has it;
 - BINARY, which returns a part with its transfer encoding undone;
-- OBJECTID, whose MAILBOXID a RENAME keeps;
+- OBJECTID, whose MAILBOXID a RENAME keeps and whose THREADID is the message's conversation, the same as JMAP's threadId, for FETCH and SEARCH;
 - METADATA (RFC 5464): entries of the server and of each folder, kept in the index, at most 1000 per user of 64 KiB each, and at most 256 named in one GETMETADATA;
 - NOTIFY (RFC 5465), which tells a session within a second of changes. It reports new mail, expunges and flags in the folders it watches as STATUS, folders made and removed as LIST, and the selected folder between commands;
 - ACL (RFC 4314), by which a user gives others rights on a folder. The others see the folder under **Other Users/***owner***/** with what those rights allow (l r s w i k x t e a);
@@ -211,7 +211,7 @@ RENAME takes the folders under a name along with it. RENAME INBOX moves its mess
 - Identity/get and set;
 - EmailSubmission/set, with its onSuccessUpdateEmail and onSuccessDestroyEmail.
 
-Email/get and Email/parse take at most 256 properties, each once, and an Email/query filter at most 256 conditions; an IMAP FETCH names at most 256 items. A /get takes at most 1000 ids and answers each once, however often it is given. What the back-references of one request copy is at most its maxSizeRequest, 10 MiB; a call past that is answered requestTooLarge.
+Email/get and Email/parse take at most 256 properties, each once, and an Email/query filter at most 256 conditions; an IMAP FETCH names at most 256 items. Email/queryChanges answers what moved since a queryState of the user's last 16 queries (removed and added, as RFC 8620 5.6 has them); an older state is cannotCalculateChanges, which a client answers by querying again. A /get takes at most 1000 ids and answers each once, however often it is given. What the back-references of one request copy is at most its maxSizeRequest, 10 MiB; a call past that is answered requestTooLarge.
 
 **/jmap/upload** and **/jmap/download** move blobs, and **/jmap/eventsource** reports state changes. An upload is kept for a day; what a user keeps counts with their mail against their quota, and at most 1000 are kept at once, so one past either is answered 413. A user signs in with HTTP Basic and their idp password, over TLS or from 127.0.0.1, or with a bearer token the idp gave a client that **--idp-audience** names.
 
@@ -238,6 +238,7 @@ The entries are objects in the **--storage** bucket under *.dav/***user***/*, ap
 - moving, archiving, flags and deletion, and selecting or emptying a whole folder;
 - a message's headers, and a print view;
 - sending that can be undone within seconds or put off until a set time, as plain text or formatted;
+- recipients offered as they are typed: the addresses written to before, and the idp's people (its people search, without hidden or disabled accounts), each at its user name under the first domain;
 - a sender chosen from the user's addresses, with the address a message was sent to used for its reply;
 - a name, a signature, and an out-of-office answer between two dates;
 - filters for arriving mail, kept as a Sieve script;
@@ -303,6 +304,14 @@ A recipient that **on_rcpt** accepts, and that no mailbox or alias has, belongs 
 ### `--mail-domain domain[,domain...]`
 
 The domains the runtime accepts mail for.
+
+### `--search-builtin`
+
+Keeps a search index of each user's messages in the runtime itself, which IMAP SEARCH (SUBJECT, FROM, BODY, TEXT, FUZZY BODY and the rest) and JMAP Email/query answer from without reading the messages they judge. Off unless given.
+
+### `--search search`
+
+Gives the mailboxes' changes to the search runtime named *search* instead, whose **--schema** line (**source=mail://**) decides how they are indexed; it rests while **--search-builtin** is given. **--search on** and **--search off** are refused rather than read as runtime names.
 
 ### `--dns runtime`
 

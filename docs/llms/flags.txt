@@ -9,8 +9,8 @@ Every flag of every runtime type, with the types that take it.
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns. |
-| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search. |
+| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search. |
 
 **Network**
 
@@ -332,6 +332,45 @@ Every flag of every runtime type, with the types that take it.
 | `--dir` | path | Directory: Where the indexes, tasks and keys are kept; <state>/search/<name> unless given. Types: search. |
 | `--max-packet` | size | Max request: The largest request body a client may send; 100M unless given. Types: search. |
 | `--query-timeout` | duration | Query timeout: The longest one search may take; 5s unless given. Types: search. |
+| `--apis` | list | APIs: The search APIs the port answers in, each request told apart by its path: meilisearch, elasticsearch, typesense; meilisearch and elasticsearch unless given. Types: search. |
+
+**Replication**
+
+| flag | value | what it does |
+|---|---|---|
+| `--replicate` | text | Copy of: The http or https address of the search runtime this one follows; a copy answers searches and refuses writes. Types: search. |
+| `--replicate-key` | path | Its key: A file holding an admin key of that search runtime. Types: search. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each index's files are copied to; with --keep an old day index is kept there and read back when asked for. Types: search. |
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: search. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: Make it a node of a search cluster whose writes go through one Raft log. Types: search. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--scrub` | duration | Scrub every: Read every segment file back once in this long and check it; never unless given. Types: search. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keep` | duration | Keep day indexes: How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given. Types: search. |
+| `--cache` | size | Cache: Memory for the documents opened from disk most recently; 256M unless given. Types: search. |
+| `--max-bytes` | size | Quota: The most bytes every index takes on the disk together; a write past it fails. Types: search. |
+| `--notify-targets` | path | Event targets: Who is told of each task that ends and of the quota reached, one `name url` a line. Types: search. |
+| `--schema` | path | Schema: Indexes declared a line each: name, access, then pk=, search=, filter=, sort=, facets= and the like; read again when it changes. Types: search. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens act as tenant tokens. Types: search. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes as tenant tokens. Types: search. |
 
 **Durability**
 
@@ -478,6 +517,8 @@ Every flag of every runtime type, with the types that take it.
 | `--mail-domain` | list | Mail domains: The domains whose mail it takes; the zones of --dns where none is given. Types: mail. |
 | `--dns` | text | DNS runtime: The dns runtime whose zones are its domains, given their MX, SPF, DKIM and DMARC records. Types: mail. |
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. Types: mail. |
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. Types: mail, storage, idp. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. Types: mail, storage, idp. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. Types: mail. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. Types: mail. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. Types: mail. |

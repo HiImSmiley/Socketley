@@ -450,6 +450,10 @@ Deletes an index and its documents, and waits until it is gone (**search-drop**)
 
 Rewrites an index's segment files into one, and waits until it is done (**search-repair**).
 
+### `search repartition index partitions`
+
+Makes an index again in another number of partitions, 1 to 64, from its documents, beside the one searches still read, then puts it in its place and has every shard open it; waits until it is done (**search-repartition**).
+
 ### `search search index [query]`
 
 The same as *search* **search** *index*, the search runtime named after the command.
@@ -461,6 +465,18 @@ The same as *search* **drop** *index*.
 ### `search-repair search index`
 
 The same as *search* **repair** *index*.
+
+### `search-repartition search index partitions`
+
+The same as *search* **repartition** *index partitions*.
+
+### `mail reindex [user]` / `storage reindex`
+
+Makes a mail runtime's search index of every user (or of one), or a storage runtime's name index of every library, again from what it holds, each shard its share, and says how many it took. Each index is taken away and filled anew in the background; until a user's or a library's is full again, its searches are answered as without **--search-builtin**.
+
+### `search-reindex runtime [user]`
+
+The same as *runtime* **reindex**.
 
 ### `metrics query promql [--at time] | query_range promql [--start] [--end] [--step] | series selector | targets | rules | alerts [--recent] | logs [logql] [--since] [--limit] | stats [--json]`
 

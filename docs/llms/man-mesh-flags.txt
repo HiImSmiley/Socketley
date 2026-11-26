@@ -112,7 +112,11 @@ A pre-auth key, printed once; the coordination keeps only its SHA-256. It is goo
 
 ### `socketley mesh member add name [--hub node] [--public-key key] [--format conf|qr] [--link] [--keepalive seconds] [--tags tags] [--user name]`
 
-A static member and its configuration, as above; the first hub unless **--hub** names one.
+A static member and its configuration, as above; the first hub unless **--hub** names one. With **--idp**, **--user** must name an account of that idp that is not disabled; one it does not know is refused with the accounts nearest to it.
+
+### `socketley mesh member find text`
+
+The idp's accounts whose user name or name starts with or is near *text* (its people search), each with its name and whether it is disabled, to find whom to add a member for.
 
 ### `socketley mesh member list|remove name`
 

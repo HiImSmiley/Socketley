@@ -1,0 +1,133 @@
+# search runtime
+
+Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
+
+A **search** runtime answers full-text, faceted, geo and vector searches over JSON documents. It speaks the Meilisearch API, the Elasticsearch API and the Typesense API on one port, so their clients, SDKs and InstantSearch widgets talk to it unchanged.
+
+```
+socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
+curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
+curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+```
+
+## What it does
+
+- **Finds as you type**: Prefixes from the first letter, typos by Meilisearch's rules, stemming, compound words, CJK dictionaries; ranking rules, synonyms and stop words.
+- **Facets and filters**: Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's `_acl` shows it only to who may see it.
+- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.
+- **Stays on disk**: Segments read in pages through a bounded cache, a journal that loses no acknowledged write, `--keep` for day indexes and `--archive` to S3.
+- **Feeds itself**: `source=db://`, `stream://`, `idp://`, `storage://` and `mail://` keep an index in step with a runtime, each source's rights carried along; `--notify-targets` takes a runtime's events.
+- **Live fields**: `live=online` keeps a value its source changes often (an idp's sessions) as a bitmap a change flips, with no task and no text indexed again.
+- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a Raft cluster of full copies.
+
+## Built into other runtimes
+
+The same library indexes a [mail](rt-mail.txt) runtime's messages for IMAP `SEARCH`, `SORT` and JMAP, a [storage](rt-storage.txt)'s file names for its web search, a [metrics](rt-metrics.txt) runtime's logs for LogQL line filters, an [idp](rt-idp.txt)'s accounts for its people search, and a [cache](rt-cache.txt)'s hashes for `FT.SEARCH`. Each answers only what its asker may read; each keeps it only with `--search-builtin`, or gives its changes to a search runtime with `--search <runtime>`.
+
+## Moving from Meilisearch
+
+Point the SDK or InstantSearch at the runtime's port with a key from `--keys`; tenant tokens are signed with a key as Meilisearch signs them. Copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `POST /indexes/<uid>/documents/fetch` and `POST /indexes/<uid>/documents`; a Meilisearch dump is not read. The runtime's own settings and search parameters start with `x-socketley-`: stemming, compound words and CJK dictionaries per index, disjunctive and hierarchical facets per search.
+
+Request bodies may come compressed (`Content-Encoding` gzip, deflate or br) or chunked, as the SDKs send them; one that opens past `--max-packet` is refused. Of the experimental features, `editDocumentsByFunction` runs the part of Rhai the SDKs use (assignments, templates, `if`/`else`, `doc = ()`, the string, map and array methods), and `chatCompletions` keeps each workspace's settings and an index's `chat` setting, but no model is called: a chat completion answers with an error event. Chat workspaces and webhooks are held in memory and are gone after a restart.
+
+## Works with
+
+A [db](rt-db.txt) or a stream as a source, the [idp](rt-idp.txt) for tenant tokens and its people search, [mail](rt-mail.txt) for its message index, [metrics](rt-metrics.txt) for its log index, and a [storage](rt-storage.txt) for its archive. Coming from Elasticsearch: [Moving from Elasticsearch](elasticsearch.txt).
+
+## Flags
+
+Every flag a search runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+| `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keys` | path | Keys: The keys that may call it, one per line: name and secret, plus admin for Meilisearch's master key. |
+| `--anonymous` |  | Anonymous: Anyone may call it without a key, as Meilisearch without a master key; only for a port no other machine reaches. |
+| `--origins` | list | Origins: The web origins a browser may call it from; * (any) unless given. |
+| `--dir` | path | Directory: Where the indexes, tasks and keys are kept; <state>/search/<name> unless given. |
+| `--max-packet` | size | Max request: The largest request body a client may send; 100M unless given. |
+| `--query-timeout` | duration | Query timeout: The longest one search may take; 5s unless given. |
+| `--apis` | list | APIs: The search APIs the port answers in, each request told apart by its path: meilisearch, elasticsearch, typesense; meilisearch and elasticsearch unless given. |
+
+**Replication**
+
+| flag | value | what it does |
+|---|---|---|
+| `--replicate` | text | Copy of: The http or https address of the search runtime this one follows; a copy answers searches and refuses writes. |
+| `--replicate-key` | path | Its key: A file holding an admin key of that search runtime. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each index's files are copied to; with --keep an old day index is kept there and read back when asked for. |
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: Make it a node of a search cluster whose writes go through one Raft log. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--scrub` | duration | Scrub every: Read every segment file back once in this long and check it; never unless given. |
+
+**Search**
+
+| flag | value | what it does |
+|---|---|---|
+| `--keep` | duration | Keep day indexes: How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given. |
+| `--cache` | size | Cache: Memory for the documents opened from disk most recently; 256M unless given. |
+| `--max-bytes` | size | Quota: The most bytes every index takes on the disk together; a write past it fails. |
+| `--notify-targets` | path | Event targets: Who is told of each task that ends and of the quota reached, one `name url` a line. |
+| `--schema` | path | Schema: Indexes declared a line each: name, access, then pk=, search=, filter=, sort=, facets= and the like; read again when it changes. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens act as tenant tokens. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes as tenant tokens. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: When a write is on the disk before its task succeeds: always, every second, or never. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-search-flags.txt

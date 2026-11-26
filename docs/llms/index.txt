@@ -28,6 +28,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [metrics](rt-metrics.txt): Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs (compared with Prometheus, VictoriaMetrics)
 - [mqtt](rt-mqtt.txt): MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rules (compared with Mosquitto)
 - [proxy](rt-proxy.txt): HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI (compared with HAProxy, nginx)
+- [search](rt-search.txt): Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs (compared with Meilisearch, Elasticsearch, Typesense)
 - [server](rt-server.txt): TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path (compared with Node.js (ws, uWebSockets.js), Go, nginx)
 - [storage](rt-storage.txt): S3 object storage over a directory, with versioning, replication, a web drive and git (compared with MinIO)
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)

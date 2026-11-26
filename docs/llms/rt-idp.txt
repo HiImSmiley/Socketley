@@ -60,6 +60,13 @@ Every flag a idp runtime takes, by group.
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. |
 
+**Mail**
+
+| flag | value | what it does |
+|---|---|---|
+| `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
+| `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
+
 ## Benchmarks
 
 A ratio (×) is how many times better socketley did: more per second, or less time, memory or CPU; above 1× socketley is ahead. The range in brackets is the lowest and highest ratio across the passes.

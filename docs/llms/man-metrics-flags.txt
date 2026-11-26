@@ -122,7 +122,7 @@ A file with the bucket's **access_key** and **secret_key**, and also **region** 
 
 - **/api/v1/query**, **query_range**, **series**, **labels**, **label/***name***/values**, **metadata**, **targets**, **rules**, **alerts**, **status/buildinfo**, **status/runtimeinfo** and **query_exemplars**, by GET or a POSTed form, answered in Prometheus's envelope;
 - **/-/healthy** and **/-/ready**;
-- with **--logs**, **/loki/api/v1/query_range**, **query**, **labels** and **label/***name***/values**;
+- with **--logs**, **/loki/api/v1/query_range**, **query**, **labels** and **label/***name***/values**; a line filter **|=** or **|~** reads only the lines whose trigrams hold its text's (or the regex's required ones), kept per day file as it is first read and beside a day that is over (*day*.log.grams); **!=** and **!~** read every line; **| json** and **| logfmt** make a line's fields its labels (nested JSON joined by **_**, a name a stream already has given **_extracted**, a line that is no JSON marked **__error__=JSONParserErr**), for label filters after them (**| status >= 500**, **| path =~ "/api.*"**) and for the groupings of metric queries;
 - **/metrics**, with the runtime's own figures.
 
 A Grafana data source of type Prometheus is pointed at **https://***domain* or **http://127.0.0.1:***port*, with the key as Basic auth or a Bearer header. The PromQL is Prometheus's:

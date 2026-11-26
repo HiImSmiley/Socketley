@@ -366,7 +366,7 @@ Called when the member count of a group changes (cluster only).
 
 - More in the manual: **Runtime Methods (in Lua)** (man-lua-configuration.txt): -- Every type self.name -- Runtime name (read-only) self.port -- Port number (read-only) self.state -- Current state (read-only) self.type -- Runtime type (read-only) self.connections() -- Current con
 
-- More in the manual: **Global Functions** (man-lua-configuration.txt): socketley.log(msg) # Writes one line to the daemon's log at INFO level, prefixed with the name of the runtime that wrote it: [12:04:31] [INFO] [lua my-server] ...
+- More in the manual: **Global Functions** (man-lua-configuration.txt): socketley.idp.find_users( idp , text [, {limit = n }] [, callback ]) # Finds accounts of the idp runtime named idp as its people search does ( GET /users ), seen as an admin sees them: a list of table
 
 - More in the manual: **Runtime Management API** (man-lua-configuration.txt): Create, start, stop, and remove runtimes from Lua scripts: socketley.create(type, name, config) -- Create runtime socketley.start(name) -- Start runtime socketley.stop(name) -- Stop runtime socketley.
 

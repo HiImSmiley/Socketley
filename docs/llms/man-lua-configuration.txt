@@ -1210,6 +1210,14 @@ Making **get** return **nil** for an absent key would answer the question, but i
 
 ## Global Functions
 
+#### `socketley.idp.find_users(idp, text [, {limit = n}] [, callback])`
+
+Finds accounts of the idp runtime named *idp* as its people search does (**GET /users**), seen as an admin sees them: a list of tables with **sub**, **username**, **name**, **picture**, **email**, **hidden** and **disabled**, or nil and why. With a callback it returns at once and the callback gets the same; without, the script waits while the runtime goes on serving.
+
+#### `socketley.idp.find_groups(idp, text [, {limit = n}] [, callback])`
+
+The same for the groups the accounts are in (**GET /groups**): a list of tables with **name** and **members**.
+
 #### `socketley.log(msg)`
 
 Writes one line to the daemon's log at **INFO** level, prefixed with the name of the runtime that wrote it: **[12:04:31] [INFO] [lua my-server] ...**. The line goes through the daemon's logger, so **log_level** in the configuration file can suppress it like any other message. At the default level, every line is shown. Every Lua diagnostic carries the same **[lua <runtime>]** prefix. The prefix is what separates two scripts that share one stderr. Two runtimes often share one script file, so the file name in an error does not identify the runtime.
