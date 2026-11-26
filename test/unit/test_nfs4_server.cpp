@@ -2280,3 +2280,69 @@ TEST_CASE("a courteous server (RFC 8881 8.3): an expired client's open or lock i
     a.st.clients[e.client_id].renewed_ms -= 3 * static_cast<int64_t>(a.cfg.lease_secs) * 1000;
     CHECK(lock_op(f, "cour2.txt", op_lock, of.sid, true, 5, 1).status == ok);
 }
+
+TEST_CASE("READ_PLUS gives a file's bytes as data and its end, and IO_ADVISE takes hints it follows none of (RFC 7862 "
+          "15.5, 15.10)")
+{
+    // No pynfs test and no Linux client in these tests asks either; a 4.2 client may.
+    client a;
+    a.open_session();
+    a.store.objects["r.txt"] = "read plus, whole";
+    const std::string anonymous(16, '\0');
+    const auto read_plus = [&a, &anonymous](uint64_t off, uint32_t len)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "r.txt", n));
+        w.u32(op_read_plus);
+        w.fixed(anonymous);
+        w.u64(off);
+        w.u32(len);
+        return a.run(w.out(), n + 1, 2);
+    };
+    {
+        result r = read_plus(0, 4096);
+        skip_to_file(r);
+        REQUIRE(r.next(op_read_plus, ok));
+        CHECK(r.r->boolean());          // eof: the read reached the end
+        REQUIRE(r.r->u32() == 1);       // one part
+        CHECK(r.r->u32() == content_data);
+        CHECK(r.r->u64() == 0);
+        CHECK(r.r->opaque(4096) == "read plus, whole");
+    }
+    {
+        // From the middle, short of the end: the part starts where it was asked, and it is no end.
+        result r = read_plus(5, 4);
+        skip_to_file(r);
+        REQUIRE(r.next(op_read_plus, ok));
+        CHECK(!r.r->boolean());
+        REQUIRE(r.r->u32() == 1);
+        CHECK(r.r->u32() == content_data);
+        CHECK(r.r->u64() == 5);
+        CHECK(r.r->opaque(16) == "plus");
+    }
+    {
+        // Past the end: the end, and nothing of the file.
+        result r = read_plus(100, 10);
+        skip_to_file(r);
+        REQUIRE(r.next(op_read_plus, ok));
+        CHECK(r.r->boolean());
+        CHECK(r.r->u32() == 0);
+    }
+    {
+        // IO_ADVISE (stateid, offset, count, hints): taken, and the hints it will follow none.
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "r.txt", n));
+        w.u32(op_io_advise);
+        w.fixed(anonymous);
+        w.u64(0);
+        w.u64(4096);
+        w.u32(1);
+        w.u32(1u << 4);   // IO_ADVISE4_SEQUENTIAL
+        result r = a.run(w.out(), n + 1, 2);
+        skip_to_file(r);
+        REQUIRE(r.next(op_io_advise, ok));
+        CHECK(r.r->u32() == 0);
+    }
+}
