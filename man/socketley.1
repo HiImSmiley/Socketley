@@ -1525,6 +1525,9 @@ An agent that is invited again gets a new invitation.
 A UDP service carries each visitor's datagrams to the agent as a separate
 flow, and carries the answers back.
 It forgets a flow that has been silent for a minute.
+A service holds 1024 flows at once; one more takes the place of the flow
+that has been silent longest, a flow the service never answered before one
+it did.
 It drops a datagram rather than queue it while the agent is away or the
 agent's link is full.
 An HTTP service with
@@ -9557,6 +9560,18 @@ made again from the hashes after a start. A SCHEMA field named
 indexed; an array it ends at gives each item (each a tag, for TAG). A value that
 is no JSON document gives the field nothing. A cache of several shards refuses
 FT.* for now.
+A count (PREFIX, STOPWORDS, RETURN, PARAMS, GROUPBY, REDUCE, SORTBY, a VECTOR
+field's attributes) is a whole number no larger than the arguments after it,
+and anything else is an error; LIMIT takes an offset and a number of 0 to
+1,000,000, DIM 1 to 32,768, KNN 1 to 10,000 neighbours, and a query nests at
+most 128 deep.
+The index follows a hash however it changes: a RESP command, the line
+protocol, a script, its TTL, the memory limit.
+FT.DROPINDEX with DD deletes the index's hashes as DEL does, so the journal
+and the followers have it; a cache in
+.B readonly
+mode refuses the FT.* commands that write (CREATE, ALTER, DROPINDEX,
+SYNUPDATE, DICTADD, DICTDEL).
 .RE
 .PP
 .B Connection and server
@@ -9576,8 +9591,13 @@ after CLIENT CACHING NO; with NOLOOP not for its own writes.
 A flush, an eviction and an expiry are told too, a flush or an eviction as the
 whole keyspace.
 The invalidation is a push on a RESP3 connection, a message on
-__redis__:invalidate to a REDIRECT target, and nothing to a RESP2 connection
-without one, as in Redis.
+__redis__:invalidate to a RESP2 REDIRECT target once it has subscribed to
+something, and nothing to a RESP2 connection without one, as in Redis.
+A redirect ends when its target's connection does: CLIENT TRACKINGINFO then
+says broken_redirect, and the next connection to get that id is told nothing.
+A connection that does not read its invalidations is closed once
+.B \-\-write\-buffer
+of them are queued, as a subscriber is.
 A write pays one test for it while no connection tracks.
 A sharded cache refuses CLIENT TRACKING: a key is written on its own shard's
 process, which a tracker on another does not see.

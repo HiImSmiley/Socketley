@@ -40,6 +40,22 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- **`WATCH` sees every writer**: `EXEC` committed over a key written through the line protocol (`socketley send`, a
+  server with `--cache`, another runtime, a follower's stream), by the cache's own script, or taken by its TTL or
+  the memory limit, because only a RESP command marked a watched key; two line-protocol clients never aborted each
+  other. All of them abort the transaction now, a key's expiry as in Redis since 6.0.9.
+- A cache's `FT.*` index follows every change of a hash: one written or deleted over the line protocol or by the
+  cache's script was not taken up, and one that expired, was evicted or was taken by a command of another type
+  (`SUNIONSTORE` onto its key) stayed a hit with no fields. An `EVAL` no longer has the next `FT.*` command read
+  every hash again; a script's and a transaction's writes are taken up key by key.
+- `FT.ALTER` with a definition that is refused leaves the index as it was, where it was gone until the next start,
+  and the `FT.*` definitions kept beside a cache's dump read back as written whatever bytes a name holds (a name
+  with a newline or 0x1f came back as other definitions).
+- A `GET` of 64 KiB or more on a `HELLO 3` or tracked connection arrives as stored when the socket takes it in
+  parts: the unsent rest was read as a RESP2 reply to convert, so a value of RESP2-looking bytes came out shorter
+  than its length and shifted every later reply, and a rest beginning with `-` left the read untracked.
+- `SRANDMEMBER key <count>` with a count past 2^64 / 3 answers the whole set, where it answered "value is out of
+  range".
 - `sdk/socketley-config --cflags` tells sol2 not to look for a `<lua.hpp>`, as the engine's own build does: on a
   system with another Lua's headers (Arch's 5.5 in /usr/include) a program built against the SDK failed in sol2's
   headers ("unsupported Lua version").
@@ -157,6 +173,33 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+
+- **A cache's `FT.*` reads every count whole and nests a query no deeper than 128**: a negative or oversized count
+  (`FT.CREATE x PREFIX -1 ...`, `STOPWORDS -2`, `FT.SEARCH i * RETURN -2`, `PARAMS`, `GROUPBY`, `REDUCE`, `SORTBY`)
+  read outside the command's arguments or stepped back onto the same word for ever, and a query of thousands of `(`
+  or `@field:` ran the worker off its stack; any client could end or hold the cache with one command. Such a count
+  is an error now, `LIMIT` takes 0 to 1,000,000, `DIM` 1 to 32,768 and `KNN` 1 to 10,000 neighbours.
+- **`CLIENT TRACKING ... REDIRECT` takes a connection id and nothing else**: an id past 2^63 wrapped, passed the
+  bound and indexed the connection table far outside it, which ended the worker. An invalidation reaches a RESP2
+  redirect target only once it has subscribed, as in Redis, where any client could put `message` arrays into
+  another client's replies; a redirect ends with its target's connection, so the next connection to get that id is
+  told nothing (`broken_redirect`); a tracker or target that stops reading is closed at `--write-buffer` like a
+  subscriber, where its queue grew without bound; and a key keeps one reader a connection id, not one a connection
+  that ever read it.
+- **`FT.DROPINDEX ... DD` deletes as `DEL` does, and a read-only cache refuses the `FT.*` verbs that write**: the
+  hashes were removed in memory only -- back after a restart from the journal, still on every follower -- and
+  `--mode readonly` obeyed `FT.CREATE`, `FT.ALTER`, `FT.DROPINDEX`, `FT.SYNUPDATE` and `FT.DICTADD`/`DICTDEL`.
+- **A cache script cannot write into the `coroutine` table**: it was left out of the read-only stand-ins the other
+  library tables have, so one client's `EVAL` could leave a value or a replaced function there for every later
+  script of every client.
+- **A tunnel's UDP service keeps taking new visitors when its flow table is full**: 1024 datagrams from made-up
+  source addresses a minute shut every new visitor out, and at the agent one service's flows filled the table of
+  all. A full table gives up its longest-silent flow, one the service never answered first, and the agent counts
+  each service's flows apart.
+- **An entrance relaying SMB over QUIC survives the storage closing first**: the relay freed its leg inside the
+  completion that saw the storage's end and went on reading it, which ended the proxy's shard and every connection
+  on it. A leg is freed once the completion that ends it has returned, and legs the ring still holds at a stop
+  keep their memory.
 
 - **A search runtime's Elasticsearch API holds tenant tokens and idp tokens to their filters**: a tenant token's
   `searchRules` filter and an idp token's `x-socketley-tenantFilter` held on the Meilisearch API only, so the same
