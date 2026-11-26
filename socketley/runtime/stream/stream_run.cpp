@@ -1,6 +1,7 @@
 #include "stream_run.h"
 #include "stream_disk.h"
 #include "stream_node_frames.h"
+#include "../../shared/ipc/exit_bound.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -581,6 +582,10 @@ void stream_run::stop()
             fence_node(m_node_number, "this node");
             mark_stopped(m_node_number, true);
             m_leave_committed = false;
+            // Its worker stays until they are committed (or the leave's deadline), not 10 ms.
+            socketley::hold_exit = true;
+            if (socketley::widen_exit_bound)
+                socketley::widen_exit_bound(socketley::leave_exit_bound_sec);
             if (m_leave_slow_ms > 0)
                 m_leave_propose_at_ms = wall::now_ms_coarse() + m_leave_slow_ms;
             else
@@ -611,9 +616,13 @@ void stream_run::propose_leave()
     m_stopped = false;
     save_topics(why);
     m_stopped = true;
-    when_meta_done([this, alive = m_alive](bool) {
-        if (*alive)
-            m_leave_committed = true;
+    // Committed only when they were: a proposal that failed leaves the node at the deadline. Either way the worker
+    // may go now, there being nothing more to wait for.
+    when_meta_done([this, alive = m_alive](bool ok) {
+        if (!*alive)
+            return;
+        m_leave_committed = ok;
+        socketley::hold_exit = false;
     });
 }
 
@@ -630,6 +639,7 @@ bool stream_run::drained()
             wall::now_ms_coarse() < m_leave_deadline_ms)
             return false;
         m_leaving = false;
+        socketley::hold_exit = false;
         if (m_cluster)
             m_cluster->stop();
     }

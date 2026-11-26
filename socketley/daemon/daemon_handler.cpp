@@ -10025,6 +10025,9 @@ void daemon_handler::reconcile_proxy_workers()
                                    !static_cast<const cache_instance*>(ph)->get_persistent().empty()) ||
                                   (ph->get_type() == runtime_mqtt &&
                                    !static_cast<const mqtt_instance*>(ph)->get_persistent().empty()));
+        // A stream node of a cluster may stay until its own leave is committed (socketley::hold_exit).
+        const bool leaves = ph && ph->get_type() == runtime_stream &&
+            !static_cast<const stream_instance*>(ph)->get_nodes().empty();
         const std::string runtime = ph ? std::string(ph->get_name()) : std::string{};
         sup->shutdown();
         // shutdown() reaps only a child that was already gone, so this is the
@@ -10032,7 +10035,9 @@ void daemon_handler::reconcile_proxy_workers()
         if (const pid_t p = sup->release_pid(); p > 0)
         {
             m_orphan_workers.push_back({p, std::chrono::steady_clock::now(), false,
-                std::chrono::seconds(dumps ? socketley::dump_exit_bound_sec : 5), runtime,
+                std::chrono::seconds(dumps    ? socketley::dump_exit_bound_sec
+                                     : leaves ? socketley::leave_exit_bound_sec
+                                              : 5), runtime,
                 sup->shard_index()});
             watch_exit(p);
         }
