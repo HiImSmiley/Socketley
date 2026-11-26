@@ -1049,6 +1049,14 @@ Three more come with the fleet:
   open SMB session ends within a second of its user's removal, and an FTP
   session is its user. An SFTP sign-in by a password the idp checks opens its
   channel, which it never did.
+- **An SMB client's compound no longer runs inside the command that ended what it
+  waited on**: a `CHANGE_NOTIFY` or waiting `LOCK` with a related
+  `TREE_DISCONNECT` or `LOGOFF` behind it, then a `TREE_DISCONNECT` or `LOGOFF`
+  of the client's own, ran the related one inside the other, which went on to
+  erase the tree or session the related one had freed. Any signed-in client, a
+  guest too, ended the storage's worker that way, and every client's S3 and
+  drives with it. The rest of such a compound runs once the command that ended
+  its wait is over, and a `LOGOFF` looks its session up again after its answer.
 
 ### Added
 

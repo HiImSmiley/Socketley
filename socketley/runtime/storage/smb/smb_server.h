@@ -567,6 +567,22 @@ private:
     std::string framed_joined(work& w);
     std::string framed_in_place(work& w);
     void dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
+    void dispatch_one(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
+    // How many holds there are, and the rest of the compounds whose waiting command was ended under them: run when
+    // the outermost hold ends, never inside what ended it, which may use a session or tree the rest takes away.
+    uint32_t m_dispatching{0};
+    std::vector<std::function<void()>> m_after_due;
+    // Held while a command is dispatched and by whatever else ends waiting requests (a CLOSE's answer, a server's
+    // close, the end of a session): what it ends goes on after it.
+    struct holding_after
+    {
+        connection& c;
+        std::shared_ptr<bool> alive;
+        explicit holding_after(connection& conn) : c(conn), alive(conn.m_alive) { ++c.m_dispatching; }
+        ~holding_after();
+        holding_after(const holding_after&) = delete;
+        holding_after& operator=(const holding_after&) = delete;
+    };
 
     void do_negotiate(std::string_view msg, reply r);
     void do_smb1_negotiate(bool any, reply r);
@@ -671,8 +687,9 @@ private:
     // How many wait on `channel` (max_pending); the reads of pipe `vid` that wait given what it has.
     size_t pending_on(uint32_t channel) const;
     void serve_pipe_reads(uint64_t vid);
-    // Every waiting request that `which` picks answered with `status`, as a CLOSE or a CANCEL ends it.
-    void end_waiting(const std::function<bool(const waiting&)>& which, uint32_t status);
+    // Every waiting request that `which` picks answered with `status`, as a CLOSE or a CANCEL ends it: under a hold,
+    // so the rest of an ended request's compound runs after the caller, never under what the caller still uses.
+    void end_waiting(const holding_after& held, const std::function<bool(const waiting&)>& which, uint32_t status);
     // Each lock and CREATE that waits tried again, after another open's locks or leases changed.
     void retry_locks();
     // What the oplocks a client sees stand for in the table's lease states.

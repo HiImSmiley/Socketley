@@ -905,9 +905,10 @@ void connection::close_by_server(uint64_t vid)
     const auto it = m_opens.find(vid);
     if (it == m_opens.end())
         return;
-    end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
-    end_waiting([vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
-    end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::file_closed);
+    const holding_after hold(*this);
+    end_waiting(hold, [vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
+    end_waiting(hold, [vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
+    end_waiting(hold, [vid](const waiting& p) { return p.vid == vid; }, status::file_closed);
     let_go(it->second);
     drop_open(vid);
 }
@@ -1654,9 +1655,14 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
         else
             (m_push ? m_push : m_send)(std::move(out));
     }
-    // The related operations that waited for it go on.
+    // The related operations that waited for it go on: once whatever ended it is over, where that holds them back.
     if (p.after)
-        p.after();
+    {
+        if (m_dispatching)
+            m_after_due.push_back(p.after);
+        else
+            p.after();
+    }
 }
 
 size_t connection::pending_on(uint32_t channel) const
@@ -1689,7 +1695,7 @@ void connection::serve_pipe_reads(uint64_t vid)
     }
 }
 
-void connection::end_waiting(const std::function<bool(const waiting&)>& which, uint32_t st)
+void connection::end_waiting(const holding_after&, const std::function<bool(const waiting&)>& which, uint32_t st)
 {
     std::vector<uint64_t> ids;
     for (const auto& [aid, p] : m_pending)
@@ -1923,9 +1929,10 @@ bool connection::begin_reauth()
 
 void connection::end_session(uint64_t sid)
 {
+    const holding_after hold(*this);
     m_reauth_saved.erase(sid);
-    end_waiting([sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
-    end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
+    end_waiting(hold, [sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
+    end_waiting(hold, [sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
     const uint64_t now = m_now() / 10000 - 11644473600000ull;
     for (auto it = m_opens.begin(); it != m_opens.end();)
     {
@@ -1967,7 +1974,34 @@ void connection::closing()
 
 // ─── Dispatch ───────────────────────────────────────────────────────────────
 
+connection::holding_after::~holding_after()
+{
+    if (!*alive)
+        return;
+    if (c.m_dispatching > 1)
+    {
+        --c.m_dispatching;
+        return;
+    }
+    // What it ended goes on now, each in turn and still held, so what one of them ends in its turn joins the line.
+    for (size_t i = 0; i < c.m_after_due.size(); ++i)
+    {
+        const std::function<void()> f = std::move(c.m_after_due[i]);
+        f();
+        if (!*alive)
+            return;
+    }
+    c.m_after_due.clear();
+    --c.m_dispatching;
+}
+
 void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
+{
+    const holding_after hold(*this);
+    dispatch_one(w, h, msg, std::move(r));
+}
+
+void connection::dispatch_one(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
 {
     const auto c = static_cast<cmd>(h.command);
     // What one session sealed speaks for that session alone, or its keys would vouch for another's unsigned requests.
@@ -2040,10 +2074,13 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
                 complete(h.async_id, status::cancelled, {});
         }
         else
-            end_waiting([&h](const waiting& p)
+        {
+            const holding_after hold(*this);
+            end_waiting(hold, [&h](const waiting& p)
             {
                 return p.req.message_id == h.message_id && p.req.session_id == h.session_id;
             }, status::cancelled);
+        }
         r(status::success, {});
         return;
     }
@@ -2057,8 +2094,9 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     if (c == cmd::logoff)
     {
         const uint64_t sid = se.id;
-        end_waiting([sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
-        end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::range_not_locked);
+        const holding_after hold(*this);
+        end_waiting(hold, [sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
+        end_waiting(hold, [sid](const waiting& p) { return p.req.session_id == sid; }, status::range_not_locked);
         std::erase_if(m_opens, [this, sid](auto& p)
         {
             if (p.second.session != sid)
@@ -2067,13 +2105,17 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
             unindex_lease(p.second);
             return true;
         });
-        // The answer is signed with the session's key, so the session goes once it is made.
+        // The answer is signed with the session's key, so the session goes once it is made; the rest of its compound
+        // runs inside r() and may have taken the session away already (a second LOGOFF), so it is looked up again.
         r(status::success, build_empty());
-        if (se.valid)
-            m_store.signed_out(se.who);
-        if (se.valid && !se.guest)
-            farewell(sid, se.keys.signing);
-        m_sessions.erase(sid);
+        if (const auto gone = m_sessions.find(sid); gone != m_sessions.end())
+        {
+            if (gone->second.valid)
+                m_store.signed_out(gone->second.who);
+            if (gone->second.valid && !gone->second.guest)
+                farewell(sid, gone->second.keys.signing);
+            m_sessions.erase(gone);
+        }
         return;
     }
     if (c == cmd::tree_connect)
@@ -2097,11 +2139,14 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     {
         const uint64_t sid = se.id;
         const uint32_t tid = h.tree_id;
-        end_waiting([sid, tid](const waiting& p)
+        // What waits on the tree ends here; the rest of a compound behind it runs once this command is over, never
+        // inside it, where a related TREE_DISCONNECT or LOGOFF took `t` and `se` away (audit full-1 H1).
+        const holding_after hold(*this);
+        end_waiting(hold, [sid, tid](const waiting& p)
                     {
                         return p.notify && p.req.session_id == sid && p.req.tree_id == tid;
                     }, status::notify_cleanup);
-        end_waiting([sid, tid](const waiting& p) { return p.req.session_id == sid && p.req.tree_id == tid; },
+        end_waiting(hold, [sid, tid](const waiting& p) { return p.req.session_id == sid && p.req.tree_id == tid; },
                     status::range_not_locked);
         std::erase_if(m_opens, [this, sid, tid, &se](auto& p)
         {
@@ -4881,10 +4926,11 @@ void connection::tick()
     for (const auto& [id, se] : m_sessions)
         if (se.valid && !se.who.guest && !m_store.still_signed_in(se.who))
             gone.push_back(id);
+    const holding_after hold(*this);
     for (const uint64_t sid : gone)
     {
         // What it waits on is answered as a deleted session's, and its files are let go as a LOGOFF lets them.
-        end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
+        end_waiting(hold, [sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
         std::erase_if(m_opens, [this, sid](auto& p)
         {
             if (p.second.session != sid)
@@ -5373,7 +5419,8 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
     // smb2.notify.rmdir), rather than waiting for a change that cannot come.
     if (c.action == fs::change_action::removed && c.key == folder)
     {
-        end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::delete_pending);
+        const holding_after hold(*this);
+        end_waiting(hold, [vid](const waiting& p) { return p.notify && p.vid == vid; }, status::delete_pending);
         return;
     }
     // A name as the watch sees it: below its folder, a child of it unless it watches the tree; empty when not seen.
@@ -5511,9 +5558,10 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         {
             // A lock that waits on this open ends with it, never having been granted (smbtorture's cancel).
             // A CHANGE_NOTIFY on it ends with NOTIFY_CLEANUP (MS-SMB2 3.3.5.10), a lock that waited unlocked.
-            end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
-            end_waiting([vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
-            end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
+            const holding_after hold(*this);
+            end_waiting(hold, [vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
+            end_waiting(hold, [vid](const waiting& p) { return p.pipe_read && p.vid == vid; }, status::pipe_broken);
+            end_waiting(hold, [vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
             drop_open(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
         };

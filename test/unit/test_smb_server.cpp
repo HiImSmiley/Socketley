@@ -3429,3 +3429,71 @@ TEST_CASE("on SMB 3 a connection that does multichannel has its LOCKs replayed o
     CHECK(c.lock(f, take, nullptr, 0x11) == status::success);
     REQUIRE(c.close(f) == status::success);
 }
+
+TEST_CASE("a TREE_DISCONNECT that ends a waiting LOCK runs the rest of that LOCK's compound after it, never inside it "
+          "(audit full-1 H1: a related TREE_DISCONNECT of the same tree erased it under the outer one)")
+{
+    client a;
+    client b(&a.store);
+    signed_in(a, "files");
+    signed_in(b, "files");
+    a.store.objects["w.bin"] = "w";
+    file_id wa, wb;
+    REQUIRE(a.create("w.bin", disp_open, 0, wa) == status::success);
+    REQUIRE(b.create("w.bin", disp_open, 0, wb) == status::success);
+    REQUIRE(a.lock(wa, {{0, 1, lock_exclusive | lock_fail_immediately}}) == status::success);
+    // Frame A: b's LOCK of a's range, which waits, and a TREE_DISCONNECT related to it, which waits behind it.
+    std::string lk;
+    p16(lk, 48);
+    p16(lk, 1);
+    p32(lk, 0);
+    lk += client::id_bytes(wb);
+    p64(lk, 0);
+    p64(lk, 1);
+    p32(lk, lock_exclusive);
+    p32(lk, 0);
+    std::string tdis;
+    p16(tdis, 4);
+    p16(tdis, 0);
+    using st = std::vector<uint32_t>;
+    REQUIRE(compound_statuses(b, {{cmd::lock, lk}, {cmd::tree_disconnect, tdis, true}}) == st{status::pending});
+    // Frame B: the tree disconnected. Its end of the LOCK answers the LOCK, then this TREE_DISCONNECT is done, and
+    // only then does frame A's go on -- finding the tree gone. Before, frame A's ran inside this one and erased the
+    // tree this one went on to erase (a use after free; it answered SUCCESS first).
+    CHECK(compound_statuses(b, {{cmd::tree_disconnect, tdis}}) ==
+          st{status::range_not_locked, status::success, status::network_name_deleted});
+}
+
+TEST_CASE("a LOGOFF that ends a waiting LOCK runs the rest of that LOCK's compound after it, and a LOGOFF behind a "
+          "LOGOFF in one compound finds the session there once (audit full-1 H1)")
+{
+    client a;
+    client b(&a.store);
+    signed_in(a, "files");
+    signed_in(b, "files");
+    a.store.objects["w.bin"] = "w";
+    file_id wa, wb;
+    REQUIRE(a.create("w.bin", disp_open, 0, wa) == status::success);
+    REQUIRE(b.create("w.bin", disp_open, 0, wb) == status::success);
+    REQUIRE(a.lock(wa, {{0, 1, lock_exclusive | lock_fail_immediately}}) == status::success);
+    std::string lk;
+    p16(lk, 48);
+    p16(lk, 1);
+    p32(lk, 0);
+    lk += client::id_bytes(wb);
+    p64(lk, 0);
+    p64(lk, 1);
+    p32(lk, lock_exclusive);
+    p32(lk, 0);
+    const std::string off("\x04\0\0\0", 4);
+    using st = std::vector<uint32_t>;
+    REQUIRE(compound_statuses(b, {{cmd::lock, lk}, {cmd::logoff, off, true}}) == st{status::pending});
+    // The LOCK's end, this LOGOFF, and only then the LOGOFF behind the LOCK, whose session is gone. Before, that one
+    // ran inside this one and erased the session this one went on to read and erase (it answered SUCCESS first).
+    CHECK(compound_statuses(b, {{cmd::logoff, off}}) ==
+          st{status::range_not_locked, status::success, status::user_session_deleted});
+    // Two in one compound: the second runs while the first is answered, and the first looks the session up again.
+    CHECK(compound_statuses(a, {{cmd::logoff, off}, {cmd::logoff, off, true}}) == st{status::success, status::success});
+    file_id again;
+    CHECK(a.create("w.bin", disp_open, 0, again) == status::user_session_deleted);
+}
