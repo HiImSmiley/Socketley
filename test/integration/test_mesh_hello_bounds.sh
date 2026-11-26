@@ -10,6 +10,8 @@
 #   * a hub with a [Interface] PostUp line handed to a static member's configuration
 #   * a node that names another node's key taking that node off every peer list
 #   * reports changing in every message rebuilding every netmap each time, also from a node waiting for approval
+#   * a hub whose lines follow a NUL, which inet_pton does not read past, handed to a member's configuration
+#   * a stranger's hostname with a line break writing a second line into the daemon's log
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -36,10 +38,21 @@ port, cred, hub = int(sys.argv[1]), sys.argv[2], sys.argv[3].encode().decode('un
 st, why = mesh_stub.MeshStub('127.0.0.1', port, cred).register(hub=hub)
 print(st)" "$P" "${2:-$K}" "$1"); }
 
+# A stranger needs only the coordination's public key for its hello to be read: its hostname is said as a label, in
+# the first refusal's line, since an address's later ones within the minute are counted, not said.
+(cd "$HERE" && python3 -c "
+import sys, mesh_stub
+s = mesh_stub.MeshStub('127.0.0.1', int(sys.argv[1]), sys.argv[2])
+s.credential = ''
+print(s.register(hostname='x\"\n2026-11-26 12:00:00 [INFO] mesh hc: node \"admin\" approved')[0])" "$P" "$K") >/dev/null
+sleep 0.3
+check "a refused stranger's hostname adds no line of its own to the log" "0" "$(grep -c '^2026-11-26 12:00:00 \[INFO\] mesh hc: node "admin" approved' "$SOCKETLEY_DLOG")"
+check "and is said as the label it would be" "1" "$(grep -c 'refused a registration of "x-2026-11-26-12-00-00-info-mesh-hc-node-admin-approved"' "$SOCKETLEY_DLOG")"
 KEYS_BEFORE=$("$BIN" hc key list 2>&1 | grep -c .)
 check "a hub with a newline and a key line is refused" "403" "$(run 'x\nkey kaaaaaa 0000000000000000000000000000000000000000000000000000000000000000 1 0 tag:a - 0 1')"
 check "a hub with a blank is refused" "403" "$(run 'a b')"
 check "a hub with a PostUp line is refused" "403" "$(run '198.51.100.7:51820\n[Interface]\nPostUp = id')"
+check "a hub with lines behind a NUL is refused" "403" "$(run '198.51.100.7\x00\n[Interface]\nPostUp = id\n#:51820')"
 check "a hub that is a host:port is taken" "101" "$(run '198.51.100.7:51820')"
 "$BIN" stop hc >/dev/null 2>&1; "$BIN" start hc >/dev/null 2>&1
 for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$P/.mesh/info" && break; sleep 0.1; done

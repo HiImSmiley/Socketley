@@ -14,6 +14,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/net/peer_uid.h"
 #include "../../shared/net/wg_config.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
@@ -44,6 +45,9 @@ constexpr int64_t one_time_s = 600;
 struct front_conn : http::server_conn
 {
     std::shared_ptr<link> l;
+    // Whether the far end is the entrance or another process of this user, root or the daemon's account, whose
+    // X-Forwarded-For is believed: -1 until a request carries the field, then learnt once for the connection.
+    int8_t forwards{-1};
 };
 
 std::string_view header_of(std::string_view head, std::string_view name)
@@ -387,7 +391,7 @@ void control_run::answer(const std::shared_ptr<http::server_conn>& c, int status
     c->in.clear();
 }
 
-std::string control_run::client_of(const http::server_conn& c, std::string_view head) const
+std::string control_run::client_of(http::server_conn& c, std::string_view head) const
 {
     char buf[INET6_ADDRSTRLEN] = {};
     if (c.peer.ss_family == AF_INET)
@@ -395,14 +399,18 @@ std::string control_run::client_of(const http::server_conn& c, std::string_view 
     else if (c.peer.ss_family == AF_INET6)
         ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(c.peer).sin6_addr, buf, sizeof buf);
     std::string ip = buf;
-    // Only the entrance on this machine is trusted to name the client; anyone else's header is theirs to write.
-    if (ip == "127.0.0.1" || ip == "::1" || ip == "::ffff:127.0.0.1")
+    // Only the entrance on this machine is trusted to name the client: a process of this user, root or the daemon's
+    // account (peer_uid.h), not any local user who connects to the port and writes the header himself.
+    std::string_view xff = header_of(head, "x-forwarded-for");
+    if (!xff.empty() && socketley::is_entrance_hop(c.peer))
     {
-        std::string_view xff = header_of(head, "x-forwarded-for");
+        auto& f = static_cast<front_conn&>(c);
+        if (f.forwards < 0)
+            f.forwards = socketley::peer_forwards(c.fd, c.peer) ? 1 : 0;
         if (const size_t comma = xff.rfind(','); comma != std::string_view::npos)
             xff = xff.substr(comma + 1);
         ip_block b;
-        if (const std::string_view named = trim_blanks(xff); !named.empty() && ip_block::parse(named, b))
+        if (const std::string_view named = trim_blanks(xff); f.forwards == 1 && !named.empty() && ip_block::parse(named, b))
             ip = std::string(named);
     }
     return address_key(ip);
@@ -411,21 +419,13 @@ std::string control_run::client_of(const http::server_conn& c, std::string_view 
 void control_run::missed(const std::string& client, std::string_view what)
 {
     m_misses.missed(client, failure_bar::clock::now());
-    const int64_t now = wall::now_sec_coarse();
-    if (m_said.size() > 256)
-        m_said.clear();
-    auto& [said, since] = m_said[client];
-    if (said != 0 && now - said < 60)
-    {
-        ++since;
+    uint64_t since = 0;
+    if (!m_said.due(client, wall::now_sec_coarse(), since))
         return;
-    }
     std::string line = "mesh " + std::string(m_owner.get_name()) + ": refused " + std::string(what) + " from " + client;
     if (since)
         line += ", and " + std::to_string(since) + " refusal(s) more since it was last said";
     LOG_INFO(line.c_str());
-    said = now;
-    since = 0;
 }
 
 bool control_run::may_try(const std::shared_ptr<http::server_conn>& c, const std::string& client, bool handshake)
@@ -723,8 +723,8 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
     if (!refusal.empty())
     {
         ++m_c.refused;
-        missed(client, "a registration (" + refusal + ")");
-        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": refused \"" + h.hostname + "\": " + refusal).c_str());
+        // The name as the registry would write it, since a stranger's hostname is any bytes, said as missed() says.
+        missed(client, "a registration of \"" + label_of(h.hostname) + "\" (" + refusal + ")");
         answer(c, 403, "text/plain", refusal + "\n");
         return;
     }

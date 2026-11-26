@@ -158,6 +158,11 @@ TEST_CASE("endpoints and keys as wg-quick takes them")
     CHECK_FALSE(wg::is_endpoint(":51820"));
     CHECK_FALSE(wg::is_endpoint("[::1:51820"));
     CHECK_FALSE(wg::is_endpoint("a b:1"));
+    // What follows a NUL is not read by inet_pton, and was a line of its own in a member's configuration.
+    using namespace std::string_view_literals;
+    CHECK_FALSE(wg::is_endpoint("192.0.2.1\0\n[Interface]\nPostUp = id\n#:51820"sv));
+    CHECK_FALSE(wg::is_endpoint("[::1\0\nkey k 0 1]:51820"sv));
+    CHECK_FALSE(wg::is_endpoint("192.0.2.1\n:51820"sv));
     CHECK(wg::is_key(key_a));
     CHECK_FALSE(wg::is_key(key_a + "="));
     CHECK_FALSE(wg::is_key(""));

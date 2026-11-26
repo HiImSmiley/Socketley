@@ -76,6 +76,10 @@ bool is_key(std::string_view b64)
 
 bool is_endpoint(std::string_view e)
 {
+    // inet_pton reads up to the first NUL, so what followed one went unread: only what an address or a name is made of.
+    for (const char c : e)
+        if (!name_char(c) && c != ':' && c != '[' && c != ']')
+            return false;
     const size_t colon = e.rfind(':');
     if (colon == std::string_view::npos || colon == 0)
         return false;

@@ -22,6 +22,7 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/net/async_resolver.h"
 #include "../../shared/net/tunnel_mux.h"
+#include "../../shared/util/said_once.h"
 #include "../../shared/util/transparent_string.h"
 
 class tunnel_instance;
@@ -316,8 +317,8 @@ private:
     std::vector<agent> m_agents;
     int64_t m_agents_mtime{-1};
     std::unordered_map<std::string, std::weak_ptr<link>, string_hash, string_equal> m_agent_links;
-    // Per agent and address refused: when it was last said, and how often since; cleared past 256, as a stranger names any.
-    std::unordered_map<std::string, std::pair<int64_t, uint64_t>, string_hash, string_equal> m_refused;
+    // Per agent and address refused: when it was last said, and how often since.
+    socketley::said_once m_refused;
     // People's shares by name: whose they are, until when, and the link carrying them once it is up.
     struct share_entry
     {

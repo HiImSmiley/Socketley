@@ -119,10 +119,7 @@ struct doh_server::conn : socketley::http::server_conn
     bool believes_forwarded()
     {
         if (forwards < 0)
-        {
-            uid_t uid = 0;
-            forwards = socketley::local_peer_uid(fd, peer, uid) && socketley::peer_trusted(uid) ? 1 : 0;
-        }
+            forwards = socketley::peer_forwards(fd, peer) ? 1 : 0;
         return forwards == 1;
     }
 };

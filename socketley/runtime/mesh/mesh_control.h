@@ -16,6 +16,7 @@
 #include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
+#include "../../shared/util/said_once.h"
 
 namespace socketley::idp
 {
@@ -72,7 +73,7 @@ private:
     void answer(const std::shared_ptr<http::server_conn>& c, int status, std::string_view type, std::string_view body,
                 std::string_view headers = {});
     // Who a request is from: the connection's address, or behind the entrance the client it names last.
-    std::string client_of(const http::server_conn& c, std::string_view head) const;
+    std::string client_of(http::server_conn& c, std::string_view head) const;
     // A refused attempt counted against its address, and said once a minute per address with how often since.
     void missed(const std::string& client, std::string_view what);
     // Whether the address may try now: not barred by its misses, not past its rate, and the coordination not past what
@@ -135,7 +136,7 @@ private:
     socketley::failure_bar m_misses{10, std::chrono::minutes(5)};
     socketley::rate_table m_attempts{16384};
     socketley::rate_bucket m_dh_budget;
-    std::unordered_map<std::string, std::pair<int64_t, uint64_t>> m_said;
+    socketley::said_once m_said;
     bool m_netmap_due{false};
     // Endpoints a report changed, whose netmaps go with the next tick rather than the next turn.
     bool m_endpoints_due{false};
