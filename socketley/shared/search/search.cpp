@@ -1982,6 +1982,19 @@ private:
     // Per term its documents by cost, disjoint; ranked by the sum of the terms' costs, best first, one group a sum,
     // until the page is full.
     using costed = std::vector<std::pair<uint64_t, bitmap>>;
+    // A term's documents of a set, level by level, with the words of each level (level 0 the plain term's word and
+    // range): what a level's kept groups are made from.  False where a level is a phrase, a split, a range past level
+    // 0 or more than 64 words, or the set holds a document at no level of the term.
+    struct level_words
+    {
+        bitmap docs;          // the documents of the set at this level of the term
+        bool whole{false};    // all of the set
+        std::vector<std::pair<std::string, bool>> words;   // (word, its range)
+    };
+    bool levels_of(const bitmap& here, size_t node, const std::string& word, bool range,
+                   std::vector<level_words>& out) const;
+    // Sets by cost: each document of `here` at the cheapest set that holds it, the rest at `most`; cheapest first.
+    static costed first_hit(const bitmap& here, std::vector<std::pair<uint64_t, const bitmap*>> sets, uint64_t most);
     // The set of the documents a group was made from, left for the next rule's quick path to take instead of making
     // it again from their list: valid for the span it names while that rule's call lasts.
     struct span_bits
@@ -3478,6 +3491,73 @@ void searcher::take_by_sums(const std::vector<costed>& terms, uint64_t max, cons
     }
 }
 
+bool searcher::levels_of(const bitmap& here, size_t k, const std::string& word, bool range,
+                         std::vector<level_words>& out) const
+{
+    const node& nd = m_nodes[k];
+    uint64_t seen = 0;
+    for (uint8_t l = 0; l < 3; ++l)
+    {
+        bitmap d = nd.level[l] & here;
+        if (d.empty())
+            continue;
+        seen += d.size();
+        level_words one;
+        one.whole = d.size() == here.size();
+        one.docs = std::move(d);
+        if (l == 0)
+            one.words.emplace_back(word, range);
+        else
+            for (const deriv& dv : nd.derivs)
+            {
+                if (std::min<uint8_t>(dv.typos, 2) != l)
+                    continue;
+                if (dv.words.size() != 1 || dv.words[0].empty() || dv.range || dv.docs)
+                    return false;
+                one.words.emplace_back(dv.words[0], false);
+            }
+        if (one.words.empty() || one.words.size() > 64)
+            return false;
+        out.push_back(std::move(one));
+    }
+    // The levels are disjoint: every document at one of them.
+    return seen == here.size();
+}
+
+searcher::costed searcher::first_hit(const bitmap& here, std::vector<std::pair<uint64_t, const bitmap*>> sets,
+                                     uint64_t most)
+{
+    std::stable_sort(sets.begin(), sets.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::map<uint64_t, bitmap> m;
+    bitmap rest = here;
+    for (const auto& [cost, b] : sets)
+    {
+        if (cost >= most || rest.empty())
+            break;
+        bitmap g = *b & rest;
+        if (g.empty())
+            continue;
+        rest -= g;
+        bitmap& slot = m[cost];
+        if (slot.empty())
+            slot = std::move(g);
+        else
+            slot |= g;
+    }
+    if (!rest.empty())
+    {
+        bitmap& slot = m[most];
+        if (slot.empty())
+            slot = std::move(rest);
+        else
+            slot |= rest;
+    }
+    costed out;
+    for (auto& [cost, g] : m)
+        out.emplace_back(cost, std::move(g));
+    return out;
+}
+
 bool searcher::typo_by_levels(const bitmap& here, const std::vector<size_t>& nodes, const std::string& rule_name,
                               size_t rule, std::vector<score_part>& stack)
 {
@@ -3701,47 +3781,10 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                 // the best of them, as positions_of() takes a level's words together.  A level of a phrase, a split
                 // or a range past level 0, or of more words than are worth their groups, is ranked document by
                 // document.  (The W4 typo queries' 26,000-80,000 candidates were each ranked from their positions.)
-                struct level_words
-                {
-                    bitmap docs;   // the documents of `here` at this level of the term
-                    bool whole{false};   // all of `here`
-                    std::vector<std::pair<std::string, bool>> words;   // (word, its range)
-                };
                 std::vector<std::vector<level_words>> lv(run->t.size());
                 bool ok = true;
                 for (size_t t = 0; ok && t < run->t.size(); ++t)
-                {
-                    const node& nd = m_nodes[run->nodes[t]];
-                    uint64_t seen = 0;
-                    for (uint8_t l = 0; ok && l < 3; ++l)
-                    {
-                        bitmap d = nd.level[l] & here;
-                        if (d.empty())
-                            continue;
-                        seen += d.size();
-                        level_words one;
-                        one.whole = d.size() == here.size();
-                        one.docs = std::move(d);
-                        if (l == 0)
-                            one.words.emplace_back(run->t[t].word, run->t[t].range);
-                        else
-                            for (const deriv& dv : nd.derivs)
-                            {
-                                if (std::min<uint8_t>(dv.typos, 2) != l)
-                                    continue;
-                                if (dv.words.size() != 1 || dv.words[0].empty() || dv.range || dv.docs)
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                one.words.emplace_back(dv.words[0], false);
-                            }
-                        ok = ok && !one.words.empty() && one.words.size() <= 64;
-                        lv[t].push_back(std::move(one));
-                    }
-                    // Every document at one level of each term: the levels are disjoint and hold the bucket's.
-                    ok = ok && seen == here.size();
-                }
+                    ok = levels_of(here, run->nodes[t], run->t[t].word, run->t[t].range, lv[t]);
                 // A kept set within the levels' documents (the set itself where they are all of `here`).
                 std::deque<bitmap> owned;
                 const auto within = [&](const bitmap& b, const level_words& a, const level_words* c) -> const bitmap* {
@@ -3755,39 +3798,8 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                     owned.push_back(std::move(g));
                     return &owned.back();
                 };
-                // Sets by cost, cheapest first: each document at the first that holds it, the rest at `most`.
                 using sets_by = std::vector<std::pair<uint64_t, const bitmap*>>;
-                const auto first_hit = [&](sets_by sets, uint64_t most) {
-                    std::stable_sort(sets.begin(), sets.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-                    std::map<uint64_t, bitmap> m;
-                    bitmap rest = here;
-                    for (const auto& [cost, b] : sets)
-                    {
-                        if (cost >= most || rest.empty())
-                            break;
-                        bitmap g = *b & rest;
-                        if (g.empty())
-                            continue;
-                        rest -= g;
-                        bitmap& slot = m[cost];
-                        if (slot.empty())
-                            slot = std::move(g);
-                        else
-                            slot |= g;
-                    }
-                    if (!rest.empty())
-                    {
-                        bitmap& slot = m[most];
-                        if (slot.empty())
-                            slot = std::move(rest);
-                        else
-                            slot |= rest;
-                    }
-                    costed out;
-                    for (auto& [cost, g] : m)
-                        out.emplace_back(cost, std::move(g));
-                    return out;
-                };
+                const auto first_hit = [&](sets_by sets, uint64_t most) { return searcher::first_hit(here, std::move(sets), most); };
                 std::vector<costed> terms;
                 uint64_t max = 0;
                 if (ok && kind == rule_kind::proximity)
@@ -4036,6 +4048,48 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
                 take(rest, max);
             }
             return true;
+        }
+    // The same for a bucket of one word alone whose documents are at its typo levels ("inter" for "intern", "enter"):
+    // each level's words' kept groups, each document at the best of them.
+    if ((kind == rule_kind::attribute_rank || kind == rule_kind::word_position) && !legacy)
+        if (const lone_term* one = lone(bucket_now()); one && m_nodes[one->node].words == 1)
+        {
+            std::vector<level_words> lv;
+            if (levels_of(here, one->node, one->word, one->range, lv))
+            {
+                const bool attr = kind == rule_kind::attribute_rank;
+                const uint64_t max = attr ? uint64_t{m_f.max_weight} : 10;
+                std::deque<bitmap> owned;
+                std::vector<std::pair<uint64_t, const bitmap*>> sets;
+                for (const level_words& a : lv)
+                    for (const auto& [w, range] : a.words)
+                    {
+                        const prefix_rank_sets& kept = m_words.prefix_ranks(w, range);
+                        for (const auto& [v, b] : attr ? kept.weight : kept.place)
+                        {
+                            const uint64_t c = attr ? std::min<uint64_t>(std::min(v, m_f.max_weight), max)
+                                                    : std::min<uint64_t>(distance_cost(v - 1), max);
+                            if (a.whole)
+                                sets.emplace_back(c, &b);
+                            else if (bitmap g = b & a.docs; !g.empty())
+                            {
+                                owned.push_back(std::move(g));
+                                sets.emplace_back(c, &owned.back());
+                            }
+                        }
+                    }
+                for (auto& [c, g] : first_hit(here, std::move(sets), max))
+                {
+                    if (m_stop || m_out.size() >= m_need)
+                        break;
+                    score_part part;
+                    part.key = r;
+                    part.max_rank = 1 + max;
+                    part.rank = part.max_rank - c;
+                    descend(g, std::move(part), rule, stack);
+                }
+                return true;
+            }
         }
     // The words rule over every candidate: its groups are the words buckets, disjoint and best first, so they are
     // taken in turn until the page is full -- not every candidate ranked a document at a time (a query of "the" and

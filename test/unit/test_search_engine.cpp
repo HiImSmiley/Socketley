@@ -1573,7 +1573,7 @@ TEST_CASE("documents at a typo level of the terms rank by their words' kept grou
     // Words of five letters and more, each with neighbours one edit away ("where", "were", "here"; "played",
     // "placed"), in title and body over two segments, one document deleted and one replaced: a query of typos
     // ("wehre plaed") ranks its typo levels by the groups each word's segments keep, and the same query with details
-    // by each document's own rank.  Both orders and every hit's score are the same.
+    // by each document's own rank; and a word alone at its typo levels.  Both orders and every hit's score are the same.
     auto s = std::make_shared<index_settings>();
     s->searchable = {"title", "body"};
     auto ix = memory_index(s);
@@ -1599,7 +1599,9 @@ TEST_CASE("documents at a typo level of the terms rank by their words' kept grou
     // (A typo takes five letters: "rivres" for "rivers", "huose" for "house".)
     for (const std::string query : {"wehre plaed", "who plaed", "wehre is", "whree music", "wehre plaed rivres",
                                     "plaed wehre", "wehre rivres huose", "were plaed", "wehre played",
-                                    "huose rivres musik", "wehre plaed rivres huose", "wehre pl", "rivres ho"})
+                                    "huose rivres musik", "wehre plaed rivres huose", "wehre pl", "rivres ho",
+                                    // A word alone at its typo levels, and a start of one.
+                                    "wehre", "plaed", "huose", "rivres", "playe", "musik"})
     {
         search_request fast = q(query);
         fast.limit = 1000;
