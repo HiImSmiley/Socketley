@@ -778,20 +778,47 @@ void search_run::run_batch(std::vector<task*> batch)
     else if (head.type == "documentAdditionOrUpdate")
     {
         const bool scripted = m_script.wants_index();
-        for (task* t : batch)
+        // The tasks from `n` on go back to the queue, and the batch is the ones before.
+        const auto shorten = [&](size_t n) {
+            for (size_t k = n; k < batch.size(); ++k)
+            {
+                batch[k]->status = "enqueued";
+                batch[k]->batch.reset();
+                batch[k]->started_ns = 0;
+            }
+            batch.resize(n);
+            m_batches[*head.batch].tasks.resize(n);
+        };
+        // One task's fault fails that task alone: the ones before it run again as a batch of their own, the rest wait.
+        const auto fails_alone = [&](size_t i, const api_error& err) {
+            if (i > 0)
+            {
+                shorten(i);
+                run_batch(std::move(batch));
+                return;
+            }
+            shorten(1);
+            fail_all(batch, err);
+        };
+        for (size_t i = 0; i < batch.size(); ++i)
         {
+            task* t = batch[i];
             std::vector<jvalue> docs;
             bool update = false, skip = false;
             api_error err;
             if (!task_documents(*t, docs, update, skip, err))
             {
-                fail_all({t}, err);
+                fails_alone(i, err);
                 return;
             }
             if (t->primary_key)
             {
+                // A task of another primary key starts a batch of its own, rather than its documents being dropped.
                 if (pk_hint && *pk_hint != *t->primary_key)
+                {
+                    shorten(i);
                     break;
+                }
                 pk_hint = t->primary_key;
             }
             const bool may_acl = t->body.substr(0, t->body.find('\n')).find(" acl") != std::string::npos;
@@ -817,9 +844,9 @@ void search_run::run_batch(std::vector<task*> batch)
                             found = mine->items.size();
                         if (found)
                         {
-                            fail_all({t}, api_fail("invalid_vector_dimensions",
-                                                   "Index `" + uid + "`: Invalid vector dimensions: expected: `" +
-                                                       std::to_string(e.dims) + "`, found: `" + std::to_string(found) + "`."));
+                            fails_alone(i, api_fail("invalid_vector_dimensions",
+                                                    "Index `" + uid + "`: Invalid vector dimensions: expected: `" +
+                                                        std::to_string(e.dims) + "`, found: `" + std::to_string(found) + "`."));
                             return;
                         }
                     }
