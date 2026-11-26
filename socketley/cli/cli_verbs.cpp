@@ -158,6 +158,9 @@ constexpr verb verbs[] = {
      "member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] "
      "[--tags <tags>] [--user <name>] | find <text> | list | remove <name>"},
     {"mesh", "peers", "mesh", shape::name_verb_rest, {}, "peers"},
+    {"mesh", "status", "mesh", shape::name_verb_rest, {}, "status"},
+    {"mesh", "whois", "mesh", shape::name_verb_rest, {}, "whois <address or name>"},
+    {"mesh", "ping", "mesh", shape::name_verb_rest, {}, "ping <peer>"},
     {"mesh", "policy", "mesh", shape::name_verb_rest, {},
      "policy set <file> | check <file> | test <source> <destination>:<port> [proto] | show | clear"},
     {"server", "send", "send", shape::name_rest, {}, "send <message>"},

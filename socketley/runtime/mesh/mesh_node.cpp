@@ -217,7 +217,10 @@ bool node_run::start(std::string& why)
     std::string saved;
     if (read_file(m_dir + "/welcome", saved, {.missing_ok = true}, nullptr) && !saved.empty() && decode(saved, m_self) &&
         read_file(m_dir + "/netmap", saved, {.missing_ok = true}, nullptr) && !saved.empty() && decode(saved, m_map))
+    {
         m_have_map = true;
+        write_whois();
+    }
     else
         m_self = welcome{};
 
@@ -269,6 +272,9 @@ void node_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    for (const verb_ping& vp : m_verb_pings)
+        answer(vp.ticket, false, "the node stopped\n");
+    m_verb_pings.clear();
     if (m_dial)
         m_dial->stop();
     for (auto& [id, s] : m_shims)
@@ -368,6 +374,18 @@ void node_run::tick()
         disco_tick();
     if (!m_looking && m_netfilter.is_open() && now - m_last_firewall_look >= 60)
         look_for_firewalls();
+    for (auto vp = m_verb_pings.begin(); vp != m_verb_pings.end();)
+        if (mono_us() - vp->sent_us > 3'000'000)
+        {
+            std::string name = std::to_string(vp->peer);
+            for (const peer_info& x : m_map.peers)
+                if (x.id == vp->peer)
+                    name = x.name;
+            answer(vp->ticket, false, "no pong from " + name + " in 3 s\n");
+            vp = m_verb_pings.erase(vp);
+        }
+        else
+            ++vp;
     if (m_dial)
         m_dial->trim(now);
     flush();
@@ -569,6 +587,7 @@ void node_run::message(link&, kind k, std::string& body)
     if (!replace_file(m_dir + "/netmap", body, durability::none, nullptr, 0600)) {}
     m_map = std::move(m);
     m_have_map = true;
+    write_whois();
     // Each peer's candidates as the netmap says now; a way already found stays while it answers.
     std::unordered_map<uint32_t, path_state> paths;
     for (const peer_info& p : m_map.peers)
@@ -887,6 +906,31 @@ void node_run::pass_step()
     }
 }
 
+void node_run::write_whois()
+{
+    // Who each address of the network is, for the runtimes of this daemon that take connections over it; the whole
+    // file once a netmap, however many peers changed, and readable by this user's runtimes alone.
+    net::whois_table t;
+    t.ranges = {m_self.prefix4, m_self.prefix6};
+    std::erase_if(t.ranges, [](const ip_block& b) { return !b.family; });
+    const auto put = [&](const ip_block& a, const net::mesh_identity& id) {
+        if (a.family)
+            t.by_address[std::string(reinterpret_cast<const char*>(a.addr), a.family == AF_INET ? 4 : 16)] = id;
+    };
+    const net::mesh_identity self{m_self.name, std::string(), std::string(m_owner.get_tags()), false};
+    put(m_self.v4, self);
+    put(m_self.v6, self);
+    for (const peer_info& p : m_map.peers)
+    {
+        const net::mesh_identity id{p.name, p.user, p.tags, p.member};
+        put(p.v4, id);
+        put(p.v6, id);
+    }
+    std::string why;
+    if (!replace_file(m_dir + "/whois", net::render_whois(t), durability::none, &why, 0600))
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the whois file could not be written: " + why).c_str());
+}
+
 std::vector<nft::allow> node_run::filter_wanted() const
 {
     std::vector<nft::allow> out;
@@ -1070,7 +1114,53 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
     std::string out;
     bool ok = true;
     const std::string_view v = verb_and_args.substr(0, verb_and_args.find('\n'));
-    if (v == "peers" || v == "status")
+    const std::string_view arg = verb_and_args.find('\n') == std::string_view::npos
+                                     ? std::string_view{}
+                                     : verb_and_args.substr(verb_and_args.find('\n') + 1);
+    if (v == "ping")
+    {
+        std::string why;
+        if (start_verb_ping(ticket, arg, why))
+            return;
+        ok = false;
+        out = why + "\n";
+    }
+    else if (v == "whois")
+    {
+        // A member of the network by its address or its name: itself, a peer, or a static member.
+        ip_block want;
+        const bool by_address = ip_block::parse(arg, want);
+        const auto is = [&](const std::string& name, const ip_block& a4, const ip_block& a6) {
+            const auto same = [&](const ip_block& a) {
+                return a.family && a.family == want.family && std::memcmp(a.addr, want.addr, a.family == AF_INET ? 4 : 16) == 0;
+            };
+            return by_address ? same(a4) || same(a6) : name == arg;
+        };
+        const auto line = [](const std::string& name, const ip_block& a4, const ip_block& a6, const std::string& user,
+                             const std::string& tags, const char* what) {
+            return name + "\t" + block_text(a4, false) + "\t" + block_text(a6, false) + "\t" +
+                   (user.empty() ? "-" : user) + "\t" + (tags.empty() ? "-" : tags) + "\t" + what + "\n";
+        };
+        if (arg.empty())
+        {
+            ok = false;
+            out = "whois <address or name>\n";
+        }
+        else if (is(m_self.name, m_self.v4, m_self.v6))
+            out = line(m_self.name, m_self.v4, m_self.v6, {}, std::string(m_owner.get_tags()), "this node");
+        else
+        {
+            for (const peer_info& p : m_map.peers)
+                if (is(p.name, p.v4, p.v6))
+                    out = line(p.name, p.v4, p.v6, p.user, p.tags, p.member ? "member" : "node");
+            if (out.empty())
+            {
+                ok = false;
+                out = "no member of the network this node sees is " + std::string(arg) + "\n";
+            }
+        }
+    }
+    else if (v == "peers" || v == "status")
     {
         const int64_t now = wall::now_sec();
         const char* st = m_state == state::running      ? "running"
@@ -1080,6 +1170,14 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                                                         : "connecting";
         out = "# " + std::string(m_owner.get_name()) + " " + st + " as " + (m_self.name.empty() ? "-" : m_self.name) +
               " " + block_text(m_self.v4, false) + " on " + m_ifname + (m_why.empty() ? "" : ": " + m_why) + "\n";
+        if (v == "status")
+        {
+            out += "# linked " + std::string(m_link ? "yes" : "no") + ", policy " +
+                   (m_filter_set ? "held (" + std::to_string(m_filter_now.size()) + " rules in nftables)"
+                    : m_have_map && m_map.filtered ? "NOT held: " + m_filter_error
+                                                   : std::string("none, every peer let in")) +
+                   "\n# firewall " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n";
+        }
         out += "NAME\tADDRESS\tPATH\tENDPOINT\tHANDSHAKE\tRX\tTX\n";
         for (const peer_info& p : m_map.peers)
         {
@@ -1106,8 +1204,68 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
         ok = false;
         out = "no such verb for a node: " + std::string(v) + "\n";
     }
+    answer(ticket, ok, out);
+}
+
+void node_run::answer(uint64_t ticket, bool ok, const std::string& text)
+{
     if (auto* mgr = m_owner.get_runtime_manager())
-        mgr->requests().complete_deferred(ticket, request_status::ok, (ok ? "0\n" : "1\n") + out);
+        mgr->requests().complete_deferred(ticket, request_status::ok, (ok ? "0\n" : "1\n") + text);
+}
+
+bool node_run::start_verb_ping(uint64_t ticket, std::string_view peer, std::string& why)
+{
+    ip_block want;
+    const bool by_address = ip_block::parse(peer, want);
+    const peer_info* p = nullptr;
+    for (const peer_info& x : m_map.peers)
+        if (by_address ? (x.v4.family == want.family && std::memcmp(x.v4.addr, want.addr, 4) == 0) : x.name == peer)
+            p = &x;
+    if (peer.empty())
+    {
+        why = "ping <peer>, by its name or address";
+        return false;
+    }
+    if (!p || p->member)
+    {
+        why = p ? std::string(peer) + " is a static member, which speaks no disco; ping its address with ping(8)"
+                : "no peer of this node is " + std::string(peer);
+        return false;
+    }
+    const auto k = m_box_keys.find(p->id);
+    if (k == m_box_keys.end())
+    {
+        why = p->name + " has sent no disco key yet";
+        return false;
+    }
+    verb_ping vp;
+    vp.ticket = ticket;
+    vp.peer = p->id;
+    vp.sent_us = mono_us();
+    path_state& ps = m_paths[p->id];
+    disco::message ping;
+    ping.t = disco::type::ping;
+    ping.node_key = m_node.pub;
+    const auto send = [&](const sockaddr_in* to) {
+        if (!random_bytes(ping.tx.data(), ping.tx.size()))
+            return;
+        vp.tx.push_back(ping.tx);
+        ps.pending.push_back({ping.tx, to ? *to : sockaddr_in{}, mono_us()});
+        if (ps.pending.size() > 32)
+            ps.pending.erase(ps.pending.begin());
+        send_disco(p->id, to, ping);
+        ++m_c.disco_pings;
+    };
+    if (m_disco_ok)
+    {
+        if (ps.confirmed)
+            send(&ps.way);
+        for (const sockaddr_in& c : ps.candidates)
+            send(&c);
+    }
+    send(nullptr);
+    m_verb_pings.push_back(std::move(vp));
+    return true;
 }
 
 }   // namespace socketley::mesh
@@ -1226,6 +1384,20 @@ void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
             path_state& ps = it->second;
             const auto sent = std::find_if(ps.pending.begin(), ps.pending.end(),
                                            [&](const path_state::sent& s) { return s.tx == m.tx; });
+            // A `ping` verb's answer, the first pong of any way it went.
+            for (auto vp = m_verb_pings.begin(); vp != m_verb_pings.end(); ++vp)
+                if (std::find(vp->tx.begin(), vp->tx.end(), m.tx) != vp->tx.end())
+                {
+                    const double ms = static_cast<double>(mono_us() - vp->sent_us) / 1000.0;
+                    char took[32];
+                    std::snprintf(took, sizeof took, "%.1f", ms);
+                    answer(vp->ticket, true, "pong from " + p->name + " (" + block_text(p->v4, false) + ") via " +
+                                                 (from ? "direct " + endpoint_text(reinterpret_cast<const sockaddr_storage&>(*from))
+                                                       : std::string("the relay")) +
+                                                 " in " + took + " ms\n");
+                    m_verb_pings.erase(vp);
+                    break;
+                }
             if (sent == ps.pending.end() || !from)
                 break;
             ++m_c.disco_pongs;

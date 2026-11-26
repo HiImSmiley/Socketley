@@ -17,6 +17,7 @@
 #include "mesh_run.h"
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_handshake.h"
+#include "../../shared/net/mesh_whois.h"
 #include "../../shared/net/nft.h"
 #include "../../shared/net/nl_channel.h"
 #include "../../shared/net/raw_udp.h"
@@ -139,6 +140,19 @@ private:
     // our table lets in, as nftables takes no table's accept for another's: found by a dump once a minute, and what
     // to do about it said in the log once and in stats and `mesh status`.
     void look_for_firewalls();
+    // <state>/mesh/<node>/whois from the netmap (shared/net/mesh_whois.h).
+    void write_whois();
+    // `ping <peer>`: disco pings sent every way at once, the verb answered by the first pong or after three seconds.
+    struct verb_ping
+    {
+        uint64_t ticket{0};
+        uint32_t peer{0};
+        std::vector<disco::txid> tx;
+        int64_t sent_us{0};
+    };
+    std::vector<verb_ping> m_verb_pings;
+    bool start_verb_ping(uint64_t ticket, std::string_view peer, std::string& why);
+    void answer(uint64_t ticket, bool ok, const std::string& text);
     int64_t m_last_firewall_look{0};
     bool m_looking{false};
     std::string m_firewall;

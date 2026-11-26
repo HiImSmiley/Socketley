@@ -185,11 +185,35 @@ int join_main(int argc, char** argv)
 
 }   // namespace
 
+// `mesh status|whois|ping [...] [--node <runtime>]`: asked of this machine's node, `mesh` unless --node names another.
+int node_verb(int argc, char** argv)
+{
+    std::string node = "mesh";
+    std::vector<std::string> words = {"socketley", "", argv[2]};
+    for (int i = 3; i < argc; ++i)
+    {
+        if (std::string_view(argv[i]) == "--node" && i + 1 < argc)
+            node = argv[++i];
+        else
+            words.emplace_back(argv[i]);
+    }
+    words[1] = node;
+    std::vector<char*> v;
+    for (auto& w : words)
+        v.push_back(w.data());
+    v.push_back(nullptr);
+    return cli_dispatch(static_cast<int>(words.size()), v.data());
+}
+
 int cli_mesh(int argc, char** argv)
 {
     if (argc >= 3 && std::string_view(argv[2]) == "join")
         return join_main(argc, argv);
-    std::cout << "usage: socketley mesh join <coordination address> [...], or socketley <mesh> <verb> for a mesh "
-                 "runtime: nodes, approve, expire, forget, rename, key, member, peers\n";
+    if (argc >= 3 && (std::string_view(argv[2]) == "status" || std::string_view(argv[2]) == "whois" ||
+                      std::string_view(argv[2]) == "ping"))
+        return node_verb(argc, argv);
+    std::cout << "usage: socketley mesh join <coordination address> [...], socketley mesh status|whois <address>|ping "
+                 "<peer> [--node <runtime>], or socketley <mesh> <verb> for a mesh runtime: nodes, approve, expire, "
+                 "forget, rename, key, member, peers, policy, status, whois\n";
     return 1;
 }

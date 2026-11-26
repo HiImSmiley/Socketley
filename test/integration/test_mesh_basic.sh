@@ -19,6 +19,7 @@
 #   * a stranger trying handshakes without end: past ten refusals its address is answered 429 before any key work,
 #     a token guessed at /.mesh/join is barred the same, and a node from another address links all the while
 #   * stop leaving what it made: after stop, no interface, no rule
+#   * who an address is not told: the whois file, `mesh whois` of a peer and of nobody, `mesh status`, `mesh ping`
 # A node needs CAP_NET_ADMIN, which root in a user namespace of its own has in the network namespaces it makes.
 set -uo pipefail
 
@@ -133,6 +134,16 @@ seen() {  # cli node addr
 seen "$BIN" a "$AB"; r=$?; check "node a's netmap names node b" '[ $r -eq 0 ]' "$("$BIN" a peers 2>&1)"
 seen bcli b "$AA"; r=$?; check "node b's netmap names node a" '[ $r -eq 0 ]' "$(bcli b peers 2>&1)"
 
+# ─── who an address is, for this machine's runtimes and for a person ───
+WF=$(find "$SOCKETLEY_TMPD" -path '*mesh/a/whois' 2>/dev/null | head -1)
+check "node a's whois file names node b's address" 'grep -q "^$AB b " "$WF"' "file ${WF:-none}: $(cat "$WF" 2>&1)"
+w=$("$BIN" mesh whois "$AB" --node a 2>&1)
+check "mesh whois of b's address names b" '[[ "$w" == "b	$AB	"* && "$w" == *"	node" ]]' "$w"
+w=$("$BIN" mesh whois 100.127.255.254 --node a 2>&1); rc=$?
+check "and of an address nobody has says so" '[ $rc -ne 0 ] && [[ "$w" == "no member of the network"* ]]' "rc $rc: $w"
+st=$("$BIN" mesh status --node a 2>&1)
+check "mesh status says the link, the policy and the firewall" '[[ "$st" == *"# linked yes, policy none, every peer let in"* && "$st" == *"# firewall none in the way"* ]]' "$st"
+
 # ─── the relay: neither is a hub and direct UDP between the machines is dropped, so the relay is the one way ───
 nft add table inet blockudp
 nft add chain inet blockudp in '{ type filter hook input priority 0 ; }'
@@ -146,6 +157,8 @@ check "and from b to a" 'inb ping -c 3 -W 2 -I "$AB" "$AA" >/dev/null 2>&1'
 check "b's path to a is the relay" 'bcli b peers | grep "$AA" | grep -q relay' "$(bcli b peers 2>&1)"
 rp=$("$BIN" stats home | sed -n 's/^relay_packets://p')
 check "the coordination's relay counted the packets" '[ "${rp:-0}" -ge 6 ]' "relay_packets=$rp"
+pg=$("$BIN" mesh ping b --node a 2>&1)
+check "mesh ping finds b, through the relay while UDP between them is dropped" '[[ "$pg" == "pong from b ($AB) via the relay in "*" ms" ]]' "$pg"
 
 inb python3 -c '
 import socket,sys
