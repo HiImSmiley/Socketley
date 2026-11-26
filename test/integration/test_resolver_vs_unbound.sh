@@ -91,7 +91,9 @@ server:
     harden-referral-path: no
     target-fetch-policy: "0 0 0 0 0"
 EOF
-unbound -d -c "$T/unbound.conf" > "$T/unbound.out" 2>&1 &
+# A copy in $T, since the AppArmor profile Ubuntu binds to /usr/sbin/unbound may not read a config under /tmp.
+cp "$(command -v unbound)" "$T/unbound"
+"$T/unbound" -d -c "$T/unbound.conf" > "$T/unbound.out" 2>&1 &
 PIDS+=($!)
 lab_wait 127.0.0.5 53 || { echo "  FATAL: unbound never bound: $(tail -3 "$T/unbound.out" "$T/unbound.log" 2>/dev/null)"; exit 2; }
 

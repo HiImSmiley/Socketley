@@ -118,7 +118,9 @@ forward-zone:
     forward-tls-upstream: yes
     forward-addr: 127.0.0.1@853#resolver.lab
 EOF
-    unbound -d -c "$T/unbound.conf" > "$T/unbound.out" 2>&1 &
+    # A copy in $T, since the AppArmor profile Ubuntu binds to /usr/sbin/unbound may not read a config under /tmp.
+    cp "$(command -v unbound)" "$T/unbound"
+    "$T/unbound" -d -c "$T/unbound.conf" > "$T/unbound.out" 2>&1 &
     PIDS+=($!)
     if lab_wait 127.0.0.5 53; then
         expect "Unbound over DoT, the certificate checked by name: answered" \
