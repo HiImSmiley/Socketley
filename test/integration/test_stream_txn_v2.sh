@@ -13,6 +13,8 @@
 #   * an abort of a transaction that wrote nothing refused, or a commit of nothing taken
 #   * offsets of a v5 TxnOffsetCommit left pending at the commit, since no AddOffsetsToTxn named the group
 #   * ApiVersions not finalizing transaction.version 2, or not serving Produce 12 / EndTxn 5 / TxnOffsetCommit 5
+#   * Kafka's Java client (4.4) failing a commit, an abort, an abort of nothing, offsets with a commit, or fencing,
+#     under version 2 or after kafka-features.sh downgrades it to 1 (each with its own way of adding partitions)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -195,6 +197,30 @@ PY
 st=$("$BIN" stats ev 2>&1)
 n=$(sed -n 's/^txn_implicit_adds://p' <<<"$st" | head -1)
 [ "${n:-0}" -ge 3 ] && ok || bad "stats counts the implicit adds" "txn_implicit_adds '$n'"
+
+# ─── Apache Kafka's Java client (4.4) under transaction.version 2, then 1 ─────
+# Kafka's own transactional producer takes version 2 when the broker finalizes it (its partitions added by Produce
+# v12 itself, every EndTxn v5 raising the epoch), and version 1 after kafka-features.sh downgrades it: commit, abort,
+# abort of nothing, offsets with a commit and an abort, a zombie fenced, read_committed seeing exactly the committed.
+COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
+KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
+if command -v java >/dev/null 2>&1 && ls "$KAFKA_HOME"/libs/kafka-clients-*.jar >/dev/null 2>&1; then
+    adds() { "$BIN" stats ev 2>&1 | sed -n 's/^txn_implicit_adds://p' | head -1; }
+    java_txn() { timeout 180 java -cp "$KAFKA_HOME/libs/*" "$HERE/kafka_clients/java/Txn.java" "127.0.0.1:$P" "$1" 2>"$T/$1.err"; }
+    a0=$(adds)
+    tally_to_end < <(java_txn tv2)
+    a1=$(adds)
+    [ "${a1:-0}" -gt "${a0:-0}" ] && ok || bad "under version 2 the Java client adds its partitions by Produce v12" "adds $a0 -> $a1 $(tail -3 "$T/tv2.err")"
+    out=$(timeout 60 "$KAFKA_HOME/bin/kafka-features.sh" --bootstrap-server "127.0.0.1:$P" downgrade --feature transaction.version=0 2>&1)
+    lvl=$(timeout 60 "$KAFKA_HOME/bin/kafka-features.sh" --bootstrap-server "127.0.0.1:$P" describe 2>&1 \
+        | awk '/Feature: transaction.version/ {for (i = 1; i <= NF; i++) if ($i == "FinalizedVersionLevel:") print $(i+1)}')
+    [ "$lvl" = 0 ] && ok || bad "kafka-features.sh downgrades transaction.version to 0" "$out / level '$lvl'"
+    tally_to_end < <(java_txn tv1)
+    a2=$(adds)
+    [ "${a2:-0}" = "${a1:-0}" ] && ok || bad "under version 1 it adds them by AddPartitionsToTxn, none by Produce" "adds $a1 -> $a2"
+else
+    echo "  SKIP: the Java client rows need java and Kafka 4.4's libs at $KAFKA_HOME"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
