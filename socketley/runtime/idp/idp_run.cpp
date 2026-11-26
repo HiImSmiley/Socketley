@@ -3285,6 +3285,14 @@ void idp_run::users(const std::shared_ptr<conn>& c, const request& rq, bool grou
                    "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
         return;
     }
+    // The directory is read by the applications --clients names: a token made for a resource server, or for an
+    // application that only named itself by its address, was not given to read the people here.
+    if (const client* cl = find_client(claim(a, "aud")); !cl || cl->metadata)
+    {
+        json_error(c, 403, "insufficient_scope", "the people search takes the access token of a client of --clients",
+                   "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n");
+        return;
+    }
     // The people directory is kept only with --search-builtin.
     if (!m_owner.get_search_builtin())
     {

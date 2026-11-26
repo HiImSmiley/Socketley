@@ -111,7 +111,7 @@ out=$("$BIN" create mcp bad -p $((PM + 10)) --anonymous --idp auth --domain mcp.
 [ "$rc" -ne 0 ] && ok || bad "--anonymous with --idp is refused" "rc $rc: $out"
 "$BIN" remove bad >/dev/null 2>&1
 
-"$BIN" create idp auth -p "$PI" --issuer "http://127.0.0.1:$PI" --clients "$T/clients" \
+"$BIN" create idp auth --search-builtin -p "$PI" --issuer "http://127.0.0.1:$PI" --clients "$T/clients" \
     --resources "HTTPS://MCP.test/mcp" -s >/dev/null 2>&1 && ok || bad "the idp is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" create mcp shop -p "$PM" --domain mcp.test --idp auth --keys "$T/keys" --lua "$T/tools.lua" -s >/dev/null 2>&1 \
     && ok || bad "the mcp server is made with --domain and --idp" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -243,6 +243,12 @@ if phase == "main":
           sc == {"name": "alice", "admin": True, "sub": alice_id}, (st, d))
     st, d, _ = mcp(tok["access_token"], "tools/list")
     check("an admin is shown the admin's tools", st == 200 and "reboot" in [t["name"] for t in d["result"]["tools"]], d)
+    # The agent, or the MCP server it showed the token to, takes the token on to the idp's people search: alice is an
+    # admin there, who is shown every account's e-mail and the hidden ones.
+    st, body, _ = at(I + "/users" + q(q="a", limit=50), headers={"Authorization": "Bearer " + tok["access_token"]})
+    check("a token given for a resource server does not read the idp's people", st == 403 and "alice" not in body, (st, body[:200]))
+    st, body, _ = at(I + "/groups" + q(q="a"), headers={"Authorization": "Bearer " + tok["access_token"]})
+    check("nor its groups", st == 403 and "admins" not in body, (st, body[:200]))
     st, body, _ = at(I + "/token", "POST", dict(grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=AGENT,
                                                  resource="https://other.test/mcp"))
     check("a refresh is not moved to another resource", st == 400 and "invalid_target" in body, body)
