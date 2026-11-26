@@ -338,6 +338,11 @@ fuzz_corpus_of() {
         fuzz_spnego)         corpus=spnego ;;
         fuzz_ndr_srvsvc)     corpus=ndrsrvsvc ;;
         fuzz_stream_config)  corpus=streamconfig ;;
+        fuzz_shares_file)    corpus=sharesfile ;;
+        fuzz_fs_names)       corpus=fsnames ;;
+        fuzz_dav_xml)        corpus=davxml ;;
+        fuzz_dns_xfr)        corpus=dnsxfr ;;
+        fuzz_mdns)           corpus=mdns ;;
         *)                   corpus= ;;
     esac
 }

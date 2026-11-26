@@ -140,8 +140,8 @@ bool beforenm(const noise::key& priv, const noise::key& pub, noise::key& out)
 bool seal(const noise::key& k, const nonce& n, std::string_view plain, std::string& out)
 {
     // The first 32 bytes of the keystream are Poly1305's key; the message is XORed with what follows them.
-    std::string buf(32 + plain.size(), '\0');
-    std::memcpy(buf.data() + 32, plain.data(), plain.size());
+    std::string buf(32, '\0');
+    buf.append(plain);
     xsalsa20_xor(k.data(), n, reinterpret_cast<uint8_t*>(buf.data()), buf.size());
     uint8_t tag[16];
     const bool ok = poly1305(reinterpret_cast<const uint8_t*>(buf.data()), std::string_view(buf).substr(32), tag);
@@ -166,8 +166,8 @@ bool open(const noise::key& k, const nonce& n, std::string_view sealed, std::str
     noise::wipe(poly_key, sizeof poly_key);
     if (!authentic)
         return false;
-    std::string buf(32 + cipher.size(), '\0');
-    std::memcpy(buf.data() + 32, cipher.data(), cipher.size());
+    std::string buf(32, '\0');
+    buf.append(cipher);
     xsalsa20_xor(k.data(), n, reinterpret_cast<uint8_t*>(buf.data()), buf.size());
     out.append(buf, 32, std::string::npos);
     noise::wipe(buf.data(), buf.size());

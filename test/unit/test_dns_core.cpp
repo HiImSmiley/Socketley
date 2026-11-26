@@ -1463,17 +1463,18 @@ TEST_CASE("doh_h2: a stream's request taken to its DNS question, or the status i
 TEST_CASE("tls_hello: the name and the protocols a ClientHello asks for, from its first bytes")
 {
     socketley::tls_hello::hello h;
-    REQUIRE(read_hello(client_hello("doh.home.lab", {"h2", "http/1.1"}), h));
+    std::string b;   // the hello outlives the checks, since h points into it
+    REQUIRE(read_hello(b = client_hello("doh.home.lab", {"h2", "http/1.1"}), h));
     CHECK(h.sni == "doh.home.lab");
     CHECK(h.h2);
     CHECK_FALSE(h.acme);
-    REQUIRE(read_hello(client_hello("doh.home.lab", {"acme-tls/1"}), h));
+    REQUIRE(read_hello(b = client_hello("doh.home.lab", {"acme-tls/1"}), h));
     CHECK(h.acme);
     CHECK_FALSE(h.h2);
-    REQUIRE(read_hello(client_hello("", {}), h));
+    REQUIRE(read_hello(b = client_hello("", {}), h));
     CHECK(h.sni.empty());
     // What came after the hello -- a client that sent early data at once -- is not the hello's.
-    REQUIRE(read_hello(client_hello("a.example", {}) + "\x17\x03\x03\x00\x01x", h));
+    REQUIRE(read_hello(b = client_hello("a.example", {}) + "\x17\x03\x03\x00\x01x", h));
     CHECK(h.sni == "a.example");
 
     // Not read: a hello not all here yet, a record of another type, a handshake that is not a hello, a hello whose
