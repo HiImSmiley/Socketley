@@ -92,7 +92,7 @@ burst() {
     local want=$1 n=$2 fmt=$3 t=$4 i
     for i in $(seq 1 "$n"); do echo "${fmt//%d/$i} $t"; done > "$T/batch"
     sent "$n"
-    dig +dnssec +tries=1 +time=5 @127.0.0.1 -f "$T/batch" 2>&1 |
+    dig +dnssec +tries=1 +time=5 @127.0.0.1 -f - < "$T/batch" 2>&1 |
         awk -v want="$want" '/^;; ->>HEADER/ {if (seen && ok && ad) c++; seen=1; ok=0; ad=0}
             /^;; flags:/ && / ad[ ;]/ {ad=1}  index($0, want) {ok=1}  END {if (seen && ok && ad) c++; print c+0}'
 }
