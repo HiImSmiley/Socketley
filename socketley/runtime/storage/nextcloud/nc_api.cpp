@@ -131,13 +131,20 @@ std::string status_json()
 std::string ocs(bool json, bool v1, std::string_view data, int status, std::string_view message)
 {
     const int code = status == 200 ? (v1 ? 100 : 200) : status;
+    const std::string_view state = status == 200 ? "ok" : "failure";
+    // Appended piece by piece: GCC 16 takes the chain of temporaries for a copy past the largest object.
+    std::string out;
     if (json)
-        return "{\"ocs\":{\"meta\":{\"status\":\"" + std::string(status == 200 ? "ok" : "failure") +
-               "\",\"statuscode\":" + std::to_string(code) + ",\"message\":" + socketley::json::quote(message) +
-               "},\"data\":" + std::string(data.empty() ? "[]" : data) + "}}";
-    return "<?xml version=\"1.0\"?>\n<ocs><meta><status>" + std::string(status == 200 ? "ok" : "failure") +
-           "</status><statuscode>" + std::to_string(code) + "</statuscode><message>" + std::string(message) +
-           "</message></meta><data>" + std::string(data) + "</data></ocs>\n";
+    {
+        out.append("{\"ocs\":{\"meta\":{\"status\":\"").append(state).append("\",\"statuscode\":");
+        out.append(std::to_string(code)).append(",\"message\":").append(socketley::json::quote(message));
+        out.append("},\"data\":").append(data.empty() ? std::string_view("[]") : data).append("}}");
+        return out;
+    }
+    out.append("<?xml version=\"1.0\"?>\n<ocs><meta><status>").append(state).append("</status><statuscode>");
+    out.append(std::to_string(code)).append("</statuscode><message>").append(message);
+    out.append("</message></meta><data>").append(data).append("</data></ocs>\n");
+    return out;
 }
 
 std::string capabilities_data(bool json)
