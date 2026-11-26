@@ -63,7 +63,9 @@ void index_journal::sync_soon()
 
 bool index_journal::sync_now()
 {
-    return !m_cur || m_cur->sync_now();
+    const auto prev = m_prev.lock();
+    const bool before = !prev || prev->sync_now();
+    return (!m_cur || m_cur->sync_now()) && before;
 }
 
 index_journal::~index_journal()
@@ -145,6 +147,17 @@ void index_journal::when_durable(std::function<void(bool)> then)
         then(false);
         return;
     }
+    // A batch in the generation before is before every batch in this one: durable once both are.
+    if (const auto prev = m_prev.lock())
+    {
+        prev->when_durable([cur = m_cur, then = std::move(then)](bool ok) mutable {
+            if (!ok)
+                then(false);
+            else
+                cur->when_durable(std::move(then));
+        });
+        return;
+    }
     m_cur->when_durable(std::move(then));
 }
 
@@ -155,7 +168,10 @@ bool index_journal::rotate(std::string& why)
         return false;
     // The old generation closes once its last sync is in; its file stays until a manifest replays past it.
     if (old)
+    {
+        m_prev = old;
         old->when_durable([old](bool) mutable { old->close(); });
+    }
     return true;
 }
 

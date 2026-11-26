@@ -539,6 +539,23 @@ private:
     void replica_main(std::string url, std::string key_path, std::string secret = {}, uint64_t until = 0);
     void take_replicated();
     void save_replica_seq();
+    // The position a replica keeps is never ahead of what its disk holds.  Under --fsync always each task's record is
+    // synced before the position after it (save_replica_seq); under interval and never the positions taken wait here,
+    // each with its source and the last task of this runtime it made, until those tasks have ended and the journals'
+    // sync after them is in: the interval's tick (save_replica_seq_synced) or the stop (save_replica_seq_at_stop).
+    struct replica_due
+    {
+        std::string source;
+        uint64_t seq{0}, upto{0};
+    };
+    std::deque<replica_due> m_replica_due;
+    replica_due m_replica_ready;           // the furthest of them whose tasks have all ended
+    uint64_t m_replica_ended{0};           // every task of this runtime up to it ended
+    uint64_t m_replica_saved{0};           // the position last given to the disk
+    bool replica_ready();
+    void write_replica_seq(const std::string& source, uint64_t seq, bool now);
+    void save_replica_seq_synced();
+    void save_replica_seq_at_stop();
     bool replica() const;
     // A write a replica refuses: 403 naming where to make it; nullopt for a read.
     std::optional<response> replica_refusal(const request& r, bool typesense);

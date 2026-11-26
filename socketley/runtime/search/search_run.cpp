@@ -565,11 +565,17 @@ void search_run::stop()
     m_stopped = true;
     *m_alive = false;
     // A stop syncs what --fsync interval or never answered before the disk had it.
+    bool synced = true;
     if (m_owner.fsync_mode() != socketley::persist::sync_mode::always)
         for (auto& [uid, ix] : m_indexes)
             if (ix->journal && !ix->journal->sync_now())
+            {
+                synced = false;
                 LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + uid +
                           ": its journal could not be synced at the stop").c_str());
+            }
+    if (synced)
+        save_replica_seq_at_stop();
     if (m_peers)
         m_peers->stop();
     m_http.stop();
@@ -657,11 +663,15 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         archive_tick();
         scrub_tick();
         export_tick();
-        // --fsync interval: the journals' appends synced once a tick, within 5 s of their answers.
+        // --fsync interval: the journals' appends synced once a tick, within 5 s of their answers; a replica's
+        // position written behind that sync, never ahead of it.
         if (m_owner.fsync_mode() == socketley::persist::sync_mode::interval)
+        {
+            save_replica_seq_synced();
             for (auto& [uid, ix] : m_indexes)
                 if (ix->journal)
                     ix->journal->sync_soon();
+        }
         for (auto& [uid, ix] : m_indexes)
             for (auto& p : ix->parts)
                 if (p)

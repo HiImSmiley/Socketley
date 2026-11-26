@@ -363,6 +363,7 @@ void search_run::start_replica()
         if (sp != std::string::npos)
             std::from_chars(line.data() + sp + 1, line.data() + line.size(), n);
         m_replica_seq = n;
+        m_replica_saved = n;
     }
     m_replica_stop = false;
     {
@@ -468,9 +469,78 @@ void search_run::save_replica_seq()
 {
     // Written on the lane after the record of the task that brought it, so a crash between keeps the task and reads it
     // again rather than losing it.
+    write_replica_seq(m_replica_source, m_replica_seq.load(), false);
+}
+
+void search_run::write_replica_seq(const std::string& source, uint64_t seq, bool now)
+{
+    m_replica_saved = seq;
     const std::string path = m_dir + "/replica";
-    const std::string text = m_replica_source + " " + std::to_string(m_replica_seq.load()) + "\n";
-    m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+    const std::string text = source + " " + std::to_string(seq) + "\n";
+    if (now)
+        replace_file(path, text, durability::data_and_dir);
+    else
+        m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+}
+
+bool search_run::replica_ready()
+{
+    // Where every task before has ended, as feed_replicas marks it for the streams: a task's batch is in its journal
+    // once it has ended, so a sync begun after holds it.  The tasks before the oldest kept are ended, not walked.
+    const uint64_t oldest = m_tasks.empty() ? m_next_task : m_tasks.front()->uid;
+    if (oldest && m_replica_ended + 1 < oldest)
+        m_replica_ended = oldest - 1;
+    while (m_replica_ended + 1 < m_next_task)
+    {
+        const auto it = m_task_by_uid.find(m_replica_ended + 1);
+        if (it != m_task_by_uid.end() && (it->second->status == "enqueued" || it->second->status == "processing"))
+            break;
+        ++m_replica_ended;
+    }
+    while (!m_replica_due.empty() && m_replica_due.front().upto <= m_replica_ended)
+    {
+        m_replica_ready = std::move(m_replica_due.front());
+        m_replica_due.pop_front();
+    }
+    return m_replica_ready.seq && m_replica_ready.seq != m_replica_saved;
+}
+
+void search_run::save_replica_seq_synced()
+{
+    // --fsync interval: the position written once every journal's sync begun after its tasks ended is in.  A tick
+    // whose syncs fail writes nothing; the next one tries again.
+    if (!replica() || m_cluster || !replica_ready())
+        return;
+    struct pending
+    {
+        size_t left = 1;
+        bool ok = true;
+    };
+    auto p = std::make_shared<pending>();
+    auto done = [this, p, at = m_replica_ready, alive = m_alive] {
+        if (--p->left || !p->ok || !*alive || at.seq == m_replica_saved)
+            return;
+        write_replica_seq(at.source, at.seq, false);
+    };
+    for (auto& [uid, ix] : m_indexes)
+        if (ix->journal)
+        {
+            ++p->left;
+            ix->journal->when_durable([p, done](bool ok) {
+                p->ok = p->ok && ok;
+                done();
+            });
+        }
+    done();
+}
+
+void search_run::save_replica_seq_at_stop()
+{
+    // --fsync interval and never: after the stop's own sync of every journal, the furthest position their tasks reached.
+    if (!replica() || m_cluster || m_owner.fsync_mode() == socketley::persist::sync_mode::always)
+        return;
+    if (replica_ready())
+        write_replica_seq(m_replica_ready.source, m_replica_ready.seq, true);
 }
 
 void search_run::take_replicated()
@@ -538,6 +608,9 @@ void search_run::take_replicated()
             // A copy follows: every index this one holds goes first.  The names taken before the first deletion is
             // enqueued, which can run it at once and take its index out of the map being walked.
             ++m_replica_resets;
+            // The positions of the history the copy replaces are written no more.
+            m_replica_due.clear();
+            m_replica_ready = {};
             std::vector<std::string> held;
             held.reserve(m_indexes.size());
             for (const auto& [uid, ix] : m_indexes)
@@ -659,7 +732,12 @@ void search_run::take_replicated()
         schedule();
     // A cluster node keeps where it is in the log, never a source's place.
     if (moved && !restoring)
-        save_replica_seq();
+    {
+        if (m_owner.fsync_mode() == socketley::persist::sync_mode::always)
+            save_replica_seq();
+        else
+            m_replica_due.push_back({m_replica_source, m_replica_seq.load(), m_next_task - 1});
+    }
 }
 
 }   // namespace socketley::search

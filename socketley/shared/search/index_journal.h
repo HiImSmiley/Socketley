@@ -70,6 +70,8 @@ private:
     uint64_t m_gen{0};
     bool m_lazy{false};
     std::shared_ptr<durable_journal> m_cur;
+    // The generation rotate() let go of while its last syncs are still to come: when_durable and sync_now wait for it.
+    std::weak_ptr<durable_journal> m_prev;
 };
 
 }   // namespace socketley::search
