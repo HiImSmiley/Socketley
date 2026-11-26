@@ -4,14 +4,20 @@
 #include "shared/loop/event_loop.h"
 #include "shared/cluster/raft.h"
 #include "shared/cluster/raft_storage.h"
+#include "shared/persist/page_cache.h"
 #include "shared/util/crc.h"
 
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <vector>
 
 // Raft's WAL and snapshot files: what recovery keeps, what it cuts, and that the io_uring writer leaves exactly the node's state behind.
@@ -471,4 +477,21 @@ TEST_CASE("a ring with no room at the moment defers a ready rather than ending t
 
     h.w.retire();
     h.loop.shutdown_ring();
+}
+
+TEST_CASE("the page cache's flags for a write-only file, as the WAL opens its segments, are ones its filesystem takes")
+{
+    // RWF_DONTCACHE is asked with a one-byte read. On a write-only descriptor that read fails with EBADF whatever the
+    // filesystem, and taken for "it takes it", every WAL write on a filesystem without it (tmpfs) failed EOPNOTSUPP.
+    tmpdir d;
+    const std::string path = d.path + "/probe";
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    REQUIRE(fd >= 0);
+    const int flags = socketley::page_cache::write_flags(fd);
+    char b = 'x';
+    iovec v{&b, 1};
+    const ssize_t n = ::pwritev2(fd, &v, 1, 0, flags);
+    INFO("flags " << flags << ": " << (n < 0 ? std::strerror(errno) : "written"));
+    CHECK(n == 1);
+    ::close(fd);
 }
