@@ -53,8 +53,9 @@ for i in range(80):
 check("every batch is taken", set(errs) == {0}, sorted(set(errs)))
 segs = sorted(os.path.basename(p) for p in glob.glob(data + "/**/aged-0/*.log", recursive=True))
 # The aged segments are past --keep as soon as they are sealed, and retention looks each second, so the first may be gone
-# already (stream-p80's 67cc82fda): rolled is two segments at least, the newest starting past offset 0.
-rolled = len(segs) >= 2 and int(segs[-1].split(".")[0]) > 0
+# already (stream-p80's 67cc82fda), and every sealed one with it inside the same second: rolled is the newest segment
+# starting past offset 0, however many are left before it.
+rolled = bool(segs) and int(segs[-1].split(".")[0]) > 0
 check("the small segments rolled", rolled,
       (segs, k.list_offsets(c, "aged", 0, -2)[1], sorted(glob.glob(data + "/**/aged-0", recursive=True))))
 deadline = time.time() + 75
