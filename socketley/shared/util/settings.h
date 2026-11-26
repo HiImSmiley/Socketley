@@ -190,6 +190,8 @@ inline constexpr setting table[] = {
      "a change of a key with this prefix is never confirmed"},
     {"SOCKETLEY_STREAM_LOSE_ANSWERS", kind::text, audience::test, 0, 0, "none",
      "every second answer to a produce to a topic with this prefix is not sent and the connection closed"},
+    {"SOCKETLEY_STREAM_LEAVE_SLOW_MS", kind::number, audience::test, 0, 60000, "0",
+     "the stream controller's node proposes its fence and stop this long after it stopped"},
     {"SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS", kind::number, audience::test, 1000, 86400000, "86400000",
      "producer.id.expiration.ms for a test: a producer silent this long is forgotten"},
     {"SOCKETLEY_STREAM_OFFSETS_RETENTION_MS", kind::number, audience::test, 1000, 604800000, "604800000",

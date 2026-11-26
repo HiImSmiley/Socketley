@@ -885,6 +885,8 @@ private:
     // settings) until the node is heard from again: every controller knows it, not only the one it told.
     bool node_stopped(uint32_t number) const;
     void mark_stopped(uint32_t number, bool stopped);
+    // The controller's own node, stopping: its fence and stop proposed, and the leave counted committed once they are.
+    void propose_leave();
     bool m_leave_committed{true};
     // The lease: until when this node may take writes for a partition with more replicas than its leader, renewed
     // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
@@ -1505,6 +1507,10 @@ private:
     int64_t m_last_second_ms{0};
     // SOCKETLEY_STREAM_LOSE_ANSWERS, and the answers to its topics counted against it.
     std::string m_lose_prefix;
+    // For a test: how long the controller's own node waits, once stopped, before it proposes its fence and stop
+    // (SOCKETLEY_STREAM_LEAVE_SLOW_MS), as a slow disk or core makes it wait; and when it is to propose them.
+    int64_t m_leave_slow_ms{0};
+    int64_t m_leave_propose_at_ms{0};
     uint64_t m_produce_answers{0};
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};

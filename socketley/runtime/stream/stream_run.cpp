@@ -121,6 +121,7 @@ bool stream_run::start(std::string& why)
     m_shard = m_owner.get_shard_index();
     if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
         m_lose_prefix = lose;
+    m_leave_slow_ms = socketley::settings::number<int64_t>("SOCKETLEY_STREAM_LEAVE_SLOW_MS").value_or(0);
     m_producer_expiry_ms = socketley::settings::number<int64_t>("SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS").value_or(producer_id_expiration_ms);
     m_offsets_retention_ms = socketley::settings::number<int64_t>("SOCKETLEY_STREAM_OFFSETS_RETENTION_MS").value_or(offsets_retention_ms);
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
@@ -579,15 +580,11 @@ void stream_run::stop()
             // only once they are committed, or the next controller would know nothing of either.
             fence_node(m_node_number, "this node");
             mark_stopped(m_node_number, true);
-            std::string why;
-            m_stopped = false;
-            save_topics(why);
-            m_stopped = true;
             m_leave_committed = false;
-            when_meta_done([this, alive = m_alive](bool) {
-                if (*alive)
-                    m_leave_committed = true;
-            });
+            if (m_leave_slow_ms > 0)
+                m_leave_propose_at_ms = wall::now_ms_coarse() + m_leave_slow_ms;
+            else
+                propose_leave();
         }
         else if (const int32_t cb = m_cluster->controller_broker(); cb >= 0)
             m_cluster->send_to(node_of_broker(cb), 'S', node_frame::encode_stopping(m_node_number));
@@ -608,8 +605,25 @@ void stream_run::stop()
                 p->log->close_clean();
 }
 
+void stream_run::propose_leave()
+{
+    std::string why;
+    m_stopped = false;
+    save_topics(why);
+    m_stopped = true;
+    when_meta_done([this, alive = m_alive](bool) {
+        if (*alive)
+            m_leave_committed = true;
+    });
+}
+
 bool stream_run::drained()
 {
+    if (m_leave_propose_at_ms && wall::now_ms_coarse() >= m_leave_propose_at_ms)
+    {
+        m_leave_propose_at_ms = 0;
+        propose_leave();
+    }
     if (m_leaving)
     {
         if ((leads_replicated_here() || in_sync_sets_here() || !m_leave_committed) &&

@@ -28,6 +28,10 @@ T=$SOCKETLEY_TMPD
 B=$((SL_PORT_BASE + 1653))
 CA=$B; CB=$((B + 1)); CC=$((B + 2)); NA=$((B + 3)); NB=$((B + 4)); NC=$((B + 5))
 trap 'daemon_stop' EXIT
+# The controller's node, stopped, proposes its fence and stop 300 ms later, as a slow core or disk delays them: its
+# worker has to stay until they are committed, or the next controller learns of neither and fences it by its 9 s
+# session (red 4 of 4 on a slow arm64 box without this).
+export SOCKETLEY_STREAM_LEAVE_SLOW_MS=300
 daemon_start "$BIN"
 for n in a b c; do
     { echo "self $n"
