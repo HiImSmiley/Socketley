@@ -353,6 +353,9 @@ private:
         bool       delete_on_close{false};
         // The bytes are to be made new (a create or an overwrite) rather than staged from the object's.
         bool       fresh{false};
+        // The room this open was said to take (a CREATE's AlSi, a SET_INFO of FileAllocationInformation), held for it as
+        // Windows holds a reservation until the handle goes: what its queries answer while its bytes take less.
+        uint64_t   allocation{0};
         bool       dirty{false};
         // Writes taken, when the last was, and the commit under way with what waits for it.
         uint64_t   writes{0};

@@ -519,6 +519,9 @@ info_entry connection::entry_of(const open& o) const
             e.basics.end_of_file = o.staging->size();
         e.basics.allocation  = (e.basics.end_of_file + 4095) & ~uint64_t{4095};
     }
+    // What the open was said to take, as its CREATE answered (smbtorture smb2.create.open).
+    if (!o.directory)
+        e.basics.allocation = std::max(e.basics.allocation, o.allocation);
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
     e.directory      = o.directory;
     // The mode says what its user may do, as the listing's does -- not what this open asked for (a stat opens to read).
@@ -4491,7 +4494,10 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // a file's bytes go to a staging file that grows as they come).
             for (const create_context& c : q.contexts)
                 if (c.name == "AlSi" && c.data.size() >= 8 && o.fresh && !o.directory)
-                    a.basics.allocation = std::max(a.basics.allocation, (le64(c.data, 0) + 4095) & ~uint64_t{4095});
+                {
+                    o.allocation = (le64(c.data, 0) + 4095) & ~uint64_t{4095};
+                    a.basics.allocation = std::max(a.basics.allocation, o.allocation);
+                }
             // The POSIX create context's answer: links, reparse tag, mode, the owner's and its group's Unix SIDs.
             if (posix_asked(q))
             {
@@ -7039,8 +7045,10 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             return;
         }
         case fi_allocation:
-            // Nothing is kept of it, but it breaks what other clients cache as a change of size does (MS-FSA
-            // 2.1.4.12; smbtorture smb2.oplock.batch12).
+            // Kept as the open's reservation, which its queries answer (no space is held); it breaks what other
+            // clients cache as a change of size does (MS-FSA 2.1.4.12; smbtorture smb2.oplock.batch12).
+            if (q.buffer.size() >= 8 && o->writable && !o->directory)
+                o->allocation = (le64(q.buffer, 0) + 4095) & ~uint64_t{4095};
             if (o->handle && o->writable && !o->directory)
                 o->handle->written();
             r(status::success, build_set_info());

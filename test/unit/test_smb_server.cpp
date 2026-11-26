@@ -3566,3 +3566,124 @@ TEST_CASE("a LOGOFF that ends a waiting LOCK runs the rest of that LOCK's compou
     file_id again;
     CHECK(a.create("w.bin", disp_open, 0, again) == status::user_session_deleted);
 }
+
+TEST_CASE("a new file's AlSi is the allocation its open's queries answer, as its CREATE's answer says it")
+{
+    client c;
+    signed_in(c, "files");
+    std::string alsi;
+    p64(alsi, 1000000);
+    header h;
+    const std::string body = create_with(c, "reserved.bin", disp_create, 0, 0, ctx_entry("AlSi", alsi, true), h);
+    REQUIRE(h.status == status::success);
+    // Rounded up to 4 KiB, as the answer's AllocationSize.
+    CHECK(g64(body, 40) == 1003520);
+    const file_id f{g64(body, 64), g64(body, 72)};
+    std::string info;
+    REQUIRE(c.query_info(f, info_file, fi_standard, info) == status::success);
+    REQUIRE(info.size() >= 16);
+    // smbtorture smb2.create.open: before, the query answered the bytes' 0.
+    CHECK(g64(info, 0) == 1003520);
+    CHECK(g64(info, 8) == 0);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("CREATE options Windows does not have over SMB 2 are NOT_SUPPORTED: a tree connection, a filter oplock, a file id that is a name")
+{
+    client c;
+    signed_in(c, "files");
+    file_id id;
+    // smbtorture smb2.create.gentest's not_supported_mask 0x00102080; these three were OK (0x80, 0x100000) or
+    // INVALID_PARAMETER (0x2000 with a name of more than eight bytes).
+    CHECK(c.create("gen.dat", disp_open_if, 0x80, id) == status::not_supported);
+    CHECK(c.create("gen.dat", disp_open_if, 0x100000, id) == status::not_supported);
+    CHECK(c.create("gen.dat", disp_open_if, 0x2000, id) == status::not_supported);
+    // An option of the defined ones beside them opens the file.
+    REQUIRE(c.create("gen.dat", disp_open_if, 0x800, id) == status::success);
+    REQUIRE(c.close(id) == status::success);
+}
+
+TEST_CASE("a CREATE that asks SYNCHRONIZE alone is ACCESS_DENIED, as Windows since 8 answers it (smbtorture "
+          "smb2.create.gentest)")
+{
+    client c;
+    signed_in(c, "files");
+    header h;
+    create_with(c, "sync.dat", disp_open_if, 0, 0, {}, h, 0x00100000);
+    CHECK(h.status == status::access_denied);
+    // With a right beside it the file opens.
+    const std::string body = create_with(c, "sync.dat", disp_open_if, 0, 0, {}, h, 0x00100080);
+    REQUIRE(h.status == status::success);
+    REQUIRE(c.close(file_id{g64(body, 64), g64(body, 72)}) == status::success);
+}
+
+TEST_CASE("a READ's answer inside a compound is padded to eight bytes before the answer after it (smbtorture "
+          "smb2.compound.compound-padding)")
+{
+    client c;
+    signed_in(c, "files");
+    std::string rd;
+    p16(rd, 49);
+    rd += '\0';
+    rd += '\0';
+    p32(rd, 3);
+    p64(rd, 0);
+    rd += std::string(16, '\xFF');
+    p32(rd, 1);
+    p32(rd, 0);
+    p32(rd, 0);
+    p16(rd, 0);
+    p16(rd, 0);
+    rd += '\0';
+    // CREATE and two related READs of three bytes, as the case sends them.
+    const std::vector<part> parts{{cmd::create, create_body("readme.txt", disp_open)}, {cmd::read, rd, true},
+                                  {cmd::read, rd, true}};
+    REQUIRE(compound_statuses(c, parts) == std::vector<uint32_t>{status::success, status::success, status::success});
+    // One frame of three answers; the first READ's is its header, 16 bytes of head and 3 of data, padded to 88.
+    REQUIRE(c.sent.size() == 1);
+    std::string_view rest = std::string_view(c.sent[0]).substr(4);
+    header h;
+    REQUIRE(parse_header(rest, h));
+    REQUIRE(h.next != 0);
+    rest.remove_prefix(h.next);
+    REQUIRE(parse_header(rest, h));
+    CHECK(h.command == static_cast<uint16_t>(cmd::read));
+    CHECK(h.next == 88);
+}
+
+TEST_CASE("a CHANGE_NOTIFY with related requests behind it in its compound is INTERNAL_ERROR, and they go on "
+          "(smbtorture smb2.compound.interim2)")
+{
+    client c;
+    signed_in(c, "files");
+    std::string nt;
+    p16(nt, 32);
+    p16(nt, 1);          // WATCH_TREE
+    p32(nt, 0x1000);
+    nt += std::string(16, '\xFF');
+    p32(nt, 0x3);        // FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME
+    p32(nt, 0);
+    using st = std::vector<uint32_t>;
+    // Before, the NOTIFY waited and the CLOSE behind it with it, for a change nobody made.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("docs", disp_open)}, {cmd::change_notify, nt, true},
+                                {cmd::close, close_related_body(), true}}) ==
+          st{status::success, status::internal_error, status::success});
+}
+
+TEST_CASE("a file set to be removed has no link left in FileStandardInformation (smbtorture smb2.setinfo)")
+{
+    client c;
+    signed_in(c, "files");
+    file_id f;
+    REQUIRE(c.create("gone-soon.txt", disp_create, 0, f) == status::success);
+    std::string info;
+    REQUIRE(c.query_info(f, info_file, fi_standard, info) == status::success);
+    REQUIRE(info.size() >= 22);
+    CHECK(g32(info, 16) == 1);
+    REQUIRE(c.set_delete(f) == status::success);
+    REQUIRE(c.query_info(f, info_file, fi_standard, info) == status::success);
+    // Before, one link beside DeletePending.
+    CHECK(g32(info, 16) == 0);
+    CHECK(info[20] == 1);
+    REQUIRE(c.close(f) == status::success);
+}
