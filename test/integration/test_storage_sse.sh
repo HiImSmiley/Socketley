@@ -161,7 +161,7 @@ wait_up "http://127.0.0.1:$P1/" || bad "the runtime comes up" "no answer on $P1"
 contains "show names the key file" "$("$BIN" show sse 2>&1)" "\"sse_key_file\": \"$KEY\""
 out=$("$BIN" edit sse --sse-key-file "$T/hex.key" 2>&1)
 contains "edit refuses the key file and points at import" "$out" "import"
-HW=97 run_lib "the main half ran" sse main "$P1" "$DATA"
+HW=99 run_lib "the main half ran" sse main "$P1" "$DATA"
 HW=11 run_lib "the recovery half ran" sse recovery "$P1" "$DATA"
 HW=13 run_lib "the tamper half ran" sse tamper "$P1" "$DATA"
 HW=17 run_lib "the layout half ran" sse layout "$P1" "$DATA"

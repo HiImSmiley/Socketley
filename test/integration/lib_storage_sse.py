@@ -294,8 +294,9 @@ def mode_main(port, data):
 
     raw = on_disk(data, "big")
     check("the object's file does not hold its plaintext", MARK not in raw, raw.count(MARK))
-    check("and holds the sealed chunks behind its header", len(raw) - sealed_len(len(big)) in (4096, 8192, 12288),
-          (len(raw), sealed_len(len(big))))
+    # An object of 1 MiB or more has its header's 4 KiB and two wide slots of 8 KiB behind it (a549cd142).
+    check("and holds the sealed chunks behind its header and its wide slots",
+          len(raw) - sealed_len(len(big)) == 4096 + 2 * 8192, (len(raw), sealed_len(len(big))))
     clear = marked(200000, "clear")
     r = s3.put_object(Bucket=B, Key="clear", Body=clear)
     check("a PUT that asks for nothing is answered without SSE", "ServerSideEncryption" not in r, r)
@@ -614,9 +615,19 @@ def mode_main(port, data):
     # ── tags written into, and around, an encrypted object ──────────────────
     rw0 = stat_int("tag_rewrites")
     tags = [{"Key": "t%02d" % i, "Value": "v" * 250} for i in range(10)]
-    s3.put_object_tagging(Bucket=B, Key="big", Tagging={"TagSet": tags})
-    check("tags that do not fit the header's slot rewrite the encrypted object", wait_stat("tag_rewrites", rw0 + 1),
+    s3.put_object_tagging(Bucket=B, Key="small", Tagging={"TagSet": tags})
+    check("tags that do not fit a small object's slot rewrite the encrypted object", wait_stat("tag_rewrites", rw0 + 1),
           (rw0, stat_int("tag_rewrites")))
+    g = s3.get_object(Bucket=B, Key="small")
+    check("which then still reads back and says AES256 with its tags",
+          g["Body"].read() == small and g.get("ServerSideEncryption") == "AES256" and
+          len(s3.get_object_tagging(Bucket=B, Key="small")["TagSet"]) == 10)
+    rw1 = stat_int("tag_rewrites")
+    s3.put_object_tagging(Bucket=B, Key="big", Tagging={"TagSet": tags})
+    time.sleep(2)   # A rewrite would have reached the daemon's counters by now (they come about 1 s late).
+    check("and the same tags on one of 1 MiB or more go into its wide slot, nothing rewritten",
+          stat_int("tag_rewrites") == rw1 and len(s3.get_object_tagging(Bucket=B, Key="big")["TagSet"]) == 10,
+          (rw1, stat_int("tag_rewrites")))
     g = s3.get_object(Bucket=B, Key="big")
     check("which then still reads back and says AES256",
           g["Body"].read() == big and g.get("ServerSideEncryption") == "AES256")
@@ -968,8 +979,10 @@ def bound_parts(s3, data, key, other):
     written = write_bytes() - w0
     e = read_header(obj_file(data, "edge"))
     used = 24 + len(header_body(e)) if e else 0
+    # Past its first 4 KiB the header takes 8 KiB, and the object's two wide slots of 8 KiB come behind them.
     check("an upload whose header would cross 4 KiB only with its MAC is answered from a header past it",
-          want == 0 and 4096 < used <= 4096 + mac_entry and e["header_len"] == 8192, (want, used, e and e["header_len"]))
+          want == 0 and 4096 < used <= 4096 + mac_entry and e["header_len"] == 8192 + 2 * 8192,
+          (want, used, e and e["header_len"]))
     check("and is still linked in place, its parts not copied", written < MIB, written)
     check("and reads back whole", s3.get_object(Bucket=B, Key="edge", **ka)["Body"].read() == b"".join(pe))
     drop_last_part(path, h)
