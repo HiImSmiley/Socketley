@@ -94,7 +94,7 @@ expect "a stream's share groups, none yet" "$rc $out" "0 no share group"
 out=$(S st share-groups orders 2>&1); rc=$?
 expect "and a share group it does not know" "$rc $out" "1 no share group called orders"
 out=$(S st nodes 2>&1); rc=$?
-has "nodes on a stream of one node says it is no cluster" "$rc $out" '^1 error: the stream is no cluster'
+has "nodes on a stream of one node says it is no cluster" "$rc $out" '^1 the stream is no cluster \(--nodes\)'
 for words in "balance --bogus" "balance --throttle 0" "balance --throttle x" "drain" "drain c --dry-run" \
              "undrain c --throttle 5" "remove" "remove c d" "reload --dry-run" "promote --throttle 5"; do
     out=$(S st nodes $words 2>&1); rc=$?

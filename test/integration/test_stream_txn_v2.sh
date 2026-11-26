@@ -31,12 +31,18 @@ bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 
 echo "=== Integration: transactions under transaction.version 2 (KIP-890 part 2) ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
+# Kafka's Java client for the rows at the end, found before daemon_isolate gives the test a HOME of its own.
+COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
+KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
 daemon_isolate streamtxn2
 T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1805))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create stream ev -p "$P" --shards 1 --anonymous --dir "$T/d" -s >/dev/null 2>&1 || bad "a stream of one shard is made" ""
+# The anonymous client may administer the cluster, as Kafka without an authorizer lets it: kafka-features.sh's
+# downgrade below is an UpdateFeatures, which a stream without --acl takes from an admin account only.
+printf 'allow User:ANONYMOUS all cluster\nallow User:ANONYMOUS all topic:*\nallow User:ANONYMOUS all group:*\nallow User:ANONYMOUS all transactional-id:*\nallow Runtime:admin all topic:*\n' > "$T/acl"
+"$BIN" create stream ev -p "$P" --shards 1 --anonymous --acl "$T/acl" --dir "$T/d" -s >/dev/null 2>&1 || bad "a stream of one shard is made" ""
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create t --partitions 1 >/dev/null 2>&1 || bad "a topic is made" ""
 
@@ -202,8 +208,6 @@ n=$(sed -n 's/^txn_implicit_adds://p' <<<"$st" | head -1)
 # Kafka's own transactional producer takes version 2 when the broker finalizes it (its partitions added by Produce
 # v12 itself, every EndTxn v5 raising the epoch), and version 1 after kafka-features.sh downgrades it: commit, abort,
 # abort of nothing, offsets with a commit and an abort, a zombie fenced, read_committed seeing exactly the committed.
-COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
-KAFKA_HOME="${KAFKA_HOME:-$COMPAT/../kafka}"
 if command -v java >/dev/null 2>&1 && ls "$KAFKA_HOME"/libs/kafka-clients-*.jar >/dev/null 2>&1; then
     adds() { "$BIN" stats ev 2>&1 | sed -n 's/^txn_implicit_adds://p' | head -1; }
     java_txn() { timeout 180 java -cp "$KAFKA_HOME/libs/*" "$HERE/kafka_clients/java/Txn.java" "127.0.0.1:$P" "$1" 2>"$T/$1.err"; }
