@@ -1,0 +1,4 @@
+{"index":{"_id":"1"}}
+{"msg":"disk full"}
+{"create":{"_index":"logs-b","_id":"2"}}
+{"msg":"x"}
