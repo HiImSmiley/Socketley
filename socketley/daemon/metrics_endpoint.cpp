@@ -10,6 +10,7 @@
 #include "../shared/runtime/runtime_definitions.h"
 #include "../shared/ipc/daemon_client.h"
 #include "../shared/net/fast_lo.h"
+#include "../shared/net/peer_address.h"
 #include "daemon_handler.h"
 #include "../runtime/storage/storage_instance.h"
 #include "../shared/json/json_escape.h"
@@ -512,8 +513,9 @@ void metrics_endpoint::serve(int fd, const dashboard::request& req, bool via)
     };
     if (path == "/metrics")
     {
-        // A scraper on this machine, or the signed-in page; through a proxy, only the latter.
-        if (m_dash->configured() && (via || req.peer.rfind("127.", 0) != 0) && m_dash->session_of(req).empty())
+        // A scraper on this machine, or the signed-in page; through a proxy, only the latter. 127.0.0.1 and not all
+        // of 127/8, since a tunnel hands its visitors to a service here from 127.0.0.2.
+        if (m_dash->configured() && (via || req.peer.empty() || !socketley::is_entrance_hop(req.peer)) && m_dash->session_of(req).empty())
             dashboard::send(fd, 401, "text/plain; charset=utf-8", "Sign in first.\n");
         else
             dashboard::send(fd, 200, "text/plain; version=0.0.4; charset=utf-8",

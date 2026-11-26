@@ -203,6 +203,8 @@ expect "figures need a session" "$(code "$U/api/runtimes")" 401
 expect "so does the schema" "$(code "$U/api/schema")" 401
 expect "a local scraper's /metrics does not" "$(code "$U/metrics")" 200
 expect "a proxy's does" "$(code -H 'Via: 1.1 entrance' "$U/metrics")" 401
+# A tunnel hands its TCP visitors to a service of this machine from 127.0.0.2, with no Via.
+expect "and so does a tunnel's visitor, from 127.0.0.2" "$(code --interface 127.0.0.2 "$U/metrics")" 401
 expect "an admin signs in" "$(code -X POST -c "$T/jar" -u "$ADMIN" "$U/api/session")" 200
 has "as an HttpOnly, SameSite=Strict cookie" "$(grep -c skl_dash "$T/jar") $(curl -s -D - -o /dev/null -X POST -u "$ADMIN" "$U/api/session" | tr -d '\r' | grep -i '^set-cookie')" "HttpOnly; SameSite=Strict"
 expect "and reads the figures" "$(code -b "$T/jar" "$U/api/runtimes")" 200
