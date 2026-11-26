@@ -225,8 +225,9 @@ public:
     std::vector<std::string> release(uint64_t id);
     // release(), and whether that was the last open of a delete-pending file or of one of its named streams, which
     // the closer then removes -- the file, a stream's closer too (the file is no longer pending in the table either
-    // way it ends).
-    std::vector<std::string> release(uint64_t id, bool& remove_now);
+    // way it ends); with `remove_stream`, whether a stream's handle was the last open of that stream set to be
+    // removed, which its closer removes as well.
+    std::vector<std::string> release(uint64_t id, bool& remove_now, bool* remove_stream = nullptr);
     // The open `id` now names `key`, a rename it made, and its locks go with it.
     std::vector<std::string> rename(uint64_t id, std::string_view key);
     // Every open of the shard `shard` (the top 16 bits of an id) from a start before its `epoch` (the next 16), which

@@ -707,19 +707,20 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
-        // An open closed by its client, answered with whether it was the last of a delete-pending file (1: the closer
-        // removes it now).
+        // An open closed by its client, answered with whether it was the last of a delete-pending file (bit 1: the
+        // closer removes it now) and, for a named stream's, the last of that stream set to be removed (bit 2).
         case 'c':
         {
             uint64_t id = 0;
             if (!r.u64(id))
                 break;
-            bool remove_now = false;
+            bool remove_now = false, remove_stream = false;
             m_remote_opens.erase(id);
-            std::vector<std::string> changed = m_handles.release(id, remove_now);
-            state_told(std::move(changed), [answer, remove_now]()
+            std::vector<std::string> changed = m_handles.release(id, remove_now, &remove_stream);
+            state_told(std::move(changed), [answer, remove_now, remove_stream]()
             {
-                answer(err_reply(fs::fs_err::ok) + std::string(1, remove_now ? '\1' : '\0'));
+                answer(err_reply(fs::fs_err::ok) +
+                       std::string(1, static_cast<char>((remove_now ? 1 : 0) | (remove_stream ? 2 : 0))));
             });
             return;
         }

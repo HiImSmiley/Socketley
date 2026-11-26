@@ -253,9 +253,11 @@ fs_err handle_table::set_delete_pending(uint64_t id, bool on, int64_t now_ms, st
     return fs_err::ok;
 }
 
-std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now)
+std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now, bool* remove_stream)
 {
     remove_now = false;
+    if (remove_stream)
+        *remove_stream = false;
     const auto k = m_keys.find(id);
     if (k == m_keys.end())
         return {};
@@ -267,7 +269,12 @@ std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now)
     // A stream set to be removed (delete-on-close of the stream) is no longer pending once its last open closed; its
     // bytes are its protocol's to remove, never the file.
     if (file.size() != key.size() && m_delete_pending.contains(key) && !m_opens.contains(key))
+    {
         m_delete_pending.erase(key);
+        // ...and its closer removes it now (smbtorture smb2.streams.io: a stream's delete-on-close).
+        if (remove_stream)
+            *remove_stream = true;
+    }
     if (m_delete_pending.contains(file) && !m_opens.contains(file) && !m_streams_of.contains(file))
     {
         m_delete_pending.erase(file);

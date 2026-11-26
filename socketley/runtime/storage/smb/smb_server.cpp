@@ -5556,13 +5556,24 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         {
             const auto hd = o->handle;
             const bool doc = o->delete_on_close;
-            const auto close_it = [alive, hd, doc, done, remove]()
+            // A named stream's open: the stream goes when this was the last open of it set to be removed, and its
+            // file too when the file was to be removed and this was the last open of it or its streams.
+            const bool stream = !o->stream.empty();
+            const auto remove_file = [this, alive, vid]()
             {
-                hd->closing([alive, doc, done, remove](bool remove_now, bool kept)
+                open* p = open_of(vid);
+                if (const fs::share* sh = p ? share_of(*p) : nullptr)
+                    m_store.remove(who_of(*p), *sh, p->key, false, [](fs::fs_err) {});
+            };
+            const auto close_it = [alive, hd, doc, stream, done, remove, remove_file]()
+            {
+                hd->closing([alive, hd, doc, stream, done, remove, remove_file](bool remove_now, bool kept)
                 {
                     if (!*alive)
                         return;
-                    if (kept ? remove_now : doc)
+                    if (stream && kept && remove_now)
+                        remove_file();
+                    if (stream ? (kept ? hd->stream_removed() : doc) : (kept ? remove_now : doc))
                         remove();
                     else
                         done(status::success);

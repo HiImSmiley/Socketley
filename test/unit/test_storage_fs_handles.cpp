@@ -864,14 +864,16 @@ TEST_CASE("a delete-pending file goes at the last close of it and its named stre
     t.release(1, remove_now);
     CHECK_FALSE(remove_now);
     CHECK(t.admit("b/f", 4, asking(use_read, use_all), 0, got, br) == fs_err::delete_pending);
-    // The stream's close is: the file is removed by that closer.
-    t.release(2, remove_now);
+    // The stream's close is: the file is removed by that closer, and the stream, never set to be removed, is not.
+    bool remove_stream = true;
+    t.release(2, remove_now, &remove_stream);
     CHECK(remove_now);
+    CHECK_FALSE(remove_stream);
     CHECK(t.admit("b/f", 5, asking(use_read, use_all), 0, got, br) == fs_err::ok);
 }
 
-TEST_CASE("a named stream set to be removed is pending until its last close, and taken again after it; its file is not "
-          "removed for it (smbtorture smb2.streams.io)")
+TEST_CASE("a named stream set to be removed is pending until its last close, which removes it, and taken again after it; "
+          "its file is not removed for it (smbtorture smb2.streams.io)")
 {
     handle_table t;
     open_got got;
@@ -882,9 +884,11 @@ TEST_CASE("a named stream set to be removed is pending until its last close, and
     REQUIRE(t.admit(sk, 1, stream, 0, got, br) == fs_err::ok);
     REQUIRE(t.set_delete_pending(1, true) == fs_err::ok);
     CHECK(t.admit(sk, 2, stream, 0, got, br) == fs_err::delete_pending);
-    bool remove_now = true;
-    t.release(1, remove_now);
+    bool remove_now = true, remove_stream = false;
+    t.release(1, remove_now, &remove_stream);
     CHECK_FALSE(remove_now);
+    // Its closer removes it (before, nothing did: the stream outlived its delete-on-close).
+    CHECK(remove_stream);
     // The stream gone, a stream of that name is made anew; the file takes opens as before.
     CHECK(t.admit(sk, 3, stream, 0, got, br) == fs_err::ok);
     CHECK(t.admit("b/f", 4, asking(use_read, use_all), 0, got, br) == fs_err::ok);

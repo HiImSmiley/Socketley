@@ -3403,11 +3403,16 @@ public:
             m_run.lock_home_release(m_home, std::exchange(m_home_token, 0));
         bytes::writer w;
         w.u64(m_id);
-        m_run.handle_call("c" + w.take(), [cb = std::move(cb)](fs::fs_err e, std::string_view rest)
+        m_run.handle_call("c" + w.take(), [this, alive = m_alive, cb = std::move(cb)](fs::fs_err e, std::string_view rest)
         {
-            cb(e == fs::fs_err::ok && !rest.empty() && rest[0] == '\1', e == fs::fs_err::ok);
+            const uint8_t bits = e == fs::fs_err::ok && !rest.empty() ? static_cast<uint8_t>(rest[0]) : 0;
+            if (*alive)
+                m_stream_removed = (bits & 2) != 0;
+            cb((bits & 1) != 0, e == fs::fs_err::ok);
         });
     }
+
+    bool stream_removed() const override { return m_stream_removed; }
 
     void written() override
     {
@@ -3587,6 +3592,8 @@ private:
     std::shared_ptr<storage_staging> m_borrowed;
     // Closed by its client (closing): shard 0 has let go of it already.
     bool                  m_closed{false};
+    // A named stream's: its close was the last open of the stream set to be removed (stream_removed).
+    bool                  m_stream_removed{false};
     // The version it keeps is stored sealed, packed or in a tier, and read decoded (read_coded), never pinned.
     bool                  m_coded{false};
     // The parts' digests of the version m_digests_of, read for a copy from it (null when the object keeps none).

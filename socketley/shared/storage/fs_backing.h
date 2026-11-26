@@ -388,6 +388,9 @@ public:
     // The client closed this open: `remove_now` when it was the last open of a delete-pending file, which the caller
     // then removes; `kept` false where the backing keeps no such state. After this the handle holds nothing.
     virtual void closing(std::function<void(bool remove_now, bool kept)> cb) { cb(false, false); }
+    // After closing() of a named stream's open: whether it was the last open of that stream set to be removed, which
+    // the caller then removes (`remove_now` is its file's).
+    virtual bool stream_removed() const { return false; }
 };
 
 class backing
