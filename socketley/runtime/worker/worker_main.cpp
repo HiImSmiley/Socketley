@@ -163,7 +163,8 @@ extern "C" void worker_on_term(int)
     // The flag only ends a worker that reaches the top of its loop, so a
     // wedged one keeps its share of the listening socket, and alarm(2) is
     // async-signal-safe with a default action that terminates.
-    ::alarm(worker_term_grace_sec);
+    // A runtime holding its exit when the signal comes keeps the bound it widened to.
+    ::alarm(socketley::hold_exit ? socketley::leave_exit_bound_sec : worker_term_grace_sec);
 }
 
 // ─── Whose worker is this ───────────────────────────────────────────────────
@@ -604,6 +605,19 @@ public:
         for (int i = 0; i < 10; ++i)
             if (m_loop.poll_completions(1) == 0)
                 break;
+
+        // A runtime that holds its exit (socketley::hold_exit) is turned until it lets go, its drain asked each turn.
+        if (m_rt && socketley::hold_exit)
+        {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(socketley::leave_exit_bound_sec - 1);
+            while (socketley::hold_exit && std::chrono::steady_clock::now() < until)
+            {
+                // Completions alone, the runtime being stopped: its conversation goes by them (a proposal's commit
+                // comes back on its links), and its drain is what moves a step it put off.
+                m_loop.poll_completions(1);
+                (void)m_rt->runs_drained();
+            }
+        }
 
         // A test's end held here, the window in which a shell's line reaches a worker that runs nothing any more.
         if (const auto v = socketley::settings::number<long>("SOCKETLEY_WORKER_END_HOLD_MS"))
