@@ -6,8 +6,17 @@
 #include <string>
 #include <string_view>
 
+#include "../../shared/cluster/raft.h"
+
 namespace socketley::search
 {
+
+// Whether a node may give a task its uid now: a follower never, a leader once its host has applied through its term's
+// no-op, since the uids of what the last leader appended are known only from those entries.
+inline bool leader_names_tasks(const raft::node& n, raft::index_t applied)
+{
+    return n.current_role() == raft::role::leader && applied >= n.term_start();
+}
 
 struct cluster_entry
 {

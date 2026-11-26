@@ -8,13 +8,17 @@
 //   4  the next bytes (a length, then that many) are a /~raft body for node 1: decoded and, where it is a message for
 //      it, stepped, as cluster_receive does once the key matched (a node with the key may still be wrong or old)
 //   5  the next bytes are a committed entry's data, read as a node reads one
+//   6  the leader enqueues a task as search_run::enqueue does: its uid the next one the leader's applied entries leave,
+//      and only where leader_names_tasks says it may
 //
 // Properties checked, beyond "did it crash":
 //   * a node's committed entries never change: an index committed once holds the same term and data at every later
 //     look, on that node, whatever was injected into it;
 //   * without injected frames, two nodes never commit different entries at one index;
 //   * a task the leader proposed is read back from its committed entry as it was written;
-//   * an entry's data that reads holds a task or keys, and never both.
+//   * an entry's data that reads holds a task or keys, and never both;
+//   * without injected frames, two committed tasks the leaders enqueued never carry one uid (a new leader that named
+//     tasks before applying its predecessor's entries gave out their uids again).
 //
 // WHAT THIS TARGET DOES NOT COVER: the key check in front (secure_equal), the write-ahead log on disk, the index copy
 // a snapshot starts (/~replicate), and the codec alone (fuzz_raft_msg).
@@ -66,6 +70,12 @@ struct cluster
     std::vector<std::map<raft::index_t, std::pair<raft::term_t, std::string>>> committed{3};
     std::map<std::string, cluster_entry> proposed;
     bool forged{false};
+    // Per node, the next task uid its applied entries leave, as search_run's m_next_task, and what it applied through.
+    std::vector<uint64_t> next_task = std::vector<uint64_t>(3, 1);
+    std::vector<raft::index_t> applied = std::vector<raft::index_t>(3, 0);
+    // The entries op 6 enqueued, and per node the uid of each such entry it committed, by index.
+    std::map<std::string, uint64_t> enqueued;
+    std::vector<std::map<uint64_t, raft::index_t>> uid_at{3};
 
     cluster()
     {
@@ -90,6 +100,14 @@ struct cluster
                     flight.push_back(std::move(m));
                 for (const raft::entry& e : r.committed)
                 {
+                    applied[k] = std::max(applied[k], e.index);
+                    if (const auto q = enqueued.find(e.data); q != enqueued.end())
+                    {
+                        next_task[k] = std::max(next_task[k], q->second + 1);
+                        const auto [u, fresh] = uid_at[k].try_emplace(q->second, e.index);
+                        if (!forged)
+                            FUZZ_CHECK(fresh || u->second == e.index, "two committed tasks never carry one uid");
+                    }
                     auto [it, made] = committed[k].try_emplace(e.index, e.term, e.data);
                     FUZZ_CHECK(it->second.first == e.term && it->second.second == e.data,
                                "an index a node committed keeps its entry");
@@ -130,6 +148,13 @@ struct cluster
                 return n.get();
         return nullptr;
     }
+    size_t slot_of(const raft::node* n) const
+    {
+        for (size_t k = 0; k < nodes.size(); ++k)
+            if (nodes[k].get() == n)
+                return k;
+        return 0;
+    }
 };
 
 }   // namespace
@@ -142,7 +167,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     size_t ops = 0;
     while (in.more() && ++ops < 4096)
     {
-        switch (in.byte() % 6)
+        switch (in.byte() % 7)
         {
         case 0:
             for (auto& n : c.nodes)
@@ -201,6 +226,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
                 c.forged = true;
                 c.nodes[0]->step(f.msg);
             }
+            break;
+        }
+        case 6:
+        {
+            raft::node* l = c.leader();
+            const size_t k = c.slot_of(l);
+            if (!l || !socketley::search::leader_names_tasks(*l, c.applied[k]))
+                break;
+            cluster_entry e;
+            e.uid = c.next_task[k]++;
+            e.type = "documentAdditionOrUpdate";
+            e.index_uid = "i";
+            // The term in the body keeps two tasks of one uid apart as data.
+            e.body = std::to_string(l->term()) + ":" + std::to_string(e.uid) + ":" + in.bytes(in.byte() % 8);
+            const std::string d = socketley::search::cluster_entry_json(e);
+            c.enqueued.emplace(d, e.uid);
+            if (l->propose(d).status != raft::propose_status::ok) {}
             break;
         }
         case 5:

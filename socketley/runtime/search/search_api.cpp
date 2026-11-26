@@ -10,6 +10,7 @@
 
 #include "search_instance.h"
 #include "search_json.h"
+#include "search_cluster_entry.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/search/block_cache.h"
 #include "../../shared/util/version.h"
@@ -418,6 +419,18 @@ api_index* search_run::find_index(const std::string& uid)
 
 search_run::response search_run::enqueue(task t, int status)
 {
+    // A new leader names no task until it has applied what the last one appended: their uids are in those entries.
+    if (m_cluster && !m_cluster_local && m_cluster->node->current_role() == socketley::raft::role::leader &&
+        !leader_names_tasks(*m_cluster->node, m_cluster->applied))
+    {
+        response r;
+        r.status = 503;
+        r.body = api_fail("internal", "This node has just become the cluster's leader and is applying what the last "
+                                      "one wrote; try again in a moment.")
+                     .json();
+        r.extra = "Retry-After: 1\r\n";
+        return r;
+    }
     t.uid = m_next_task++;
     t.enqueued_ns = now_ns();
     if (t.details.empty())

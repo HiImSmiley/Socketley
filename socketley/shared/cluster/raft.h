@@ -230,6 +230,8 @@ public:
     node_id    leader() const { return m_leader; }
     index_t    commit_index() const { return m_commit; }
     index_t    applied_index() const { return m_applied; }
+    // A leader's no-op of its term: once the host has applied through it, it has applied every entry it took over.
+    index_t    term_start() const { return m_term_start; }
     index_t    first_index() const { return m_snap->index + 1; }
     index_t    last_index() const { return m_snap->index + m_log.size(); }
     term_t     last_term() const;
