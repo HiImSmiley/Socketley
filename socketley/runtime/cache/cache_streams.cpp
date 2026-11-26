@@ -1764,7 +1764,12 @@ void cache_instance::serve_stream_waiter(uint64_t seq, std::string_view key)
 
 void cache_instance::deliver_late(client_connection* c, std::string_view resp_reply)
 {
-    if (c->resp_mode)
+    // A woken XREAD's or XREADGROUP's answer, a map of key to entries under RESP3.
+    static const auto keyed = resp3::parse("k");
+    std::string three;
+    if (c->resp_mode && c->resp_proto == 3 && resp3::convert(resp_reply, keyed.get(), three))
+        c->write_queue.push_coalesced(three, client_connection::WRITE_COALESCE_LIMIT);
+    else if (c->resp_mode)
         c->write_queue.push_coalesced(resp_reply, client_connection::WRITE_COALESCE_LIMIT);
     else
     {

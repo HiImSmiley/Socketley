@@ -790,6 +790,27 @@ project "test_fastcgi"
         symbols "On"
     filter {}
 
+-- ─── Test: RESP3 from RESP2 ───
+
+project "test_resp3"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_resp3.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
 -- ─── Test: RESP parser ───
 
 project "test_resp_parser"

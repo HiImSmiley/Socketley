@@ -3977,6 +3977,7 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         // reported figure.
         drop_lru(victim);
         m_expiry.erase(victim);
+        ++m_evicted;
 
         // Delete from whichever container holds it
         if (auto it = m_data.find(victim); it != m_data.end())

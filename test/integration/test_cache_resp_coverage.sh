@@ -21,8 +21,9 @@
 #
 #   HELLO WAS AN UNKNOWN COMMAND.  A client asking for RESP3 got
 #   "-ERR unknown command", which is not a protocol negotiation failure and
-#   need not be handled as one.  -NOPROTO is what a Redis before 6 answers and
-#   what every client falls back from.
+#   need not be handled as one.  HELLO 3 now answers a map and speaks RESP3
+#   (test_cache_resp3_vs_redis.sh compares it with Redis 8), and a version it
+#   does not speak is -NOPROTO, which every client falls back from.
 #
 # The rest is coverage: each new command answered over RESP, over the text
 # protocol, and -- for the ones that mutate -- reaching a follower, because a
@@ -112,7 +113,8 @@ want "exists counts repeats" ":3 |" '[["EXISTS","ex1","ex1","ex1"]]'
 want "touch counts like exists" ":2 |" '[["TOUCH","ex1","ex2","nosuch"]]'
 
 echo "--- 2. HELLO negotiates instead of failing ---"
-want "hello 3 is refused with NOPROTO" "-NOPROTO" '[["HELLO","3"]]'
+want "hello 3 answers a map"           "%7"        '[["HELLO","3"]]'
+want "hello 4 is refused with NOPROTO" "-NOPROTO"  '[["HELLO","4"]]'
 want "hello 2 answers a map"           "socketley" '[["HELLO","2"]]'
 want "hello with no argument answers"  "proto"     '[["HELLO"]]'
 

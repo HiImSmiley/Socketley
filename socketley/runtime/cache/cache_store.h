@@ -612,6 +612,8 @@ public:
     size_t get_memory_used() const { return m_current_memory + structural_overhead(); }
     void set_eviction(eviction_policy policy);
     eviction_policy get_eviction() const { return m_eviction; }
+    // How many keys the memory limit has evicted since the store was made.
+    uint64_t evicted() const { return m_evicted; }
     // Inline fast-path: most configs have no memory limit
     bool check_memory(size_t needed)
     {
@@ -979,6 +981,7 @@ private:
     size_t m_hash_fields = 0;
     size_t m_zset_members = 0;
     eviction_policy m_eviction = evict_none;
+    uint64_t m_evicted{0};
     // The eviction order, its links in the map's nodes; the value is unused.
     socketley::util::lru_index<char> m_lru;
     // The key a pin_source holds, which try_evict() skips as it skips `protect`.

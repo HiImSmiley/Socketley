@@ -3,6 +3,7 @@
 #include "../../shared/net/async_resolver.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/net/conn_reachability.h"
+#include "resp3.h"
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -163,6 +164,17 @@ struct client_connection
     // RESP protocol mode (auto-detected or forced)
     bool resp_mode{false};
     bool resp_detected{false};  // true once first byte examined
+    // The RESP version HELLO chose, 2 until a HELLO 3, and the name CLIENT SETNAME or HELLO SETNAME gave.
+    uint8_t     resp_proto{2};
+    std::string client_name;
+    // CLIENT TRACKING: on, its options, the epoch its entries in the key table carry (a descriptor is reissued), where
+    // its invalidations go (-1 this connection), and CLIENT CACHING's word for the next command (-1 none given).
+    bool     tracking{false};
+    bool     tr_bcast{false}, tr_optin{false}, tr_optout{false}, tr_noloop{false};
+    int8_t   tr_caching{-1};
+    int      tr_redirect{-1};
+    uint64_t tr_epoch{0};
+    std::vector<std::string> tr_prefixes;
 
     // Set by REPLICATE, after which this socket carries the replication stream
     // and nothing else, with the refusal kept to one line per connection.
@@ -291,6 +303,13 @@ struct client_connection
         drained_bytes = 0;
         resp_mode = false;
         resp_detected = false;
+        resp_proto = 2;
+        client_name.clear();
+        tracking = tr_bcast = tr_optin = tr_optout = tr_noloop = false;
+        tr_caching = -1;
+        tr_redirect = -1;
+        tr_epoch = 0;
+        tr_prefixes.clear();
         is_follower = false;
         follower_refused = false;
         blocked = false;
@@ -684,6 +703,8 @@ private:
     void run_request_lines(client_connection* conn, std::string_view payload);
     bool process_resp(client_connection* conn);
     void process_resp_command(client_connection* conn, std::string_view* args, int argc);
+    // The command routed and run as RESP2; process_resp_command makes its reply RESP3 for a HELLO 3 connection.
+    void process_resp_command_routed(client_connection* conn, std::string_view* args, int argc);
     int  first_foreign_key(std::string_view* args, int from, int n, int step) const;
     int  resp_first_foreign_key(uint32_t h, std::string_view* args, int argc) const;
     void process_resp_command_local(client_connection* conn, std::string_view* args, int argc);
@@ -721,6 +742,9 @@ private:
         cache_merge merge{cache_merge::single};
         // Counted once in relayed_commands, however many of its parts crossed.
         bool        relayed{false};
+        // Rendered as RESP3 by this shape (null: as it is, its nulls `_`), for a HELLO 3 connection.
+        bool                 resp3{false};
+        const resp3::shape*  r3{nullptr};
     };
 
     // A part whose shard failed answers with its error in its place, which the merge then reads like any other part.
@@ -926,7 +950,7 @@ private:
         std::string produced;
         produced.swap(conn->response_buf);
         conn->response_buf.swap(held);
-        m_collect->answered(slot_tag{}, std::move(produced));
+        m_collect->answered(slot_tag{cache_merge::single, false, m_r3_active, m_r3_shape}, std::move(produced));
     }
 
     // Batches waiting on a sibling, by the id their connection holds.
@@ -955,6 +979,41 @@ private:
     // because one connection is parsed at a time, and null inside
     // serve_request().
     std::unique_ptr<shard_batch> m_collect;
+    // While a HELLO 3 connection's command runs: that its reply is RESP3, and the shape it takes (resp3.h).
+    bool                m_r3_active{false};
+    const resp3::shape* m_r3_shape{nullptr};
+
+    // ─── CLIENT TRACKING (cache_tracking.cpp) ───
+    // The keys default-mode trackers read, each with its readers by descriptor and epoch; every tracking connection
+    // by descriptor, whose count is all a write pays while nobody tracks; and what a command invalidated, sent once it
+    // has answered (a key each, or the whole keyspace for a flush or an eviction).
+    struct tracker { int fd; uint64_t epoch; };
+    std::unordered_map<std::string, std::vector<tracker>> m_tracked;
+    std::unordered_set<int>  m_trackers;
+    uint64_t                 m_tr_epoch{0};
+    std::vector<std::string> m_tr_pending;
+    bool                     m_tr_pending_all{false};
+    uint64_t                 m_tr_evicted_seen{0};
+    // CLIENT TRACKING, CACHING, TRACKINGINFO and GETREDIR, answered into `rb`.
+    void client_tracking(client_connection* conn, std::string_view* args, int argc, std::string& rb);
+    void client_caching(client_connection* conn, std::string_view* args, int argc, std::string& rb);
+    void client_trackinginfo(const client_connection* conn, std::string& rb) const;
+    // A command about to run: the keys it may write, kept to invalidate once it has answered.
+    void tracking_note_write(uint32_t h, std::string_view* args, int argc);
+    // A command that has run on `conn` (its reply from `mark`): invalidations sent, its reads remembered.
+    void tracking_after(client_connection* conn, uint32_t h, std::string_view* args, int argc, size_t mark);
+    void tracking_note_read(client_connection* conn, uint32_t h, std::string_view* args, int argc);
+    // One key changed, or every key; `writer` is the connection whose command changed it, null for an expiry.
+    void tracking_invalidate(std::string_view key, client_connection* writer);
+    void tracking_invalidate_all(client_connection* writer);
+    // One invalidation of `key` (null: every key) to tracker `t`, if it still is one.
+    void tracking_send(const tracker& t, const std::string* key, client_connection* writer);
+    // One line of CLIENT INFO and CLIENT LIST for `c`, as Redis words the fields this cache has.
+    void client_info_line(const client_connection* c, std::string& out) const;
+    // A connection's tracking ended (TRACKING off, RESET, close).
+    void tracking_off(client_connection* conn);
+    // A line-protocol command run while someone tracks, its writes invalidated once it has answered.
+    void tracking_text_command(client_connection* conn, std::string_view line);
     int                          m_collect_fd{-1};
 
 
@@ -1195,6 +1254,13 @@ private:
     // segment per wire format; see socketley::place_in_segment().
     std::shared_ptr<std::string> m_pub_seg_text;
     std::shared_ptr<std::string> m_pub_seg_resp;
+    std::shared_ptr<std::string> m_pub_seg_resp3;
+    // A subscriber's message format: 0 the text protocol, 1 RESP2, 2 RESP3 (a push); and the segment each is placed in.
+    static int pub_format(const client_connection* c) { return !c->resp_mode ? 0 : c->resp_proto == 3 ? 2 : 1; }
+    std::shared_ptr<std::string>& pub_segment(int f)
+    {
+        return f == 0 ? m_pub_seg_text : f == 1 ? m_pub_seg_resp : m_pub_seg_resp3;
+    }
 
     // ── TLS record layer ────────────────────────────────────────────────────
     // OpenSSL does no I/O here, so the handshake is one call per completion

@@ -402,6 +402,8 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
     // With a connection in hand this touches only the keys THIS client
     // watched; drop_watches is the fallback for the case without one.
     if (conn) unwatch_all(conn); else drop_watches(fd);
+    // Its tracking ends with it, and a descriptor reissued to someone else inherits none of its keys (the epoch).
+    if (conn) tracking_off(conn); else m_trackers.erase(fd);
     // A follower registered on this descriptor goes with it, because it holds
     // no reference of its own and would otherwise point replication at a
     // number the kernel reissued.
@@ -1288,6 +1290,8 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
         m_store.settle_tables();
         m_has_ttl_keys = m_store.has_expiry_keys();
         m_stat_keys_expired += expired_keys.size();
+        if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
+            for (const auto& key : expired_keys) tracking_invalidate(key, nullptr);
 #ifndef SOCKETLEY_NO_LUA
         if (lua() && lua()->has_on_expire() && !expired_keys.empty())
         {
@@ -3042,9 +3046,11 @@ static void encode_refusal(std::string& rb, std::string_view held, std::string_v
 // client counts down from that number to know when its own batch is done, and
 // +OK -- which is what this used to send -- gives it nothing to count.
 static void sub_confirm(std::string& rb, std::string_view verb,
-                        std::string_view name, uint32_t count)
+                        std::string_view name, uint32_t count, bool push)
 {
-    resp::encode_array_header_into(rb, 3);
+    // A push under RESP3, as Redis 8 confirms a (un)subscribe to a HELLO 3 connection.
+    if (push) rb.append(">3\r\n", 4);
+    else      resp::encode_array_header_into(rb, 3);
     resp::encode_bulk_into(rb, verb);
     resp::encode_bulk_into(rb, name);
     resp::encode_integer_into(rb, static_cast<int64_t>(count));
@@ -3182,7 +3188,7 @@ void cache_instance::resp_unsubscribe(client_connection* conn, std::string_view*
         const bool gone = patterns ? m_store.punsubscribe(conn->fd, name)
                                    : m_store.unsubscribe(conn->fd, name);
         if (gone && conn->sub_count) --conn->sub_count;
-        sub_confirm(rb, verb, name, conn->sub_count);
+        sub_confirm(rb, verb, name, conn->sub_count, conn->resp_proto == 3);
     };
     if (argc >= 2)
     {
@@ -3193,7 +3199,8 @@ void cache_instance::resp_unsubscribe(client_connection* conn, std::string_view*
     for (const auto& name : held) one(name);
     if (held.empty())
     {
-        resp::encode_array_header_into(rb, 3);
+        if (conn->resp_proto == 3) rb.append(">3\r\n", 4);
+        else                       resp::encode_array_header_into(rb, 3);
         resp::encode_bulk_into(rb, verb);
         rb.append("$-1\r\n", 5);
         resp::encode_integer_into(rb, static_cast<int64_t>(conn->sub_count));
@@ -3582,7 +3589,7 @@ uint32_t cache_instance::slot_open(client_connection* conn, bool resp,
     if (!m_collect)
         open_collect(conn, resp);
 
-    return m_collect->open(slot_tag{merge, false}, parts);
+    return m_collect->open(slot_tag{merge, false, m_r3_active, m_r3_shape}, parts);
 }
 
 void cache_instance::route_part(client_connection* conn, uint32_t owner,
@@ -5008,6 +5015,15 @@ void cache_instance::batch_fill_error(shard_batch& b, uint32_t slot, uint32_t pa
 void cache_instance::batch_render(const shard_batch& b, std::string& out) const
 {
     b.render(out, [&](const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts) {
+        if (SOCKETLEY_UNLIKELY(tag.resp3))
+        {
+            std::string two;
+            if (!slot_render(tag, parts, b.resp, two))
+                append_error_reply(two, b.resp,
+                                   "this cache's shards answered in a shape this build cannot put back together");
+            if (!resp3::convert(two, tag.r3, out)) out.append(two);
+            return;
+        }
         if (!slot_render(tag, parts, b.resp, out))
             append_error_reply(out, b.resp,
                                "this cache's shards answered in a shape this build cannot put back together");
@@ -5817,7 +5833,8 @@ void cache_instance::process_command(client_connection* conn, std::string_view l
     m_store.settle_tables();
     if (SOCKETLEY_LIKELY(m_shard_n <= 1))
     {
-        process_command_local(conn, line);
+        if (SOCKETLEY_UNLIKELY(!m_trackers.empty())) tracking_text_command(conn, line);
+        else                                          process_command_local(conn, line);
         return;
     }
     if (conn->fd >= 0 && !conn->cluster_port)
@@ -9396,8 +9413,94 @@ int cache_instance::resp_first_foreign_key(uint32_t h, std::string_view* args, i
     return -2;
 }
 
+// The shape a command's reply takes under RESP3, as a Redis 8.0 server answers it (taken from one under HELLO 2 and
+// HELLO 3, command by command): null for a reply whose only change is its nulls.
+static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* args, int argc)
+{
+    static const auto set = resp3::parse("s"), map = resp3::parse("m"), dbl = resp3::parse("d"),
+                      pairs = resp3::parse("p"), popped = resp3::parse("[.,d]"), keyed = resp3::parse("k"),
+                      maps = resp3::parse("a(m)"), full = resp3::parse("{groups:a({consumers:a(m)})}"),
+                      text = resp3::parse("v"), commands = resp3::parse("a([.,.,s])"),
+                      tracking = resp3::parse("{flags:s}");
+    const auto has = [&](std::string_view word) {
+        for (int i = 1; i < argc; ++i)
+            if (fnv1a_lower(args[i]) == fnv1a_lower(word)) return true;
+        return false;
+    };
+    const uint32_t sub = argc >= 2 ? fnv1a_lower(args[1]) : 0;
+    switch (h)
+    {
+        case fnv1a("smembers"): case fnv1a("sinter"): case fnv1a("sunion"): case fnv1a("sdiff"):
+            return set.get();
+        case fnv1a("spop"):
+            return argc >= 3 ? set.get() : nullptr;
+        case fnv1a("hgetall"):
+            return map.get();
+        case fnv1a("config"):
+            return sub == fnv1a("get") ? map.get() : nullptr;
+        case fnv1a("zscore"): case fnv1a("zincrby"):
+            return dbl.get();
+        case fnv1a("zadd"):
+            return has("incr") ? dbl.get() : nullptr;
+        case fnv1a("zrange"): case fnv1a("zrevrange"): case fnv1a("zrangebyscore"): case fnv1a("zrevrangebyscore"):
+            return has("withscores") ? pairs.get() : nullptr;
+        case fnv1a("zpopmin"): case fnv1a("zpopmax"):
+            return argc >= 3 ? pairs.get() : popped.get();
+        case fnv1a("xread"): case fnv1a("xreadgroup"):
+            return keyed.get();
+        case fnv1a("xinfo"):
+            if (sub == fnv1a("stream")) return has("full") ? full.get() : map.get();
+            return sub == fnv1a("groups") || sub == fnv1a("consumers") ? maps.get() : nullptr;
+        case fnv1a("info"):
+            return text.get();
+        case fnv1a("client"):
+            if (sub == fnv1a("trackinginfo")) return tracking.get();
+            return sub == fnv1a("info") || sub == fnv1a("list") ? text.get() : nullptr;
+        case fnv1a("command"):
+            if (argc < 2 || sub == fnv1a("info")) return commands.get();
+            return sub == fnv1a("docs") ? map.get() : nullptr;
+        default:
+            return nullptr;
+    }
+}
+
 void cache_instance::process_resp_command(client_connection* conn,
                                           std::string_view* args, int argc)
+{
+    if (SOCKETLEY_LIKELY((conn->resp_proto != 3 && m_trackers.empty()) || argc <= 0 || m_r3_active))
+    {
+        process_resp_command_routed(conn, args, argc);
+        return;
+    }
+    // A HELLO 3 connection: the command answers RESP2 as every command here does, and its reply is made RESP3 by
+    // its shape -- here when it was written at once, in its slot (batch_render) when it waits for a sibling.  And
+    // while anyone tracks, what it read and wrote is tracked once it has answered.
+    const uint32_t h = fnv1a_lower(args[0]);
+    const bool three = conn->resp_proto == 3;
+    m_r3_active = true;
+    m_r3_shape  = three ? resp3_shape_of(h, args, argc) : nullptr;
+    const bool direct = !m_collect && conn->batches.empty();
+    const size_t mark = conn->response_buf.size();
+    process_resp_command_routed(conn, args, argc);
+    if (three && direct && !m_collect && conn->batches.empty() && conn->response_buf.size() > mark &&
+        h != fnv1a("hello") &&
+        !(m_r3_shape == nullptr && resp3::unchanged(std::string_view(conn->response_buf).substr(mark))))
+    {
+        std::string three_reply;
+        if (resp3::convert(std::string_view(conn->response_buf).substr(mark), m_r3_shape, three_reply))
+        {
+            conn->response_buf.resize(mark);
+            conn->response_buf.append(three_reply);
+        }
+    }
+    if (!m_trackers.empty() || !m_tr_pending.empty() || m_tr_pending_all)
+        tracking_after(conn, h, args, argc, mark);
+    m_r3_active = false;
+    m_r3_shape  = nullptr;
+}
+
+void cache_instance::process_resp_command_routed(client_connection* conn,
+                                                 std::string_view* args, int argc)
 {
     if (SOCKETLEY_LIKELY(m_shard_n <= 1) || argc <= 0)
     {
@@ -9641,6 +9744,38 @@ void cache_instance::process_resp_command(client_connection* conn,
     }
 
     run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc); });
+}
+
+// A client name as Redis takes one: printable ASCII without a space (33 to 126), or empty to clear it.
+static bool client_name_ok(std::string_view n)
+{
+    for (const char c : n)
+        if (static_cast<unsigned char>(c) < 33 || static_cast<unsigned char>(c) > 126) return false;
+    return true;
+}
+
+static void client_name_refused(std::string& rb)
+{
+    resp::encode_error_code_into(rb, "ERR Client names cannot contain spaces, newlines or special characters.");
+}
+
+// The Redis whose answers this cache gives, which HELLO and INFO name as their version.
+static constexpr std::string_view resp_dialect_version = "8.0.0";
+
+// The arity error Redis gives a CLIENT subcommand, which names it.
+static void client_arity(std::string& rb, std::string_view sub)
+{
+    rb.append("-ERR wrong number of arguments for 'client|");
+    rb.append(sub);
+    rb.append("' command\r\n");
+}
+
+// AUTH user password with no password set: the default user takes any, as Redis's nopass default does, and any other
+// user is not there.
+static void auth_reply(std::string_view user, std::string& rb)
+{
+    if (fnv1a_lower(user) == fnv1a("default")) resp::encode_ok_into(rb);
+    else resp::encode_error_code_into(rb, "WRONGPASS invalid username-password pair or user is disabled.");
 }
 
 #ifndef SOCKETLEY_NO_LUA
@@ -10056,9 +10191,19 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             {
                 std::string held;
                 held.swap(rb);
-                process_resp_command_local(conn, parsed.data() + at, counts[i]);
+                std::string_view* qa = parsed.data() + at;
+                process_resp_command_local(conn, qa, counts[i]);
                 at += static_cast<size_t>(counts[i]);
-                body.append(rb);
+                // Under RESP3 each reply takes its own command's shape, as Redis 8's EXEC answers.
+                const uint32_t qh = fnv1a_lower(qa[0]);
+                // A tracker's reads inside the transaction count as outside it, CACHING's word lasting through it.
+                if (SOCKETLEY_UNLIKELY(conn->tracking) && !conn->tr_bcast && cache_is_read_only(qh) &&
+                    (rb.empty() || rb[0] != '-') &&
+                    (conn->tr_optin ? conn->tr_caching == 1 : conn->tr_optout ? conn->tr_caching != 0 : true))
+                    tracking_note_read(conn, qh, qa, counts[i]);
+                const bool three = SOCKETLEY_UNLIKELY(conn->resp_proto == 3) &&
+                                   resp3::convert(rb, resp3_shape_of(qh, qa, counts[i]), body);
+                if (!three) body.append(rb);
                 rb.swap(held);
             }
             conn->in_exec = false;
@@ -10079,6 +10224,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // silent.  Costs one empty() test when nobody is watching, which is the
     // usual state.
     note_write_for_watch(cmd_hash, args, argc);
+    // And whoever tracks a key it may write is told once it has answered; one empty() test while nobody tracks.
+    if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
+        tracking_note_write(cmd_hash, args, argc);
 
     switch (cmd_hash)
     {
@@ -10694,7 +10842,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // NX, XX, GT, LT and CH ahead of the pairs, which were counted as
             // pairs: `ZADD z NX 1 a` answered wrong-number-of-arguments and
             // `ZADD z GT CH 1 a` "not a valid float".
-            bool znx = false, zxx = false, zgt = false, zlt = false, zch = false;
+            bool znx = false, zxx = false, zgt = false, zlt = false, zch = false, zincr = false;
             int zfirst = 2;
             for (; zfirst < argc; ++zfirst)
             {
@@ -10704,16 +10852,51 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 else if (o == fnv1a("gt")) zgt = true;
                 else if (o == fnv1a("lt")) zlt = true;
                 else if (o == fnv1a("ch")) zch = true;
-                else if (o == fnv1a("incr"))
-                { resp::encode_error_into(rb, "ZADD INCR is not supported by this cache; use ZINCRBY"); return; }
+                else if (o == fnv1a("incr")) zincr = true;
                 else break;
             }
             if ((znx && zxx) || (zgt && zlt) || (znx && (zgt || zlt)))
             { resp::encode_error_into(rb, "GT, LT, and/or NX options at the same time are not compatible"); return; }
             if (argc - zfirst < 2 || ((argc - zfirst) % 2) != 0)
             { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (zincr && argc - zfirst != 2)
+            { resp::encode_error_into(rb, "INCR option supports a single increment-element pair"); return; }
             if (m_mode == cache_mode_readonly)
             { resp::encode_error_into(rb, "readonly mode"); return; }
+            // INCR: ZINCRBY under ZADD's conditions -- the new score, or nil when NX, XX, GT or LT holds it back.
+            if (zincr)
+            {
+                double zd = 0.0;
+                if (!parse_double_sv(args[zfirst], zd))
+                { resp::encode_error_into(rb, "value is not a valid float"); return; }
+                if (m_has_ttl_keys) m_store.check_expiry(args[1]);
+                if (m_store.holds_other_type(args[1], 'z')) { resp::encode_error_code_into(rb, wrongtype_msg); return; }
+                double zcur = 0.0;
+                const bool zhad = m_store.zscore(args[1], args[zfirst + 1], zcur);
+                const double znew = (zhad ? zcur : 0.0) + zd;
+                if (std::isnan(znew))
+                { resp::encode_error_into(rb, "resulting score is not a number (NaN)"); return; }
+                if ((znx && zhad) || (zxx && !zhad) || (zhad && zgt && !(znew > zcur)) ||
+                    (zhad && zlt && !(znew < zcur)))
+                { resp::encode_null_into(rb); return; }
+                double zout = 0.0;
+                switch (m_store.zincrby(args[1], zd, args[zfirst + 1], zout))
+                {
+                    case cache_store::zincr_result::ok: break;
+                    case cache_store::zincr_result::not_a_number:
+                        resp::encode_error_into(rb, "resulting score is not a number (NaN)");
+                        return;
+                    case cache_store::zincr_result::type_conflict:
+                        encode_refusal(rb, m_store.type(args[1]), "zset"); return;
+                }
+                // Logged as the ZINCRBY it is, which a follower's line interpreter knows.
+                std::string_view zr[4] = { "ZINCRBY", args[1], args[zfirst], args[zfirst + 1] };
+                repl(zr, 4);
+                std::string zs;
+                append_score_bare(zs, zout);
+                resp::encode_bulk_into(rb, zs);
+                break;
+            }
             // Every score parsed before any pair is stored, the way zincrby
             // below does it and the way every other numeric mutator here does:
             // the refusal used to land after earlier pairs were already in and
@@ -11503,7 +11686,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 // The confirmation Redis sends and a client library waits for:
                 // it counts down from this number to know its own subscribe
                 // batch is complete, and +OK gives it nothing to count.
-                sub_confirm(rb, "subscribe", args[i], conn->sub_count);
+                sub_confirm(rb, "subscribe", args[i], conn->sub_count, conn->resp_proto == 3);
             }
             break;
         }
@@ -11514,7 +11697,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             for (int i = 1; i < argc; i++)
             {
                 if (m_store.psubscribe(conn->fd, args[i])) ++conn->sub_count;
-                sub_confirm(rb, "psubscribe", args[i], conn->sub_count);
+                sub_confirm(rb, "psubscribe", args[i], conn->sub_count, conn->resp_proto == 3);
             }
             // A shard that has gained its first pattern can no longer be
             // skipped by the channel filter, and this is how the publishing
@@ -11547,24 +11730,67 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         //
         // HELLO refuses RESP3 with -NOPROTO the way a Redis before 6 does, so
         // a client that asks falls back to RESP2 instead of failing.
+        // HELLO [2|3 [AUTH user password] [SETNAME name]], as Redis 8: the version is read as a number ("02" is 2),
+        // every option is checked before any takes effect, and the answer is a map under RESP3.
         case fnv1a("hello"):
         {
-            // Parsed and not compared: the argument is a number, so Redis
-            // reads "02" as 2 and a string compare would refuse it.
+            int64_t ver = conn->resp_proto;
             if (argc >= 2)
             {
-                int64_t ver = 0;
-                if (!parse_int_sv(args[1], ver) || ver != 2)
+                if (!parse_int_sv(args[1], ver))
                 {
-                    resp::encode_error_code_into(rb,
-                        "NOPROTO unsupported protocol version");
+                    resp::encode_error_code_into(rb, "ERR Protocol version is not an integer or out of range");
+                    break;
+                }
+                if (ver != 2 && ver != 3)
+                {
+                    resp::encode_error_code_into(rb, "NOPROTO unsupported protocol version");
                     break;
                 }
             }
-            resp::encode_array_header_into(rb, 14);
+            // The password is not read: the default user has none, so any is taken (Redis's nopass).
+            std::string_view user, name;
+            bool has_auth = false, has_name = false, bad = false;
+            for (int i = 2; i < argc && !bad; ++i)
+            {
+                const int more = argc - i - 1;
+                const uint32_t opt = fnv1a_lower(args[i]);
+                if (opt == fnv1a("auth") && more >= 2)
+                {
+                    has_auth = true;
+                    user = args[i + 1];
+                    i += 2;
+                }
+                else if (opt == fnv1a("setname") && more >= 1)
+                {
+                    has_name = true;
+                    name = args[i + 1];
+                    i += 1;
+                }
+                else
+                {
+                    rb.append("-ERR Syntax error in HELLO option '");
+                    resp::append_one_line(rb, args[i]);
+                    rb.append("'\r\n");
+                    bad = true;
+                }
+            }
+            if (bad) break;
+            if (has_auth && fnv1a_lower(user) != fnv1a("default"))
+            {
+                auth_reply(user, rb);
+                break;
+            }
+            if (has_name && !client_name_ok(name)) { client_name_refused(rb); break; }
+            if (has_name) conn->client_name.assign(name);
+            conn->resp_proto = static_cast<uint8_t>(ver);
+            if (ver == 3) rb.append("%7\r\n", 4);
+            else          resp::encode_array_header_into(rb, 14);
             resp::encode_bulk_into(rb, "server");   resp::encode_bulk_into(rb, "socketley");
-            resp::encode_bulk_into(rb, "version");  resp::encode_bulk_into(rb, SOCKETLEY_VERSION);
-            resp::encode_bulk_into(rb, "proto");    resp::encode_integer_into(rb, 2);
+            // The dialect spoken, as INFO's redis_version says: clients gate RESP3 pub/sub and more on it (Rueidis
+            // takes a version below 6 for a server without them); socketley's own version is INFO's socketley_version.
+            resp::encode_bulk_into(rb, "version");  resp::encode_bulk_into(rb, resp_dialect_version);
+            resp::encode_bulk_into(rb, "proto");    resp::encode_integer_into(rb, ver);
             resp::encode_bulk_into(rb, "id");       resp::encode_integer_into(rb, conn->fd);
             resp::encode_bulk_into(rb, "mode");
             resp::encode_bulk_into(rb, m_shard_n > 1 && m_cluster_on ? "cluster" : "standalone");
@@ -11599,12 +11825,18 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("asking"):
             resp::encode_ok_into(rb);
             break;
-        // A cache with no password answers AUTH the way Redis does, which is
-        // an error naming the reason rather than a silent success.
+        // A cache with no password answers AUTH as a Redis 8 whose default user has none: any password of the
+        // default user is taken, any other user refused, and a password alone is an error naming why.
         case fnv1a("auth"):
         {
-            resp::encode_error_code_into(rb,
-                "ERR Client sent AUTH, but no password is set");
+            if (argc == 2)
+                resp::encode_error_code_into(rb,
+                    "ERR AUTH <password> called without any password configured for the default user. "
+                    "Are you sure your configuration is correct?");
+            else if (argc == 3)
+                auth_reply(args[1], rb);
+            else
+                resp::encode_error_code_into(rb, "ERR syntax error");
             break;
         }
         case fnv1a("client"):
@@ -11613,10 +11845,49 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             switch (fnv1a_lower(args[1]))
             {
                 case fnv1a("id"):      resp::encode_integer_into(rb, conn->fd); break;
-                case fnv1a("getname"): resp::encode_null_into(rb);              break;
+                case fnv1a("getname"):
+                    if (conn->client_name.empty()) resp::encode_null_into(rb);
+                    else                           resp::encode_bulk_into(rb, conn->client_name);
+                    break;
+                case fnv1a("tracking"):
+                    if (argc < 3) { client_arity(rb, "tracking"); break; }
+                    client_tracking(conn, args, argc, rb);
+                    break;
+                case fnv1a("caching"):
+                    if (argc < 3) { client_arity(rb, "caching"); break; }
+                    client_caching(conn, args, argc, rb);
+                    break;
+                // What Redis lists of a client, the fields this cache has: its descriptor is its id.
+                case fnv1a("info"):
+                {
+                    std::string line;
+                    client_info_line(conn, line);
+                    resp::encode_bulk_into(rb, line);
+                    break;
+                }
+                case fnv1a("list"):
+                {
+                    std::string all;
+                    for (int fd = 0; fd < MAX_FDS; ++fd)
+                        if (client_connection* c = m_conn_idx[fd]; c && c->resp_mode && !c->closing)
+                            client_info_line(c, all);
+                    resp::encode_bulk_into(rb, all);
+                    break;
+                }
+                case fnv1a("trackinginfo"): client_trackinginfo(conn, rb);         break;
+                case fnv1a("getredir"):
+                    resp::encode_integer_into(rb, !conn->tracking         ? -1
+                                                  : conn->tr_redirect >= 0 ? conn->tr_redirect
+                                                                           : 0);
+                    break;
+                case fnv1a("setname"):
+                    if (argc != 3) { client_arity(rb, "setname"); break; }
+                    if (!client_name_ok(args[2])) { client_name_refused(rb); break; }
+                    conn->client_name.assign(args[2]);
+                    resp::encode_ok_into(rb);
+                    break;
                 // What a client library sends on connect; accepting them is
                 // what lets the connection finish being made.
-                case fnv1a("setname"):
                 case fnv1a("setinfo"):
                 case fnv1a("no-evict"):
                 case fnv1a("reply"):   resp::encode_ok_into(rb);                break;
@@ -12423,6 +12694,10 @@ void cache_instance::reset_connection_state(client_connection* conn)
     conn->multi_broken = false;
     conn->multi_queue.clear();
     conn->multi_bytes  = 0;
+    // RESET also ends its tracking and returns it to RESP2 and unnamed, as Redis's does.
+    tracking_off(conn);
+    conn->resp_proto   = 2;
+    conn->client_name.clear();
 }
 
 void cache_instance::watch_keys(client_connection* conn, std::string_view* args, int argc)
@@ -12537,7 +12812,8 @@ static void deliver_pop(client_connection* c, std::string_view key,
     std::string out;
     if (c->resp_mode)
     {
-        if (!value) { out.append("*-1\r\n", 5); }
+        // A timeout's null is `_` under RESP3.
+        if (!value) out.append(c->resp_proto == 3 ? "_\r\n" : "*-1\r\n");
         else
         {
             resp::encode_array_header_into(out, 2);
@@ -12777,7 +13053,9 @@ void cache_instance::build_info_reply(std::string& out, bool whole) const
             }
     out.reserve(512);
     out += "# Server\r\n";
-    out += "redis_version:7.0.0\r\n";        // the dialect spoken, not our own
+    out += "redis_version:";                  // the dialect spoken, not our own
+    out += resp_dialect_version;
+    out += "\r\n";
     out += "socketley_version:" SOCKETLEY_VERSION "\r\n";
     out += "tcp_port:" + std::to_string(get_port()) + "\r\n";
     out += "\r\n# Clients\r\n";
@@ -12841,12 +13119,11 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
 
     if (subs && !subs->empty())
     {
-        // Lazily built per-format messages (avoid building both if only one type exists)
-        std::string text_msg;
-        std::string resp_msg;
-        // Placed once per format at its first subscriber, then only sliced.
-        std::shared_ptr<const std::string> text_seg, resp_seg;
-        uint32_t text_off = 0, resp_off = 0;
+        // Lazily built per format -- the text protocol, RESP2, RESP3 (a push) -- and placed once per format at its
+        // first subscriber, then only sliced.
+        std::string msgs[3];
+        std::shared_ptr<const std::string> segs[3];
+        uint32_t offs[3]{};
 
         for (int fd : *subs)
         {
@@ -12890,16 +13167,18 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
                 continue;
             }
 
-            std::string& out = sub_conn->resp_mode ? resp_msg : text_msg;
-            std::shared_ptr<const std::string>& seg = sub_conn->resp_mode ? resp_seg : text_seg;
-            uint32_t& off = sub_conn->resp_mode ? resp_off : text_off;
+            const int f = pub_format(sub_conn);
+            std::string& out = msgs[f];
+            std::shared_ptr<const std::string>& seg = segs[f];
+            uint32_t& off = offs[f];
             if (out.empty())
             {
-                if (sub_conn->resp_mode)
+                if (f)
                 {
-                    // RESP pub/sub: *3\r\n$7\r\nmessage\r\n$<chanlen>\r\n<chan>\r\n$<msglen>\r\n<msg>\r\n
+                    // RESP pub/sub: *3\r\n$7\r\nmessage\r\n$<chanlen>\r\n<chan>\r\n$<msglen>\r\n<msg>\r\n, a push (>)
+                    // under RESP3.
                     out.reserve(32 + channel.size() + message.size());
-                    out.append("*3\r\n$7\r\nmessage\r\n");
+                    out.append(f == 2 ? ">3\r\n$7\r\nmessage\r\n" : "*3\r\n$7\r\nmessage\r\n");
                     resp::encode_bulk_into(out, channel);
                     resp::encode_bulk_into(out, message);
                 }
@@ -12916,7 +13195,7 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
 
             if (!seg)
             {
-                auto& place = sub_conn->resp_mode ? m_pub_seg_resp : m_pub_seg_text;
+                auto& place = pub_segment(f);
                 off = socketley::place_in_segment(place, out);
                 seg = place;
             }
@@ -12951,9 +13230,9 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
             if (!socketley::glob_match(pat, channel))
                 continue;
             // Built once a pattern for each protocol and placed once, as the channel path does, not once a psubscriber.
-            std::string p_resp, p_text;
-            std::shared_ptr<const std::string> p_resp_seg, p_text_seg;
-            uint32_t p_resp_off = 0, p_text_off = 0;
+            std::string pmsgs[3];
+            std::shared_ptr<const std::string> psegs[3];
+            uint32_t poffs[3]{};
             for (int fd : fds)
             {
                 if (fd < 0 || fd >= MAX_FDS || !m_conn_idx[fd]) continue;
@@ -12976,12 +13255,14 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
                 // pmessage and not message: the pattern is part of the reply,
                 // because a client subscribed to two patterns cannot otherwise
                 // tell which one matched.
-                std::string& out = pc->resp_mode ? p_resp : p_text;
+                const int f = pub_format(pc);
+                std::string& out = pmsgs[f];
                 if (out.empty())
                 {
-                    if (pc->resp_mode)
+                    if (f)
                     {
-                        resp::encode_array_header_into(out, 4);
+                        if (f == 2) out.append(">4\r\n", 4);
+                        else        resp::encode_array_header_into(out, 4);
                         resp::encode_bulk_into(out, "pmessage");
                         resp::encode_bulk_into(out, pat);
                         resp::encode_bulk_into(out, channel);
@@ -12995,11 +13276,11 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
                         out.append(message.data(), message.size()); out.push_back('\n');
                     }
                 }
-                std::shared_ptr<const std::string>& seg = pc->resp_mode ? p_resp_seg : p_text_seg;
-                uint32_t& off = pc->resp_mode ? p_resp_off : p_text_off;
+                std::shared_ptr<const std::string>& seg = psegs[f];
+                uint32_t& off = poffs[f];
                 if (!seg)
                 {
-                    auto& place = pc->resp_mode ? m_pub_seg_resp : m_pub_seg_text;
+                    auto& place = pub_segment(f);
                     off = socketley::place_in_segment(place, out);
                     seg = place;
                 }
