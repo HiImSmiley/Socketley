@@ -11,6 +11,13 @@
 #include "../shared/util/random_id.h"
 #include "../shared/net/socket_tuning.h"
 #include "../shared/persist/replaced_file.h"
+#include "../shared/runtime/cgroup.h"
+#include "../shared/util/version.h"
+#include "../shared/json/json_escape.h"
+#include "../shared/crypto/file_digest.h"
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -19,6 +26,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -124,6 +132,7 @@ static socketley::cluster::timing cluster_timing(const raft_host_config& c)
     socketley::cluster::timing t;
     t.election_ms   = static_cast<uint64_t>(c.election_ticks) * c.tick_ms;
     t.down_after_ms = c.down_after_ms ? c.down_after_ms : 4 * t.election_ms;
+    t.gate_ms       = c.gate_ms ? c.gate_ms : 60000;
     return t;
 }
 
@@ -160,12 +169,56 @@ bool parse_raft_down_after(std::string_view text, uint64_t& ms)
     return true;
 }
 
+bool parse_raft_capacity(std::string_view text, uint64_t& ram, uint32_t& cpu, std::string& err)
+{
+    const size_t comma = text.find(',');
+    if (comma == std::string_view::npos)
+    {
+        err = "--raft-capacity takes <memory>,<cores>, such as 6G,3.5";
+        return false;
+    }
+    std::string e;
+    if (!socketley::cgroup::parse_memory(text.substr(0, comma), ram, e) || !socketley::cgroup::parse_cpu(text.substr(comma + 1), cpu, e))
+    {
+        err = "--raft-capacity " + std::string(text) + ": " + e;
+        return false;
+    }
+    return true;
+}
+
+// What the machine gives the fleet: its RAM less a tenth (at least 256M) and its cores less a half, and never more than
+// the cgroup the daemon was delegated may hold.
+static void machine_capacity(uint64_t& ram, uint32_t& cpu)
+{
+    uint64_t total = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r"))
+    {
+        unsigned long long kb = 0;
+        if (std::fscanf(f, "MemTotal: %llu kB", &kb) == 1)
+            total = static_cast<uint64_t>(kb) * 1024;
+        std::fclose(f);
+    }
+    const uint64_t reserve = std::max<uint64_t>(total / 10, 256ull << 20);
+    ram = total > reserve ? total - reserve : 0;
+    const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+    cpu = online > 0 ? static_cast<uint32_t>(online) * 1000 - 500 : 500;
+    if (const auto& cg = socketley::cgroup::host(); cg.active())
+    {
+        const socketley::cgroup::usage u = cg.read_root();
+        if (u.memory_limit && u.memory_limit < ram)
+            ram = u.memory_limit;
+        if (u.cpu_limit_milli && u.cpu_limit_milli < cpu)
+            cpu = u.cpu_limit_milli;
+    }
+}
+
 std::string raft_config_refusal(const raft_host_config& c)
 {
     if (!c.enabled())
     {
         if (c.init || c.insecure || !c.join.empty() || !c.advertise.empty() || !c.name.empty()
-            || !c.cert.empty() || !c.key.empty() || !c.ca.empty() || c.down_after_ms)
+            || !c.cert.empty() || !c.key.empty() || !c.ca.empty() || c.down_after_ms || c.capacity_ram || c.capacity_cpu
+            || c.gate_ms || !c.zone.empty())
             return "--raft-* flags need --raft-listen <ip:port>, the address this daemon's Raft peers dial\n";
         return {};
     }
@@ -188,6 +241,8 @@ std::string raft_config_refusal(const raft_host_config& c)
         return "--raft-name: at most 255 bytes\n";
     if (!wire::plain_label(c.name))
         return "--raft-name: a name holds no control character\n";
+    if (c.zone.size() > 64 || c.zone != socketley::cluster::node_label(c.zone))
+        return "--raft-zone takes a name of letters, digits, '-', '_' and '.', at most 64\n";
     if (c.insecure && (!c.cert.empty() || !c.key.empty() || !c.ca.empty()))
         return "--raft-insecure turns mutual TLS off, and --raft-cert/--raft-key/--raft-ca configure it: give one "
                "or the other\n";
@@ -321,6 +376,11 @@ bool raft_host::start(event_loop& loop, std::string& err)
         return false;
     }
     m_brain = std::make_unique<socketley::cluster::brain>(m_id, m_cfg.name, cluster_timing(m_cfg));
+    machine_capacity(m_cap_ram, m_cap_cpu);
+    if (m_cfg.capacity_ram)
+        m_cap_ram = m_cfg.capacity_ram;
+    if (m_cfg.capacity_cpu)
+        m_cap_cpu = m_cfg.capacity_cpu;
     m_brain->restore(std::move(restored));
     m_node = std::make_unique<raft::node>(o, std::move(rec.state));
     m_applied = m_snap_index = first;
@@ -353,8 +413,18 @@ bool raft_host::bind_listener(std::string& err)
     parse_numeric(m_cfg.listen, sa, len);
     m_listen_fd = ::socket(sa.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int on = 1;
-    if (m_listen_fd < 0 || ::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0
-        || ::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&sa), len) != 0 || ::listen(m_listen_fd, 64) != 0)
+    if (m_listen_fd < 0 || ::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0)
+    {
+        err = "cannot listen on " + m_cfg.listen + ": " + std::strerror(errno) + "\n";
+        return false;
+    }
+    // A node killed and started again at once finds its port still held by the old process's ring, which the kernel
+    // tears down after the process is gone, so a port in use is tried again for a few seconds.
+    int rc = -1;
+    for (int waited_ms = 0; (rc = ::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&sa), len)) != 0 && errno == EADDRINUSE
+                            && waited_ms < 3000; waited_ms += 50)
+        ::usleep(50000);
+    if (rc != 0 || ::listen(m_listen_fd, 64) != 0)
     {
         err = "cannot listen on " + m_cfg.listen + ": " + std::strerror(errno) + "\n";
         return false;
@@ -524,7 +594,7 @@ void raft_host::flush_cluster(socketley::cluster::output& out)
         if (!l)
             continue;
         const wire::kind k = f.type == cl::frame::kind::lease_req ? wire::kind::lease_req : wire::kind::lease_grant;
-        enqueue(l, wire::encode(k, wire::lease{f.nonce, f.index, f.reports}));
+        enqueue(l, wire::encode(k, wire::lease{f.nonce, f.index, f.reports, f.status}));
     }
     if (!out.proposals.empty())
         arm_pump();
@@ -552,6 +622,9 @@ void raft_host::maintain()
     for (link* l : timed_out)
         l->fail("did not come up, or say who it is, within 3 s");
 
+    announce();
+    report_ready();
+    take_update();
     if (m_ticks - m_join_tried >= 10)
     {
         m_join_tried = m_ticks;
@@ -582,6 +655,11 @@ void raft_host::pump()
             if (s.role != m_soft.role || s.leader != m_soft.leader)
                 info("term " + std::to_string(s.term) + ": this node is " + role_name(s.role)
                      + (s.leader ? ", leader " + describe(s.leader) : ", no leader known"));
+            if (s.leader && s.leader != m_soft.leader && m_events.size() < max_events + 1)
+                m_events.push_back(event{static_cast<int64_t>(std::time(nullptr)), "term " + std::to_string(s.term) + ": "
+                                                                                     + node_name(s.leader) + " leads"});
+            if (m_events.size() > max_events)
+                m_events.erase(m_events.begin());
             m_soft = s;
         }
         if (!m_pending.append.empty() || m_pending.truncate_from || m_pending.snap)
@@ -703,14 +781,53 @@ void raft_host::apply_command(const std::string& data, raft::index_t index)
         break;
     case cl::op::assign:
         info("cluster runtime " + c.name + " assigned to " + describe(c.node));
+        note_event(c.name + " placed on " + node_name(c.node));
         break;
     case cl::op::unassign:
         info("cluster runtime " + c.name + " taken from " + describe(c.node));
+        note_event(c.name + " taken from " + node_name(c.node));
         break;
     case cl::op::promote:
         info("cache " + c.name + ": " + describe(c.node) + " leads epoch " + std::to_string(c.epoch));
+        note_event(c.name + ": " + node_name(c.node) + " is the primary");
+        break;
+    case cl::op::node_info:
+        info(describe(c.node) + " runs " + c.rec.version + " and gives the fleet " + socketley::cgroup::format_memory(c.rec.ram)
+             + " and " + socketley::cgroup::format_cpu(c.rec.cpu) + " cores");
+        break;
+    case cl::op::drain:
+        info(describe(c.node) + " is drained" + (c.rec.force ? ", forced: what cannot go elsewhere stops" : ""));
+        note_event(node_name(c.node) + " drained" + (c.rec.force ? " (forced)" : ""));
+        break;
+    case cl::op::undrain:
+        info(describe(c.node) + " takes replicas again");
+        note_event(node_name(c.node) + " undrained");
+        break;
+    case cl::op::ready:
+        debug("cluster runtime " + c.name + " on " + describe(c.node) + (c.up ? " is ready" : " no longer serves"));
+        break;
+    case cl::op::move:
+        info("cluster runtime " + c.name + " moves off " + describe(c.node));
+        note_event(c.name + " moves off " + node_name(c.node));
+        break;
+    case cl::op::rollout:
+        info("update to " + c.roll.version + ": " + cl::step_name(c.roll.now)
+             + (c.roll.active() && c.roll.at < c.roll.order.size() ? " at " + describe(c.roll.order[c.roll.at]) : std::string())
+             + (c.roll.why.empty() ? std::string() : ", " + c.roll.why));
+        note_event("update to " + c.roll.version + ": " + cl::step_name(c.roll.now)
+                   + (c.roll.active() && c.roll.at < c.roll.order.size() ? " at " + node_name(c.roll.order[c.roll.at]) : std::string()));
         break;
     }
+}
+
+void raft_host::note_event(std::string text)
+{
+    // A restart applies its log again, and what it said then is not news.
+    if (m_applied <= m_recovered_to)
+        return;
+    if (m_events.size() >= max_events)
+        m_events.erase(m_events.begin());
+    m_events.push_back(event{static_cast<int64_t>(std::time(nullptr)), std::move(text)});
 }
 
 void raft_host::fail_stop(const std::string& why)
@@ -910,7 +1027,7 @@ bool raft_host::on_frame(link& l, std::string_view payload)
         socketley::cluster::output out;
         const socketley::cluster::view v = make_view();
         if (f.kind == wire::kind::lease_req)
-            m_brain->on_lease_req(l.peer, f.lease.nonce, now_ms(), v, out, f.lease.reports);
+            m_brain->on_lease_req(l.peer, f.lease.nonce, now_ms(), v, out, f.lease.reports, f.lease.status);
         else
             m_brain->on_lease_grant(l.peer, f.lease.nonce, f.lease.index, now_ms(), v);
         flush_cluster(out);
@@ -1159,6 +1276,163 @@ void raft_host::ensure_own_record()
     }
 }
 
+void raft_host::announce()
+{
+    namespace cl = socketley::cluster;
+    if (m_stopped || !m_node->is_member(m_id) || m_ticks - m_announced_at < 10)
+        return;
+    const auto& nodes = m_brain->current().nodes;
+    const auto it = nodes.find(m_id);
+    if (it != nodes.end() && it->second.name == m_cfg.name && it->second.version == SOCKETLEY_VERSION
+        && it->second.ram == m_cap_ram && it->second.cpu == m_cap_cpu && it->second.zone == m_cfg.zone)
+        return;
+    m_announced_at = m_ticks;
+    cl::command c;
+    c.op          = cl::op::node_info;
+    c.node        = m_id;
+    c.rec.name    = m_cfg.name;
+    c.rec.version = SOCKETLEY_VERSION;
+    c.rec.ram     = m_cap_ram;
+    c.rec.cpu     = m_cap_cpu;
+    c.rec.zone    = m_cfg.zone;
+    std::string err;
+    // Said again ten ticks on if it did not take, which a leaderless moment is.
+    if (!submit(cl::encode(c), err))
+        debug("node_info not proposed yet: " + err);
+}
+
+void raft_host::report_ready()
+{
+    namespace cl = socketley::cluster;
+    if (m_stopped || !m_node->is_member(m_id))
+        return;
+    const cl::state& st = m_brain->current();
+    for (const auto& [name, held] : st.owners)
+    {
+        if (!held.count(m_id))
+            continue;
+        const auto r = st.ready.find(name);
+        const bool logged = r != st.ready.end() && r->second.count(m_id);
+        const bool now = m_local_ready.count(name) > 0;
+        if (logged == now)
+        {
+            m_ready_said.erase(name);
+            continue;
+        }
+        // Said once and again only after ten ticks, since the leader may have been moving when it was first said.
+        auto said = m_ready_said.find(name);
+        if (said != m_ready_said.end() && m_ticks - said->second < 10)
+            continue;
+        cl::command c;
+        c.op   = cl::op::ready;
+        c.name = name;
+        c.node = m_id;
+        c.up   = now;
+        std::string err;
+        if (submit(cl::encode(c), err))
+            m_ready_said[name] = m_ticks;
+    }
+    for (auto it = m_ready_said.begin(); it != m_ready_said.end();)
+        it = st.owners.count(it->first) ? std::next(it) : m_ready_said.erase(it);
+}
+
+void raft_host::take_update()
+{
+    namespace cl = socketley::cluster;
+    const cl::rollout_record& r = m_brain->current().rollout;
+    if (m_stopped || r.now != cl::rollout_record::step::updating || r.at >= r.order.size() || r.order[r.at] != m_id
+        || r.version == SOCKETLEY_VERSION || m_update_taken == std::pair{r.version, r.at})
+        return;
+    m_update_taken = {r.version, r.at};
+    auto halt = [&](const std::string& why) {
+        warn("update to " + r.version + " halted: " + why);
+        cl::command c;
+        c.op              = cl::op::rollout;
+        c.roll            = r;
+        c.roll.why        = node_name(m_id) + ": " + why;
+        c.roll.stopped_at = r.now;
+        c.roll.now        = cl::rollout_record::step::halted;
+        std::string err;
+        if (!submit(cl::encode(c), err)) {}
+    };
+    if (r.source.starts_with("binary:"))
+    {
+        const std::string path = r.source.substr(7);
+        // Checked and later run through one descriptor, so a file changed after the check is not the one that runs.
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        const std::string sum = fd >= 0 ? socketley::crypto::sha256_fd(fd) : std::string();
+        if (sum.empty())
+        {
+            if (fd >= 0)
+                ::close(fd);
+            return halt(path + " cannot be read here");
+        }
+        if (sum != r.sha256 || ::access(path.c_str(), X_OK) != 0)
+        {
+            ::close(fd);
+            return halt(sum != r.sha256 ? path + " has SHA-256 " + sum + " here, not the " + r.sha256 + " the update was started with"
+                                        : path + " is not executable here");
+        }
+        info("updating to " + r.version + ": stopping, to start again as " + path);
+        m_reexec    = path;
+        m_reexec_fd = fd;
+        // The daemon's own stop, the leadership handed over first, then the new binary in the same process.
+        ::kill(::getpid(), SIGTERM);
+        return;
+    }
+    // A package goes through socketley update, which only root may run and which restarts the service.
+    std::vector<std::string> argv = {"socketley", "update"};
+    if (r.source.starts_with("deb:"))
+    {
+        const std::string path = r.source.substr(4);
+        if (socketley::crypto::sha256_file(path) != r.sha256)
+            return halt(path + " is not the package the update was started with (its SHA-256 differs, or it is missing)");
+        argv.insert(argv.end(), {"--deb", path});
+    }
+    else
+        argv.insert(argv.end(), {"--to", r.version});
+    if (::geteuid() != 0)
+        return halt("installing a package takes root, and this daemon runs as uid " + std::to_string(::geteuid()));
+    info("updating to " + r.version + " through socketley update");
+    std::vector<char*> av;
+    for (std::string& a : argv)
+        av.push_back(a.data());
+    av.push_back(nullptr);
+    pid_t pid = 0;
+    if (::posix_spawnp(&pid, "socketley", nullptr, nullptr, av.data(), environ) != 0)
+        halt("socketley update could not be started");
+}
+
+std::string raft_host::rollout_status() const
+{
+    namespace cl = socketley::cluster;
+    const cl::rollout_record& r = m_brain->current().rollout;
+    if (r.now == cl::rollout_record::step::none)
+        return "no update has been started\n";
+    std::string out = "update to " + r.version + " (" + r.source + "), " + cl::step_name(r.now);
+    if (r.active() && r.at < r.order.size())
+        out += " at " + node_name(r.order[r.at]) + ", " + std::to_string(r.at + 1) + " of " + std::to_string(r.order.size());
+    out += "\n";
+    if (r.now == cl::rollout_record::step::halted)
+        out += "halted while " + std::string(cl::step_name(r.stopped_at)) + ": " + r.why
+             + "\n  socketley cluster update --resume  goes on; --rollback installs " + r.previous + " again\n";
+    for (size_t i = 0; i < r.order.size(); ++i)
+    {
+        const auto rec = m_brain->current().nodes.find(r.order[i]);
+        out += "  " + node_name(r.order[i]) + "  " + (rec != m_brain->current().nodes.end() ? rec->second.version : std::string("?"))
+             + (i < r.at || r.now == cl::rollout_record::step::done ? "  updated" : i == r.at && r.active() ? "  <- now" : "") + "\n";
+    }
+    return out;
+}
+
+socketley::raft::node_id raft_host::find_node(const std::string& name) const
+{
+    for (const auto& [id, mb] : m_applied_book)
+        if (mb.name == name || socketley::cluster::node_label(mb.name) == name || hex_id(id) == name)
+            return id;
+    return raft::no_node;
+}
+
 void raft_host::retire(link* l)
 {
     std::unique_ptr<link> owned;
@@ -1330,26 +1604,53 @@ socketley::cluster::want raft_host::desired() const
 {
     socketley::cluster::want w = m_brain->desired(now_ms());
     for (auto& it : w.owned)
+    {
+        it.args = expand_addr(std::move(it.args));
         if (it.cache && it.role == socketley::cluster::replica_mode::follower)
             it.target = primary_address(it.name);
+    }
     return w;
 }
 
-std::map<std::string, std::pair<std::string, uint16_t>> raft_host::primary_endpoints() const
+std::vector<std::string> raft_host::expand_addr(std::vector<std::string> args) const
 {
-    std::map<std::string, std::pair<std::string, uint16_t>> out;
-    for (const auto& entry : m_brain->current().primaries)
-    {
-        const std::string& name = entry.first;
-        const std::string addr = primary_address(name);
+    // The host this node advertises to its peers, which is where a replica's clients on the network reach it.
+    const std::string& adv = m_cfg.advertise.empty() ? m_cfg.listen : m_cfg.advertise;
+    const std::string host = adv.substr(0, adv.rfind(':'));
+    const std::string bare = host.size() > 2 && host.front() == '[' && host.back() == ']' ? host.substr(1, host.size() - 2) : host;
+    for (std::string& a : args)
+        for (size_t at = a.find("{node.addr}"); at != std::string::npos; at = a.find("{node.addr}", at + bare.size()))
+            a.replace(at, 11, bare);
+    return args;
+}
+
+std::map<std::string, std::vector<std::pair<std::string, uint16_t>>> raft_host::primary_endpoints() const
+{
+    namespace cl = socketley::cluster;
+    std::map<std::string, std::vector<std::pair<std::string, uint16_t>>> out;
+    auto add = [&](const std::string& name, const std::string& addr) {
         const size_t colon = addr.rfind(':');
         if (colon == std::string::npos)
-            continue;
+            return;
         uint16_t port = 0;
         const std::string_view digits = std::string_view(addr).substr(colon + 1);
         const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), port);
         if (ec == std::errc{} && end == digits.data() + digits.size() && port != 0)
-            out[name] = {addr.substr(0, colon), port};
+            out[name].emplace_back(addr.substr(0, colon), port);
+    };
+    const cl::state& st = m_brain->current();
+    for (const auto& entry : st.primaries)
+        add(entry.first, primary_address(entry.first));
+    // Any other type at each replica that has said it serves, on the host its node advertises.
+    for (const auto& [name, held] : st.ready)
+    {
+        const auto sp = st.specs.find(name);
+        if (sp == st.specs.end() || st.primaries.count(name))
+            continue;
+        for (raft::node_id n : held)
+            if (const member* mb = lookup(n))
+                if (const size_t colon = mb->addr.rfind(':'); colon != std::string::npos)
+                    add(name, cl::replica_address(cl::expand_args(sp->second.args, mb->name), mb->addr.substr(0, colon)));
     }
     return out;
 }
@@ -1368,16 +1669,31 @@ std::string raft_host::placement() const
     }
     else
     {
-        struct line { std::string name, type, want, placed, nodes, note; };
+        struct line { std::string name, type, want, placed, demand, nodes, note; };
         std::vector<line> rows;
-        size_t w[2] = {7, 4};
+        size_t w[3] = {7, 4, 6};
+        // What the leader's last plan could not place, which only the leader knows.
+        std::map<std::string, std::string> short_of;
+        for (const cl::shortfall& f : m_brain->shortfalls())
+            short_of[f.name] += (short_of[f.name].empty() ? "" : "; ") + f.why;
+        // A replica its node says runs at its limit.
+        std::map<std::string, std::string> tight;
+        for (const auto& [id, mb] : m_applied_book)
+            if (auto stat = m_brain->status_of(id))
+                for (const std::string& n : stat->tight)
+                    tight[n] += (tight[n].empty() ? "" : ", ") + mb.name;
         for (const auto& [name, sp] : st.specs)
         {
             line l;
             l.name   = name;
             l.type   = sp.type;
-            l.want   = std::to_string(sp.replicas);
+            l.want   = sp.every ? "all"
+                     : sp.replicas_max ? std::to_string(sp.replicas) + "/" + std::to_string(sp.replicas_min) + ".."
+                                             + std::to_string(sp.replicas_max)
+                                       : std::to_string(sp.replicas);
             l.placed = std::to_string(st.placed(name));
+            const cl::demand d = cl::demand_of(sp);
+            l.demand = socketley::cgroup::format_memory(d.ram) + "/" + socketley::cgroup::format_cpu(d.cpu);
             auto it = st.owners.find(name);
             if (it != st.owners.end())
                 for (raft::node_id n : it->second)
@@ -1387,17 +1703,23 @@ std::string raft_host::placement() const
                 }
             if (l.nodes.empty())
                 l.nodes = "-";
-            if (const size_t m = st.missing(name))
+            if (auto f = short_of.find(name); f != short_of.end())
+                l.note = f->second;
+            else if (const size_t m = st.missing(name))
                 l.note = std::to_string(m) + (m == 1 ? " replica" : " replicas") + " unplaced: no more live nodes to hold "
                          + (m == 1 ? "it" : "them");
+            if (auto t = tight.find(name); t != tight.end())
+                l.note += (l.note.empty() ? "" : "; ") + std::string("too tight on ") + t->second
+                        + ": it runs at its --memory or --cpu";
             w[0] = std::max(w[0], l.name.size());
             w[1] = std::max(w[1], l.type.size());
+            w[2] = std::max(w[2], l.demand.size());
             rows.push_back(std::move(l));
         }
         auto pad = [](const std::string& s, size_t n) { return s + std::string(n > s.size() ? n - s.size() : 0, ' ') + "  "; };
-        out += pad("RUNTIME", w[0]) + pad("TYPE", w[1]) + pad("REPLICAS", 8) + pad("PLACED", 6) + "NODES\n";
+        out += pad("RUNTIME", w[0]) + pad("TYPE", w[1]) + pad("REPLICAS", 8) + pad("PLACED", 6) + pad("DEMAND", w[2]) + "NODES\n";
         for (const line& l : rows)
-            out += pad(l.name, w[0]) + pad(l.type, w[1]) + pad(l.want, 8) + pad(l.placed, 6) + l.nodes
+            out += pad(l.name, w[0]) + pad(l.type, w[1]) + pad(l.want, 8) + pad(l.placed, 6) + pad(l.demand, w[2]) + l.nodes
                  + (l.note.empty() ? "" : "  (" + l.note + ")") + "\n";
     }
 
@@ -1436,29 +1758,157 @@ std::string raft_host::placement() const
         }
     }
 
-    const std::vector<raft::node_id> alive = m_brain->live(at, socketley::cluster::view_of(*m_node, m_applied, m_last_proposed));
-    out += "\nNODE  LOAD  STATE\n";
-    for (raft::node_id id : m_node->voters())
-    {
-        std::string state;
-        if (!leader)
-            state = id == m_id ? "this node" : "liveness is judged by the leader";
-        else if (std::find(alive.begin(), alive.end(), id) != alive.end())
-            state = id == m_id ? "up (leader)" : "up";
-        else
-            state = "DOWN, its replicas are being moved";
-        if (leader && id != m_id)
-            if (auto age = m_brain->heard_ms_ago(id, at))
-                state += ", last lease request " + std::to_string(*age) + " ms ago";
-        char buf[16];
-        std::snprintf(buf, sizeof buf, "%-5zu ", st.load(id));
-        out += node_name(id) + "  " + buf + " " + state + "\n";
-    }
+    out += "\n" + nodes();
     out += "\nthis node: " + node_name(m_id) + ", " + role_name(m_node->current_role()) + ", "
          + (m_brain->serving(at) ? "serving (lease " + std::to_string(m_brain->lease_left_ms(at)) + " ms left)"
                                  : std::string("NOT serving: no lease, or its log has not caught up to the leader's")) + "\n";
     // A name an older log recorded is shown as a terminal may show it.
     return socketley::ascii::printable(out);
+}
+
+std::string raft_host::fleet_json() const
+{
+    namespace cl = socketley::cluster;
+    using socketley::json::quote;
+    const cl::state& st = m_brain->current();
+    const uint64_t at = now_ms();
+    const bool leader = m_node->current_role() == raft::role::leader;
+    const std::vector<raft::node_id> alive = m_brain->live(at, cl::view_of(*m_node, m_applied, m_last_proposed));
+    auto num = [](uint64_t v) { return std::to_string(v); };
+    std::string out = "{\"enabled\":true,\"self\":" + quote(node_name(m_id)) + ",\"role\":" + quote(role_name(m_node->current_role()))
+                    + ",\"leader\":" + quote(m_node->leader() ? node_name(m_node->leader()) : std::string()) + ",\"nodes\":[";
+    bool first = true;
+    for (raft::node_id id : m_node->voters())
+    {
+        const auto rec = st.nodes.find(id);
+        const cl::demand planned = st.used(id);
+        const auto stat = m_brain->status_of(id);
+        std::string state = !leader ? (id == m_id ? "this node" : "unknown") :
+                            std::find(alive.begin(), alive.end(), id) != alive.end() ? "up" : "down";
+        out += std::string(first ? "" : ",") + "{\"name\":" + quote(node_name(id)) + ",\"self\":" + (id == m_id ? "true" : "false")
+             + ",\"leader\":" + (id == m_node->leader() ? "true" : "false") + ",\"state\":" + quote(state)
+             + ",\"version\":" + quote(rec != st.nodes.end() ? rec->second.version : std::string())
+             + ",\"ram\":" + num(rec != st.nodes.end() ? rec->second.ram : 0) + ",\"cpu\":" + num(rec != st.nodes.end() ? rec->second.cpu : 0)
+             + ",\"planned_ram\":" + num(planned.ram) + ",\"planned_cpu\":" + num(planned.cpu)
+             + ",\"used_ram\":" + num(stat ? stat->memory_used : 0) + ",\"used_cpu\":" + num(stat ? stat->cpu_used : 0)
+             + ",\"replicas\":" + num(st.load(id)) + ",\"drain\":" + (rec != st.nodes.end() && rec->second.drain ? "true" : "false")
+             + ",\"force\":" + (rec != st.nodes.end() && rec->second.force ? "true" : "false");
+        if (leader && id != m_id)
+            if (auto age = m_brain->heard_ms_ago(id, at))
+                out += ",\"heard_ms\":" + num(*age);
+        out += "}";
+        first = false;
+    }
+    out += "],\"runtimes\":[";
+    std::map<std::string, std::string> short_of;
+    for (const cl::shortfall& f : m_brain->shortfalls())
+        short_of[f.name] += (short_of[f.name].empty() ? "" : "; ") + f.why;
+    first = true;
+    for (const auto& [name, sp] : st.specs)
+    {
+        const cl::demand d = cl::demand_of(sp);
+        out += std::string(first ? "" : ",") + "{\"name\":" + quote(name) + ",\"type\":" + quote(sp.type) + ",\"replicas\":"
+             + num(st.wanted(name)) + ",\"every\":" + (sp.every ? "true" : "false") + ",\"class\":"
+             + quote(cl::class_name(cl::class_of(sp.type, sp.args))) + ",\"ram\":" + num(d.ram) + ",\"cpu\":" + num(d.cpu) + ",\"on\":[";
+        for (size_t i = 0; i < sp.on.size(); ++i)
+            out += (i ? "," : "") + quote(sp.on[i]);
+        out += "],\"nodes\":[";
+        bool f2 = true;
+        const auto held = st.owners.find(name);
+        const auto ready = st.ready.find(name);
+        if (held != st.owners.end())
+            for (raft::node_id n : held->second)
+            {
+                out += std::string(f2 ? "" : ",") + "{\"name\":" + quote(node_name(n)) + ",\"ready\":"
+                     + (ready != st.ready.end() && ready->second.count(n) ? "true" : "false") + "}";
+                f2 = false;
+            }
+        out += "]";
+        if (auto p = st.primaries.find(name); p != st.primaries.end() && p->second.node)
+            out += ",\"primary\":" + quote(node_name(p->second.node));
+        if (auto s = short_of.find(name); s != short_of.end())
+            out += ",\"note\":" + quote(s->second);
+        out += "}";
+        first = false;
+    }
+    out += "],\"events\":[";
+    for (size_t i = m_events.size(); i-- > 0;)
+        out += std::string(i + 1 == m_events.size() ? "" : ",") + "{\"at\":" + std::to_string(m_events[i].at) + ",\"text\":"
+             + quote(m_events[i].text) + "}";
+    out += "]}";
+    return out;
+}
+
+std::string raft_host::nodes() const
+{
+    namespace cl = socketley::cluster;
+    using socketley::cgroup::format_cpu;
+    using socketley::cgroup::format_memory;
+    const cl::state& st = m_brain->current();
+    const uint64_t at = now_ms();
+    const bool leader = m_node->current_role() == raft::role::leader;
+    const std::vector<raft::node_id> alive = m_brain->live(at, cl::view_of(*m_node, m_applied, m_last_proposed));
+
+    struct line { std::string name, version, mem, cpu, used, load, state; };
+    std::vector<line> rows;
+    for (raft::node_id id : m_node->voters())
+    {
+        line l;
+        l.name = node_name(id);
+        const auto rec = st.nodes.find(id);
+        const cl::demand planned = st.used(id);
+        if (rec != st.nodes.end())
+        {
+            l.version = rec->second.version;
+            l.mem = format_memory(planned.ram) + "/" + format_memory(rec->second.ram);
+            l.cpu = format_cpu(planned.cpu) + "/" + format_cpu(rec->second.cpu);
+        }
+        else
+        {
+            l.version = "?";
+            l.mem = format_memory(planned.ram) + "/?";
+            l.cpu = format_cpu(planned.cpu) + "/?";
+        }
+        if (auto s = m_brain->status_of(id); s && (s->memory_used || s->cpu_used))
+            l.used = format_memory(s->memory_used) + " " + format_cpu(s->cpu_used);
+        else
+            l.used = "-";
+        l.load = std::to_string(st.load(id));
+        if (!leader)
+            l.state = id == m_id ? "this node" : "liveness is judged by the leader";
+        else if (std::find(alive.begin(), alive.end(), id) != alive.end())
+            l.state = id == m_id ? "up (leader)" : "up";
+        else
+            l.state = "DOWN, its replicas are being moved";
+        if (leader && id != m_id)
+            if (auto age = m_brain->heard_ms_ago(id, at))
+                l.state += ", last lease request " + std::to_string(*age) + " ms ago";
+        if (rec != st.nodes.end() && rec->second.drain)
+        {
+            size_t left = st.load(id);
+            l.state += left ? ", DRAINING: " + std::to_string(left) + (left == 1 ? " replica" : " replicas") + " left"
+                            : ", drained: empty";
+            if (rec->second.force)
+                l.state += " (forced)";
+        }
+        rows.push_back(std::move(l));
+    }
+    size_t w[5] = {4, 7, 6, 3, 4};
+    for (const line& l : rows)
+    {
+        w[0] = std::max(w[0], l.name.size());
+        w[1] = std::max(w[1], l.version.size());
+        w[2] = std::max(w[2], l.mem.size());
+        w[3] = std::max(w[3], l.cpu.size());
+        w[4] = std::max(w[4], l.used.size());
+    }
+    auto pad = [](const std::string& s, size_t n) { return s + std::string(n > s.size() ? n - s.size() : 0, ' ') + "  "; };
+    std::string out = pad("NODE", w[0]) + pad("VERSION", w[1]) + pad("MEMORY", w[2]) + pad("CPU", w[3]) + pad("USED", w[4])
+                    + "REPLICAS  STATE\n";
+    for (const line& l : rows)
+        out += pad(l.name, w[0]) + pad(l.version, w[1]) + pad(l.mem, w[2]) + pad(l.cpu, w[3]) + pad(l.used, w[4])
+             + pad(l.load, 8) + l.state + "\n";
+    return out;
 }
 
 void raft_host::hand_over(event_loop& loop)

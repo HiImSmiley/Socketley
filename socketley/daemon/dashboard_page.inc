@@ -25,6 +25,11 @@ constexpr std::string_view dashboard_page = R"HTML(<!doctype html>
 .tile .tip i{font-style:normal;color:var(--mut)}
 .nav .cnt{margin-left:auto;font-size:11px;font-weight:700;min-width:20px;text-align:center;padding:1px 7px;border-radius:999px;background:var(--warn);color:#1a1300}
 .nav .cnt.crit{background:var(--bad);color:#fff}
+.fbar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;min-width:110px;margin-top:4px}
+.fbar i{display:block;height:100%;background:var(--a1)}
+.fbar i.hot{background:var(--bad)}
+.chip{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;margin:0 4px 2px 0}
+.chip.ready{border-color:var(--ok, #34d399)}
 .kv.prose .v{font-family:inherit;font-size:13.5px}
 .al{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:12px;background:rgba(251,191,36,.06);margin-bottom:8px}
 .al.critical{border-left-color:var(--bad);background:rgba(251,88,118,.07)}
@@ -120,6 +125,7 @@ textarea.inp{height:auto;min-height:260px;padding:12px;font-family:var(--mono);f
     <button class="nav" id="nNew"></button>
     <button class="nav" id="nLogs"></button>
     <button class="nav" id="nDom"></button>
+    <button class="nav" id="nFleet"></button>
     <button class="nav" id="nAl"></button>
     <div class="sh">Runtimes</div>
     <div id="rlist"></div>
@@ -275,6 +281,7 @@ function route() {
   else if (h === 'runtimes') view = { at: 'rts' };
   else if (h.startsWith('logs')) view = { at: 'logs', runtime: decodeURIComponent(h.slice(5)) };
   else if (h === 'domains') view = { at: 'dom' };
+  else if (h === 'fleet') view = { at: 'fleet' };
   else if (h === 'alerts') view = { at: 'al' };
   else if (h.startsWith('new')) view = { at: 'new', type: decodeURIComponent(h.slice(4)) || '' };
   else view = { at: 'over' };
@@ -294,6 +301,7 @@ function side() {
   nav($('#nNew'), 'plus', 'New runtime', view.at === 'new', () => go('#/new'));
   nav($('#nLogs'), 'text', 'Logs', view.at === 'logs', () => go('#/logs'));
   nav($('#nDom'), 'dns', 'Domains', view.at === 'dom', () => go('#/domains'));
+  nav($('#nFleet'), 'server', 'Fleet', view.at === 'fleet', () => go('#/fleet'));
   nav($('#nAl'), 'bell', 'Alerts', view.at === 'al', () => go('#/alerts'));
   if (alerts.active.length) $('#nAl').append(el('span', { class: 'cnt' + (alerts.active.some(a => a.level === 'critical') ? ' crit' : ''), text: String(alerts.active.length) }));
   nav($('#nOut'), 'out', me && me.user ? 'Sign out · ' + me.user : 'Sign out', false, signOut);
@@ -470,6 +478,7 @@ function render(full) {
   if (view.at === 'new' && full) return create();
   if (view.at === 'logs' && full) return logsView();
   if (view.at === 'dom' && full) return domains();
+  if (view.at === 'fleet' && full) return fleet();
   if (view.at === 'al') return alertsView();
 }
 function overview() {
@@ -673,6 +682,63 @@ function alertsView() {
         alerts.webhook && me && me.user ? el('div', { style: 'margin-top:8px' }, btn('send', 'Send a test', test, 'sm')) : null))));
   if (alerts.recent.length) C.append(el('section', { class: 'sec', style: 'margin-top:22px' }, el('h2', {}, el('span', { class: 'hb' }, ico('text')), el('span', { text: 'Recently' })),
     ...alerts.recent.slice(0, 30).map(e => alertRow(e.alert, e))));
+}
+// The fleet as the node serving this page has applied its log: its nodes, its runtimes and what happened lately.
+async function fleet() {
+  crumbs([['Fleet', '#/fleet']]);
+  const C = $('#content');
+  let f;
+  try { f = await (await must(await api('GET', '/api/fleet'))).json(); } catch (e) { C.textContent = ''; C.append(el('p', { class: 'mut', text: e.message })); return; }
+  if (view.at !== 'fleet') return;
+  C.textContent = '';
+  if (!f.enabled) { C.append(el('p', { class: 'mut', text: 'This daemon is no node of a fleet: start it with --raft-listen and --raft-init, or --raft-join on the others.' })); return; }
+  const mem = b => b >= 1073741824 ? (b / 1073741824).toFixed(b % 1073741824 ? 1 : 0) + 'G' : Math.round(b / 1048576) + 'M';
+  const cores = m => (m / 1000).toFixed(m % 1000 ? (m % 100 ? 2 : 1) : 0);
+  const bar = (used, cap) => { const p = cap ? Math.min(100, used * 100 / cap) : 0; return el('div', { class: 'fbar' }, el('i', { class: p > 90 ? 'hot' : '', style: 'width:' + p.toFixed(1) + '%' })); };
+  const may = me && me.user;
+  const head = (icon, text, n) => el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico(icon)), el('span', { text }), el('span', { class: 'n', text: String(n) })));
+  // ── nodes
+  C.append(head('server', 'Nodes', f.nodes.length));
+  const N = el('table', { class: 'mtbl', style: 'margin-bottom:26px' });
+  N.append(el('tr', {}, el('th', { text: 'Node' }), el('th', { text: 'Version' }), el('th', { text: 'State' }), el('th', { text: 'Memory planned / given' }), el('th', { text: 'CPU planned / given' }), el('th', { text: 'Replicas' }), el('th')));
+  for (const n of f.nodes) {
+    const state = n.state + (n.leader ? ' (leader)' : '') + (n.drain ? (n.replicas ? ', draining' : ', drained') : '') + (n.heard_ms != null ? ' · ' + n.heard_ms + ' ms ago' : '');
+    N.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: n.name }), n.self ? el('span', { class: 'mut', text: ' this page' }) : null),
+      el('td', { class: 'mut', text: n.version || '?' }),
+      el('td', { class: n.state === 'down' ? 'bad2' : n.drain ? 'warn2' : '', text: state }),
+      el('td', {}, el('span', { class: 'num', text: mem(n.planned_ram) + ' / ' + (n.ram ? mem(n.ram) : '?') + (n.used_ram ? ' · uses ' + mem(n.used_ram) : '') }), bar(n.planned_ram, n.ram)),
+      el('td', {}, el('span', { class: 'num', text: cores(n.planned_cpu) + ' / ' + (n.cpu ? cores(n.cpu) : '?') + (n.used_cpu ? ' · uses ' + cores(n.used_cpu) : '') }), bar(n.planned_cpu, n.cpu)),
+      el('td', { class: 'num', text: String(n.replicas) }),
+      el('td', { class: 'r' }, may ? (n.drain ? btn('play', 'Undrain', async () => { if (await act(['cluster-undrain', n.name], n.name + ' takes replicas again')) fleet(); }, 'sm')
+                                             : btn('stop', 'Drain', async () => { if (await act(['cluster-drain', n.name], n.name + ' is being drained')) fleet(); }, 'sm')) : null)));
+  }
+  C.append(N);
+  // ── runtimes
+  C.append(head('pulse', 'Runtimes', f.runtimes.length));
+  const R = el('table', { class: 'mtbl', style: 'margin-bottom:26px' });
+  R.append(el('tr', {}, el('th', { text: 'Runtime' }), el('th', { text: 'Type' }), el('th', { text: 'Replicas' }), el('th', { text: 'Demand' }), el('th', { text: 'Where' }), el('th')));
+  for (const r of f.runtimes) {
+    const where = r.nodes.map(x => el('span', { class: 'chip' + (x.ready ? ' ready' : ''), title: x.ready ? 'ready' : 'starting', text: x.name + (r.primary === x.name ? ' ★' : '') + (x.ready ? '' : ' …') }));
+    R.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: r.name }), r.note ? el('div', { class: 'warn2', style: 'font-size:12px', text: r.note }) : null),
+      el('td', { class: 'mut', text: r.type + ' · ' + r['class'] }),
+      el('td', { class: 'num', text: (r.every ? 'all (' + r.replicas + ')' : String(r.replicas)) + (r.on.length ? ' on ' + r.on.join(', ') : '') }),
+      el('td', { class: 'num mut', text: mem(r.ram) + ' · ' + cores(r.cpu) }),
+      el('td', {}, ...(where.length ? where : [el('span', { class: 'mut', text: 'nowhere yet' })])),
+      el('td', { class: 'r' }, may && !r.every ? btn('edit', 'Scale', async () => {
+        const n = await ask({ title: 'Replicas of ' + r.name, text: 'How many, 1 to 64.', input: true });
+        if (n && await act(['cluster-scale', r.name, String(n).trim()], r.name + ' scaled to ' + String(n).trim())) fleet();
+      }, 'sm') : null)));
+  }
+  if (!f.runtimes.length) R.append(el('tr', {}, el('td', { class: 'mut', colspan: '6', text: 'No fleet runtime yet: socketley cluster create <type> <name> ... --replicas N' })));
+  C.append(R);
+  // ── events
+  C.append(head('text', 'Events', f.events.length));
+  const E = el('div', { class: 'panel' });
+  for (const e of f.events) E.append(el('div', { style: 'font-size:13px;padding:3px 0' }, el('span', { class: 'mut num', text: new Date(e.at * 1000).toLocaleTimeString() + '  ' }), el('span', { text: e.text })));
+  if (!f.events.length) E.append(el('div', { class: 'mut', text: 'Nothing has moved since this daemon started.' }));
+  C.append(E);
+  clearTimeout(fleet.t);
+  fleet.t = setTimeout(() => { if (view.at === 'fleet') fleet(); }, 3000);
 }
 async function domains() {
   crumbs([['Domains', '#/domains']]);

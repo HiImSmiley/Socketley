@@ -7,6 +7,11 @@
 #include "../shared/persist/read_file.h"
 #include "../shared/runtime/stats_text.h"
 
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -369,15 +374,114 @@ int cluster_raft_verb(int argc, char** argv)
     std::string command;
     std::string applied;
 
-    if (sub == "raft-status" || sub == "placement")
+    if (sub == "raft-status" || sub == "placement" || sub == "nodes" || sub == "rebalance")
     {
-        command = sub == "placement" ? "cluster-placement" : "raft-status";
+        command = sub == "placement" ? "cluster-placement" : sub == "nodes" ? "cluster-nodes"
+                : sub == "rebalance" ? "cluster-rebalance" : "raft-status";
+    }
+    else if (sub == "update")
+    {
+        // The fleet's rolling update: what every node installs, at the same path on each, or where it stands.
+        const std::string_view a = argc > 3 ? std::string_view(argv[3]) : std::string_view{};
+        if (argc == 4 && (a == "--status" || a == "--resume" || a == "--rollback"))
+            command = "cluster-update " + std::string(a);
+        else if (argc == 5 && a == "--binary")
+        {
+            char real[4096];
+            if (!::realpath(argv[4], real))
+            {
+                std::cout << argv[4] << ": " << std::strerror(errno) << "\n";
+                return 1;
+            }
+            command = std::string("cluster-update binary ") + socketley::cluster::quote_arg(real);
+        }
+        else if (argc == 5 && a == "--deb")
+        {
+            char real[4096];
+            if (!::realpath(argv[4], real))
+            {
+                std::cout << argv[4] << ": " << std::strerror(errno) << "\n";
+                return 1;
+            }
+            // The package's own version, as dpkg reads it, is what the nodes report once they run it.
+            std::string version;
+            if (FILE* p = ::popen(("dpkg-deb -f '" + std::string(real) + "' Version 2>/dev/null").c_str(), "r"))
+            {
+                char buf[128];
+                if (std::fgets(buf, sizeof buf, p))
+                    version = buf;
+                ::pclose(p);
+            }
+            while (!version.empty() && (version.back() == '\n' || version.back() == ' '))
+                version.pop_back();
+            if (version.empty())
+            {
+                std::cout << real << " is not a .deb dpkg can read\n";
+                return 1;
+            }
+            command = std::string("cluster-update deb ") + socketley::cluster::quote_arg(real) + " " + version;
+        }
+        else if (argc == 5 && a == "--to")
+            command = std::string("cluster-update release ") + (argv[4][0] == 'v' ? argv[4] + 1 : argv[4]);
+        else
+        {
+            std::cout << "usage: cluster update [--binary FILE | --deb FILE | --to VERSION | --status | --resume | --rollback]\n";
+            return 1;
+        }
+    }
+    else if (sub == "drain" || sub == "undrain")
+    {
+        bool wait = false, force = false, bad = argc < 4;
+        for (int i = 4; i < argc; ++i)
+        {
+            const std::string_view a = argv[i];
+            if (sub == "drain" && a == "--wait")
+                wait = true;
+            else if (sub == "drain" && a == "--force")
+                force = true;
+            else
+                bad = true;
+        }
+        if (bad)
+        {
+            std::cout << (sub == "drain" ? "usage: cluster drain <node> [--wait] [--force]\n" : "usage: cluster undrain <node>\n");
+            return 1;
+        }
+        command = std::string(sub == "drain" ? "cluster-drain " : "cluster-undrain ") + argv[3] + (force ? " --force" : "");
+        std::string data;
+        const int rc = ipc_send(command, data);
+        if (rc < 0)
+            return ipc_report_failure(rc);
+        if (!data.empty())
+            cli_print(data);
+        if (rc != 0 || !wait)
+            return rc;
+        // Until the node holds nothing, saying what is left each time that changes.
+        std::string said;
+        for (;;)
+        {
+            std::string left;
+            const int r = ipc_send(std::string("cluster-drained ") + argv[3], left);
+            if (r < 0)
+                return ipc_report_failure(r);
+            if (r == 0)
+                return 0;
+            if (r == 2)
+            {
+                cli_print(left);
+                return 1;
+            }
+            if (left != said)
+                cli_print(left);
+            said = left;
+            ::usleep(250000);
+        }
     }
     else if (sub == "create")
     {
         if (argc < 5)
         {
-            std::cout << "usage: cluster create <type> <name> [flags] [--replicas <n>]\n";
+            std::cout << "usage: cluster create <type> <name> [flags] [--replicas <n>|all] [--on <nodes>]\n";
             return 1;
         }
         command = "cluster-create";
@@ -440,7 +544,8 @@ int cli_cluster(int argc, char** argv)
     if (argc > 2)
     {
         const std::string_view sub = argv[2];
-        if (sub == "raft-status" || sub == "placement" || sub == "create" || sub == "remove" || sub == "scale")
+        if (sub == "raft-status" || sub == "placement" || sub == "create" || sub == "remove" || sub == "scale"
+            || sub == "nodes" || sub == "drain" || sub == "undrain" || sub == "update" || sub == "rebalance")
             return cluster_raft_verb(argc, argv);
     }
 

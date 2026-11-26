@@ -331,7 +331,7 @@ bool mqtt_run::open_listener(listener& l, uint16_t port, bool ws, std::string& w
     a.sin_family      = AF_INET;
     a.sin_addr.s_addr = m_owner.bind_in_addr();
     a.sin_port        = htons(port);
-    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(l.fd, 4096) < 0)
+    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
         ::close(l.fd);
@@ -428,7 +428,7 @@ void mqtt_run::accept_done(listener& l, struct io_uring_cqe* cqe)
     const int fd = cqe->res;
     if (fd >= 0)
     {
-        if (m_stopped || m_owner.connections_full(m_conns.size(), m_owner.get_max_connections()))
+        if (m_stopped || m_owner.connections_full(m_conns.size(), m_owner.get_max_connections()) || !m_owner.admit_connection(fd))
             m_loop.close_fd(fd);
         else
         {
@@ -1135,6 +1135,7 @@ void mqtt_run::close_conn(conn& c)
     if (c.dead)
         return;
     c.dead = true;
+    m_owner.connection_closed(c.fd);
     const uint64_t id = c.id;
     // Not shut down here: with our FIN out and the read side shut, a byte the client still sends resets the
     // connection and throws away what the kernel has not delivered of the answer, which orderly_close keeps.

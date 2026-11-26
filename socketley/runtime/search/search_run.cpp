@@ -1114,6 +1114,8 @@ std::string search_run::stats() const
         line("replica_task", "", m_replica_seq.load());
         line("replicated", "", m_replicated);
         line("replica_resets", "", m_replica_resets);
+        // A fleet's replica of a search serves once it follows its primary: the indexes are loaded before any of this.
+        line("cluster_ready", "", m_replica_state == "following" ? 1 : 0);
     }
     line("replica_streams", "", m_replica_streams.size());
     if (m_cluster)
@@ -1125,6 +1127,9 @@ std::string search_run::stats() const
         line("cluster_term", "", n.term());
         line("cluster_commit", "", n.commit_index());
         line("cluster_applied", "", m_cluster->applied);
+        // A node of a search cluster serves once it knows a leader and holds every task the cluster has committed.
+        line("cluster_ready", "",
+             (n.current_role() == socketley::raft::role::leader || n.leader()) && m_cluster->applied >= n.commit_index() ? 1 : 0);
         line("cluster_messages_sent", "", m_cluster->sent);
         line("cluster_messages_received", "", m_cluster->received);
         line("cluster_messages_dropped", "", m_cluster->dropped);

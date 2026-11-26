@@ -294,7 +294,7 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
         ::close(fd);
         return false;
     }
-    if (::listen(fd, 4096) < 0)
+    if (::listen(fd, socket_tuning::listen_backlog) < 0)
     {
         ::close(fd);
         return false;
@@ -703,6 +703,8 @@ std::string storage_instance::stats_lines() const
         << "notify_connects:" << m_run->notifications().connects() << "\n"
         << "notify_reuses:" << m_run->notifications().reuses() << "\n"
         << "replication_pending:" << m_run->replication().pending() << "\n"
+        // A fleet's replica of a storage serves once what it owes the other nodes is a short backlog.
+        << "cluster_ready:" << (m_run->replication().pending() < 1000 ? 1 : 0) << "\n"
         << "replication_completed:" << m_run->replication().counters().completed << "\n"
         << "replication_failed:" << m_run->replication().counters().failed << "\n"
         << "replication_retries:" << m_run->replication().counters().retries << "\n"

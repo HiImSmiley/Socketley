@@ -1,4 +1,5 @@
 #include "mail_run.h"
+#include "../../shared/net/socket_tuning.h"
 #include "mail_search.h"
 #include "mail_text.h"
 #include "mail_content.h"
@@ -874,6 +875,14 @@ bool mail_run::start(std::string& why)
     m_mailboxes = std::make_unique<mailboxes>(*this);
     if (!m_mailboxes->configure(why))
         return false;
+    m_shared = std::make_unique<shared_spool>(*this);
+    if (!m_shared->configure(m_state_dir, why))
+        return false;
+    if (m_shared->enabled())
+    {
+        m_spool.on_written = [this](const entry_ptr& e, std::function<void(bool)> done) { m_shared->written(e, std::move(done)); };
+        m_spool.on_removed = [this](const std::string& id) { m_shared->removed(id); };
+    }
     if (const std::string path(m_owner.get_notify_targets()); !path.empty())
     {
         std::vector<socketley::notify_target> targets;
@@ -1056,7 +1065,7 @@ bool mail_run::open_listener(listener& l, uint16_t port, port_kind kind, std::st
         a.sin_port = htons(port);
         len = sizeof a;
     }
-    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&st), len) < 0 || ::listen(l.fd, 4096) < 0)
+    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&st), len) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
         ::close(l.fd);
@@ -1157,7 +1166,7 @@ void mail_run::accept_done(listener& l, struct io_uring_cqe* cqe)
         const bool crowded = !loopback(peer) && m_clients[net].conns >= per_ip;
         // LMTP takes mail for the mailboxes with no check of it, so only a server on this machine may speak it.
         const bool stranger = l.kind == port_kind::lmtp && !loopback(peer);
-        if (m_stopped || full || crowded || stranger)
+        if (m_stopped || full || crowded || stranger || !m_owner.admit_connection(fd))
         {
             // Refused with a word where the port speaks first in the clear, so a client knows it is a full server.
             const std::string why = stranger ? "LMTP is for this machine"
@@ -1807,6 +1816,7 @@ void mail_run::close_conn(conn& c)
     if (c.dead)
         return;
     c.dead = true;
+    m_owner.connection_closed(c.fd);
     if (const auto it = m_clients.find(c.net); it != m_clients.end())
     {
         it->second.conns -= std::min<uint32_t>(it->second.conns, 1);
@@ -2107,7 +2117,10 @@ bool mail_run::may_send(const std::string& who)
         cl.rate.rate  = rate;
         cl.rate.burst = burst;
         if (!cl.rate.take(now))
+        {
+            m_owner.shed(socketley::overload::reason::rate);
             return false;
+        }
         if (m_owner.get_global_rate_limit() > 0 && !m_owner.take_global_token())
         {
             // Refused by the shared bucket, the sender keeps its own token.
@@ -2850,6 +2863,19 @@ void mail_run::accepted(const entry_ptr& e, int64_t hold_until_ms)
         m_delivery->queued(e);
 }
 
+void mail_run::adopted(const entry_ptr& e)
+{
+    if (m_delivery)
+        m_delivery->queued(e);
+}
+
+void mail_run::drop_queued(const std::string& id)
+{
+    if (m_delivery)
+        m_delivery->forget(id);
+    m_spool.remove(id);
+}
+
 void mail_run::queue_message(const std::string& from, const std::vector<std::string>& rcpts, std::string body,
                              bool bounce, std::string user, std::function<void(bool, std::string)> done,
                              bool requiretls, int64_t hold_until_ms)
@@ -3120,6 +3146,8 @@ void mail_run::tick()
         send_reports();
     }
     m_spool.tick(now);
+    if (m_shared)
+        m_shared->tick(now);
     if (m_delivery)
         m_delivery->tick(now);
     if (m_imap)
@@ -4472,6 +4500,16 @@ std::string mail_run::stats() const
     put(out, "mail_received", m_received);
     put(out, "mail_queued", m_spool.entries().size());
     put(out, "mail_queued_bytes", m_spool.bytes());
+    if (m_shared && m_shared->enabled())
+    {
+        put(out, "mail_spool_copies", m_shared->copies());
+        put(out, "mail_spool_copy_failures", m_shared->copy_failures());
+        put(out, "mail_spool_adopted", m_shared->adopted());
+        put(out, "mail_spool_dropped", m_shared->dropped());
+        // A fleet's replica of a mail serves once it has looked through what another node took.
+        if (m_owner.get_shard_index() == 0)
+            put(out, "cluster_ready", m_shared->caught_up() ? 1 : 0);
+    }
     if (m_owner.get_shard_index() == 0)
         put(out, "mail_self_listed", m_self_listed.empty() ? 0 : 1);
     put(out, "mail_complaints", m_complaints);

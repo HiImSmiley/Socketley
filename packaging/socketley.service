@@ -12,6 +12,9 @@ RestartSec=5
 LimitNOFILE=1048576
 # Every runtime's io_uring is charged to this user's locked memory, and systemd's default 8 MiB stops near thirty.
 LimitMEMLOCK=infinity
+# Each runtime runs in a cgroup of its own under the service's, where --memory and --cpu hold it; the daemon itself
+# moves into daemon/ below it.
+Delegate=memory cpu cpuset pids
 
 # Directories
 RuntimeDirectory=socketley

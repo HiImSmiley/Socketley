@@ -1096,10 +1096,11 @@ void runtime_manager::publish_endpoints()
         }
     }
 
-    // The primary of each Raft cluster cache, which may be on another node and is one member of a group named for the
-    // cache, so a proxy that names it follows the primary through a promotion.
-    for (const auto& [name, at] : m_cluster_primaries)
-        tbl->add_to_group(name, runtime_endpoint{at.first, at.second, {}});
+    // Each Raft cluster runtime's ready replicas, and a cache's primary alone, which may be on other nodes and are the
+    // members of a group named for the runtime, so a proxy that names it follows a move or a promotion.
+    for (const auto& [name, members] : m_cluster_primaries)
+        for (const auto& at : members)
+            tbl->add_to_group(name, runtime_endpoint{at.first, at.second, {}});
 
     // Hand the finished table out, immutable from here on, so every runtime
     // holds the same one.

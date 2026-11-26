@@ -971,7 +971,9 @@ std::string db_run::stats() const
         std::lock_guard lk(const_cast<std::mutex&>(m_replica_mu));
         replica = "\nreplica_of:" + std::string(m_owner.get_replicate()) + "\nreplica_state:" + m_replica_state +
                   "\nreplica_connected:" + (m_replica_connected ? "1" : "0") +
-                  "\nreplicated:" + std::to_string(m_c.replicated) + "\nresets:" + std::to_string(m_c.resets);
+                  "\nreplicated:" + std::to_string(m_c.replicated) + "\nresets:" + std::to_string(m_c.resets) +
+                  // A fleet's replica of a db is ready once it follows its primary's stream, which it does once it caught up.
+                  "\ncluster_ready:" + (m_replica_state == "following" ? "1" : "0");
     }
     const size_t feeds = static_cast<size_t>(
         std::count_if(m_feeds.begin(), m_feeds.end(), [](const std::shared_ptr<conn>& c) { return !c->dead; }));

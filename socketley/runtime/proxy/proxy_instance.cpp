@@ -2291,7 +2291,7 @@ bool proxy_instance::setup(event_loop& loop)
             return false;
         }
 
-        if (listen(m_listen_fd, 4096) < 0)
+        if (listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
         {
             close_tracked(m_listen_fd);
             m_listen_fd = -1;
@@ -3232,7 +3232,7 @@ void proxy_instance::handle_accept(struct io_uring_cqe* cqe)
     if (SOCKETLEY_LIKELY(client_fd >= 0))
     {
         if (SOCKETLEY_UNLIKELY(client_fd >= MAX_FDS ||
-            connections_full(m_client_count, m_max_conns_cached)))
+            connections_full(m_client_count, m_max_conns_cached) || !admit_connection(client_fd)))
         {
             close_tracked(client_fd);
             goto proxy_resubmit_accept;
@@ -3665,6 +3665,7 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
     // silently dropped request is a hang rather than a refusal.
     if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
+        shed(socketley::overload::reason::rate);
         if (is_provided && (cqe->flags & IORING_CQE_F_BUFFER))
         {
             uint16_t buf_id_rl = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
@@ -8402,6 +8403,7 @@ void proxy_instance::give_stream_fd(int fd)
 // so the kernel keeps none of its answer back.
 void proxy_instance::close_client_fd(proxy_client_connection* conn, int fd)
 {
+    connection_closed(fd);
     // A stream of an HTTP/2 or /3 session: its descriptor is a placeholder for its slot, kept for the next stream
     // rather than made and closed again for each, two system calls and an orderly close a request saved.
     if (conn->h2_parent != nullptr || conn->h3s != nullptr)

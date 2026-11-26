@@ -34,6 +34,7 @@
 #include "../shared/ipc/daemon_client.h"
 #include "../shared/ipc/daemon_request.h"
 #include "../shared/json/json_doc.h"
+#include "../shared/crypto/file_digest.h"
 
 extern char** environ;
 
@@ -268,30 +269,7 @@ const js::jvalue* pick_asset(const js::jvalue& release, std::string& why)
     return nullptr;
 }
 
-// The SHA-256 of the file at `path`, in hex; empty when it cannot be read.
-std::string sha256_file(const std::string& path)
-{
-    std::ifstream f(path, std::ios::binary);
-    if (!f)
-        return {};
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
-    char buf[65536];
-    while (f.read(buf, sizeof buf) || f.gcount() > 0)
-        EVP_DigestUpdate(ctx, buf, static_cast<size_t>(f.gcount()));
-    unsigned char md[32];
-    unsigned int n = 0;
-    EVP_DigestFinal_ex(ctx, md, &n);
-    EVP_MD_CTX_free(ctx);
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string out;
-    for (unsigned int i = 0; i < n; ++i)
-    {
-        out += hex[md[i] >> 4];
-        out += hex[md[i] & 15];
-    }
-    return out;
-}
+using socketley::crypto::sha256_file;
 
 // The package's version, as dpkg reads it from the file.
 std::string deb_version(const std::string& path)

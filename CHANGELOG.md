@@ -77,6 +77,17 @@ A search runtime's `--schema` line takes its switches as bare words: `no-typo`, 
 where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are refused with the word to use, and a
 file holding one keeps the lines read before it, as any refused file does.
 
+Three more come with the fleet:
+
+- `--memory` and `--cpu` are refused, with the reason, on a daemon that was given no
+  cgroup of its own (no `Delegate=` in its unit, or a cgroup it shares with other
+  processes); the package's unit now has `Delegate=memory cpu cpuset pids`;
+- a cache's or a resolver's `--maxmemory` at or above its `--memory` is refused;
+- a cluster runtime of a type tied to its machine (a LAN resolver, mail without `--spool-shared`, mesh, idp,
+  sync, a storage without `--nodes`) is refused without `--replicas all` or `--on`.
+  Every node of a Raft cluster must run this version: a lease request now carries
+  what the node's replicas use, which an older leader refuses.
+
 ### Fixed
 - **A client that signs in with a certificate is answered when it comes back**: a listener that asks for client
   certificates (a server's, a cache's, an mqtt broker's or a stream's `--ca`, a proxy's `--client-ca`) answered every
@@ -200,6 +211,10 @@ file holding one keeps the lines read before it, as any refused file does.
   is taken on every shard's connections; wrong `X-TYPESENSE-API-KEY` guesses are barred as wrong keys are.
 - A search sorted by a field puts in order only as many documents as its page takes, a hit that shows every field
   goes out as its document is kept, and a key made through `/keys` is derived once, not at every request.
+- A daemon started again right after `kill -9` served: the killed daemon's ring held
+  its control socket for a moment after its death, and the new daemon took it for a
+  daemon of its own and exited 0 without serving (test_raft_cluster's "node p2 never
+  came up"); a Raft port still held that way is tried again for three seconds.
 - A search runtime's `tasks.log` is rewritten as it grows and the bodies finished tasks keep are bounded (64 MiB):
   it was never rewritten in normal running, so the log and the worker's memory kept every document ever sent, and
   a deleted document's text stayed on disk. The oldest finished tasks are forgotten past 100,000, as Meilisearch
@@ -703,6 +718,40 @@ file holding one keeps the lines read before it, as any refused file does.
   state, AddPartitionsToTxn v5 with a broker's `verify_only` batches, DescribeCluster v2 with the fenced brokers.
 - `socketley export` and `restore` take a stream: its indexes and checkpoints written and held while its
   directory is copied (`stream <name> checkpoint --hold`), and every acknowledged record read back after a restore.
+- **The fleet** (fleet_P84): a cgroup per runtime under the daemon's delegated one,
+  `--memory` (memory.max) and `--cpu` (cpu.max), applied
+  at once by `edit`; a worker killed at its limit three times in five minutes is left
+  failed. `stats` and `/metrics` say what each cgroup holds, uses, was throttled and
+  killed for (`socketley_runtime_cgroup_memory_bytes`, `_memory_limit_bytes`,
+  `_cpu_limit_cores`, `_cpu_usage_seconds_total`, `_cpu_throttled_seconds_total`,
+  `_memory_high_events_total`, `_oom_kills_total`, `_pressure_some_ratio`).
+- Cluster runtimes are placed by what they need: each node says its version and what
+  it gives (`--raft-capacity`, by default its RAM less a tenth and its cores less a
+  half), and a replica goes where it fits and that is then least full in its scarcer
+  resource; what fits nowhere is named. Every type may be a cluster runtime, with
+  `--replicas all`, `--on <nodes>` and `{node.addr}`. `socketley cluster nodes`;
+  `socketley cluster drain <node> [--wait] [--force]` moves a node's replicas away
+  before they stop, and `cluster undrain` takes it back. A proxy's `@<runtime>`
+  reaches every ready replica of a cluster runtime; a stream is ready with its
+  replicas in the in-sync sets, a search with the committed tasks applied
+  (`cluster_ready` in `stats`). The dashboard has a Fleet view
+  (`GET /api/fleet`), with drain, undrain and scale.
+- `socketley cluster update --binary FILE` (or `--deb FILE`, `--to VERSION` through
+  `socketley update`) rolls a new version over the fleet node by node: drained, the
+  file checked against the SHA-256 in the log, the daemon started again as it, gated
+  on its replicas being ready for `--raft-gate`, undrained; `--status`, `--resume`,
+  `--rollback`. `socketley cluster rebalance` moves replicas off the fullest node.
+  `--replicas 2..4` scales by whether every replica runs at its limit; `--spread zone`
+  spreads over the nodes' `--raft-zone`, `--near <runtime>` places beside one. A dns
+  replica that recurses is its node's `daemon.resolver` while none is configured.
+- mail: `--spool-shared` keeps every queued message in its `--storage` runtime too,
+  written before the 250, and a mail runtime that starts delivers what the store
+  holds that it does not; with it a mail runtime is a cluster runtime the fleet
+  moves (`mail_spool_adopted`, `mail_spool_dropped` in `stats`).
+- One overload gate in every runtime: `--max-connections <all>,<per network>`
+  bounds a client's /24 or /56, a runtime under memory pressure (PSI) takes no new
+  connection, and every refusal is counted by its reason (`shed_<reason>` in `stats`,
+  `socketley_runtime_shed_total{reason}`). Every port listens with a backlog of 4096.
 
 - A cache speaks RESP3: `HELLO 3` (with `AUTH` and `SETNAME`) switches a connection to it, and
   each reply then takes the type Redis 8 gives it -- `HGETALL` and `CONFIG GET` a map, `SMEMBERS`

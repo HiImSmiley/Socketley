@@ -2788,6 +2788,24 @@ project "fuzz_raft_msg"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the overload gate every runtime asks ───
+
+project "fuzz_overload"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_overload.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/runtime/overload.cpp"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the tunnel's multiplexing, and the SSH certificate reader ───
 
 project "fuzz_tunnel_mux"
@@ -4202,6 +4220,78 @@ project "test_cluster_state"
         "test/unit/test_cluster_state.cpp",
         "socketley/shared/cluster/cluster_state.cpp",
         "socketley/shared/cluster/replica_role.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── Test: what a runtime admits under load, the one gate every runtime asks ───
+
+project "test_overload"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_overload.cpp",
+        "socketley/shared/runtime/overload.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── Test: the cgroup tree a daemon is delegated, against a copy of one ───
+
+project "test_cgroup"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_cgroup.cpp",
+        "socketley/shared/runtime/cgroup.cpp"
     }
 
     filter "configurations:Debug"

@@ -147,6 +147,9 @@ public:
     // The built-in index is kept.
     bool get_search_index() const { return m_search_index; }
     bool get_no_reply() const { return m_no_reply; }
+    // --spool-shared: the spool's messages kept in the storage runtime too, for the node that runs this next.
+    void set_spool_shared(bool on) { m_spool_shared = on; }
+    bool get_spool_shared() const { return m_spool_shared; }
     void set_idp(std::string_view rt) { m_idp = std::string(rt); }
     std::string_view get_idp() const { return m_idp; }
     // The clients of the idp whose access tokens are taken (--idp-audience), comma-separated.
@@ -236,6 +239,7 @@ private:
     std::string m_domains;
     std::string m_hostname;
     bool        m_no_reply{false};
+    bool        m_spool_shared{false};
     bool        m_search_index{false};
     std::string m_search_runtime;
     std::string m_idp;

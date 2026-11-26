@@ -564,7 +564,7 @@ bool storage_run::adopt_external(int fd)
 
 void storage_run::adopt(int fd)
 {
-    if (m_owner.connections_full(m_conns.size(), m_max_conns))
+    if (m_owner.connections_full(m_conns.size(), m_max_conns) || !m_owner.admit_connection(fd))
     {
         m_loop.close_fd(fd);
         return;
@@ -818,6 +818,7 @@ void storage_run::close_conn(const std::shared_ptr<conn>& c)
     if (c->dead)
         return;
     c->dead    = true;
+    m_owner.connection_closed(c->fd);
     c->closing = true;
     // A stream has no socket: what it held is let go and the session told, which resets it unless it ended.
     if (c->stream())

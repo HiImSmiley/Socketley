@@ -33,6 +33,9 @@ struct runtime_config;
 // runtime -- and they owe the operator the same answer.
 inline constexpr unsigned restart_burst_limit  = 5;
 inline constexpr auto     restart_burst_window = std::chrono::seconds(10);
+// A worker the kernel killed at its --memory this often within the window is left failed, since its limit is too low.
+inline constexpr unsigned oom_kill_limit  = 3;
+inline constexpr auto     oom_kill_window = std::chrono::minutes(5);
 
 // Also the request_sink for the runtime it supervises and the request_origin
 // for requests coming the other way, because the daemon holds the whole map
@@ -607,5 +610,8 @@ private:
     int          m_link_chan_fd{-1};
     std::unordered_map<std::string, std::chrono::steady_clock::time_point, string_hash, string_equal> m_granted;
     unsigned     m_restarts{0};
+    // The OOM kills its cgroup had counted when this supervisor last looked, and when the recent ones were.
+    uint64_t     m_oom_seen{UINT64_MAX};
+    std::vector<std::chrono::steady_clock::time_point> m_oom_kills;
     std::chrono::steady_clock::time_point m_last_restart{};
 };

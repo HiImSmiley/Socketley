@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,8 @@ private:
     void report_replicas(const socketley::cluster::want& want);
     // Tells the proxies where each cache's primary is, when it has moved.
     void publish_primaries(const socketley::cluster::want& want);
+    // What this node's replicas use, which are ready and which run at their limit, for the leader's next lease request.
+    void report_status(const socketley::cluster::want& want);
     void fail(const std::string& name, const std::string& why);
     void note(const std::string& name, const char* state, const std::string& detail = {});
     bool spend();
@@ -62,7 +65,20 @@ private:
     std::map<std::string, std::string> m_made;
     // Which incarnation of each cache replica this node made, a new number every time the process is made again.
     std::map<std::string, uint64_t> m_incarnation;
-    std::map<std::string, std::pair<std::string, uint16_t>> m_published;
+    std::map<std::string, std::vector<std::pair<std::string, uint16_t>>> m_published;
     std::map<std::string, clock::time_point> m_retry_at;
     std::map<std::string, std::string> m_error;
+    // Each replica's cgroup as last sampled, so its CPU rate and its throttling are read over ten seconds.
+    struct sample
+    {
+        clock::time_point at{};
+        uint64_t cpu_usec = 0, throttled_usec = 0, high_events = 0;
+        uint32_t rate = 0;
+        bool     tight = false;
+    };
+    std::map<std::string, sample> m_samples;
+    // When each replica this node no longer owns was first seen leaving.
+    std::map<std::string, clock::time_point> m_leaving;
+    // The replicas already said to run without their limits on this node.
+    std::set<std::string> m_unlimited;
 };

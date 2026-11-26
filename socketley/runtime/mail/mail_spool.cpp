@@ -1,5 +1,6 @@
 #include "mail_spool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <random>
@@ -242,6 +243,17 @@ size_t spool_entry::waiting() const
     for (const auto& r : rcpts)
         n += r.state == rcpt_state::waiting;
     return n;
+}
+
+std::string spool_envelope(const spool_entry& e) { return header_of(e); }
+
+bool spool_envelope_parse(std::string_view text, spool_entry& e, size_t& len) { return parse_header(text, e, len); }
+
+bool spool_id_valid(std::string_view id)
+{
+    return id.size() == 20 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
 }
 
 std::string new_spool_id(uint32_t shard)
@@ -865,6 +877,20 @@ void spool::end(uint64_t w, bool ok)
     }
     else
         ++m_write_failures;
+    if (ok && on_written)
+    {
+        on_written(x->e, [this, id = x->e->id, done = std::move(x->done)](bool kept) {
+            // A message its shared copy could not be made of is not taken: its sender is told to come back.
+            if (!kept)
+            {
+                ++m_write_failures;
+                remove(id);
+            }
+            if (done)
+                done(kept);
+        });
+        return;
+    }
     if (x->done)
         x->done(ok);
 }
@@ -1346,6 +1372,8 @@ void spool::remove(const std::string& id)
     if (it == m_entries.end())
         return;
     entry_ptr e = it->second;
+    if (on_removed)
+        on_removed(id);
     if (e->body)
         m_kept -= std::min<uint64_t>(m_kept, e->body->size());
     m_bytes -= std::min<uint64_t>(m_bytes, e->body_len);

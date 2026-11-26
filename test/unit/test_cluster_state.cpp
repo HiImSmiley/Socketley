@@ -3,11 +3,13 @@
 
 #include "../../socketley/shared/util/byte_codec.h"
 #include "../../socketley/shared/cluster/cluster_state.h"
+#include "../../socketley/shared/cluster/placement.h"
 #include "../../socketley/shared/cluster/replica_role.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -206,7 +208,10 @@ TEST_CASE("a command the operator may not give is refused, and decode refuses it
         {declare("db", 1, "cache", {"-p", "80", "--listen", "unix:/x"}), "unix socket"},
         {declare("db", 1, "cache", {"-p", "80", "--shards", "2"}), "sharded"},
         {declare("db", 1, "cache", {"-p", "80", "--tls"}), "not encrypted"},
-        {declare("db", 1, "nonsense"), "only a server"},
+        {declare("db", 1, "Not A Type"), "not a runtime type"},
+        {declare("ns", 1, "dns", {"-p", "53", "--recursion", "lan"}), "--replicas all or --on"},
+        {declare("box", 1, "storage", {"-p", "9000", "--dir", "/srv/box"}), "tied to the machine"},
+        {declare("post", 1, "mail", {"-p", "25"}), "never moved"},
         {promote("db", 0, 7, 1), "node 0"},
         {promote("db", 3, 0, 1), "incarnation 0"},
         {promote("db", 3, 7, 0), "epoch 0"},
@@ -922,4 +927,462 @@ TEST_CASE("a random history of caches, promotions and moves keeps the invariants
         REQUIRE(cl::decode(cl::encode(a), t));
         CHECK(t == a);
     }
+}
+
+// ─── placement by demand (fleet_P84 8.4) ────────────────────────────────────
+
+namespace {
+
+cl::command node_info(cl::node_id n, const std::string& name, uint64_t ram_mb, uint32_t cpu_milli)
+{
+    cl::command c;
+    c.op          = cl::op::node_info;
+    c.node        = n;
+    c.rec.name    = name;
+    c.rec.version = "0.2.2";
+    c.rec.ram     = ram_mb << 20;
+    c.rec.cpu     = cpu_milli;
+    return c;
+}
+
+cl::command drain(cl::node_id n, bool force = false)
+{
+    cl::command c;
+    c.op        = cl::op::drain;
+    c.node      = n;
+    c.rec.force = force;
+    return c;
+}
+
+cl::command undrain(cl::node_id n)
+{
+    cl::command c;
+    c.op   = cl::op::undrain;
+    c.node = n;
+    return c;
+}
+
+std::vector<std::string> sized(const std::string& memory, const std::string& cpu)
+{
+    return {"-p", "80", "--memory", memory, "--cpu", cpu};
+}
+
+std::set<cl::node_id> owners_of(const cl::state& s, const std::string& name)
+{
+    return s.owners.count(name) ? s.owners.at(name) : std::set<cl::node_id>{};
+}
+
+}   // namespace
+
+TEST_CASE("demand: a replica's --memory and --cpu, or its type's default")
+{
+    CHECK(cl::demand_of(cl::spec{"server", sized("512M", "1.5"), 1}) == cl::demand{512ull << 20, 1500});
+    CHECK(cl::demand_of(cl::spec{"server", {"-p", "80"}, 1}) == cl::demand{64ull << 20, 250});
+    CHECK(cl::demand_of(cl::spec{"cache", {"-p", "80", "--maxmemory", "1G"}, 1}) == cl::demand{(1ull << 30) + (64ull << 20), 250});
+    CHECK(cl::demand_of(cl::spec{"dns", {"-p", "53"}, 1}) == cl::demand{128ull << 20, 250});
+    CHECK(cl::demand_of(cl::spec{"storage", {"-p", "80", "--nodes", "a,b"}, 1}) == cl::demand{256ull << 20, 500});
+    // A limit lifted with max is planned with the default again.
+    CHECK(cl::demand_of(cl::spec{"server", {"--memory", "max"}, 1}).ram == 64ull << 20);
+}
+
+TEST_CASE("placement by demand: where it fits and then the least full in its scarcer resource, the lower id on a tie")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 2000));
+    s.apply(node_info(2, "b", 4096, 1000));
+    s.apply(node_info(3, "c", 2048, 4000));
+    // 512M and a quarter core fill a to max(0.5, 0.125), b to max(0.125, 0.25) and c to max(0.25, 0.0625): b and c tie.
+    s.apply(declare("w1", 1, "server", sized("512M", "0.25")));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "w1") == std::set<cl::node_id>{2});
+    // b's CPU is now half used, so the same again fills a to 0.5, b to 0.5 and c to 0.25.
+    s.apply(declare("w2", 1, "server", sized("512M", "0.25")));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "w2") == std::set<cl::node_id>{3});
+    // A heavy CPU user goes where the CPU is, though it has the least memory free in proportion.
+    s.apply(declare("w3", 1, "server", sized("64M", "1.5")));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "w3") == std::set<cl::node_id>{3});
+    CHECK(s.used(3) == cl::demand{576ull << 20, 1750});
+    CHECK(cl::plan(s, {1, 2, 3}).empty());
+}
+
+TEST_CASE("what fits nowhere is not put anywhere, and is named with how far it is from fitting")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 2048, 1000));
+    s.apply(declare("big", 1, "server", sized("4G", "0.5")));
+    std::vector<cl::shortfall> missing;
+    CHECK(cl::plan(s, {1, 2}, {}, &missing).empty());
+    REQUIRE(missing.size() == 1);
+    CHECK(missing[0].name == "big");
+    CHECK(missing[0].why == "needs 4G and 0.5 cores; the freest node, b, has 2G and 1 core left");
+    // Two replicas where one node fits only one: one placed, the other named.
+    s.apply(declare("pair", 2, "server", sized("1536M", "0.5")));
+    missing.clear();
+    apply_all(s, cl::plan(s, {1, 2}, {}, &missing));
+    CHECK(owners_of(s, "pair") == std::set<cl::node_id>{2});
+    CHECK(missing.size() == 2);
+}
+
+TEST_CASE("a node that has not said what it has is given nothing in a fleet whose other nodes have")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 1024, 1000));
+    s.apply(declare("api", 3));
+    std::vector<cl::shortfall> missing;
+    apply_all(s, cl::plan(s, {1, 2, 3}, {}, &missing));
+    CHECK(owners_of(s, "api") == std::set<cl::node_id>{1, 2});
+    CHECK(missing.size() == 1);
+    // Once it has, it takes the third.
+    s.apply(node_info(3, "c", 1024, 1000));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "api") == std::set<cl::node_id>{1, 2, 3});
+}
+
+TEST_CASE("a node's word is applied once, and a drain or an undrain says whether it changed anything")
+{
+    cl::state s;
+    CHECK(s.apply(node_info(1, "a", 1024, 1000)));
+    CHECK_FALSE(s.apply(node_info(1, "a", 1024, 1000)));
+    CHECK(s.apply(node_info(1, "a", 2048, 1000)));
+    CHECK(s.apply(drain(1)));
+    CHECK_FALSE(s.apply(drain(1)));
+    CHECK(cl::conflict(s, drain(1)).find("already") != std::string::npos);
+    // A node that reports again while drained stays drained.
+    CHECK(s.apply(node_info(1, "a", 4096, 1000)));
+    CHECK(s.drained(1));
+    CHECK(s.apply(drain(1, true)));
+    CHECK(s.apply(undrain(1)));
+    CHECK_FALSE(s.drained(1));
+    CHECK_FALSE(s.apply(undrain(1)));
+    CHECK(cl::conflict(s, undrain(1)).find("not drained") != std::string::npos);
+    CHECK_FALSE(s.apply(undrain(9)));
+}
+
+TEST_CASE("a drained node takes nothing new; its replica moves first and goes once the new one is ready")
+{
+    cl::state s;
+    for (cl::node_id n = 1; n <= 3; ++n)
+        s.apply(node_info(n, std::string(1, static_cast<char>('a' + n - 1)), 1024, 1000));
+    s.apply(declare("api", 1));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    REQUIRE(owners_of(s, "api") == std::set<cl::node_id>{1});
+
+    s.apply(drain(1));
+    const std::vector<cl::command> first = cl::plan(s, {1, 2, 3});
+    REQUIRE(first.size() == 1);
+    CHECK(first[0] == place("api", 2));
+    apply_all(s, first);
+    // Over the replica count while it moves, and the old one stays until the new one is ready.
+    CHECK(owners_of(s, "api") == std::set<cl::node_id>{1, 2});
+    CHECK(cl::plan(s, {1, 2, 3}).empty());
+    const std::vector<cl::command> then = cl::plan(s, {1, 2, 3}, {{"api", 2}});
+    REQUIRE(then.size() == 1);
+    CHECK(then[0] == place("api", 1, false));
+    apply_all(s, then);
+    CHECK(owners_of(s, "api") == std::set<cl::node_id>{2});
+    // Undrained, nothing is moved back.
+    s.apply(undrain(1));
+    CHECK(cl::plan(s, {1, 2, 3}, {{"api", 2}}).empty());
+}
+
+TEST_CASE("a drain waits on what has nowhere else to go, and a forced one stops it")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 1024, 1000));
+    cl::command c = declare("only-a", 1);
+    c.sp.on = {"a"};
+    s.apply(c);
+    apply_all(s, cl::plan(s, {1, 2}));
+    REQUIRE(owners_of(s, "only-a") == std::set<cl::node_id>{1});
+    s.apply(drain(1));
+    std::vector<cl::shortfall> missing;
+    CHECK(cl::plan(s, {1, 2}, {}, &missing).empty());
+    REQUIRE(missing.size() == 2);
+    CHECK(missing[0].why.find("no live node named by --on") != std::string::npos);
+    CHECK(missing[1].why == "stays on the drained node a until a replacement has a place");
+    s.apply(drain(1, true));
+    const std::vector<cl::command> forced = cl::plan(s, {1, 2});
+    REQUIRE(forced.size() == 1);
+    CHECK(forced[0] == place("only-a", 1, false));
+}
+
+TEST_CASE("--on keeps a runtime to the nodes it names")
+{
+    cl::state s;
+    for (cl::node_id n = 1; n <= 3; ++n)
+        s.apply(node_info(n, "vps" + std::to_string(n), 1024, 1000));
+    cl::command c = declare("edge", 2);
+    c.sp.on = {"vps2", "vps3"};
+    s.apply(c);
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "edge") == std::set<cl::node_id>{2, 3});
+}
+
+TEST_CASE("--replicas all puts one on every node that may take it, and a drained one's goes once the others are ready")
+{
+    cl::state s;
+    for (cl::node_id n = 1; n <= 3; ++n)
+        s.apply(node_info(n, "n" + std::to_string(n), 1024, 1000));
+    cl::command c = declare("lan", 1, "dns", {"-p", "53", "--recursion", "lan"});
+    c.sp.every = true;
+    REQUIRE(cl::refusal(c).empty());
+    cl::command back;
+    REQUIRE(cl::decode(cl::encode(c), back));
+    CHECK(back == c);
+    s.apply(c);
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "lan") == std::set<cl::node_id>{1, 2, 3});
+    CHECK(s.wanted("lan") == 3);
+    s.apply(drain(2));
+    CHECK(s.wanted("lan") == 2);
+    CHECK(cl::plan(s, {1, 2, 3}, {{"lan", 1}}).empty());
+    const std::vector<cl::command> out = cl::plan(s, {1, 2, 3}, {{"lan", 1}, {"lan", 3}});
+    REQUIRE(out.size() == 1);
+    CHECK(out[0] == place("lan", 2, false));
+}
+
+TEST_CASE("a cache primary on a drained node stays until another replica leads")
+{
+    cl::state s;
+    for (cl::node_id n = 1; n <= 3; ++n)
+        s.apply(node_info(n, "n" + std::to_string(n), 1024, 1000));
+    s.apply(cache("kv", 2));
+    s.apply(place("kv", 1));
+    s.apply(place("kv", 2));
+    s.apply(promote("kv", 1, 11, 1));
+    s.apply(drain(1));
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "kv") == std::set<cl::node_id>{1, 2, 3});
+    CHECK(cl::plan(s, {1, 2, 3}, {{"kv", 2}, {"kv", 3}}).empty());
+    s.apply(promote("kv", 2, 22, 2));
+    const std::vector<cl::command> out = cl::plan(s, {1, 2, 3}, {{"kv", 2}, {"kv", 3}});
+    REQUIRE(out.size() == 1);
+    CHECK(out[0] == place("kv", 1, false));
+}
+
+TEST_CASE("nodes, drains, --on and --replicas all survive the snapshot, and a version 2 snapshot still reads")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 2048, 3500));
+    s.apply(drain(2, true));
+    cl::command c = declare("edge", 1);
+    c.sp.on = {"a"};
+    s.apply(c);
+    cl::command e = declare("lan", 1, "dns", {"-p", "53", "--recursion", "lan"});
+    e.sp.every = true;
+    s.apply(e);
+    cl::state t;
+    REQUIRE(cl::decode(cl::encode(s), t));
+    CHECK(t == s);
+
+    // What a node of before wrote: a server with one replica on node 7, and no nodes.
+    socketley::bytes::writer w;
+    w.u8('S');
+    w.u8(2);
+    w.u32(1);
+    w.bytes("api");
+    w.bytes("server");
+    w.u32(2);
+    w.bytes("-p");
+    w.bytes("80");
+    w.u32(1);
+    w.ids({7});
+    w.u64(0);
+    w.u64(0);
+    w.u64(0);
+    cl::state old;
+    const std::string v2 = w.take();
+    REQUIRE(cl::decode(v2, old));
+    // Written back as it was read, so a node of before still reads a snapshot of a state that holds nothing newer.
+    CHECK(cl::encode(old) == v2);
+    CHECK(old.specs.at("api").args == std::vector<std::string>{"-p", "80"});
+    CHECK(owners_of(old, "api") == std::set<cl::node_id>{7});
+    CHECK(old.nodes.empty());
+}
+
+TEST_CASE("node_info, drain and undrain through the command codec")
+{
+    for (const cl::command& c : {node_info(5, "vps-1", 4096, 3500), drain(5), drain(5, true), undrain(5)})
+    {
+        cl::command back;
+        REQUIRE(cl::decode(cl::encode(c), back));
+        CHECK(back == c);
+    }
+    cl::command zero = drain(0);
+    CHECK(cl::refusal(zero).find("node 0") != std::string::npos);
+}
+
+TEST_CASE("a rolling update's record through the codec, the state and the snapshot")
+{
+    cl::command c;
+    c.op                   = cl::op::rollout;
+    c.roll.version         = "0.2.3";
+    c.roll.source          = "binary:/opt/socketley-0.2.3";
+    c.roll.sha256          = std::string(64, 'a');
+    c.roll.order           = {3, 1, 2};
+    c.roll.now             = cl::rollout_record::step::draining;
+    c.roll.previous        = "0.2.2";
+    c.roll.previous_source = "binary:/usr/bin/socketley";
+    REQUIRE(cl::refusal(c).empty());
+    cl::command back;
+    REQUIRE(cl::decode(cl::encode(c), back));
+    CHECK(back == c);
+
+    cl::state s;
+    CHECK(s.apply(c));
+    CHECK_FALSE(s.apply(c));
+    CHECK(s.rollout.active());
+    // A second update is refused while one runs, and its steps are not.
+    CHECK(cl::conflict(s, c).find("in progress at 1 of 3") != std::string::npos);
+    cl::command next = c;
+    next.roll.now = cl::rollout_record::step::updating;
+    CHECK(cl::conflict(s, next).empty());
+    CHECK(s.apply(next));
+    cl::state t;
+    REQUIRE(cl::decode(cl::encode(s), t));
+    CHECK(t == s);
+
+    cl::command bad = c;
+    bad.roll.source = "curl:http://x";
+    CHECK(cl::refusal(bad).find("binary:<path>") != std::string::npos);
+    bad = c;
+    bad.roll.at = 3;
+    CHECK(cl::refusal(bad).find("at one of its nodes") != std::string::npos);
+    CHECK(std::string(cl::step_name(cl::rollout_record::step::gating)) == "gating");
+}
+
+TEST_CASE("--spread zone puts replicas in different zones first, --near beside another runtime")
+{
+    cl::state s;
+    // a and b in one zone, c in another; a is the emptiest, so by fill alone two replicas would go to a and b.
+    auto zoned = [](cl::node_id n, const std::string& name, uint64_t ram, const std::string& zone) {
+        cl::command c = node_info(n, name, ram, 4000);
+        c.rec.zone    = zone;
+        return c;
+    };
+    s.apply(zoned(1, "a", 8192, "rack1"));
+    s.apply(zoned(2, "b", 4096, "rack1"));
+    s.apply(zoned(3, "c", 2048, "rack2"));
+    cl::command c = declare("api", 2, "server", sized("512M", "0.25"));
+    c.sp.spread = true;
+    s.apply(c);
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "api") == std::set<cl::node_id>{1, 3});
+
+    cl::command db = declare("db", 1, "server", sized("64M", "0.1"));
+    s.apply(db);
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    cl::command side = declare("side", 1, "server", sized("64M", "0.1"));
+    side.sp.near = "db";
+    s.apply(side);
+    apply_all(s, cl::plan(s, {1, 2, 3}));
+    CHECK(owners_of(s, "side") == owners_of(s, "db"));
+
+    cl::state t;
+    REQUIRE(cl::decode(cl::encode(s), t));
+    CHECK(t == s);
+}
+
+TEST_CASE("a rebalance moves a replica off the fullest node, placed elsewhere before it goes")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 1024, 1000));
+    // Both on a: two placed while b had not said what it has.
+    s.apply(declare("w1", 1, "server", sized("384M", "0.25")));
+    s.apply(declare("w2", 1, "server", sized("384M", "0.25")));
+    s.apply(place("w1", 1));
+    s.apply(place("w2", 1));
+    const std::vector<cl::command> moves = cl::rebalance_moves(s, {1, 2});
+    REQUIRE(moves.size() == 1);
+    CHECK(moves[0].op == cl::op::move);
+    CHECK(moves[0].node == 1);
+    apply_all(s, moves);
+    const std::string moved = moves[0].name;
+    const std::vector<cl::command> first = cl::plan(s, {1, 2});
+    REQUIRE(first.size() == 1);
+    CHECK(first[0] == place(moved, 2));
+    apply_all(s, first);
+    CHECK(cl::plan(s, {1, 2}).empty());
+    apply_all(s, cl::plan(s, {1, 2}, {{moved, 2}}));
+    CHECK(owners_of(s, moved) == std::set<cl::node_id>{2});
+    CHECK(s.leaving.empty());
+    // Balanced now: nothing more to move.
+    CHECK(cl::rebalance_moves(s, {1, 2}).empty());
+}
+
+TEST_CASE("--replicas <n>..<max> through the codec, and its bounds refused when they make no range")
+{
+    cl::command c = declare("auto", 2);
+    c.sp.replicas_min = 2;
+    c.sp.replicas_max = 4;
+    REQUIRE(cl::refusal(c).empty());
+    cl::command back;
+    REQUIRE(cl::decode(cl::encode(c), back));
+    CHECK(back == c);
+    c.sp.replicas_max = 2;
+    CHECK(cl::refusal(c).find("<n>..<max>") != std::string::npos);
+    c.sp.replicas_max = 4;
+    c.sp.every = true;
+    CHECK_FALSE(cl::refusal(c).empty());
+}
+
+TEST_CASE("placement: the least loaded that may take a copy, the first on a tie")
+{
+    const std::map<int, size_t> load{{1, 4}, {2, 2}, {3, 2}, {4, 0}};
+    const auto all = [](const auto& e) -> std::optional<size_t> { return e.second; };
+    REQUIRE(cl::least_loaded(load, all));
+    CHECK(cl::least_loaded(load, all)->first == 4);
+    const auto* tie = cl::least_loaded(load, [](const auto& e) -> std::optional<size_t> {
+        return e.first == 4 ? std::nullopt : std::optional<size_t>(e.second);
+    });
+    REQUIRE(tie);
+    CHECK(tie->first == 2);
+    CHECK(cl::least_loaded(load, [](const auto&) -> std::optional<size_t> { return std::nullopt; }) == nullptr);
+}
+
+TEST_CASE("placement: a balance stops within a tenth of the mean, and a move never passes the gap")
+{
+    CHECK(cl::balanced(105, 95, 100));
+    CHECK_FALSE(cl::balanced(106, 95, 100));
+    // A tenth of little is nothing, so a slack holds small loads still.
+    CHECK_FALSE(cl::balanced(8, 0, 4));
+    CHECK(cl::balanced(8, 0, 4, 64));
+    // 100 and 40: a weight of 30 meets in the middle, 31 would pass it, 0 moves nothing.
+    CHECK(cl::closes_gap(100, 70, 70));
+    CHECK_FALSE(cl::closes_gap(100, 69, 71));
+    CHECK_FALSE(cl::closes_gap(100, 100, 40));
+}
+
+TEST_CASE("a rebalance leaves nodes within a tenth of the mean alone, and never trades a replica back")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 1024, 1000));
+    // a holds 500M and b 460M: 40M apart, under a tenth of their mean.
+    s.apply(declare("w1", 1, "server", sized("500M", "0.1")));
+    s.apply(declare("w2", 1, "server", sized("460M", "0.1")));
+    s.apply(place("w1", 1));
+    s.apply(place("w2", 2));
+    CHECK(cl::rebalance_moves(s, {1, 2}).empty());
+    // One big replica beside an empty node: moving it would only swap the two, so it stays.
+    cl::state t;
+    t.apply(node_info(1, "a", 1024, 1000));
+    t.apply(node_info(2, "b", 1024, 1000));
+    t.apply(declare("big", 1, "server", sized("768M", "0.1")));
+    t.apply(place("big", 1));
+    CHECK(cl::rebalance_moves(t, {1, 2}).empty());
+}
+
+TEST_CASE("a mail is bound to its node, unless its spool is shared through its storage")
+{
+    CHECK(cl::class_of("mail", {"-p", "25"}) == cl::placement_class::bound);
+    CHECK(cl::class_of("mail", {"-p", "25", "--storage", "st", "--spool-shared"}) == cl::placement_class::data_cluster);
+    CHECK(cl::refusal(declare("post", 1, "mail", {"-p", "25", "--storage", "st", "--spool-shared"})).empty());
 }

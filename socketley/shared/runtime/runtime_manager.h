@@ -258,9 +258,10 @@ public:
     void set_cluster_discovery(cluster_discovery* cd);
     cluster_discovery* get_cluster_discovery() const;
 
-    // Where the primary of each Raft cluster cache is reached, published as a group named for the cache so that a proxy
-    // with `--backend @<name>` follows it; republished when it changes.
-    using cluster_primaries = std::map<std::string, std::pair<std::string, uint16_t>>;
+    // Where each Raft cluster runtime is reached -- a cache at its primary, any other type at each replica that is
+    // ready -- published as a group named for it so that a proxy with `--backend @<name>` follows it; republished when
+    // it changes.
+    using cluster_primaries = std::map<std::string, std::vector<std::pair<std::string, uint16_t>>>;
     void set_cluster_primaries(cluster_primaries primaries);
 
     mutable replica_mutex mutex;

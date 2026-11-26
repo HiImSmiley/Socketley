@@ -394,6 +394,7 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
     // cannot forget it.
     if (conn)
         batch_drop(conn);
+    connection_closed(fd);
 
     m_store.unsubscribe_all(fd);
     m_store.punsubscribe_all(fd);
@@ -1711,7 +1712,7 @@ bool cache_instance::adopt_client(int client_fd, bool from_cluster, bool from_un
         return false;
     }
 
-    if (connections_full(m_clients.size(), m_max_conns_cached))
+    if (connections_full(m_clients.size(), m_max_conns_cached) || !admit_connection(client_fd))
     {
         close_tracked(client_fd);
         return false;
@@ -6211,6 +6212,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
     // Rate limit check (usually disabled)
     if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
+        shed(socketley::overload::reason::rate);
         conn->response_buf.append("error: rate limited\n", 20);
         return;
     }
@@ -9912,6 +9914,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // Rate limit check (usually disabled)
     if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
+        shed(socketley::overload::reason::rate);
         resp::encode_error_into(conn->response_buf, "rate limited");
         return;
     }

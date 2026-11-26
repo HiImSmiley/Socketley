@@ -14,6 +14,10 @@
 
 namespace socket_tuning {
 
+// The accept queue of every port a runtime listens on, the kernel's own cap (net.core.somaxconn) bounding it further:
+// deep enough that a burst of connections waits for an accept instead of a SYN cookie or a retransmit.
+inline constexpr int listen_backlog = 4096;
+
 // 60/10/3: silence for a minute, then three probes ten seconds apart.  This
 // reaps a connection whose peer is gone and leaves one that is merely quiet,
 // which is the distinction --idle-timeout cannot make and the reason it is not

@@ -992,7 +992,7 @@ bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4, bool tls)
         a.sin6_port = htons(port);
         rc = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
     }
-    if (rc < 0 || ::listen(fd, 1024) < 0)
+    if (rc < 0 || ::listen(fd, socket_tuning::listen_backlog) < 0)
     {
         const int e = errno;
         ::close(fd);
@@ -1416,7 +1416,7 @@ void dns_run::accept_done(tcp_listener& l, struct io_uring_cqe* cqe)
         const auto full = [&] { return asked ? m_owner.connections_full(m_conns.size(), asked) : m_conns.size() >= m_tcp_max; };
         if (!m_stopped && full())
             evict_quietest();
-        if (m_stopped || full())
+        if (m_stopped || full() || !m_owner.admit_connection(fd))
         {
             ++m_c.tcp_refused;
             m_loop.close_fd(fd);

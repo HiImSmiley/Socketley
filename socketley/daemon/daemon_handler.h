@@ -106,6 +106,9 @@ public:
     // reported success, with no daemon of the caller's anywhere.
     enum class socket_state { free, ours, foreign };
     static socket_state probe_socket();
+    // Whether a daemon on the socket answers a ping within `timeout_ms`, which the listener a killed daemon's ring
+    // still holds for a moment never does: it takes the connection into its backlog and nobody accepts it.
+    static bool socket_answers(int timeout_ms);
     bool setup();
     void teardown();
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -278,6 +281,11 @@ private:
     int cmd_cluster_scale(ipc_connection* conn, const parsed_args& pa);
     int cmd_cluster_has(ipc_connection* conn, const parsed_args& pa);
     int cmd_cluster_placement(ipc_connection* conn);
+    int cmd_cluster_nodes(ipc_connection* conn);
+    int cmd_cluster_drain(ipc_connection* conn, const parsed_args& pa, bool drain);
+    int cmd_cluster_drained(ipc_connection* conn, const parsed_args& pa);
+    int cmd_cluster_update(ipc_connection* conn, const parsed_args& pa);
+    int cmd_cluster_rebalance(ipc_connection* conn);
     // What to say to an operator who names a cluster replica in a verb that would change it from underneath the
     // cluster, and drops it from `names`; the number dropped.
     size_t withhold_cluster_names(std::vector<std::string>& names, const char* verb, ipc_connection* conn) const;
@@ -426,7 +434,12 @@ private:
     int resolver_cache_fd(std::string_view for_runtime);
 public:
     void set_resolver_name(std::string name) { m_resolver_name = std::move(name); }
+    // A fleet's dns replica on this node as daemon.resolver while the configuration names none, and none again once it
+    // goes: what this daemon and the workers it forks from then on ask.
+    void adopt_cluster_resolver(const std::string& name);
 private:
+    // Whether m_resolver_name came from a fleet's replica, and not from the configuration.
+    bool m_resolver_adopted{false};
 
     // What every shard of one runtime last reported, added up and written into
     // its placeholder, because a shard is not a runtime and the last frame to

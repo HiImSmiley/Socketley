@@ -194,6 +194,15 @@ bool runtime_instance::start(event_loop& loop)
         return false;
     }
 
+    // The limits only where the daemon forks the workers: a worker's own tree is never opened.
+    if (m_out_of_process || m_external)
+        if (const std::string msg = limits_refusal(); !msg.empty())
+        {
+            LOG_ERROR((std::string(get_name()) + ": " + msg).c_str());
+            store_state(runtime_failed);
+            return false;
+        }
+
     // A placeholder arms nothing and binds nothing, and returning before
     // register_owner() keeps has_armed_io() false so removal can free it on
     // the spot.
@@ -231,7 +240,21 @@ bool runtime_instance::start(event_loop& loop)
                 get_type() == runtime_cache,
                 { { "SOCKETLEY_MANAGED", "1" }, { "SOCKETLEY_NAME", m_name } });
 
-            pid_t child = fork();
+            // In its cgroup from its first instruction, as a worker is.
+            auto& cgroups = socketley::cgroup::host();
+            int cg_fd = -1;
+            if (cgroups.active())
+            {
+                std::string err;
+                if (!cgroups.apply(m_name, cgroup_limits(), err) || (cg_fd = cgroups.place(m_name, -1, err)) < 0)
+                {
+                    LOG_ERROR((m_name + ": not started: " + err).c_str());
+                    return false;
+                }
+            }
+            pid_t child = socketley::cgroup::fork_into(cg_fd);
+            if (cg_fd >= 0 && child != 0)
+                ::close(cg_fd);
             if (child < 0)
                 return false;
             if (child == 0)
@@ -1107,6 +1130,30 @@ std::string runtime_instance::ring_policy_refusal(const event_loop& loop) const
     return msg;
 }
 
+socketley::cgroup::limits runtime_instance::cgroup_limits() const
+{
+    socketley::cgroup::limits l;
+    l.memory_bytes = m_memory_limit;
+    l.cpu_milli    = m_cpu_limit;
+    if (m_cpus_set && !m_cpus.all)
+        l.cpus = m_cpus.to_string();
+    return l;
+}
+
+std::string runtime_instance::limits_refusal() const
+{
+    if (m_memory_limit && data_memory_bound() >= m_memory_limit)
+        return "--maxmemory " + socketley::cgroup::format_memory(data_memory_bound()) + " is not below --memory "
+             + socketley::cgroup::format_memory(m_memory_limit)
+             + ": the data alone would reach the process's limit, and the kernel would kill it before it evicts\n";
+    if (!m_memory_limit && !m_cpu_limit)
+        return {};
+    const auto& tree = socketley::cgroup::host();
+    if (tree.active())
+        return {};
+    return "--memory and --cpu need a cgroup delegated to the daemon, and " + tree.refusal() + "\n";
+}
+
 void runtime_instance::set_worker_routes(std::shared_ptr<const route_table> rt)
 {
     m_worker_routes = std::move(rt);
@@ -1283,6 +1330,66 @@ double runtime_instance::get_rate_limit() const { return m_rate_limit; }
 void runtime_instance::set_global_rate_limit(double rate) { m_global_rate_limit = rate; m_global_tokens = rate; m_global_last = std::chrono::steady_clock::now(); }
 double runtime_instance::get_global_rate_limit() const { return m_global_rate_limit; }
 
+bool runtime_instance::admit_connection(int fd)
+{
+    socketley::overload::limits l = m_overload.configured();
+    l.per_network = m_max_per_network;
+    if (!(l == m_overload.configured()))
+        m_overload.configure(l);
+    // The pressure on this process's own cgroup, read once a second on the accept path, where it is asked.
+    if (const int64_t now = socketley::rate_clock_ms(); now - m_pressure_at >= 1000)
+    {
+        m_pressure_at = now;
+        if (m_pressure_fd == -2)
+        {
+            m_pressure_fd = -1;
+            char buf[512];
+            if (const int f = ::open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC); f >= 0)
+            {
+                const ssize_t n = ::read(f, buf, sizeof buf - 1);
+                ::close(f);
+                const std::string own = n > 0 ? socketley::cgroup::own_path(std::string_view(buf, static_cast<size_t>(n))) : std::string();
+                if (!own.empty())
+                    m_pressure_fd = ::open(("/sys/fs/cgroup" + own + "/memory.pressure").c_str(), O_RDONLY | O_CLOEXEC);
+            }
+        }
+        char p[128];
+        const ssize_t n = m_pressure_fd >= 0 ? ::pread(m_pressure_fd, p, sizeof p - 1, 0) : -1;
+        m_overload.set_pressure(n > 0 ? socketley::cgroup::some_avg10(std::string_view(p, static_cast<size_t>(n))) : -1);
+    }
+    sockaddr_storage peer{};
+    const sockaddr_storage* from = nullptr;
+    if (l.per_network && fd >= 0)
+    {
+        // A descriptor whose connection closed without a word is one the next accept reuses.
+        if (auto stale = m_conn_networks.find(fd); stale != m_conn_networks.end())
+        {
+            m_overload.leave(&stale->second);
+            m_conn_networks.erase(stale);
+        }
+        socklen_t len = sizeof peer;
+        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0)
+            from = &peer;
+    }
+    socketley::overload::reason why{};
+    if (!m_overload.admit_connection(0, from, why))
+        return false;
+    if (from)
+        m_conn_networks.emplace(fd, peer);
+    return true;
+}
+
+void runtime_instance::connection_closed(int fd)
+{
+    if (m_conn_networks.empty())
+        return;
+    auto it = m_conn_networks.find(fd);
+    if (it == m_conn_networks.end())
+        return;
+    m_overload.leave(&it->second);
+    m_conn_networks.erase(it);
+}
+
 bool runtime_instance::check_global_rate_limit()
 {
     if (m_global_rate_limit <= 0.0) return true;
@@ -1293,7 +1400,11 @@ bool runtime_instance::check_global_rate_limit()
     double elapsed = std::chrono::duration<double>(now - m_global_last).count();
     m_global_last = now;
     m_global_tokens = std::min(rate, m_global_tokens + elapsed * rate);
-    if (m_global_tokens < 1.0) return false;
+    if (m_global_tokens < 1.0)
+    {
+        m_overload.count(socketley::overload::reason::global_rate);
+        return false;
+    }
     m_global_tokens -= 1.0;
     return true;
 }
@@ -1480,6 +1591,11 @@ std::string runtime_instance::stats_ring() const
     // The process's lookups answered from daemon.resolver's shared cache, once there are any.
     if (const uint64_t n = socketley::g_resolver_cache_reads.load(std::memory_order_relaxed))
         out += "resolver_cache_reads:" + std::to_string(n) + "\n";
+    // What it refused under load, by reason, once it has refused anything.
+    for (size_t r = 0; r < socketley::overload::reasons; ++r)
+        if (const uint64_t n = m_overload.shed(static_cast<socketley::overload::reason>(r)))
+            out += std::string("shed_") + socketley::overload::reason_name(static_cast<socketley::overload::reason>(r)) + ":"
+                 + std::to_string(n) + "\n";
     return out;
 }
 

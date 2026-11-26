@@ -588,6 +588,8 @@ void apply_mail_config(mail_instance& ml, const runtime_config& cfg, bool by_pre
         ml.set_hostname(cfg.mail_hostname);
     if (asked("no_reply", cfg.mail_no_reply))
         ml.set_no_reply(cfg.mail_no_reply);
+    if (asked("spool_shared", cfg.mail_spool_shared))
+        ml.set_spool_shared(cfg.mail_spool_shared);
     if (asked("search_builtin", cfg.mail_search_builtin))
         ml.set_search_builtin(cfg.mail_search_builtin);
     if (asked("search_runtime", !cfg.mail_search_runtime.empty()))
@@ -761,6 +763,14 @@ void apply_common_config(runtime_instance& rt, const runtime_config& cfg)
     // this object last had.
     rt.set_shard_index(cfg.shard_index);
 
+    // The limits, put back to none too when the document names the field, so a refused edit is undone whole.
+    if (cfg.memory_limit > 0 || cfg.has("memory"))
+        rt.set_memory_limit(cfg.memory_limit);
+    if (cfg.max_per_network > 0 || cfg.has("max_per_network"))
+        rt.set_max_per_network(cfg.max_per_network);
+    if (cfg.cpu_limit > 0 || cfg.has("cpu"))
+        rt.set_cpu_limit(cfg.cpu_limit);
+
     // The ring request, recorded on the runtime so `stats` answers about what
     // was asked for, with applying it to an actual ring left to the caller.
     if (!cfg.cpus.empty())
@@ -775,6 +785,7 @@ void apply_common_config(runtime_instance& rt, const runtime_config& cfg)
 void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
 {
     if (cfg.max_connections > 0)     rt.set_max_connections(cfg.max_connections);
+    rt.set_max_per_network(cfg.max_per_network);
     if (cfg.rate_limit > 0.0)        rt.set_rate_limit(cfg.rate_limit);
     if (cfg.global_rate_limit > 0.0) rt.set_global_rate_limit(cfg.global_rate_limit);
     if (cfg.idle_timeout > 0)        rt.set_idle_timeout(cfg.idle_timeout);

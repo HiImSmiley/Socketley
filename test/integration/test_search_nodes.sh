@@ -91,5 +91,16 @@ done
 same "and the three nodes hold the same documents" "$([ "${GOT[a]}" = "${GOT[b]}" ] && [ "${GOT[b]}" = "${GOT[c]}" ] && echo same)" "same"
 same "the writes acknowledged in the loop" "$([ ${#acked[@]} -gt 10 ] && echo more-than-six)" "more-than-six"
 
+# What a fleet places and drains by: a node that knows a leader and has applied what is committed says it is ready,
+# and one left without a leader says it is not.
+ready_of() { for _ in $(seq 1 150); do [ "$(stat_of s$1 cluster_ready)" = "$2" ] && break; sleep 0.2; done; stat_of s$1 cluster_ready; }
+same "every node says it is ready" "$(for n in a b c; do ready_of $n 1; done | tr '\n' ' ')" "1 1 1 "
+L=$(leader)
+F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
+for n in a b c; do [ $n != "$F" ] && "$BIN" stop s$n >/dev/null 2>&1; done
+same "a node alone, with no leader, is not ready" "$(ready_of $F 0)" "0"
+for n in a b c; do [ $n != "$F" ] && "$BIN" start s$n >/dev/null 2>&1; done
+same "and is ready again with its cluster" "$(ready_of $F 1)" "1"
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 17 ] || exit 1

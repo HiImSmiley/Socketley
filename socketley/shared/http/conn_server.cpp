@@ -50,7 +50,7 @@ bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_
         ::setsockopt(out, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
     if (family == AF_INET6)
         ::setsockopt(out, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-    if (::bind(out, a, len) < 0 || ::listen(out, 1024) < 0)
+    if (::bind(out, a, len) < 0 || ::listen(out, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + (family == AF_INET6 ? " over IPv6" : "") + " could not be bound: " +
               std::strerror(errno);
@@ -119,7 +119,7 @@ bool conn_server::listen_tcp(uint32_t addr, uint16_t port, bool shared, std::str
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = addr;
     a.sin_port = htons(port);
-    if (::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(m_listen_fd, 1024) < 0)
+    if (::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
         ::close(m_listen_fd);
@@ -156,7 +156,7 @@ bool conn_server::listen_unix(const std::string& path, std::string& why)
     std::memcpy(a.sun_path, path.data(), path.size());
     ::unlink(path.c_str());
     if (::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::chmod(path.c_str(), 0660) < 0 ||
-        ::listen(m_listen_fd, 1024) < 0)
+        ::listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
     {
         why = path + " could not be bound: " + std::strerror(errno);
         ::close(m_listen_fd);
@@ -345,11 +345,14 @@ std::shared_ptr<server_conn> conn_server::open_conn(int fd)
     if (counts)
         if (const auto it = m_per_address.find(address); it != m_per_address.end() && it->second >= per_address_cap())
         {
+            // The overload gate counted it on admission, and gives its network's count back.
+            m_rt.connection_closed(fd);
             m_loop.close_fd(fd);
             return nullptr;
         }
     if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
     {
+        m_rt.connection_closed(fd);
         m_loop.close_fd(fd);
         return nullptr;
     }
@@ -370,7 +373,8 @@ std::shared_ptr<server_conn> conn_server::open_conn(int fd)
 bool conn_server::adopt(int fd, std::string_view backlog)
 {
     const size_t asked = m_rt.get_max_connections();
-    if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns))
+    if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns)
+        || !m_rt.admit_connection(fd))
     {
         m_loop.close_fd(fd);
         return false;
@@ -421,7 +425,8 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
     {
         // The flag's limit is the runtime's, the default this process's own.
         const size_t asked = m_rt.get_max_connections();
-        if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns))
+        if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns)
+            || !m_rt.admit_connection(fd))
             m_loop.close_fd(fd);
         else if (auto c = open_conn(fd))
         {
@@ -951,6 +956,7 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
     if (c->dead)
         return;
     c->dead = true;
+    m_rt.connection_closed(c->fd);
     m_hooks.closing(c);
     m_unfinished -= c->counted;
     c->counted = 0;

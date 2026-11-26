@@ -1,4 +1,5 @@
 #include "proxy_supervisor.h"
+#include "../shared/runtime/cgroup.h"
 #include "../shared/util/log_ring.h"
 #include "../shared/net/fast_lo.h"
 #include "../shared/ipc/worker_env.h"
@@ -577,6 +578,14 @@ void proxy_supervisor::answer_map_request(int reply_fd, uint64_t ticket,
     }
 }
 
+// An explicit --cpus as cpuset.cpus takes it, and empty for every CPU.
+static std::string cpu_list(const std::string& cpus)
+{
+    cpu_set_spec spec;
+    std::string err;
+    return !cpus.empty() && parse_cpu_set(cpus, spec, err) && !spec.all ? spec.to_string() : std::string();
+}
+
 // A shard set that fits the daemon's CPUs gives each shard one of them, so two loops are never stacked on a core
 // while another idles, with the sets of several runtimes taking the CPUs after each other.
 static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name, uint32_t shards, uint32_t index)
@@ -700,9 +709,32 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
     m_deadline_watch  = {};
     m_deadline_killed = false;
 
-    const pid_t child = ::fork();
+    // Its cgroup limited and opened before the fork, so the child starts inside it and is never without its limits.
+    int cg_fd = -1;
+    auto& cgroups = socketley::cgroup::host();
+    std::string cg_err;
+    if (cgroups.active())
+    {
+        if (cgroups.apply(cfg.name, socketley::cgroup::limits{cfg.memory_limit, cfg.cpu_limit, cpu_list(cfg.cpus)}, cg_err))
+            cg_fd = cgroups.place(cfg.name, cfg.shards > 1 ? static_cast<int>(m_shard_index) : -1, cg_err);
+    }
+    else if (cfg.memory_limit || cfg.cpu_limit)
+        cg_err = "--memory and --cpu need a cgroup delegated to the daemon, and " + cgroups.refusal();
+    const bool cg_failed = cg_fd < 0 && !cg_err.empty();
+    // What its cgroup has counted before this worker, so a kill is told from one before it.
+    if (cg_fd >= 0 && m_oom_seen == UINT64_MAX)
+        m_oom_seen = cgroups.read(cfg.name).events_oom_kill;
+
+    const pid_t child = cg_failed ? -1 : socketley::cgroup::fork_into(cg_fd);
+    const int fork_errno = errno;
+    if (cg_fd >= 0 && child != 0)
+        ::close(cg_fd);
     if (child < 0)
     {
+        if (cg_failed)
+            LOG_ERROR((who() + "not started: " + cg_err).c_str());
+        else if (cg_fd >= 0)
+            LOG_ERROR((who() + "could not be started in its cgroup: " + std::strerror(fork_errno)).c_str());
         if (log_fd >= 0) ::close(log_fd);
         ::close(sv[0]);
         ::close(sv[1]);
@@ -1865,6 +1897,30 @@ bool proxy_supervisor::check_liveness()
             snprintf(msg, sizeof(msg), "worker %s exited unexpectedly",
                      m_exec_path.c_str());
         LOG_WARN((who() + msg).c_str());
+    }
+
+    // Killed at its --memory: counted, and a limit that kills it again and again leaves it failed instead of restarting.
+    if (auto& cgroups = socketley::cgroup::host(); cgroups.active() && m_placeholder && WIFSIGNALED(status)
+                                                   && WTERMSIG(status) == SIGKILL)
+    {
+        const uint64_t kills = cgroups.read(m_placeholder->get_name()).events_oom_kill;
+        if (m_oom_seen != UINT64_MAX && kills > m_oom_seen)
+        {
+            const auto at = std::chrono::steady_clock::now();
+            std::erase_if(m_oom_kills, [&](auto t) { return at - t > oom_kill_window; });
+            m_oom_kills.push_back(at);
+            LOG_WARN((who() + "killed by the kernel at its --memory " +
+                      socketley::cgroup::format_memory(m_placeholder->get_memory_limit())).c_str());
+            if (m_oom_kills.size() >= oom_kill_limit)
+            {
+                m_oom_seen = kills;
+                LOG_ERROR((who() + "killed at its --memory " + std::to_string(oom_kill_limit) +
+                           " times in five minutes, leaving it failed: give it more").c_str());
+                m_placeholder->mark_failed();
+                return true;
+            }
+        }
+        m_oom_seen = kills;
     }
 
     // A child that died without ever answering a frame never read the config

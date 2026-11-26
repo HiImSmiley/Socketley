@@ -48,6 +48,8 @@ struct command
 
 // The most cache replicas one node reports on a request, far above what a node holds, so a longer list is a corrupt frame.
 inline constexpr size_t max_reports = 64;
+// The most replicas one node names in its status, the cluster's whole set of runtimes.
+inline constexpr size_t max_status_names = 1024;
 
 // A follower asking the leader to count it alive, and the leader's answer naming the same request and carrying the leader's commit index.
 struct lease
@@ -56,6 +58,8 @@ struct lease
     uint64_t index = 0;
     // On a request only: what each cache replica the node runs says about its copy, which is how the leader picks the most up-to-date one to promote.
     std::vector<cluster::replica_report> reports;
+    // On a request only, after the reports: the node's use and its replicas at their limit; a request of before has none.
+    cluster::node_status status = {};
 
     bool operator==(const lease&) const = default;
 };

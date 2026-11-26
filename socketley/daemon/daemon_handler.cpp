@@ -121,6 +121,11 @@ static std::string names_refusal(runtime_manager& manager, const runtime_instanc
 #include <iostream>
 #include <filesystem>
 #include <sys/wait.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include "../shared/crypto/file_digest.h"
+#include "../shared/net/dns_client.h"
+#include "../shared/util/version.h"
 #include <sys/syscall.h>
 #include <poll.h>
 #include <csignal>
@@ -707,6 +712,31 @@ daemon_handler::socket_state daemon_handler::probe_socket()
         return socket_state::foreign;
 
     return socket_state::free;
+}
+
+bool daemon_handler::socket_answers(int timeout_ms)
+{
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    bool answered = false;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 &&
+        connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
+        send(fd, "ping\n", 5, MSG_NOSIGNAL) == 5)
+    {
+        char c = 0;
+        ssize_t n;
+        do
+            n = read(fd, &c, 1);
+        while (n < 0 && errno == EINTR);
+        answered = n == 1;
+    }
+    close(fd);
+    return answered;
 }
 
 bool daemon_handler::setup()
@@ -1693,7 +1723,8 @@ int daemon_handler::process_parsed(ipc_connection* conn, const parsed_args& pa)
     {
         case fnv1a("create"): case fnv1a("start"): case fnv1a("stop"): case fnv1a("remove"): case fnv1a("edit"):
         case fnv1a("import"): case fnv1a("restart"): case fnv1a("reload"): case fnv1a("cluster-create"):
-        case fnv1a("cluster-remove"): case fnv1a("cluster-scale"):
+        case fnv1a("cluster-remove"): case fnv1a("cluster-scale"): case fnv1a("cluster-drain"): case fnv1a("cluster-undrain"):
+        case fnv1a("cluster-update"): case fnv1a("cluster-rebalance"):
             m_image_trim_due = true;
             break;
         default:
@@ -1758,6 +1789,13 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("cluster-scale"):  return cmd_cluster_scale(conn, pa);
         case fnv1a("cluster-has"):    return cmd_cluster_has(conn, pa);
         case fnv1a("cluster-placement"): return cmd_cluster_placement(conn);
+        case fnv1a("cluster-nodes"):  return cmd_cluster_nodes(conn);
+        case fnv1a("cluster-fleet"):  conn->write_buf = m_raft ? m_raft->fleet_json() : "{\"enabled\":false}"; return 0;
+        case fnv1a("cluster-drain"):  return cmd_cluster_drain(conn, pa, true);
+        case fnv1a("cluster-undrain"): return cmd_cluster_drain(conn, pa, false);
+        case fnv1a("cluster-drained"): return cmd_cluster_drained(conn, pa);
+        case fnv1a("cluster-update"):  return cmd_cluster_update(conn, pa);
+        case fnv1a("cluster-rebalance"): return cmd_cluster_rebalance(conn);
         case fnv1a("daemon-name"):    return cmd_daemon_name(conn, pa);
         case fnv1a("daemon-cluster"): return cmd_daemon_cluster(conn, pa);
         case fnv1a("dashboard"):     return cmd_dashboard(conn);
@@ -1913,6 +1951,14 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     // Checked as a set for the same reason TLS is, and at the same point: the
     // flag that completes the request may be further along the command line.
     if (const std::string msg = instance->ring_policy_refusal(m_loop); !msg.empty())
+    {
+        std::cout << msg;
+        m_manager.remove(name);
+        return 1;
+    }
+
+    // --memory beside --maxmemory and the daemon's delegation, which either may complete.
+    if (const std::string msg = instance->limits_refusal(); !msg.empty())
     {
         std::cout << msg;
         m_manager.remove(name);
@@ -2669,6 +2715,8 @@ int daemon_handler::cmd_remove(ipc_connection* conn, const parsed_args& pa)
         const runtime_type gone_type = gone ? gone->get_type() : runtime_server;
         if (m_manager.remove(n))
         {
+            // Its cgroup goes once its processes have, and a sweep at the next start takes one that outlived them.
+            socketley::cgroup::host().remove(n);
             if (m_persistence)
                 m_persistence->remove_runtime(n);
             if (sync_job && ::unlink(sync_index_path(n).c_str()) != 0 && errno != ENOENT)
@@ -7479,6 +7527,24 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
         return 1;
     }
 
+    // The limits as a set too, and written into the running runtime's cgroup at once, which needs no restart.
+    if (const std::string msg = instance->limits_refusal(); !msg.empty())
+    {
+        restore_edit();
+        std::cout << msg;
+        return 1;
+    }
+    if (is_running && socketley::cgroup::host().active())
+    {
+        std::string err;
+        if (!socketley::cgroup::host().apply(name, instance->cgroup_limits(), err))
+        {
+            restore_edit();
+            std::cout << "the limits could not be written: " << err << "\n";
+            return 1;
+        }
+    }
+
     // The server set, rolled back as one because the four flags are one
     // answer: restoring only the flag that was typed would leave the runtime
     // in a state no `create` could have produced.
@@ -8567,6 +8633,9 @@ int daemon_handler::cmd_stats(ipc_connection* conn, const parsed_args& pa)
                 conn->write_buf += std::to_string(static_cast<long long>(rpid));
                 conn->write_buf += '\n';
             }
+            // What its cgroup holds it to and what the kernel charged it, on a daemon that gives runtimes cgroups.
+            if (const auto& cgroups = socketley::cgroup::host(); cgroups.active())
+                conn->write_buf += socketley::cgroup::stats_text(cgroups.read(n), inst->cgroup_limits());
 
             conn->write_buf += '\n';
         }
@@ -11374,6 +11443,18 @@ void daemon_handler::check_managed_health()
     // payload the child already has.
     publish_runtime_map_to_workers();
 
+    // The cgroups of runtimes removed while their workers were on their way out, once those are gone.
+    if (auto& cgroups = socketley::cgroup::host(); cgroups.active())
+    {
+        std::vector<std::string> keep;
+        {
+            std::shared_lock lock(m_manager.mutex);
+            for (const auto& [n, inst] : m_manager.list())
+                keep.push_back(socketley::cgroup::runtime_dir(n));
+        }
+        cgroups.sweep(keep);
+    }
+
     // reconcile_proxy_workers() above has already refreshed the interest for
     // anything it changed; this catches what it cannot see -- a runtime the
     // daemon is running in-process reaching or leaving `running`.
@@ -11681,6 +11762,41 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
             conn->write_buf = "a word of the command is not correctly quoted\n";
             return 1;
         }
+        // Its replicas over the nodes' --raft-zone first, and beside another runtime's.
+        if (arg == "--spread" || arg == "--near")
+        {
+            std::string v;
+            if (i + 1 >= pa.count || !word(i + 1, v) || v.empty() || (arg == "--spread" && v != "zone"))
+            {
+                conn->write_buf = arg == "--spread" ? "--spread takes zone: --spread zone\n" : "--near takes a runtime's name\n";
+                return 1;
+            }
+            if (arg == "--spread")
+                c.sp.spread = true;
+            else
+                c.sp.near = v;
+            ++i;
+            continue;
+        }
+        // The nodes it may run on, as node names, which {node} would turn them into.
+        if (arg == "--on")
+        {
+            std::string list;
+            if (i + 1 >= pa.count || !word(i + 1, list) || list.empty())
+            {
+                conn->write_buf = "--on takes node names: --on vps1,vps2\n";
+                return 1;
+            }
+            for (size_t at = 0; at <= list.size();)
+            {
+                const size_t comma = std::min(list.find(',', at), list.size());
+                if (comma > at)
+                    c.sp.on.push_back(cl::node_label(list.substr(at, comma - at)));
+                at = comma + 1;
+            }
+            ++i;
+            continue;
+        }
         if (arg != "--replicas")
         {
             c.sp.args.push_back(std::move(arg));
@@ -11690,11 +11806,36 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
         std::string count;
         if (i + 1 < pa.count)
             word(i + 1, count);
+        if (count == "all")
+        {
+            c.sp.every = true;
+            ++i;
+            continue;
+        }
+        // <n>..<max>: started with n, and scaled up to max while every replica runs at its limit.
+        if (const size_t dots = count.find(".."); dots != std::string::npos)
+        {
+            uint32_t lo = 0, hi = 0;
+            const std::string_view a(count.data(), dots), b(count.data() + dots + 2, count.size() - dots - 2);
+            const auto [e1, c1] = std::from_chars(a.data(), a.data() + a.size(), lo);
+            const auto [e2, c2] = std::from_chars(b.data(), b.data() + b.size(), hi);
+            if (a.empty() || b.empty() || c1 != std::errc{} || c2 != std::errc{} || e1 != a.data() + a.size()
+                || e2 != b.data() + b.size())
+            {
+                conn->write_buf = "--replicas takes a count, <n>..<max>, or all\n";
+                return 1;
+            }
+            c.sp.replicas     = lo;
+            c.sp.replicas_min = lo;
+            c.sp.replicas_max = hi;
+            ++i;
+            continue;
+        }
         const std::string_view v = count;
         const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
         if (v.empty() || ec != std::errc{} || end != v.data() + v.size())
         {
-            conn->write_buf = "--replicas takes a count\n";
+            conn->write_buf = "--replicas takes a count, or all for one on every node\n";
             return 1;
         }
         c.sp.replicas = n;
@@ -11720,7 +11861,9 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
     // The flags are run through `create --test` as this node would run them, so a typo is refused here and not on every node at once.
     std::string out;
     std::vector<std::string> dry = {"create", c.sp.type, c.name};
-    for (std::string& a : cl::expand_args(c.sp.args, m_raft->node_name(m_raft->self())))
+    // Without --memory and --cpu where this node has no cgroups to hold them, as its replica would run.
+    const std::vector<std::string> flags = socketley::cgroup::host().active() ? c.sp.args : cl::without_limits(c.sp.args);
+    for (std::string& a : m_raft->expand_addr(cl::expand_args(flags, m_raft->node_name(m_raft->self()))))
         dry.push_back(std::move(a));
     dry.push_back("--test");
     if (const int rc = run_internal(dry, out, false); rc != 0)
@@ -11789,9 +11932,278 @@ int daemon_handler::cmd_cluster_has(ipc_connection* conn, const parsed_args& pa)
         return it == specs.end() ? 0 : 1;
     if (it == specs.end())
         return 1;
+    if (pa.count == 3 && pa.args[2] == "all")
+        return it->second.every ? 0 : 1;
+    if (pa.count == 3 && pa.args[2].find("..") != std::string_view::npos)
+        return it->second.replicas_max && std::to_string(it->second.replicas_min) + ".." + std::to_string(it->second.replicas_max)
+                                              == pa.args[2] ? 0 : 1;
     if (pa.count == 3)
         return std::to_string(it->second.replicas) == pa.args[2] ? 0 : 1;
     return 0;
+}
+
+void daemon_handler::adopt_cluster_resolver(const std::string& name)
+{
+    // The configuration's own resolver is never replaced.
+    if (!m_resolver_adopted && !m_resolver_name.empty())
+        return;
+    if (name == m_resolver_name)
+        return;
+    m_resolver_name     = name;
+    m_resolver_adopted  = !name.empty();
+    if (name.empty())
+        ::unsetenv("SOCKETLEY_DNS_RESOLVER");
+    else
+        ::setenv("SOCKETLEY_DNS_RESOLVER", socketley::resolver_mailbox_dir(socket_path, name).c_str(), 1);
+    LOG_INFO(name.empty() ? "cluster: no dns replica here any more; names are asked of /etc/resolv.conf again"
+                          : ("cluster: the dns replica " + name + " is this node's resolver").c_str());
+}
+
+int daemon_handler::cmd_cluster_nodes(ipc_connection* conn)
+{
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    conn->write_buf = m_raft->nodes();
+    return 0;
+}
+
+int daemon_handler::cmd_cluster_drain(ipc_connection* conn, const parsed_args& pa, bool drain)
+{
+    namespace cl = socketley::cluster;
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    const bool force = drain && pa.count == 3 && pa.args[2] == "--force";
+    if (pa.count != 2 && !force)
+    {
+        conn->write_buf = drain ? "usage: cluster drain <node> [--wait] [--force]\n" : "usage: cluster undrain <node>\n";
+        return 1;
+    }
+    cl::command c;
+    c.op        = drain ? cl::op::drain : cl::op::undrain;
+    c.node      = m_raft->find_node(std::string(pa.args[1]));
+    c.rec.force = force;
+    if (c.node == 0)
+    {
+        conn->write_buf = "no node of this cluster is named " + std::string(pa.args[1]) + "\n";
+        return 1;
+    }
+    return submit_cluster_command(*m_raft, c, conn->write_buf);
+}
+
+namespace {
+
+// The first line a program prints, which for a socketley binary run with --version is its version.
+std::string first_line_of(const std::string& path, const char* arg)
+{
+    int fds[2] = {-1, -1};
+    if (::pipe2(fds, O_CLOEXEC) != 0)
+        return {};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    char* const av[] = {const_cast<char*>(path.c_str()), const_cast<char*>(arg), nullptr};
+    pid_t pid = 0;
+    const int rc = ::posix_spawn(&pid, path.c_str(), &fa, nullptr, av, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(fds[1]);
+    std::string out;
+    if (rc == 0)
+    {
+        char buf[256];
+        ssize_t n;
+        while (out.size() < 4096 && ((n = ::read(fds[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)))
+            if (n > 0)
+                out.append(buf, static_cast<size_t>(n));
+        int st = 0;
+        ::waitpid(pid, &st, 0);
+    }
+    ::close(fds[0]);
+    return out.substr(0, out.find('\n'));
+}
+
+}   // namespace
+
+// The moves that even the fleet out, each a replica placed again elsewhere before it goes, said one a line.
+int daemon_handler::cmd_cluster_rebalance(ipc_connection* conn)
+{
+    namespace cl = socketley::cluster;
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    const auto moves = cl::rebalance_moves(m_raft->cluster(), m_raft->voters());
+    if (moves.empty())
+    {
+        conn->write_buf = "nothing to move: no replica would leave its two nodes less full than the fullest is\n";
+        return 0;
+    }
+    for (const cl::command& c : moves)
+    {
+        std::string err;
+        if (const int rc = submit_cluster_command(*m_raft, c, err); rc != 0)
+        {
+            conn->write_buf += err;
+            return rc;
+        }
+        conn->write_buf += "moving " + c.name + " off " + m_raft->node_name(c.node) + "\n";
+    }
+    return 0;
+}
+
+// cluster update binary <path> | deb <path> <version> | release <version> | --status | --resume | --rollback
+int daemon_handler::cmd_cluster_update(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace cl = socketley::cluster;
+    using step = cl::rollout_record::step;
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    const cl::state& st = m_raft->cluster();
+    const std::string_view what = pa.count >= 2 ? pa.args[1] : std::string_view{};
+    if (what == "--status")
+    {
+        conn->write_buf = m_raft->rollout_status();
+        return 0;
+    }
+    cl::command c;
+    c.op = cl::op::rollout;
+    if (what == "--resume")
+    {
+        if (st.rollout.now != step::halted)
+        {
+            conn->write_buf = "no update is halted\n";
+            return 1;
+        }
+        c.roll     = st.rollout;
+        c.roll.now = st.rollout.stopped_at;
+        c.roll.why.clear();
+        return submit_cluster_command(*m_raft, c, conn->write_buf);
+    }
+    if (what == "--rollback")
+    {
+        if (st.rollout.now == step::none || st.rollout.previous.empty())
+        {
+            conn->write_buf = "no update to roll back\n";
+            return 1;
+        }
+        c.roll.version         = st.rollout.previous;
+        c.roll.source          = st.rollout.previous_source;
+        c.roll.sha256          = st.rollout.previous_sha256;
+        c.roll.previous        = st.rollout.version;
+        c.roll.previous_source = st.rollout.source;
+        c.roll.previous_sha256 = st.rollout.sha256;
+    }
+    else
+    {
+        if (st.rollout.active())
+        {
+            conn->write_buf = "an update to " + st.rollout.version + " is in progress: socketley cluster update --status\n";
+            return 1;
+        }
+        std::string path;
+        if (pa.count >= 3 && !cl::unquote_arg(pa.args[2], path))
+        {
+            conn->write_buf = "a word of the command is not correctly quoted\n";
+            return 1;
+        }
+        if (what == "binary" && pa.count == 3)
+        {
+            c.roll.source  = "binary:" + path;
+            c.roll.sha256  = socketley::crypto::sha256_file(path);
+            c.roll.version = first_line_of(path, "--version");
+            if (c.roll.sha256.empty() || c.roll.version.empty() || c.roll.version.size() > 32
+                || c.roll.version.find_first_not_of("0123456789.-+abcdefghijklmnopqrstuvwxyz") != std::string::npos)
+            {
+                conn->write_buf = path + " is not a socketley binary that says its version\n";
+                return 1;
+            }
+        }
+        else if (what == "deb" && pa.count == 4)
+        {
+            c.roll.source  = "deb:" + path;
+            c.roll.sha256  = socketley::crypto::sha256_file(path);
+            c.roll.version = std::string(pa.args[3]);
+            if (c.roll.sha256.empty())
+            {
+                conn->write_buf = path + " cannot be read\n";
+                return 1;
+            }
+        }
+        else if (what == "release" && pa.count == 3)
+        {
+            c.roll.source  = "release";
+            c.roll.version = path;
+        }
+        else
+        {
+            conn->write_buf = "usage: cluster update [--binary FILE | --deb FILE | --to VERSION | --status | --resume | --rollback]\n";
+            return 1;
+        }
+        // Back to what runs now: this binary, or for a package the release it is.
+        c.roll.previous = SOCKETLEY_VERSION;
+        char exe[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (c.roll.source.starts_with("binary:") && n > 0)
+        {
+            c.roll.previous_source = "binary:" + std::string(exe, static_cast<size_t>(n));
+            c.roll.previous_sha256 = socketley::crypto::sha256_file(c.roll.previous_source.substr(7));
+        }
+        else
+            c.roll.previous_source = "release";
+    }
+    // Followers first, in id order, and the leader of now last, so it hands over once and not on every step.
+    const auto voters = m_raft->voters();
+    for (const auto id : voters)
+        if (id != m_raft->leader_id())
+            c.roll.order.push_back(id);
+    if (m_raft->leader_id())
+        c.roll.order.push_back(m_raft->leader_id());
+    c.roll.now = step::draining;
+    c.roll.at  = 0;
+    return submit_cluster_command(*m_raft, c, conn->write_buf);
+}
+
+// Whether a drained node holds nothing any more, silent when it does not and saying what is left otherwise.
+int daemon_handler::cmd_cluster_drained(ipc_connection* conn, const parsed_args& pa)
+{
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    if (pa.count != 2)
+        return 1;
+    const auto id = m_raft->find_node(std::string(pa.args[1]));
+    const auto& st = m_raft->cluster();
+    if (id == 0)
+    {
+        conn->write_buf = "no node of this cluster is named " + std::string(pa.args[1]) + "\n";
+        return 2;
+    }
+    // The drain just asked for is in the log once this node has applied it.
+    if (!st.drained(id))
+    {
+        conn->write_buf = std::string(pa.args[1]) + " is not drained yet\n";
+        return 1;
+    }
+    std::string left;
+    for (const auto& [name, held] : st.owners)
+        if (held.count(id))
+            left += (left.empty() ? "" : ", ") + name;
+    if (left.empty())
+        return 0;
+    conn->write_buf = "still on " + std::string(pa.args[1]) + ": " + left + "\n";
+    return 1;
 }
 
 int daemon_handler::cmd_cluster_placement(ipc_connection* conn)

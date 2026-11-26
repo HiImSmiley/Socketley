@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,13 @@ struct raft_host_config
     uint64_t    compact_every  = 1000;
     // How long a node may be silent before the leader moves its replicas, zero for four election timeouts.
     uint64_t    down_after_ms  = 0;
+    // What this node gives the fleet (--raft-capacity), zero for its RAM less a tenth and its cores less a half.
+    uint64_t    capacity_ram   = 0;
+    uint32_t    capacity_cpu   = 0;
+    // How long a node a rolling update reached must run its replicas ready before the next node goes, zero for 60 s.
+    uint64_t    gate_ms        = 0;
+    // What --spread zone spreads a runtime over: this node's rack, site or provider.
+    std::string zone;
 
     bool enabled() const { return !listen.empty(); }
 };
@@ -51,6 +59,9 @@ std::string raft_timing_refusal(const raft_host_config& c);
 
 // "4", "4s" or "3500ms" as milliseconds, false on anything else or on zero or more than a day.
 bool parse_raft_down_after(std::string_view text, uint64_t& ms);
+
+// "6G,3.5" as what a node gives the fleet, false with the reason on anything else.
+bool parse_raft_capacity(std::string_view text, uint64_t& ram, uint32_t& cpu, std::string& err);
 
 class raft_host : public io_handler, public socketley::cluster::link_owner
 {
@@ -83,7 +94,8 @@ public:
     // What this node's cache replicas say about their copies, for the next lease request.
     void set_replica_reports(std::vector<socketley::cluster::replica_report> r) { m_brain->set_reports(std::move(r)); }
     // Where each cache's primary is reached, as host and port, for the runtimes this node's applied state gives one.
-    std::map<std::string, std::pair<std::string, uint16_t>> primary_endpoints() const;
+    // And for every other cluster runtime, where each of its ready replicas is reached.
+    std::map<std::string, std::vector<std::pair<std::string, uint16_t>>> primary_endpoints() const;
     // Called at the end of every Raft tick, which is where the daemon reconciles its runtimes with desired().
     void set_on_tick(std::function<void()> fn) { m_on_tick = std::move(fn); }
     uint64_t now_ms() const;
@@ -92,6 +104,29 @@ public:
     socketley::raft::node_id self() const { return m_id; }
     // What `socketley cluster placement` prints about the runtimes and the nodes, from this node's applied state.
     std::string placement() const;
+    // What `socketley cluster nodes` prints: every member with its version, what it gives and what is planned on it.
+    std::string nodes() const;
+    // The fleet as the dashboard draws it: nodes, runtimes with where their replicas are, and the latest events, as JSON.
+    std::string fleet_json() const;
+    // The flags with {node.addr} as the host this node advertises.
+    std::vector<std::string> expand_addr(std::vector<std::string> args) const;
+    std::vector<socketley::raft::node_id> voters() const { return m_node->voters(); }
+    socketley::raft::node_id leader_id() const { return m_node->leader(); }
+    // The member a name, a label or a hex id names, or zero.
+    socketley::raft::node_id find_node(const std::string& name) const;
+    // What this node's replicas use and which are ready, for its next lease request.
+    void set_node_status(socketley::cluster::node_status s) { m_brain->set_status(std::move(s)); }
+    // Which of this node's replicas serve now, which the log is told of when it differs.
+    void set_local_ready(std::set<std::string> names) { m_local_ready = std::move(names); }
+    // The binary a rolling update asked this daemon to become once it has stopped, empty while none has.
+    const std::string& reexec_path() const { return m_reexec; }
+    // The descriptor of that binary, its SHA-256 checked through it.
+    int reexec_fd() const { return m_reexec_fd; }
+    // What `socketley cluster update --status` prints.
+    std::string rollout_status() const;
+    // What this node gives the fleet, as it says in its node_info.
+    uint64_t capacity_ram() const { return m_cap_ram; }
+    uint32_t capacity_cpu() const { return m_cap_cpu; }
 
     void on_cqe(struct io_uring_cqe* cqe) override;
 
@@ -152,6 +187,13 @@ private:
     void try_join();
     void promote_learners();
     void ensure_own_record();
+    // Says this node's version and capacity in the log, once it is a member and whenever they differ from what the log holds.
+    void announce();
+    // Puts in the log which of this node's replicas serve, where it differs from what the log says.
+    void report_ready();
+    // A rolling update's turn of this node: the file it installs checked against the log's SHA-256, then the daemon
+    // stopped and started again as the new binary, or `socketley update` run for a package; a check that fails halts it.
+    void take_update();
     // Why `name` cannot be given to node `id`, empty when no other member's {node} label is the same.
     std::string name_conflict(socketley::raft::node_id id, const std::string& name) const;
 
@@ -220,6 +262,25 @@ private:
     clock::time_point m_last_tick{};
     uint64_t    m_ticks = 0;
     uint64_t    m_join_tried = 0;
+    uint64_t    m_announced_at = 0;
+    // What happened lately in the fleet -- moves, drains, promotions, elections -- with the wall clock it was applied at.
+    struct event
+    {
+        int64_t     at = 0;
+        std::string text;
+    };
+    std::vector<event> m_events;
+    static constexpr size_t max_events = 64;
+    void note_event(std::string text);
+    std::set<std::string> m_local_ready;
+    std::string m_reexec;
+    int         m_reexec_fd = -1;
+    // The step of the update this node last acted on, so it acts once.
+    std::pair<std::string, uint32_t> m_update_taken;
+    // When each word about a replica's readiness went to the leader, so one is said again only if it has not taken.
+    std::map<std::string, uint64_t> m_ready_said;
+    uint64_t    m_cap_ram = 0;
+    uint32_t    m_cap_cpu = 0;
     // Before it is admitted, a joiner takes the cluster's word (messages, a refusal) only from the leader the node it
     // dialled named on that connection (kind::leader): its id and the name its hello must carry.
     socketley::raft::node_id m_vouched = socketley::raft::no_node;

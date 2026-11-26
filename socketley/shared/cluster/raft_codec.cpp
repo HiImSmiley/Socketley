@@ -119,6 +119,14 @@ std::string encode(kind k, const lease& l)
         w.u64(rep.offset);
         w.flag(rep.primary);
     }
+    if (k == kind::lease_req)
+    {
+        w.u64(l.status.memory_used);
+        w.u32(l.status.cpu_used);
+        w.u32(static_cast<uint32_t>(l.status.tight.size()));
+        for (const std::string& n : l.status.tight)
+            w.bytes(n);
+    }
     return w.take();
 }
 
@@ -196,6 +204,22 @@ bool decode(std::string_view payload, frame& out, std::string* why)
             if (!r.bytes(rep.name, 128) || !r.u64(rep.incarnation) || !r.u64(rep.epoch) || !r.u64(rep.offset)
                 || !r.flag(rep.primary) || rep.name.empty() || rep.incarnation == 0)
                 return fail(why, "malformed replica report");
+        // Every request says what the node's replicas use, so one cut before it is torn, not a request of before.
+        if (out.kind == kind::lease_req)
+        {
+            auto names = [&](std::vector<std::string>& v) {
+                uint32_t k2 = 0;
+                if (!r.u32(k2) || k2 > max_status_names)
+                    return false;
+                v.resize(k2);
+                for (std::string& s : v)
+                    if (!r.bytes(s, 128) || s.empty())
+                        return false;
+                return true;
+            };
+            if (!r.u64(out.lease.status.memory_used) || !r.u32(out.lease.status.cpu_used) || !names(out.lease.status.tight))
+                return fail(why, "malformed node status");
+        }
         break;
     }
 

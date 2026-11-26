@@ -931,6 +931,13 @@ Without
 a runtime with
 .B \-\-no\-reply
 sends from no\-reply@ at its first domain.
+.TP
+.B \-\-spool\-shared
+keeps every queued message in the
+.B \-\-storage
+runtime too (see
+.BR "Shared spool" ),
+so the node that runs the mail runtime next delivers it.
 .B \-\-raw
 queues stdin as the whole message, with its own headers.
 A message larger than 4 MiB is passed to the runtime as a file in its outbox
@@ -3986,10 +3993,16 @@ Prints messages with a timestamp: [HH:MM:SS] message
 Prints messages with both timestamp and prefix: [HH:MM:SS] [name] message.
 Both spellings are accepted and mean the same thing.
 .TP
-.BI "\-\-max\-connections " "n"
+.BI "\-\-max\-connections " "n" "\fR[\fP," "per\-network" \fR]\fP
 Limits the number of concurrent connections. New connections beyond the limit
 are closed immediately. 0 means no limit (default). Alias:
 .BR \-\-max\-conn .
+The second number bounds what one client network may hold of them: an IPv4
+/24 or an IPv6 /56, what one subscriber is handed
+.RB ( "\-\-max\-connections 10000,200" ).
+Every runtime that accepts connections counts it the same way, at the one
+place it accepts them (see
+.BR Limits ).
 .IP
 With
 .BR \-\-shards ,
@@ -4344,6 +4357,49 @@ all pending write queues before it closes connections.
 .IP
 A client refuses this flag, because it has no listener and no inbound
 connections. What a client owes its peer when it stops is a separate question.
+.TP
+.BI "\-\-memory " "size"
+The most memory the runtime's processes may hold, held by its cgroup:
+.B memory.max
+is the size.
+At it the kernel reclaims what it can, and kills the runtime's process when that
+is not enough; the process is started again.
+.B memory.high
+is left at
+.BR max ,
+because without swap a runaway held there stalls instead of reaching the kill.
+Takes a size with K, M or G, at least 16M;
+.B max
+lifts it.
+It needs a cgroup delegated to the daemon (see
+.BR Limits ),
+and is refused with the reason without one.
+A cache's or a resolver's
+.B \-\-maxmemory
+must be below it, since the data alone would reach the limit.
+.B edit
+writes a new value into the running runtime's cgroup at once.
+In a fleet it is also the replica's demand (see
+.BR "CLUSTER MODE" ).
+.TP
+.BI "\-\-cpu " "cores"
+The CPU time the runtime's processes may use, in cores, such as
+.B 0.5
+or
+.BR 2 :
+.B cpu.max
+is that share of every 100 ms.
+At least
+.BR 0.01 ;
+.B max
+lifts it.
+Unlike
+.BR \-\-cpus ,
+which says where the runtime's I/O runs, this says how much it may run.
+Refused without a delegated cgroup, written at once by
+.BR edit ,
+and a replica's demand in a fleet, as
+.BR \-\-memory .
 .TP
 .BI "\-\-cpus " "set"
 The CPUs this runtime's I/O may run on. Accepts
@@ -4796,6 +4852,108 @@ socketley create proxy  gw  -p 8080 --backend app -s
 socketley create cache  kv  --listen unix:/run/kv.sock -s   # redis-cli -s works
 .fi
 .RE
+.SS Limits
+Each runtime runs in a cgroup of its own, where the daemon was delegated one:
+the daemon moves itself into
+.B daemon/
+of the cgroup it starts in, gives
+.BR memory ,
+.BR cpu ,
+.B pids
+(and
+.B cpuset
+where there is one) to its children, and forks each worker straight into
+.BI rt\- name /
+.RI ( rt\- name /shard\- i /
+for a sharded runtime) with
+.BR clone3 (2)'s
+.BR CLONE_INTO_CGROUP ,
+so no worker ever runs outside it.
+The package's unit has
+.BR "Delegate=memory cpu cpuset pids" ;
+a daemon started by hand gets the same in a transient scope of the user's
+systemd with
+.B Delegate=yes
+(see
+.BR systemd\-run (1)).
+A daemon in a cgroup that is not delegated to it, or that holds other
+processes than the daemon, says why in one line when it starts
+.RB ( "cgroups: \-\-memory and \-\-cpu are refused, since ..." ),
+and refuses
+.B \-\-memory
+and
+.B \-\-cpu
+with that reason.
+Without either flag the cgroup is still there, for the figures below; every
+cgroup has
+.B pids.max
+4096, so a runtime cannot take the machine's processes.
+A
+.B \-\-cpus
+asked for is also the cgroup's
+.BR cpuset.cpus .
+.PP
+A worker the kernel kills at its
+.B \-\-memory
+is started again, as a crash is; one killed there three times in five minutes
+is left
+.BR failed ,
+with the reason in the log, since its limit is too low.
+.B stats
+shows
+.BR memory_limit ,
+.BR cpu_limit ,
+and what the kernel charged the cgroup:
+.BR cgroup_memory ,
+.BR cgroup_cpu_seconds ,
+.BR cgroup_cpu_throttled_seconds ,
+.BR cgroup_memory_high_events ,
+.B cgroup_oom_kills
+and
+.BR cgroup_pids ,
+with
+.B memory_pressure
+and
+.B cpu_pressure
+the share of the last ten seconds some of its work waited (PSI;
+.B unknown
+on a kernel without it).
+.PP
+.B Under load
+every runtime refuses what it cannot take at the one place it accepts a
+connection, cheaply and saying nothing about the limit: the connection is
+closed before anything is read from it.
+A request over a rate is refused as its runtime's protocol refuses one (a
+server's and a cache's
+.BR "error: rate limited" ,
+a resolver's REFUSED), and counted the same way.
+It refuses a connection over
+.BR \-\-max\-connections ,
+over its client network's share of it, and while the memory pressure on its own
+cgroup is above a tenth (PSI some over ten seconds), which keeps the
+connections it has before the OOM killer comes; a request over
+.B \-\-rate\-limit
+or
+.BR \-\-global\-rate\-limit .
+Each refusal is counted by its reason, as
+.BI shed_ reason
+in
+.B stats
+and
+.B socketley_runtime_shed_total{reason}
+in
+.BR /metrics :
+.BR connections ,
+.BR network ,
+.BR rate ,
+.BR global_rate ,
+.BR queue ,
+.BR pressure .
+Every port is listened on with a backlog of 4096, under the kernel's
+.BR net.core.somaxconn .
+The runtimes listen on the machine's own ports: nothing translates an address
+in front of them, so a SYN flood on one port fills no connection-tracking table
+that every other port would then wait on.
 .SS The node beside the port
 A
 .B server
@@ -20275,6 +20433,37 @@ Without a dns runtime,
 .B dns
 prints the lines for a zone kept elsewhere.
 .PP
+.B Shared spool.
+With
+.B \-\-spool\-shared
+(and
+.BR \-\-storage ),
+every message the spool takes is also an object of the bucket
+.IB <mailbox\ bucket> \-spool
+in the storage runtime, its envelope ahead of the message, written before its
+sender is told 250: a store that cannot keep it has the message refused 451.
+A message whose delivery is over is deleted there.
+A mail runtime that starts looks the bucket through and delivers every message
+it does not hold, so a cluster runtime that the fleet starts on another node
+delivers what the first node had taken, when the storage is a cluster of its
+own
+.RB ( \-\-nodes ).
+A message the node held whose object is gone was delivered by another node, and
+is dropped.
+What became of each recipient stays with the node that tried it: a message
+taken over is tried for all its recipients, so one delivered just before its
+node was lost may arrive twice, as SMTP allows, and is never lost.
+A message over 256 MiB is not taken over.
+.B stats
+counts
+.BR mail_spool_copies ,
+.BR mail_spool_copy_failures ,
+.B mail_spool_adopted
+and
+.BR mail_spool_dropped ;
+.B cluster_ready
+is 1 once the look through the bucket is done.
+.PP
 .B No\-reply.
 With
 .BR \-\-no\-reply ,
@@ -29375,6 +29564,26 @@ and
 .BR ps ,
 and never a word that contains a space.
 .IP
+On a node of a Raft fleet (see
+.BR "CLUSTER MODE" ),
+the
+.B Fleet
+view shows the whole fleet as this node has applied its log: each node with its
+version, its state, the memory and CPU planned on it over what it gives (as a
+bar) and what its replicas use; each cluster runtime with its demand and where
+its replicas are, ready or starting, its cache primary and what could not be
+placed; and the latest events: placements, moves, drains, promotions and
+elections.
+A signed-in user drains and undrains a node and scales a runtime from there,
+over the control socket as
+.BR "cluster drain" ,
+.B cluster undrain
+and
+.B cluster scale
+would.
+.B GET /api/fleet
+answers the same as JSON.
+.IP
 When credentials are configured, every route except the page and the sign\-in
 needs a session.
 .B /metrics
@@ -30738,6 +30947,33 @@ tick) are refused, because a leader change would then look like a node loss.
 Every member of one cluster should use the same value; see
 .B Cluster runtimes
 for what depends on it.
+.TP
+.BI \-\-raft\-capacity " memory" , cores
+What this node gives the fleet's placement, such as
+.BR 6G,3.5 ,
+when it is not the whole machine.
+Default: the machine's memory less a tenth (at least 256M) and its online cores
+less a half, never more than the memory and CPU the daemon's own cgroup may
+use.
+.TP
+.BI \-\-raft\-zone " zone"
+The zone this node is in (a rack, a site, a provider), which
+.B "\-\-spread zone"
+spreads a cluster runtime's replicas over.
+Letters, digits,
+.BR \- ,
+.B _
+and
+.BR . .
+.TP
+.BI \-\-raft\-gate " duration"
+How long a node that a rolling update reached must run every replica placed on
+it ready, without one restarting, before the update goes on to the next node
+(see
+.BR "Rolling updates" ).
+The same spelling as
+.BR \-\-raft\-down\-after .
+Default 60 s.
 .PP
 A daemon whose state directory already holds Raft state ignores
 .B \-\-raft\-init
@@ -30799,8 +31035,59 @@ and the flags that
 .B create
 takes, plus
 .B \-\-replicas
-(default 1). The type is a server, a proxy, a client or a cache (see
-.BR "Cluster caches" ).
+.IR n | all
+(default 1) and
+.BI \-\-on " node" , node ...
+(any node).
+Every type may be a cluster runtime; how its data comes along when a replica
+starts elsewhere decides where it may run:
+.RS
+.TP
+.B stateless
+server, proxy, client, web, mcp, tunnel, a resolver for this machine: started
+anywhere.
+.TP
+.B data cluster
+cache (see
+.BR "Cluster caches" ),
+storage with
+.BR \-\-nodes ,
+db, stream, search, metrics, an authoritative dns: a new replica joins its own
+data cluster.
+.TP
+.B bound
+a resolver for the LAN
+.RB ( "\-\-recursion lan" ,
+.BR \-\-mdns ),
+mail without
+.BR \-\-spool\-shared ,
+mesh, idp, sync, a storage without
+.BR \-\-nodes :
+tied to the machine it runs on and never moved, so it is refused without
+.B \-\-replicas all
+(one on every node that may take it) or
+.BR \-\-on .
+.RE
+.IP
+.B \-\-on vps1,vps2
+keeps the runtime to the nodes named, as their
+.B {node}
+label.
+.B "\-\-replicas 2..4"
+starts it with two and lets the leader add one, up to four, while every
+replica has run at its
+.B \-\-memory
+or
+.B \-\-cpu
+for 30 s (its node reports it
+.BR "too tight" ),
+and take one back once none has for five minutes, never below two.
+.B "\-\-spread zone"
+places its replicas in as many of the nodes'
+.B \-\-raft\-zone
+as there are before two share one;
+.BI \-\-near " runtime"
+places them on nodes that run a replica of that runtime, where one fits.
 The flags are stored as a list of arguments, so a value with a space in it
 stays one argument.
 They are run as they are on every node that holds a replica, so a file they
@@ -30819,6 +31106,15 @@ and
 replaced by
 .BR _ ).
 That is what lets several nodes of a test share one host.
+Any
+.B {node.addr}
+is replaced by the host this node advertises to its peers
+.RB ( \-\-raft\-advertise
+or
+.BR \-\-raft\-listen ),
+so
+.B "\-p 8080 \-\-bind {node.addr}"
+binds each replica to its own node's address.
 Two replicas that both ask for
 .B \-p 8080
 would collide, and
@@ -30852,29 +31148,169 @@ A cluster runtime has no edit: remove it and declare it again.
 The leader alone decides placement, and writes each assignment to the log, so
 every node agrees on it.
 The replicas of one runtime go to distinct nodes.
-Each replica goes to the node that holds the fewest replicas, and to the lowest
-node id on a tie.
-When a node is declared down, its replicas are moved to live nodes.
+Each node says in the log, once it is a member and whenever it changes, its
+version and what it gives the fleet: its memory less a tenth (at least 256M)
+and its cores less a half, never more than the cgroup it was delegated, or what
+.B \-\-raft\-capacity
+says.
+A replica is planned with its demand: its
+.B \-\-memory
+and
+.BR \-\-cpu ,
+or, without them, 64M and a quarter core (256M and half a core for a storage,
+db, stream, search or mail runtime; a cache's or a resolver's
+.B \-\-maxmemory
+on top).
+A demand is planned, never enforced; a limit is enforced only by
+.BR \-\-memory " and " \-\-cpu .
+Each replica goes to a node it fits on that is then the least full in its
+scarcer resource (memory or CPU, as a share of what the node gives), and to the
+lowest node id on a tie.
+A node that has not said what it gives is given nothing while other nodes have.
+What fits nowhere is placed nowhere, and
+.B cluster placement
+names it with how far it is from fitting:
+.IP
+.nf
+big  server  1  0  8G/0.5  \-  (needs 8G and 0.5 cores; the freest node, b, has 3584M and 0.75 cores left)
+.fi
+.PP
+When a node is declared down, its replicas are moved to live nodes where they
+fit.
 A node that comes back, or a new node that joins, is not given work back.
 Nothing is rebalanced, so a running replica is never moved for tidiness.
-If more replicas are asked for than there are live nodes, the cluster runs what
-fits, and
-.B cluster placement
-says how many replicas are unplaced.
+A node without a delegated cgroup runs its replicas without their
+.B \-\-memory
+and
+.BR \-\-cpu ,
+and says so once in its log; they are still planned with them.
 .B cluster placement
 prints:
 .IP \(bu 2
-the runtimes with their replicas, where each is placed and how many are
-unplaced;
+the runtimes with their replicas, their demand, where each is placed, what
+could not be placed and why, and a replica that its node reports
+.B "too tight"
+because it runs at its
+.B \-\-memory
+or
+.B \-\-cpu
+(throttled half the time, reclaimed at its high mark, or under pressure);
 .IP \(bu 2
 each cache's primary and the copies it has (see
 .BR "Cluster caches" );
 .IP \(bu 2
-the nodes with the number of replicas each holds and, on the leader, whether the
-leader counts each one up and when it last heard from it;
+the nodes as
+.B "cluster nodes"
+prints them (below);
 .IP \(bu 2
 this node's replicas with what each is doing: running, waiting for a lease,
 failed with the reason, or blocked by a local runtime of the same name.
+.PP
+.B Nodes.
+.B socketley cluster nodes
+prints every member: its version, the memory and CPU planned on it over what it
+gives, what its replicas' cgroups use, how many replicas it holds and its state.
+On the leader the state says whether the node is counted up and when it last
+asked for a lease.
+.PP
+.nf
+NODE  VERSION  MEMORY     CPU       USED       REPLICAS  STATE
+a     0.2.2    576M/1G    1.75/4    210M 0.31  2         up (leader)
+b     0.2.2    512M/4G    0.25/1    \-          1         up, last lease request 120 ms ago, DRAINING: 1 replica left
+.fi
+.PP
+.B Draining.
+.BI "socketley cluster drain " node
+empties a node for maintenance.
+It takes no new replica, and each of its replicas is first started on another
+node, over the runtime's replica count while it moves.
+The old replica goes only once every replica that stays is ready.
+A cache's primary goes only once another ready replica has been made the
+primary.
+A replica moved away serves on for a second and a half, so that the proxies
+that route to it have dropped it first; a client of a runtime with two replicas
+sees no failed request.
+What has no other place to go (its
+.B \-\-on
+names only this node, or no other node fits it) stays, and
+.B cluster placement
+says why.
+.B \-\-force
+stops it instead.
+.B \-\-wait
+returns once the node holds nothing, saying what is left each time that
+changes; without it the command returns at once.
+.BI "socketley cluster undrain " node
+lets it take replicas again; nothing is moved back.
+Both exit 1 for a node the cluster does not know, and
+.B undrain
+for one that is not drained.
+.PP
+.B Rebalancing.
+.B socketley cluster rebalance
+evens the fleet out once, at the operator's word: it takes the fullest node in
+its scarcer resource and moves one of its replicas to the least full node it
+fits on that is then no fuller than the node it left, again until the fullest
+and the emptiest node are within a tenth of the mean, at most sixteen moves; a
+stream's
+.B nodes balance
+stops at the same mark.
+Each move is a drain's: the replica is placed again elsewhere and goes once the
+new one is ready.
+A replica of a bound type, one with
+.B \-\-on
+or
+.BR "\-\-replicas all" ,
+and a cache's primary are not moved.
+It prints a line per move
+.RB ( "moving w1 off a" ),
+and says when nothing would gain.
+.PP
+.B Rolling updates.
+.B "socketley cluster update \-\-binary"
+.I file
+updates the fleet node by node to the socketley binary at
+.IR file ,
+which every node must have at that same path.
+The node that takes the command reads the file's version and SHA-256 into the
+log; the nodes then go in turn, followers in id order and the leader of the
+start last.
+Each is drained; once it is empty it checks the file against the log's SHA-256,
+hands over leadership if it has it, stops as the daemon stops, and starts again
+as the new binary with the same flags, through the descriptor it checked.
+Once it reports the new version it is undrained, and the update goes on to the
+next node after
+.B \-\-raft\-gate
+in which every replica placed on it was ready.
+A node whose file differs, that does not come back within five minutes, or
+whose replicas do not become ready, halts the update with the reason.
+.B "\-\-deb"
+.I file
+and
+.BI "\-\-to " version
+install a package through
+.BR "socketley update" ,
+which only a daemon running as root may run; another halts with that reason.
+.B \-\-status
+prints where the update stands, each node with its version;
+.B \-\-resume
+takes a halted update on from the step it halted at;
+.B \-\-rollback
+installs what the fleet ran before the last update, the same way.
+.PP
+.B Ready.
+Each node says in the log which of its replicas are ready: a stateless one once
+its worker listens, a cache once it is the primary or a follower that holds the
+current primary's copy, a db replica once it follows its primary's stream, a
+storage once what it owes the other nodes is under a thousand changes, a stream
+of a cluster once every replica its node holds is in its partition's in-sync
+set, a search of a cluster once it knows a leader and has applied every
+committed task (a search replica once it follows its primary).
+A metrics runtime has no copy to catch up with and is ready once it listens.
+A proxy's
+.BI @ name
+for a cluster runtime reaches every ready replica of it (a cache's primary
+alone), wherever it runs, and follows a move.
 .PP
 .B On each node,
 a reconciliation runs at the end of every Raft tick.
@@ -33131,6 +33567,27 @@ holds). The daemon's own metrics are
 .B socketley_daemon_cpu_seconds_total
 and
 .BR socketley_daemon_memory_bytes .
+.PP
+Where the daemon gives its runtimes cgroups (see
+.BR Limits ),
+each runtime also has
+.B socketley_runtime_cgroup_memory_bytes
+(what the kernel charges its cgroup, page cache included),
+.B socketley_runtime_memory_limit_bytes
+and
+.B socketley_runtime_cpu_limit_cores
+(its
+.B \-\-memory
+and
+.BR \-\-cpu ),
+.BR socketley_runtime_cpu_usage_seconds_total ,
+.BR socketley_runtime_cpu_throttled_seconds_total ,
+.BR socketley_runtime_memory_high_events_total ,
+.B socketley_runtime_oom_kills_total
+and, on a kernel with PSI,
+.BR socketley_runtime_pressure_some_ratio{resource="memory"|"cpu"} .
+.B socketley_runtime_shed_total{reason}
+counts what a runtime refused under load.
 .PP
 Each running runtime also exports the figures of its own
 .BR stats .

@@ -100,6 +100,11 @@ struct runtime_config
     // A request rather than a result, persisted because a restore that drops
     // the refusal silently meets no requirement.
     std::string cpus;
+    // What the runtime's cgroup holds it to, zero for no limit: bytes, and thousandths of a core.
+    uint64_t memory_limit = 0;
+    uint32_t cpu_limit = 0;
+    // --max-connections' bound per client network.
+    uint32_t max_per_network = 0;
 
     // External (attach) mode
     bool external_runtime = false;
@@ -419,6 +424,7 @@ struct runtime_config
     std::string mail_domains;
     std::string mail_hostname;
     bool mail_no_reply = false;
+    bool mail_spool_shared = false;
     // --search-builtin (each user's index in the process) and --search <runtime>; neither, the default, is not written.
     bool mail_search_builtin = false;
     std::string mail_search_runtime;

@@ -373,6 +373,7 @@ void server_instance::return_provided_buf(struct io_uring_cqe* cqe)
 // to be checked in three and forgotten in two.
 void server_instance::close_conn(server_connection* conn, bool notify_disconnect)
 {
+    connection_closed(conn->fd);
     // An answer from the cache is still owed, and closing now throws away what
     // the client is holding its socket open for -- and this always ends,
     // because the channel promises exactly one reply per request, `dropped`
@@ -2334,7 +2335,7 @@ bool server_instance::setup_tcp_listener(uint16_t port)
         return false;
     }
 
-    if (listen(m_listen_fd, 4096) < 0)
+    if (listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
     {
         LOG_ERROR(("server: listen() on port " + std::to_string(port) + " failed: " +
                    std::string(std::strerror(errno))).c_str());
@@ -3569,7 +3570,7 @@ bool server_instance::adopt_client(int client_fd, bool from_unix)
     }
 
     // Max connections check
-    if (SOCKETLEY_UNLIKELY(connections_full(m_clients.size(), m_max_conns_cached)))
+    if (SOCKETLEY_UNLIKELY(connections_full(m_clients.size(), m_max_conns_cached) || !admit_connection(client_fd)))
     {
         close_tracked(client_fd);
         return false;
@@ -5832,7 +5833,10 @@ void server_instance::process_message(server_connection* sender, std::string_vie
 {
     // Rate limit check (per-connection)
     if (sender && !check_rate_limit(sender))
+    {
+        shed(socketley::overload::reason::rate);
         return;
+    }
 
 #ifndef SOCKETLEY_NO_LUA
     // Whose message every callback below is running for.  One scope over the

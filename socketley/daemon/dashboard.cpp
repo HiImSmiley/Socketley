@@ -113,7 +113,8 @@ const std::string& page()
 
 // The commands the page may send; anything else is the CLI's alone.
 const std::set<std::string_view> verbs = {"create", "edit", "import", "start", "stop", "restart", "remove", "reload",
-                                          "reload-lua", "show", "stats", "ls", "ps", "tunnel", "stream", "mesh", "verb"};
+                                          "reload-lua", "show", "stats", "ls", "ps", "tunnel", "stream", "mesh", "verb",
+                                          "cluster-drain", "cluster-undrain", "cluster-scale"};
 
 }   // namespace
 
@@ -348,6 +349,20 @@ bool server::handle(int fd, const request& r)
     if (r.path == "/api/zone")
     {
         zone(fd, r);
+        return true;
+    }
+    // The fleet as the node serving this page has applied its log, asked of the daemon as any command is.
+    if (r.path == "/api/fleet")
+    {
+        if (!may_read(r))
+        {
+            send(fd, 401, "text/plain; charset=utf-8", "Sign in first.\n");
+            return true;
+        }
+        std::string out;
+        if (ipc_send("cluster-fleet", out) != 0)
+            out = "{\"enabled\":false}";
+        send_json(fd, r, out);
         return true;
     }
     return false;

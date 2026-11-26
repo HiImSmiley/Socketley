@@ -15,6 +15,7 @@
 
 #include "stream_cluster.h"
 #include "stream_instance.h"
+#include "../../shared/cluster/placement.h"
 #include "../../shared/ipc/stream_command.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -109,21 +110,16 @@ void stream_run::node_tick(int64_t now_ms)
     auto rload = replica_loads();
     // The least loaded broker of a node none of `used` is on, -1 for none; on `node` alone when it is given.
     const auto pick = [&](const std::set<uint32_t>& used, int64_t node) -> int32_t {
-        int32_t best = -1;
-        size_t least = SIZE_MAX;
-        for (const auto& [b, l] : rload)
-        {
-            const uint32_t nb = node_of_broker(b);
+        const auto* at = socketley::cluster::least_loaded(rload, [&](const auto& e) -> std::optional<size_t> {
+            const uint32_t nb = node_of_broker(e.first);
             if (used.contains(nb) || (node >= 0 && nb != static_cast<uint32_t>(node)))
-                continue;
-            if (l < least)
-            {
-                least = l;
-                best = b;
-            }
-        }
-        if (best >= 0)
-            ++rload[best];
+                return std::nullopt;
+            return e.second;
+        });
+        if (!at)
+            return -1;
+        const int32_t best = at->first;
+        ++rload[best];
         return best;
     };
     const auto reassign = [&](topic_meta& t, size_t p, const std::vector<int32_t>& target) {
@@ -344,8 +340,7 @@ void stream_run::plan_balance(bool dry_run, int64_t throttle, std::function<void
                     cold = n;
             }
             const uint64_t mean = total / load.size();
-            const uint64_t gap = load[hot] - load[cold];
-            if (hot == cold || gap <= std::max<uint64_t>(balance_slack, mean / 10))
+            if (hot == cold || socketley::cluster::balanced(load[hot], load[cold], mean, balance_slack))
                 break;
             // The heaviest replica on the hot node that closes the gap without passing it, of a partition the cold
             // node holds nothing of and whose racks stay as spread.
@@ -354,7 +349,8 @@ void stream_run::plan_balance(bool dry_run, int64_t throttle, std::function<void
             for (const auto& key : held[hot])
             {
                 const uint64_t w = weight[key];
-                if (moved.contains(key) || w == 0 || w > gap / 2 || w <= best_w)
+                if (moved.contains(key) || w <= best_w
+                    || !socketley::cluster::closes_gap(load[hot], load[hot] - w, load[cold] + w))
                     continue;
                 const topic_meta* t = m_topics.find(key.first);
                 if (!t || reassigning(*t, static_cast<size_t>(key.second)))
@@ -377,16 +373,12 @@ void stream_run::plan_balance(bool dry_run, int64_t throttle, std::function<void
             }
             if (best_w == 0)
                 break;
-            int32_t to = -1;
-            size_t least = SIZE_MAX;
-            for (const auto& [b, l] : rload)
-                if (node_of_broker(b) == cold && l < least)
-                {
-                    least = l;
-                    to = b;
-                }
-            if (to < 0)
+            const auto* at = socketley::cluster::least_loaded(rload, [&](const auto& e) -> std::optional<size_t> {
+                return node_of_broker(e.first) == cold ? std::optional<size_t>(e.second) : std::nullopt;
+            });
+            if (!at)
                 break;
+            const int32_t to = at->first;
             ++rload[to];
             moved.insert(best);
             load[hot] -= best_w;

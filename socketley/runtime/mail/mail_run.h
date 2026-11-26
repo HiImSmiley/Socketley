@@ -35,6 +35,7 @@
 #include "../../shared/util/inflate.h"
 #include "mail_sieve_store.h"
 #include "mail_spool.h"
+#include "mail_spool_shared.h"
 #include "mail_transfer.h"
 #include "smtp_session.h"
 #include "../../shared/crypto/password_file.h"
@@ -153,6 +154,9 @@ public:
     // A request to another runtime of the daemon, and its answer.
     void ask(const std::string& target, std::string payload, std::function<void(request_status, std::string_view)> cb);
     mailboxes* boxes() const { return m_mailboxes.get(); }
+    // A message the shared spool brought from another node is delivered, and one delivered there is let go of.
+    void adopted(const entry_ptr& e);
+    void drop_queued(const std::string& id);
     sieve_store* filters() const { return m_sieve.get(); }
     imap_store* imap() const { return m_imap.get(); }
     // `f` on a later turn of the loop (a zero timer), or now where no timer can be armed.
@@ -427,6 +431,7 @@ private:
     // SPF, DKIM and DMARC of mail from elsewhere, whose lookups block a thread of these and never the loop.
     hash_pool m_checks;
     spool m_spool;
+    std::unique_ptr<shared_spool> m_shared;
     std::unique_ptr<dnsbl> m_dnsbl;
     std::unique_ptr<sieve_store> m_sieve;
     // Questions to the idp's people search, made at the first.

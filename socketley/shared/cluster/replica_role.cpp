@@ -125,7 +125,26 @@ std::string report_lines(const replica_role& role, uint64_t now)
     return "cluster_incarnation:" + std::to_string(role.incarnation()) + "\n"
          + "cluster_epoch:" + std::to_string(role.epoch()) + "\n"
          + "cluster_offset:" + std::to_string(role.offset()) + "\n"
-         + "cluster_role:" + mode_name(role.mode(now)) + "\n";
+         + "cluster_role:" + mode_name(role.mode(now)) + "\n"
+         + "cluster_syncing:" + (role.syncing() || (role.mode(now) == replica_mode::follower && !role.following()) ? "1" : "0") + "\n";
+}
+
+bool copy_ready(std::string_view detail, uint64_t epoch)
+{
+    std::string_view role, syncing;
+    uint64_t at = 0;
+    bool have_epoch = false;
+    socketley::stats_text::for_each_field(detail, [&](std::string_view key, std::string_view val) {
+        if (key == "cluster_role")
+            role = val;
+        else if (key == "cluster_syncing")
+            syncing = val;
+        else if (key == "cluster_epoch")
+            have_epoch = number(val, at);
+    });
+    if (role == "primary")
+        return true;
+    return role == "follower" && syncing == "0" && have_epoch && at == epoch;
 }
 
 std::optional<replica_report> parse_report(std::string_view detail, std::string_view name)

@@ -5346,6 +5346,21 @@ std::string stream_run::stats() const
         st::put(out, "route_failed." + n, m_route_counts[i].retried);
         st::put(out, "route_dlq." + n, m_route_counts[i].dead);
     }
+    // A fleet's replica of a stream cluster serves once every replica this node holds is in its partition's in-sync
+    // set; said by the shard that keeps the controller, so the shards' figures added up are this one.
+    if (m_cluster && m_shard == 0)
+    {
+        size_t behind = 0;
+        for (const auto& [name, t] : m_topics.all())
+            for (size_t i = 0; i < t.owners.size(); ++i)
+            {
+                const auto isr = isr_of(t, i);
+                for (const int32_t r : replicas_of(t, i))
+                    behind += led_on_this_node(r) && std::find(isr.begin(), isr.end(), r) == isr.end() ? 1 : 0;
+            }
+        st::put(out, "replicas_out_of_sync", behind);
+        st::put(out, "cluster_ready", behind == 0 ? 1 : 0);
+    }
     st::put(out, "throttled", m_c.throttled);
     st::put(out, "throttle_ms", m_c.throttle_ms);
     st::put(out, "copied_bytes", m_c.copied_bytes);

@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace socketley::cluster
 {
@@ -26,6 +27,18 @@ struct replica_report
     bool     primary = false;
 
     bool operator==(const replica_report&) const = default;
+};
+
+// What a node says about itself and its replicas on every lease request, for the leader's drain and its display.
+struct node_status
+{
+    // What its replicas' cgroups hold, and the CPU they used over the last ten seconds in thousandths of a core.
+    uint64_t memory_used = 0;
+    uint32_t cpu_used = 0;
+    // Its replicas that run at their limit: throttled, reclaimed or under pressure most of the last ten seconds.
+    std::vector<std::string> tight;
+
+    bool operator==(const node_status&) const = default;
 };
 
 // The daemon's word to a replica's worker, sent every tick so that its silence is what fences.
@@ -104,5 +117,7 @@ private:
 // The lines a cache adds to its stats, and the report the daemon reads back out of them.
 std::string report_lines(const replica_role& role, uint64_t now);
 std::optional<replica_report> parse_report(std::string_view detail, std::string_view name);
+// Whether the copy is one a drain may rely on: the primary's own, or a follower's of epoch `epoch` that is not taking a dump.
+bool copy_ready(std::string_view detail, uint64_t epoch);
 
 }   // namespace socketley::cluster

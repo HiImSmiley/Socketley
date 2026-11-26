@@ -21,6 +21,14 @@ struct timing
     uint64_t election_ms = 1000;
     // A node the leader has not heard a lease request from for this long is down and its replicas move.
     uint64_t down_after_ms = 4000;
+    // How long a node updated by a rolling update must run its replicas ready, without one restarting, before the next node goes.
+    uint64_t gate_ms = 60000;
+    // How long one step of a rolling update may take before it halts and says why.
+    uint64_t step_timeout_ms = 300000;
+    // How long every replica of a runtime with --replicas <n>..<max> runs at its limit before it gets one more, and how
+    // long none does before it gives one back.
+    uint64_t scale_up_ms   = 30000;
+    uint64_t scale_down_ms = 300000;
 
     // How long a granted lease lasts: long enough to carry a node through a leader change, and a quarter of
     // down_after short of the leader moving its replicas.
@@ -65,6 +73,8 @@ struct frame
     raft::index_t index = 0;
     // On a request, what each cache replica this node runs says about its copy.
     std::vector<replica_report> reports;
+    // On a request, the node's use and its replicas at their limit.
+    node_status status = {};
 };
 
 struct output
@@ -119,7 +129,7 @@ public:
     // A follower asked to be counted alive, and said how its cache replicas stand; only a leader with a quorum answers,
     // and only a voter is remembered.
     void on_lease_req(node_id from, uint64_t nonce, uint64_t now, const view& v, output& out,
-                      const std::vector<replica_report>& reports = {});
+                      const std::vector<replica_report>& reports = {}, const node_status& status = {});
     // The leader granted what this node asked for at the time `nonce` was sent, so the lease runs from then and not from now.
     void on_lease_grant(node_id from, uint64_t nonce, raft::index_t index, uint64_t now, const view& v);
 
@@ -130,6 +140,13 @@ public:
 
     // What the cache replicas this node runs say about themselves, set by the daemon before each tick.
     void set_reports(std::vector<replica_report> reports) { m_local = std::move(reports); }
+    void set_status(node_status s) { m_local_status = std::move(s); }
+    // What the leader last heard `id` say about its use and its replicas (this node's own for itself), nothing when none.
+    std::optional<node_status> status_of(node_id id) const;
+    // The replicas the leader's last plan could not place, and why.
+    const std::vector<shortfall>& shortfalls() const { return m_shortfalls; }
+    // Which replicas on the live nodes the log says are ready.
+    ready_set ready(const std::vector<node_id>& alive) const;
     // What the leader last heard from `id` about the replica of `name` (this node's own for itself), and how long ago;
     // nothing when it has heard none.
     std::optional<replica_report> report_of(node_id id, const std::string& name) const;
@@ -147,6 +164,12 @@ private:
     // The promotions that give a cache a primary when nobody leads it, or when the process that did has left its node,
     // chosen from the most up-to-date live replica.
     std::vector<command> promotions(const state& after, const std::vector<node_id>& alive, uint64_t now);
+    // The commands that move a rolling update on: drain the node whose turn it is, let it update once it is empty, undrain
+    // it once it runs the new version, and go on once its replicas have been ready for the gate; or halt with the reason.
+    std::vector<command> rollout_steps(const state& s, const std::vector<node_id>& alive, uint64_t now);
+    // The scale commands of --replicas <n>..<max>: one more while every replica has run at its limit for scale_up_ms,
+    // one fewer once none has for scale_down_ms, within the bounds.
+    std::vector<command> autoscale(const state& s, const std::vector<node_id>& alive, uint64_t now);
     // Notes that `from` still holds the process the log names as the primary of a runtime, which is what keeps another
     // replica from being promoted over it.
     void confirm(node_id from, const std::vector<replica_report>& reports, uint64_t now);
@@ -164,6 +187,7 @@ private:
     {
         std::vector<replica_report> reports;
         uint64_t                    at = 0;
+        node_status                 status;
     };
     std::map<node_id, heard> m_heard;
     // When the process each cache log names as primary was last heard on its node, and when this leader first saw the record it is judging.
@@ -175,6 +199,14 @@ private:
     };
     std::map<std::string, seen> m_seen;
     std::vector<replica_report> m_local;
+    node_status                 m_local_status;
+    std::vector<shortfall>      m_shortfalls;
+    // Where the rolling update stood when this leader last looked, when that step began, and when its gate last held.
+    std::pair<uint32_t, rollout_record::step> m_roll_at{0, rollout_record::step::none};
+    uint64_t m_step_since = 0;
+    uint64_t m_gate_since = 0;
+    // Since when every replica of a runtime has been tight, and since when none has.
+    std::map<std::string, uint64_t> m_tight_since, m_calm_since;
 
     uint64_t m_lease_until = 0;
     // A lease that lapsed and was granted again counts only once this node has applied what the leader had committed,

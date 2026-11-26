@@ -23,6 +23,8 @@
 #include "../loop/liburing_version.h"   // must precede <liburing.h>; see that file
 #include <liburing.h>
 #include "runtime_definitions.h"
+#include "cgroup.h"
+#include "overload.h"
 #include "../ipc/shard_stats.h"
 #include "../ipc/shard_clients.h"
 #include "../loop/event_loop_definitions.h"
@@ -163,6 +165,19 @@ public:
 
     void set_max_connections(uint32_t max);
     uint32_t get_max_connections() const;
+    // --max-connections' second number: the most connections from one client network (/24, /56), zero for no bound.
+    void set_max_per_network(uint32_t max) { m_max_per_network = max; }
+    uint32_t get_max_per_network() const { return m_max_per_network; }
+
+    // ── Overload ────────────────────────────────────────────────────────────
+    // Whether a new connection on `fd` is taken past what connections_full() judges: its client network's share of
+    // --max-connections and the memory pressure on the runtime's cgroup.  A refusal is counted by its reason; an
+    // admitted connection is given back by connection_closed().
+    bool admit_connection(int fd);
+    void connection_closed(int fd);
+    // A request this runtime refused under its own limit, counted with the others.
+    void shed(socketley::overload::reason r) { m_overload.count(r); }
+    const socketley::overload::gate& overload() const { return m_overload; }
 
     // Rate limiting (messages per second, 0 = unlimited)
     void set_rate_limit(double rate);
@@ -715,7 +730,8 @@ public:
 
     // Whether a shard holding `mine` connections is at `limit`, which --max-connections sets for the runtime and not
     // for each of its shards, the siblings counted as they published on their last turn.
-    bool connections_full(size_t mine, size_t limit) const
+    // A refusal is counted with the runtime's other refusals under load.
+    bool connections_full(size_t mine, size_t limit)
     {
         if (limit == 0)
             return false;
@@ -726,7 +742,10 @@ public:
             const uint64_t own = m_shard_stats.active_at(m_shard_index);
             all += sum > own ? sum - own : 0;
         }
-        return all >= limit;
+        if (all < limit)
+            return false;
+        m_overload.count(socketley::overload::reason::connections);
+        return true;
     }
 
     // How many connections this runtime has counting its sibling shards,
@@ -753,6 +772,19 @@ public:
     // the daemon setting that would satisfy it, asked by both `create` and
     // start() because the request outlives the daemon that accepted it.
     std::string ring_policy_refusal(const event_loop& loop) const;
+
+    // ── Limits ──────────────────────────────────────────────────────────────
+    // What the runtime's cgroup holds its workers to (--memory, --cpu), zero for no limit.
+    void set_memory_limit(uint64_t bytes) { m_memory_limit = bytes; }
+    uint64_t get_memory_limit() const { return m_memory_limit; }
+    void set_cpu_limit(uint32_t milli) { m_cpu_limit = milli; }
+    uint32_t get_cpu_limit() const { return m_cpu_limit; }
+    // The limits as the cgroup takes them, with --cpus as its cpuset where it was asked for.
+    socketley::cgroup::limits cgroup_limits() const;
+    // Why the limits cannot be held by this daemon, or sit below what the runtime's own data may take; empty when they can.
+    std::string limits_refusal() const;
+    // The most memory the runtime's data alone may take (a cache's or a resolver's --maxmemory), zero for no such bound.
+    virtual size_t data_memory_bound() const { return 0; }
 
     enum class child_policy { stop, remove };
     void set_child_policy(child_policy p);
@@ -1069,6 +1101,13 @@ private:
 
     // Resource limits
     uint32_t m_max_connections = 0;
+    uint32_t m_max_per_network = 0;
+    socketley::overload::gate m_overload;
+    // The peer of each connection counted against its network, only while a per-network bound is set.
+    std::unordered_map<int, sockaddr_storage> m_conn_networks;
+    // The runtime's own cgroup's memory.pressure, opened once and read at most once a second.
+    int     m_pressure_fd = -2;
+    int64_t m_pressure_at = 0;
     double m_rate_limit = 0.0;
     double m_global_rate_limit = 0.0;
     double m_global_tokens = 0.0;
@@ -1201,6 +1240,8 @@ private:
     // true.
     cpu_set_spec m_cpus{};
     bool m_cpus_set = false;
+    uint64_t m_memory_limit = 0;
+    uint32_t m_cpu_limit = 0;
 
     // Runtime manager / event loop (base class)
     runtime_manager* m_runtime_manager = nullptr;

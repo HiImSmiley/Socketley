@@ -83,6 +83,13 @@ struct spool_entry
 };
 using entry_ptr = std::shared_ptr<spool_entry>;
 
+// A message's envelope as the spool writes it ahead of the message, and read back: false on anything else, with the
+// envelope's length where it read.  What a shared spool's copy begins with.
+std::string spool_envelope(const spool_entry& e);
+bool spool_envelope_parse(std::string_view text, spool_entry& e, size_t& len);
+// Whether `id` is one new_spool_id makes, which is all a spool names a file by.
+bool spool_id_valid(std::string_view id);
+
 class spool
 {
 public:
@@ -106,6 +113,10 @@ public:
 
     // A recipient delivered or failed for good, its answer kept.
     void mark(spool_entry& e, size_t rcpt, rcpt_state s, std::string_view why);
+    // A shared spool's copy: a message on this disk is offered here before its writer is told, and kept only if the
+    // copy was; one removed is told here.
+    std::function<void(const entry_ptr&, std::function<void(bool)>)> on_written;
+    std::function<void(const std::string& id)> on_removed;
     // Told of each recipient delivered or failed for good, and of each still waiting when a try is put off.
     std::function<void(const spool_entry&, size_t rcpt, rcpt_state)> on_outcome;
     // One of the targets an alias made of a recipient took the message, or refused it for good.

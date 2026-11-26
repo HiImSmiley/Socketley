@@ -835,6 +835,9 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
     // `create` would become an explicit CPU set on the next restart.
     if (instance->has_cpus_request())
         cfg.cpus = instance->get_cpus().to_string();
+    cfg.memory_limit = instance->get_memory_limit();
+    cfg.cpu_limit    = instance->get_cpu_limit();
+    cfg.max_per_network = instance->get_max_per_network();
     cfg.external_runtime = instance->is_external();
     if (cfg.external_runtime)
     {
@@ -1192,6 +1195,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mail_domains = std::string(ml->get_mail_domains());
             cfg.mail_hostname = std::string(ml->get_hostname());
             cfg.mail_no_reply = ml->get_no_reply();
+            cfg.mail_spool_shared = ml->get_spool_shared();
             cfg.mail_search_builtin = ml->get_search_builtin();
             cfg.mail_search_runtime = std::string(ml->get_search_runtime());
             cfg.idp = std::string(ml->get_idp());
@@ -1399,6 +1403,12 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         append_str_field("companion_path", cfg.companion_path);
     if (!cfg.cpus.empty())
         append_str_field("cpus", cfg.cpus);
+    if (cfg.memory_limit > 0)
+        append_int_field("memory", cfg.memory_limit);
+    if (cfg.max_per_network > 0)
+        append_int_field("max_per_network", cfg.max_per_network);
+    if (cfg.cpu_limit > 0)
+        append_str_field("cpu", socketley::cgroup::format_cpu(cfg.cpu_limit));
     if (cfg.external_runtime)
     {
         append_bool_field("external_runtime", true);
@@ -1991,6 +2001,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("hostname", cfg.mail_hostname);
             if (cfg.mail_no_reply)
                 append_bool_field("no_reply", true);
+            if (cfg.mail_spool_shared)
+                append_bool_field("spool_shared", true);
             if (cfg.mail_search_builtin)
                 append_bool_field("search_builtin", true);
             if (!cfg.mail_search_runtime.empty())
@@ -2120,6 +2132,14 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
     cfg.mesh_wired = json_get_bool(d, "mesh_wired");
     cfg.companion_path = json_get_string(d, "companion_path");
     cfg.cpus = json_get_string(d, "cpus");
+    cfg.memory_limit = json_get_size(d, "memory");
+    cfg.max_per_network = json_get_uint32(d, "max_per_network");
+    {
+        std::string err;
+        const std::string cpu = json_get_string(d, "cpu");
+        if (!cpu.empty() && !socketley::cgroup::parse_cpu(cpu, cfg.cpu_limit, err))
+            cfg.cpu_limit = 0;
+    }
     cfg.external_runtime = json_get_bool(d, "external_runtime");
     cfg.managed = json_get_bool(d, "managed");
     cfg.exec_path = json_get_string(d, "exec_path");
@@ -2493,6 +2513,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mail_domains = json_get_string(d, "mail_domain");
             cfg.mail_hostname = json_get_string(d, "hostname");
             cfg.mail_no_reply = json_get_bool(d, "no_reply");
+            cfg.mail_spool_shared = json_get_bool(d, "spool_shared");
             // As storage's: an older "search": "off" is no index, as is its absence now.
             cfg.mail_search_builtin = json_get_bool(d, "search_builtin");
             cfg.mail_search_runtime = json_get_string(d, "search_runtime");

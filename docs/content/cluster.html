@@ -8,6 +8,18 @@ socketley daemons</pre>
 <div class="callout warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/></svg><div>Whoever can write to the cluster directory decides where <code>@group</code> traffic goes. Protect it like the control socket.</div></div>
 <x-man s="cluster-mode" fold></x-man>
 <x-man s="cluster-mode.raft-mode-experimental-opt-in" fold></x-man>
+<h2>The fleet</h2>
+<p>A Raft cluster places its runtimes by what they need. Each node says what it gives; a replica goes where its <code>--memory</code> and <code>--cpu</code> fit and that is then least full, and what fits nowhere is named. A node is drained for maintenance, and the whole fleet is updated node by node, each one gated on its replicas being ready again.</p>
+<pre class="code"><i># three machines, each a node</i>
+socketley daemon --raft-listen 10.0.0.1:7400 --raft-init --raft-cert n.pem --raft-key n.key --raft-ca ca.pem
+<i># a service with two replicas, each held to its limits by its cgroup</i>
+socketley cluster create server api -p 8080 --bind {node.addr} --http /srv/www --memory 256M --cpu 0.5 --replicas 2
+socketley cluster nodes
+socketley cluster drain node-b --wait
+socketley cluster undrain node-b
+socketley cluster update --binary /opt/socketley-0.2.2
+socketley cluster update --status</pre>
+<x-man s="common-flags.limits" fold></x-man>
 <x-man s="lua-configuration.cluster-introspection-api" fold></x-man>
 <x-man s="lua-configuration.cluster-event-callbacks" fold></x-man>
 <h2>Service mesh</h2>

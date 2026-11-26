@@ -756,6 +756,8 @@ struct runtime_row
     // What the fact series read, /metrics alone again: restarts, the certificate served with, a storage's directory.
     unsigned restarts{0};
     std::string cert, dir;
+    uint64_t memory_limit{0};
+    uint32_t cpu_limit{0};
 };
 
 // `full` for /metrics, which reads each runtime's published text and its configuration besides its figures.
@@ -793,6 +795,8 @@ static std::vector<runtime_row> runtime_rows(const runtime_manager& manager, boo
         if (r.state == runtime_running)
             r.detail = rt->stat_detail_snapshot();
         r.restarts = rt->restart_count();
+        r.memory_limit = rt->get_memory_limit();
+        r.cpu_limit    = rt->get_cpu_limit();
         r.cert = dashboard::served_cert(*rt);
         if (r.type == runtime_storage)
         {
@@ -1100,6 +1104,24 @@ constexpr family rt_rss{"socketley_runtime_resident_memory_bytes", kind::gauge,
 constexpr family rt_memory{"socketley_runtime_memory_bytes", kind::gauge,
                            "What a runtime costs the machine: a page it shares counted by the share it holds of it, so "
                            "the sum over the runtimes is the memory they hold between them."};
+constexpr family rt_cg_memory{"socketley_runtime_cgroup_memory_bytes", kind::gauge,
+                              "Memory the kernel charges a runtime's cgroup, its page cache included."};
+constexpr family rt_cg_memory_limit{"socketley_runtime_memory_limit_bytes", kind::gauge,
+                                    "A runtime's --memory, the most its cgroup may hold."};
+constexpr family rt_cg_cpu_limit{"socketley_runtime_cpu_limit_cores", kind::gauge,
+                                 "A runtime's --cpu, the cores its cgroup may use."};
+constexpr family rt_cg_cpu{"socketley_runtime_cpu_usage_seconds_total", kind::counter,
+                           "CPU time the kernel charges a runtime's cgroup, its threads and children included."};
+constexpr family rt_cg_throttled{"socketley_runtime_cpu_throttled_seconds_total", kind::counter,
+                                 "Time a runtime's cgroup was held back by its --cpu."};
+constexpr family rt_cg_high{"socketley_runtime_memory_high_events_total", kind::counter,
+                            "Times a runtime's cgroup was throttled by reclaim at nine tenths of its --memory."};
+constexpr family rt_cg_oom{"socketley_runtime_oom_kills_total", kind::counter,
+                           "Processes of a runtime the kernel killed at its --memory."};
+constexpr family rt_shed{"socketley_runtime_shed_total", kind::counter,
+                         "What a runtime refused under load, by reason: connections, network, rate, global_rate, queue, pressure."};
+constexpr family rt_cg_pressure{"socketley_runtime_pressure_some_ratio", kind::gauge,
+                                "The share of the last ten seconds some of a runtime's work waited for memory or CPU (PSI)."};
 
 }   // namespace top
 
@@ -1212,6 +1234,59 @@ void metrics_endpoint::walk_series(const runtime_manager& manager, fact_cache& c
         ls[0] = {"name", snapshots[i].name};
         out(series::of(top::rt_memory, std::span<const label>(ls, 1), usages[i].memory_bytes));
     }
+
+    // What each runtime's cgroup says, on a daemon that has cgroups to give.
+    if (const auto& cgroups = socketley::cgroup::host(); cgroups.active())
+    {
+        std::vector<socketley::cgroup::usage> cg(snapshots.size());
+        for (size_t i = 0; i < snapshots.size(); ++i)
+            cg[i] = cgroups.read(snapshots[i].name);
+        const auto each = [&](const metric_catalog::family& f, auto value, auto wanted) {
+            for (size_t i = 0; i < snapshots.size(); ++i)
+                if (cg[i].present && wanted(i))
+                {
+                    ls[0] = {"name", snapshots[i].name};
+                    out(series::of(f, std::span<const label>(ls, 1), value(i)));
+                }
+        };
+        const auto always = [](size_t) { return true; };
+        each(top::rt_cg_memory, [&](size_t i) { return cg[i].memory_bytes; }, always);
+        each(top::rt_cg_memory_limit, [&](size_t i) { return snapshots[i].memory_limit; },
+             [&](size_t i) { return snapshots[i].memory_limit > 0; });
+        each(top::rt_cg_cpu_limit, [&](size_t i) { return snapshots[i].cpu_limit / 1000.0; },
+             [&](size_t i) { return snapshots[i].cpu_limit > 0; });
+        each(top::rt_cg_cpu, [&](size_t i) { return std::round(cg[i].cpu_usage_usec / 1e4) / 100; }, always);
+        each(top::rt_cg_throttled, [&](size_t i) { return std::round(cg[i].cpu_throttled_usec / 1e4) / 100; }, always);
+        each(top::rt_cg_high, [&](size_t i) { return cg[i].events_high; }, always);
+        each(top::rt_cg_oom, [&](size_t i) { return cg[i].events_oom_kill; }, always);
+        // Only on a kernel that keeps pressure figures, since a ratio of zero would say there is none.
+        for (const auto& [res, pick] : {std::pair<std::string_view, double socketley::cgroup::usage::*>{"memory", &socketley::cgroup::usage::memory_pressure},
+                                        {"cpu", &socketley::cgroup::usage::cpu_pressure}})
+            for (size_t i = 0; i < snapshots.size(); ++i)
+                if (cg[i].present && cg[i].*pick >= 0)
+                {
+                    ls[0] = {"name", snapshots[i].name};
+                    ls[1] = {"resource", res};
+                    out(series::of(top::rt_cg_pressure, std::span<const label>(ls, 2), cg[i].*pick));
+                }
+    }
+
+    // What each runtime refused under load, from the shed_<reason> lines every runtime's figures carry once it has.
+    for (const auto& s : snapshots)
+        for (size_t at = s.detail.rfind("shed_", 0) == 0 ? 0 : s.detail.find("\nshed_"); at != std::string::npos;
+             at = s.detail.find("\nshed_", at + 1))
+        {
+            const size_t from = s.detail[at] == '\n' ? at + 1 : at;
+            const size_t end = std::min(s.detail.find('\n', from), s.detail.size());
+            const size_t colon = s.detail.find(':', from);
+            if (colon == std::string::npos || colon > end)
+                break;
+            uint64_t n = 0;
+            std::from_chars(s.detail.data() + colon + 1, s.detail.data() + end, n);
+            ls[0] = {"name", s.name};
+            ls[1] = {"reason", std::string_view(s.detail).substr(from + 5, colon - from - 5)};
+            out(series::of(top::rt_shed, std::span<const label>(ls, 2), n));
+        }
 
     // Each running runtime's own figures, read once, then written type by type through the catalog.
     std::vector<metric_catalog::figures> figs(snapshots.size());

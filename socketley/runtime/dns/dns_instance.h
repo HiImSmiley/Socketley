@@ -140,6 +140,7 @@ public:
     // The resolver's cache (--maxmemory), for all shards together.
     void set_max_memory(size_t bytes) { m_max_memory = bytes; }
     size_t get_max_memory() const { return m_max_memory; }
+    size_t data_memory_bound() const override { return m_max_memory; }
     // The query log of a resolver (--logs, on unless --no-logs), and how long its days are kept (--logs-keep).
     void set_logs(bool on) { m_logs = on; }
     bool get_logs() const { return m_logs; }

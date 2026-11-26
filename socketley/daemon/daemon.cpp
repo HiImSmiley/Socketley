@@ -6,6 +6,7 @@
 #include "metrics_endpoint.h"
 #include "../shared/util/log_ring.h"
 #include "raft_host.h"
+#include "../shared/runtime/cgroup.h"
 #include "type_manifest.h"
 #include "../shared/loop/event_loop.h"
 #include "../shared/runtime/process_identity.h"
@@ -708,6 +709,7 @@ static bool parse_daemon_flags(int argc, char** argv, event_loop& loop,
             case fnv1a("--raft-cert"):
             case fnv1a("--raft-key"):
             case fnv1a("--raft-ca"):
+            case fnv1a("--raft-zone"):
             {
                 if (i + 1 >= argc || argv[i + 1][0] == '-')
                 {
@@ -723,7 +725,20 @@ static bool parse_daemon_flags(int argc, char** argv, event_loop& loop,
                     case fnv1a("--raft-join"):      raft.join      = v; break;
                     case fnv1a("--raft-cert"):      raft.cert      = v; break;
                     case fnv1a("--raft-key"):       raft.key       = v; break;
+                    case fnv1a("--raft-zone"):      raft.zone      = v; break;
                     default:                        raft.ca        = v; break;
+                }
+                break;
+            }
+
+            // What this node gives the fleet's placement, when it is not the whole machine.
+            case fnv1a("--raft-capacity"):
+            {
+                std::string err;
+                if (i + 1 >= argc || !parse_raft_capacity(argv[++i], raft.capacity_ram, raft.capacity_cpu, err))
+                {
+                    std::cout << (err.empty() ? std::string("--raft-capacity takes <memory>,<cores>, such as 6G,3.5") : err) << "\n";
+                    return false;
                 }
                 break;
             }
@@ -734,6 +749,17 @@ static bool parse_daemon_flags(int argc, char** argv, event_loop& loop,
                 if (i + 1 >= argc || !parse_raft_down_after(argv[++i], raft.down_after_ms))
                 {
                     std::cout << "--raft-down-after takes a duration such as 4s or 3500ms, at least one millisecond\n";
+                    return false;
+                }
+                break;
+            }
+
+            // How long an updated node runs its replicas ready before a rolling update goes on, the same spelling.
+            case fnv1a("--raft-gate"):
+            {
+                if (i + 1 >= argc || !parse_raft_down_after(argv[++i], raft.gate_ms))
+                {
+                    std::cout << "--raft-gate takes a duration such as 60s or 2000ms, at least one millisecond\n";
                     return false;
                 }
                 break;
@@ -880,8 +906,13 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
     // have one.
     switch (daemon_handler::probe_socket())
     {
+        // With the lock held no daemon that takes it is alive, so a listener that does not answer is a killed one's,
+        // which its ring keeps for a moment after its death: a restart at once found it and exited 0 without serving.
         case daemon_handler::socket_state::ours:
-            return 0;
+            if (daemon_handler::socket_answers(2000))
+                return 0;
+            LOG_INFO(("the socket " + daemon_handler::socket_path + " was left by a daemon that is gone; serving it").c_str());
+            break;
         case daemon_handler::socket_state::foreign:
             std::cout << "not starting: " << daemon_handler::socket_path
                       << " belongs to another user\n"
@@ -890,6 +921,23 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
             return 1;
         case daemon_handler::socket_state::free:
             break;
+    }
+
+    // Before anything is forked, so every worker starts in a cgroup of its own under the one this daemon was delegated.
+    {
+        std::string own;
+        if (FILE* f = std::fopen("/proc/self/cgroup", "r"))
+        {
+            char buf[4096];
+            const size_t n = std::fread(buf, 1, sizeof buf, f);
+            std::fclose(f);
+            own = socketley::cgroup::own_path(std::string_view(buf, n));
+        }
+        auto& cgroups = socketley::cgroup::host();
+        if (cgroups.open("/sys/fs/cgroup", own, ::getpid()))
+            LOG_INFO(("cgroups: each runtime runs in a cgroup of its own under " + cgroups.path()).c_str());
+        else
+            LOG_INFO(("cgroups: --memory and --cpu are refused, since " + cgroups.refusal()).c_str());
     }
 
     if (!loop.init())
@@ -1134,9 +1182,26 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
         std::filesystem::remove(daemon_entry, ec);
     }
 
-    LOG_INFO("daemon stopped");
+    // A rolling update's turn: the same process started again as the new binary, with the same flags.
+    const std::string reexec = raft ? raft->reexec_path() : std::string();
+    const int reexec_fd = raft ? raft->reexec_fd() : -1;
+
+    LOG_INFO(reexec.empty() ? "daemon stopped" : ("daemon stopped; starting again as " + reexec).c_str());
     // What the workers wrote last, on its way to stderr before the process ends.
     log_ring::drain();
 
+    if (!reexec.empty())
+    {
+        std::vector<char*> av(argv, argv + argc);
+        av[0] = const_cast<char*>(reexec.c_str());
+        av.push_back(nullptr);
+        // The descriptor its SHA-256 was checked through, so the file run is the file checked.
+        if (reexec_fd >= 0)
+            ::fexecve(reexec_fd, av.data(), environ);
+        else
+            ::execv(reexec.c_str(), av.data());
+        std::cout << "the update could not start " << reexec << ": " << std::strerror(errno) << "\n";
+        return 2;
+    }
     return 0;
 }

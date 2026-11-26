@@ -341,6 +341,41 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
 {
     switch (pa.hashes[i])
     {
+        // The process's own limits, held by its cgroup and judged against the daemon's delegation once every flag is in.
+        case fnv1a("--memory"):
+        case fnv1a("--cpu"):
+        {
+            const bool mem = pa.hashes[i] == fnv1a("--memory");
+            if (i + 1 >= pa.count)
+            {
+                flag_out() << (mem ? "--memory requires a size: 256M | 2G\n" : "--cpu requires a number of cores: 0.5 | 2\n");
+                return 1;
+            }
+            std::string err;
+            const std::string_view v = pa.args[++i];
+            // `max` lifts the limit again, as the cgroup file and --cpus spell it.
+            if (v == "max")
+            {
+                if (mem)
+                    instance->set_memory_limit(0);
+                else
+                    instance->set_cpu_limit(0);
+                return 0;
+            }
+            uint64_t bytes = 0;
+            uint32_t milli = 0;
+            if (mem ? !socketley::cgroup::parse_memory(v, bytes, err) : !socketley::cgroup::parse_cpu(v, milli, err))
+            {
+                flag_out() << err << "\n";
+                return 1;
+            }
+            if (mem)
+                instance->set_memory_limit(bytes);
+            else
+                instance->set_cpu_limit(milli);
+            return 0;
+        }
+
         // N workers sharing one listening socket, for the saturated case and
         // no other, asked for and never inferred, because sharding is correct
         // exactly when nothing is shared between connections and nothing can
@@ -461,10 +496,14 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
                 flag_out() << "--max-connections requires a value\n";
                 return 1;
             }
-            uint32_t max;
-            if (!socketley::parse_whole(pa.args[++i], max))
+            // <all>[,<per client network>], the second bounding what one /24 or /56 may hold of the first.
+            const std::string_view v = pa.args[++i];
+            const size_t comma = v.find(',');
+            uint32_t max = 0, per_net = 0;
+            if (!socketley::parse_whole(v.substr(0, comma), max) ||
+                (comma != std::string_view::npos && (!socketley::parse_whole(v.substr(comma + 1), per_net) || per_net == 0)))
             {
-                flag_out() << "invalid max-connections value\n";
+                flag_out() << "invalid max-connections value: <all>[,<per client network>], such as 10000 or 10000,200\n";
                 return 1;
             }
             if (refuse_inbound_flag_on_client(instance, "--max-connections",
@@ -472,6 +511,7 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
                                               "accepts none"))
                 return 1;
             instance->set_max_connections(max);
+            instance->set_max_per_network(per_net);
             return 0;
         }
 
@@ -3559,6 +3599,9 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
                 ml->set_mail_domains(names);
             return 0;
         }
+        case fnv1a("--spool-shared"):
+            ml->set_spool_shared(true);
+            return 0;
         case fnv1a("--no-reply"):
             ml->set_no_reply(true);
             return 0;

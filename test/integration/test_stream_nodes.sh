@@ -144,6 +144,12 @@ out=$("$BIN" na partitions 2>&1)
 # under-replicated.
 full() { for n in na nb nd; do [ -z "$("$BIN" $n partitions --under-replicated 2>/dev/null | grep -v '^TOPIC')" ] || return 1; done; }
 wait_for 60 "every partition fully in sync after the moves (d followed by the others)" full
+# What a fleet places and drains by: a node whose replicas are all in sync says it is ready.
+for n in na nb nd; do
+    out=$("$BIN" stats $n 2>&1)
+    grep -qx 'cluster_ready:1' <<<"$out" && grep -qx 'replicas_out_of_sync:0' <<<"$out" && ok \
+        || bad "$n says it is ready once its replicas are in sync" "$(grep -E 'cluster_ready|out_of_sync' <<<"$out")"
+done
 out=$("$BIN" na nodes remove c 2>&1)
 grep -q 'no longer one of the cluster' <<<"$out" && ok || bad "a drained c is removed" "$out"
 "$BIN" na nodes 2>/dev/null | awk -F'\t' '$1=="c" {print $NF}' | grep -qx removed && ok \

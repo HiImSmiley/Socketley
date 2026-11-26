@@ -569,6 +569,7 @@ public:
     // Maxmemory / Eviction
     void set_max_memory(size_t bytes);
     size_t get_max_memory() const;
+    size_t data_memory_bound() const override { return get_max_memory(); }
     void set_eviction(eviction_policy policy);
     eviction_policy get_eviction() const;
 
