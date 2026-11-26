@@ -130,14 +130,21 @@ bool index_journal::open(const std::string& dir, uint64_t from, file_io* io, eve
     return begin(next, why);
 }
 
-bool index_journal::append(const journal_batch& b, std::string& why)
+bool index_journal::append(const journal_batch& b, std::string& why, bool* too_large)
 {
     if (!m_cur)
     {
         why = "the index's journal is not open";
         return false;
     }
-    return m_cur->commit_many({encode_journal_batch(b)}, nullptr, why);
+    std::string record;
+    if (!encode_journal_batch(b, record, why))
+    {
+        if (too_large)
+            *too_large = true;
+        return false;
+    }
+    return m_cur->commit_many({std::move(record)}, nullptr, why);
 }
 
 void index_journal::when_durable(std::function<void(bool)> then)

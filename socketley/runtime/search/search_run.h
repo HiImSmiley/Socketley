@@ -979,6 +979,8 @@ private:
     // The lines tasks.log held after it was last rewritten, and the body bytes finished tasks hold for the task
     // documents route and the replicas: either past its bound rewrites the log and lets the older bodies go.
     uint64_t m_log_base{0};
+    // The indexes.json entries of indexes that did not open at start, written back as they were.
+    std::map<std::string, std::string> m_unopened;
     uint64_t m_held_bytes{0};
 
     std::vector<api_key> m_api_keys;

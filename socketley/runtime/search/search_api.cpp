@@ -1471,6 +1471,8 @@ search_run::response search_run::r_indexes(request& r, who& w)
     const jvalue* pk = value_at(body, "primaryKey");
     if (pk && pk->k != jvalue::kind::string && pk->k != jvalue::kind::null)
         return fail(api_fail("invalid_index_primary_key", "Invalid value type at `.primaryKey`: expected a string, but found " + found(*pk)));
+    if (pk && pk->s.size() > max_primary_key)
+        return fail(api_fail("invalid_index_primary_key", "The primary key is longer than 511 bytes."));
     task t;
     t.type = "indexCreation";
     t.index_uid = uid->s;
@@ -1527,6 +1529,8 @@ search_run::response search_run::r_index(request& r, who& w, const std::string& 
         if (name != "uid" && name != "primaryKey")
             return fail(api_fail("bad_request", "Unknown field `" + name + "`: expected one of `primaryKey`, `uid`"));
     const jvalue* pk = value_at(body, "primaryKey");
+    if (pk && pk->k == jvalue::kind::string && pk->s.size() > max_primary_key)
+        return fail(api_fail("invalid_index_primary_key", "The primary key is longer than 511 bytes."));
     const jvalue* rename = value_at(body, "uid");
     if (rename && (rename->k != jvalue::kind::string || !index_uid_valid(rename->s)))
         return fail(api_fail("invalid_index_uid", "`" + (rename->k == jvalue::kind::string ? rename->s : std::string("?")) +
@@ -1806,7 +1810,12 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                 return fail(api_fail("bad_request", "Unknown parameter `" + name + "`: expected one of `primaryKey`, "
                                                     "`csvDelimiter`, `customMetadata`, `skipCreation`"));
             if (name == "primaryKey")
+            {
+                if (v.s.size() > max_primary_key)
+                    return fail(api_fail("invalid_index_primary_key", "The primary key `" + v.s.substr(0, 64) +
+                                                                          "...` is longer than 511 bytes."));
                 t.primary_key = v.s;
+            }
             if (name == "skipCreation")
                 skip = v.s == "true";
             if (name == "csvDelimiter")

@@ -16,8 +16,13 @@ constexpr uint8_t record_version = 1;
 
 }   // namespace
 
-std::string encode_journal_batch(const journal_batch& b)
+bool encode_journal_batch(const journal_batch& b, std::string& out, std::string& why)
 {
+    if (b.pk && b.pk->size() > journal_max_pk)
+    {
+        why = "a primary key of more than " + std::to_string(journal_max_pk) + " bytes";
+        return false;
+    }
     socketley::bytes::writer w;
     w.u8(record_version);
     w.flag(b.pk.has_value());
@@ -28,18 +33,28 @@ std::string encode_journal_batch(const journal_batch& b)
     {
         w.u8(static_cast<uint8_t>(op.k));
         w.flag(op.only_existing);
+        std::string doc;
         if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
-        {
-            std::string doc;
             write_json(doc, op.doc);
-            w.bytes(doc);
+        const std::string& text = op.k == write_op::kind::replace || op.k == write_op::kind::update ? doc
+                                  : op.k == write_op::kind::remove                                 ? op.key
+                                                                                                   : op.filter_text;
+        if (text.size() > journal_max_text)
+        {
+            why = "a document of more than " + std::to_string(journal_max_text >> 20) + " MiB";
+            return false;
         }
-        else if (op.k == write_op::kind::remove)
-            w.bytes(op.key);
-        else
-            w.bytes(op.filter_text);
+        w.bytes(text);
     }
-    return w.take();
+    out = w.take();
+    return true;
+}
+
+std::string encode_journal_batch(const journal_batch& b)
+{
+    std::string out, why;
+    if (!encode_journal_batch(b, out, why)) {}
+    return out;
 }
 
 bool decode_journal_batch(std::string_view in, journal_batch& out)
@@ -49,7 +64,7 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
     bool has_pk = false;
     std::string pk;
     uint32_t n = 0;
-    if (!r.u8(version) || version != record_version || !r.flag(has_pk) || !r.bytes(pk, 4096) || !r.flag(out.force_pk) ||
+    if (!r.u8(version) || version != record_version || !r.flag(has_pk) || !r.bytes(pk, journal_max_pk) || !r.flag(out.force_pk) ||
         !r.u32(n))
         return false;
     if (has_pk)
@@ -61,7 +76,7 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
         write_op op;
         std::string text;
         if (!r.u8(k) || k > static_cast<uint8_t>(write_op::kind::clear) || !r.flag(op.only_existing) ||
-            !r.bytes(text, 64u << 20))
+            !r.bytes(text, journal_max_text))
             return false;
         op.k = static_cast<write_op::kind>(k);
         if (op.k == write_op::kind::replace || op.k == write_op::kind::update)

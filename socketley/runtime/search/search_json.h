@@ -16,6 +16,8 @@ using json::jvalue;
 
 // socketley's setting of the filter an idp token's search of the index is held to, absent until set.
 inline constexpr std::string_view tenant_filter_setting = "x-socketley-tenantFilter";
+// The longest primary key a write may name, as Meilisearch takes; the journal's own bound is above it.
+inline constexpr size_t max_primary_key = 511;
 
 // The settings of a new index, in Meilisearch's order.
 jvalue default_settings();

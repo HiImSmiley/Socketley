@@ -456,16 +456,32 @@ bool search_run::start(std::string& why)
                 if (const jvalue* p = value_at(info, "partitions"))
                     std::from_chars(p->s.data(), p->s.data() + p->s.size(), a->partitions);
                 a->partitions = std::clamp<uint32_t>(a->partitions, 1, 64);
+                // A name that is no directory of ours was never an index here, and is let go.
+                if (!index_dir_name_ok(uid))
+                {
+                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": indexes.json names `" + uid +
+                               "`, which cannot name an index's directory; it is dropped").c_str());
+                    continue;
+                }
+                // An index that does not open is kept in indexes.json and its files left alone, so a fix and a restart
+                // find it again; until then it is not served and its name is not made anew.
+                const auto unopened = [&](const std::string& err) {
+                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err +
+                               "; it is not served until it opens").c_str());
+                    std::string kept;
+                    write_json(kept, info);
+                    m_unopened[uid] = std::move(kept);
+                };
                 std::string err;
                 if (!open_parts(*a, std::nullopt, false, err) || !a->current())
                 {
-                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
+                    unopened(err);
                     continue;
                 }
                 take_settings(*a);
                 if (!attach_journal(*a, err))
                 {
-                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
+                    unopened(err);
                     continue;
                 }
                 m_indexes[uid] = std::move(a);
@@ -1155,6 +1171,12 @@ void search_run::save_meta()
         out += jstr(uid) + ":{\"createdAt\":\"" + std::to_string(ix->created_ns) + "\",\"updatedAt\":\"" +
                std::to_string(ix->updated_ns) + "\",\"partitions\":" + std::to_string(ix->partitions) + "}";
     }
+    for (const auto& [uid, kept] : m_unopened)
+        if (!m_indexes.count(uid))
+        {
+            out += std::string(first ? "" : ",") + jstr(uid) + ":" + kept;
+            first = false;
+        }
     out += "}";
     const std::string path = m_dir + "/indexes.json";
     const bool sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;

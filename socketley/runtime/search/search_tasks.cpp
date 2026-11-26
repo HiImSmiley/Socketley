@@ -33,6 +33,11 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
         why = "`" + uid + "` cannot name an index's directory";
         return nullptr;
     }
+    if (m_unopened.count(uid))
+    {
+        why = "the index `" + uid + "` did not open at start; its files are kept until it does";
+        return nullptr;
+    }
     // One partition a shard, each written by its own; the shards that write the others make theirs with the task.
     auto a = std::make_unique<api_index>();
     a->uid = uid;
@@ -1123,12 +1128,7 @@ void search_run::run_batch(std::vector<task*> batch)
                 op.filter_text = first_filter ? filter_text : std::string();
                 first_filter = false;
             }
-        std::string why;
-        if (!ix->journal->append(jb, why))
-        {
-            fail_all(batch, api_fail("io_error", why));
-            return;
-        }
+        // Staged before it is journaled, so a batch that fails leaves no record a start would apply.
         auto staged = std::make_shared<staged_batch>(ix->parts[0]->stage(ops, pk_hint, settings, settings_text));
         if (!staged->error.empty())
         {
@@ -1147,6 +1147,14 @@ void search_run::run_batch(std::vector<task*> batch)
                 return;
             }
             fail_all(batch, api_fail(staged->error_code, staged->error));
+            return;
+        }
+        std::string why;
+        bool too_large = false;
+        if (!ix->journal->append(jb, why, &too_large))
+        {
+            fail_all(batch, too_large ? api_fail("payload_too_large", "The batch holds " + why + ", which an index keeps no record of.")
+                                      : api_fail("io_error", why));
             return;
         }
         index* lib = ix->parts[0].get();

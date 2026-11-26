@@ -33,7 +33,12 @@ struct journal_batch
     std::vector<write_op> ops;
 };
 
+// What a record may hold, which the reader checks and the writer keeps to, so no record written is one a start refuses.
+inline constexpr size_t journal_max_pk = 4096;
+inline constexpr size_t journal_max_text = 64u << 20;
 std::string encode_journal_batch(const journal_batch& b);
+// The record into `out`, false with `why` where it holds a primary key or a document past the reader's bounds.
+bool encode_journal_batch(const journal_batch& b, std::string& out, std::string& why);
 bool decode_journal_batch(std::string_view in, journal_batch& out);
 
 class index_journal
@@ -48,7 +53,8 @@ public:
     // comes next; false with `why` where a file is not this journal's.
     bool open(const std::string& dir, uint64_t from, file_io* io, event_loop* loop,
               const std::function<void(journal_batch&)>& replay, std::string& why);
-    bool append(const journal_batch& b, std::string& why);
+    // False with `why`; `too_large` says the batch was refused for a record past the reader's bounds, not the disk.
+    bool append(const journal_batch& b, std::string& why, bool* too_large = nullptr);
     // `then` once every batch appended so far is durable; false where the disk refused one.
     void when_durable(std::function<void(bool)> then);
     uint64_t generation() const { return m_gen; }
