@@ -1,4 +1,5 @@
 #include "raft_storage.h"
+#include "../persist/page_cache.h"
 
 #include "../loop/event_loop.h"
 #include "../persist/replaced_file.h"
@@ -566,6 +567,9 @@ bool wal::open(event_loop& loop, const std::string& dir, const recovery& rec, st
     }
     m_seq = rec.segment_seq;
     m_off = rec.segment_len;
+    // The log is read only at a recovery: written past the page cache where the filesystem takes it, else let go of
+    // it once synced (finish).
+    m_write_flags = page_cache::write_flags(m_fd);
     m_owner_token = loop.register_owner(this);
     return true;
 }
@@ -615,7 +619,7 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
             return false;
         }
         m_loop->submit_file_write(m_fd, m_buf.data(), static_cast<uint32_t>(m_buf.size()), m_off,
-                                  chain_req(op_file_write), true);
+                                  chain_req(op_file_write), true, m_write_flags);
         m_loop->submit_fsync(m_fd, true, chain_req(op_fsync), false);
         m_inflight = 2;
         m_done     = std::move(done);
@@ -657,11 +661,11 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     }
 
     m_loop->submit_file_write(m_tmp_fd, m_snap_buf.data(), static_cast<uint32_t>(m_snap_buf.size()), 0,
-                              chain_req(op_file_write), true);
+                              chain_req(op_file_write), true, m_write_flags);
     m_loop->submit_fsync(m_tmp_fd, false, chain_req(op_fsync), true);
     m_loop->submit_renameat(m_dir_fd, m_tmp_path.c_str(), m_dir_fd, m_snap_path.c_str(), chain_req(op_rename), true);
     m_loop->submit_file_write(m_next_fd, m_buf.data(), static_cast<uint32_t>(m_buf.size()), 0,
-                              chain_req(op_file_write), true);
+                              chain_req(op_file_write), true, m_write_flags);
     m_loop->submit_fsync(m_next_fd, false, chain_req(op_fsync), true);
     m_loop->submit_fsync(m_dir_fd, false, chain_req(op_fsync), false);
     m_inflight = 6;
@@ -714,6 +718,18 @@ void wal::on_cqe(struct io_uring_cqe* cqe)
 
 void wal::finish()
 {
+    // Where the writes could not go past the page cache, what this chain synced is let go of it now: clean pages, so
+    // the drop does not wait on the disk.
+    if (m_chain_ok && m_write_flags == 0)
+    {
+        if (m_rotating)
+        {
+            page_cache::drop(m_tmp_fd, 0, 0, true);
+            page_cache::drop(m_next_fd, 0, 0, true);
+        }
+        else
+            page_cache::drop(m_fd, m_off, m_buf.size(), true);
+    }
     if (m_rotating)
     {
         if (m_tmp_fd >= 0)

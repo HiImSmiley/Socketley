@@ -140,6 +140,8 @@ private:
 
     bool        m_failed = false;
     bool        m_deferred = false;
+    // RWF_DONTCACHE where the filesystem takes it (shared/persist/page_cache.h), else 0 and each synced range dropped.
+    int         m_write_flags = 0;
     std::string m_error;
     uint32_t    m_owner_token = 0;
     uint64_t    m_fsyncs = 0;
