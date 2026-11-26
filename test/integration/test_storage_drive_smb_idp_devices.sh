@@ -54,6 +54,15 @@ check "a drive password is made and printed once, 24 letters in groups of four" 
 check "the account shows how many devices, never a hash" "$("$BIN" idp-user auth show alice | grep '^drive_keys')" \
     "drive_keys: 1 device(s)"
 check "and the list names the device" "$("$BIN" idp-user auth drive-password alice list | cut -f1)" "laptop"
+# The NT hash is the idp's alone: in its state on disk, never in the runtime's show, the setup an export writes, or
+# the daemon's log (an `export --full` keeps the accounts whole, for a restore that signs the devices in again).
+NT=$(grep -rhoaP "laptop\t[^\t]+\t\K[0-9a-f]{32}" "$T" 2>/dev/null | head -1)
+check "the device's NT hash is in the idp's state" "$([ ${#NT} = 32 ] && echo yes)" yes
+"$BIN" export "$T/exp" > "$T/export.out" 2>&1
+leak() { { grep -rlaF -e "${NT:-none}" -e "$PW" "$@" 2>/dev/null || true; } | wc -l; }
+check "neither the hash nor the password in show" "$("$BIN" show auth 2>&1 | grep -caF -e "${NT:-none}" -e "$PW")" 0
+check "nor in the setup export writes" "$([ -d "$T/exp" ] && leak "$T/exp" || echo 'no export')" 0
+check "nor in the daemon's log" "$(leak "${SOCKETLEY_DLOG:-$T/daemon.log}")" 0
 smbls() { smbclient //127.0.0.1/fotos -p "$PS" -U "alice%$1" -m SMB3_11 -c ls 2>&1; }
 check "SMB signs alice in by the drive password, as the storage user alice" "$(smbls "$PW" | grep -c ' a.txt ')" 1
 check "and refuses a wrong one" "$(smbls "abcd-efgh-ijkl-mnop-qrst-uvwx" | grep -c NT_STATUS_LOGON_FAILURE)" 1
