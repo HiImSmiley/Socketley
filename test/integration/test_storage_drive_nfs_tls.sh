@@ -24,6 +24,12 @@ exec 2>&1
 echo "=== Integration: storage NFS drive over TLS, the kernel's client and tlshd ==="
 command -v mount.nfs4 >/dev/null 2>&1 || { echo "  SKIP: mount.nfs4 is not installed (nfs-common)"; exit 0; }
 command -v tlshd >/dev/null 2>&1 || [ -x /usr/sbin/tlshd ] || { echo "  SKIP: tlshd is not installed (ktls-utils)"; exit 0; }
+# The test's CA reaches tlshd through x509.truststore, which ktls-utils has from 0.10 on; 0.9 (Ubuntu 24.04) checks a
+# server's certificate against the system's store alone, which a test does not change.
+ktls=$( (tlshd --version 2>&1 || /usr/sbin/tlshd --version 2>&1) | sed -n 's/.*ktls-utils \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -1)
+if [ -n "$ktls" ] && [ "${ktls% *}" -eq 0 ] && [ "${ktls#* }" -lt 10 ]; then
+    echo "  SKIP: tlshd of ktls-utils 0.${ktls#* } has no x509.truststore (0.10 or later is needed)"; exit 0
+fi
 sudo -n true 2>/dev/null || { echo "  SKIP: mounting needs root, and sudo -n asks for a password"; exit 0; }
 daemon_isolate nfstls
 MNT=""; CONF_SAVED=""
