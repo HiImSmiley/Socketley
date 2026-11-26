@@ -16,7 +16,6 @@ namespace
 {
 
 constexpr std::string_view owner = "socketley-search-journal";
-constexpr uint8_t record_version = 1;
 
 std::string file_of(const std::string& dir, uint64_t gen)
 {
@@ -46,68 +45,6 @@ std::vector<uint64_t> generations(const std::string& dir)
 }
 
 }   // namespace
-
-std::string encode_journal_batch(const journal_batch& b)
-{
-    socketley::bytes::writer w;
-    w.u8(record_version);
-    w.flag(b.pk.has_value());
-    w.bytes(b.pk.value_or(std::string()));
-    w.flag(b.force_pk);
-    w.u32(static_cast<uint32_t>(b.ops.size()));
-    for (const write_op& op : b.ops)
-    {
-        w.u8(static_cast<uint8_t>(op.k));
-        w.flag(op.only_existing);
-        if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
-        {
-            std::string doc;
-            write_json(doc, op.doc);
-            w.bytes(doc);
-        }
-        else if (op.k == write_op::kind::remove)
-            w.bytes(op.key);
-        else
-            w.bytes(op.filter_text);
-    }
-    return w.take();
-}
-
-bool decode_journal_batch(std::string_view in, journal_batch& out)
-{
-    socketley::bytes::reader r(in);
-    uint8_t version = 0;
-    bool has_pk = false;
-    std::string pk;
-    uint32_t n = 0;
-    if (!r.u8(version) || version != record_version || !r.flag(has_pk) || !r.bytes(pk, 4096) || !r.flag(out.force_pk) ||
-        !r.u32(n))
-        return false;
-    if (has_pk)
-        out.pk = std::move(pk);
-    out.ops.clear();
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        uint8_t k = 0;
-        write_op op;
-        std::string text;
-        if (!r.u8(k) || k > static_cast<uint8_t>(write_op::kind::clear) || !r.flag(op.only_existing) ||
-            !r.bytes(text, 64u << 20))
-            return false;
-        op.k = static_cast<write_op::kind>(k);
-        if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
-        {
-            if (!json::json_reader(text, json::json_policy{128, true, false, false}).document(op.doc))
-                return false;
-        }
-        else if (op.k == write_op::kind::remove)
-            op.key = std::move(text);
-        else
-            op.filter_text = std::move(text);
-        out.ops.push_back(std::move(op));
-    }
-    return r.left() == 0;
-}
 
 index_journal::index_journal() = default;
 
