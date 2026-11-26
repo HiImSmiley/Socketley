@@ -11,6 +11,7 @@
 #   * a pre-auth key that lets in a second machine though it was made for one
 #   * --device-approval not holding a node: pending, with no peers, until `approve`; then running with the network
 #   * expire not ending a node: its state needs-login, and the other node drops it from its peers
+#   * a node whose key expired needing a new join: `mesh login` signs the person in again, the node keeps its address
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -150,6 +151,22 @@ running four needs-login; r=$?; check "an expired node waits for a sign-in" '[ $
 dropped() { for _ in $(seq 1 100); do "$BIN" three peers 2>/dev/null | grep -q four || return 0; sleep 0.1; done; return 1; }
 dropped; r=$?; check "and the other node drops it" '[ $r -eq 0 ]' "$("$BIN" three peers 2>&1)"
 check "nodes says expired" '"$BIN" gated nodes | grep -P "\tfour\t.*\texpired\t" >/dev/null' "$("$BIN" gated nodes 2>&1)"
+
+# ─── a sign-in again ───
+A1=$("$BIN" one peers | head -1 | awk '{print $6}')
+"$BIN" home expire laptop >/dev/null 2>&1
+running one needs-login; r=$?; check "the person's node waits for a sign-in" '[ $r -eq 0 ]' "$("$BIN" one peers 2>&1 | head -1)"
+out=$("$BIN" mesh login nosuch 2>&1); rc=$?
+check "mesh login of a node that is not here says so" '[ "$rc" -eq 1 ] && [[ "$out" == "no mesh node named nosuch"* ]]' "rc $rc: $out"
+XDG_CONFIG_HOME="$T/fresh" "$BIN" mesh login one > "$T/login.out" 2>&1 &
+LOGIN=$!
+allow_code "$T/login.out" alice alicepassword1
+for _ in $(seq 1 150); do kill -0 "$LOGIN" 2>/dev/null || break; sleep 0.1; done
+wait "$LOGIN"; rc=$?
+check "mesh login signs the person in again" '[ "$rc" -eq 0 ]' "rc $rc: $(cat "$T/login.out")"
+running one running; r=$?; check "and the node links again" '[ $r -eq 0 ]' "$("$BIN" one peers 2>&1 | head -1)"
+check "with the address it had" '[ "$("$BIN" one peers | head -1 | awk "{print \$6}")" = "$A1" ]' "$A1 / $("$BIN" one peers 2>&1 | head -1)"
+check "and the coordination counts it online, not expired" '"$BIN" home nodes | grep -P "\tlaptop\t.*\talice\tonline" >/dev/null' "$("$BIN" home nodes 2>&1)"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

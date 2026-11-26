@@ -156,7 +156,8 @@ node_run::~node_run()
 
 bool node_run::save_control(std::string& why)
 {
-    return replace_file(m_dir + "/control", "to " + m_to + "\nkey " + key_text(m_control) + "\n",
+    return replace_file(m_dir + "/control",
+                        "to " + m_to + "\nkey " + key_text(m_control) + "\n" + (m_spent.empty() ? "" : "spent " + m_spent + "\n"),
                         durability::data_and_dir, &why, 0600);
 }
 
@@ -195,12 +196,18 @@ bool node_run::start(std::string& why)
                 why = m_dir + "/control holds no key that is one";
                 return false;
             }
+            else if (line.starts_with("spent "))
+                m_spent = std::string(line.substr(6));
         }
     }
-    if (m_to.empty())
+    const std::string_view cred = m_owner.get_join();
+    const std::string_view cred_id = cred.substr(0, cred.find('.'));
+    // A control file from before it named the spent credential was written by the join with the --join there is now.
+    if (!m_to.empty() && m_spent.empty())
+        m_spent = std::string(cred_id);
+    // A node that joined takes a --join again only if it is another credential than the one it spent: a sign-in again.
+    if (m_to.empty() || (!cred.empty() && cred_id != m_spent))
     {
-        m_to = std::string(m_owner.get_to());
-        const std::string_view cred = m_owner.get_join();
         const size_t last = cred.rfind('.');
         std::string raw;
         if (last == std::string_view::npos || !base64url::decode(cred.substr(last + 1), raw) || raw.size() != 32)
@@ -208,7 +215,16 @@ bool node_run::start(std::string& why)
             why = "--join is not a credential a mesh coordination gave: <id>.<secret>.<key>";
             return false;
         }
-        std::memcpy(m_control.data(), raw.data(), raw.size());
+        noise::key named{};
+        std::memcpy(named.data(), raw.data(), raw.size());
+        if (!m_to.empty() && named != m_control)
+        {
+            why = "--join names another coordination than the one this node joined; a node joins one network";
+            return false;
+        }
+        if (m_to.empty())
+            m_to = std::string(m_owner.get_to());
+        m_control = named;
         m_credential = std::string(cred);
     }
 
@@ -496,6 +512,7 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
     if (first)
     {
         std::string why;
+        m_spent = m_credential.substr(0, m_credential.find('.'));
         if (save_control(why))
             m_credential.clear();
         else

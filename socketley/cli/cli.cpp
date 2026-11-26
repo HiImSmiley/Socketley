@@ -763,7 +763,7 @@ int cli_dispatch(int argc, char** argv)
             // `socketley mesh nodes` is a runtime named mesh; `mesh join` makes this machine a node, and `mesh status`,
             // `whois` and `ping` ask this machine's node.
             if (argc >= 3 && (std::string_view(argv[2]) == "status" || std::string_view(argv[2]) == "whois" ||
-                              std::string_view(argv[2]) == "ping"))
+                              std::string_view(argv[2]) == "ping" || std::string_view(argv[2]) == "login"))
                 return cli_mesh(argc, argv);
             if (argc >= 3 && cli_names_runtime("mesh", argv[2]))
                 return cli_runtime_verb(argc, argv);

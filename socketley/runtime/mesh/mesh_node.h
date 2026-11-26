@@ -115,6 +115,8 @@ private:
     std::string m_to;
     noise::key m_control{};
     std::string m_credential;
+    // The id of the credential spent on joining, so a --join with another one (`mesh login`) is a sign-in again.
+    std::string m_spent;
 
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;
