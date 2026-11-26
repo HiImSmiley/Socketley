@@ -110,4 +110,17 @@ for _ in $(seq 1 40); do names >/dev/null; grep -q 'shares read before stay' "$S
 check "a broken version is refused in the log, naming its line" \
     "$(grep -q 'line 2: encrypt is not taken yet.*the shares read before stay' "$SOCKETLEY_DLOG" && echo yes)" yes
 check "and the shares before it stay" "$(names)" "Fotos team verein "
+
+# The dashboard's editor writes the file through the runtime's share-file verb: taken only whole, a wrong text never
+# written and its line said; a right one replaces the file, keeps its mode, and is offered at once.
+chmod 640 "$F"
+before=$(sha "$F")
+out=$("$BIN" smbshares share-file --set "$(printf '[neu]\nbucket = fotos\nwrite = *\nbogus = 1\n')" 2>&1)
+check "a wrong text through share-file is refused, naming its line" "$(grep -c 'line 4' <<<"$out")" 1
+check "and the file is not touched" "$(sha "$F")" "$before"
+"$BIN" smbshares share-file --set "$(printf '[neu]\nbucket = fotos\nwrite = *\n')" > "$T/set.out" 2>&1
+check "a right one is written" "$("$BIN" smbshares share-file 2>&1 | head -1)" "[neu]"
+check "with the file's mode kept" "$(stat -c %a "$F")" 640
+for _ in $(seq 1 40); do [ "$(names)" = "neu " ] && break; sleep 0.1; done
+check "and offered without a restart" "$(names)" "neu "
 drive_done
