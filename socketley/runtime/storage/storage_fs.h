@@ -14,6 +14,7 @@ namespace socketley::storage
 class storage_run;
 struct conn;
 struct tree_move;
+struct auth_verdict;
 
 class storage_backing final : public fs::backing
 {
@@ -124,6 +125,9 @@ public:
     void space(const fs::who& w, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb) override;
     void watch_locks(std::weak_ptr<std::function<void()>> fn) override;
 
+    // What the user table says of `w` now, and whether `id` is a user a sign-in elsewhere may name.
+    auth_verdict user_verdict(const fs::who& w);
+    bool is_user(std::string_view id);
     // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user; for a runtime
     // asking through storage_rpc without a principal (protocol "rpc", no user), the runtime's own, as the daemon is.
     std::shared_ptr<conn> judge(const fs::who& w);

@@ -3678,6 +3678,18 @@ bool storage_backing::mesh_login_of(const fs::who& w, std::string& user, std::st
     return false;
 }
 
+auth_verdict storage_backing::user_verdict(const fs::who& w)
+{
+    // Without an account `user` is an access key; with one (an idp's, a mesh node, a keytab's realm, the user's own
+    // for its password or SSH key) it is the id of this storage's user, as the web interface's sign-in names it.
+    return w.account.empty() ? m_run.m_auth->authorize_key(w.user) : m_run.m_auth->authorize_identity(w.user);
+}
+
+bool storage_backing::is_user(std::string_view id)
+{
+    return m_run.m_auth && m_run.m_auth->authorize_identity(id).allowed;
+}
+
 std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
 {
     auto c = std::make_shared<conn>();
@@ -3687,17 +3699,17 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
     c->ip_known = ip_of(w.address, c->ip);
     if (w.protocol == "rpc" && w.user.empty() && !w.guest)
         return c;
-    if (w.guest || !m_run.m_auth)
+    // A WebDAV request was judged as its own conn before it came to the open table, where its stand-in has no rights.
+    if (w.guest || !m_run.m_auth || w.protocol == "webdav")
     {
         c->anonymous = true;
         return c;
     }
-    // A drive password of the idp signs in as this storage's user of the account's name, as the web interface does.
-    const auth_verdict v = w.account.empty() ? m_run.m_auth->authorize_key(w.user)
-                                             : m_run.m_auth->authorize_identity(w.user);
+    const auth_verdict v = user_verdict(w);
+    // Signed in, and no user here now: not a guest, which a share or a policy may let in, but nobody (audit K1).
     if (!v.allowed && !v.anonymous)
     {
-        c->anonymous = true;
+        c->refused = true;
         return c;
     }
     c->user      = v.user;
@@ -3710,7 +3722,8 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& 
 {
     auto c = judge(w);
     // A guest is what its guest share lets it be: a reader, a writer with `write = *`.
-    c->share_grants = !c->anonymous ? s.grants
+    c->share_grants = c->refused    ? 0
+                      : !c->anonymous ? s.grants
                       : s.guest_ok  ? static_cast<uint8_t>(fs::grant_read | (s.guest_writes ? fs::grant_write : 0))
                                     : 0;
     c->share_bucket = s.bucket;
@@ -3841,6 +3854,10 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
 {
     std::vector<fs::share> out;
     const auto c = judge(w);
+    const bool nfs = w.protocol == "nfs";
+    // NFS names no user of its own: each share's squash, certificate or mesh user is judged below.
+    if (c->refused && !nfs)
+        return out;
     const bool anonymous = m_run.m_owner.get_anonymous();
     const share_set* file = m_run.current_shares();
     if (!file)
@@ -3873,7 +3890,6 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     const std::string_view user = c->anonymous || !c->user ? std::string_view{} : std::string_view(c->user->id);
     static const std::vector<std::string> none;
     const std::vector<std::string>& groups = c->anonymous || !c->user ? none : c->user->groups;
-    const bool nfs = w.protocol == "nfs";
     const uint8_t protocol = nfs ? share_nfs : w.protocol == "sftp" ? share_sftp : w.protocol == "ftp" ? share_ftp : share_smb;
     for (const share_rule& r : file->shares)
     {
@@ -3929,7 +3945,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
             sw.user = nfs_user;
             sw.account = nfs_account;
             as_squash = judge(sw);
-            if (as_squash->anonymous || !as_squash->user)
+            if (as_squash->refused || as_squash->anonymous || !as_squash->user)
                 continue;
         }
         const uint8_t grants = nfs ? grants_of(r, as_squash->user->id, as_squash->user->groups) : grants_of(r, user, groups);
@@ -4002,8 +4018,11 @@ void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, 
     std::string payload(socketley::idp::command_marker);
     payload += "ntlm\n" + a.user + "\n" + a.domain + "\n" + hex_encode(challenge) + "\n" + hex_encode(a.nt_response) +
                "\n" + hex_encode(a.encrypted_session_key) + "\n" + std::to_string(a.flags);
-    m_run.m_transport.ask(idp, std::move(payload), [cb](bool ok, std::string_view reply)
+    std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+    m_run.m_transport.ask(idp, std::move(payload), [this, alive, cb](bool ok, std::string_view reply)
     {
+        if (alive.expired() || !*alive.lock())
+            return;
         fs::ntlm_check c;
         // ok <account id> TAB <ms> TAB <device id> TAB <session key, hex> TAB <username>
         if (!ok || !reply.starts_with("ok "))
@@ -4021,8 +4040,9 @@ void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, 
             rest = rest.substr(tab + 1);
         }
         int64_t ms = 0;
+        // The idp says whose password it is, this storage whether that account is a user here (audit K1).
         if (f.size() == 5 && std::from_chars(f[1].data(), f[1].data() + f[1].size(), ms).ec == std::errc{} &&
-            hex_decode(f[3], c.key) && c.key.size() == 16 && !f[0].empty() && !f[2].empty() && !f[4].empty())
+            hex_decode(f[3], c.key) && c.key.size() == 16 && !f[0].empty() && !f[2].empty() && is_user(f[4]))
         {
             c.ok        = true;
             c.account   = std::string(f[0]);
@@ -4048,6 +4068,7 @@ void storage_backing::check_password(const fs::who& w, std::string user, std::st
             fs::ntlm_check c;
             c.ok = true;
             c.username = v.user->id;
+            c.account = v.user->id;
             cb(std::move(c));
             return;
         }
@@ -4146,8 +4167,15 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
     if (!m_krb_ad_realm.empty() && a.crealm == m_krb_ad_realm && a.crealm != m_krb_idp_realm)
     {
         fs::kerberos_check c;
+        if (!is_user(user))
+        {
+            LOG_INFO(("storage: a Kerberos sign-in refused: " + principal + " is no user of this storage").c_str());
+            cb(std::move(c));
+            return;
+        }
         c.ok = true;
         c.username = user;
+        c.account = principal;
         c.principal = principal;
         c.key = a.session.bytes;
         c.key_etype = a.session.etype;
@@ -4158,9 +4186,12 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
     // The account behind the principal, asked of the idp, which says whether it may still sign in.
     std::string payload(socketley::idp::command_marker);
     payload += "kerberos\n" + user;
+    std::weak_ptr<bool> alive = m_run.m_store.alive_token();
     m_run.m_transport.ask(std::string(m_run.m_owner.get_idp()), std::move(payload),
-                          [a, principal, cb = std::move(cb)](bool ok, std::string_view reply) mutable
+                          [this, alive, a, principal, cb = std::move(cb)](bool ok, std::string_view reply) mutable
     {
+        if (alive.expired() || !*alive.lock())
+            return;
         fs::kerberos_check c;
         // ok <account id> TAB <ms> TAB <username>
         if (ok && reply.starts_with("ok "))
@@ -4175,7 +4206,7 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
                 rest = rest.substr(tab + 1);
             }
             int64_t ms = 0;
-            if (f.size() == 3 && !f[0].empty() && !f[2].empty() &&
+            if (f.size() == 3 && !f[0].empty() && is_user(f[2]) &&
                 std::from_chars(f[1].data(), f[1].data() + f[1].size(), ms).ec == std::errc{})
             {
                 c.ok = true;
@@ -4217,7 +4248,13 @@ void storage_backing::kdc_proxy(const fs::who& w, std::string request, std::func
 
 bool storage_backing::still_signed_in(const fs::who& w)
 {
-    if (w.account.empty())
+    if (w.guest)
+        return true;
+    // Its user is one of this storage's still: the key not taken away, the account's user not removed or disabled.
+    if (!m_run.m_auth || !user_verdict(w).allowed)
+        return false;
+    // Only an idp's sign-in has a time the idp may have ended it after.
+    if (w.issued_ms == 0)
         return true;
     bool admin = false;
     return m_run.m_idp.enabled() && m_run.m_idp.holds(w.account, w.issued_ms, w.sid, admin);

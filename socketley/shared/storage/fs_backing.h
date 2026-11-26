@@ -506,8 +506,8 @@ public:
         }
         check_ntlm(w, a, std::move(challenge), std::move(cb));
     }
-    // Whether a sign-in check_ntlm gave an account still holds: the account not disabled or signed out, the device not
-    // revoked. True for one of no account.
+    // Whether `w`'s sign-in still holds: its user one of the backing's, an account check_ntlm gave not disabled or
+    // signed out, its device not revoked. True for a guest.
     virtual bool still_signed_in(const who& w) { (void)w; return true; }
     // Whether the backing has as much work out to its other shards as a protocol may start: a new request waits
     // (backpressure on its client) until `when_uncongested`'s callback, which runs once room is back, while work

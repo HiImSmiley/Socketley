@@ -4874,11 +4874,12 @@ void connection::tick()
         deliver({});
         return;
     }
-    // A session an idp's drive password signed in holds while its account and device do: a revoked device's sessions
-    // end within this tick, its next request answered USER_SESSION_DELETED.
+    // A session holds while its user is one of the storage's, and an idp's drive password's while its account and
+    // device do: a removed user's and a revoked device's end within this tick, the next request answered
+    // USER_SESSION_DELETED.
     std::vector<uint64_t> gone;
     for (const auto& [id, se] : m_sessions)
-        if (se.valid && !se.who.account.empty() && !m_store.still_signed_in(se.who))
+        if (se.valid && !se.who.guest && !m_store.still_signed_in(se.who))
             gone.push_back(id);
     for (const uint64_t sid : gone)
     {

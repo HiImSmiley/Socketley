@@ -237,7 +237,8 @@ private:
                     break;
                 rest.remove_prefix(tab + 1);
             }
-            if (f.size() < 5 || f[0].empty() || f[4].empty())
+            // The idp says whose password it is, this storage whether that account is a user here (audit K1).
+            if (f.size() < 5 || f[0].empty() || !m_run.m_auth || !m_run.m_auth->authorize_identity(f[4]).allowed)
             {
                 cb(false);
                 return;

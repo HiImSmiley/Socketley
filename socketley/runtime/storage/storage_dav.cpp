@@ -733,6 +733,8 @@ bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view rea
 
 bool storage_run::lists_bucket(const std::shared_ptr<conn>& c, const bucket_info& b)
 {
+    if (c->refused)
+        return false;
     const user_identity* u = c->user.get();
     const std::string_view me = u ? std::string_view(u->id) : default_owner;
     return !u || u->admin || (b.owner.empty() ? default_owner : std::string_view(b.owner)) == me ||
@@ -763,6 +765,8 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
                              std::string_view key, std::vector<std::pair<std::string, std::string>> query,
                              const object_meta* m)
 {
+    if (c->refused)
+        return false;
     // Nothing to judge leaves the verdict at its allowed default, decided before any copy.
     if (!needs_judging(c->anonymous ? nullptr : c->user.get()))
         return true;

@@ -123,6 +123,41 @@ void listener::run(const std::shared_ptr<http::server_conn>& sc)
     // The messages the transport opened, while the sign-in is not waiting on a check.
     std::string payload;
     uint32_t seq = 0;
+    const auto signed_in = [&]()
+    {
+        if (!s->auth.done() || s->channels)
+            return;
+        // Signed in: the channels are this user's from here on.
+        const std::string user = s->auth.user();
+        const std::string peer = s->peer;
+        std::weak_ptr<http::server_conn> weak = sc;
+        s->channels = std::make_unique<ssh::connection_layer>(
+            s->t, [this, weak, user, peer](std::string_view kind, std::string_view arg,
+                                            ssh::channel_out& out) -> std::unique_ptr<ssh::channel_app>
+        {
+            fs::who who = m_users.who_of(user, peer);
+            // A certificate's name that is no user here, or a user removed since, opens no channel.
+            if (!m_store.still_signed_in(who))
+                return nullptr;
+            uint32_t uid = 1000, gid = 1000;
+            m_users.ids_of(user, uid, gid);
+            auto kick = [this, weak]()
+            {
+                auto cc = weak.lock();
+                if (cc && !cc->dead)
+                    pump(cc);
+            };
+            if (kind == "subsystem" && arg == "sftp")
+                return std::make_unique<sftp::session>(m_store, std::move(who), uid, gid, out, kick);
+            if (kind == "exec")
+            {
+                if (auto r = rsync_server::make(m_store, who, uid, gid, arg, out, kick))
+                    return r;
+                return scp::make(m_store, std::move(who), arg, out, kick);
+            }
+            return nullptr;
+        });
+    };
     while (!s->t.closed() && !s->auth.busy() && s->t.next(payload, seq))
     {
         const uint8_t type = static_cast<uint8_t>(payload[0]);
@@ -130,38 +165,11 @@ void listener::run(const std::shared_ptr<http::server_conn>& sc)
         {
             if (!s->auth.take(payload, now_sec))
                 break;
-            if (s->auth.done() && !s->channels)
-            {
-                // Signed in: the channels are this user's from here on.
-                const std::string user = s->auth.user();
-                const std::string peer = s->peer;
-                std::weak_ptr<http::server_conn> weak = sc;
-                s->channels = std::make_unique<ssh::connection_layer>(
-                    s->t, [this, weak, user, peer](std::string_view kind, std::string_view arg,
-                                                    ssh::channel_out& out) -> std::unique_ptr<ssh::channel_app>
-                {
-                    fs::who who = m_users.who_of(user, peer);
-                    uint32_t uid = 1000, gid = 1000;
-                    m_users.ids_of(user, uid, gid);
-                    auto kick = [this, weak]()
-                    {
-                        auto cc = weak.lock();
-                        if (cc && !cc->dead)
-                            pump(cc);
-                    };
-                    if (kind == "subsystem" && arg == "sftp")
-                        return std::make_unique<sftp::session>(m_store, std::move(who), uid, gid, out, kick);
-                    if (kind == "exec")
-                    {
-                        if (auto r = rsync_server::make(m_store, who, uid, gid, arg, out, kick))
-                            return r;
-                        return scp::make(m_store, std::move(who), arg, out, kick);
-                    }
-                    return nullptr;
-                });
-            }
+            signed_in();
             continue;
         }
+        // A sign-in a check answered later (an idp's) is done by the time its client's first channel comes.
+        signed_in();
         // The connection protocol only for a user signed in (RFC 4252 5).
         if (!s->channels)
         {

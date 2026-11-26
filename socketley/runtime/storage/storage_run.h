@@ -606,6 +606,8 @@ struct conn
     bool        via_offloader{false};
     // The request carried no credentials, and was let in by a bucket policy rather than by the runtime.
     bool        anonymous{false};
+    // A drive's stand-in for a sign-in the user table takes no more (no user here, disabled, its key gone): let do nothing.
+    bool        refused{false};
     // Another node of the cluster sent it, to write what that node made, which no policy judges.
     bool        cluster{false};
     // A replication's write, carrying the REPLICA status, by a user the policies let replicate the key.

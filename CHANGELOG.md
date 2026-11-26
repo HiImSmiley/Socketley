@@ -1039,6 +1039,16 @@ Three more come with the fleet:
   a stream believes a forwarded Kafka request only from its own shards, and what
   a server's `--cache` carries reaches a cache and no other runtime, nor any
   runtime's verbs.
+- **A drive sign-in that names no user of the storage is refused, on SMB, FTP and
+  SFTP**: an idp account with a drive password that is no user of the storage
+  signed in and was judged as a request without credentials, which a storage
+  without policies lets list, read and delete every bucket. So was a user whose
+  key was taken out of the credentials file while its SMB session was open, and
+  an FTP session of a user of the credentials file, which saw every bucket. The
+  sign-in is answered `STATUS_LOGON_FAILURE`, `530` or a closed channel now, an
+  open SMB session ends within a second of its user's removal, and an FTP
+  session is its user. An SFTP sign-in by a password the idp checks opens its
+  channel, which it never did.
 
 ### Added
 
