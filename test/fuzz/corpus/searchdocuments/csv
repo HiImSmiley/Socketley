@@ -1,0 +1,3 @@
+id,title:string,n:number,b:boolean
+1,"a, quoted",2.5,true
+2,plain,,false
