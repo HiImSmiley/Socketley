@@ -35,6 +35,81 @@ std::string object_path(const socketley::http_target& t, std::string_view bucket
 
 std::string amz_date_now();
 
+// The header a CopyObject carries to ask a socketley storage to rename its source rather than copy it, and the one its
+// answer carries when it did (8.4.2), both "true"; any other S3 ignores the first, and the client then removes the source.
+inline constexpr std::string_view move_header  = "x-socketley-move";
+inline constexpr std::string_view moved_header = "x-socketley-moved";
+
+// `rq`'s body is [off, off + len) of the file `fd`: moved by the kernel from the file without TLS, read a piece at a
+// time with it, so a file larger than memory goes either way. `fd` is kept open until the request is done with it.
+void body_from_file(socketley::http_request& rq, const std::shared_ptr<int>& fd, uint64_t off, uint64_t len, bool tls);
+
+// What put_file() puts, on a connection of the caller's own (the sync runtime's lanes): the object at `path`
+// (/bucket/key, encoded) of `target`, the file `fd` of `size` bytes, whole up to `multipart_above` and in parts of at
+// least `part_size` (5 MiB and no more than 10,000 parts) past it.
+struct put_file_spec
+{
+    std::string path;
+    socketley::http_target target;
+    storage_credentials cred;
+    std::string agent;
+    std::shared_ptr<int> fd;
+    uint64_t    size{0};
+    // A whole put's headers beyond those signed_head() adds, and a multipart upload's at its start.
+    std::vector<std::pair<std::string, std::string>> headers;
+    // A condition the put or the upload's completion is made under (if-match, if-none-match).
+    std::vector<std::pair<std::string, std::string>> condition;
+    uint64_t    multipart_above{512ull << 20};
+    uint64_t    part_size{64ull << 20};
+    int         answer_secs{60};
+    // Asked before each part: false when the file changed under the upload, which then ends unmade.
+    std::function<bool()> unchanged;
+};
+
+struct put_file_result
+{
+    bool        ok{false};
+    // The object's ETag as the endpoint gave it, in quotes.
+    std::string etag;
+    // The answer that ended it, and why, when the file changed under it.
+    socketley::http_answer last;
+    std::string why;
+};
+
+class put_file_op;
+
+// Puts the file on `peer`, one exchange at a time, and tells `done` once; an upload in parts that fails is aborted, so
+// its parts do not hold the endpoint's space. The operation lives until `done` runs or `cancel()` is called.
+std::shared_ptr<put_file_op> put_file(socketley::http_peer& peer, put_file_spec spec,
+                                      std::function<void(put_file_result)> done);
+
+class put_file_op : public std::enable_shared_from_this<put_file_op>
+{
+public:
+    put_file_op(socketley::http_peer& peer, put_file_spec spec, std::function<void(put_file_result)> done);
+    void start();
+    // Nothing more is sent and `done` is not told.
+    void cancel() { m_done = {}; m_cancelled = true; }
+
+private:
+    void whole();
+    void begin();
+    void part();
+    void complete();
+    void abort_upload();
+    void finish(put_file_result r);
+    std::string head(std::string_view method, const std::string& query,
+                     std::vector<std::pair<std::string, std::string>> headers, int64_t length) const;
+
+    socketley::http_peer& m_peer;
+    put_file_spec m_spec;
+    std::function<void(put_file_result)> m_done;
+    bool          m_cancelled{false};
+    std::string   m_upload_id;
+    uint64_t      m_part{0};
+    std::vector<std::string> m_etags;
+};
+
 class s3_client
 {
 public:

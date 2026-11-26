@@ -7,10 +7,30 @@
 #include <unistd.h>
 
 #include "s3_sigv4.h"
+#include "../http/http_framing.h"
 #include "../http/url.h"
 
 namespace socketley::storage
 {
+
+namespace
+{
+
+// The piece a body read from a file is handed out in, over TLS.
+constexpr uint64_t body_piece = 1u << 20;
+
+// The text of the first <name> element of a small answer, empty for none.
+std::string element_text(std::string_view xml, std::string_view name)
+{
+    const std::string open = "<" + std::string(name) + ">", close = "</" + std::string(name) + ">";
+    const size_t a = xml.find(open);
+    if (a == std::string_view::npos)
+        return {};
+    const size_t b = xml.find(close, a + open.size());
+    return b == std::string_view::npos ? std::string() : std::string(xml.substr(a + open.size(), b - a - open.size()));
+}
+
+}   // namespace
 
 s3_client::s3_client(event_loop& loop, file_io& io, hash_pool& resolver, socketley::http_target target,
                      storage_credentials cred, std::string agent, std::string what, unsigned lanes)
@@ -138,26 +158,7 @@ void s3_client::send(std::string method, const std::string& path, const std::str
 
 void s3_client::file_body(socketley::http_request& rq, std::shared_ptr<int> fd, uint64_t off, uint64_t len)
 {
-    // Without TLS the bytes go from the file to the socket by sendfile; over TLS a piece at a time.
-    if (!m_target.tls)
-    {
-        rq.file_fd = *fd;
-        rq.file_off = off;
-        rq.file_len = len;
-        return;
-    }
-    auto at = std::make_shared<uint64_t>(0);
-    rq.source = [fd, at, off, len](socketley::http_body_give give) {
-        if (*at >= len)
-            return give(true, {});
-        static thread_local std::string piece;
-        piece.resize(std::min<uint64_t>(len - *at, 1u << 20));
-        const ssize_t n = ::pread(*fd, piece.data(), piece.size(), static_cast<off_t>(off + *at));
-        if (n <= 0)
-            return give(false, {});
-        *at += static_cast<uint64_t>(n);
-        give(true, std::string_view(piece.data(), static_cast<size_t>(n)));
-    };
+    body_from_file(rq, fd, off, len, m_target.tls);
 }
 
 void s3_client::put(std::string_view bucket, std::string_view key, std::string body, done_fn done,
@@ -286,7 +287,7 @@ void s3_client::copy(std::string_view bucket, std::string_view from_key, std::st
     socketley::http::url_encode_to(source, from_key, true);
     std::vector<std::pair<std::string, std::string>> headers = {{"x-amz-copy-source", source}};
     if (move)
-        headers.emplace_back("x-socketley-move", "1");
+        headers.emplace_back(std::string(move_header), "true");
     const std::string b(bucket), from(from_key);
     send("PUT", object_path(m_target, bucket, to_key), {}, std::move(headers), {}, 300, 0,
          [this, alive = m_alive, b, from, move, done](socketley::http_answer a) {
@@ -294,7 +295,7 @@ void s3_client::copy(std::string_view bucket, std::string_view from_key, std::st
                  return;
              result r = of(a);
              // A store without the move extension copied: the source goes now.
-             if (r.ok && move && a.header("x-socketley-moved") != "1")
+             if (r.ok && move && !http_token_equals(http_trim_ows(a.header(moved_header)), "true", 4))
                  return remove(b, from, [r, done](result) { done(r); });
              done(r);
          });
@@ -315,6 +316,208 @@ void s3_client::list(std::string_view bucket, std::string_view prefix, std::stri
     }
     send("GET", object_path(m_target, bucket, {}), q, {}, {}, 60, 8u << 20,
          [done](socketley::http_answer a) { done(of(a)); });
+}
+
+void body_from_file(socketley::http_request& rq, const std::shared_ptr<int>& fd, uint64_t off, uint64_t len, bool tls)
+{
+    // Without TLS the bytes go from the file to the socket by splice and never pass through this process.
+    if (!tls)
+    {
+        rq.file_fd = *fd;
+        rq.file_off = off;
+        rq.file_len = len;
+        return;
+    }
+    auto left = std::make_shared<uint64_t>(len);
+    auto at = std::make_shared<uint64_t>(off);
+    rq.source = [left, at, fd](socketley::http_body_give give)
+    {
+        if (*left == 0)
+        {
+            give(true, {});
+            return;
+        }
+        static thread_local std::string piece;
+        piece.resize(std::min<uint64_t>(*left, body_piece));
+        const ssize_t n = ::pread(*fd, piece.data(), piece.size(), static_cast<off_t>(*at));
+        if (n <= 0)
+        {
+            give(false, {});
+            return;
+        }
+        *at += static_cast<uint64_t>(n);
+        *left -= static_cast<uint64_t>(n);
+        give(true, std::string_view(piece.data(), static_cast<size_t>(n)));
+    };
+}
+
+// ─── put_file ───────────────────────────────────────────────────────────────
+
+std::shared_ptr<put_file_op> put_file(socketley::http_peer& peer, put_file_spec spec, std::function<void(put_file_result)> done)
+{
+    auto op = std::make_shared<put_file_op>(peer, std::move(spec), std::move(done));
+    op->start();
+    return op;
+}
+
+put_file_op::put_file_op(socketley::http_peer& peer, put_file_spec spec, std::function<void(put_file_result)> done)
+    : m_peer(peer), m_spec(std::move(spec)), m_done(std::move(done))
+{
+    // S3 takes at most 10,000 parts of at least 5 MiB, the last excepted.
+    m_part = std::max<uint64_t>({m_spec.part_size, 5ull << 20, (m_spec.size + 9999) / 10000});
+}
+
+std::string put_file_op::head(std::string_view method, const std::string& query,
+                              std::vector<std::pair<std::string, std::string>> headers, int64_t length) const
+{
+    return signed_head(m_spec.target, m_spec.cred, method, m_spec.path, query, std::move(headers), length, m_spec.agent);
+}
+
+void put_file_op::start()
+{
+    if (m_spec.size > m_spec.multipart_above)
+        begin();
+    else
+        whole();
+}
+
+void put_file_op::finish(put_file_result r)
+{
+    if (m_cancelled)
+        return;
+    auto done = std::move(m_done);
+    m_done = {};
+    if (done)
+        done(std::move(r));
+}
+
+void put_file_op::whole()
+{
+    auto headers = m_spec.headers;
+    headers.insert(headers.end(), m_spec.condition.begin(), m_spec.condition.end());
+    socketley::http_request rq;
+    rq.head = head("PUT", {}, std::move(headers), static_cast<int64_t>(m_spec.size));
+    rq.answer_secs = m_spec.answer_secs;
+    body_from_file(rq, m_spec.fd, 0, m_spec.size, m_spec.target.tls);
+    auto self = shared_from_this();
+    m_peer.exchange(std::move(rq), [self](socketley::http_answer a)
+    {
+        put_file_result r;
+        r.ok = a.status / 100 == 2;
+        r.etag = std::string(a.header("etag"));
+        r.last = std::move(a);
+        self->finish(std::move(r));
+    });
+}
+
+void put_file_op::begin()
+{
+    socketley::http_request rq;
+    rq.head = head("POST", "uploads=", m_spec.headers, 0);
+    rq.answer_secs = m_spec.answer_secs;
+    auto self = shared_from_this();
+    m_peer.exchange(std::move(rq), [self](socketley::http_answer a)
+    {
+        if (self->m_cancelled)
+            return;
+        self->m_upload_id = element_text(a.body, "UploadId");
+        if (a.status / 100 != 2 || self->m_upload_id.empty())
+        {
+            put_file_result r;
+            r.last = std::move(a);
+            self->finish(std::move(r));
+            return;
+        }
+        self->part();
+    });
+}
+
+void put_file_op::part()
+{
+    // A file that changed under the upload would be assembled from two versions of itself.
+    if (m_spec.unchanged && !m_spec.unchanged())
+    {
+        abort_upload();
+        put_file_result r;
+        r.why = "changed while it was carried";
+        finish(std::move(r));
+        return;
+    }
+    const uint64_t n = m_etags.size() + 1;
+    const uint64_t off = (n - 1) * m_part;
+    const uint64_t len = std::min(m_part, m_spec.size - off);
+    std::string query = "partNumber=" + std::to_string(n) + "&uploadId=";
+    socketley::http::url_encode_to(query, m_upload_id, false);
+    socketley::http_request rq;
+    rq.head = head("PUT", query, {}, static_cast<int64_t>(len));
+    rq.answer_secs = m_spec.answer_secs;
+    body_from_file(rq, m_spec.fd, off, len, m_spec.target.tls);
+    auto self = shared_from_this();
+    m_peer.exchange(std::move(rq), [self](socketley::http_answer a)
+    {
+        if (self->m_cancelled)
+            return;
+        const std::string etag(a.header("etag"));
+        if (a.status / 100 != 2 || etag.empty())
+        {
+            self->abort_upload();
+            put_file_result r;
+            r.last = std::move(a);
+            self->finish(std::move(r));
+            return;
+        }
+        self->m_etags.push_back(etag);
+        if (self->m_etags.size() * self->m_part >= self->m_spec.size)
+            self->complete();
+        else
+            self->part();
+    });
+}
+
+void put_file_op::complete()
+{
+    std::string xml = "<CompleteMultipartUpload>";
+    for (size_t i = 0; i < m_etags.size(); ++i)
+        xml += "<Part><PartNumber>" + std::to_string(i + 1) + "</PartNumber><ETag>" + m_etags[i] + "</ETag></Part>";
+    xml += "</CompleteMultipartUpload>";
+    std::string query = "uploadId=";
+    socketley::http::url_encode_to(query, m_upload_id, false);
+    auto headers = m_spec.condition;
+    headers.emplace_back("content-type", "application/xml");
+    socketley::http_request rq;
+    rq.head = head("POST", query, std::move(headers), static_cast<int64_t>(xml.size()));
+    rq.body = std::move(xml);
+    rq.answer_secs = m_spec.answer_secs;
+    auto self = shared_from_this();
+    m_peer.exchange(std::move(rq), [self](socketley::http_answer a)
+    {
+        if (self->m_cancelled)
+            return;
+        put_file_result r;
+        // S3 may answer 200 and still say in the body that the upload failed.
+        r.ok = a.status / 100 == 2 && a.body.find("<Error>") == std::string::npos;
+        if (!r.ok)
+            self->abort_upload();
+        r.etag = element_text(a.body, "ETag");
+        // The XML writes the quotes an ETag has as entities.
+        for (size_t q; (q = r.etag.find("&quot;")) != std::string::npos;)
+            r.etag.replace(q, 6, "\"");
+        r.last = std::move(a);
+        self->finish(std::move(r));
+    });
+}
+
+void put_file_op::abort_upload()
+{
+    // The parts sent are taken away rather than left to hold space until the endpoint expires them.
+    if (m_upload_id.empty() || m_peer.busy())
+        return;
+    std::string query = "uploadId=";
+    socketley::http::url_encode_to(query, m_upload_id, false);
+    socketley::http_request rq;
+    rq.head = head("DELETE", query, {}, -1);
+    m_upload_id.clear();
+    m_peer.exchange(std::move(rq), [](socketley::http_answer) {});
 }
 
 }   // namespace socketley::storage
