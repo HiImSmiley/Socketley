@@ -17,6 +17,7 @@
 #include "runtime/stream/stream_partitioner.h"
 #include "runtime/stream/stream_quota.h"
 #include "runtime/stream/stream_topics.h"
+#include "runtime/stream/stream_txn.h"
 #include "shared/ipc/stream_command.h"
 #include "shared/persist/segment_log_batch.h"
 
@@ -994,4 +995,128 @@ TEST_CASE("a stream's internal verbs are taken from its own shards and nodes and
     CHECK(public_verbs == 255 - std::size(internal));
     CHECK(ss::may_send(verb::topics, "w", "s"));
     CHECK(ss::may_send(verb::topic_create, "w", "s"));
+}
+
+// ─── transactions under transaction.version 2 (KIP-890 part 2) ──────────────
+
+namespace
+{
+namespace tx = socketley::stream::txn;
+namespace kerr = socketley::kafka::err;
+tx::meta txn_at(tx::status s, int64_t pid, int16_t epoch)
+{
+    tx::meta m;
+    m.id = "t1";
+    m.producer_id = pid;
+    m.epoch = epoch;
+    m.state = s;
+    m.client_tv = 2;
+    return m;
+}
+int16_t end_v2(const tx::meta& m, bool commit, int64_t pid, int16_t epoch, bool& prepare)
+{
+    prepare = true;   // set by the decision either way
+    return tx::decide_end_v2(m, commit, pid, epoch, prepare);
+}
+}   // namespace
+
+TEST_CASE("KIP-890 v2: the transaction's own producer ends it; an end asked again by the epoch it raised from is answered")
+{
+    bool prepare = false;
+    // Ongoing at epoch 5: the producer's own end prepares it, commit or abort.
+    const tx::meta open = txn_at(tx::status::ongoing, 7, 5);
+    CHECK(end_v2(open, true, 7, 5, prepare) == kerr::none);
+    CHECK(prepare);
+    CHECK(end_v2(open, false, 7, 5, prepare) == kerr::none);
+    CHECK(prepare);
+    // The end raised the epoch to 6. Its retry names 5: answered as the end it repeats, nothing prepared again.
+    const tx::meta committed = txn_at(tx::status::complete_commit, 7, 6);
+    CHECK(end_v2(committed, true, 7, 5, prepare) == kerr::none);
+    CHECK_FALSE(prepare);
+    CHECK(end_v2(committed, false, 7, 5, prepare) == kerr::invalid_txn_state);
+    const tx::meta aborted = txn_at(tx::status::complete_abort, 7, 6);
+    CHECK(end_v2(aborted, false, 7, 5, prepare) == kerr::none);
+    CHECK_FALSE(prepare);
+    CHECK(end_v2(aborted, true, 7, 5, prepare) == kerr::invalid_txn_state);
+    // Asked again while its markers are still being written: the same end waits, the other is refused.
+    const tx::meta preparing = txn_at(tx::status::prepare_commit, 7, 6);
+    CHECK(end_v2(preparing, true, 7, 5, prepare) == kerr::concurrent_transactions);
+    CHECK(end_v2(preparing, false, 7, 5, prepare) == kerr::invalid_txn_state);
+    // A retry of an end that never reached completion or preparation is no retry: fenced.
+    CHECK(end_v2(txn_at(tx::status::ongoing, 7, 6), true, 7, 5, prepare) == kerr::producer_fenced);
+    // The producer's own epoch while the markers are written: not yet.
+    CHECK(end_v2(preparing, true, 7, 6, prepare) == kerr::concurrent_transactions);
+}
+
+TEST_CASE("KIP-890 v2: an abort of nothing begun raises the epoch, a commit of nothing is refused, others are fenced")
+{
+    bool prepare = false;
+    for (const tx::status s : {tx::status::empty, tx::status::complete_commit, tx::status::complete_abort})
+    {
+        CAPTURE(static_cast<int>(s));
+        const tx::meta m = txn_at(s, 7, 6);
+        CHECK(end_v2(m, false, 7, 6, prepare) == kerr::none);
+        CHECK(prepare);
+        CHECK(end_v2(m, true, 7, 6, prepare) == kerr::invalid_txn_state);
+        CHECK_FALSE(prepare);
+    }
+    const tx::meta open = txn_at(tx::status::ongoing, 7, 6);
+    // Two epochs behind (a zombie of the end before the last) and one ahead: fenced; another id: not this one's.
+    CHECK(end_v2(open, true, 7, 4, prepare) == kerr::producer_fenced);
+    CHECK_FALSE(prepare);
+    CHECK(end_v2(open, true, 7, 7, prepare) == kerr::producer_fenced);
+    CHECK(end_v2(open, true, 8, 6, prepare) == kerr::invalid_producer_id_mapping);
+}
+
+TEST_CASE("KIP-890 v2: an end past the last epoch moves to the next producer id, and a retry by the old id is answered")
+{
+    bool prepare = false;
+    // Before the end: epoch at the limit, the next id chosen; the client goes on with it at epoch 0.
+    tx::meta m = txn_at(tx::status::ongoing, 7, INT16_MAX);
+    m.next_producer_id = 9;
+    CHECK(tx::after_end(m) == std::pair<int64_t, int16_t>{9, 0});
+    // Completed: the id moved to 9 at 0, the one it moved from kept for the retry.
+    m.state = tx::status::complete_commit;
+    m.producer_id = 9;
+    m.epoch = 0;
+    m.next_producer_id = -1;
+    m.prev_producer_id = 7;
+    CHECK(tx::after_end(m) == std::pair<int64_t, int16_t>{9, 0});
+    CHECK(end_v2(m, true, 7, INT16_MAX, prepare) == kerr::none);
+    CHECK_FALSE(prepare);
+    CHECK(end_v2(m, false, 7, INT16_MAX, prepare) == kerr::invalid_txn_state);
+    // Once the new id has begun a transaction, the old one is no retry any more.
+    m.state = tx::status::ongoing;
+    CHECK(end_v2(m, true, 7, INT16_MAX, prepare) == kerr::invalid_producer_id_mapping);
+    // Without a roll the producer goes on with its own id at the raised epoch.
+    CHECK(tx::after_end(txn_at(tx::status::complete_abort, 7, 6)) == std::pair<int64_t, int16_t>{7, 6});
+}
+
+TEST_CASE("KIP-890 v2: the client's version and both producer ids live through __transaction_state, an older value reads without them")
+{
+    tx::meta m = txn_at(tx::status::complete_commit, 7, 6);
+    m.partitions = {{"orders", 0}, {"orders", 3}, {"audit", 1}};
+    m.groups = {"g1"};
+    m.next_producer_id = 11;
+    m.prev_producer_id = 5;
+    m.started_ms = 1000;
+    m.updated_ms = 2000;
+    const std::string v = tx::log_value(m);
+    tx::meta back;
+    REQUIRE(tx::parse_log_value(v, back));
+    CHECK(back.producer_id == 7);
+    CHECK(back.epoch == 6);
+    CHECK(back.state == tx::status::complete_commit);
+    CHECK(back.partitions == m.partitions);
+    CHECK(back.groups == m.groups);
+    CHECK(back.client_tv == 2);
+    CHECK(back.next_producer_id == 11);
+    CHECK(back.prev_producer_id == 5);
+    // A value written before part 2 ends after the groups: transaction.version 1's, no ids to move to or from.
+    tx::meta old;
+    REQUIRE(tx::parse_log_value(std::string_view(v).substr(0, v.size() - 18), old));
+    CHECK(old.groups == m.groups);
+    CHECK(old.client_tv == 0);
+    CHECK(old.next_producer_id == -1);
+    CHECK(old.prev_producer_id == -1);
 }

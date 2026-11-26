@@ -5845,6 +5845,7 @@ project "test_stream"
     }
 
     files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
+            "socketley/runtime/stream/stream_txn.cpp",
             "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_consumer_groups.cpp",
             "socketley/runtime/stream/stream_consumer_protocol.cpp",
             "socketley/runtime/stream/stream_topics.cpp",

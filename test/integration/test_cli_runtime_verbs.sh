@@ -8,6 +8,8 @@
 #   * an older form (db-query, mqtt-sessions, metrics <rt> query, mqtt-passwd) that no longer answers as the new one does
 #   * a runtime named as its type's command (metrics) not reached by its verbs
 #   * the lifecycle not reachable by a runtime's name, or a verb of no type taken silently
+#   * a stream's share-groups or nodes not answering after its name, or a nodes subcommand taking a flag it does not
+#     know (or a throttle of 0) instead of giving its usage
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -79,6 +81,26 @@ printf 'pw\n' | S mqtt passwd "$T/users" alice >/dev/null 2>&1
 has "mqtt passwd writes the users file" "$(cat "$T/users" 2>/dev/null)" '^alice:'
 printf 'pw\n' | S mqtt-passwd "$T/users2" alice >/dev/null 2>&1
 has "as mqtt-passwd did" "$(cat "$T/users2" 2>/dev/null)" '^alice:'
+
+# ── a stream's share groups and nodes ───────────────────────────────────────
+# share-groups and nodes are a stream's verbs, said after its name: what they answer on one node, and the usage for a
+# word or flag a subcommand does not take, refused before any shard is asked.
+S create stream st -p $((P+6)) --anonymous -s >/dev/null
+for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$((P+6)) " && break; sleep 0.1; done
+has "a stream's help names share-groups" "$(S st help 2>&1)" 'share-groups \[group\]'
+has "and nodes with its subcommands" "$(S st help 2>&1)" 'nodes \[promote\|reload\|drain <node>'
+out=$(S st share-groups 2>&1); rc=$?
+expect "a stream's share groups, none yet" "$rc $out" "0 no share group"
+out=$(S st share-groups orders 2>&1); rc=$?
+expect "and a share group it does not know" "$rc $out" "1 no share group called orders"
+out=$(S st nodes 2>&1); rc=$?
+has "nodes on a stream of one node says it is no cluster" "$rc $out" '^1 error: the stream is no cluster'
+for words in "balance --bogus" "balance --throttle 0" "balance --throttle x" "drain" "drain c --dry-run" \
+             "undrain c --throttle 5" "remove" "remove c d" "reload --dry-run" "promote --throttle 5"; do
+    out=$(S st nodes $words 2>&1); rc=$?
+    has "nodes $words: its usage, refused" "$rc $out" '^1 usage: socketley <stream> nodes \[promote\|reload'
+done
+S st remove >/dev/null 2>&1
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

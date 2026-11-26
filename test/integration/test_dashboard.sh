@@ -19,6 +19,8 @@
 #                import, stop, start and remove a runtime as the CLI would
 #   the log      a worker's lines come through the daemon named by runtime,
 #                its stderr still gets them, and a reader asks for what is new
+#   stream P3    a stream's Tier, Mirrors, Share groups and Nodes panels run
+#                its tier, mirror, share-groups and nodes verbs, the CLI's text
 #   domains      the entrance's routes, a certificate's names and days, a zone
 #                read, edited (served at once), refused when it does not parse
 #                or is no dns runtime's, and only from the page
@@ -292,6 +294,23 @@ expect "and lists the rule" "$(run '{"args":["verb","dres","block"]}' | j "'deny
 expect "a resolver's refusal comes back with its words" "$(run '{"args":["verb","dres","frobnicate"]}' | j "d['code'] != 0 and 'no verb' in d['out']")" True
 has "the page has the Resolver dialog" "$(curl -s "$U/")" "async function resolverDlg("
 run '{"args":["remove","dres"]}' >/dev/null
+# A stream's P3 panels -- Tier, Mirrors, Share groups, Nodes -- each show one verb's text, read only, through
+# `stream <name> <verb>`: the page names the verb, and what the page's command answers is the CLI's text.
+run "{\"args\":[\"create\",\"stream\",\"dstr\",\"-p\",\"$((P+8))\",\"--anonymous\",\"-s\"]}" >/dev/null
+for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$((P+8)) " && break; sleep 0.1; done
+page=$(curl -s "$U/")
+for panel in "Tier|'tier', 'status'" "Mirrors|'mirror', 'list'" "Share groups|'share-groups'" "Nodes|'nodes'"; do
+    label=${panel%%|*}; words=${panel#*|}
+    has "the page has a stream's $label panel, running its verb" "$page" "label: '$label', full: true, fn: () => streamText(r, [$words]"
+    args=$(tr -d "' " <<<"$words" | tr ',' ' ')
+    json=$(python3 -c 'import json,sys; print(json.dumps({"args": ["stream", "dstr"] + sys.argv[1:]}))' $args)
+    got=$(run "$json" | j "d['out'].strip()")
+    want=$("$BIN" stream dstr $args 2>&1)
+    if [ -n "$got" ] && [ "$got" = "$want" ]; then ok "and the $label panel's command answers the CLI's text"
+    else bad "and the $label panel's command answers the CLI's text" "page '${got:0:200}' cli '${want:0:200}'"; fi
+done
+has "the panels' dialog shows a verb's text read only" "$page" "async function streamText(r, verb, title, empty)"
+run '{"args":["remove","dstr"]}' >/dev/null
 expect "a word with a tab is refused" "$(code -b "$T/jar" -H 'X-Socketley-Dashboard: 1' -d '{"args":["create","server","a\tb"]}' "$U/api/run")" 400
 # A space travels inside its word, so the daemon judges the one name and makes neither half of it.
 expect "a word with a space arrives as one" \
