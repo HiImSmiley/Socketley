@@ -972,6 +972,7 @@ void object_store::remove_versioned(std::string bucket_name, std::string key, st
     const bool lc = cause == change_cause::lifecycle;
     const bool heal = cause == change_cause::heal;
     const std::string source_version = who.source_version;
+    const std::string moved_to = who.moved_to;
     const bool cluster = who.cluster;
     const std::string cluster_text = who.stamp;
     const auto stage = [this, v, b, lc, heal, who = std::move(who)](bool marker)
@@ -1024,6 +1025,8 @@ void object_store::remove_versioned(std::string bucket_name, std::string key, st
         v->meta = object_meta{};
         v->meta.mtime_ms = static_cast<int64_t>(now_ms());
         v->meta.md5      = md5_of({});
+        if (!moved_to.empty())
+            v->meta.extra.emplace_back(std::string(moved_to_extra), moved_to);
         // Another node's marker is the one it made, which this node may have already or have removed since.
         cluster_stamp cs;
         const bool exact = cluster && parse_cluster_stamp(cluster_text, cs);

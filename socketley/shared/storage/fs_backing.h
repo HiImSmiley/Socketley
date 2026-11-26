@@ -205,6 +205,9 @@ struct version_entry
     // A delete marker: the file was removed then.
     bool        deleted{false};
     bool        latest{false};
+    // The key the version is kept under, where it is one of an earlier name the file was renamed from in a bucket
+    // that keeps versions; empty for the file's own key.
+    std::string key;
 };
 
 struct entry
@@ -502,7 +505,8 @@ public:
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
     // ─── Versions (fs_versions) ─────────────────────────────────────────────
-    // A file's versions, newest first, in a bucket that keeps them (one entry, its latest, in one that does not).
+    // A file's versions, newest first, in a bucket that keeps them (one entry, its latest, in one that does not);
+    // across a rename, those of the names it had before too, each with the key it is kept under.
     virtual void versions(const who& w, const share& s, std::string key,
                           std::function<void(fs_err, std::vector<version_entry>)> cb)
     {

@@ -420,6 +420,9 @@ struct change_origin
     bool        drive_move{false};
     // The directory lease the change's own client holds on the key's folder, which the change does not break.
     std::string parent_lease{};
+    // A delete marker a rename puts in front of the old name in a bucket that keeps versions: the key the file went
+    // to (moved_to_extra).
+    std::string moved_to{};
 };
 
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.

@@ -447,6 +447,22 @@ std::string_view replica_source_of(const object_meta& m)
     return {};
 }
 
+std::string_view moved_to_of(const object_meta& m)
+{
+    for (const auto& [n, v] : m.extra)
+        if (n == moved_to_extra)
+            return v;
+    return {};
+}
+
+std::string_view moved_from_of(const object_meta& m)
+{
+    for (const auto& [n, v] : m.extra)
+        if (n == moved_from_extra)
+            return v;
+    return {};
+}
+
 namespace
 {
 

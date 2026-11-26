@@ -10,6 +10,8 @@
 #   * a listing at a time that shows a file made later, or not one deleted later
 #   * a write to an @GMT path taken (it is the past: MEDIA_WRITE_PROTECTED)
 #   * a rename refused in a bucket that keeps versions, or one that loses the old name's versions or the stream
+#   * a renamed file whose Previous Versions stop at the rename (its versions under the old name not reached, or
+#     not read from there), or whose old name shows in #recycle or the WebDAV trash as if it had been deleted
 #   * a deleted file missing from #recycle, its bytes not the last ones, a rename out that does not bring it back
 #     (S3 GET), a delete in #recycle that leaves a version behind
 #   * a #recycle view in a bucket that keeps no versions, or anything written into it
@@ -87,7 +89,10 @@ check "a bucket without versions has no #recycle" "$(smb "$ANN" plain SMB3 'ls' 
 check "no-recycle_name hides it" "$(smb "$ANN" norecycle SMB3 'ls' | grep -c '#recycle')" 0
 
 # A rename in a bucket that keeps versions: the new name is the file, with its stream; the old name's versions stay.
-echo "renamed" > "$T/rn"; echo "its stream" > "$T/rs"
+echo "early" > "$T/re"; echo "renamed" > "$T/rn"; echo "its stream" > "$T/rs"
+# Over S3, which a drive's window of saves (versions =) does not fold into the next save.
+s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/re" "$U/fotos/before.txt"
+sleep 2.2
 smb "$ANN" fotos SMB3 "put $T/rn before.txt; put $T/rs before.txt:note" >/dev/null
 rn=$(smb "$ANN" fotos SMB3 'rename before.txt after.txt')
 check "a rename in a bucket that keeps versions is taken" "$(grep -c NT_STATUS_ <<<"$rn")" 0
@@ -95,6 +100,12 @@ check "the new name has the file" "$(s3 "$ANN" "$U/fotos/after.txt")" renamed
 check "the old name is gone over S3" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/before.txt")" 404
 check "and keeps its version behind a delete marker" "$([ "$(versions_of before.txt)" -ge 1 ] && echo kept)" kept
 check "the stream went with the file" "$(rm -f "$T/rs2"; smb "$ANN" fotos SMB3 "get after.txt:note $T/rs2" >/dev/null; cat "$T/rs2" 2>/dev/null)" "its stream"
+# Its past goes with it (share_P76 8.2.3): Previous Versions of the new name reach the versions kept under the old.
+mapfile -t rsnaps < <(smb "$ANN" fotos SMB3 'allinfo after.txt' | grep -oE '@GMT-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{2}\.[0-9]{2}\.[0-9]{2}' | sort -u)
+check "Previous Versions of the renamed file reach back past the rename" "$([ "${#rsnaps[@]}" -ge 2 ] && echo yes || echo "${#rsnaps[@]}")" yes
+check "its oldest @GMT path reads what it held under the old name" "$(rm -f "$T/re2"; smb "$ANN" fotos SMB3 "get ${rsnaps[0]:-none}\\after.txt $T/re2" >/dev/null; cat "$T/re2" 2>/dev/null)" early
+check "a renamed file is not in #recycle" "$(smb "$ANN" fotos SMB3 'ls #recycle\*' | grep -c ' before.txt ')" 0
+check "nor in the WebDAV trash" "$(dav "$ANN" "$U/~dav/fotos/?trash" | grep -c 'before.txt')" 0
 
 # A user's saves within the window keep one version; versions = 0 keeps each.
 for i in 1 2 3; do echo "save $i" > "$T/s"; smb "$ANN" fotos SMB3 "put $T/s saved.txt" >/dev/null; done

@@ -2755,7 +2755,8 @@ void storage_run::dav_trash(const std::shared_ptr<conn>& c, std::string bucket, 
                     if (raw->deleted)
                         raw->out += ",\"size\":0}";
                     raw->key = it.key;
-                    raw->deleted = is_delete_marker(it.meta);
+                    // A marker a rename left (moved_to_extra) names where the file went: it is not in the trash.
+                    raw->deleted = is_delete_marker(it.meta) && moved_to_of(it.meta).empty();
                     if (raw->deleted)
                     {
                         raw->out += raw->first ? "{" : ",{";

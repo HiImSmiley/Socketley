@@ -4357,20 +4357,70 @@ void storage_backing::versions(const fs::who& w, const fs::share& s, std::string
         return;
     }
     auto out = std::make_shared<std::vector<fs::version_entry>>();
-    auto wk = std::make_shared<version_walk>();
-    wk->bucket = s.bucket;
-    wk->q.prefix = key;
-    wk->limit = 10000;
-    // The key sorts first among those it is a prefix of; past its versions there is nothing more of it.
-    wk->each = [out, key](const version_item& it)
+    // The key's versions, then, where its newest version a rename made names the key it came from (moved_from_extra),
+    // that key's versions from before the rename -- those behind the delete marker naming where the file went -- and
+    // so on, up to moved_chain_max names back (share_P76 8.2.3).
+    auto step = std::make_shared<std::function<void(std::string, std::string, size_t)>>();
+    std::weak_ptr<std::function<void(std::string, std::string, size_t)>> weak = step;
+    *step = [this, s, out, cb, weak](std::string at, std::string went_to, size_t links)
     {
-        if (it.prefix || it.key != key)
-            return it.key < key || it.prefix;
-        out->push_back(version_of_item(it));
-        return true;
+        auto self = weak.lock();
+        struct state
+        {
+            bool past{false};
+            std::string from;
+        };
+        auto stt = std::make_shared<state>();
+        stt->past = went_to.empty();
+        auto wk = std::make_shared<version_walk>();
+        wk->bucket = s.bucket;
+        wk->q.prefix = at;
+        wk->limit = 10000;
+        // The key sorts first among those it is a prefix of; past its versions there is nothing more of it.
+        wk->each = [out, at, went_to, stt](const version_item& it)
+        {
+            if (it.prefix || it.key != at)
+                return it.key < at || it.prefix;
+            if (!stt->past)
+            {
+                // An earlier name's versions newer than the rename are another file's, made under it since.
+                stt->past = is_delete_marker(it.meta) && moved_to_of(it.meta) == went_to;
+                return true;
+            }
+            fs::version_entry v = version_of_item(it);
+            if (!went_to.empty())
+            {
+                v.key = at;
+                v.latest = false;
+            }
+            if (stt->from.empty() && !is_delete_marker(it.meta))
+                stt->from = std::string(moved_from_of(it.meta));
+            out->push_back(std::move(v));
+            return true;
+        };
+        wk->done = [out, cb, at, stt, links, self](st r)
+        {
+            if (r != st::ok)
+            {
+                cb(err_of(r), {});
+                return;
+            }
+            if (!stt->from.empty() && stt->from != at && links < moved_chain_max && self)
+            {
+                (*self)(stt->from, at, links + 1);
+                return;
+            }
+            // Newest first over every name; the key's own come first among those of one moment.
+            std::stable_sort(out->begin(), out->end(), [](const fs::version_entry& a, const fs::version_entry& b)
+            {
+                return a.mtime_ms > b.mtime_ms;
+            });
+            cb(fs::fs_err::ok, std::move(*out));
+        };
+        walk_versions(m_run, wk);
     };
-    wk->done = [out, cb](st r) { cb(err_of(r), std::move(*out)); };
-    walk_versions(m_run, wk);
+    // The walk holds its step (self) until it is over.
+    (*step)(key, {}, 0);
 }
 
 void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max,
@@ -4459,12 +4509,30 @@ void storage_backing::read_version(const fs::who& w, const fs::share& s, std::st
                                    uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
 {
     auto c = judge(w, s);
-    m_run.m_store.open_version(s.bucket, key, version_id, 0, [this, c, s, key, off, len, dst, cb](open_result o)
+    m_run.m_store.open_version(s.bucket, key, version_id, 0, [this, w, c, s, key, version_id, off, len, dst, cb](open_result o)
     {
         if (o.status != st::ok)
         {
             if (o.fd >= 0)
                 m_run.m_loop.close_fd(o.fd);
+            // One of a name the file had before a rename is kept under that name: found through the file's versions,
+            // and read from there.
+            if (o.status == st::no_such_version || o.status == st::no_such_key)
+            {
+                versions(w, s, key, [this, w, s, version_id, off, len, dst, cb, st0 = o.status](
+                             fs::fs_err e, std::vector<fs::version_entry> vs)
+                {
+                    const auto it = std::find_if(vs.begin(), vs.end(), [&](const fs::version_entry& v)
+                    {
+                        return v.id == version_id && !v.key.empty();
+                    });
+                    if (e != fs::fs_err::ok || it == vs.end())
+                        cb(e != fs::fs_err::ok ? e : err_of(st0), 0);
+                    else
+                        read_version(w, s, it->key, version_id, off, len, dst, cb);
+                });
+                return;
+            }
             cb(err_of(o.status), 0);
             return;
         }
@@ -4538,7 +4606,8 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
         if (it.latest)
         {
             stt->key = it.key;
-            stt->deleted = is_delete_marker(it.meta);
+            // A marker a rename left names where the file went: it was not removed.
+            stt->deleted = is_delete_marker(it.meta) && moved_to_of(it.meta).empty();
             return true;
         }
         if (stt->deleted && it.key == stt->key && !is_delete_marker(it.meta))
@@ -4777,7 +4846,8 @@ void storage_backing::restore(const fs::who& w, const fs::share& s, std::string 
         }
         // Otherwise its bytes, a new latest version, as an S3 CopyObject of it would make.
         object_meta meta;
-        m_run.m_store.copy(s.bucket, key, version_id, s.bucket, key, std::move(meta), checksum_algo::none,
+        m_run.m_store.copy(s.bucket, want->key.empty() ? key : want->key, version_id, s.bucket, key, std::move(meta),
+                           checksum_algo::none,
                            [this, s, key, cb](put_result pr)
         {
             if (pr.status == st::ok)
@@ -6445,8 +6515,9 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
             }
             // A bucket that keeps versions keeps the file's under its old name, which the store's move cannot: the new
             // name is a copy of the file as it is -- its metadata, tags, file id and fs part, so its streams and attributes
-            // go with it -- and the old name gets a delete marker, its versions behind it (share_P76 8.2.3's marker naming
-            // the new key is not there yet). A body stored sealed, packed or in a tier is not copied so.
+            // go with it -- naming the key it came from, and the old name gets a delete marker naming the key it went to,
+            // its versions behind it (share_P76 8.2.3): the file's earlier versions are found through the two, and it is
+            // not in the recycle view. A body stored sealed, packed or in a tier is not copied so.
             if (m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
             {
                 if (is_encrypted(m) || is_compressed(m) || is_tiered(m))
@@ -6475,6 +6546,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                         // The same file: its id (recorded, or the one its old name gives), under which its streams lie.
                         set_file_id(meta, file_id_of(o.meta, s.bucket, from));
                         set_fs_extra(meta, o.fs);
+                        meta.extra.emplace_back(std::string(moved_from_extra), from);
                         m_run.m_store.copy(s.bucket, from, std::string(), s.bucket, to, std::move(meta),
                                            checksum_algo::none, [this, s, from, to, cb](put_result pr)
                         {
@@ -6484,12 +6556,15 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                                 return;
                             }
                             m_run.notify_put(s.bucket, to, pr.meta);
+                            // The marker as before (it breaks the old name's leases as a delete does), naming the key.
+                            change_origin gone;
+                            gone.moved_to = to;
                             m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, cb](remove_result rr)
                             {
                                 if (rr.status == st::ok)
                                     m_run.notify_delete(s.bucket, from);
                                 cb(err_of(rr.status));
-                            });
+                            }, false, std::move(gone));
                         }, moved_origin(m_run.origin_of(*c), w), object_store::copy_as::same_file);
                     });
                 };

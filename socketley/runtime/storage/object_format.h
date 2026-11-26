@@ -489,6 +489,16 @@ inline constexpr std::string_view replica_version_extra = "x-socketley-replica-v
 // That id, empty for anything but a replica.
 std::string_view replica_source_of(const object_meta& m);
 
+// A rename in a bucket that keeps versions (share_P76 8.2.3): the old name's delete marker names the key the file went
+// to, so its versions stay and the file is not in the recycle view, and the new name's version names the key it came
+// from, which its earlier versions are found under (fs_versions follows the chain, up to moved_chain_max links).
+inline constexpr std::string_view moved_to_extra = "x-socketley-moved-to";
+inline constexpr std::string_view moved_from_extra = "x-socketley-moved-from";
+inline constexpr size_t moved_chain_max = 16;
+// Those keys, empty where the version was not made by a rename.
+std::string_view moved_to_of(const object_meta& m);
+std::string_view moved_from_of(const object_meta& m);
+
 // The extra entry of a write another node of the cluster made: the version that node gave it and the time it was
 // written there, which every node keeps, so all of them hold the same versions of the same writes.
 inline constexpr std::string_view cluster_extra = "x-socketley-cluster";
