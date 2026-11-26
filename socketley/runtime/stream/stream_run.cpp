@@ -145,6 +145,8 @@ bool stream_run::start(std::string& why)
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;
+    if (m_shard == 0 && !open_meta(why))
+        return false;
     if (!open_partitions(why) || !open_offsets(why))
         return false;
     if (const std::string path(m_owner.get_notify_targets()); !path.empty())
@@ -306,6 +308,8 @@ void stream_run::stop()
         m_web->stop();
     if (m_notify)
         m_notify->stop();
+    // Answers still waiting for a sync are let go: their connections close with the run.
+    m_meta.close();
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -1384,6 +1388,75 @@ void stream_run::sweep_doomed()
     remove_doomed(std::move(dirs));
 }
 
+bool stream_run::open_meta(std::string& why)
+{
+    // The journal is the topics on the disk; a stream from before it, whose file alone held them, has its file's
+    // topics written in as the journal's first records.
+    topic_store replayed;
+    replayed.set_path(m_topics.path());
+    bool any = false;
+    const auto apply = [&](std::string_view rec) {
+        any = true;
+        if (rec.starts_with("T "))
+        {
+            topic_meta t;
+            if (topic_store::parse_line(rec.substr(2), t))
+                replayed.put(std::move(t));
+        }
+        else if (rec.starts_with("D "))
+            replayed.erase(rec.substr(2));
+    };
+    // Opened before the ring serves this run: what start writes is synced inline, the ring taken after.
+    if (!m_meta.open(m_state_dir + "/meta/journal", "stream-meta-1", nullptr, apply, why))
+        return false;
+    if (any)
+        m_topics = std::move(replayed);
+    std::vector<std::string> records;
+    for (const auto& [name, t] : m_topics.all())
+    {
+        std::string line = topic_store::line_of(t);
+        if (!any)
+            records.push_back("T " + line);
+        m_meta_lines[name] = std::move(line);
+    }
+    if (!records.empty() && !m_meta.commit(records, why))
+        return false;
+    m_meta.set_io(&m_io);
+    // The siblings read the file: what the journal says, written now.
+    return m_topics.save(why, socketley::durability::none);
+}
+
+bool stream_run::save_topics(std::string& why)
+{
+    if (!m_meta.is_open())
+        return m_topics.save(why);
+    std::vector<std::string> records;
+    std::map<std::string, std::string> now;
+    for (const auto& [name, t] : m_topics.all())
+    {
+        std::string line = topic_store::line_of(t);
+        if (auto it = m_meta_lines.find(name); it == m_meta_lines.end() || it->second != line)
+            records.push_back("T " + line);
+        now.emplace(name, std::move(line));
+    }
+    for (const auto& [name, line] : m_meta_lines)
+        if (!now.contains(name))
+            records.push_back("D " + name);
+    if (!records.empty() && !m_meta.commit(records, why))
+        return false;
+    m_meta_lines = std::move(now);
+    // Rewritten as a snapshot once it holds many more records than topics.
+    if (m_meta.records() > 2 * m_meta_lines.size() + 1000)
+    {
+        std::vector<std::string> snap;
+        snap.reserve(m_meta_lines.size());
+        for (const auto& [name, line] : m_meta_lines)
+            snap.push_back("T " + line);
+        m_meta.compact(snap);
+    }
+    return m_topics.save(why, socketley::durability::none);
+}
+
 bool stream_run::partitions_fit(size_t more, std::string& why) const
 {
     size_t total = 0;
@@ -1563,7 +1636,7 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
         ++load[s];
     }
     m_topics.put(std::move(t));
-    if (!m_topics.save(why))
+    if (!save_topics(why))
     {
         m_topics.erase(name);
         return err::unknown_server_error;
@@ -1613,7 +1686,7 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
     remove_doomed(std::move(doomed));
     const std::string gone(name);
     m_topics.erase(name);
-    if (!m_topics.save(why))
+    if (!save_topics(why))
         return err::unknown_server_error;
     tell_siblings();
     std::string f = "\"topic\":";

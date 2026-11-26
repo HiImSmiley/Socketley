@@ -13,6 +13,7 @@
 
 #include "kafka/kafka_wire.h"
 #include "../../shared/persist/segment_log.h"
+#include "../../shared/persist/replaced_file.h"
 
 namespace socketley::stream
 {
@@ -79,8 +80,13 @@ class topic_store
 public:
     // The file the topics are kept in, read now; false with `why` when it exists and cannot be read.
     bool load(const std::string& path, std::string& why);
-    // Written whole and renamed over the old one, synced with its directory.
-    bool save(std::string& why) const;
+    // Written whole and renamed over the old one, synced with its directory unless `sync` says less (shard 0's
+    // journal is then what holds the topics on the disk, and this file what its siblings read).
+    bool save(std::string& why, socketley::durability sync = socketley::durability::data_and_dir) const;
+    // One topic as a line of the file, and back.
+    static std::string line_of(const topic_meta& t);
+    static bool parse_line(std::string_view line, topic_meta& t);
+    void set_path(std::string path) { m_path = std::move(path); }
     const std::string& path() const { return m_path; }
 
     const topic_meta* find(std::string_view name) const;

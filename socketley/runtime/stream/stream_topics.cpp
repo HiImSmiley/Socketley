@@ -402,6 +402,64 @@ std::string topic_store::id_base64(const socketley::kafka::uuid& id)
     return socketley::uuid::base64url(id);
 }
 
+bool topic_store::parse_line(std::string_view line, topic_meta& t)
+{
+    std::vector<std::string_view> f;
+    for (size_t i = 0; i < line.size();)
+    {
+        const size_t sp = line.find(' ', i);
+        const size_t e = sp == std::string_view::npos ? line.size() : sp;
+        if (e > i)
+            f.push_back(line.substr(i, e - i));
+        i = e + 1;
+    }
+    if (f.size() < 4 || f[0] != "topic")
+        return false;
+    t = topic_meta{};
+    t.name = unescape(f[1]);
+    if (f[2].size() == 32)
+        for (size_t i = 0; i < 16; ++i)
+        {
+            unsigned v = 0;
+            std::from_chars(f[2].data() + i * 2, f[2].data() + i * 2 + 2, v, 16);
+            t.id[i] = static_cast<uint8_t>(v);
+        }
+    for (size_t i = 0; i < f[3].size();)
+    {
+        const size_t c = f[3].find(',', i);
+        const size_t e = c == std::string_view::npos ? f[3].size() : c;
+        int32_t o = 0;
+        std::from_chars(f[3].data() + i, f[3].data() + e, o);
+        t.owners.push_back(o);
+        i = e + 1;
+    }
+    for (size_t i = 4; i < f.size(); ++i)
+    {
+        if (f[i] == "internal")
+        {
+            t.internal = true;
+            continue;
+        }
+        const size_t eq = f[i].find('=');
+        if (eq == std::string_view::npos)
+            continue;
+        t.configs[unescape(f[i].substr(0, eq))] = unescape(f[i].substr(eq + 1));
+    }
+    return true;
+}
+
+std::string topic_store::line_of(const topic_meta& t)
+{
+    std::string out = "topic " + escape(t.name) + " " + id_text(t.id) + " ";
+    for (size_t i = 0; i < t.owners.size(); ++i)
+        out += (i ? "," : "") + std::to_string(t.owners[i]);
+    if (t.internal)
+        out += " internal";
+    for (const auto& [k, v] : t.configs)
+        out += " " + escape(k) + "=" + escape(v);
+    return out;
+}
+
 bool topic_store::load(const std::string& path, std::string& why)
 {
     m_path = path;
@@ -423,67 +481,22 @@ bool topic_store::load(const std::string& path, std::string& why)
             nl = text.size();
         std::string_view line(text.data() + at, nl - at);
         at = nl + 1;
-        std::vector<std::string_view> f;
-        for (size_t i = 0; i < line.size();)
-        {
-            const size_t sp = line.find(' ', i);
-            const size_t e = sp == std::string_view::npos ? line.size() : sp;
-            if (e > i)
-                f.push_back(line.substr(i, e - i));
-            i = e + 1;
-        }
-        if (f.size() < 4 || f[0] != "topic")
-            continue;
         topic_meta t;
-        t.name = unescape(f[1]);
-        if (f[2].size() == 32)
-            for (size_t i = 0; i < 16; ++i)
-            {
-                unsigned v = 0;
-                std::from_chars(f[2].data() + i * 2, f[2].data() + i * 2 + 2, v, 16);
-                t.id[i] = static_cast<uint8_t>(v);
-            }
-        for (size_t i = 0; i < f[3].size();)
+        if (parse_line(line, t))
         {
-            const size_t c = f[3].find(',', i);
-            const size_t e = c == std::string_view::npos ? f[3].size() : c;
-            int32_t o = 0;
-            std::from_chars(f[3].data() + i, f[3].data() + e, o);
-            t.owners.push_back(o);
-            i = e + 1;
+            std::string n = t.name;
+            m_topics[n] = std::move(t);
         }
-        for (size_t i = 4; i < f.size(); ++i)
-        {
-            if (f[i] == "internal")
-            {
-                t.internal = true;
-                continue;
-            }
-            const size_t eq = f[i].find('=');
-            if (eq == std::string_view::npos)
-                continue;
-            t.configs[unescape(f[i].substr(0, eq))] = unescape(f[i].substr(eq + 1));
-        }
-        m_topics[t.name] = std::move(t);
     }
     return true;
 }
 
-bool topic_store::save(std::string& why) const
+bool topic_store::save(std::string& why, socketley::durability sync) const
 {
     std::string out;
     for (const auto& [name, t] : m_topics)
-    {
-        out += "topic " + escape(name) + " " + id_text(t.id) + " ";
-        for (size_t i = 0; i < t.owners.size(); ++i)
-            out += (i ? "," : "") + std::to_string(t.owners[i]);
-        if (t.internal)
-            out += " internal";
-        for (const auto& [k, v] : t.configs)
-            out += " " + escape(k) + "=" + escape(v);
-        out += "\n";
-    }
-    return socketley::replace_file(m_path, out, socketley::durability::data_and_dir, &why);
+        out += line_of(t) + "\n";
+    return socketley::replace_file(m_path, out, sync, &why);
 }
 
 const topic_meta* topic_store::find(std::string_view name) const

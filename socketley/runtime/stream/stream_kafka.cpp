@@ -2802,6 +2802,38 @@ bool stream_run::connection_allowed(const kconn& c)
     return ++n <= max_connections_per_second;
 }
 
+template <class R>
+bool stream_run::answer_after_meta(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, int32_t corr, R resp,
+                                   std::deque<std::string> keep)
+{
+    if (!m_meta.is_open())
+    {
+        respond(c, api, v, corr, resp);
+        return true;
+    }
+    // The answer's views into `keep` stay where they are: a deque moved keeps its elements in place.
+    auto held = std::make_shared<std::pair<R, std::deque<std::string>>>(std::move(resp), std::move(keep));
+    std::weak_ptr<kconn> weak = c;
+    m_meta.when_durable([this, alive = m_alive, weak, api, v, corr, held](bool ok) {
+        if (!*alive)
+            return;
+        if (!ok)
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) +
+                       ": the metadata journal could not be synced; the change is answered and may not survive a crash")
+                          .c_str());
+        later([this, alive, weak, api, v, corr, held] {
+            if (!*alive)
+                return;
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            respond(cc, api, v, corr, held->first);
+            finish(cc);
+        });
+    });
+    return false;
+}
+
 bool stream_run::producer_id_allowed(const std::string& principal, int32_t& throttle_ms)
 {
     // Each id is state in every partition it writes until it expires: a principal is given 100 a minute.
@@ -2945,8 +2977,7 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             }
         }
     }
-    respond(c, 19, v, corr, resp);
-    return true;
+    return answer_after_meta(c, 19, v, corr, std::move(resp), std::move(keep));
 }
 
 bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -2989,8 +3020,7 @@ bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
     else
         for (const auto& n : q.topic_names)
             one(n, k::uuid{});
-    respond(c, 20, v, corr, resp);
-    return true;
+    return answer_after_meta(c, 20, v, corr, std::move(resp), std::move(keep));
 }
 
 bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -3036,14 +3066,13 @@ bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, i
     if (changed)
     {
         std::string why;
-        if (!m_topics.save(why))
+        if (!save_topics(why))
             LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
         if (!open_partitions(why))
             LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
         tell_siblings();
     }
-    respond(c, 37, v, corr, resp);
-    return true;
+    return answer_after_meta(c, 37, v, corr, std::move(resp), std::move(keep));
 }
 
 bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -3282,8 +3311,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
             resp.responses.push_back({o.error, o.message, o.message.empty(), o.type, o.name});
         if (changed)
             topics_saved();
-        respond(c, 44, v, corr, resp);
-        return true;
+        return answer_after_meta(c, 44, v, corr, std::move(resp), std::move(keep));
     }
     k::AlterConfigsRequest q;
     if (!q.decode(r, v))
@@ -3314,14 +3342,13 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         resp.responses.push_back({o.error, o.message, o.message.empty(), o.type, o.name});
     if (changed)
         topics_saved();
-    respond(c, 33, v, corr, resp);
-    return true;
+    return answer_after_meta(c, 33, v, corr, std::move(resp), std::move(keep));
 }
 
 void stream_run::topics_saved()
 {
     std::string why;
-    if (!m_topics.save(why))
+    if (!save_topics(why))
         LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
     for (const auto& [name, parts] : m_parts)
         if (const topic_meta* t = m_topics.find(name))

@@ -47,6 +47,7 @@
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/segment_log.h"
 #include "../../shared/persist/watched_file.h"
+#include "../../shared/persist/meta_journal.h"
 #include "../../shared/http/session_verifier.h"
 
 class stream_instance;
@@ -516,6 +517,16 @@ private:
     int16_t delete_topic(std::string_view name, std::string& why);
     // `t`'s partitions grown to `count`, each new one given the shard leading the fewest.
     void grow_topic(topic_meta& t, int32_t count);
+    // Shard 0's metadata journal (8.5, one node): `<state>/meta/journal`, a record a topic changed or gone, replayed
+    // at start, synced on the ring; meta/topics is then written without a sync, for the siblings to read.
+    bool open_meta(std::string& why);
+    // The topics as they are now made durable: the journal's records for what changed and the siblings' file, or
+    // on a shard without the journal the file synced as before.
+    bool save_topics(std::string& why);
+    // A Kafka answer that changed metadata, sent once the journal has it on the disk; false when it went to wait.
+    template <class R>
+    bool answer_after_meta(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, int32_t corr, R resp,
+                           std::deque<std::string> keep);
     // Whether `more` partitions fit under the bounds a shard and the runtime hold; `why` when they do not.
     bool partitions_fit(size_t more, std::string& why) const;
     // Directories of deleted partitions removed off the loop; at start, those a stop left behind.
@@ -716,6 +727,9 @@ private:
     bool m_stopped{false};
     // The certificate every port presents with --tls, and with --ca the clients' it checks.
     tls_context m_tls;
+    socketley::meta_journal m_meta;
+    // Each topic's line as the journal last has it, so a save writes only what changed.
+    std::map<std::string, std::string> m_meta_lines;
     // --topics, as last read.
     socketley::watched<std::vector<declared_topic>> m_declared;
     uint64_t m_declared_reads{0};
