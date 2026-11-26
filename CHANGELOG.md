@@ -160,6 +160,11 @@ file holding one keeps the lines read before it, as any refused file does.
 - **ES scrolls and points in time belong to the credential that opened them, within ES's bounds**: another key could
   read or free them (`DELETE /_search/scroll/_all` without a key ended every export); now at most 500 of each are
   open (429), `keep_alive` is at most 24 hours (400), and the open scrolls hold at most five million hits.
+- **A search key's indexes hold on the task routes, and a Typesense scoped key only searches**: `POST /tasks/cancel`
+  and `DELETE /tasks` by a key reached every tenant's tasks and `GET /tasks/<uid>/documents` any index's documents;
+  now only the key's own indexes, and only a waiting task's documents. A scoped key held for every action of its
+  parent and past its `expires_at`; now it is refused unless it searches with a parent that may only search, and
+  after its `expires_at`.
 
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
