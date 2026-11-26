@@ -7527,7 +7527,7 @@ evicts the least recently used keys;
 evicts random keys.
 .TP
 .B \-\-resp
-Forces the RESP2 protocol (the Redis wire protocol) on all connections.
+Forces the RESP protocol (the Redis wire protocol, RESP2 until a HELLO 3) on all connections.
 By default, the cache switches a connection to RESP when its first byte is '*'.
 With this flag, every connection uses RESP regardless.
 .TP
@@ -9086,21 +9086,30 @@ A client library sends these commands before it sends any of its own.
 Answering them lets the connection finish being set up.
 Refusing one by name lets the client fall back instead of failing.
 .TP
-.BI "hello " "[protover]"
-Performs the protocol handshake.
-Only RESP2 is supported.
+.BI "hello " "[2|3 [auth user password] [setname name]]"
+Performs the protocol handshake, as Redis 8 does.
 .B hello
 with no argument or with
 .B 2
 answers a flat array of name and value pairs: the server, the version, the protocol, this connection's id,
 whether the cache is clustered, and whether it is a replica.
 .B hello 3
-is refused with
+answers the same as a map and switches the connection to RESP3: from then on
+each reply takes the type Redis 8 gives it under RESP3 (HGETALL and CONFIG GET
+a map, SMEMBERS a set, ZSCORE a double, a miss
+.BR _ ,
+INFO a verbatim string), and a published message, a (un)subscribe confirmation
+and a tracking invalidation arrive as pushes.
+The version is that of the Redis dialect spoken, 8.0.0, which clients read to
+decide what the server can do; socketley's own is INFO's socketley_version.
+.B auth
+takes any password for the user default, which has none here, and refuses any
+other user with
+.BR \-WRONGPASS ;
+.B setname
+names the connection as CLIENT SETNAME does.
+A version other than 2 or 3 is refused with
 .BR \-NOPROTO .
-That is what Redis before version 6 answers, and every client falls back from
-it.
-An unknown-command error, by contrast, is not a protocol negotiation failure,
-and a client need not handle it as one.
 .TP
 .B info
 Returns the fields a monitor reads.
@@ -9300,8 +9309,9 @@ appending to it or replacing a hash field is checked against the limit like
 any other write.
 Multi-line responses (lrange, smembers, hgetall) end with "end\\n".
 .SS RESP Protocol (Redis Compatibility)
-The cache supports the RESP2 wire protocol, so Redis clients (redis-cli and
-Redis client libraries) can use it.
+The cache supports the RESP2 wire protocol and, after HELLO 3, RESP3, so Redis
+clients (redis-cli and Redis client libraries, node-redis 5, Lettuce, redis-py
+with protocol=3, Rueidis) can use it.
 RESP mode is detected automatically when a connection's first byte is '*', and
 can be forced with
 .BR \-\-resp .
@@ -9408,7 +9418,25 @@ EVAL, EVALSHA, SCRIPT LOAD, SCRIPT EXISTS, SCRIPT FLUSH
 .B Connection and server
 .RS 2
 PING, ECHO, AUTH, HELLO, SELECT, QUIT, RESET, CLIENT (GETNAME, SETNAME, ID,
-REPLY, SETINFO), CONFIG GET/SET, COMMAND, INFO, CLUSTER
+INFO, LIST, TRACKING, CACHING, TRACKINGINFO, GETREDIR, REPLY, SETINFO),
+CONFIG GET/SET, COMMAND, INFO, CLUSTER
+.RE
+.PP
+.B Client-side caching
+.RS 2
+CLIENT TRACKING ON tells a connection when a key it read changes, so a client
+may keep what it read: in the default mode once per key it read, until it reads
+the key again; with BCAST and PREFIX whenever a key under a prefix changes;
+with OPTIN only the reads after CLIENT CACHING YES, with OPTOUT all but those
+after CLIENT CACHING NO; with NOLOOP not for its own writes.
+A flush, an eviction and an expiry are told too, a flush or an eviction as the
+whole keyspace.
+The invalidation is a push on a RESP3 connection, a message on
+__redis__:invalidate to a REDIRECT target, and nothing to a RESP2 connection
+without one, as in Redis.
+A write pays one test for it while no connection tracks.
+A sharded cache refuses CLIENT TRACKING: a key is written on its own shard's
+process, which a tracker on another does not see.
 .RE
 .PP
 .B Where the answers differ from Redis on purpose

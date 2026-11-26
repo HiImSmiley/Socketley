@@ -189,6 +189,20 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Added
 
+- A cache speaks RESP3: `HELLO 3` (with `AUTH` and `SETNAME`) switches a connection to it, and
+  each reply then takes the type Redis 8 gives it -- `HGETALL` and `CONFIG GET` a map, `SMEMBERS`
+  a set, `ZSCORE` a double, a miss `_`, `INFO` a verbatim string, `XREAD` a map of key to entries
+  -- with published messages and (un)subscribe confirmations sent as pushes. node-redis 5,
+  Lettuce, redis-py with `protocol=3` and Rueidis connect as to Redis 8.
+
+- A cache keeps clients' caches current: `CLIENT TRACKING` (default mode, `BCAST` with `PREFIX`,
+  `OPTIN`/`OPTOUT` with `CLIENT CACHING`, `NOLOOP`, `REDIRECT`) pushes an invalidation when a key
+  a client read, or one under its prefix, changes, expires or is evicted, and the whole keyspace
+  on a flush; `CLIENT TRACKINGINFO` and `CLIENT GETREDIR` report it. A sharded cache refuses it.
+
+- A cache answers `ZADD ... INCR`, `CLIENT INFO` and `CLIENT LIST`, and `CLIENT SETNAME` keeps
+  the name `CLIENT GETNAME` then answers.
+
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the
   server, and only the requests cross the network (32 MiB: 4 KB on the wire instead
@@ -477,6 +491,11 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   backpressure per stream); SMB over QUIC runs on it.
 
 ### Changed
+
+- A cache's `HELLO` and `INFO` name the Redis dialect they speak, 8.0.0, as their version, where
+  `HELLO` named socketley's own (INFO's `socketley_version` still does); and `AUTH` answers as a
+  Redis 8 without a password: the user `default` takes any password, another user is
+  `WRONGPASS`.
 
 - A cache's stream commands answer as Redis 8.0 does, where they answered as 7.0:
   `XINFO CONSUMERS` names each consumer's `inactive` time and `XINFO STREAM FULL`
