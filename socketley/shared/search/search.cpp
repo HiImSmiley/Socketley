@@ -3584,6 +3584,10 @@ bool searcher::levels_of(const bitmap& here, size_t k, const std::string& word, 
                          std::vector<level_words>& out, size_t max_words)
 {
     const node& nd = m_nodes[k];
+    // A few documents ranked one by one cost less than any word's groups made for them (a keystroke whose exact
+    // words leave the page short, its typo level a few dozen documents: W5's +25 % CPU a keystroke).
+    if (here.size() < 512)
+        return false;
     uint64_t seen = 0;
     for (uint8_t l = 0; l < 3; ++l)
     {
@@ -3595,10 +3599,11 @@ bool searcher::levels_of(const bitmap& here, size_t k, const std::string& word, 
         one.level = l;
         one.whole = d.size() == here.size();
         uint64_t words_docs = 0;
-        // A word's groups to be made: as many documents as it holds, none where they are kept already.
-        const auto cost = [&](const std::string& w, bool normal_only) {
+        // A word's groups to be made: as many entries as it has (a document each, counted from its postings' bounds,
+        // no set of its documents made to count them), none where they are kept already.
+        const auto cost = [&](const std::string& w, bool) {
             if (!m_words.groups_kept(w))
-                words_docs += m_words.docs(w, normal_only).size();
+                words_docs += m_words.entries_of(w);
         };
         if (l == 0)
         {
@@ -3629,9 +3634,9 @@ bool searcher::levels_of(const bitmap& here, size_t k, const std::string& word, 
             }
         if (one.words.empty() || one.words.size() > max_words)
             return false;
-        // A level's groups are made from all its words' documents, ranking one by one only from those of the set:
-        // worth it where the words to be made hold not many more documents than the set does.
-        if (l > 0 && words_docs > 8 * d.size() + 4096)
+        // A level's groups are made from all its words' entries, ranking one by one only from those of the set:
+        // worth it where the words to be made hold not many more than the set does.
+        if (l > 0 && words_docs > 4 * d.size())
             return false;
         one.docs = std::move(d);
         out.push_back(std::move(one));

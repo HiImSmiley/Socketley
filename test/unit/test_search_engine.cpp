@@ -1711,11 +1711,12 @@ TEST_CASE("documents at a typo level of the terms rank by their words' kept grou
             t += vocab[rng() % vocab.size()] + " ";
         return t;
     };
-    for (int batch = 0; batch < 2; ++batch)
+    // Enough documents that a typo level's set reaches the 512 below which documents are ranked one by one.
+    for (int batch = 0; batch < 3; ++batch)
     {
         std::vector<std::string> docs;
-        for (int i = 0; i < 400; ++i)
-            docs.push_back(R"({"id":")" + std::to_string(batch * 300 + i) + R"(","title":")" + text(1 + rng() % 4) +
+        for (int i = 0; i < 1200; ++i)
+            docs.push_back(R"({"id":")" + std::to_string(batch * 1000 + i) + R"(","title":")" + text(1 + rng() % 4) +
                            R"(","body":")" + text(rng() % 20) + R"("})");
         add(*ix, docs);
     }
