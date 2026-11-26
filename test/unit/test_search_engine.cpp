@@ -1568,6 +1568,60 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         }
 }
 
+TEST_CASE("documents at a typo level of the terms rank by their words' kept groups as by every document's rank")
+{
+    // Words of five letters and more, each with neighbours one edit away ("where", "were", "here"; "played",
+    // "placed"), in title and body over two segments, one document deleted and one replaced: a query of typos
+    // ("wehre plaed") ranks its typo levels by the groups each word's segments keep, and the same query with details
+    // by each document's own rank.  Both orders and every hit's score are the same.
+    auto s = std::make_shared<index_settings>();
+    s->searchable = {"title", "body"};
+    auto ix = memory_index(s);
+    std::mt19937 rng(23);
+    const std::vector<std::string> vocab = {"where", "were", "here", "three", "played", "placed", "plaid", "plated",
+                                            "river", "rivers", "house", "horse", "music", "is", "who", "of", "the"};
+    const auto text = [&](int n) {
+        std::string t;
+        for (int k = 0; k < n; ++k)
+            t += vocab[rng() % vocab.size()] + " ";
+        return t;
+    };
+    for (int batch = 0; batch < 2; ++batch)
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < 400; ++i)
+            docs.push_back(R"({"id":")" + std::to_string(batch * 300 + i) + R"(","title":")" + text(1 + rng() % 4) +
+                           R"(","body":")" + text(rng() % 20) + R"("})");
+        add(*ix, docs);
+    }
+    remove(*ix, "5");
+    add(*ix, {R"({"id":"7","title":"were played","body":"river"})"});
+    // (A typo takes five letters: "rivres" for "rivers", "huose" for "house".)
+    for (const std::string query : {"wehre plaed", "who plaed", "wehre is", "whree music", "wehre plaed rivres",
+                                    "plaed wehre", "wehre rivres huose", "were plaed", "wehre played",
+                                    "huose rivres musik", "wehre plaed rivres huose", "wehre pl", "rivres ho"})
+    {
+        search_request fast = q(query);
+        fast.limit = 1000;
+        search_request each = fast;
+        each.show_details = true;
+        const auto a = ids(*ix->current(), fast);
+        CHECK(!a.empty());
+        CHECK(a == ids(*ix->current(), each));
+        const auto scored = [&](search_request r) {
+            r.show_score = true;
+            search_result res;
+            search_error err;
+            REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+            std::vector<std::pair<std::string, double>> out;
+            for (const auto& h : res.hits)
+                out.emplace_back(value_at(parse(h.json), "id")->s, h.score);
+            return out;
+        };
+        CHECK(scored(fast) == scored(each));
+    }
+}
+
 TEST_CASE("the ranked hits of words with a common word: each in its words bucket, in rule order, the same page by "
           "page, without details as with, run again on the thread, on another thread and through a small cache")
 {
