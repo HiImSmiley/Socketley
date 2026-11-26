@@ -557,13 +557,17 @@ bool parse_create(std::string_view msg, create_req& out)
     const uint16_t name_len = le16(b, 46);
     if (out.options & opt_open_by_file_id)
     {
-        // Eight bytes of file id where the name would be, and nothing else.
+        // Eight bytes of file id where the name would be, and nothing else. Any other length leaves file_id 0, which
+        // the CREATE answers NOT_SUPPORTED as Windows does (smbtorture smb2.create.gentest).
         std::string_view id;
-        if (name_len != 8 || !span(msg, le16(b, 44), 8, id))
-            return false;
-        out.file_id = le64(id, 0);
-        if (!out.file_id)
-            return false;
+        if (name_len == 8)
+        {
+            if (!span(msg, le16(b, 44), 8, id))
+                return false;
+            out.file_id = le64(id, 0);
+            if (!out.file_id)
+                return false;
+        }
     }
     else if (name_len % 2 || !name_at(msg, le16(b, 44), name_len, out.name))
         return false;

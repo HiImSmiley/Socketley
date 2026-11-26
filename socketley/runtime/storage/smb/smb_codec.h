@@ -261,7 +261,10 @@ inline constexpr uint32_t disp_supersede = 0, disp_open = 1, disp_create = 2, di
 inline constexpr uint32_t opt_directory = 0x1, opt_write_through = 0x2, opt_non_directory = 0x40,
                           opt_delete_on_close = 0x1000, opt_open_reparse_point = 0x200000,
                           // The name is no path but the 8-byte file id of the file to open (MS-SMB2 2.2.13).
-                          opt_open_by_file_id = 0x2000;
+                          opt_open_by_file_id = 0x2000,
+                          // A tree connection opened by name, and a filter oplock's reservation: neither had here, as
+                          // Windows has neither over SMB 2 (NOT_SUPPORTED, smbtorture smb2.create.gentest).
+                          opt_create_tree_connection = 0x80, opt_reserve_opfilter = 0x100000;
 inline constexpr uint32_t action_superseded = 0, action_opened = 1, action_created = 2, action_overwritten = 3;
 inline constexpr uint32_t attr_readonly = 0x1, attr_hidden = 0x2, attr_system = 0x4, attr_volume = 0x8,
                           attr_directory = 0x10, attr_archive = 0x20, attr_device = 0x40, attr_normal = 0x80,

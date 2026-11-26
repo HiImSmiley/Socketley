@@ -3238,6 +3238,12 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         r(status::invalid_parameter, {});
         return;
     }
+    if ((q.options & (opt_create_tree_connection | opt_reserve_opfilter)) ||
+        ((q.options & opt_open_by_file_id) && !q.file_id))
+    {
+        r(status::not_supported, {});
+        return;
+    }
     if (q.impersonation > 3)
     {
         r(status::bad_impersonation_level, {});
