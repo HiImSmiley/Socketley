@@ -1098,6 +1098,8 @@ void node_run::disco_tick()
     bool changed = false;
     for (auto& [id, ps] : m_paths)
     {
+        // Pings that went unanswered for ten seconds go, also for a peer that names no endpoint of its own.
+        std::erase_if(ps.pending, [&](const path_state::sent& s) { return mono_us() - s.at_us > 10'000'000; });
         if (ps.candidates.empty() || now - ps.last_ping < 5)
             continue;
         ps.last_ping = now;
@@ -1109,7 +1111,6 @@ void node_run::disco_tick()
             ++m_c.directs_lost;
             changed = true;
         }
-        std::erase_if(ps.pending, [&](const path_state::sent& s) { return mono_us() - s.at_us > 10'000'000; });
         disco::message ping;
         ping.t = disco::type::ping;
         ping.node_key = m_node.pub;
@@ -1196,22 +1197,31 @@ void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
         }
         case disco::type::call_me_maybe:
         {
-            // Pinged at once, so this side's NAT opens for the far side's pings as they come.
-            const auto it = m_paths.find(id);
-            if (it != m_paths.end())
-                it->second.last_ping = 0;
+            // Pinged at once, so this side's NAT opens for the far side's pings as they come: once a second a peer,
+            // its first eight endpoints, so no peer makes this node a reflector or fills its table of pings.
+            path_state& ps = m_paths[id];
+            const int64_t now_ms = wall::now_ms();
+            if (now_ms - ps.last_called_ms < 1000)
+                break;
+            ps.last_called_ms = now_ms;
+            ps.last_ping = 0;
             disco::message ping;
             ping.t = disco::type::ping;
             ping.node_key = m_node.pub;
+            size_t sent = 0;
             for (const sockaddr_storage& e : m.endpoints)
             {
+                if (sent >= 8)
+                    break;
                 if (e.ss_family != AF_INET || !random_bytes(ping.tx.data(), ping.tx.size()))
                     continue;
                 const auto& to = reinterpret_cast<const sockaddr_in&>(e);
-                if (it != m_paths.end())
-                    it->second.pending.push_back({ping.tx, to, mono_us()});
+                ps.pending.push_back({ping.tx, to, mono_us()});
+                if (ps.pending.size() > 32)
+                    ps.pending.erase(ps.pending.begin());
                 send_disco(id, &to, ping);
                 ++m_c.disco_pings;
+                ++sent;
             }
             break;
         }

@@ -161,6 +161,8 @@ private:
         uint32_t rtt_us{0};
         int64_t last_ping{0};
         int64_t last_call{0};
+        // When the peer's last call-me-maybe was answered with pings, so one a second is.
+        int64_t last_called_ms{0};
         struct sent
         {
             disco::txid tx{};

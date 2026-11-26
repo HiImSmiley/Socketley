@@ -65,7 +65,10 @@ bool contains(const ip_block& prefix, const ip_block& a)
 
 std::string field(std::string_view s)
 {
-    return s.empty() ? std::string("-") : std::string(s);
+    // A blank or control byte would end the word or the line; no such value is written, the field is kept empty.
+    if (s.empty() || std::any_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; }))
+        return std::string("-");
+    return std::string(s);
 }
 
 std::string_view unfield(std::string_view s)

@@ -297,6 +297,13 @@ void control_run::tick()
     std::erase_if(m_one_time, [&](const auto& kv) { return kv.second.until <= now; });
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
+    if (m_endpoints_due)
+        m_netmap_due = true;
+    // A link that was owed a netmap while its last one waited for credit gets the one of now, once it took the last.
+    for (const auto& [id, weak] : m_links)
+        if (const auto c = weak.lock(); c && static_cast<front_conn&>(*c).l)
+            if (link& l = *static_cast<front_conn&>(*c).l; l.netmap_owed && l.queued() == 0)
+                m_netmap_due = true;
     if (m_netmap_due)
         send_netmaps();
     arm_tick();
@@ -565,6 +572,21 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     w.prefix6 = m_reg.prefix6;
     const int64_t now = wall::now_sec();
     node_record* n = m_reg.node_by_machine(machine);
+    // What a node says of itself goes into the registry and into members' configurations: a hub that is a host:port
+    // and nothing else, and a WireGuard key no other node, member or this coordination holds.
+    if (!h.hub.empty() && !wg::is_endpoint(h.hub))
+    {
+        refusal = "the hub is not a host:port";
+        return w;
+    }
+    if (std::all_of(h.node_key.begin(), h.node_key.end(), [](uint8_t b) { return b == 0; }) || h.node_key == m_key.pub ||
+        std::any_of(m_reg.nodes.begin(), m_reg.nodes.end(),
+                    [&](const node_record& o) { return o.node == h.node_key && o.machine != machine; }) ||
+        std::any_of(m_reg.members.begin(), m_reg.members.end(), [&](const member_record& o) { return o.pub == h.node_key; }))
+    {
+        refusal = "the node key is another's";
+        return w;
+    }
     std::string user, tags;
     bool preapproved = false;
     bool credited = false;
@@ -793,7 +815,9 @@ void control_run::message(link& l, kind k, std::string& body)
     if (k != kind::report)
         return;
     report r;
-    if (!decode(body, r))
+    const node_record* from = m_reg.node_by_id(l.node_id);
+    // A node not in the network yet, pending or expired, is no peer of anyone, and its endpoints change nothing.
+    if (!from || !node_live(*from, wall::now_sec()) || !decode(body, r))
         return;
     // Only what could be a way to it: host:port each, no more than a handful.
     std::vector<std::string> eps;
@@ -804,7 +828,8 @@ void control_run::message(link& l, kind k, std::string& body)
     if (have != eps)
     {
         have = std::move(eps);
-        m_netmap_due = true;
+        // Sent with the next tick, so a node that reports in every turn costs the netmaps once a second.
+        m_endpoints_due = true;
     }
 }
 
@@ -889,6 +914,7 @@ netmap control_run::netmap_for(const node_record& self) const
 void control_run::send_netmaps()
 {
     m_netmap_due = false;
+    m_endpoints_due = false;
     ++m_serial;
     const int64_t now = wall::now_sec();
     for (const auto& [id, weak] : m_links)
@@ -898,6 +924,13 @@ void control_run::send_netmaps()
         if (!c || !n || !static_cast<front_conn&>(*c).l)
             continue;
         link& l = *static_cast<front_conn&>(*c).l;
+        // A link that has not taken its last netmap gets no second behind it; it is owed the one of the moment it has.
+        if (l.queued() > 0)
+        {
+            l.netmap_owed = true;
+            continue;
+        }
+        l.netmap_owed = false;
         const std::string body = node_live(*n, now) ? encode(netmap_for(*n)) : encode(netmap{m_serial, {}, {}});
         l.send(kind::netmap, body);
         ++m_c.netmaps;
@@ -1279,6 +1312,11 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         {
             if (!key_of_text(public_key, m.pub))
                 return refuse("--public-key is not a WireGuard key, 32 bytes of Base64");
+            // One key, one peer: a node's or another member's key would take that one off every peer list.
+            if (m.pub == m_key.pub ||
+                std::any_of(m_reg.nodes.begin(), m_reg.nodes.end(), [&](const node_record& o) { return o.node == m.pub; }) ||
+                std::any_of(m_reg.members.begin(), m_reg.members.end(), [&](const member_record& o) { return o.pub == m.pub; }))
+                return refuse("--public-key is the key of a node or member of the network already");
         }
         else
         {

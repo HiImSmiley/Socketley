@@ -323,3 +323,33 @@ TEST_CASE("the registry file comes back as written, refuses a newer version and 
     CHECK(r.released.empty());
     CHECK(r.keys.empty());
 }
+
+TEST_CASE("a field with a blank or a line break is never written raw, so no value adds a line or a word to the registry")
+{
+    registry r;
+    std::string why;
+    REQUIRE(r.create("100.71.0.0/16,fd7a:115c:a1e0:ab12::/64", why));
+    node_record n;
+    n.id = 1;
+    n.name = "evil";
+    n.machine = key_n(1);
+    n.node = key_n(2);
+    n.v4 = block("100.71.0.1");
+    n.v6 = block("fd7a:115c:a1e0:ab12::1");
+    n.hub = "x\nkey kaaaaaa " + std::string(64, '0') + " 1 0 tag:a - 0 1";
+    r.nodes.push_back(n);
+    n.id = 2;
+    n.name = "blank";
+    n.machine = key_n(3);
+    n.node = key_n(4);
+    n.v4 = block("100.71.0.2");
+    n.v6 = block("fd7a:115c:a1e0:ab12::2");
+    n.hub = "a b";
+    r.nodes.push_back(n);
+    registry back;
+    REQUIRE_MESSAGE(back.parse(r.render(), why), why);
+    CHECK(back.keys.empty());
+    REQUIRE(back.nodes.size() == 2);
+    CHECK(back.nodes[0].hub.empty());
+    CHECK(back.nodes[1].hub.empty());
+}

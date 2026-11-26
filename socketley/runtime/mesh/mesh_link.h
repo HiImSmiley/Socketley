@@ -59,6 +59,9 @@ public:
     int64_t last_ping{0};
     // The node this link is of, at a coordination; 0 until it registered.
     uint32_t node_id{0};
+    // Stream messages held for the far side's credit, and whether a netmap was skipped while they waited.
+    size_t queued() const { return m_pending.size(); }
+    bool netmap_owed{false};
     uint64_t datagrams_dropped{0};
     uint64_t datagrams_in{0};
     uint64_t datagrams_out{0};

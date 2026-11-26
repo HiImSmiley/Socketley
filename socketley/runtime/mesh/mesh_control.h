@@ -137,6 +137,8 @@ private:
     socketley::rate_bucket m_dh_budget;
     std::unordered_map<std::string, std::pair<int64_t, uint64_t>> m_said;
     bool m_netmap_due{false};
+    // Endpoints a report changed, whose netmaps go with the next tick rather than the next turn.
+    bool m_endpoints_due{false};
     uint64_t m_serial{0};
 
     struct counters
