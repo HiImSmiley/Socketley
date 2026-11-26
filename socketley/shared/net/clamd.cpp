@@ -34,8 +34,13 @@ virus_verdict clamd_verdict(std::string reply)
     if (reply.ends_with(" FOUND"))
     {
         v.scanned = true;
+        // The name between "stream: " and " FOUND"; a find clamd named not is a find all the same.
+        const size_t end = reply.size() - 6;
         const size_t colon = reply.find(": ");
-        v.found = reply.substr(colon == std::string::npos ? 0 : colon + 2, reply.size() - 6 - (colon == std::string::npos ? 0 : colon + 2));
+        const size_t at = colon == std::string::npos || colon + 2 > end ? 0 : colon + 2;
+        v.found = reply.substr(at, end - at);
+        if (v.found.empty() || (colon != std::string::npos && colon + 2 > end))
+            v.found = "unnamed";
         return v;
     }
     if (reply.ends_with(" OK"))

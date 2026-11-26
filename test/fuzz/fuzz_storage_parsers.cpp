@@ -18,6 +18,9 @@
 // and 0xEC, 0xED what ?x-socketley-delta carries: an object's signature, and a PUT's tokens against a copy of as
 //      many blocks as the next eight bytes say
 // and 0xEA a file's x-amz-meta-mtime as a client or rclone wrote it, and the first eight bytes as a time to write
+// and 0xE9 the whois file a mesh node writes for the drives' `from = mesh:` (names and tags come from the
+//      coordination) up to the first NUL, then an IPv4 and an IPv6 address looked up in it (4 and 16 bytes)
+// and 0xEB what clamd answers a scan (--clamav)
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -37,7 +40,9 @@
 //   * a delta signature that decodes encodes to its bytes again, and tokens that decode name only blocks the copy
 //     has, each literal inside the body;
 //   * an x-amz-meta-mtime that parses is written as one that parses to the same time, and any time written parses
-//     back to itself.
+//     back to itself;
+//   * a whois file that parses is written as one that parses to the same text;
+//   * a clamd answer ending in FOUND is a find, never nothing found, named by what stands before it.
 
 #include <chrono>
 
@@ -51,12 +56,15 @@
 #include "runtime/storage/object_format.h"
 #include "shared/storage/fs_locks.h"
 #include "shared/storage/storage_rpc.h"
+#include "shared/net/clamd.h"
+#include "shared/net/mesh_whois.h"
 #include "runtime/storage/s3_acl.h"
 #include "runtime/storage/s3_federation.h"
 #include "runtime/storage/s3_replication.h"
 #include "runtime/storage/s3_select.h"
 
 #include <cstring>
+#include <netinet/in.h>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -454,6 +462,53 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             int64_t back = 0;
             FUZZ_CHECK(t == INT64_MIN || (parse_mtime_meta(mtime_meta_value(t), back) && back == t),
                        "a time written as x-amz-meta-mtime does not read back");
+        }
+        return 0;
+    }
+    if (data[0] == 0xE9)
+    {
+        const size_t z = in.find('\0');
+        const std::string_view text_in = in.substr(0, z), addrs = z == std::string_view::npos ? std::string_view() : in.substr(z + 1);
+        socketley::mesh::whois_table t;
+        std::string why;
+        if (socketley::mesh::parse_whois(t, text_in, why))
+        {
+            const std::string text = socketley::mesh::encode_whois(t);
+            socketley::mesh::whois_table again;
+            FUZZ_CHECK(socketley::mesh::parse_whois(again, text, why) && socketley::mesh::encode_whois(again) == text,
+                       "a whois file written does not read back to itself");
+        }
+        if (addrs.size() >= 20)
+        {
+            sockaddr_in a4{};
+            a4.sin_family = AF_INET;
+            std::memcpy(&a4.sin_addr, addrs.data(), 4);
+            sockaddr_in6 a6{};
+            a6.sin6_family = AF_INET6;
+            std::memcpy(&a6.sin6_addr, addrs.data() + 4, 16);
+            for (const sockaddr* sa : {reinterpret_cast<const sockaddr*>(&a4), reinterpret_cast<const sockaddr*>(&a6)})
+            {
+                // Asked of every drive client's address; a name that does not fit the file is written empty.
+                socketley::mesh::is_mesh_address(t, sa);
+                socketley::mesh::lookup(t, sa);
+            }
+        }
+        return 0;
+    }
+    if (data[0] == 0xEB)
+    {
+        const socketley::virus_verdict v = socketley::clamd_verdict(std::string(in));
+        // An answer that ends in " FOUND" is a find, named by what stands before it, or "unnamed".
+        std::string_view r(in.substr(0, in.find('\0')));
+        while (!r.empty() && (r.back() == '\n' || r.back() == '\r'))
+            r.remove_suffix(1);
+        if (r.ends_with(" FOUND"))
+            FUZZ_CHECK(v.scanned && !v.found.empty(), "a find taken for nothing found");
+        if (!v.found.empty())
+        {
+            FUZZ_CHECK(v.scanned, "a find in an answer that was no scan");
+            FUZZ_CHECK(v.found == "unnamed" || std::string(r).ends_with(v.found + " FOUND"),
+                       "a find's name not what stands before the answer's FOUND");
         }
         return 0;
     }
