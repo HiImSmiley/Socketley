@@ -1545,6 +1545,10 @@ private:
         std::map<std::string, uint64_t> sizes;
     };
     walked m_walked;
+    // Partitions opened or let go of this turn (a topic made, grown, deleted or moved): their count in m_walked is
+    // made again at the turn's end, so stats and ps --json say it at once rather than at the next walk.
+    bool m_parts_changed{false};
+    void recount_parts();
 
     struct counters
     {

@@ -735,6 +735,8 @@ void stream_run::on_loop_turn()
                 }
         }
     }
+    if (m_parts_changed)
+        recount_parts();
     // Only the logs with something to do, which ask for it themselves.
     m_ring.end_of_turn(wall::now_ms_coarse());
     m_ring.reap();
@@ -1683,8 +1685,24 @@ void stream_run::rebuild_producers(partition& p, const std::string& dir)
     }
 }
 
+void stream_run::recount_parts()
+{
+    m_parts_changed = false;
+    size_t parts = 0, offline = 0;
+    for (const auto& [name, ps] : m_parts)
+        for (const auto& p : ps)
+            if (p && p->log)
+            {
+                ++parts;
+                offline += p->log->offline() ? 1 : 0;
+            }
+    m_walked.parts = parts;
+    m_walked.offline = offline;
+}
+
 bool stream_run::open_partitions(std::string& why)
 {
+    m_parts_changed = true;
     for (const auto& [name, t] : m_topics.all())
     {
         auto& parts = m_parts[name];
@@ -1964,6 +1982,7 @@ void stream_run::topics_changed()
                     m_ring.retire(std::move(p->log));
                 }
             it = m_parts.erase(it);
+            m_parts_changed = true;
         }
         else
             ++it;
@@ -2251,6 +2270,7 @@ void stream_run::apply_meta_record(std::string_view rec)
                         m_ring.retire(std::move(p->log));
                     }
                 m_parts.erase(it);
+                m_parts_changed = true;
             }
             m_topics.erase(name);
         }
@@ -2673,6 +2693,7 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
                 m_ring.retire(std::move(p->log));
             }
         m_parts.erase(it);
+        m_parts_changed = true;
     }
     remove_doomed(std::move(doomed));
     const std::string gone(name);
