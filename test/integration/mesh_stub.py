@@ -6,6 +6,8 @@ messages (reports). Only the standard library and `cryptography`; nothing of the
     stub = MeshStub("127.0.0.1", port, credential)        # the coordination's key read from the credential
     status, head = stub.register(hub="x y", node_key=k)  # 101 and the link, or the refusal's status
     stub.report(["1.1.1.1:1"])                            # a stream message once registered
+    peers = stub.peers()                                  # [(name, node key, disco key)] of the first netmap with any
+    packet = disco_call_me_maybe(my_disco_private, peer_disco_key, [("203.0.113.5", 53)] * 64)
 """
 import base64
 import hashlib
@@ -16,7 +18,7 @@ import struct
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import poly1305, serialization
 
 NAME = b"Noise_IK_25519_ChaChaPoly_BLAKE2s"
 PROLOGUE = b"socketley-mesh/1"
@@ -109,6 +111,60 @@ def hello(credential="", node_key=None, hostname="stub", tags="", hub="", wg_por
     return tlv(f)
 
 
+def _salsa20(words, add):
+    """The Salsa20 core over 16 words: the words after 20 rounds, with the input added when `add`."""
+    x = list(words)
+
+    def qr(a, b, c, d):
+        for dst, p, q, r in ((b, a, d, 7), (c, b, a, 9), (d, c, b, 13), (a, d, c, 18)):
+            v = (x[p] + x[q]) & 0xffffffff
+            x[dst] ^= ((v << r) & 0xffffffff) | (v >> (32 - r))
+
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(5, 9, 13, 1); qr(10, 14, 2, 6); qr(15, 3, 7, 11)
+        qr(0, 1, 2, 3); qr(5, 6, 7, 4); qr(10, 11, 8, 9); qr(15, 12, 13, 14)
+    return [(a + b) & 0xffffffff for a, b in zip(x, words)] if add else x
+
+
+def _salsa_words(key, mid):
+    k, m, c = struct.unpack("<8I", key), struct.unpack("<4I", mid), struct.unpack("<4I", b"expand 32-byte k")
+    return [c[0], k[0], k[1], k[2], k[3], c[1], m[0], m[1], m[2], m[3], c[2], k[4], k[5], k[6], k[7], c[3]]
+
+
+def _hsalsa20(key, nonce16):
+    x = _salsa20(_salsa_words(key, nonce16), False)
+    return struct.pack("<8I", x[0], x[5], x[10], x[15], x[6], x[7], x[8], x[9])
+
+
+def nacl_box(private, their_public, nonce24, plain):
+    """NaCl's crypto_box (X25519, HSalsa20, XSalsa20-Poly1305): the tag, then the sealed bytes."""
+    shared = _hsalsa20(private.exchange(X25519PublicKey.from_public_bytes(their_public)), bytes(16))
+    sub = _hsalsa20(shared, nonce24[:16])
+    stream = b""
+    for block in range((32 + len(plain) + 63) // 64):
+        stream += struct.pack("<16I", *_salsa20(_salsa_words(sub, nonce24[16:] + struct.pack("<Q", block)), True))
+    sealed = bytes(a ^ b for a, b in zip(plain, stream[32:]))
+    return poly1305.Poly1305.generate_tag(stream[:32], sealed) + sealed
+
+
+def disco_call_me_maybe(private, their_disco, endpoints):
+    """A disco packet as Tailscale writes one: a call-me-maybe naming `endpoints`, (IPv4, port) each."""
+    plain = bytes([3, 0])
+    for ip, port in endpoints:
+        plain += bytes(10) + b"\xff\xff" + socket.inet_aton(ip) + struct.pack(">H", port)
+    nonce = os.urandom(24)
+    return b"TS\xf0\x9f\x92\xac" + raw(private.public_key()) + nonce + nacl_box(private, their_disco, nonce, plain)
+
+
+def fields(b):
+    """The (number, value) pairs of a message's body."""
+    at = 0
+    while at + 6 <= len(b):
+        num, n = struct.unpack(">HI", b[at:at + 6])
+        yield num, b[at + 6:at + 6 + n]
+        at += 6 + n
+
+
 class MeshStub:
     def __init__(self, host, port, credential, machine=None):
         self.host, self.port, self.credential = host, port, credential
@@ -167,6 +223,8 @@ class MeshStub:
         sym.mix_key(self.s.exchange(rep))
         sym.decrypt_and_hash(msg2[32:])
         self.send_c, self.recv_c = sym.split()
+        # What of the link came with the answer's head is the link's first bytes.
+        self._in = rest
         # The link: mux hello (stream 0, version 1, mesh=socketley-mesh/1) and the stream of messages, opened odd.
         hello_payload = bytes([1]) + struct.pack(">H", 4) + b"mesh" + struct.pack(">H", len(PROLOGUE)) + PROLOGUE
         self.out = self.frame(1, 0, hello_payload) + self.frame(2, 1, struct.pack(">H", 4) + b"mesh")
@@ -192,6 +250,50 @@ class MeshStub:
         self.out += self.frame(3, 1, message)
         if flush:
             self.flush()
+
+    def peers(self, wait=5.0):
+        """The peers of the first netmap that names one with a disco key: [(name, node key, disco key)]. Read off the
+        link: the transport's records opened, the stream's bytes taken out of the mux's data frames, a netmap's
+        fields read."""
+        import time
+        end = time.monotonic() + wait
+        cipher = getattr(self, "_in", b"")
+        plain = getattr(self, "_plain", b"")
+        stream = getattr(self, "_stream", b"")
+        while time.monotonic() < end:
+            self.sock.settimeout(max(0.05, end - time.monotonic()))
+            try:
+                d = self.sock.recv(65536)
+            except OSError:
+                break
+            if not d:
+                break
+            cipher += d
+            while len(cipher) >= 2 and len(cipher) >= 2 + struct.unpack(">H", cipher[:2])[0]:
+                n = struct.unpack(">H", cipher[:2])[0]
+                plain += self.recv_c.open(b"", cipher[2:2 + n])
+                cipher = cipher[2 + n:]
+            while len(plain) >= 9 and len(plain) >= 9 + struct.unpack(">I", plain[:4])[0]:
+                n, t, _ = struct.unpack(">IBI", plain[:9])
+                if t == 3:
+                    stream += plain[9:9 + n]
+                plain = plain[9 + n:]
+            while len(stream) >= 4 and len(stream) >= 4 + struct.unpack(">I", stream[:4])[0]:
+                n = struct.unpack(">I", stream[:4])[0]
+                kind, body, stream = stream[4], stream[5:4 + n], stream[4 + n:]
+                if kind != 1:
+                    continue
+                found = []
+                for num, val in fields(body):
+                    if num == 3:
+                        p = dict(fields(val))
+                        if 14 in p and any(p[14]):
+                            found.append((p.get(2, b"").decode(errors="replace"), p.get(3, b""), p[14]))
+                if found:
+                    self._in, self._plain, self._stream = cipher, plain, stream
+                    return found
+        self._in, self._plain, self._stream = cipher, plain, stream
+        return []
 
     def close(self):
         if self.sock:
