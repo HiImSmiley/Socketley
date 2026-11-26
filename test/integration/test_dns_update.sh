@@ -13,7 +13,8 @@
 #              nothing to the admin's records; an admin's is FORMERR, as is a deletion with a TTL or with data
 #              where none belongs (RFC 2136 3.4.1.2)
 #   bounded    the admin's records are never written from a file that could not be read whole: past 4 MiB an UPDATE
-#              is SERVFAIL and the file as it was; one that would take it past 4 MiB is REFUSED
+#              is SERVFAIL and the file as it was; one that would take it past 4 MiB is REFUSED; and no more than
+#              1024 challenges stand in the feed
 #   unsigned   a flood of unsigned UPDATEs over UDP is a line or two in the log, not one each; a key added to --keys
 #              is taken within a second or two, the file read when it changed and not per packet
 #   cookies    a client cookie answered with a 16-byte server cookie, the same for the same client within a second;
@@ -172,6 +173,14 @@ expect "and the file is not written from nothing" "$(stat -c %s "$REC")" "$sz"
 expect "the admin's first record still in it" "$(grep -c '^keep.example.test. 300 IN A 192.0.2.9$' "$REC")" "1"
 # Back to its first line, so the rest of the test asks a small zone.
 printf '%s\n' "$before" > "$REC"
+# A key adds one challenge file a name and value: with 1024 standing, another is refused until one is gone.
+FEED=$(dirname "$REC")
+for i in $(seq 1 1024); do printf 'fill%s.example.test tok\n' "$i" > "$FEED/acme-fill$i"; done
+has "with 1024 challenges standing, one more: REFUSED" \
+    "$(upd "hmac-sha256:acme:$(b64 "$ACME")" "update add _acme-challenge.more.example.test. 60 TXT token-3")" "REFUSED"
+rm -f "$FEED"/acme-fill*
+lacks "and taken once they are gone" \
+    "$(upd "hmac-sha256:acme:$(b64 "$ACME")" "update add _acme-challenge.more.example.test. 60 TXT token-3")" "failed"
 
 # ── unsigned ────────────────────────────────────────────────────────────────
 lines() { grep -c "update for .* refused" "$SOCKETLEY_DLOG" 2>/dev/null; }

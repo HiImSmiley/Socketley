@@ -86,6 +86,16 @@ std::vector<std::pair<std::string, std::string>> challenges()
     return out;
 }
 
+// How many challenge files the feed holds, counted by name alone.
+size_t challenge_count()
+{
+    size_t n = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dns_feed::dir(), ec), end; !ec && it != end; it.increment(ec))
+        n += it->path().filename().string().starts_with("acme-");
+    return n;
+}
+
 std::string response(const uint8_t* q, size_t zone_end, uint8_t rc)
 {
     std::string r(reinterpret_cast<const char*>(q), zone_end);
@@ -292,6 +302,13 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, update_key
             const std::string name = owner_text.substr(acme_label.size());   // "_acme-challenge." taken off
             if (c.what == change::op::add)
             {
+                // A key adds a file a name and value, so the ones left standing are bounded, not the disk's to hold.
+                if (challenge_count() >= update_challenges_max)
+                {
+                    said = "update for " + zone_text + " by " + key_text + " refused: " +
+                           std::to_string(update_challenges_max) + " challenges stand already; delete those answered";
+                    return signed_answer(rcode::REFUSED);
+                }
                 std::string path;
                 if (!dns_feed::write_challenge(name, c.value, token_of(name, c.value), path))
                     return signed_answer(rcode::SERVFAIL);

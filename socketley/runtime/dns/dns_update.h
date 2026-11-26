@@ -60,6 +60,8 @@ inline bool is_update(const uint8_t* q, size_t len)
 
 // The most an admin's records of one runtime may be, records-update-<runtime> whole.
 inline constexpr size_t update_records_max = size_t(4) << 20;
+// The most challenges that may stand in the feed when an UPDATE adds one: an ACME client removes its own.
+inline constexpr size_t update_challenges_max = 1024;
 
 // The response to the UPDATE `q`, written to `out` (`cap` bytes); its length, 0 for none. What was done, or refused
 // and why, goes into `said` for the runtime's log.
