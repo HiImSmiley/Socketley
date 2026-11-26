@@ -37,6 +37,10 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- After a power cut, a journal whose size had reached the disk before its last blocks did (`--fsync interval` or
+  `never`) is read up to its last whole record: the zeros at its end were read as empty records, and a search
+  runtime refused the whole index, writes synced long before the cut included. The cache, db, idp, sync and the
+  outbox read their journals the same way.
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
   own answer for the name, which may name an address that no longer answers; takes an answer that
   carries the name in another type only as the name's NODATA; and counts an AA answer that is an
