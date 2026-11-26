@@ -232,6 +232,8 @@ private:
     // body is decoded once rather than the whole of it again for every read that ends in an empty line.
     mutable size_t m_head_end = std::string::npos;
     mutable size_t m_head_scanned = 0;
+    // Room made for the whole answer once its head said its length, so a body of MiBs does not grow by doubling.
+    bool m_reserved = false;
     mutable http_chunked_decoder m_chunks{};
     mutable size_t m_chunks_at = 0;
     mutable bool m_chunks_end = false;

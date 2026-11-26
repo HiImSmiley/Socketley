@@ -353,6 +353,7 @@ void http_peer::exchange(http_request req, std::function<void(http_answer)> done
     m_in.clear();
     m_head_end = std::string::npos;
     m_head_scanned = 0;
+    m_reserved = false;
     m_chunks = http_chunked_decoder{};
     m_chunks_at = 0;
     m_chunks_end = false;
@@ -858,6 +859,16 @@ void http_peer::got(const char* p, size_t n)
         finish(true);
         return;
     }
+    // The head in and naming the body's length: room for all of it at once, rather than a copy and fresh pages at
+    // each doubling of an object's or a tier's piece's MiBs.
+    if (!m_reserved && m_head_end != std::string::npos)
+    {
+        m_reserved = true;
+        size_t length = 0;
+        const std::string_view head(m_in.data(), m_head_end + 2);
+        if (http_whole_decimal(head_value(head, "content-length"), length))
+            m_in.reserve(std::min(m_head_end + 4 + length, m_req.max_answer ? m_req.max_answer : answer_cap));
+    }
     if (m_ssl && !m_sent && !m_write_failed)
     {
         advance();
@@ -995,7 +1006,12 @@ void http_peer::finish(bool answered, std::string why)
                     why = "the answer stopped " + std::to_string(length - body.size()) +
                           " bytes short of its Content-Length";
             }
-            a.body = std::string(body.substr(0, length));
+            // Taken out of m_in in place, not copied: the head cut off its front, what is past the length off its end.
+            m_in.erase(0, end + 4);
+            if (m_in.size() > length)
+                m_in.resize(length);
+            a.body = std::move(m_in);
+            m_in.clear();
         }
         else
             a.body = std::string(body);
@@ -1013,6 +1029,7 @@ void http_peer::finish(bool answered, std::string why)
     m_in.clear();
     m_head_end = std::string::npos;
     m_head_scanned = 0;
+    m_reserved = false;
     m_chunks = http_chunked_decoder{};
     m_chunks_at = 0;
     m_chunks_end = false;
