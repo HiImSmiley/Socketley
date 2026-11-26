@@ -2355,8 +2355,9 @@ private:
     std::unique_ptr<stemmer> m_stems;
     bitmap m_filtered;
     bitmap m_universe;
-    // Distinct: the values kept so far.
-    std::set<std::string> m_distinct_seen;
+    // Distinct: the field's value ids per document, read a candidate at a time as it is kept, and the ids kept so far.
+    std::shared_ptr<const view::value_column> m_distinct_col;
+    std::vector<uint8_t> m_distinct_seen;
     uint64_t m_distinct_dropped{0};
     // Sort: per field, per document, the key.
     struct sort_spec
@@ -2369,7 +2370,6 @@ private:
     };
     std::vector<sort_spec> m_sorts;
     std::unordered_map<std::string, std::unordered_map<ordinal, std::pair<int, std::pair<double, std::string>>>> m_sort_keys;
-    std::unordered_map<std::string, std::unordered_map<ordinal, std::vector<std::string>>> m_distinct_values;
 };
 
 void searcher::build_nodes()
@@ -3616,23 +3616,18 @@ void searcher::emit(std::span<ordinal> docs, std::vector<score_part>& stack)
         }
         if (m_r.recheck && !m_r.recheck(o))
             continue;
-        const auto dv = m_distinct_values.find("d");
-        if (dv != m_distinct_values.end())
+        if (const view::value_column* dc = m_distinct_col.get(); dc && o + 1 < dc->off.size())
         {
-            const auto it = dv->second.find(o);
-            if (it != dv->second.end() && !it->second.empty())
+            bool clash = false;
+            for (uint32_t k = dc->off[o]; k < dc->off[o + 1]; ++k)
+                clash = clash || m_distinct_seen[dc->ids[k]];
+            if (clash)
             {
-                bool clash = false;
-                for (const auto& val : it->second)
-                    clash = clash || m_distinct_seen.count(val);
-                if (clash)
-                {
-                    ++m_distinct_dropped;
-                    continue;
-                }
-                for (const auto& val : it->second)
-                    m_distinct_seen.insert(val);
+                ++m_distinct_dropped;
+                continue;
             }
+            for (uint32_t k = dc->off[o]; k < dc->off[o + 1]; ++k)
+                m_distinct_seen[dc->ids[k]] = 1;
         }
         m_out.push_back({o, stack});
     }
@@ -4396,7 +4391,7 @@ void searcher::bucket_sort_set(const bitmap& g, size_t rule, std::vector<score_p
                                              std::chrono::steady_clock::now().time_since_epoch())
                                                  .count() > m_r.deadline_ns;
     const bool simple = !late && !m_r.score_threshold && !m_r.show_score && !m_r.show_details && !m_r.recheck &&
-                        m_r.offset == 0 && m_distinct_values.count("d") == 0;
+                        m_r.offset == 0 && !m_distinct_col;
     if (simple && rule >= m_rules.size())
     {
         m_seen += g.size();
@@ -4451,7 +4446,7 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         m_stop = true;
         return;
     }
-    const bool distinct = m_distinct_values.count("d") != 0;
+    const bool distinct = m_distinct_col != nullptr;
     // A whole bucket before the requested page needs no order inside it.
     if (!distinct && !m_r.score_threshold && !m_r.show_score && !m_r.show_details && !m_r.recheck &&
         m_seen + docs.size() <= m_r.offset && m_out.size() + docs.size() <= m_r.offset)
@@ -5678,19 +5673,10 @@ bool searcher::run(search_result& out, search_error& err)
     const std::optional<std::string> distinct = m_r.distinct ? m_r.distinct : m_s.distinct;
     if (distinct)
     {
-        auto& map = m_distinct_values["d"];
-        const auto vals_held = m_v.values_ref(*distinct, false);
-        const auto& vals = *vals_held;
-        for (size_t i = 0; i < vals.strings.size(); ++i)
-            vals.string_docs[i].each([&](uint32_t o) {
-                map[o].push_back("s" + vals.strings[i]);
-                return true;
-            });
-        for (size_t i = 0; i < vals.numbers.size(); ++i)
-            vals.number_docs[i].each([&](uint32_t o) {
-                map[o].push_back("n" + fmt_double(vals.numbers[i]));
-                return true;
-            });
+        // The column is the view's, made once a field; a search keeps a byte per value id, nothing per document.
+        const auto vals = m_v.values_ref(*distinct, false);
+        m_distinct_col = m_v.column_ref(*distinct);
+        m_distinct_seen.assign(vals->numbers.size() + vals->strings.size(), 0);
     }
     std::vector<score_part> stack;
     std::vector<ordinal> ranked = m_universe.to_vector();
