@@ -55,6 +55,13 @@ namespace
 {
 
 constexpr int64_t code_secs     = 60;
+// The codes a shard keeps, those of one account not yet exchanged, and those of one account with the markers of the
+// exchanged ones, which stay an hour.
+constexpr size_t   max_codes      = 100000;
+constexpr uint32_t max_codes_open = 64;
+constexpr uint32_t max_codes_held = 1024;
+// What a code may carry of the request that asked for it: a scope, a nonce and a PKCE challenge (RFC 7636 4.2's 128).
+constexpr size_t max_scope_len = 1024, max_nonce_len = 255, max_challenge_len = 128;
 constexpr int64_t device_secs   = 600;
 constexpr int64_t device_poll_s = 5;
 constexpr size_t  max_devices   = 10000;
@@ -654,7 +661,12 @@ void idp_run::tick()
     m_http.sweep(now, idle_secs);
     // A code exchanged is kept as a marker of that until the access token it gave has expired too, so a second exchange
     // within it revokes what the first gave, and no longer.
-    std::erase_if(m_codes, [now](const auto& kv) { return kv.second.expires + (kv.second.used ? token_secs : 0) <= now; });
+    std::erase_if(m_codes, [&](const auto& kv) {
+        if (kv.second.expires + (kv.second.used ? token_secs : 0) > now)
+            return false;
+        code_let_go(kv.second.sub, !kv.second.used, true);
+        return true;
+    });
     for (auto it = m_devices.begin(); it != m_devices.end();)
     {
         if (it->second.expires > now)
@@ -1941,6 +1953,30 @@ void idp_run::grant(const std::shared_ptr<conn>& c, const params& p, const accou
         consent_page(c, p, who, *cl, set_cookie);
         return;
     }
+    // The application is told at its own address, as every refusal after the client is known is.
+    const auto refuse = [&](std::string_view error, std::string_view why) {
+        const std::string_view back = param(p, "redirect_uri");
+        const std::string_view state = param(p, "state");
+        redirect(c, std::string(back) + (back.find('?') == std::string_view::npos ? "?" : "&") + "error=" + std::string(error) +
+                        "&error_description=" + url_encode(why) + (state.empty() ? "" : "&state=" + url_encode(state)) +
+                        "&iss=" + url_encode(m_issuer),
+                 set_cookie);
+    };
+    // A code is kept a minute and its marker an hour, so what it carries and how many one account holds are bounded.
+    if (param(p, "scope").size() > max_scope_len || param(p, "nonce").size() > max_nonce_len ||
+        param(p, "code_challenge").size() > max_challenge_len)
+    {
+        refuse("invalid_request", "the scope, the nonce or the code challenge is longer than this provider takes");
+        return;
+    }
+    if (const auto held = m_codes_of.find(who.id);
+        m_codes.size() >= max_codes ||
+        (held != m_codes_of.end() && (held->second.open >= max_codes_open || held->second.all >= max_codes_held)))
+    {
+        ++m_c.refused;
+        refuse("temporarily_unavailable", "too many sign-ins of this account wait to be finished; try again in a minute");
+        return;
+    }
     bool bad_resource = false;
     code_entry e;
     e.client_id = cl->id;
@@ -1963,6 +1999,9 @@ void idp_run::grant(const std::shared_ptr<conn>& c, const params& p, const accou
         return;
     }
     m_codes.emplace(code, std::move(e));
+    codes_held& held = m_codes_of[who.id];
+    ++held.open;
+    ++held.all;
     ++m_c.codes;
     arm_tick();
     const std::string_view redirect_uri = param(p, "redirect_uri");
@@ -3058,6 +3097,17 @@ void idp_run::device_answered(const std::shared_ptr<conn>& c, const client& cl, 
     issue_tokens(c, cl, granted, *who);
 }
 
+void idp_run::code_let_go(const std::string& sub, bool open, bool gone)
+{
+    const auto it = m_codes_of.find(sub);
+    if (it == m_codes_of.end())
+        return;
+    it->second.open -= open && it->second.open;
+    it->second.all -= gone && it->second.all;
+    if (it->second.all == 0)
+        m_codes_of.erase(it);
+}
+
 code_use idp_run::take_code(const std::string& code, std::string_view client_id, code_entry& out)
 {
     const auto it = m_codes.find(code);
@@ -3069,6 +3119,7 @@ code_use idp_run::take_code(const std::string& code, std::string_view client_id,
         // Named here, at the one shard that keeps the code, so a second exchange at any shard revokes the same grant.
         e.grant = socketley::random_hex(8);
         e.used = true;
+        code_let_go(e.sub, true, false);
         out = e;
         // What the marker needs is the account, the client and the grant; the rest is let go now.
         e.redirect = {};

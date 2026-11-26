@@ -423,6 +423,14 @@ private:
     int64_t m_clients_checked{0};
 
     std::unordered_map<std::string, code_entry, string_hash, string_equal> m_codes;
+    // How many of them each account holds: those not yet exchanged, and all with the markers of the exchanged.
+    struct codes_held
+    {
+        uint32_t open{0}, all{0};
+    };
+    std::unordered_map<std::string, codes_held, string_hash, string_equal> m_codes_of;
+    // A code of `sub` was exchanged (`open`) or dropped (`gone`), or both for one that ran out unexchanged.
+    void code_let_go(const std::string& sub, bool open, bool gone);
     // Device grants by device code, and each one's device code by its user code in normal form.
     device_map m_devices;
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_user_codes;
