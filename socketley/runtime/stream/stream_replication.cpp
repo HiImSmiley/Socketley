@@ -338,8 +338,23 @@ void stream_run::advance_hw(partition& p)
     const topic_meta* t = m_topics.find(p.topic);
     if (!t || !p.leader || static_cast<size_t>(p.index) >= t->owners.size())
         return;
+    std::vector<std::function<void(int16_t)>> due;
     if (replicas_of(*t, static_cast<size_t>(p.index)).size() <= 1)
+    {
+        // A partition of one replica reads to its log's end and has no watermark of its own. One that had one -- a
+        // move to another node made its new copy a follower first, which took its leader's -- lets go of it, or its
+        // reads would stop there and every acks=all answer would wait for a watermark that no follower moves.
+        if (p.hw < 0)
+            return;
+        p.hw = -1;
+        for (auto& w : p.hw_waiters)
+            due.push_back(std::move(w.fn));
+        p.hw_waiters.clear();
+        for (auto& fn : due)
+            fn(err::none);
+        wake_fetches(p);
         return;
+    }
     std::vector<int32_t> in_sync;
     for (const int32_t r : isr_of(*t, static_cast<size_t>(p.index)))
         in_sync.push_back(leader_broker(r));
@@ -353,7 +368,6 @@ void stream_run::advance_hw(partition& p)
     if (hw <= p.hw)
         return;
     p.hw = hw;
-    std::vector<std::function<void(int16_t)>> due;
     std::erase_if(p.hw_waiters, [&](auto& w) {
         if (w.end > hw)
             return false;
@@ -398,7 +412,12 @@ void stream_run::check_isr(int64_t now_ms)
             }
             const auto replicas = replicas_of(*t, static_cast<size_t>(p->index));
             if (replicas.size() <= 1)
+            {
+                // A watermark a move left behind let go of within a second, whether or not a produce comes.
+                if (p->hw >= 0)
+                    advance_hw(*p);
                 continue;
+            }
             const auto isr = isr_of(*t, static_cast<size_t>(p->index));
             std::vector<int32_t> reps, in_sync;
             for (const int32_t r : replicas)
