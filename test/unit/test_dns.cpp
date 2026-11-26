@@ -991,6 +991,8 @@ TEST_CASE("wire: a host name for a question is labels of letters, digits, '-' an
 
 TEST_CASE("dns feed: changes in one second each move the directory's time a second on, so each raises the serial")
 {
+    // One home for every feed test: the feed's directory is resolved once a process, under the HOME of the first
+    // test that asks, and each test's guard removes that home -- a home of its own for each left the first's behind.
     const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-feed-" + std::to_string(::getpid()));
     std::filesystem::create_directories(home);
     struct home_guard
@@ -1019,7 +1021,7 @@ TEST_CASE("dns feed: changes in one second each move the directory's time a seco
 
 TEST_CASE("dns feed: the zone list says where each zone is answered, and a line without that still reads")
 {
-    const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-zones-" + std::to_string(::getpid()));
+    const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-feed-" + std::to_string(::getpid()));
     std::filesystem::create_directories(home);
     struct home_guard
     {
@@ -1047,7 +1049,7 @@ TEST_CASE("dns feed: the zone list says where each zone is answered, and a line 
 
 TEST_CASE("dns feed: each change notes the names it reached, so a zone's serial moves with its own records alone")
 {
-    const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-reach-" + std::to_string(::getpid()));
+    const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-feed-" + std::to_string(::getpid()));
     std::filesystem::create_directories(home);
     struct home_guard
     {
