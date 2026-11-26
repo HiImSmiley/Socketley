@@ -84,11 +84,19 @@ if [ -f "$ROOT/thirdparty/ngtcp2/lib/libngtcp2.a" ] && [ -f "$ROOT/thirdparty/op
     LIBS="$LIBS -L$ROOT/thirdparty/ngtcp2/lib -L$ROOT/thirdparty/nghttp3/lib -L$ROOT/thirdparty/openssl/lib"
     TLSLIBS="-lngtcp2_crypto_ossl -lngtcp2 -lnghttp3 -lssl -lcrypto -ldl"
 fi
+# A tree with Snowball's stemmers (scripts/build-thirdparty.sh stemmer) compiled the search library's stemmer against
+# them: a program links them too, after the engine that calls them.
+STEMLIBS=""
+if [ -f "$ROOT/thirdparty/libstemmer/lib/libstemmer.a" ] &&
+   { [ ! -f "$LIBDIR/lib$LIB.a" ] || grep -aq sb_stemmer_new "$LIBDIR/lib$LIB.a"; }; then
+    LIBS="$LIBS -L$ROOT/thirdparty/libstemmer/lib"
+    STEMLIBS="-lstemmer"
+fi
 if [ "$no_lua" = 1 ]; then
     CFLAGS="$CFLAGS -DSOCKETLEY_NO_LUA"
-    LIBS="$LIBS -l$LIB -Wl,-Bstatic -luring -Wl,-Bdynamic $TLSLIBS -pthread"
+    LIBS="$LIBS -l$LIB $STEMLIBS -Wl,-Bstatic -luring -Wl,-Bdynamic $TLSLIBS -pthread"
 else
-    LIBS="$LIBS -l$LIB -lluajit -Wl,-Bstatic -luring -Wl,-Bdynamic $TLSLIBS -pthread"
+    LIBS="$LIBS -l$LIB $STEMLIBS -lluajit -Wl,-Bstatic -luring -Wl,-Bdynamic $TLSLIBS -pthread"
 fi
 
 if [ "$shared" = 1 ]; then
