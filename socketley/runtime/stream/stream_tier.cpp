@@ -603,18 +603,22 @@ void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, u
                   [this, alive = m_alive, ckey, pos, ahead, pkey = key_of(s.topic, s.index), seg](socketley::storage::s3_client::result r) {
                       if (!*alive)
                           return;
-                      std::vector<std::function<void()>> wakes;
-                      if (auto fl = m_fetching.find(ckey); fl != m_fetching.end())
-                      {
-                          wakes = std::move(fl->second.wakes);
-                          m_fetching.erase(fl);
-                      }
-                      if (!r.ok)
-                          return;
-                      const auto wake_all = [](std::vector<std::function<void()>>& ws) {
-                          for (auto& w : ws)
-                              w();
+                      // The piece's waiters, taken once it is settled: a fetch that comes while it is written to the
+                      // disk joins them, rather than asking the bucket for it again.
+                      const auto settle = [this, ckey] {
+                          std::vector<std::function<void()>> wakes;
+                          if (auto fl = m_fetching.find(ckey); fl != m_fetching.end())
+                          {
+                              wakes = std::move(fl->second.wakes);
+                              m_fetching.erase(fl);
+                          }
+                          return wakes;
                       };
+                      if (!r.ok)
+                      {
+                          settle();
+                          return;
+                      }
                       // Whole batches only; a batch longer than the piece asked for whole.
                       uint64_t whole = 0;
                       while (whole + seglog::batch_header <= r.body.size())
@@ -625,42 +629,68 @@ void tier::fetch_piece(part_state& s, const remote_segment& seg, uint64_t pos, u
                           if (whole + b.size() > r.body.size())
                           {
                               if (whole == 0)
+                              {
+                                  auto ws = std::make_shared<std::vector<std::function<void()>>>(settle());
                                   if (auto it = m_parts.find(pkey); it != m_parts.end())
-                                  {
-                                      auto ws = std::make_shared<std::vector<std::function<void()>>>(std::move(wakes));
-                                      fetch_piece(it->second, seg, pos, b.size(), [ws, wake_all] { wake_all(*ws); }, ahead);
-                                  }
+                                      fetch_piece(it->second, seg, pos, b.size(), [ws] {
+                                          for (auto& w : *ws)
+                                              w();
+                                      }, ahead);
+                                  return;
+                              }
                               break;
                           }
                           whole += b.size();
                       }
                       if (whole == 0)
+                      {
+                          settle();
                           return;
+                      }
                       static uint64_t counter = 0;
                       const std::string path = m_cache_dir + "/" + std::to_string(::getpid()) + "-" + std::to_string(++counter);
                       const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
                       if (fd < 0)
+                      {
+                          settle();
                           return;
-                      if (::write(fd, r.body.data(), whole) != static_cast<ssize_t>(whole))
+                      }
+                      // Written through the ring, the loop not waiting on the disk, the piece's bytes held until then.
+                      auto body = std::make_shared<std::string>(std::move(r.body));
+                      const char* data = body->data();
+                      const auto written = [this, alive, body, fd, path, ckey, pos, whole, ahead, pkey, seg,
+                                            settle](int64_t res) {
+                          if (!*alive)
+                              return;
+                          auto wakes = settle();
+                          if (res != static_cast<int64_t>(whole))
+                          {
+                              ::close(fd);
+                              ::unlink(path.c_str());
+                              return;
+                          }
+                          auto [e, made] = m_cache.use(ckey);
+                          if (!made && e->fd >= 0)
+                          {
+                              cache_bytes -= e->len;
+                              ::close(e->fd);
+                              ::unlink(e->path.c_str());
+                          }
+                          *e = cache_entry{fd, path, pos, whole};
+                          cache_bytes += whole;
+                          evict();
+                          for (auto& w : wakes)
+                              w();
+                          if (ahead > 0)
+                              if (auto it = m_parts.find(pkey); it != m_parts.end())
+                                  read_ahead(it->second, seg, pos + whole, ahead - 1);
+                      };
+                      if (!m_io.pwrite(fd, data, static_cast<uint32_t>(whole), 0, written))
                       {
                           ::close(fd);
                           ::unlink(path.c_str());
-                          return;
+                          settle();
                       }
-                      auto [e, made] = m_cache.use(ckey);
-                      if (!made && e->fd >= 0)
-                      {
-                          cache_bytes -= e->len;
-                          ::close(e->fd);
-                          ::unlink(e->path.c_str());
-                      }
-                      *e = cache_entry{fd, path, pos, whole};
-                      cache_bytes += whole;
-                      evict();
-                      wake_all(wakes);
-                      if (ahead > 0)
-                          if (auto it = m_parts.find(pkey); it != m_parts.end())
-                              read_ahead(it->second, seg, pos + whole, ahead - 1);
                   });
 }
 
