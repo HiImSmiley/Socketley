@@ -251,26 +251,29 @@ for _ in $(seq 1 5); do
 done
 RT_MS=$(printf '%s\n' $RT | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
 
-# A median of three, each after a second's quiet so the worker is back in its idle wait.
+# A median of nine, each after a second's quiet so the worker is back in its idle wait. A deaf worker reads the frame
+# at its next deadline, anywhere in the 2 s it waits, so its nine are spread over 0-2000 ms and their median is under
+# 400 about one run in fifty; a loaded machine's good worker had 240, 20 and 470 (the full pair, median of three 240,
+# red at the old bound of 150).
 RL=""; RL_FAILED=0
-for _ in $(seq 1 3); do
+for _ in $(seq 1 9); do
     sleep 1
     t0=$(mono_ms); "$BIN" reload-lua idlert >/dev/null 2>&1 || RL_FAILED=$((RL_FAILED+1))
     RL="$RL $(( $(mono_ms) - t0 ))"
 done
 # A refused reload is fast and would pass the bound without the worker ever being woken.
 if [ "$RL_FAILED" -eq 0 ]; then ok "every reload-lua succeeded"
-else bad "$RL_FAILED of 3 reload-lua calls failed, so their timings measure a refusal"; fi
+else bad "$RL_FAILED of 9 reload-lua calls failed, so their timings measure a refusal"; fi
 RL_MS=$(printf '%s\n' $RL | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
 MS=$((RL_MS - RT_MS))
 echo "  reload-lua against an idle worker: median ${RL_MS} ms ($RL ), one stats round trip ${RT_MS} ms ($RT ), ${MS} ms added"
 
-# 150 ms past one round trip: over ten times what a reload adds when the arm ends
-# the wait, and far below the 2000 ms await_routes() deadline a deaf worker reads.
-if [ "$MS" -le 150 ]; then
-    ok "a control frame ended the worker's wait ${MS} ms past one round trip (bound 150; a broken arm adds ~2000)"
+# 400 ms past one round trip: far over what a reload adds when the arm ends the wait (0-20 ms on a quiet machine),
+# and a fifth of the 2000 ms await_routes() deadline a deaf worker reads.
+if [ "$MS" -le 400 ]; then
+    ok "a control frame ended the worker's wait ${MS} ms past one round trip (bound 400; a broken arm adds up to 2000)"
 else
-    bad "reload-lua took ${RL_MS} ms against an idle worker, ${MS} ms past one round trip (bound 150)." \
+    bad "reload-lua took ${RL_MS} ms against an idle worker, ${MS} ms past one round trip (bound 400)." \
         " The frame is waiting for the loop's deadline, or for the daemon's,"
     echo "         instead of waking the worker.  The recv armed on the control"
     echo "         socket is what makes a long wait safe, and it is not working —"
