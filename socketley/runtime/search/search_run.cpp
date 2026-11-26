@@ -85,6 +85,11 @@ std::string search_run::part_dir(const std::string& uid, uint32_t k, uint32_t pa
 
 bool search_run::open_parts(api_index& a, std::optional<std::string> pk, bool create, std::string& why)
 {
+    if (!index_dir_name_ok(a.uid))
+    {
+        why = "`" + a.uid + "` cannot name an index's directory";
+        return false;
+    }
     a.parts.resize(a.partitions);
     a.writes.resize(a.partitions);
     for (uint32_t k = 0; k < a.partitions; ++k)

@@ -50,6 +50,9 @@ std::string uuid_v4();
 std::string uuid_v7();
 // Whether an index uid is one Meilisearch takes: 1 to 400 of [A-Za-z0-9_-].
 bool index_uid_valid(std::string_view uid);
+// Whether `uid` can name an index's directory under <dir>/indexes/: one path component of printable bytes, never
+// `.` or `..`. Each API's own rule is narrower; this is the one the files rely on, checked where a name meets them.
+bool index_dir_name_ok(std::string_view uid);
 // A directory and everything in it removed.
 void remove_tree(const std::string& path);
 // A query string's value with %xx and + undone.

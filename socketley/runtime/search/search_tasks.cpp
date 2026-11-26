@@ -28,6 +28,11 @@ bool task_documents(const task& t, std::vector<jvalue>& docs, bool& update, bool
 
 api_index* search_run::make_index(const std::string& uid, std::optional<std::string> pk, std::string& why)
 {
+    if (!index_dir_name_ok(uid))
+    {
+        why = "`" + uid + "` cannot name an index's directory";
+        return nullptr;
+    }
     // One partition a shard, each written by its own; the shards that write the others make theirs with the task.
     auto a = std::make_unique<api_index>();
     a->uid = uid;
@@ -517,8 +522,12 @@ void search_run::run_batch(std::vector<task*> batch)
         {
             const jvalue* names = value_at(s, "indexes");
             const jvalue* rename = value_at(s, "rename");
-            if (!good || !names || names->items.size() != 2)
-                continue;
+            if (!good || !names || names->items.size() != 2 || !index_dir_name_ok(names->items[0].s) ||
+                !index_dir_name_ok(names->items[1].s))
+            {
+                fail_all(batch, api_fail("invalid_swap_indexes", "A swap names an index no directory can be named."));
+                return;
+            }
             const std::string a = names->items[0].s, b2 = names->items[1].s;
             const bool ren = rename && rename->b;
             if (!find_index(a) || (!ren && !find_index(b2)))
@@ -634,6 +643,11 @@ void search_run::run_batch(std::vector<task*> batch)
             fail_all(batch, api_fail("index_not_found", "Index `" + uid + "` not found."));
             return;
         }
+        if (!index_dir_name_ok(uid))
+        {
+            fail_all(batch, api_fail("invalid_index_uid", "`" + uid + "` cannot name an index's directory."));
+            return;
+        }
         const uint64_t n = ix->documents();
         m_indexes.erase(uid);
         const std::string dir = index_dir(uid);
@@ -648,8 +662,10 @@ void search_run::run_batch(std::vector<task*> batch)
         });
         return;
     }
-    // Every other task writes to an index, made first where a document or setting names one not there.
-    if (!ix && head.type != "indexUpdate" && head.type != "documentDeletion" && head.type != "documentEdition")
+    // Every other task writes to an index, made first where a document or setting names one not there; a compaction
+    // names one to compact, and makes none.
+    if (!ix && head.type != "indexUpdate" && head.type != "documentDeletion" && head.type != "documentEdition" &&
+        head.type != "indexCompaction")
     {
         std::string why;
         ix = make_index(uid, std::nullopt, why);

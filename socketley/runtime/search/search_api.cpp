@@ -976,6 +976,11 @@ search_run::response search_run::route(request& r)
             }
             for (const auto& n : names->items)
             {
+                if (n.k != jvalue::kind::string || !index_uid_valid(n.s))
+                    return fail(api_fail("invalid_index_uid",
+                                         "`" + n.s + "` is not a valid index uid. Index uid can be an integer or a string "
+                                                     "containing only alphanumeric characters, hyphens (-) and underscores (_), "
+                                                     "and can not be more than 512 bytes."));
                 if (!seen.insert(n.s).second)
                     return fail(api_fail("invalid_swap_duplicate_index_found",
                                          "Indexes must be declared only once during a swap. `" + n.s + "` was specified several times."));
@@ -1255,6 +1260,13 @@ search_run::response search_run::route(request& r)
             return method_not("POST");
         if (auto e = auth("indexes.compact"))
             return fail(*e);
+        if (auto e = may_index(w, uid, false))
+            return fail(*e);
+        if (!index_uid_valid(uid))
+            return fail(api_fail("invalid_index_uid",
+                                 "`" + uid + "` is not a valid index uid. Index uid can be an integer or a string containing "
+                                 "only alphanumeric characters, hyphens (-) and underscores (_), and can not be more than "
+                                 "512 bytes."));
         task t;
         t.type = "indexCompaction";
         t.index_uid = uid;

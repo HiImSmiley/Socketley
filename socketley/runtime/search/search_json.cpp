@@ -1916,6 +1916,15 @@ bool index_uid_valid(std::string_view uid)
     });
 }
 
+bool index_dir_name_ok(std::string_view uid)
+{
+    if (uid.empty() || uid.size() > 400 || uid == "." || uid == "..")
+        return false;
+    return std::none_of(uid.begin(), uid.end(), [](char c) {
+        return c == '/' || c == '\\' || static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
+    });
+}
+
 void remove_tree(const std::string& path)
 {
     if (DIR* d = ::opendir(path.c_str()))

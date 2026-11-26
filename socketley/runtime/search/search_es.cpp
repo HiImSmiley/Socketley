@@ -2561,6 +2561,9 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         return fail(401, "security_exception", "unable to authenticate: " + e->message);
     if (auto e = may_index(w, uid, false))
         return fail(403, "security_exception", "action [" + act + "] is unauthorized: " + e->message);
+    // A name is checked where it may make an index, as _bulk and PUT /<index> check theirs.
+    if (std::string why; !reading && !find_index(uid) && !es_index_name(uid, why))
+        return fail(400, "invalid_index_name_exception", "Invalid index name [" + uid + "], " + why);
     std::string id = p.size() > 2 ? p[2] : std::string();
     const bool wait = params.count("refresh") && params.at("refresh") != "false";
     if (reading)
