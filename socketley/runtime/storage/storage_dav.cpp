@@ -1788,10 +1788,15 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                 };
                 if (ch.p.name == "Win32LastModifiedTime" && !ch.remove && ns_of(ch.p.value) > 0)
                     mtime_ns = ns_of(ch.p.value);
-                else if (ch.p.name == "Win32CreationTime")
-                    fs.created_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
-                else if (ch.p.name == "Win32LastAccessTime")
-                    fs.accessed_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
+                else if (ch.p.name == "Win32CreationTime" || ch.p.name == "Win32LastAccessTime")
+                {
+                    const uint8_t which = ch.p.name == "Win32CreationTime" ? time_created : time_accessed;
+                    if (ch.remove)
+                        fs.times_set &= static_cast<uint8_t>(~which);
+                    else
+                        set_fs_time_ns(fs, which, ns_of(ch.p.value));
+                    fs_changed = true;
+                }
                 else if (ch.p.name == "Win32FileAttributes")
                 {
                     uint32_t a = 0;

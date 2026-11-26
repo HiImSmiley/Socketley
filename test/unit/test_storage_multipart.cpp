@@ -35,7 +35,7 @@
 // and their base64, the XML a client completes an upload with, the credentials
 // a runtime is given, and the multipart store on a real ring and directory.
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 using namespace socketley;
 using namespace socketley::storage;
 
@@ -402,7 +402,7 @@ struct tmpdir
     ~tmpdir()
     {
         std::error_code ec;
-        fs::remove_all(path, ec);
+        stdfs::remove_all(path, ec);
     }
 };
 
@@ -567,7 +567,7 @@ std::vector<std::string> names_in(const std::string& dir)
 {
     std::vector<std::string> out;
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec))
+    for (const auto& e : stdfs::directory_iterator(dir, ec))
         out.push_back(e.path().filename().string());
     std::sort(out.begin(), out.end());
     return out;
@@ -630,7 +630,7 @@ TEST_CASE("parts are assembled into one object with the multipart ETag and the m
     // The upload goes away: its directory, its bytes in the quota, its place in the map.
     REQUIRE(r.until([&] { return r.mp->find("bkt", id) == nullptr; }));
     CHECK(r.until([&] { return !r.mp->busy(); }));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id));
     CHECK(r.mp->totals().uploads == 0);
     CHECK(names_in(d.path + "/bkt/tmp").empty());
 }
@@ -796,7 +796,7 @@ TEST_CASE("an abort removes the files, gives the room back and refuses new parts
     CHECK(r.mp->begin_part("bkt", id, algo) != st::ok);
     REQUIRE(r.until([&] { return done; }));
     REQUIRE(r.until([&] { return r.mp->find("bkt", id) == nullptr; }));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id));
     CHECK(r.mp->uploads_of("bkt").empty());
     CHECK_FALSE(r.mp->bucket_uploads_busy("bkt"));
     CHECK(r.mp->totals().bytes == 0);
@@ -816,7 +816,7 @@ TEST_CASE("a part that lands after its upload was aborted is dropped and its tem
     REQUIRE(r.mp->abort("bkt", id, [&] { done = true; }));
     REQUIRE(r.until([&] { return *r.pending[0].fired && done; }));
     REQUIRE(r.until([&] { return r.mp->find("bkt", id) == nullptr; }));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id));
     // The temporary file is unlinked by an operation nobody waits for.
     CHECK(r.until([&] { return names_in(d.path + "/bkt/tmp").empty(); }));
     CHECK(r.mp->totals().bytes == 0);
@@ -840,14 +840,14 @@ TEST_CASE("uploads and their parts are found again by a new store on the same di
     // What a crash could leave beside them: a directory with no meta file, a
     // stray file, a part cut short, and something that is not an upload id.
     const std::string junk = "0123456789abcdef0123456789abcdef";
-    fs::create_directories(d.path + "/bkt/mpu/" + junk);
+    stdfs::create_directories(d.path + "/bkt/mpu/" + junk);
     std::ofstream(d.path + "/bkt/mpu/" + junk + "/1") << "no header";
     std::ofstream(d.path + "/bkt/mpu/" + id2 + "/stray") << "x";
     {
         std::ofstream cut(d.path + "/bkt/mpu/" + id2 + "/2", std::ios::binary);
         cut << std::string(100, 'x');
     }
-    fs::create_directories(d.path + "/bkt/mpu/not-an-id");
+    stdfs::create_directories(d.path + "/bkt/mpu/not-an-id");
 
     rig again(d.path);
     const mpu_upload* u1 = again.mp->find("bkt", id1);
@@ -868,10 +868,10 @@ TEST_CASE("uploads and their parts are found again by a new store on the same di
     CHECK(u1->parts.at(2).in_place);
     CHECK(u1->place_frozen);
     CHECK(u2->parts.empty());
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + junk));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id2 + "/stray"));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id2 + "/2"));
-    CHECK(fs::exists(d.path + "/bkt/mpu/not-an-id"));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + junk));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id2 + "/stray"));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id2 + "/2"));
+    CHECK(stdfs::exists(d.path + "/bkt/mpu/not-an-id"));
     CHECK(again.mp->totals().uploads == 2);
     CHECK(again.mp->totals().bytes == p1.size() + p2.size());
 
@@ -985,8 +985,8 @@ TEST_CASE("equal parts are written into the data file at their place and the fil
         CHECK(up->parts.at(n).data_off == g.off);
     }
     // The numbered files are headers alone, and the data file ends where the last part does.
-    CHECK(fs::file_size(d.path + "/bkt/mpu/" + id + "/1") == 4096);
-    CHECK(fs::file_size(d.path + "/bkt/mpu/" + id + "/data") == up->place_base + 3 * P + p4.size());
+    CHECK(stdfs::file_size(d.path + "/bkt/mpu/" + id + "/1") == 4096);
+    CHECK(stdfs::file_size(d.path + "/bkt/mpu/" + id + "/data") == up->place_base + 3 * P + p4.size());
     const ino_t data_ino = inode_of(d.path + "/bkt/mpu/" + id + "/data");
     REQUIRE(data_ino != 0);
 
@@ -1007,7 +1007,7 @@ TEST_CASE("equal parts are written into the data file at their place and the fil
     REQUIRE(r.until([&] { return r.mp->find("bkt", id) == nullptr; }));
     // Nothing of the completion is still counted as in flight.
     CHECK(r.until([&] { return !r.mp->busy(); }));
-    CHECK(!fs::exists(d.path + "/bkt/mpu/" + id));
+    CHECK(!stdfs::exists(d.path + "/bkt/mpu/" + id));
     CHECK(r.until([&] { return names_in(d.path + "/bkt/tmp").empty(); }));
 }
 
@@ -1292,9 +1292,9 @@ TEST_CASE("a part list too long for the header follows the body, so any list S3 
 
     // A start that reads the files, the journals gone, takes both objects back at their length with the list.
     r.reset();
-    for (const auto& e : fs::directory_iterator(d.path + "/bkt"))
+    for (const auto& e : stdfs::directory_iterator(d.path + "/bkt"))
         if (e.path().filename().string().starts_with("index."))
-            fs::remove(e.path());
+            stdfs::remove(e.path());
     rig again(d.path);
     for (const char* key : {"p", "s"})
     {
@@ -1512,9 +1512,9 @@ TEST_CASE("a completed upload keeps each part's checksum, in the header copied o
 
     // A start with the journals removed finds each list again from the files.
     r.reset();
-    for (const auto& e : fs::directory_iterator(d.path + "/bkt"))
+    for (const auto& e : stdfs::directory_iterator(d.path + "/bkt"))
         if (e.path().filename().string().starts_with("index."))
-            fs::remove(e.path());
+            stdfs::remove(e.path());
     rig again(d.path);
     for (const shape& s : shapes)
     {

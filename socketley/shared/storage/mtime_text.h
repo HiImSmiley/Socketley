@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "fs_time.h"
+
 namespace socketley::fs
 {
 
@@ -72,6 +74,79 @@ inline bool parse_mtime_text(std::string_view text, int64_t& ns)
     if (total > static_cast<uint64_t>(INT64_MAX))
         return false;
     ns = static_cast<int64_t>(total);
+    return true;
+}
+
+// The text for a FILETIME and the ns past its 100 (`sub`, 0 to 99), the same form: what a time past 2262 or before
+// 1677 (SMB's, kept as a FILETIME) is written as, which rclone reads as the same time and parse_mtime_text refuses.
+inline std::string mtime_text_of_filetime(int64_t ft, uint8_t sub = 0)
+{
+    const bool before = ft < filetime_1970;
+    // The distance from 1970 in 100 ns, unsigned: a FILETIME's whole range has room in it.
+    const uint64_t a = before ? static_cast<uint64_t>(filetime_1970) - static_cast<uint64_t>(ft)
+                              : static_cast<uint64_t>(ft) - static_cast<uint64_t>(filetime_1970);
+    uint64_t secs = a / 10000000, frac = a % 10000000 * 100;
+    // `sub` is later in time: past 1970 it adds to the fraction, before it takes from the distance.
+    if (!before)
+        frac += sub;
+    else if (frac >= sub)
+        frac -= sub;
+    else
+    {
+        secs -= 1;
+        frac += 1000000000 - sub;
+    }
+    char out[40];
+    std::snprintf(out, sizeof out, "%s%llu.%09llu", before && (secs || frac) ? "-" : "",
+                  static_cast<unsigned long long>(secs), static_cast<unsigned long long>(frac));
+    return out;
+}
+
+// `text` read back as a FILETIME and the ns past its 100 (`sub`): every form parse_mtime_text reads, and
+// "<s>.<fraction>" with seconds past what ns hold; false for anything else or a time past what 64 bits of FILETIME
+// hold.
+inline bool parse_mtime_text_ft(std::string_view text, int64_t& ft, uint8_t* sub = nullptr)
+{
+    if (int64_t ns = 0; parse_mtime_text(text, ns))
+    {
+        ft = filetime_of_ns(ns);
+        if (sub)
+            *sub = static_cast<uint8_t>(ns - (ft - filetime_1970) * 100);
+        return true;
+    }
+    const bool before = text.starts_with('-');
+    if (before)
+        text.remove_prefix(1);
+    const size_t dot = text.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot > 19)
+        return false;
+    uint64_t w = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + dot, w);
+    std::string_view frac = text.substr(dot + 1);
+    if (ec != std::errc{} || end != text.data() + dot || frac.empty() || frac.size() > 30 ||
+        frac.find_first_not_of("0123456789") != std::string_view::npos)
+        return false;
+    uint64_t f = 0;
+    for (size_t i = 0; i < 9; ++i)
+        f = f * 10 + static_cast<uint64_t>(i < frac.size() ? frac[i] - '0' : 0);
+    // In 100 ns from 1970 and the ns left; before 1970 the distance rounded up, the ns counted back up from there.
+    uint64_t ticks = f / 100;
+    uint8_t rest = static_cast<uint8_t>(f % 100);
+    if (before && rest)
+    {
+        ticks += 1;
+        rest = static_cast<uint8_t>(100 - rest);
+    }
+    // Room on the side of 1970 the time is on.
+    const uint64_t room = before ? static_cast<uint64_t>(filetime_1970) - static_cast<uint64_t>(INT64_MIN)
+                                 : static_cast<uint64_t>(INT64_MAX - filetime_1970);
+    if (w > room / 10000000 || w * 10000000 + ticks > room)
+        return false;
+    ticks += w * 10000000;
+    ft = before ? static_cast<int64_t>(static_cast<uint64_t>(filetime_1970) - ticks)
+                : static_cast<int64_t>(static_cast<uint64_t>(filetime_1970) + ticks);
+    if (sub)
+        *sub = rest;
     return true;
 }
 

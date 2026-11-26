@@ -5,6 +5,7 @@
 
 #include "runtime/storage/body_reader.h"
 #include "runtime/storage/object_format.h"
+#include "shared/storage/mtime_text.h"
 #include "runtime/storage/object_store.h"
 #include "runtime/storage/s3_names.h"
 #include "runtime/storage/s3_xml.h"
@@ -15,6 +16,7 @@
 #include "shared/util/base64.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -34,7 +36,7 @@
 // The object store on a real ring and a real directory: what a PUT leaves on
 // disk, what a listing says, and what a start makes of whatever a crash left.
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 using namespace socketley;
 using namespace socketley::storage;
 
@@ -52,7 +54,7 @@ struct tmpdir
     ~tmpdir()
     {
         std::error_code ec;
-        fs::remove_all(path, ec);
+        stdfs::remove_all(path, ec);
     }
 };
 
@@ -279,7 +281,7 @@ size_t count_pool_files(const std::string& dir, const std::string& bucket)
 {
     std::error_code ec;
     size_t n = 0;
-    for (const auto& e : fs::directory_iterator(dir + "/" + bucket + "/pool", ec))
+    for (const auto& e : stdfs::directory_iterator(dir + "/" + bucket + "/pool", ec))
         n += e.is_regular_file() ? 1 : 0;
     return n;
 }
@@ -829,11 +831,12 @@ TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps i
     CHECK(d.key == "dir/g.txt");
     CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
     decoded_header::fs_fields fs;
-    fs.accessed_ns = 1800000000123456789;
+    set_fs_time_ns(fs, time_accessed, 1800000000123456789);
     slot = encode_fs_slot(d, fs, at);
     h.replace(at, slot.size(), slot);
     d = decode_object_header(h);
-    CHECK(d.fs.accessed_ns == 1800000000123456789);
+    // Kept as a FILETIME: to the 100 ns.
+    CHECK(fs_time_ns(d.fs, time_accessed) == 1800000000123456700);
     CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
     CHECK(d.slot_kind == 5);
 
@@ -841,7 +844,7 @@ TEST_CASE("user metadata in a slot: it is the object's, every later slot keeps i
     h[at + 30] ^= 0x01;
     d = decode_object_header(h);
     CHECK(d.key == "dir/g.txt");
-    CHECK(d.fs.accessed_ns == 0);
+    CHECK(fs_time_ns(d.fs, time_accessed) == 0);
     CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.25");
 
     // A header written again carries the entries in its own fields: the field is not carried into its slot.
@@ -959,10 +962,29 @@ TEST_CASE("wide slots: a large object's slots past the first 4 KiB hold 2 KB of 
 
 TEST_CASE("a file's times set together: the fs part and the write time in one slot, the streams kept")
 {
-    int64_t c = 0, a = 0, ch = 0, w = 0;
-    REQUIRE(decode_times_change(times_change_value(1, 2, 3, 4), c, a, ch, w));
-    CHECK((c == 1 && a == 2 && ch == 3 && w == 4));
-    CHECK_FALSE(decode_times_change("short", c, a, ch, w));
+    // Four FILETIMEs and which are set: 1601 (0) a time like any other, the access time left.
+    socketley::fs::time_set t;
+    t.with(socketley::fs::time_created, 0)
+        .with(socketley::fs::time_changed, 3)
+        .with(socketley::fs::time_written, 300000000000000000);
+    socketley::fs::time_set back;
+    REQUIRE(decode_times_change(times_change_value(t), back));
+    CHECK(back.set == (socketley::fs::time_created | socketley::fs::time_changed | socketley::fs::time_written));
+    CHECK((back.created_ft == 0 && back.changed_ft == 3 && back.written_ft == 300000000000000000));
+    t.written_sub = 42;
+    REQUIRE(decode_times_change(times_change_value(t), back));
+    CHECK(back.written_sub == 42);
+    CHECK_FALSE(decode_times_change("short", back));
+    // From a node of a cluster from before: four ns since 1970, 0 for one left.
+    std::string old;
+    for (const int64_t ns : {int64_t{1000}, int64_t{0}, int64_t{-500}, int64_t{1700000000000000000}})
+        old.append(reinterpret_cast<const char*>(&ns), 8);
+    REQUIRE(decode_times_change(old, back));
+    CHECK(back.set == (socketley::fs::time_created | socketley::fs::time_changed | socketley::fs::time_written));
+    CHECK(back.created_ft == filetime_1970 + 10);
+    CHECK(back.changed_ft == filetime_1970 - 5);
+    CHECK(back.written_ft == filetime_1970 + 17000000000000000);
+    CHECK(back.written_sub == 0);
 
     object_meta m;
     m.size     = 5;
@@ -974,7 +996,7 @@ TEST_CASE("a file's times set together: the fs part and the write time in one sl
     REQUIRE(d.status == header_status::ok);
     // A stream and a time in the fs part first, as a client left them.
     decoded_header::fs_fields fs;
-    fs.created_ns = 1500000000000000000;
+    set_fs_time_ns(fs, time_created, 1500000000000000000);
     fs.streams.emplace_back("Zone.Identifier", "[ZoneTransfer]");
     uint64_t at = 0;
     std::string slot = encode_fs_slot(d, fs, at);
@@ -985,7 +1007,7 @@ TEST_CASE("a file's times set together: the fs part and the write time in one sl
 
     // The access time into the fs part and the write time as x-amz-meta-mtime, one slot of kind 5.
     decoded_header::fs_fields now = d.fs;
-    now.accessed_ns = 1800000000000000000;
+    set_fs_time_ns(now, time_accessed, 1800000000000000000);
     object_meta want = d.meta;
     want.extra.emplace_back("x-amz-meta-mtime", "1800000000.000000000");
     slot = encode_fs_meta_slot(d, now, want, true, at);
@@ -994,8 +1016,8 @@ TEST_CASE("a file's times set together: the fs part and the write time in one sl
     h.replace(at, slot.size(), slot);
     d = decode_object_header(h);
     REQUIRE(d.status == header_status::ok);
-    CHECK(d.fs.accessed_ns == 1800000000000000000);
-    CHECK(d.fs.created_ns == 1500000000000000000);
+    CHECK(fs_time_ns(d.fs, time_accessed) == 1800000000000000000);
+    CHECK(fs_time_ns(d.fs, time_created) == 1500000000000000000);
     REQUIRE(d.fs.streams.size() == 1);
     CHECK(d.fs.streams[0].second == "[ZoneTransfer]");
     const auto meta_of = [](const object_meta& o, std::string_view n) {
@@ -1008,11 +1030,11 @@ TEST_CASE("a file's times set together: the fs part and the write time in one sl
     CHECK(meta_of(d.meta, "x-amz-meta-owner") == "ann");
 
     // The access time alone after it: the slot's user metadata stays as it was.
-    now.accessed_ns = 1900000000000000000;
+    set_fs_time_ns(now, time_accessed, 1900000000000000000);
     slot = encode_fs_meta_slot(d, now, d.meta, false, at);
     h.replace(at, slot.size(), slot);
     d = decode_object_header(h);
-    CHECK(d.fs.accessed_ns == 1900000000000000000);
+    CHECK(fs_time_ns(d.fs, time_accessed) == 1900000000000000000);
     CHECK(meta_of(d.meta, "x-amz-meta-mtime") == "1800000000.000000000");
     CHECK(d.slot_kind == 5);
 
@@ -1035,9 +1057,9 @@ TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps t
     fs.file_id = 0x1122334455667788ull;
     fs.has_attrs = true;
     fs.attrs = 0x22;
-    fs.created_ns = 1600000000123456789;
-    fs.accessed_ns = 1600000001000000000;
-    fs.changed_ns = 1600000002000000000;
+    set_fs_time_ns(fs, time_created, 1600000000123456789);
+    set_fs_time_ns(fs, time_accessed, 1600000001000000000);
+    set_fs_time_ns(fs, time_changed, 1600000002000000000);
     fs.has_posix = true;
     fs.mode = 0100640;
     fs.uid = 1000;
@@ -1050,9 +1072,9 @@ TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps t
     REQUIRE(decode_fs_part(encode_fs_part(fs), back));
     CHECK(back.file_id == fs.file_id);
     CHECK(back.attrs == fs.attrs);
-    CHECK(back.created_ns == fs.created_ns);
-    CHECK(back.accessed_ns == fs.accessed_ns);
-    CHECK(back.changed_ns == fs.changed_ns);
+    CHECK(fs_time_ns(back, time_created) == fs_time_ns(fs, time_created));
+    CHECK(fs_time_ns(back, time_accessed) == fs_time_ns(fs, time_accessed));
+    CHECK(fs_time_ns(back, time_changed) == fs_time_ns(fs, time_changed));
     CHECK((back.has_posix && back.mode == fs.mode && back.uid == fs.uid && back.gid == fs.gid));
     CHECK(back.link == fs.link);
     CHECK(back.streams == fs.streams);
@@ -1102,6 +1124,107 @@ TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps t
     CHECK(encode_fs_slot(d, fat, at).empty());
 }
 
+namespace
+{
+
+// One field of a slot as the format lays it: the tag, a u32 length, the bytes.
+void put_old_field(std::string& out, uint8_t tag, std::string_view v)
+{
+    out.push_back(static_cast<char>(tag));
+    const uint32_t n = static_cast<uint32_t>(v.size());
+    out.append(reinterpret_cast<const char*>(&n), 4);
+    out.append(v);
+}
+
+bool slot_has_field(std::string_view fields, uint8_t want)
+{
+    while (fields.size() >= 5)
+    {
+        const uint8_t tag = static_cast<uint8_t>(fields[0]);
+        uint32_t n;
+        std::memcpy(&n, fields.data() + 1, 4);
+        if (tag == want)
+            return true;
+        if (fields.size() < 5 + size_t{n})
+            return false;
+        fields.remove_prefix(5 + n);
+    }
+    return false;
+}
+
+}   // namespace
+
+TEST_CASE("the times of an object written before filetimes: read from the old field, written again as FILETIMEs")
+{
+    object_meta m;
+    m.size     = 5;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("hello");
+    std::string h = encode_object_header("old.txt", m);
+    decoded_header d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+
+    // A slot as a version before filetimes wrote it: the times field alone, ns since 1970, 0 for none -- a creation
+    // time, no access time, a change time in 1969.
+    const int64_t old_ns[3] = {1600000000123456789, 0, -1000000000};
+    std::string old_fields;
+    put_old_field(old_fields, 3, std::string("\x88\x77\x66\x55\x44\x33\x22\x11", 8));
+    put_old_field(old_fields, 5, std::string_view(reinterpret_cast<const char*>(old_ns), 24));
+    d.slot_fields = old_fields;
+    uint64_t at = 0;
+    std::string slot = encode_rename_slot(d, "old.txt", {}, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.fs.file_id == 0x1122334455667788ull);
+    CHECK(d.fs.times_set == (time_created | time_changed));
+    CHECK(d.fs.created_ft == filetime_1970 + 16000000001234567);
+    CHECK(d.fs.changed_ft == filetime_1970 - 10000000);
+    CHECK(fs_time_ns(d.fs, time_created) == 1600000000123456700);
+    CHECK(fs_time_ns(d.fs, time_accessed) == 0);
+    CHECK(fs_time_ns(d.fs, time_changed) == -1000000000);
+
+    // Written again: filetimes, and the old field beside it, which still reads as it did.
+    decoded_header::fs_fields fs = d.fs;
+    slot = encode_fs_slot(d, fs, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(slot_has_field(d.slot_fields, static_cast<uint8_t>(slot_field::filetimes)));
+    CHECK(slot_has_field(d.slot_fields, static_cast<uint8_t>(slot_field::times)));
+    CHECK(d.fs.times_set == fs.times_set);
+    CHECK(d.fs.created_ft == fs.created_ft);
+    CHECK(d.fs.changed_ft == fs.changed_ft);
+
+    // Times the old field cannot hold: 1601 itself (FILETIME 0, a time and not none) and one past 2262. They are
+    // filetimes alone, kept to the 100 ns; a reader of ns sees none for either, both outside its 64 bits.
+    fs = d.fs;
+    fs.created_ft = 0;
+    fs.accessed_ft = 300000000000000000;
+    fs.times_set = time_created | time_accessed;
+    slot = encode_fs_slot(d, fs, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(slot_has_field(d.slot_fields, static_cast<uint8_t>(slot_field::filetimes)));
+    CHECK_FALSE(slot_has_field(d.slot_fields, static_cast<uint8_t>(slot_field::times)));
+    CHECK(d.fs.times_set == (time_created | time_accessed));
+    CHECK(d.fs.created_ft == 0);
+    CHECK(d.fs.accessed_ft == 300000000000000000);
+    CHECK(fs_time_ns(d.fs, time_created) == 0);
+    CHECK(fs_time_ns(d.fs, time_accessed) == 0);
+
+    // ns either side of 1970 to FILETIME and back, to the 100 ns below.
+    CHECK(filetime_of_ns(0) == filetime_1970);
+    CHECK(filetime_of_ns(-1) == filetime_1970 - 1);
+    CHECK(filetime_of_ns(199) == filetime_1970 + 1);
+    int64_t ns = 7;
+    CHECK(ns_of_filetime(filetime_1970 - 1, ns));
+    CHECK(ns == -100);
+    CHECK_FALSE(ns_of_filetime(300000000000000000, ns));
+}
+
 TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file alone brings it back after a crash")
 {
     tmpdir d;
@@ -1139,7 +1262,7 @@ TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file al
         REQUIRE(r.get("bkt", "small", body, &read) == st::ok);
         CHECK(body == pattern(10000));
         CHECK(tags_of(read) == small);
-        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
 
         // A header that holds a big set has no room for slots, and the one written for a small set has.
         CHECK(r.tag("bkt", "big", std::string("x\0" "y\0", 4)) == st::ok);
@@ -1150,7 +1273,7 @@ TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file al
         r.settle();
     }
     // A crash with the journal gone: only the object files say what the tags are.
-    fs::remove(journal_path(d.path, "bkt"));
+    stdfs::remove(journal_path(d.path, "bkt"));
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
     REQUIRE(again.store->find("bkt", "big") != nullptr);
@@ -1252,11 +1375,11 @@ TEST_CASE("a put is readable back byte for byte, with its etag, and overwrites i
 
     // The file is where the hash says, and self-describing.
     const std::string path = data_path(d.path, "bkt", "dir/one.bin");
-    REQUIRE(fs::exists(path));
+    REQUIRE(stdfs::exists(path));
     const decoded_header h = decode_object_header(slurp(path).substr(0, 8192));
     REQUIRE(h.status == header_status::ok);
     CHECK(h.key == "dir/one.bin");
-    CHECK(fs::file_size(path) == h.header_len + body.size());
+    CHECK(stdfs::file_size(path) == h.header_len + body.size());
 
     const std::string second = pattern(50, 7);
     REQUIRE(r.put("bkt", "dir/one.bin", second).status == st::ok);
@@ -1306,7 +1429,7 @@ TEST_CASE("a body that fails its digest is not stored and leaves no temporary fi
     std::string got;
     REQUIRE(r.get("bkt", "k", got) == st::ok);
     CHECK(got == "first");
-    CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+    CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
 
     const md5_t right = md5_of("second");
     CHECK(r.put("bkt", "k", "second", {}, 100, &right).status == st::ok);
@@ -1335,7 +1458,7 @@ TEST_CASE("a body shorter or longer than its declared size is not stored and lea
         std::string got;
         REQUIRE(r.get("bkt", "k", got) == st::ok);
         CHECK(got == "first");
-        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
     }
 }
 
@@ -1350,7 +1473,7 @@ TEST_CASE("a delete removes the object and a later put brings it back")
     CHECK(r.del("bkt", "k", &existed) == st::ok);
     CHECK(existed);
     CHECK(r.store->find("bkt", "k") == nullptr);
-    CHECK_FALSE(fs::exists(data_path(d.path, "bkt", "k")));
+    CHECK_FALSE(stdfs::exists(data_path(d.path, "bkt", "k")));
     std::string got;
     CHECK(r.get("bkt", "k", got) == st::no_such_key);
 
@@ -1585,7 +1708,7 @@ TEST_CASE("a clean restart keeps every object and trusts the journal")
 
     // The marker is gone once the store is up, so a crash from here on reads
     // as one.
-    CHECK_FALSE(fs::exists(d.path + "/.clean.0"));
+    CHECK_FALSE(stdfs::exists(d.path + "/.clean.0"));
 }
 
 TEST_CASE("a start after a crash removes temporary files and drops records whose file is gone")
@@ -1600,13 +1723,13 @@ TEST_CASE("a start after a crash removes temporary files and drops records whose
     }
     // A body that never got renamed, and a file the disk lost.
     spill(d.path + "/bkt/tmp/deadbeef", pattern(5000));
-    fs::remove(data_path(d.path, "bkt", "lost"));
+    stdfs::remove(data_path(d.path, "bkt", "lost"));
 
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
     CHECK(again.report.tmp_removed == 1);
     CHECK(again.report.dropped == 1);
-    CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+    CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
     CHECK(again.store->find("bkt", "keep") != nullptr);
     CHECK(again.store->find("bkt", "lost") == nullptr);
     list_page p;
@@ -1647,8 +1770,8 @@ TEST_CASE("a rename gives an object its new key with its bytes, ETag and time, a
         REQUIRE(::stat(data_path(d.path, "bkt", "moved/b.bin").c_str(), &b) == 0);
         CHECK(b.st_ino == a.st_ino);
         CHECK(b.st_nlink == 1);
-        CHECK_FALSE(fs::exists(data_path(d.path, "bkt", "docs/a.bin")));
-        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK_FALSE(stdfs::exists(data_path(d.path, "bkt", "docs/a.bin")));
+        CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
         CHECK(r.store->totals().moves == 1);
         CHECK(r.store->totals().objects == 1);
 
@@ -1657,7 +1780,7 @@ TEST_CASE("a rename gives an object its new key with its bytes, ETag and time, a
         CHECK(r.move("bkt", "other", "moved/b.bin") == st::precondition_failed);
         CHECK(r.get("bkt", "other", got) == st::ok);
         CHECK(got == "other");
-        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
         CHECK(r.move("bkt", "moved/b.bin", "other", true) == st::ok);
         REQUIRE(r.get("bkt", "other", got) == st::ok);
         CHECK(got == body);
@@ -1854,7 +1977,7 @@ TEST_CASE("a rename a crash cut short is undone before its commit and finished a
     rename_slot("before", "before-new");
     rename_slot("after", "after-new");
     const std::string to = data_path(d.path, "bkt", "after-new");
-    fs::create_directories(fs::path(to).parent_path());
+    stdfs::create_directories(stdfs::path(to).parent_path());
     REQUIRE(::link(data_path(d.path, "bkt", "after").c_str(), to.c_str()) == 0);
 
     rig again(d.path);
@@ -1870,7 +1993,7 @@ TEST_CASE("a rename a crash cut short is undone before its commit and finished a
     REQUIRE(again.get("bkt", "after-new", got) == st::ok);
     CHECK(got == body + "2");
     CHECK(again.store->find("bkt", "after") == nullptr);
-    CHECK_FALSE(fs::exists(data_path(d.path, "bkt", "after")));
+    CHECK_FALSE(stdfs::exists(data_path(d.path, "bkt", "after")));
     // And a GET of the old key while its rename is in flight still reads it.
     REQUIRE(again.put("bkt", "mid", "mid-body").status == st::ok);
     again.settle();
@@ -2004,7 +2127,7 @@ TEST_CASE("a journal that is lost or damaged in the middle is rebuilt from the f
         const std::string jp = journal_path(d.path, "bkt");
         std::string j = slurp(jp);
         if (variant == 0)
-            fs::remove(jp);
+            stdfs::remove(jp);
         else if (variant == 1)
         {
             j[j.size() / 2] ^= 0x55;
@@ -2065,7 +2188,7 @@ TEST_CASE("the journal is compacted once garbage outweighs the live objects, and
     CHECK(got == "v199");
     for (int i = 0; i < 5; ++i)
         CHECK(again.store->find("bkt", "live" + std::to_string(i)) != nullptr);
-    CHECK(fs::file_size(journal_path(d.path, "bkt")) < 205u * 100u);
+    CHECK(stdfs::file_size(journal_path(d.path, "bkt")) < 205u * 100u);
 }
 
 TEST_CASE("puts that arrive while the journal is being compacted are not lost")
@@ -2242,7 +2365,7 @@ TEST_CASE("a quota refuses a body that would not fit and counts what it holds")
     CHECK(r.put("bkt", "a", pattern(60000)).status == st::ok);
     CHECK(r.put("bkt", "big", pattern(60000)).status == st::storage_full);
     // The unlink is on the ring, and a loaded disk takes longer than a fixed number of turns.
-    CHECK(r.until([&] { return fs::is_empty(d.path + "/bkt/tmp"); }));
+    CHECK(r.until([&] { return stdfs::is_empty(d.path + "/bkt/tmp"); }));
     CHECK(r.put("bkt", "small", pattern(30000)).status == st::ok);
     // Overwriting frees what the old body held.
     CHECK(r.del("bkt", "a") == st::ok);
@@ -2325,7 +2448,7 @@ TEST_CASE("an aborted put leaves nothing behind")
     r.settle();
     op->abort();
     // The unlink is on the ring, and a loaded disk takes longer than a fixed number of turns.
-    CHECK(r.until([&] { return fs::is_empty(d.path + "/bkt/tmp"); }));
+    CHECK(r.until([&] { return stdfs::is_empty(d.path + "/bkt/tmp"); }));
     CHECK(r.store->find("bkt", "k") == nullptr);
     // The bucket can be removed again: nothing holds it.
     CHECK(r.drop_bucket("bkt") == st::ok);
@@ -2340,7 +2463,7 @@ TEST_CASE("a bucket removed while empty leaves no directory and can be made agai
         REQUIRE(r.put("gone", "k", "v").status == st::ok);
         REQUIRE(r.del("gone", "k") == st::ok);
         REQUIRE(r.drop_bucket("gone") == st::ok);
-        CHECK_FALSE(fs::exists(d.path + "/gone"));
+        CHECK_FALSE(stdfs::exists(d.path + "/gone"));
         REQUIRE(r.make_bucket("gone") == st::ok);
         std::string got;
         CHECK(r.get("gone", "k", got) == st::no_such_key);
@@ -2349,7 +2472,7 @@ TEST_CASE("a bucket removed while empty leaves no directory and can be made agai
     rig again(d.path);
     CHECK(again.store->has_bucket("gone"));
     // The renamed directory was removed at this start.
-    CHECK(fs::is_empty(d.path + "/.trash"));
+    CHECK(stdfs::is_empty(d.path + "/.trash"));
 }
 
 TEST_CASE("prefix successor jumps over a whole rolled-up prefix even with high bytes")
@@ -2374,7 +2497,7 @@ namespace {
 size_t count_dirs(const std::string& p)
 {
     size_t n = 0;
-    for (const auto& e : fs::directory_iterator(p))
+    for (const auto& e : stdfs::directory_iterator(p))
         n += e.is_directory() ? 1 : 0;
     return n;
 }
@@ -2393,7 +2516,7 @@ TEST_CASE("a bucket has its 256 object directories from the start and a put make
     CHECK(count_dirs(d.path + "/bkt/data") == 256);
     // Every object is one directory down, at the first two hex digits of its hash.
     const std::string h = key_hash("key-7");
-    CHECK(fs::exists(d.path + "/bkt/data/" + h.substr(0, 2) + "/" + h));
+    CHECK(stdfs::exists(d.path + "/bkt/data/" + h.substr(0, 2) + "/" + h));
     // No put synced a directory it had to make: file, directory and journal, at most.
     CHECK(r.store->totals().fsyncs - synced <= 3u * 200u);
 }
@@ -2406,14 +2529,14 @@ TEST_CASE("puts one after another sync their file and directory and no journal b
     REQUIRE(r.put("bkt", "first", "v").status == st::ok);
     REQUIRE(r.until([&] { return !r.store->busy(); }));
     const uint64_t synced  = r.store->totals().fsyncs;
-    const uint64_t written = fs::file_size(journal_path(d.path, "bkt"));
+    const uint64_t written = stdfs::file_size(journal_path(d.path, "bkt"));
     for (int i = 0; i < 20; ++i)
         REQUIRE(r.put("bkt", "key-" + std::to_string(i), "v").status == st::ok);
     REQUIRE(r.until([&] { return !r.store->busy(); }));
     // A journal sync issued behind each answer would be waited for by the next put's own.
     CHECK(r.store->totals().fsyncs - synced == 2u * 20u);
     // The records are written all the same, and only their sync is left for later.
-    CHECK(fs::file_size(journal_path(d.path, "bkt")) > written);
+    CHECK(stdfs::file_size(journal_path(d.path, "bkt")) > written);
 }
 
 TEST_CASE("an answered put and an answered delete survive the loss of the journal behind them")
@@ -2425,7 +2548,7 @@ TEST_CASE("an answered put and an answered delete survive the loss of the journa
         REQUIRE(r.make_bucket("bkt") == st::ok);
         REQUIRE(r.put("bkt", "a", "first").status == st::ok);
         r.settle();
-        after_a = fs::file_size(journal_path(d.path, "bkt"));
+        after_a = stdfs::file_size(journal_path(d.path, "bkt"));
         // Answered, and the journal has not necessarily heard of them yet.
         REQUIRE(r.put("bkt", "b", "second").status == st::ok);
         REQUIRE(r.put("bkt", "c", "third").status == st::ok);
@@ -2433,8 +2556,8 @@ TEST_CASE("an answered put and an answered delete survive the loss of the journa
         r.settle();
     }
     // What a crash may leave: the journal as it was after the first put only.
-    fs::resize_file(journal_path(d.path, "bkt"), after_a);
-    REQUIRE_FALSE(fs::exists(d.path + "/.clean.0"));
+    stdfs::resize_file(journal_path(d.path, "bkt"), after_a);
+    REQUIRE_FALSE(stdfs::exists(d.path + "/.clean.0"));
 
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
@@ -2465,7 +2588,7 @@ TEST_CASE("a clean stop right behind the last answer still leaves a journal the 
         // No settling: the records of the last answers may still be queued.
         r.store->close(true);
     }
-    REQUIRE(fs::exists(d.path + "/.clean.0"));
+    REQUIRE(stdfs::exists(d.path + "/.clean.0"));
     rig again(d.path);
     CHECK(again.report.clean_start);
     CHECK(again.report.adopted == 0);
@@ -2561,7 +2684,7 @@ TEST_CASE("an object directory that has gone is made again by the next put and b
     {
         rig r(d.path);
         REQUIRE(r.make_bucket("bkt") == st::ok);
-        fs::remove(d.path + "/bkt/data/" + h.substr(0, 2));
+        stdfs::remove(d.path + "/bkt/data/" + h.substr(0, 2));
         // Nothing is in it, so the put has to make it.
         REQUIRE(r.put("bkt", "lost", "body").status == st::ok);
         std::string got;
@@ -2569,7 +2692,7 @@ TEST_CASE("an object directory that has gone is made again by the next put and b
         CHECK(got == "body");
         r.settle();
     }
-    fs::remove_all(d.path + "/bkt/data/00");
+    stdfs::remove_all(d.path + "/bkt/data/00");
     rig again(d.path);
     CHECK(count_dirs(d.path + "/bkt/data") == 256);
     std::string got;
@@ -2588,10 +2711,10 @@ TEST_CASE("a copy of an object file away from its key's path does not stand in f
     }
     // A delete of b whose record never landed, and a copy of a's file in a
     // directory its key does not lead to: as many whole files as records.
-    fs::remove(data_path(d.path, "bkt", "b"));
+    stdfs::remove(data_path(d.path, "bkt", "b"));
     const std::string h     = key_hash("a");
     const std::string other = h.substr(0, 2) == "00" ? "01" : "00";
-    fs::copy_file(data_path(d.path, "bkt", "a"), d.path + "/bkt/data/" + other + "/" + h);
+    stdfs::copy_file(data_path(d.path, "bkt", "a"), d.path + "/bkt/data/" + other + "/" + h);
 
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
@@ -2656,7 +2779,7 @@ void crash_start_everywhere()
         }
         r.settle();
         for (const char* b : buckets)
-            half[b] = fs::file_size(journal_path(d.path, b));
+            half[b] = stdfs::file_size(journal_path(d.path, b));
         for (const char* b : buckets)
         {
             for (int i = 300; i < 600; ++i)
@@ -2671,7 +2794,7 @@ void crash_start_everywhere()
     }
     // The journals as they were half way, which is what a crash that lost the last group commits leaves.
     for (const char* b : buckets)
-        fs::resize_file(journal_path(d.path, b), half[b]);
+        stdfs::resize_file(journal_path(d.path, b), half[b]);
 
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
@@ -2699,7 +2822,7 @@ void crash_start_everywhere()
 size_t open_fds()
 {
     size_t n = 0;
-    for ([[maybe_unused]] const auto& e : fs::directory_iterator("/proc/self/fd"))
+    for ([[maybe_unused]] const auto& e : stdfs::directory_iterator("/proc/self/fd"))
         ++n;
     return n;
 }
@@ -2744,7 +2867,7 @@ TEST_CASE("the walk of the object files keeps within the descriptors RLIMIT_NOFI
         m.md5  = md5_of("v");
         spill(data_path(d.path, "bkt", key), encode_object_header(key, m) + "v");
     }
-    fs::remove(d.path + "/.clean.0");
+    stdfs::remove(d.path + "/.clean.0");
 
     // In a child, since a hard limit once lowered stays lowered, and after the
     // ring, whose table of registered files the limit would refuse.
@@ -2823,7 +2946,7 @@ TEST_CASE("a digest that disagrees with the body refuses it after the pool has f
     std::string got;
     CHECK(r.get("bkt", "bad", got) == st::no_such_key);
     // The unlink is on the ring, and a loaded disk takes longer than a fixed number of turns.
-    CHECK(r.until([&] { return fs::is_empty(d.path + "/bkt/tmp"); }));
+    CHECK(r.until([&] { return stdfs::is_empty(d.path + "/bkt/tmp"); }));
     const md5_t right = md5_of(body);
     CHECK(r.put("bkt", "good", body, {}, 100000, &right).status == st::ok);
 }
@@ -2845,7 +2968,7 @@ TEST_CASE("a body given up while the pool is still reading it leaves no temporar
         op->abort();
         op.reset();
         // The unlink is on the ring, and a loaded disk takes longer than a fixed number of turns.
-        CHECK(r.until([&] { return fs::is_empty(d.path + "/bkt/tmp"); }));
+        CHECK(r.until([&] { return stdfs::is_empty(d.path + "/bkt/tmp"); }));
         std::string got;
         CHECK(r.get("bkt", "half", got) == st::no_such_key);
         // A put after the abandoned one still goes through the pool.
@@ -3359,7 +3482,7 @@ lost_rename stage_lost_rename(const std::string& dir, bool clean_stop)
     REQUIRE(r.until([&] { return !r.store->busy(); }));
     r.store->close(clean_stop);
     s.pool_name = "0.00000000000000000000000000000001";
-    fs::rename(data_path(dir, "bkt", "key"), dir + "/bkt/pool/" + s.pool_name);
+    stdfs::rename(data_path(dir, "bkt", "key"), dir + "/bkt/pool/" + s.pool_name);
     spill(data_path(dir, "bkt", "key"), file_v1);
     return s;
 }
@@ -3433,17 +3556,17 @@ TEST_CASE("a whole pooled file of a key another shard owns is left to that shard
     m.size = 4;
     m.md5  = md5_of("body");
     const std::string pool_name = "0.00000000000000000000000000000002";
-    fs::create_directories(d.path + "/bkt/pool");
+    stdfs::create_directories(d.path + "/bkt/pool");
     spill(d.path + "/bkt/pool/" + pool_name, encode_object_header(key, m) + "body");
     {
         rig s0(d.path, 4096, 0, 0, 0, 2);
         CHECK(s0.report.rolled_forward == 0);
-        CHECK(fs::exists(d.path + "/bkt/pool/" + pool_name));
+        CHECK(stdfs::exists(d.path + "/bkt/pool/" + pool_name));
     }
     rig s1(d.path, 4096, 0, 0, 1, 2);
     CHECK(s1.report.rolled_forward == 1);
     CHECK(s1.store->find("bkt", key) != nullptr);
-    CHECK_FALSE(fs::exists(d.path + "/bkt/pool/" + pool_name));
+    CHECK_FALSE(stdfs::exists(d.path + "/bkt/pool/" + pool_name));
 }
 
 TEST_CASE("a pooled file rolled forward on a start that trusts its journal is still indexed")
@@ -3459,9 +3582,9 @@ TEST_CASE("a pooled file rolled forward on a start that trusts its journal is st
     object_meta m;
     m.size = 4;
     m.md5  = md5_of("body");
-    fs::create_directories(d.path + "/bkt/pool");
+    stdfs::create_directories(d.path + "/bkt/pool");
     spill(d.path + "/bkt/pool/0.00000000000000000000000000000004", encode_object_header("new", m) + "body");
-    REQUIRE(fs::exists(d.path + "/.clean.0"));
+    REQUIRE(stdfs::exists(d.path + "/.clean.0"));
 
     rig again(d.path);
     CHECK(again.report.clean_start);
@@ -3501,9 +3624,9 @@ TEST_CASE("a new pooled put whose rename and journal record a crash both took is
     // The record of each comes after its syncs, so a crash may leave neither
     // record, and the new object's file still in pool/ under the name it was taken by.
     spill(journal_path(d.path, "bkt"), journal);
-    fs::create_directories(d.path + "/bkt/pool");
-    fs::rename(data_path(d.path, "bkt", "new"), d.path + "/bkt/pool/0.00000000000000000000000000000003");
-    REQUIRE_FALSE(fs::exists(d.path + "/.clean.0"));
+    stdfs::create_directories(d.path + "/bkt/pool");
+    stdfs::rename(data_path(d.path, "bkt", "new"), d.path + "/bkt/pool/0.00000000000000000000000000000003");
+    REQUIRE_FALSE(stdfs::exists(d.path + "/.clean.0"));
 
     rig again(d.path);
     CHECK_FALSE(again.report.clean_start);
@@ -3556,7 +3679,7 @@ TEST_CASE("the next operation on a key waits until the pooled put before it is s
         // and a crash could then roll the put forward over it.
         REQUIRE(r.until([&]
         {
-            if (answered && r.store->totals().fsyncs < at_answer + 2 && !fs::exists(data_path(d.path, "bkt", key)))
+            if (answered && r.store->totals().fsyncs < at_answer + 2 && !stdfs::exists(data_path(d.path, "bkt", key)))
                 early = true;
             return deleted && !r.store->working();
         }));
@@ -4054,7 +4177,7 @@ TEST_CASE("an SSE-C put's ETag is not its MD5, and a sealed object comes back fr
         etag = p.meta.md5;
         r.settle();
     }
-    fs::remove(journal_path(d.path, "bkt"));
+    stdfs::remove(journal_path(d.path, "bkt"));
     rig again(d.path);
     CHECK(again.report.corrupt_files == 0);
     const object_meta* m = again.store->find("bkt", "c");
@@ -4122,7 +4245,7 @@ TEST_CASE("a sealed pooled put whose rename a crash took is rolled forward by th
             erase_if(m.extra, [](const auto& e) { return e.first == stored_md5_extra; });
             f = encode_object_header(h.key, m, h.header_len) + f.substr(h.header_len);
         }
-        fs::rename(data_path(d.path, "bkt", "key"), pool);
+        stdfs::rename(data_path(d.path, "bkt", "key"), pool);
         spill(pool, f);
         spill(data_path(d.path, "bkt", "key"), file_v1);
 
@@ -4302,9 +4425,9 @@ TEST_CASE("the store refuses to remove a locked version, lets the bypass lift GO
         r.settle();
     }
     // The journals gone, the files alone say what is locked.
-    for (const auto& e : fs::directory_iterator(d.path + "/bkt"))
+    for (const auto& e : stdfs::directory_iterator(d.path + "/bkt"))
         if (e.path().filename().string().starts_with("index."))
-            fs::remove(e.path());
+            stdfs::remove(e.path());
     rig again(d.path);
     const object_meta* gm = again.store->find_version("bkt", "g", g);
     const object_meta* cm = again.store->find_version("bkt", "c", c);
@@ -4368,4 +4491,38 @@ TEST_CASE("x-amz-meta-mtime: rclone's seconds.nanoseconds both ways, the older f
     CHECK(shown_mtime_ns(m) == 1700000000123000000);
     m.extra.emplace_back(std::string(mtime_extra), "1600000000.000000100");
     CHECK(shown_mtime_ns(m) == 1600000000000000100);
+
+    // Past what ns hold (SMB's FILETIMEs, smbtorture's time_t_15032385535): written and read as FILETIMEs.
+    const int64_t far = filetime_1970 + 150323855350000000;
+    CHECK(mtime_meta_value_of_filetime(far) == "15032385535.000000000");
+    CHECK(mtime_meta_value_of_filetime(filetime_1970) == "0.000000000");
+    CHECK(mtime_meta_value_of_filetime(filetime_1970 - 1) == "-0.000000100");
+    CHECK(mtime_meta_value_of_filetime(0) == "-11644473600.000000000");
+    m.extra.back().second = mtime_meta_value_of_filetime(far);
+    CHECK(shown_mtime_ft(m) == far);
+    CHECK(shown_mtime_ns(m) == INT64_MAX / 100 * 100);
+    int64_t ft = 0;
+    CHECK(socketley::fs::parse_mtime_text_ft("-11644473600.000000000", ft));
+    CHECK(ft == 0);
+    CHECK(socketley::fs::parse_mtime_text_ft("1614830767.1234567", ft));
+    CHECK(ft == filetime_1970 + 16148307671234567);
+    CHECK(socketley::fs::parse_mtime_text_ft("-0.000000100", ft));
+    CHECK(ft == filetime_1970 - 1);
+    CHECK_FALSE(socketley::fs::parse_mtime_text_ft("922337203685.4775807", ft));
+    CHECK_FALSE(socketley::fs::parse_mtime_text_ft("99999999999999999999", ft));
+    // A modify time keeps its ns (rsync and NFS compare them): the ns past the 100 beside the FILETIME, both sides of
+    // 1970 and past 2262.
+    uint8_t sub = 0;
+    CHECK(mtime_meta_value_of_filetime(filetime_1970 + 16148307671234567, 89) == "1614830767.123456789");
+    CHECK(socketley::fs::parse_mtime_text_ft("1614830767.123456789", ft, &sub));
+    CHECK((ft == filetime_1970 + 16148307671234567 && sub == 89));
+    CHECK(mtime_meta_value_of_filetime(filetime_1970 - 1, 50) == "-0.000000050");
+    CHECK(socketley::fs::parse_mtime_text_ft("-0.000000050", ft, &sub));
+    CHECK((ft == filetime_1970 - 1 && sub == 50));
+    CHECK(mtime_meta_value_of_filetime(filetime_1970 - 10000000, 50) == "-0.999999950");
+    CHECK(mtime_meta_value_of_filetime(far, 7) == "15032385535.000000007");
+    CHECK(socketley::fs::parse_mtime_text_ft("-15032385535.000000007", ft, &sub));
+    CHECK((ft == filetime_1970 - 150323855350000001 && sub == 93));
+    m.extra.back().second = "1614830767.123456789";
+    CHECK(shown_mtime_ns(m) == 1614830767123456789);
 }

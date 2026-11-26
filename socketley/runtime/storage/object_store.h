@@ -441,11 +441,11 @@ struct header_change
     change_origin who{};
 };
 
-// A kind::times change's value: four i64 in nanoseconds since 1970, created, accessed, changed, written, 0 for one left
-// as it is.
-std::string times_change_value(int64_t created_ns, int64_t accessed_ns, int64_t changed_ns, int64_t written_ns);
-bool decode_times_change(std::string_view v, int64_t& created_ns, int64_t& accessed_ns, int64_t& changed_ns,
-                         int64_t& written_ns);
+// A kind::times change's value: four i64 FILETIMEs, created, accessed, changed, written, a u8 of which are set
+// (fs::time_created ..) and a u8 of the ns past the written one's 100. Read back also from a node of a cluster from
+// before (32 bytes: the four in ns since 1970, 0 for one left as it is).
+std::string times_change_value(const fs::time_set& t);
+bool decode_times_change(std::string_view v, fs::time_set& t);
 
 // What made a change, which decides the event a bucket's notification configuration is told of it as.
 enum class change_cause : uint8_t

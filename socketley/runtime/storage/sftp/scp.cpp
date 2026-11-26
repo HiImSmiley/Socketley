@@ -313,7 +313,7 @@ void scp::sink_run()
             // -p: the file's modify time as the T record before it gave it.
             if (e == fs::fs_err::ok && m_file_mtime >= 0)
             {
-                m_store.set_written(m_who, m_file_share, m_file_key, fs::ns_of_seconds(m_file_mtime),
+                m_store.set_written(m_who, m_file_share, m_file_key, fs::filetime_of_seconds(m_file_mtime), 0,
                                   [this, alive, answered](fs::fs_err e2)
                 {
                     if (*alive)
@@ -560,7 +560,7 @@ void scp::send_file(const target& t, const fs::node& n, std::string name, std::f
         return;
     }
     const int64_t m = n.mtime_ms / 1000;
-    m_out.send("T" + std::to_string(m) + " 0 " + std::to_string(n.accessed_ms ? n.accessed_ms / 1000 : m) + " 0\n");
+    m_out.send("T" + std::to_string(m) + " 0 " + std::to_string((n.times_set & fs::time_accessed) ? fs::seconds_of_filetime(n.accessed_ft) : m) + " 0\n");
     wait_ack([header, f](bool ok)
     {
         if (!ok)

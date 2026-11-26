@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../../shared/http/conditional.h"
+#include "../../shared/storage/fs_time.h"
 
 #include "checksum.h"
 #include "digest.h"
@@ -348,7 +349,12 @@ std::string mtime_meta_value(int64_t ns);
 // form, which no seconds count reaches before year 33658), a minus before either for a time before 1970; false for
 // anything else or a time past what 64 bits of ns hold (1677-2262).
 bool parse_mtime_meta(std::string_view text, int64_t& ns);
-// The modify time `m` shows its readers, in ms: the client's where one was set, else the object's own.
+// The entry's value for a FILETIME, the same form: a time past what ns hold is written as rclone reads it too.
+std::string mtime_meta_value_of_filetime(int64_t ft, uint8_t sub = 0);
+// The modify time `m` shows its readers, as a FILETIME and the ns past its 100: the client's where one was set (past
+// 2262 too), else the object's own.
+int64_t shown_mtime_ft(const object_meta& m, uint8_t* sub = nullptr);
+// The same in ns since 1970, held to what those hold.
 int64_t shown_mtime_ns(const object_meta& m);
 // The longest list kept, so the header stays within its bounds; a longer one is not recorded.
 inline constexpr size_t max_part_sizes_bytes = 4096;
@@ -640,11 +646,13 @@ struct decoded_header
         // Windows attributes (FILE_ATTRIBUTE_*), and whether any were set: a file with none has ARCHIVE alone.
         bool     has_attrs{false};
         uint32_t attrs{0};
-        // Creation, last access and change times in nanoseconds since 1970, 0 where none was set; the last write is
-        // the object's own mtime, or the one a client set (x-amz-meta-mtime, share_P76 6.1 Zeiten).
-        int64_t  created_ns{0};
-        int64_t  accessed_ns{0};
-        int64_t  changed_ns{0};
+        // Creation, last access and change times as FILETIMEs (100 ns since 1601: what SMB carries, 1601 to 30828),
+        // each kept only where its bit in times_set says so (0 is a time, 1601); the last write is the object's own
+        // mtime, or the one a client set (x-amz-meta-mtime, share_P76 6.1 Zeiten).
+        int64_t  created_ft{0};
+        int64_t  accessed_ft{0};
+        int64_t  changed_ft{0};
+        uint8_t  times_set{0};
         // A POSIX mode, owner and group (NFS, SFTP, SMB3 POSIX), and whether they were set.
         bool     has_posix{false};
         uint32_t mode{0};
@@ -657,7 +665,7 @@ struct decoded_header
 
         bool empty() const
         {
-            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !has_posix &&
+            return !file_id && !has_attrs && !times_set && !has_posix &&
                    link.empty() &&
                    streams.empty();
         }
@@ -672,7 +680,7 @@ enum class slot_field : uint8_t
     moved_from = 2,
     file_id    = 3,   // u64
     attrs      = 4,   // u32
-    times      = 5,   // i64 created, i64 accessed, i64 changed
+    times      = 5,   // i64 created, i64 accessed, i64 changed: ns since 1970, 0 for none (as written before filetimes)
     posix      = 6,   // u32 mode, u32 uid, u32 gid
     link       = 7,   // the target
     stream     = 8,   // u16 name length, the name, the bytes
@@ -682,7 +690,19 @@ enum class slot_field : uint8_t
     // again carries the entries in its own fields and drops this one. In a slot of kind 5 (SKLTAG\x05), which a
     // reader of kind 4 takes as a slot of fields and carries unread.
     user_meta  = 10,
+    // i64 created, i64 accessed, i64 changed as FILETIMEs, then a u8 of which are set (time_created ..): read before
+    // `times`, which is written beside it where the times fit it, for a reader that knows only that one.
+    filetimes  = 11,
 };
+
+// The bits of fs_fields::times_set (and of a filetimes field's last byte), and FILETIME from and to ns: the file
+// layer's (fs_time.h).
+using fs::filetime_1970;
+using fs::filetime_of_ns;
+using fs::ns_of_filetime;
+using fs::time_accessed;
+using fs::time_changed;
+using fs::time_created;
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go
 // into one of two slots in the padding of its header's first 4 KiB, whole
@@ -691,6 +711,36 @@ enum class slot_field : uint8_t
 // `wide_slots` false reads it as a reader older than wide slots does (a test's view of that): the marker left in the
 // meta and the slots looked for in the first 4 KiB alone.
 decoded_header decode_object_header(std::string_view bytes, bool wide_slots = true);
+
+// One of the fs part's times (`which` a time_* bit) set from ns since 1970 as the older interfaces give it; 0 leaves it.
+inline void set_fs_time_ns(decoded_header::fs_fields& fs, uint8_t which, int64_t ns)
+{
+    if (ns == 0)
+        return;
+    const int64_t ft = filetime_of_ns(ns);
+    (which == time_created ? fs.created_ft : which == time_accessed ? fs.accessed_ft : fs.changed_ft) = ft;
+    fs.times_set |= which;
+}
+// One of them as ns since 1970, 0 where it is not set or ns do not hold it.
+inline int64_t fs_time_ns(const decoded_header::fs_fields& fs, uint8_t which)
+{
+    if (!(fs.times_set & which))
+        return 0;
+    int64_t ns = 0;
+    const int64_t ft = which == time_created ? fs.created_ft : which == time_accessed ? fs.accessed_ft : fs.changed_ft;
+    return ns_of_filetime(ft, ns) ? ns : 0;
+}
+// The creation, access and change times of `t` set where its bits say, the rest as they are.
+inline void apply_time_set(decoded_header::fs_fields& fs, const fs::time_set& t)
+{
+    if (t.has(time_created))
+        fs.created_ft = t.created_ft;
+    if (t.has(time_accessed))
+        fs.accessed_ft = t.accessed_ft;
+    if (t.has(time_changed))
+        fs.changed_ft = t.changed_ft;
+    fs.times_set |= static_cast<uint8_t>(t.set & (time_created | time_accessed | time_changed));
+}
 
 // The bytes that make `want`'s tags, retention and legal hold those of the object `d` decoded, and the offset
 // they go at, or empty when its header has no room for them.

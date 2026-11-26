@@ -377,6 +377,12 @@ Three more come with the fleet:
   `never`) is read up to its last whole record: the zeros at its end were read as empty records, and a search
   runtime refused the whole index, writes synced long before the cut included. The cache, db, idp, sync and the
   outbox read their journals the same way.
+- Network drives keep a file's creation, access and change times as Windows FILETIMEs, each with a
+  bit of its own for whether it is set: 1970 and 1601 are times, not "none", and a time before 1677
+  or past 2262 (which ns since 1970 do not hold) is kept as it came; the write time past 2262 too
+  (x-amz-meta-mtime in the same form), and to the ns for NFS and rsync. SMB's FileBasicInformation
+  takes each time as given (smbtorture's timestamps.time_t_*). An object written before keeps its
+  times, read from the old field, which is still written where the times fit it.
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
   own answer for the name, which may name an address that no longer answers; takes an answer that
   carries the name in another type only as the name's NODATA; and counts an AA answer that is an

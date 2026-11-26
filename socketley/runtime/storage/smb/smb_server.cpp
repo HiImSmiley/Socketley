@@ -462,9 +462,14 @@ file_basics connection::basics_of(const fs::node& n) const
     // The times and attributes a client set (FileBasicInformation, WebDAV's Win32 properties), else the object's time;
     // the last write is the one a client set (x-amz-meta-mtime) or the bytes' own (share_P76 6.1, Zeiten).
     b.last_write  = t;
-    b.creation    = n.created_ms ? fs::filetime_of_ms(n.created_ms) : t;
-    b.last_access = n.accessed_ms ? fs::filetime_of_ms(n.accessed_ms) : t;
-    b.change      = n.changed_ms ? fs::filetime_of_ms(n.changed_ms) : t;
+    // A time before 1601 (NFS's, SFTP's) is 1601 here, the first a FILETIME of SMB's has.
+    const auto ft_of = [&n, t](uint8_t bit, int64_t ft) -> uint64_t
+    {
+        return !(n.times_set & bit) ? t : ft < 0 ? 0 : static_cast<uint64_t>(ft);
+    };
+    b.creation    = ft_of(fs::time_created, n.created_ft);
+    b.last_access = ft_of(fs::time_accessed, n.accessed_ft);
+    b.change      = ft_of(fs::time_changed, n.changed_ft);
     b.end_of_file = n.directory ? 0 : n.size;
     b.allocation  = n.directory ? 0 : (n.size + 4095) & ~uint64_t{4095};
     if (n.has_attrs)
@@ -4435,7 +4440,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     then();
                     return;
                 }
-                m_store.set_basics(who, share, key, 0, 0, 0, true, asked_attrs, [alive, then](fs::fs_err)
+                m_store.set_basics(who, share, key, {}, true, asked_attrs, [alive, then](fs::fs_err)
                 {
                     if (*alive)
                         then();
@@ -6629,20 +6634,19 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::info_length_mismatch, {});
                 return;
             }
-            // 0 leaves a time, -1 stops its updates and -2 resumes them (MS-FSCC 2.4.7), both leaving it here; a time
-            // past what ns since 1970 hold in 64 bits (year 2262) is left too, as are 1970 itself and 1601 (0 means
-            // none here).
-            // To the 100 ns a FILETIME has, which robocopy compares a copy's LastWriteTime to.
-            const auto ns_of = [](uint64_t ft) -> int64_t
+            // Each time kept as it came, a FILETIME (1601 and 1970 are times, and so is one past 2262); 0 leaves it,
+            // -1 stops its updates and -2 resumes them (MS-FSCC 2.4.7), both leaving it here, as does any other
+            // negative one.
+            fs::time_set t;
+            const auto take = [&t](uint64_t v, uint8_t bit)
             {
-                if (ft == 0 || ft > static_cast<uint64_t>(INT64_MAX))
-                    return 0;
-                constexpr int64_t epoch = 116444736000000000;   // 1970 in 100 ns since 1601
-                const int64_t ticks = static_cast<int64_t>(ft) - epoch;
-                return ticks > INT64_MAX / 100 || ticks < INT64_MIN / 100 ? 0 : ticks * 100;
+                if (v != 0 && v <= static_cast<uint64_t>(INT64_MAX))
+                    t.with(bit, static_cast<int64_t>(v));
             };
-            const int64_t created = ns_of(le64(q.buffer, 0)), accessed = ns_of(le64(q.buffer, 8)),
-                          written = ns_of(le64(q.buffer, 16)), changed = ns_of(le64(q.buffer, 24));
+            take(le64(q.buffer, 0), fs::time_created);
+            take(le64(q.buffer, 8), fs::time_accessed);
+            take(le64(q.buffer, 16), fs::time_written);
+            take(le64(q.buffer, 24), fs::time_changed);
             const uint32_t attrs = le32(q.buffer, 32);
             // A folder is never temporary, nor a file a folder (MS-FSA 2.1.5.14.2).
             if ((o->directory && (attrs & attr_temporary)) || (!o->directory && (attrs & attr_directory)))
@@ -6653,7 +6657,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             const fs::share* sh = share_of(*o);
             // A folder's are kept as a file's, on its marker (its listing's time is the marker's); a folder without one
             // shows them on the open that set them (smbtorture smb2.getinfo.complex, robocopy /DCOPY:T).
-            if (!sh || (!created && !accessed && !written && !changed && !attrs))
+            if (!sh || (!t.set && !attrs))
             {
                 r(sh ? status::success : status::file_closed, sh ? build_set_info() : std::string{});
                 return;
@@ -6663,7 +6667,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::access_denied, {});
                 return;
             }
-            const auto basics = [this, alive, vid, created, accessed, written, changed, attrs, r](fs::fs_err e)
+            const auto basics = [this, alive, vid, t, attrs, r](fs::fs_err e)
             {
                 if (!*alive)
                     return;
@@ -6676,23 +6680,16 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 }
                 if (open* p = open_of(vid))
                 {
-                    if (created)
-                        p->n.created_ms = created / 1000000;
-                    if (accessed)
-                        p->n.accessed_ms = accessed / 1000000;
-                    if (changed)
-                        p->n.changed_ms = changed / 1000000;
+                    if (t.has(fs::time_created))
+                        p->n.created_ft = t.created_ft;
+                    if (t.has(fs::time_accessed))
+                        p->n.accessed_ft = t.accessed_ft;
+                    if (t.has(fs::time_changed))
+                        p->n.changed_ft = t.changed_ft;
+                    p->n.times_set |= static_cast<uint8_t>(t.set & ~fs::time_written);
                     // The file's modify time from now on, as every protocol shows it (x-amz-meta-mtime).
-                    if (written)
-                    {
-                        p->n.mtime_ms = written / 1000000;
-                        p->n.mtime_sub_ns = static_cast<uint32_t>(written % 1000000);
-                        if (written % 1000000 < 0)
-                        {
-                            p->n.mtime_ms -= 1;
-                            p->n.mtime_sub_ns = static_cast<uint32_t>(written % 1000000 + 1000000);
-                        }
-                    }
+                    if (t.has(fs::time_written))
+                        p->n.mtime_ms = fs::ms_of_filetime_floor(t.written_ft, &p->n.mtime_sub_ns);
                     if (attrs)
                     {
                         p->n.has_attrs = true;
@@ -6706,26 +6703,26 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             const fs::who who = who_of(*o);
             // Times and the write time with no attributes: one change of the header. Attributes keep their own,
             // which the audit tells of.
-            if (written && !attrs)
+            if (t.has(fs::time_written) && !attrs)
             {
-                m_store.set_times(who, share, key, created, accessed, changed, written, [alive, basics](fs::fs_err e)
+                m_store.set_times(who, share, key, t, [alive, basics](fs::fs_err e)
                 {
                     if (*alive)
                         basics(e);
                 });
                 return;
             }
-            m_store.set_basics(who, share, key, created, accessed, changed, attrs != 0, attrs,
-                               [this, alive, share, key, who, written, basics](fs::fs_err e)
+            m_store.set_basics(who, share, key, t.basics(), attrs != 0, attrs,
+                               [this, alive, share, key, who, t, basics](fs::fs_err e)
             {
                 if (!*alive)
                     return;
-                if (!written || (e != fs::fs_err::ok && e != fs::fs_err::not_found))
+                if (!t.has(fs::time_written) || (e != fs::fs_err::ok && e != fs::fs_err::not_found))
                 {
                     basics(e);
                     return;
                 }
-                m_store.set_written(who, share, key, written, [basics, e](fs::fs_err e2)
+                m_store.set_written(who, share, key, t.written_ft, 0, [basics, e](fs::fs_err e2)
                 {
                     basics(e2 == fs::fs_err::ok || e2 == fs::fs_err::not_found ? e : e2);
                 });
@@ -7365,7 +7362,7 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
             attrs = on ? attrs | sparse : attrs & ~sparse;
             if (!attrs)
                 attrs = 0x80;
-            m_store.set_basics(who_of(*o), *sh, o->key, 0, 0, 0, true, attrs,
+            m_store.set_basics(who_of(*o), *sh, o->key, {}, true, attrs,
                                [this, alive, vid, attrs, q, r](fs::fs_err e)
             {
                 if (!*alive)

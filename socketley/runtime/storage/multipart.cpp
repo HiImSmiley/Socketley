@@ -19,10 +19,11 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/settings.h"
 
-namespace fs = std::filesystem;
-
 namespace socketley::storage
 {
+
+// Here std::filesystem, not the file layer's socketley::fs.
+namespace fs = std::filesystem;
 
 namespace
 {

@@ -37,7 +37,7 @@
 // disk, each on a ring of its own and joined by a transport that delivers a
 // request on a later turn the way a link does.
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 using namespace socketley;
 using namespace socketley::storage;
 
@@ -55,7 +55,7 @@ struct tmpdir
     ~tmpdir()
     {
         std::error_code ec;
-        fs::remove_all(path, ec);
+        stdfs::remove_all(path, ec);
     }
 };
 
@@ -408,7 +408,7 @@ struct cluster : shard_transport
     {
         std::vector<std::string> out;
         std::error_code ec;
-        for (const auto& e : fs::directory_iterator(dir + "/" + bucket + "/tmp", ec))
+        for (const auto& e : stdfs::directory_iterator(dir + "/" + bucket + "/tmp", ec))
             out.push_back(e.path().filename().string());
         return out;
     }
@@ -565,11 +565,11 @@ std::string copy_dir(const std::string& from)
     char tmpl[] = "/tmp/socketley-shards-copy-XXXXXX";
     std::string to = ::mkdtemp(tmpl);
     std::error_code ec;
-    fs::copy(from, to, fs::copy_options::recursive, ec);
+    stdfs::copy(from, to, stdfs::copy_options::recursive, ec);
     if (ec)
     {
         std::error_code rm;
-        fs::remove_all(to, rm);
+        stdfs::remove_all(to, rm);
     }
     REQUIRE_FALSE(ec);
     return to;
@@ -579,7 +579,7 @@ std::vector<std::string> tmp_files(const std::string& dir, const std::string& bu
 {
     std::vector<std::string> out;
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir + "/" + bucket + "/tmp", ec))
+    for (const auto& e : stdfs::directory_iterator(dir + "/" + bucket + "/tmp", ec))
         out.push_back(e.path().filename().string());
     std::sort(out.begin(), out.end());
     return out;
@@ -1269,7 +1269,7 @@ TEST_CASE("a listing through any shard is the listing one shard would give, page
         ~reference_guard()
         {
             std::error_code ec;
-            fs::remove_all(path, ec);
+            stdfs::remove_all(path, ec);
         }
     } reference;
     {
@@ -1663,7 +1663,7 @@ TEST_CASE("a bucket made through one shard is on all of them and dropped from al
     }
     // Each shard has a journal of its own for it.
     for (uint32_t s = 0; s < 3; ++s)
-        CHECK(fs::exists(d.path + "/shared/index." + std::to_string(s)));
+        CHECK(stdfs::exists(d.path + "/shared/index." + std::to_string(s)));
 
     // A shard holding an object refuses the drop for everyone, wherever it was asked,
     // and the bucket is still whole and usable afterwards.
@@ -1683,7 +1683,7 @@ TEST_CASE("a bucket made through one shard is on all of them and dropped from al
     REQUIRE(c.drop_bucket(1, "shared") == st::ok);
     for (uint32_t s = 0; s < 3; ++s)
         CHECK_FALSE(c.m[s]->store->has_bucket("shared"));
-    CHECK_FALSE(fs::exists(d.path + "/shared"));
+    CHECK_FALSE(stdfs::exists(d.path + "/shared"));
     CHECK(c.drop_bucket(2, "shared") == st::no_such_bucket);
 
     // And it can be made again from another shard.
@@ -1730,7 +1730,7 @@ TEST_CASE("a restart with a different shard count repartitions the keys and lose
         }
         // A journal of a shard the split no longer has is not left to be trusted.
         for (uint32_t s = n; s < 8; ++s)
-            CHECK_FALSE(fs::exists(d.path + "/bkt/index." + std::to_string(s)));
+            CHECK_FALSE(stdfs::exists(d.path + "/bkt/index." + std::to_string(s)));
         // A write under the new split lands and survives the next one.
         const std::string key = "w" + std::to_string(n);
         bodies[key] = "written under " + std::to_string(n);
@@ -1928,7 +1928,7 @@ TEST_CASE("an upload lives on the shard that owns its key and completes through 
 
     // The upload is gone from its owner, with its directory, and nothing is left in tmp/.
     CHECK(c.until([&] { return c.m[2]->mpu->find("bkt", id) == nullptr; }));
-    CHECK(c.until([&] { return !fs::exists(d.path + "/bkt/mpu/" + id); }));
+    CHECK(c.until([&] { return !stdfs::exists(d.path + "/bkt/mpu/" + id); }));
     CHECK(c.tmp_empties("bkt"));
     // Completing it again is NoSuchUpload, through any shard.
     for (uint32_t s : {0u, 2u, 3u})
@@ -2091,16 +2091,16 @@ TEST_CASE("a restarted shard leaves a sibling's upload being made alone, and rem
         c.stop(true);
     }
     // A directory with no meta file yet is another shard's upload being made this moment.
-    fs::create_directories(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef");
+    stdfs::create_directories(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef");
     {
         cluster c(d.path, 2);
-        CHECK(fs::exists(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef"));
+        CHECK(stdfs::exists(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef"));
         c.stop(true);
     }
     // At one shard there is nobody it could be, and it is removed as it always was.
     {
         cluster c(d.path, 1);
-        CHECK_FALSE(fs::exists(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef"));
+        CHECK_FALSE(stdfs::exists(d.path + "/bkt/mpu/0123456789abcdef0123456789abcdef"));
     }
 }
 
@@ -2156,7 +2156,7 @@ TEST_CASE("parts written in place through any shard become the object without a 
         REQUIRE(c.get(s, "bkt", key, got) == st::ok);
         CHECK(got == p1 + p2 + p3 + p4);
     }
-    CHECK(c.until([&] { return !fs::exists(d.path + "/bkt/mpu/" + id2); }));
+    CHECK(c.until([&] { return !stdfs::exists(d.path + "/bkt/mpu/" + id2); }));
 
     // The first upload, whose part 2 was sent again, completes by copying through shard 3.
     const complete_result done1 = c.mpu_complete(3, "bkt", key, id, {{1, p1}, {2, p2}, {3, p3}, {4, p4}});
@@ -2247,8 +2247,8 @@ TEST_CASE("a lifecycle configuration put through any shard is synced by shard 0 
     REQUIRE(set(c, 2, bucket_doc::lifecycle, doc("first", "a/", 3)) == st::ok);
     for (uint32_t s = 0; s < 3; ++s)
         CHECK(rule_id(c, s) == "first");
-    CHECK(fs::exists(d.path + "/bkt/lifecycle"));
-    CHECK_FALSE(fs::exists(d.path + "/bkt/lifecycle.new"));
+    CHECK(stdfs::exists(d.path + "/bkt/lifecycle"));
+    CHECK_FALSE(stdfs::exists(d.path + "/bkt/lifecycle.new"));
 
     // Two changes asked at once through different shards end the same everywhere, in the order shard 0 took them.
     bool f1 = false, f2 = false;
@@ -2279,7 +2279,7 @@ TEST_CASE("a lifecycle configuration put through any shard is synced by shard 0 
         CHECK(rule_id(c, s) == "none");
         CHECK(c.m[s]->store->bucket_cors("bkt") != nullptr);
     }
-    CHECK_FALSE(fs::exists(d.path + "/bkt/lifecycle"));
+    CHECK_FALSE(stdfs::exists(d.path + "/bkt/lifecycle"));
 
     // What is synced is what every shard reads at its next start, however many there are.
     REQUIRE(set(c, 0, bucket_doc::lifecycle, doc("kept", "k/", 6)) == st::ok);
@@ -2737,7 +2737,7 @@ TEST_CASE("a key's versions through any shard: markers, removal for good, a list
     REQUIRE(got == st::ok);
     for (uint32_t s = 0; s < 3; ++s)
         CHECK(c.m[s]->store->bucket_versioning("bkt") == versioning::enabled);
-    CHECK(fs::is_directory(d.path + "/bkt/versions/ff"));
+    CHECK(stdfs::is_directory(d.path + "/bkt/versions/ff"));
 
     const std::string key = "some/key";
     const uint32_t owner = object_owner("bkt", key, 3);
@@ -2848,9 +2848,9 @@ TEST_CASE("a key's versions through any shard: markers, removal for good, a list
 
     // A crash with every journal gone: the files alone give the versions back in their order.
     c.stop(false);
-    for (const auto& e : fs::recursive_directory_iterator(d.path))
+    for (const auto& e : stdfs::recursive_directory_iterator(d.path))
         if (e.path().filename().string().starts_with("index."))
-            fs::remove(e.path());
+            stdfs::remove(e.path());
     c.start(3);
     CHECK(listing(0, 1000) == before);
     REQUIRE(c.m[owner]->store->latest_marker("bkt", key) != nullptr);
@@ -2875,7 +2875,7 @@ TEST_CASE("a bucket dropped while an upload it held is still removing its files 
 
         // The upload is going away, as one is once its completion has been answered, and its files are still there.
         REQUIRE(c.m[owner]->mpu->abort("bkt", id, {}));
-        REQUIRE(fs::exists(d.path + "/bkt/mpu/" + id));
+        REQUIRE(stdfs::exists(d.path + "/bkt/mpu/" + id));
         st got = st::io_error;
         bool fired = false;
         c.m[0]->node->delete_bucket("bkt", [&](st r) { got = r; fired = true; });

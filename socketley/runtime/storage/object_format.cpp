@@ -737,12 +737,26 @@ bool parse_mtime_meta(std::string_view text, int64_t& ns)
     return fs::parse_mtime_text(text, ns);
 }
 
+std::string mtime_meta_value_of_filetime(int64_t ft, uint8_t sub)
+{
+    return fs::mtime_text_of_filetime(ft, sub);
+}
+
+int64_t shown_mtime_ft(const object_meta& m, uint8_t* sub)
+{
+    if (sub)
+        *sub = 0;
+    if (const std::string* v = extra_of(m, mtime_extra))
+        if (int64_t ft = 0; fs::parse_mtime_text_ft(*v, ft, sub))
+            return ft;
+    return fs::filetime_of_ms_sub(m.mtime_ms);
+}
+
 int64_t shown_mtime_ns(const object_meta& m)
 {
-    if (const std::string* v = extra_of(m, mtime_extra))
-        if (int64_t ns = 0; parse_mtime_meta(*v, ns))
-            return ns;
-    return m.mtime_ms * 1000000;
+    uint8_t sub = 0;
+    const int64_t ns = fs::ns_of_filetime_held(shown_mtime_ft(m, &sub));
+    return ns > INT64_MAX - sub ? ns : ns + sub;
 }
 
 uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key)
@@ -1187,11 +1201,31 @@ void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view 
             }
             break;
         case slot_field::times:
-            if (v.size() == 24)
+            // As written before filetimes: ns since 1970, 0 for none. A filetimes field, where there is one, says the
+            // same times in full and is taken instead.
+            if (v.size() == 24 && fs.times_set == 0)
             {
-                fs.created_ns  = static_cast<int64_t>(bytes::load64(v.data()));
-                fs.accessed_ns = static_cast<int64_t>(bytes::load64(v.data() + 8));
-                fs.changed_ns  = static_cast<int64_t>(bytes::load64(v.data() + 16));
+                const int64_t ns[3] = {static_cast<int64_t>(bytes::load64(v.data())),
+                                       static_cast<int64_t>(bytes::load64(v.data() + 8)),
+                                       static_cast<int64_t>(bytes::load64(v.data() + 16))};
+                int64_t* ft[3] = {&fs.created_ft, &fs.accessed_ft, &fs.changed_ft};
+                const uint8_t bit[3] = {time_created, time_accessed, time_changed};
+                fs.times_set = 0;
+                for (int i = 0; i < 3; ++i)
+                    if (ns[i] != 0)
+                    {
+                        *ft[i] = filetime_of_ns(ns[i]);
+                        fs.times_set |= bit[i];
+                    }
+            }
+            break;
+        case slot_field::filetimes:
+            if (v.size() == 25)
+            {
+                fs.created_ft  = static_cast<int64_t>(bytes::load64(v.data()));
+                fs.accessed_ft = static_cast<int64_t>(bytes::load64(v.data() + 8));
+                fs.changed_ft  = static_cast<int64_t>(bytes::load64(v.data() + 16));
+                fs.times_set   = static_cast<uint8_t>(v[24]) & (time_created | time_accessed | time_changed);
             }
             break;
         case slot_field::written:
@@ -1528,7 +1562,7 @@ std::string encode_object_header_carrying(std::string_view key, const object_met
 std::string encode_fs_part(const decoded_header::fs_fields& fs)
 {
     std::string fields;
-    char b[24];
+    char b[25];
     if (fs.file_id)
     {
         bytes::store64(b, fs.file_id);
@@ -1539,12 +1573,29 @@ std::string encode_fs_part(const decoded_header::fs_fields& fs)
         bytes::store32(b, fs.attrs);
         put_field(fields, static_cast<uint8_t>(slot_field::attrs), std::string_view(b, 4));
     }
-    if (fs.created_ns || fs.accessed_ns || fs.changed_ns)
+    if (fs.times_set)
     {
-        bytes::store64(b, static_cast<uint64_t>(fs.created_ns));
-        bytes::store64(b + 8, static_cast<uint64_t>(fs.accessed_ns));
-        bytes::store64(b + 16, static_cast<uint64_t>(fs.changed_ns));
-        put_field(fields, static_cast<uint8_t>(slot_field::times), std::string_view(b, 24));
+        bytes::store64(b, static_cast<uint64_t>(fs.created_ft));
+        bytes::store64(b + 8, static_cast<uint64_t>(fs.accessed_ft));
+        bytes::store64(b + 16, static_cast<uint64_t>(fs.changed_ft));
+        b[24] = static_cast<char>(fs.times_set);
+        put_field(fields, static_cast<uint8_t>(slot_field::filetimes), std::string_view(b, 25));
+        // Beside it the old field, for a reader that knows only that one, where every time set fits it (ns since
+        // 1970 in 64 bits, and not 1970 itself, which it takes for none); one that does not is left to filetimes.
+        int64_t ns[3] = {0, 0, 0};
+        const int64_t ft[3] = {fs.created_ft, fs.accessed_ft, fs.changed_ft};
+        const uint8_t bit[3] = {time_created, time_accessed, time_changed};
+        bool fits = true;
+        for (int i = 0; i < 3 && fits; ++i)
+            if (fs.times_set & bit[i])
+                fits = ns_of_filetime(ft[i], ns[i]) && ns[i] != 0;
+        if (fits)
+        {
+            bytes::store64(b, static_cast<uint64_t>(ns[0]));
+            bytes::store64(b + 8, static_cast<uint64_t>(ns[1]));
+            bytes::store64(b + 16, static_cast<uint64_t>(ns[2]));
+            put_field(fields, static_cast<uint8_t>(slot_field::times), std::string_view(b, 24));
+        }
     }
     if (fs.has_posix)
     {
@@ -1626,8 +1677,9 @@ bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs)
 
 std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fields& fs, uint64_t& at)
 {
-    const auto is_fs = [](uint8_t t) { return t >= static_cast<uint8_t>(slot_field::file_id) &&
-                                              t <= static_cast<uint8_t>(slot_field::written); };
+    const auto is_fs = [](uint8_t t) { return (t >= static_cast<uint8_t>(slot_field::file_id) &&
+                                               t <= static_cast<uint8_t>(slot_field::written)) ||
+                                              t == static_cast<uint8_t>(slot_field::filetimes); };
     std::string fields;
     // The key and a rename in flight first, as encode_rename_slot writes them, and what this version cannot read.
     for (reader f{d.slot_fields}; !f.in.empty();)
@@ -1658,7 +1710,8 @@ void put_user_meta(std::string& fields, const object_meta& want)
 
 bool is_fs_field(uint8_t t)
 {
-    return t >= static_cast<uint8_t>(slot_field::file_id) && t <= static_cast<uint8_t>(slot_field::written);
+    return (t >= static_cast<uint8_t>(slot_field::file_id) && t <= static_cast<uint8_t>(slot_field::written)) ||
+           t == static_cast<uint8_t>(slot_field::filetimes);
 }
 
 }   // namespace

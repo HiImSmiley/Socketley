@@ -160,9 +160,9 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     n.err      = fs::fs_err::ok;
     n.size     = m.size;
     // The ms and the ns past them, floored: a time before 1970 is as many ms before and a positive part.
-    const int64_t shown = shown_mtime_ns(m);
-    n.mtime_ms = shown / 1000000 - (shown % 1000000 < 0 ? 1 : 0);
-    n.mtime_sub_ns = static_cast<uint32_t>(shown - n.mtime_ms * 1000000);
+    uint8_t sub = 0;
+    n.mtime_ms = fs::ms_of_filetime_floor(shown_mtime_ft(m, &sub), &n.mtime_sub_ns);
+    n.mtime_sub_ns += sub;
     n.version_ms = m.mtime_ms;
     n.etag     = m.etag();
     n.file_id  = file_id_of(m, bucket, key);
@@ -170,9 +170,10 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     {
         n.has_attrs   = fs.has_attrs;
         n.attrs       = fs.attrs;
-        n.created_ms  = fs.created_ns / 1000000;
-        n.accessed_ms = fs.accessed_ns / 1000000;
-        n.changed_ms  = fs.changed_ns / 1000000;
+        n.created_ft  = fs.created_ft;
+        n.accessed_ft = fs.accessed_ft;
+        n.changed_ft  = fs.changed_ft;
+        n.times_set   = fs.times_set;
         for (const auto& [name, data] : fs.streams)
             if (name == header_stream_afp && data.size() >= 48)
                 n.finder = data.substr(16, 32);
@@ -443,23 +444,19 @@ public:
         });
     }
     // The modify time a client set on the key while this staging is open: its commits write it, not now.
-    void take_mtime(int64_t ns)
+    void take_mtime(int64_t ft, uint8_t sub)
     {
-        m_client_mtime_ns = ns;
+        m_client_mtime_ft = ft;
+        m_client_mtime_sub = sub;
         m_client_mtime_set = true;
     }
-    // Times set on the key while this staging is open, each one given (0 left), into the fs part its commit writes.
-    void take_times(int64_t created_ns, int64_t accessed_ns, int64_t changed_ns)
+    // Times set on the key while this staging is open, those `t` has, into the fs part its commit writes.
+    void take_times(const fs::time_set& t)
     {
         decoded_header::fs_fields fs;
         if (!m_under_fs.empty() && !decode_fs_part(m_under_fs, fs))
             return;
-        if (created_ns)
-            fs.created_ns = created_ns;
-        if (accessed_ns)
-            fs.accessed_ns = accessed_ns;
-        if (changed_ns)
-            fs.changed_ns = changed_ns;
+        apply_time_set(fs, t);
         take_fs(fs);
     }
     // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
@@ -1846,7 +1843,7 @@ private:
         // stays what it set (as NTFS stops updating a time a handle set): a time of the bytes before is not carried.
         erase_if(meta.extra, [](const auto& e) { return e.first == mtime_extra; });
         if (m_client_mtime_set)
-            meta.extra.push_back({std::string(mtime_extra), mtime_meta_value(m_client_mtime_ns)});
+            meta.extra.push_back({std::string(mtime_extra), mtime_meta_value_of_filetime(m_client_mtime_ft, m_client_mtime_sub)});
         return meta;
     }
 
@@ -2661,7 +2658,8 @@ private:
     // The version this staging's first commit made of a file it created, empty: removed by the next commit.
     std::string  m_empty_made;
     // A modify time its client set while it was open (ns since 1970, negative before), and whether one was.
-    int64_t      m_client_mtime_ns{0};
+    int64_t      m_client_mtime_ft{0};   // a FILETIME, and the ns past its 100
+    uint8_t      m_client_mtime_sub{0};
     bool         m_client_mtime_set{false};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
@@ -4520,9 +4518,8 @@ void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string 
     });
 }
 
-void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
-                                 int64_t accessed_ns, int64_t changed_ns, bool set_attrs, uint32_t attrs,
-                                 std::function<void(fs::fs_err)> cb)
+void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::string key, const fs::time_set& t,
+                                 bool set_attrs, uint32_t attrs, std::function<void(fs::fs_err)> cb)
 {
     auto c = judge(w, s);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
@@ -4530,15 +4527,9 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         cb(fs::fs_err::access);
         return;
     }
-    edit_fs(w, s, std::move(key), c, [created_ns, accessed_ns, changed_ns, set_attrs, attrs](
-                                                 decoded_header::fs_fields& fs)
+    edit_fs(w, s, std::move(key), c, [t, set_attrs, attrs](decoded_header::fs_fields& fs)
     {
-        if (created_ns)
-            fs.created_ns = created_ns;
-        if (accessed_ns)
-            fs.accessed_ns = accessed_ns;
-        if (changed_ns)
-            fs.changed_ns = changed_ns;
+        apply_time_set(fs, t);
         if (set_attrs)
         {
             fs.attrs = attrs;
@@ -4547,8 +4538,8 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
     }, std::move(cb));
 }
 
-void storage_backing::set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ns,
-                                  std::function<void(fs::fs_err)> cb)
+void storage_backing::set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ft,
+                                  uint8_t written_sub, std::function<void(fs::fs_err)> cb)
 {
     auto c = judge(w, s);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
@@ -4561,10 +4552,10 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
     // open, as NTFS keeps a time a handle set; one that is not has it written into its header.
     const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
     if (live)
-        live->take_mtime(written_ns);
+        live->take_mtime(written_ft, written_sub);
     header_change ch;
     ch.what  = header_change::kind::meta;
-    ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value(written_ns);
+    ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value_of_filetime(written_ft, written_sub);
     ch.who   = m_run.origin_of(*c);
     m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, bucket = s.bucket, key, live, cb](st r, std::string)
     {
@@ -4578,14 +4569,13 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
     });
 }
 
-void storage_backing::set_times(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
-                                int64_t accessed_ns, int64_t changed_ns, int64_t written_ns,
+void storage_backing::set_times(const fs::who& w, const fs::share& s, std::string key, const fs::time_set& t,
                                 std::function<void(fs::fs_err)> cb)
 {
     // A node of a cluster sends the fs part and the write time on as the two changes every version of it takes.
     if (m_run.m_store.mirror())
     {
-        fs::backing::set_times(w, s, std::move(key), created_ns, accessed_ns, changed_ns, written_ns, std::move(cb));
+        fs::backing::set_times(w, s, std::move(key), t, std::move(cb));
         return;
     }
     auto c = judge(w, s);
@@ -4600,23 +4590,23 @@ void storage_backing::set_times(const fs::who& w, const fs::share& s, std::strin
     const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
     if (live)
     {
-        live->take_times(created_ns, accessed_ns, changed_ns);
-        if (written_ns)
-            live->take_mtime(written_ns);
+        live->take_times(t);
+        if (t.has(fs::time_written))
+            live->take_mtime(t.written_ft, t.written_sub);
     }
     header_change ch;
     ch.what  = header_change::kind::times;
-    ch.value = times_change_value(created_ns, accessed_ns, changed_ns, written_ns);
+    ch.value = times_change_value(t);
     ch.who   = m_run.origin_of(*c);
     m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
-        [this, w, s, key, created_ns, accessed_ns, changed_ns, written_ns, live, cb](st r, std::string)
+        [this, w, s, key, t, live, cb](st r, std::string)
     {
         // A file made here and not committed yet has no object for the header: its staging holds the times.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);
         // No room in the slot for them together: the two changes they stand for, each with its own way.
         else if (r == st::metadata_too_large)
-            fs::backing::set_times(w, s, key, created_ns, accessed_ns, changed_ns, written_ns, cb);
+            fs::backing::set_times(w, s, key, t, cb);
         else
             cb(err_of(r));
     });
@@ -5497,9 +5487,9 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
             g.size = m.size;
             // The time every protocol shows (a client's, x-amz-meta-mtime), not the object's own: smbtorture's reopen to
             // write read "now" for a time it had set.
-            const int64_t shown = shown_mtime_ns(m);
-            g.mtime_ms = shown / 1000000 - (shown % 1000000 < 0 ? 1 : 0);
-            g.mtime_sub_ns = static_cast<uint32_t>(shown - g.mtime_ms * 1000000);
+            uint8_t sub = 0;
+            g.mtime_ms = fs::ms_of_filetime_floor(shown_mtime_ft(m, &sub), &g.mtime_sub_ns);
+            g.mtime_sub_ns += sub;
         };
         if (key.empty() || key.back() == '/')
         {

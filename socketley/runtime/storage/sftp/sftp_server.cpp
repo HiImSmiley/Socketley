@@ -273,7 +273,7 @@ std::string session::attrs_of(const fs::node& n, bool read_only) const
     w.u32(mode);
     // The modify time a client set (x-amz-meta-mtime), else when the bytes were written.
     const int64_t m = n.mtime_ms / 1000;
-    w.u32(static_cast<uint32_t>(n.accessed_ms ? n.accessed_ms / 1000 : m));
+    w.u32(static_cast<uint32_t>((n.times_set & fs::time_accessed) ? fs::seconds_of_filetime(n.accessed_ft) : m));
     w.u32(static_cast<uint32_t>(m));
     return w.take();
 }
@@ -1288,7 +1288,7 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
                 finish();
                 return;
             }
-            m_store.set_written(m_who, t.share, t.key, static_cast<int64_t>(a.mtime) * 1000000000,
+            m_store.set_written(m_who, t.share, t.key, fs::filetime_of_seconds(a.mtime), 0,
                                 [this, alive, q, finish](fs::fs_err e)
             {
                 if (!*alive)
@@ -1307,8 +1307,10 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
         // Both, as rclone and sftp's put -p set them: one change of the header.
         if (a.mtime)
         {
-            m_store.set_times(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0,
-                              static_cast<int64_t>(a.mtime) * 1000000000, [this, alive, q, finish](fs::fs_err e)
+            fs::time_set both;
+            both.with(fs::time_accessed, fs::filetime_of_seconds(a.atime))
+                .with(fs::time_written, fs::filetime_of_seconds(a.mtime));
+            m_store.set_times(m_who, t.share, t.key, both, [this, alive, q, finish](fs::fs_err e)
             {
                 if (!*alive)
                     return;
@@ -1319,8 +1321,9 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
             });
             return;
         }
-        m_store.set_basics(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0, false, 0,
-                           [this, alive, q, written](fs::fs_err e)
+        fs::time_set at;
+        at.with(fs::time_accessed, fs::filetime_of_seconds(a.atime));
+        m_store.set_basics(m_who, t.share, t.key, at, false, 0, [this, alive, q, written](fs::fs_err e)
         {
             if (!*alive)
                 return;

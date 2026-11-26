@@ -1123,7 +1123,7 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
                 done_waiting(c);
                 return;
             }
-            store.set_written(w, q.share, q.key, ms * 1000000, [this, alive_l, weak, ms, path](fs::fs_err e)
+            store.set_written(w, q.share, q.key, fs::filetime_of_ms_sub(ms), 0, [this, alive_l, weak, ms, path](fs::fs_err e)
             {
                 auto c2 = weak.lock();
                 if (!*alive_l || !c2)

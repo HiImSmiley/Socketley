@@ -74,6 +74,20 @@ void put_time(xdr::writer& w, int64_t ms, uint32_t sub_ns = 0)
     w.u32(static_cast<uint32_t>(rest_ms * 1000000 + sub_ns));
 }
 
+// One of the times the fs part keeps (a FILETIME, where `bit` is set in the node's), else the modify time in ms.
+void put_kept_time(xdr::writer& w, const fs::node& n, uint8_t bit, int64_t ft, int64_t mtime_ms)
+{
+    if (!(n.times_set & bit))
+    {
+        put_time(w, mtime_ms);
+        return;
+    }
+    uint32_t nsec = 0;
+    const int64_t secs = fs::seconds_of_filetime(ft, &nsec);
+    w.u64(static_cast<uint64_t>(secs));
+    w.u32(nsec);
+}
+
 // A bitmap4: its words, each bit an attribute.
 std::vector<uint32_t> read_bitmap(xdr::reader& r)
 {
@@ -1565,7 +1579,7 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_archive:         v.boolean(!n.has_attrs || (n.attrs & 0x20)); break;
             case fa_hidden:          v.boolean(n.has_attrs && (n.attrs & 0x2)); break;
             case fa_system:          v.boolean(n.has_attrs && (n.attrs & 0x4)); break;
-            case fa_time_create:     put_time(v, n.created_ms ? n.created_ms : mtime); break;
+            case fa_time_create:     put_kept_time(v, n, fs::time_created, n.created_ft, mtime); break;
             case fa_quota_avail_hard:
             case fa_quota_avail_soft: v.u64(x && x->space && x->total ? x->free : (1ull << 40)); break;
             case fa_quota_used:      v.u64(x && x->space && x->total ? x->total - std::min(x->free, x->total) : 0); break;
@@ -1594,9 +1608,9 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_space_free:      v.u64(x && x->space && x->total ? x->free : (1ull << 40)); break;
             case fa_space_total:     v.u64(x && x->space && x->total ? x->total : (1ull << 40)); break;
             case fa_space_used:      v.u64(dir ? 4096 : (n.size + 4095) & ~uint64_t{4095}); break;
-            case fa_time_access:     put_time(v, n.accessed_ms ? n.accessed_ms : mtime); break;
+            case fa_time_access:     put_kept_time(v, n, fs::time_accessed, n.accessed_ft, mtime); break;
             case fa_time_delta:      v.u64(0); v.u32(1000000); break;
-            case fa_time_metadata:   put_time(v, n.changed_ms ? n.changed_ms : mtime); break;
+            case fa_time_metadata:   put_kept_time(v, n, fs::time_changed, n.changed_ft, mtime); break;
             case fa_time_modify:     put_time(v, mtime, n.mtime_sub_ns); break;
             case fa_mounted_on_fileid: v.u64(fileid); break;
             case fa_clone_blksize:   v.u32(4096); break;
@@ -2980,7 +2994,8 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     bool has_size = false;
     uint64_t size = 0;
     // The access and creation times in ms, the modify time in ns (rsync -t and cp -p compare it to the ns).
-    int64_t atime = 0, mtime = 0, ctime_create = 0;
+    // time_create, time_access_set and time_modify_set, each a FILETIME.
+    fs::time_set ts;
     bool has_mode = false, has_owner = false;
     uint32_t new_mode = 0, new_uid = 0, new_gid = 0;
     bool owner_given = false, group_given = false;
@@ -3024,25 +3039,23 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
             {
                 const int64_t secs = static_cast<int64_t>(v.u64());
                 const uint32_t ns = v.u32();
-                ctime_create = fs::ns_of_seconds(secs, ns) / 1000000;
+                ts.with(fs::time_created, fs::filetime_of_seconds(secs, ns));
                 break;
             }
             case fa_time_access_set:
             case fa_time_modify_set:
             {
                 const uint32_t how = v.u32();
-                int64_t ms = socketley::wall::now_ms(), whole_ns = ms * 1000000;
+                int64_t ft = fs::filetime_of_ms_sub(socketley::wall::now_ms());
                 if (how == 1)
                 {
                     const int64_t secs = static_cast<int64_t>(v.u64());
                     const uint32_t ns = v.u32();
-                    whole_ns = fs::ns_of_seconds(secs, ns);
-                    ms = whole_ns / 1000000;
+                    ft = fs::filetime_of_seconds(secs, ns);
+                    if (a == fa_time_modify_set)
+                        ts.written_sub = fs::sub_of_nsec(ns);
                 }
-                if (a == fa_time_access_set)
-                    atime = ms;
-                else
-                    mtime = whole_ns;
+                ts.with(a == fa_time_access_set ? fs::time_accessed : fs::time_written, ft);
                 break;
             }
             default:
@@ -3073,27 +3086,30 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     };
     // Last the mode and owners, and the Windows attributes and the creation time, each kept in the fs part.
     const auto answer = [this, alive, f, who, has_mode, new_mode, has_owner, new_uid, new_gid, owner_given,
-                         group_given, attr_on, attr_off, ctime_create, answer0](fs::fs_err e)
+                         group_given, attr_on, attr_off, ts, answer0](fs::fs_err e)
     {
-        if (e != fs::fs_err::ok || f.directory || (!has_mode && !has_owner && !attr_on && !attr_off && !ctime_create))
+        if (e != fs::fs_err::ok || f.directory || (!has_mode && !has_owner && !attr_on && !attr_off && !ts.has(fs::time_created)))
         {
             answer0(e);
             return;
         }
-        const auto basics = [this, alive, f, who, attr_on, attr_off, ctime_create, answer0]()
+        const auto basics = [this, alive, f, who, attr_on, attr_off, ts, answer0]()
         {
-            if (!attr_on && !attr_off && !ctime_create)
+            if (!attr_on && !attr_off && !ts.has(fs::time_created))
             {
                 answer0(fs::fs_err::ok);
                 return;
             }
-            m_store.stat(who, f.share, f.key, [this, alive, f, who, attr_on, attr_off, ctime_create, answer0](fs::node n)
+            m_store.stat(who, f.share, f.key, [this, alive, f, who, attr_on, attr_off, ts, answer0](fs::node n)
             {
                 if (!*alive)
                     return;
                 const uint32_t was = n.has_attrs ? n.attrs : 0x20;
                 const uint32_t now_attrs = (was | attr_on) & ~attr_off;
-                m_store.set_basics(who, f.share, f.key, ctime_create * 1000000, 0, 0, attr_on || attr_off, now_attrs,
+                fs::time_set made;
+                if (ts.has(fs::time_created))
+                    made.with(fs::time_created, ts.created_ft);
+                m_store.set_basics(who, f.share, f.key, made, attr_on || attr_off, now_attrs,
                                    [alive, answer0](fs::fs_err be)
                 {
                     if (*alive)
@@ -3126,16 +3142,16 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
             });
         });
     };
-    const auto times = [this, alive, f, who, atime, mtime, answer]()
+    const auto times = [this, alive, f, who, ts, answer]()
     {
-        if (!atime && !mtime)
+        if (!ts.has(fs::time_accessed) && !ts.has(fs::time_written))
         {
             answer(fs::fs_err::ok);
             return;
         }
         // Both are kept: the modify time as the file's from now on (touch -d, cp -p, rsync -t, tar), shown back as set
         // (x-amz-meta-mtime); a folder keeps none.
-        const auto access = [this, alive, f, who, atime, answer](fs::fs_err e)
+        const auto access = [this, alive, f, who, ts, answer](fs::fs_err e)
         {
             if (!*alive)
                 return;
@@ -3144,26 +3160,31 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
                 answer(e);
                 return;
             }
-            if (!atime)
+            if (!ts.has(fs::time_accessed))
             {
                 answer(fs::fs_err::ok);
                 return;
             }
-            m_store.set_basics(who, f.share, f.key, 0, atime * 1000000, 0, false, 0, [alive, answer](fs::fs_err e2)
+            fs::time_set at;
+            at.with(fs::time_accessed, ts.accessed_ft);
+            m_store.set_basics(who, f.share, f.key, at, false, 0, [alive, answer](fs::fs_err e2)
             {
                 if (*alive)
                     answer(e2 == fs::fs_err::not_supported ? fs::fs_err::ok : e2);
             });
         };
         // Both on a file (touch, cp -p, rsync -t): one change of the header.
-        if (mtime && atime && !f.directory)
-            m_store.set_times(who, f.share, f.key, 0, atime * 1000000, 0, mtime, [alive, answer](fs::fs_err e)
+        fs::time_set both;
+        both.with(fs::time_accessed, ts.accessed_ft).with(fs::time_written, ts.written_ft);
+        both.written_sub = ts.written_sub;
+        if (ts.has(fs::time_written) && ts.has(fs::time_accessed) && !f.directory)
+            m_store.set_times(who, f.share, f.key, both, [alive, answer](fs::fs_err e)
             {
                 if (*alive)
                     answer(e == fs::fs_err::not_supported ? fs::fs_err::ok : e);
             });
-        else if (mtime && !f.directory)
-            m_store.set_written(who, f.share, f.key, mtime, access);
+        else if (ts.has(fs::time_written) && !f.directory)
+            m_store.set_written(who, f.share, f.key, ts.written_ft, ts.written_sub, access);
         else
             access(fs::fs_err::ok);
     };

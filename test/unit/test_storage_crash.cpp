@@ -30,7 +30,7 @@
 // and after recovery, exactly the states the writer's own log allows: nothing
 // it was told was done may be undone, and nothing it never started may appear.
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 using namespace socketley;
 using namespace socketley::storage;
 
@@ -125,7 +125,7 @@ struct tmpdir
     ~tmpdir()
     {
         std::error_code ec;
-        fs::remove_all(path, ec);
+        stdfs::remove_all(path, ec);
     }
 };
 
@@ -288,7 +288,7 @@ survey survey_disk(const std::string& dir)
     survey s;
     const std::string data = dir + "/" + bucket + "/data";
     std::error_code ec;
-    for (fs::recursive_directory_iterator it(data, ec), end; !ec && it != end; it.increment(ec))
+    for (stdfs::recursive_directory_iterator it(data, ec), end; !ec && it != end; it.increment(ec))
     {
         if (!it->is_regular_file())
             continue;
@@ -341,7 +341,7 @@ TEST_CASE("a writer killed at random moments leaves only whole objects and never
 
     tmpdir root;
     const std::string dir = root.path + "/store";
-    fs::create_directories(dir);
+    stdfs::create_directories(dir);
 
     std::mt19937_64 rng(0xC0FFEEull ^ static_cast<uint64_t>(::getpid()));
     uint64_t total_files = 0, kills_with_tmp = 0, torn_journals = 0, adopted = 0, dropped = 0;
@@ -384,7 +384,7 @@ TEST_CASE("a writer killed at random moments leaves only whole objects and never
         REQUIRE(before.problem.empty());
         total_files += before.files;
         std::error_code ec;
-        if (fs::exists(dir + "/" + bucket + "/tmp", ec) && !fs::is_empty(dir + "/" + bucket + "/tmp", ec))
+        if (stdfs::exists(dir + "/" + bucket + "/tmp", ec) && !stdfs::is_empty(dir + "/" + bucket + "/tmp", ec))
             ++kills_with_tmp;
 
         // What the writer said it began and finished.

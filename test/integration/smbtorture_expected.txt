@@ -70,9 +70,6 @@ smb2.streams.rename2	not built: a named stream is not renamed
 smb2.streams.attributes2	a stream's own attributes and times: the drive keeps a stream's bytes only, it shows its file's
 smb2.streams.delete	not built: a file's delete is not checked against its streams' opens
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
-smb2.timestamps.time_t_15032385535	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
-smb2.timestamps.time_t_10000000000	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
-smb2.timestamps.time_t_0	1970 itself is 'not set' in the fs part, and a time past 2262 does not fit ns since 1970 in 64 bits
 smb2.timestamps.delayed-write-vs-seteof	open (share-lead, 2026-11-24): timestamps.c:585: setinfo EOF hasn't updated writetime
 smb2.timestamps.delayed-write-vs-flush	open (share-lead, 2026-11-24): timestamps.c:755: finfo.all_info.out.write_time was Tue Nov 24 02:40:45 2026 CET, expected Tue Nov 24 02:40:45 2026 CET: Writetime not updated
 smb2.timestamps.delayed-write-vs-setbasic	open (share-lead, 2026-11-24): timestamps.c:936: Expression `ret' failed: failed

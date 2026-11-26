@@ -40,10 +40,11 @@
 #include "../../shared/util/thread_stop.h"
 #include "../../shared/util/transparent_string.h"
 
-namespace fs = std::filesystem;
-
 namespace socketley::storage
 {
+
+// Here std::filesystem, not the file layer's socketley::fs.
+namespace fs = std::filesystem;
 
 namespace
 {

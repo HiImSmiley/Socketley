@@ -70,8 +70,8 @@ public:
             if (const auto wr = written.find(key); wr != written.end())
             {
                 // Floored, as the store gives it: before 1970 as many ms before and the ns past them.
-                n.mtime_ms = wr->second / 1000000 - (wr->second % 1000000 < 0 ? 1 : 0);
-                n.mtime_sub_ns = static_cast<uint32_t>(wr->second - n.mtime_ms * 1000000);
+                n.mtime_ms = ms_of_filetime_floor(wr->second.first, &n.mtime_sub_ns);
+                n.mtime_sub_ns += wr->second.second;
             }
             if (const auto p = posix.find(key); p != posix.end())
             {
@@ -95,8 +95,8 @@ public:
 
     // Windows attributes as FileBasicInformation sets them (the times are not kept here).
     std::map<std::string, uint32_t> attrs;
-    void set_basics(const who&, const share&, std::string key, int64_t, int64_t, int64_t, bool set_attrs,
-                    uint32_t a, std::function<void(fs_err)> cb) override
+    void set_basics(const who&, const share&, std::string key, const time_set&, bool set_attrs, uint32_t a,
+                    std::function<void(fs_err)> cb) override
     {
         if (!objects.count(key))
         {
@@ -108,16 +108,17 @@ public:
         cb(fs_err::ok);
     }
 
-    // A last write time set (ns), until the key's bytes are committed again.
-    std::map<std::string, int64_t> written;
-    void set_written(const who&, const share&, std::string key, int64_t ns, std::function<void(fs_err)> cb) override
+    // A last write time set (a FILETIME and the ns past its 100), until the key's bytes are committed again.
+    std::map<std::string, std::pair<int64_t, uint8_t>> written;
+    void set_written(const who&, const share&, std::string key, int64_t ft, uint8_t sub,
+                     std::function<void(fs_err)> cb) override
     {
         if (!objects.count(key))
         {
             cb(fs_err::not_found);
             return;
         }
-        written[key] = ns;
+        written[key] = {ft, sub};
         cb(fs_err::ok);
     }
 

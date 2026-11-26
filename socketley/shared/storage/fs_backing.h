@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "fs_handles.h"
+#include "fs_time.h"
 #include "fs_session.h"
 #include "fs_types.h"
 #include "../crypto/ntlm.h"
@@ -162,12 +163,14 @@ struct node
     // Stable while the object is the same one, which a protocol's file id is made from.
     uint64_t    file_id{0};
     // What the file layer keeps beside the bytes (the header's fs part): Windows attributes, when any were set, and
-    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms).
+    // the creation, last access and change times as FILETIMEs, each kept where its bit in times_set (time_created ..)
+    // is (the last write is mtime_ms).
     bool        has_attrs{false};
     uint32_t    attrs{0};
-    int64_t     created_ms{0};
-    int64_t     accessed_ms{0};
-    int64_t     changed_ms{0};
+    int64_t     created_ft{0};
+    int64_t     accessed_ft{0};
+    int64_t     changed_ft{0};
+    uint8_t     times_set{0};
     // The Finder's 32 bytes of FinderInfo, from its AFP_AfpInfo stream; empty for a file with none.
     std::string finder;
     // A symbolic link's target ("rel:" or "abs:" and the path with '/' between names), empty for a file that is none.
@@ -541,40 +544,40 @@ public:
         cb(fs_err::not_supported);
     }
 
-    // A file's times and Windows attributes as SMB's FileBasicInformation sets them: each time in ns since 1970, 0 to
-    // leave it; `attrs` with `set_attrs` (FILE_ATTRIBUTE_*); kept in the header's fs part.
-    virtual void set_basics(const who& w, const share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
-                            int64_t changed_ns, bool set_attrs, uint32_t attrs, std::function<void(fs_err)> cb)
+    // A file's times and Windows attributes as SMB's FileBasicInformation sets them: the creation, access and change
+    // times `t` has (its write time is set_written's); `attrs` with `set_attrs` (FILE_ATTRIBUTE_*); kept in the
+    // header's fs part.
+    virtual void set_basics(const who& w, const share& s, std::string key, const time_set& t, bool set_attrs,
+                            uint32_t attrs, std::function<void(fs_err)> cb)
     {
-        (void)w, (void)s, (void)key, (void)created_ns, (void)accessed_ns, (void)changed_ns, (void)set_attrs,
-            (void)attrs;
+        (void)w, (void)s, (void)key, (void)t, (void)set_attrs, (void)attrs;
         cb(fs_err::not_supported);
     }
     // A file's last write time as a client sets it (SMB FileBasicInformation's LastWriteTime, SFTP's and NFS's mtime,
-    // scp -p, rsync -t, WebDAV's getlastmodified), in ns since 1970: kept as the object's x-amz-meta-mtime (rclone's
+    // scp -p, rsync -t, WebDAV's getlastmodified), as a FILETIME and the ns past its 100 (`written_sub`, 0 to 99, where
+    // a protocol of ns gave them): kept as the object's x-amz-meta-mtime (rclone's
     // key and form) and shown by every protocol and S3 as the file's modify time; a file open for writing takes it into
     // the commit it makes, and keeps it past the writes of that open; a later write of the bytes is the time of the
     // write again (share_P76 6.1, Zeiten).
-    virtual void set_written(const who& w, const share& s, std::string key, int64_t written_ns,
+    virtual void set_written(const who& w, const share& s, std::string key, int64_t written_ft, uint8_t written_sub,
                              std::function<void(fs_err)> cb)
     {
-        (void)w, (void)s, (void)key, (void)written_ns;
+        (void)w, (void)s, (void)key, (void)written_ft, (void)written_sub;
         cb(fs_err::not_supported);
     }
     // set_basics' times (no attributes) and set_written's together, as SFTP's and NFS's atime and mtime and SMB's
-    // FileBasicInformation set them, 0 for a time left: a backing that keeps both in one place writes it once.
-    virtual void set_times(const who& w, const share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
-                           int64_t changed_ns, int64_t written_ns, std::function<void(fs_err)> cb)
+    // FileBasicInformation set them, those `t` has: a backing that keeps both in one place writes it once.
+    virtual void set_times(const who& w, const share& s, std::string key, const time_set& t,
+                           std::function<void(fs_err)> cb)
     {
-        set_basics(w, s, key, created_ns, accessed_ns, changed_ns, false, 0,
-                   [this, w, s, key, written_ns, cb](fs_err e)
+        set_basics(w, s, key, t.basics(), false, 0, [this, w, s, key, t, cb](fs_err e)
         {
-            if ((e != fs_err::ok && e != fs_err::not_supported) || !written_ns)
+            if ((e != fs_err::ok && e != fs_err::not_supported) || !t.has(time_written))
             {
                 cb(e);
                 return;
             }
-            set_written(w, s, key, written_ns, cb);
+            set_written(w, s, key, t.written_ft, t.written_sub, cb);
         });
     }
     // A file's POSIX mode and owner kept in the header's fs part, `set_mode` and `set_owner` saying which: what
