@@ -37,6 +37,22 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- A search runtime's `tasks.log` is rewritten as it grows and the bodies finished tasks keep are bounded (64 MiB):
+  it was never rewritten in normal running, so the log and the worker's memory kept every document ever sent, and
+  a deleted document's text stayed on disk. The oldest finished tasks are forgotten past 100,000, as Meilisearch
+  forgets them past a million, and the task lines of a stopping runtime are written before it goes.
+- One task's fault in a batch of search document additions fails that task alone: the batch's other tasks stayed
+  `processing` for ever and replicas got nothing after them, and a task of another `primaryKey` was reported
+  succeeded with its documents dropped.
+- No search write is kept that the next start cannot read: a `primaryKey` past 511 bytes is refused, a document past
+  64 MiB fails its task (`payload_too_large`), a failed batch leaves no record a restart applies, and an index that
+  does not open at start keeps its place in `indexes.json` and its files.
+- A new leader of a search cluster answers writes `503` with `Retry-After` until it has applied what the last leader
+  appended: it gave out task uids those entries held, and a confirmed write was lost.
+- A search runtime's ES writes are seen by the next request before their task is published: a second `_create` of
+  an id is a conflict, `if_seq_no` holds, a GET by id finds what was just put, and `_update` the document just
+  created. `_delete_by_query` deletes documents the Meilisearch API wrote, where it reported them deleted.
+
 - `sdk/socketley-config --libs` links Snowball's stemmers where the engine was built with them: a program built
   against the SDK from a tree with `thirdparty/libstemmer` failed to link on `sb_stemmer_new`.
 - After a power cut, a journal whose size had reached the disk before its last blocks did (`--fsync interval` or
@@ -128,6 +144,22 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+
+- **A search runtime's Elasticsearch API holds tenant tokens and idp tokens to their filters**: a tenant token's
+  `searchRules` filter and an idp token's `x-socketley-tenantFilter` held on the Meilisearch API only, so the same
+  token read every tenant's documents through `POST /<index>/_search`, `_count`, `_msearch`, aggregations and
+  suggest. One decision now serves every API's search.
+- **A search index name is never a path**: a name decoded from `..%2F` made, opened, renamed and deleted directories
+  outside `--dir` (ES `PUT /<index>/_doc`, `/compact`, `swap-indexes` with rename, ES `DELETE`), with `%2e%2e` the
+  runtime's own data directory. A name that cannot be one directory under `<dir>/indexes` is refused where it would
+  make or open an index, and `/compact` asks the key's indexes.
+- **The search runtime's ES API checks a key against every index an expression resolves to**:
+  `_delete_by_query`, `_update_by_query` and `PUT /<x>/_mapping` checked the raw expression (`pub1,secret` passed a
+  `pub*` key), `POST /_aliases` removed or aliased any index on `indexes.update`, and `HEAD /<index>`, `_mapping`,
+  `_settings`, `_refresh`, `_flush`, `_forcemerge`, `/_search/scroll` and `DELETE /_pit` answered without a key.
+- **ES scrolls and points in time belong to the credential that opened them, within ES's bounds**: another key could
+  read or free them (`DELETE /_search/scroll/_all` without a key ended every export); now at most 500 of each are
+  open (429), `keep_alive` is at most 24 hours (400), and the open scrolls hold at most five million hits.
 
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
@@ -672,6 +704,10 @@ file holding one keeps the lines read before it, as any refused file does.
   backpressure per stream); SMB over QUIC runs on it.
 
 ### Changed
+
+- A search runtime orders a facet's values in time linear in them (150,000 distinct values: 14 s to 61 ms), reads
+  `distinctAttribute` from the field's column instead of building a table of the whole index per search, looks for
+  open tasks from the first unfinished one, and copies and parses a document write's body once.
 
 - A cache's `HELLO` and `INFO` name the Redis dialect they speak, 8.0.0, as their version, where
   `HELLO` named socketley's own (INFO's `socketley_version` still does); and `AUTH` answers as a
