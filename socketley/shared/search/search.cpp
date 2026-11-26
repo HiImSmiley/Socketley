@@ -5309,29 +5309,43 @@ void order_facet_values(const std::string& name, std::vector<std::pair<std::stri
     if (mode == "count" || mode == "sampledCount")
     {
         std::stable_sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-        std::stable_sort(strs.begin(), strs.end(), [](const auto& a, const auto& b) {
-            return a.second != b.second ? a.second > b.second : facet_norm(a.first) > facet_norm(b.first);
+        // Each string's folded form made once, not twice for every comparison.
+        std::vector<std::pair<std::string, size_t>> norm(strs.size());
+        for (size_t i = 0; i < strs.size(); ++i)
+            norm[i] = {facet_norm(strs[i].first), i};
+        std::stable_sort(norm.begin(), norm.end(), [&](const auto& a, const auto& b) {
+            const uint64_t ca = strs[a.second].second, cb = strs[b.second].second;
+            return ca != cb ? ca > cb : a.first > b.first;
         });
+        std::vector<std::pair<std::string, uint64_t>> sorted;
+        sorted.reserve(strs.size());
+        for (const auto& [n, i] : norm)
+            sorted.push_back(std::move(strs[i]));
+        strs = std::move(sorted);
     }
     else if (cand_size <= 3000)
         std::sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const size_t most = settings.max_values_per_facet;
     std::vector<std::pair<std::string, uint64_t>> all;
+    all.reserve(std::min(nums.size() + strs.size(), most));
+    // A number's spelling to its place, so a string spelled as one is counted with it by one lookup, not a pass.
+    std::unordered_map<std::string_view, size_t> spelled;
+    spelled.reserve(nums.size());
     for (auto& n : nums)
+    {
+        spelled.emplace(n.first, all.size());
         all.push_back(n);
+    }
+    // The numbers' strings are views into `nums`, which outlives this pass.
     for (auto& s : strs)
     {
-        bool done = false;
-        for (auto& a : all)
-            if (a.first == s.first)
-            {
-                a.second = s.second;
-                done = true;
-            }
-        if (!done)
-            all.push_back(s);
+        if (const auto it = spelled.find(s.first); it != spelled.end())
+            all[it->second].second = s.second;
+        else if (all.size() < most)
+            all.push_back(std::move(s));
     }
-    if (all.size() > settings.max_values_per_facet)
-        all.resize(settings.max_values_per_facet);
+    if (all.size() > most)
+        all.resize(most);
     out.distribution.push_back({name, std::move(all)});
     if (have)
         out.stats.push_back({name, {lo, hi}});
