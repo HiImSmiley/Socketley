@@ -927,7 +927,7 @@ void search_run::run_batch(std::vector<task*> batch)
                 docs &= v->filtered(node, m_features["containsFilter"]);
             docs.each([&](uint32_t o) {
                 jvalue d;
-                if (!json::json_reader(v->doc(o), json::json_policy{128, true, false, false}).document(d))
+                if (!json::json_reader(v->doc(o), json::json_policy{json::document_depth, true, false, false}).document(d))
                     return true;
                 const jvalue* id = pk ? value_at(d, *pk) : nullptr;
                 const std::string key = id ? key_text(*id) : std::string();

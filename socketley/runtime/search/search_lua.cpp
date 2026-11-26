@@ -117,7 +117,7 @@ search_lua::verdict search_lua::index_doc(const std::string& index, json::jvalue
         return verdict::failed;
     }
     json::jvalue next;
-    if (!json::json_reader(text, json::json_policy{128, true, false, false}).document(next))
+    if (!json::json_reader(text, json::json_policy{json::document_depth, true, false, false}).document(next))
     {
         why = "on_index answered a table that is not a document";
         return verdict::failed;

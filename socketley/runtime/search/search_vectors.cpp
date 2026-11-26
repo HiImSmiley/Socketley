@@ -205,7 +205,7 @@ void search_run::pump_index(const std::string& uid, api_index& ix)
                 {
                     jvalue d;
                     const doc_text t = job->views[p]->doc(o);
-                    if (!json::json_reader(t.text, json::json_policy{128, true, false, false}).document(d))
+                    if (!json::json_reader(t.text, json::json_policy{json::document_depth, true, false, false}).document(d))
                     {
                         job->unreadable.push_back({p, o});
                         continue;
@@ -320,7 +320,7 @@ bool search_run::run_vector_writes()
             if (at == docs.end())
             {
                 jvalue d;
-                if (!json::json_reader(v->doc(*o).text, json::json_policy{128, true, false, false}).document(d))
+                if (!json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(d))
                     continue;
                 at = docs.emplace(w.key, std::move(d)).first;
             }

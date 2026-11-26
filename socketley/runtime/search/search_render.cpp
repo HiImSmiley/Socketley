@@ -163,7 +163,7 @@ search_run::response search_run::r_render(request& r, who& w)
         const auto o = v->find_key(key);
         if (!o || !sees(w, *v, *o))
             return fail(api_fail("render_document_not_found", "Document with ID `" + key + "` not found."));
-        if (!json::json_reader(v->doc(*o).text, json::json_policy{128, true, false, false}).document(doc))
+        if (!json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(doc))
             return fail(api_fail("render_document_not_found", "Document with ID `" + key + "` not found."));
     }
     else

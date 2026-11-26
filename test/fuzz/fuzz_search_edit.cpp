@@ -7,7 +7,9 @@
 //   * a run is a function of its input: the same function over the same document ends the same way and leaves the
 //     same document, twice;
 //   * a document left by a run that did not fail is a map, or the run says it was deleted;
-//   * a run whose function is a no-op on `doc` (`kept`) leaves the document exactly as it was.
+//   * a run whose function is a no-op on `doc` (`kept`) leaves the document exactly as it was;
+//   * a document left is no deeper than a document is read (json::document_depth), and reads back as itself: an edit
+//     run again on its own result could otherwise nest a document past what the journal reads, and lose its index.
 //
 // WHAT THIS TARGET DOES NOT COVER: the task around it (search_tasks.cpp: the filter, the write of what it made) and
 // the route's checks of the request (search_api.cpp).
@@ -45,7 +47,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (nul != std::string_view::npos)
         doc_text = in.substr(nul + 1);
     jvalue doc;
-    if (!socketley::json::json_reader(doc_text, socketley::json::json_policy{32, true, false, true}).document(doc))
+    if (!socketley::json::json_reader(doc_text, socketley::json::json_policy{socketley::json::document_depth, true, false, true}).document(doc))
         return 0;
     const jvalue context = doc;
     doc_function f;
@@ -73,5 +75,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         FUZZ_CHECK(a.k == jvalue::kind::object, "a document left is a map");
     if (ra == doc_function::outcome::kept)
         FUZZ_CHECK(text_of(a) == before, "a document kept is as it was");
+    if (ra != doc_function::outcome::deleted)
+    {
+        jvalue back;
+        FUZZ_CHECK(socketley::json::nesting_depth(a) <= socketley::json::document_depth &&
+                       socketley::json::json_reader(text_of(a), socketley::json::json_policy{socketley::json::document_depth, true,
+                                                                                             false, false})
+                           .document(back) &&
+                       text_of(back) == text_of(a),
+                   "a document left reads back as itself, as deep as a document is read");
+    }
     return 0;
 }

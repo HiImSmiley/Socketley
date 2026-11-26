@@ -1586,6 +1586,13 @@ doc_function::outcome doc_function::run(jvalue& doc, const jvalue& context, std:
         why = std::string("the function left `doc` a ") + type_name(doc) + ", not a map";
         return outcome::failed;
     }
+    // No deeper than a document is read (json::document_depth): an edit run again and again on its own result would
+    // otherwise nest a document past what the journal and the segments read back, and lose its index at the restart.
+    if (json::nesting_depth(doc) > json::document_depth)
+    {
+        why = "the function left `doc` nested deeper than " + std::to_string(json::document_depth) + " levels";
+        return outcome::failed;
+    }
     std::string after;
     write_json(after, doc);
     return after == before ? outcome::kept : outcome::edited;

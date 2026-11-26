@@ -309,7 +309,7 @@ void search_run::apply_source(const std::string& key, db_source& s)
         }
         flush_gone();
         json::jvalue d;
-        if (!json::json_reader(c.doc, json::json_policy{64, true, false, false}).document(d) ||
+        if (!json::json_reader(c.doc, json::json_policy{json::document_depth, true, false, false}).document(d) ||
             d.k != json::jvalue::kind::object)
             continue;
         // The db's id is the document's key where the document does not carry it; an owner's document is found by
@@ -544,7 +544,7 @@ void search_run::took_stream(const std::string& uid, int64_t part, request_statu
             continue;
         }
         json::jvalue d;
-        if (!json::json_reader(value, json::json_policy{64, true, false, false}).document(d) ||
+        if (!json::json_reader(value, json::json_policy{json::document_depth, true, false, false}).document(d) ||
             d.k != json::jvalue::kind::object)
         {
             json::jvalue text;
@@ -672,7 +672,7 @@ bool search_run::storage_keeps(const std::string& uid, std::string_view doc)
     if (!l || !m_storage_check.on || l->source_kind != "storage")
         return true;
     json::jvalue d;
-    if (!json::json_reader(doc, json::json_policy{64, true, false, false}).document(d))
+    if (!json::json_reader(doc, json::json_policy{json::document_depth, true, false, false}).document(d))
         return false;
     const json::jvalue* key = value_at(d, "key");
     if (!key || key->k != json::jvalue::kind::string)

@@ -171,7 +171,7 @@ std::string with_vectors(std::string json, bool retrieve)
         return json;
     }
     jvalue d;
-    if (!json::json_reader(json, json::json_policy{128, true, false, false}).document(d))
+    if (!json::json_reader(json, json::json_policy{json::document_depth, true, false, false}).document(d))
         return json;
     if (retrieve)
     {
@@ -2268,7 +2268,7 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         if (v == search_lua::verdict::changed)
         {
             jvalue r;
-            if (!json::json_reader(whole, json::json_policy{128, true, false, false}).document(r))
+            if (!json::json_reader(whole, json::json_policy{json::document_depth, true, false, false}).document(r))
             {
                 err = api_fail("internal", "on_results answered a table that is not an object");
                 return false;
@@ -3040,7 +3040,7 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
             continue;
         // The document itself, by its key: an ordinal names a document only within its partition.
         jvalue d;
-        if (pk && json::json_reader(h.json, json::json_policy{128, true, false, false}).document(d))
+        if (pk && json::json_reader(h.json, json::json_policy{json::document_depth, true, false, false}).document(d))
             if (const jvalue* k = value_at(d, *pk); k && key_text(*k) == id->s)
                 continue;
         if (skipped < offset)

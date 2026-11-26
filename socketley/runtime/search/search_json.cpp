@@ -1312,11 +1312,13 @@ bool read_documents(std::string_view kind, char delim, std::string_view body, st
         err = api_fail("missing_payload", "A " + std::string(kind) + " payload is missing.");
         return false;
     }
-    const json::json_policy policy{256, false, false, true};
+    // Each document as deep as json::document_depth, in a list or alone, as each reader of it after reads it.
+    const json::json_policy policy{json::document_depth, false, false, true};
     if (kind == "json")
     {
         jvalue v;
-        if (!json::json_reader(body, policy).document(v))
+        if (!json::json_reader(body, json::json_policy{json::document_depth + 1, false, false, true}).document(v) ||
+            (v.k == jvalue::kind::object && json::nesting_depth(v) > json::document_depth))
         {
             err = api_fail("malformed_payload", "The `json` payload provided is malformed. `Couldn't serialize document "
                                                 "value: the payload is not valid JSON`.");

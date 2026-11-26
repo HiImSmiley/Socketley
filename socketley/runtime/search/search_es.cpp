@@ -210,7 +210,7 @@ std::string source_of(const view& v, std::string_view stored, const source_filte
     jvalue d;
     const std::vector<std::string>& shown = v.settings->displayed;
     const std::string cut = std::find(shown.begin(), shown.end(), "*") == shown.end() ? retrieved(v, stored, {"*"}) : std::string();
-    if (!json::json_reader(cut.empty() ? stored : std::string_view(cut), json::json_policy{128, true, false, false}).document(d))
+    if (!json::json_reader(cut.empty() ? stored : std::string_view(cut), json::json_policy{json::document_depth, true, false, false}).document(d))
         return std::string(stored);
     if (id && v.primary_key)
         if (const jvalue* k = value_at(d, *v.primary_key))
@@ -359,7 +359,7 @@ std::string search_run::es_mapping(const api_index& ix) const
     for (const auto& v : ix.views())
         v->live.each([&](uint32_t o) {
             jvalue d;
-            if (json::json_reader(v->doc(o).text, json::json_policy{128, true, false, false}).document(d))
+            if (json::json_reader(v->doc(o).text, json::json_policy{json::document_depth, true, false, false}).document(d))
                 dynamic_mapping(d, props);
             return ++seen < 200;
         });
@@ -538,7 +538,7 @@ search_run::es_doc_state search_run::es_state(const std::string& uid, const std:
         return st;
     st.exists = true;
     jvalue d;
-    if (json::json_reader(v->doc(*o).text, json::json_policy{128, true, false, false}).document(d))
+    if (json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(d))
     {
         if (const jvalue* x = es_at(d, "_es_v"))
             st.version = std::atoll(text_of(*x).c_str());
@@ -1413,7 +1413,7 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
         if (const jvalue* p = es_at(*highlight, "post_tags"); p && p->k == jvalue::kind::array && !p->items.empty())
             post = text_of(p->items[0]);
         jvalue d;
-        json::json_reader(stored.text, json::json_policy{128, true, false, false}).document(d);
+        json::json_reader(stored.text, json::json_policy{json::document_depth, true, false, false}).document(d);
         std::string hl;
         const auto one_field = [&](const std::string& name, const jvalue& spec) {
             const jvalue* v = value_at(d, name);
@@ -1622,7 +1622,7 @@ search_run::response search_run::route_es(request& r)
             out.k = jvalue::kind::object;
             return true;
         }
-        return json::json_reader(r.body, json::json_policy{64, true, false, true}).document(out);
+        return json::json_reader(r.body, json::json_policy{json::document_depth, true, false, true}).document(out);
     };
     const std::string first = p.empty() ? std::string() : p[0];
 
@@ -2421,7 +2421,7 @@ search_run::response search_run::route_es(request& r)
             if (action == "_delete_by_query")
             {
                 jvalue j;
-                json::json_reader(d.text, json::json_policy{128, true, false, false}).document(j);
+                json::json_reader(d.text, json::json_policy{json::document_depth, true, false, false}).document(j);
                 if (const jvalue* k = es_at(j, "_id"))
                     keys[h.index].push_back(text_of(*k));
             }
@@ -2583,7 +2583,9 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         return wait ? es_wait(r, waits, [this, r, body, status] { return es_out(r, status, body); }) : ok(body, status);
     }
     jvalue body;
-    if (!json::json_reader(r.body, json::json_policy{64, true, false, true}).document(body))
+    // A document as deep as json::document_depth, alone or as _update's {"doc": ...}, as every reader of it after reads.
+    if (!json::json_reader(r.body, json::json_policy{json::document_depth + 1, true, false, true}).document(body) ||
+        (action != "_update" && json::nesting_depth(body) > json::document_depth))
         return fail(400, "mapper_parsing_exception", "failed to parse: the document is not a JSON object");
     if (action == "_update")
     {
@@ -2777,7 +2779,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             continue;
         }
         jvalue doc;
-        if (!json::json_reader(source, json::json_policy{64, true, false, true}).document(doc))
+        if (!json::json_reader(source, json::json_policy{json::document_depth, true, false, true}).document(doc))
         {
             it.status = 400;
             it.error_type = "document_parsing_exception";

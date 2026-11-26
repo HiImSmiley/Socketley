@@ -5014,7 +5014,7 @@ std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
     const doc_text held = m_v.doc(o);
     const std::string_view text = held.text;
     jvalue doc;
-    json::json_reader(text, json::json_policy{64, true, false, false}).document(doc);
+    json::json_reader(text, json::json_policy{json::document_depth, true, false, false}).document(doc);
     const auto keep = [&](const std::string& name) { return displayed(m_s, name) && wanted(m_r.retrieve, name); };
     const auto below = [&](const std::string& name) {
         for (const auto& f : m_r.retrieve)
@@ -6092,7 +6092,7 @@ std::vector<std::pair<std::string, uint64_t>> facet_hierarchy(const std::vector<
 std::string retrieved(const view& v, std::string_view doc, const std::vector<std::string>& fields)
 {
     jvalue d;
-    json::json_reader(doc, json::json_policy{64, true, false, false}).document(d);
+    json::json_reader(doc, json::json_policy{json::document_depth, true, false, false}).document(d);
     const auto keep = [&](const std::string& name) { return displayed(*v.settings, name) && wanted(fields, name); };
     const auto below = [&](const std::string& name) {
         for (const auto& f : fields)

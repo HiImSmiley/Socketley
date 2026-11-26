@@ -66,7 +66,7 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
         op.k = static_cast<write_op::kind>(k);
         if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
         {
-            if (!json::json_reader(text, json::json_policy{128, true, false, false}).document(op.doc))
+            if (!json::json_reader(text, json::json_policy{json::document_depth, true, false, false}).document(op.doc))
                 return false;
         }
         else if (op.k == write_op::kind::remove)

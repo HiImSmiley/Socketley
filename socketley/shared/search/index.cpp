@@ -1358,7 +1358,7 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
                 staged_doc d;
                 d.o = o;
                 d.key = v.segs[i]->keys[l];
-                json::json_reader(v.segs[i]->doc(l).text, json::json_policy{64, true, false, false}).document(d.doc);
+                json::json_reader(v.segs[i]->doc(l).text, json::json_policy{json::document_depth, true, false, false}).document(d.doc);
                 touched[d.key] = state{o, true, true, out.docs.size(), true};
                 out.docs.push_back(std::move(d));
             }
@@ -1420,7 +1420,7 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
                     if (s->staged)
                         base = out.docs[s->at].doc;
                     else
-                        json::json_reader(v.doc(s->o), json::json_policy{64, true, false, false}).document(base);
+                        json::json_reader(v.doc(s->o), json::json_policy{json::document_depth, true, false, false}).document(base);
                     for (auto& [name, value] : doc.members)
                     {
                         bool done = false;

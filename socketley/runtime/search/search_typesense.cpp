@@ -1084,7 +1084,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
     };
     const auto shown = [&](std::string_view stored) {
         jvalue d;
-        if (!json::json_reader(stored, json::json_policy{64, true, false, false}).document(d))
+        if (!json::json_reader(stored, json::json_policy{json::document_depth, true, false, false}).document(d))
             return std::string(stored);
         for (auto& [k, v] : d.members)
             if (k == "id")
@@ -1186,7 +1186,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
                 continue;
             jvalue d;
             std::string why;
-            if (!json::json_reader(line, json::json_policy{64, true, false, true}).document(d))
+            if (!json::json_reader(line, json::json_policy{json::document_depth, true, false, true}).document(d))
                 why = "Bad JSON.";
             std::string id;
             if (why.empty())
@@ -1569,7 +1569,7 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
                 hit_ids.erase(had);
             }
             jvalue d;
-            json::json_reader(v->doc(*o).text, json::json_policy{64, true, false, false}).document(d);
+            json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(d);
             const size_t at = std::min(hits.size(), pos ? pos - 1 : 0);
             hits.insert(hits.begin() + static_cast<ptrdiff_t>(at), ts_hit(d));
             hit_ids.insert(hit_ids.begin() + static_cast<ptrdiff_t>(at), id);

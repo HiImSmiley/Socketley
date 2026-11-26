@@ -402,7 +402,7 @@ void search_run::repartition(std::vector<task*> batch, batch_fail fail_all, batc
         for (const auto& v : views)
             v->live.each([&](uint32_t o) {
                 write_op op;
-                json::json_reader(v->doc(o).text, json::json_policy{128, true, false, false}).document(op.doc);
+                json::json_reader(v->doc(o).text, json::json_policy{json::document_depth, true, false, false}).document(op.doc);
                 ops->push_back(std::move(op));
                 return true;
             });
@@ -499,7 +499,7 @@ void search_run::on_apply(uint64_t ticket, std::string_view payload)
         op.k = static_cast<write_op::kind>(o.kind);
         op.only_existing = o.only_existing;
         if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
-            json::json_reader(o.text, json::json_policy{128, true, false, false}).document(op.doc);
+            json::json_reader(o.text, json::json_policy{json::document_depth, true, false, false}).document(op.doc);
         else if (op.k == write_op::kind::remove)
             op.key = std::move(o.text);
         else if (op.k == write_op::kind::remove_filter)

@@ -552,7 +552,8 @@ void search_run::take_replicated()
     }
     if (evs.empty())
         return;
-    const json::json_policy policy{64, true, false, false};
+    // A copy's page holds its documents two deep ({"uid", "docs": [...]}), each as deep as the source took it.
+    const json::json_policy policy{json::document_depth + 2, true, false, false};
     bool moved = false, took = false;
     // A cluster node installing a snapshot: what it is sent is never proposed, and it ends at the `synced` of the
     // snapshot's last task, the log bringing what follows.  Sent the writes after its last task alone, it takes each
