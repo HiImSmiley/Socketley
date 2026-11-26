@@ -527,8 +527,34 @@ uint64_t search_run::es_delete(const std::string& uid, const std::vector<std::st
     return m_next_task - 1;
 }
 
+void search_run::es_note(const std::string& uid, const std::string& key, const es_doc_state& st, uint64_t task)
+{
+    m_es_unpublished[uid][key] = es_unpublished{st, task};
+    m_es_task_keys[task].emplace_back(uid, key);
+}
+
+void search_run::es_published(uint64_t task)
+{
+    const auto it = m_es_task_keys.find(task);
+    if (it == m_es_task_keys.end())
+        return;
+    for (const auto& [uid, key] : it->second)
+        if (const auto ix = m_es_unpublished.find(uid); ix != m_es_unpublished.end())
+        {
+            // A later write of the key keeps its own note.
+            if (const auto k = ix->second.find(key); k != ix->second.end() && k->second.task == task)
+                ix->second.erase(k);
+            if (ix->second.empty())
+                m_es_unpublished.erase(ix);
+        }
+    m_es_task_keys.erase(it);
+}
+
 search_run::es_doc_state search_run::es_state(const std::string& uid, const std::string& key) const
 {
+    if (const auto ix = m_es_unpublished.find(uid); ix != m_es_unpublished.end())
+        if (const auto k = ix->second.find(key); k != ix->second.end())
+            return k->second.st;
     es_doc_state st;
     const api_index* ix = find_index(uid);
     if (!ix)
@@ -2651,6 +2677,12 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         if (!ix)
             return fail(404, "index_not_found_exception", "no such index [" + uid + "]");
         const std::string key = es_key(id);
+        // Real time, as ES's GET by id: a write of this key not yet published is waited for, then read.
+        if (const auto pu = m_es_unpublished.find(uid); pu != m_es_unpublished.end())
+            if (const auto k = pu->second.find(key); k != pu->second.end())
+                return es_wait(r, {k->second.task}, [this, rq = r, wc = w, authed, uid, params]() mutable {
+                    return es_document(rq, wc, authed, uid, params);
+                });
         const auto v = ix->view_of_key(key);
         const auto o = v->find_key(key);
         if (!o || !sees(w, *v, *o))
@@ -2676,10 +2708,12 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         if (const auto c = es_conflict(st, id, params, nullptr, version))
             return fail(409, "version_conflict_engine_exception", *c);
         waits.push_back(es_delete(uid, {key}));
+        const int64_t seq = es_next_seq();
+        es_note(uid, key, es_doc_state{false, version, seq}, waits.back());
         const std::string body = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
                                  ",\"result\":\"" + (had ? "deleted" : "not_found") +
                                  "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},"
-                                 "\"_seq_no\":" + std::to_string(es_next_seq()) + ",\"_primary_term\":1}";
+                                 "\"_seq_no\":" + std::to_string(seq) + ",\"_primary_term\":1}";
         const int status = had ? 200 : 404;
         return wait ? es_wait(r, waits, [this, r, body, status] { return es_out(r, status, body); }) : ok(body, status);
     }
@@ -2723,6 +2757,7 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         std::string text = "[";
         write_json(text, next);
         waits.push_back(es_write(uid, text + "]", 1, update, w));
+        es_note(uid, key, es_doc_state{true, version, seq}, waits.back());
         const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
                                 ",\"result\":\"" + (had ? "updated" : "created") +
                                 "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" +
@@ -2760,6 +2795,7 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
     std::string text = "[";
     write_json(text, body);
     waits.push_back(es_write(uid, text + "]", 1, false, w));
+    es_note(uid, key, es_doc_state{true, version, seq}, waits.back());
     const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
                             ",\"result\":\"" + (had ? "updated" : "created") +
                             "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" +
@@ -2798,6 +2834,8 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         std::string docs;
         std::vector<std::string> keys;
         size_t n{0};
+        // Each line's key and the state it leaves, noted under the run's task once it has one.
+        std::vector<std::pair<std::string, es_doc_state>> notes;
     };
     run cur;
     const auto flush = [&] {
@@ -2807,6 +2845,8 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             waits.push_back(es_delete(cur.index, cur.keys));
         else
             waits.push_back(es_write(cur.index, "[" + cur.docs + "]", cur.n, cur.kind == 1, w));
+        for (const auto& [key, st] : cur.notes)
+            es_note(cur.index, key, st, waits.back());
         cur = run{};
     };
     std::set<std::string> created_here;
@@ -2875,6 +2915,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             cur.index = it.index;
             cur.kind = 2;
             cur.keys.push_back(key);
+            cur.notes.emplace_back(key, es_doc_state{false, it.version, it.seq});
             ++cur.n;
             items.push_back(std::move(it));
             continue;
@@ -2967,6 +3008,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         write_json(cur.docs, doc);
         ++cur.n;
         written[{it.index, key}] = es_doc_state{true, it.version, it.seq};
+        cur.notes.emplace_back(key, es_doc_state{true, it.version, it.seq});
         it.status = had ? 200 : 201;
         it.result = had ? "updated" : "created";
         items.push_back(std::move(it));

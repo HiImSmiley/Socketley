@@ -407,6 +407,18 @@ private:
         int64_t seq{0};
     };
     es_doc_state es_state(const std::string& uid, const std::string& key) const;
+    // An ES write answered but not yet published: what es_state says of its key until its task is done, so a client
+    // reads its own write (create twice, if_seq_no, GET by id) as ES's real time does.
+    struct es_unpublished
+    {
+        es_doc_state st;
+        uint64_t task{0};
+    };
+    void es_note(const std::string& uid, const std::string& key, const es_doc_state& st, uint64_t task);
+    // The notes of a task that is done let go; the published view answers from now on.
+    void es_published(uint64_t task);
+    std::unordered_map<std::string, std::unordered_map<std::string, es_unpublished>> m_es_unpublished;
+    std::unordered_map<uint64_t, std::vector<std::pair<std::string, std::string>>> m_es_task_keys;
     int64_t es_next_seq();
     void es_stamp(json::jvalue& doc, const std::string& key, int64_t version, int64_t seq);
     // A write's if_seq_no or external version that does not hold, as ES words the conflict; `version` the one the

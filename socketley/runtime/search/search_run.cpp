@@ -2066,6 +2066,7 @@ void search_run::call(uint64_t ticket, std::string_view json)
 
 void search_run::task_done(const task& t)
 {
+    es_published(t.uid);
     tell_task_streams(t);
     if (const auto hooks = m_task_hooks.find(t.uid); hooks != m_task_hooks.end())
     {
