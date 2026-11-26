@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <cstdio>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -52,6 +53,61 @@ TEST_CASE("a record longer than 64 MiB is replayed, and so is every record after
     REQUIRE(sizes.size() == 3);
     CHECK(sizes[1] == big.size());
     CHECK(last == "set b 2");
+    CHECK_FALSE(st.torn);
+}
+
+TEST_CASE("a tail of zeros, a size on the disk before its blocks, is torn; an empty record before data is a record")
+{
+    // A power cut under --fsync interval left a journal whose size had reached the disk and whose last blocks had
+    // not: zeros there, which frame as empty records (length 0, CRC32 0). The search runtime read them as records it
+    // could not decode and refused the index, the synced records before them too.
+    const tmp_file tf(temp_path());
+    const std::string& p = tf.path;
+    {
+        mutation_journal j;
+        REQUIRE(j.open_append(p, "owner"));
+        j.append("set a 1");
+        j.append("set b 2");
+        REQUIRE(j.flush());
+    }
+    {
+        FILE* f = std::fopen(p.c_str(), "ab");
+        REQUIRE(f);
+        const std::string zeros(8192, '\0');
+        std::fwrite(zeros.data(), 1, zeros.size(), f);
+        std::fclose(f);
+    }
+    std::vector<std::string> got;
+    mutation_journal::replay_stats st;
+    REQUIRE(mutation_journal::replay(p, [&](std::string_view r) { got.emplace_back(r); }, st));
+    CHECK(got == std::vector<std::string>{"set a 1", "set b 2"});
+    CHECK(st.torn);
+    CHECK(st.dropped_bytes == 8192);
+    // Opened again for appending, the tail is cut and the next record follows the last good one.
+    {
+        mutation_journal j;
+        REQUIRE(j.open_append(p, "owner"));
+        j.append("set c 3");
+        REQUIRE(j.flush());
+    }
+    got.clear();
+    REQUIRE(mutation_journal::replay(p, [&](std::string_view r) { got.emplace_back(r); }, st));
+    CHECK(got == std::vector<std::string>{"set a 1", "set b 2", "set c 3"});
+    CHECK_FALSE(st.torn);
+
+    // An empty record written as one, with records after it, is replayed as it was.
+    const tmp_file tf2(temp_path());
+    {
+        mutation_journal j;
+        REQUIRE(j.open_append(tf2.path, "owner"));
+        j.append("x");
+        j.append("");
+        j.append("y");
+        REQUIRE(j.flush());
+    }
+    got.clear();
+    REQUIRE(mutation_journal::replay(tf2.path, [&](std::string_view r) { got.emplace_back(r); }, st));
+    CHECK(got == std::vector<std::string>{"x", "", "y"});
     CHECK_FALSE(st.torn);
 }
 

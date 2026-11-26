@@ -362,8 +362,17 @@ private:
                      const std::function<void(std::string_view)>* apply,
                      replay_stats& st)
     {
+        // A file whose size reached the disk before its last blocks did (a power cut under --fsync interval or never,
+        // seen with dm-flakey) reads zeros there, and zeros frame as records: length 0, and 0 is the CRC32 of nothing.
+        // So an empty frame with nothing but zeros after it is that tail, torn and cut; one with data after it is a
+        // record as it was written.
+        const auto zeros_from = [&](size_t at) {
+            return data.find_first_not_of('\0', at) == std::string::npos;
+        };
         const size_t p = socketley::persist::walk_frames(data, off, socketley::persist::frame_crc::crc32, {},
-                                                         [&](std::string_view rec, size_t) {
+                                                         [&](std::string_view rec, size_t at) {
+                                                             if (rec.empty() && zeros_from(at))
+                                                                 return false;
                                                              if (apply)
                                                                  (*apply)(rec);
                                                              ++st.records;
