@@ -93,7 +93,8 @@ async def open_client(port, cfg, via=None, src="127.0.0.1", wait=10):
     sock = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("::1" if v6 else src, 0))
     tr, p = await loop.create_datagram_endpoint(lambda: Client(QuicConnection(configuration=cfg)), sock=sock)
-    p.connect((host, via or port))
+    # aioquic 1.7 names an IPv6 peer by the 4-tuple recvfrom gives, and a 2-tuple path never matches it.
+    p.connect((host, via or port, 0, 0) if v6 else (host, via or port))
     p._tr = tr
     try:
         await asyncio.wait_for(p.wait_connected(), wait)
