@@ -1,5 +1,6 @@
 #include "fast_lo.h"
 #include "../loop/eventfd_wake.h"
+#include "netlink_codec.h"
 
 #include <linux/bpf.h>
 #include <linux/magic.h>
@@ -764,61 +765,50 @@ static constexpr uint64_t SWEEP_FLOOR = 64u << 10;
 // socket that has gone answers with an error and reads as an empty queue.
 static bool diag_exact(int nl, std::vector<uint8_t>& buf, const uint8_t* key, uint64_t& rmem)
 {
-    struct
-    {
-        struct nlmsghdr nlh;
-        struct inet_diag_req_v2 req;
-    } m{};
-    m.nlh.nlmsg_len = sizeof(m);
-    m.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
-    m.nlh.nlmsg_flags = NLM_F_REQUEST;
+    struct inet_diag_req_v2 req{};
     // AF_INET6 for every key, since the kernel looks an IPv4-mapped pair up in
     // the IPv4 table, where an AF_INET socket and a dual-stack one both live.
-    m.req.sdiag_family = AF_INET6;
-    m.req.sdiag_protocol = IPPROTO_TCP;
-    m.req.idiag_states = ~0u;
-    m.req.idiag_ext = 1u << (INET_DIAG_SKMEMINFO - 1);
+    req.sdiag_family = AF_INET6;
+    req.sdiag_protocol = IPPROTO_TCP;
+    req.idiag_states = ~0u;
+    req.idiag_ext = 1u << (INET_DIAG_SKMEMINFO - 1);
     // The receiver is the key's peer: its local end is the key's remote one,
     // and each whole address is rebuilt from its last word.
     auto whole = [key](int16_t at, __be32* out) {
         std::memcpy(&out[3], key + at, 4);
         out[2] = out[3] == static_cast<__be32>(LO4) ? htonl(0xffff) : 0;
     };
-    whole(KEY_REMOTE, m.req.id.idiag_src);
-    whole(0, m.req.id.idiag_dst);
-    std::memcpy(&m.req.id.idiag_sport, key + KEY_RPORT, 2);
-    std::memcpy(&m.req.id.idiag_dport, key + KEY_LPORT, 2);
-    m.req.id.idiag_cookie[0] = INET_DIAG_NOCOOKIE;
-    m.req.id.idiag_cookie[1] = INET_DIAG_NOCOOKIE;
-    if (::send(nl, &m, sizeof(m), 0) < 0)
+    whole(KEY_REMOTE, req.id.idiag_src);
+    whole(0, req.id.idiag_dst);
+    std::memcpy(&req.id.idiag_sport, key + KEY_RPORT, 2);
+    std::memcpy(&req.id.idiag_dport, key + KEY_LPORT, 2);
+    req.id.idiag_cookie[0] = INET_DIAG_NOCOOKIE;
+    req.id.idiag_cookie[1] = INET_DIAG_NOCOOKIE;
+    socketley::netlink::message m(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST);
+    m.fixed(req);
+    const std::string& out = m.bytes();
+    if (::send(nl, out.data(), out.size(), 0) < 0)
         return false;
     const ssize_t got = ::recv(nl, buf.data(), buf.size(), 0);
     if (got < 0)
         return false;
     rmem = 0;
-    auto len = static_cast<unsigned int>(got);
-    const struct nlmsghdr* h = reinterpret_cast<const struct nlmsghdr*>(buf.data());
-    if (!NLMSG_OK(h, len) || h->nlmsg_type != SOCK_DIAG_BY_FAMILY ||
-        h->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg)))
+    std::string_view in(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(got));
+    socketley::netlink::header h;
+    bool bad = false;
+    if (!socketley::netlink::next_message(in, h, bad) || h.type != SOCK_DIAG_BY_FAMILY ||
+        h.payload.size() < sizeof(struct inet_diag_msg))
         return true;
-    const auto* d = reinterpret_cast<const struct inet_diag_msg*>(NLMSG_DATA(h));
-    int rem = static_cast<int>(h->nlmsg_len) - static_cast<int>(NLMSG_LENGTH(sizeof(*d)));
-    const struct nlattr* na = reinterpret_cast<const struct nlattr*>(
-        reinterpret_cast<const uint8_t*>(d) + NLMSG_ALIGN(sizeof(*d)));
-    for (; rem >= static_cast<int>(sizeof(*na)) && na->nla_len >= sizeof(*na) &&
-           static_cast<int>(na->nla_len) <= rem;
-         rem -= NLA_ALIGN(na->nla_len),
-         na = reinterpret_cast<const struct nlattr*>(
-             reinterpret_cast<const uint8_t*>(na) + NLA_ALIGN(na->nla_len)))
-    {
-        if ((na->nla_type & NLA_TYPE_MASK) != INET_DIAG_SKMEMINFO)
-            continue;
-        const uint32_t* sk = reinterpret_cast<const uint32_t*>(
-            reinterpret_cast<const uint8_t*>(na) + NLA_HDRLEN);
-        const size_t need = (static_cast<size_t>(SK_MEMINFO_RMEM_ALLOC) + 1) * sizeof(uint32_t);
-        if (static_cast<size_t>(na->nla_len) >= NLA_HDRLEN + need)
-            rmem = sk[SK_MEMINFO_RMEM_ALLOC];
-    }
+    socketley::netlink::attributes attrs(h.payload.substr(NLMSG_ALIGN(sizeof(struct inet_diag_msg))));
+    socketley::netlink::attribute a;
+    const size_t need = (static_cast<size_t>(SK_MEMINFO_RMEM_ALLOC) + 1) * sizeof(uint32_t);
+    while (attrs.next(a))
+        if (a.type == INET_DIAG_SKMEMINFO && a.value.size() >= need)
+        {
+            uint32_t v = 0;
+            std::memcpy(&v, a.value.data() + SK_MEMINFO_RMEM_ALLOC * sizeof(uint32_t), sizeof v);
+            rmem = v;
+        }
     return true;
 }
 
