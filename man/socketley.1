@@ -23147,7 +23147,8 @@ what
 and
 .B local.retention.bytes
 say (\-2, the default: the whole retention) and lets a segment go only once it
-is in the bucket; the topic's
+is in the bucket, its pages let go of the page cache from then on, since a
+sealed segment is seldom read again from the disk; the topic's
 .B retention.ms
 and
 .B retention.bytes

@@ -14,6 +14,7 @@
 #include "stream_run.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/persist/page_cache.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/segment_log_batch.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -326,11 +327,24 @@ void tier::upload_next(part_state& s)
     auto rest = std::make_shared<std::vector<std::pair<std::string, std::string>>>(std::move(sides));
     m_client->put_file(
         m_target.bucket, prefix + seg.name + ".log", file, 0, seg.size,
-        [this, alive = m_alive, key, prefix, seg, rest, failed, lock](socketley::storage::s3_client::result r) {
+        [this, alive = m_alive, key, prefix, seg, rest, failed, lock, file](socketley::storage::s3_client::result r) {
             if (!*alive)
                 return;
             if (!r.ok)
                 return failed(r.why);
+            // In the bucket now: the segment's pages let go of the cache (shared/persist/page_cache.h), a local read
+            // of a sealed segment being rare once consumers are caught up. On the cleaner's thread, which writes back
+            // what is not yet synced first, through a descriptor of its own; with no such thread, the clean pages only.
+            if (m_run.m_cleaner.enabled())
+            {
+                if (const int d = ::dup(*file); d >= 0)
+                    m_run.m_cleaner.submit(0, [d] {
+                        socketley::page_cache::drop(d, 0, 0);
+                        ::close(d);
+                    }, [] {});
+            }
+            else
+                socketley::page_cache::drop(*file, 0, 0, true);
             // Each side file, then the manifest with the segment in it.
             auto left = std::make_shared<size_t>(rest->size() + 1);
             auto bad = std::make_shared<std::string>();
