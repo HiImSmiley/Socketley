@@ -31,6 +31,9 @@ for d in /run/rpc_pipefs /var/lib/nfs/rpc_pipefs; do [ -d "$d/gssd" ] && { PIPEF
 [ -n "$PIPEFS" ] || { echo "  SKIP: no rpc_pipefs mounted (/run/rpc_pipefs)"; exit 0; }
 # One gssd answers the kernel's upcalls: the system's, where it runs, would use /etc/krb5.conf and not this realm.
 [ "$(systemctl is-active rpc-gssd 2>/dev/null)" = active ] && { echo "  SKIP: the system's rpc-gssd runs"; exit 0; }
+# pynfs and its Python, named before daemon_isolate gives the test a home of its own.
+PYNFS="${PYNFS:-$HOME/socketley-perf/share/pynfs}"
+PY="${PYNFS_PYTHON:-$HOME/socketley-perf/share/pynfs-venv/bin/python}"
 daemon_isolate nfskrb
 MNT=""
 GSSD_PID=""
@@ -128,8 +131,6 @@ else
 fi
 
 # pynfs's own RPCSEC_GSS client, under each service, as alice.
-PYNFS="${PYNFS:-$HOME/socketley-perf/share/pynfs}"
-PY="${PYNFS_PYTHON:-$HOME/socketley-perf/share/pynfs-venv/bin/python}"
 if [ -f "$PYNFS/nfs4.1/testserver.py" ] && "$PY" -c 'import ply, gssapi' 2>/dev/null; then
     export KRB5_CONFIG="$T/krb5.conf" KRB5CCNAME="FILE:$T/ucc"
     echo "$PW" | kinit alice@EXAMPLE.COM >/dev/null 2>&1
