@@ -35,6 +35,7 @@ counters counted(const endpoint&) { return {}; }
 void endpoint_free::operator()(endpoint*) const {}
 endpoint_ptr open_client(const options&, app&, event_loop&, std::string&) { return {}; }
 std::shared_ptr<conn> dial(endpoint&, const sockaddr_storage&, socklen_t, const std::string&, std::string&) { return {}; }
+std::shared_ptr<conn> dial_unauthenticated(endpoint&, const sockaddr_storage&, socklen_t, std::string&) { return {}; }
 // As the endpoint's inside ngtcp2's read: the code kept and the connection marked closing, closed once the read is over.
 void close(conn& c, uint64_t code)
 {
