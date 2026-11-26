@@ -22594,7 +22594,7 @@ the internal topic
 .BR __share_group_state ;
 a group's settings (\fBshare.auto.offset.reset\fR latest or earliest,
 \fBshare.isolation.level\fR) are set with
-.B kafka\-configs.sh \-\-entity\-type groups
+.B kafka\-configs.sh \-\&\-entity\-type groups
 and its start offsets read, set and deleted with
 .BR kafka\-share\-groups.sh .
 .PP
@@ -22996,7 +22996,7 @@ with
 .B log_dirs
 (AlterReplicaLogDirs) moves one to another of them, copied off the loop while it
 is served, then swapped in;
-.B kafka\-log\-dirs.sh \-\-describe
+.B kafka\-log\-dirs.sh \-\&\-describe
 lists each with its partitions. Under the systemd unit, a directory outside
 .B /var/lib/socketley
 needs
@@ -23075,8 +23075,8 @@ assigns at once, for a group of one or a test.
 A group takes at most 1000 members (Kafka's has no bound, which lets a client
 spend the broker's memory); one more is answered GROUP_MAX_SIZE_REACHED. An
 admin raises or lowers it for the whole stream with
-.B kafka\-configs.sh \-\-alter \-\-entity\-type brokers \-\-entity\-default
-.BR "\-\-add\-config group.max.size=" n
+.B kafka\-configs.sh \-\&\-alter \-\&\-entity\-type brokers \-\&\-entity\-default
+.BR "\-\&\-add\-config group.max.size=" n
 (1 to 100000), in force at once and kept with the topics.
 .TP
 .BI "\-\-partitions " n
@@ -23809,7 +23809,7 @@ A group without members and its committed offsets.
 .TP
 .BI "socketley " stream " group reset " group " \-\-topic " topic " \-\-to " position " | \-\-shift " n " | \-\-by " duration " [\-\-execute]"
 What each partition's committed offset would become, as
-.B kafka\-consumer\-groups.sh \-\-reset\-offsets
+.B kafka\-consumer\-groups.sh \-\&\-reset\-offsets
 shows it; with
 .B \-\-execute
 committed, which a group with members refuses.
