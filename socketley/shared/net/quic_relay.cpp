@@ -70,6 +70,8 @@ struct relay::leg final
     // The ring's operations on the socket.
     io_request rd{}, wr{};
     bool     reading{false}, writing{false}, closing{false};
+    // A completion of it is being handled, which frees it only once it has returned.
+    bool     handling{false};
     std::string rbuf;
 };
 
@@ -337,7 +339,7 @@ void relay::end_socket(leg& l)
 
 void relay::maybe_free(leg& l)
 {
-    if (!l.closing || l.reading || l.writing || l.q)
+    if (!l.closing || l.reading || l.writing || l.q || l.handling)
         return;
     if (l.fd >= 0)
         m_loop.close_fd(l.fd);
@@ -356,57 +358,69 @@ void relay::on_cqe(struct io_uring_cqe* cqe)
     if (it == m_reqs.end())
         return;
     leg* l = it->second;
-    const int res = cqe->res;
+    // The completion holds its leg: a close it leads to (the client's connection, then the socket) frees the leg once
+    // it has returned, never under it, as nothing I/O still holds is freed.
+    l->handling = true;
     if (req == &l->rd)
+        read_done(*l, cqe->res);
+    else
+        write_done(*l, cqe->res);
+    l->handling = false;
+    maybe_free(*l);
+}
+
+void relay::read_done(leg& l, int res)
+{
+    l.reading = false;
+    if (l.closing)
+        return;
+    if (res <= 0)
     {
-        l->reading = false;
-        if (l->closing)
-            return maybe_free(*l);
-        if (res <= 0)
+        // The runtime's end, or an error: what it sent goes on, then the stream's end.
+        l.sock_eof = true;
+        if (l.q)
         {
-            // The runtime's end, or an error: what it sent goes on, then the stream's end.
-            l->sock_eof = true;
-            if (l->q)
-            {
-                maybe_close(*l);
-                if (l->q && !l->q->dead)
-                    touch(*l->q);
-            }
-            if (!l->q)
-                end_socket(*l);
-            return;
+            maybe_close(l);
+            if (l.q && !l.q->dead)
+                touch(*l.q);
         }
-        if (!l->q)
-            return end_socket(*l);
-        std::string got(l->rbuf.data(), static_cast<size_t>(res));
-        l->held_out += got.size();
-        l->to_quic.push_back(std::move(got));
-        touch(*l->q);
-        arm_read(*l);
+        if (!l.q)
+            end_socket(l);
         return;
     }
-    l->writing = false;
-    if (l->closing)
-        return maybe_free(*l);
+    if (!l.q)
+        return end_socket(l);
+    std::string got(l.rbuf.data(), static_cast<size_t>(res));
+    l.held_out += got.size();
+    l.to_quic.push_back(std::move(got));
+    touch(*l.q);
+    arm_read(l);
+}
+
+void relay::write_done(leg& l, int res)
+{
+    l.writing = false;
+    if (l.closing)
+        return;
     if (res <= 0)
     {
         // The runtime is gone: so is the client's connection.
-        if (l->q && !l->q->closing && !l->q->dead)
-            close(*l->q, no_error());
-        return end_socket(*l);
+        if (l.q && !l.q->closing && !l.q->dead)
+            close(*l.q, no_error());
+        return end_socket(l);
     }
-    l->sent += static_cast<size_t>(res);
-    if (l->sent == l->to_sock.front().size())
+    l.sent += static_cast<size_t>(res);
+    if (l.sent == l.to_sock.front().size())
     {
-        l->held_in -= l->to_sock.front().size();
-        l->to_sock.pop_front();
-        l->sent = 0;
+        l.held_in -= l.to_sock.front().size();
+        l.to_sock.pop_front();
+        l.sent = 0;
     }
-    if (!l->to_sock.empty())
-        arm_write(*l);
-    else if (l->fin_in)
-        ::shutdown(l->fd, SHUT_WR);
-    give_window(*l);
+    if (!l.to_sock.empty())
+        arm_write(l);
+    else if (l.fin_in)
+        ::shutdown(l.fd, SHUT_WR);
+    give_window(l);
 }
 
 }   // namespace socketley::quic

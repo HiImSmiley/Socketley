@@ -125,6 +125,8 @@ private:
     void give_window(leg& l);
     void maybe_close(leg& l);
     void maybe_free(leg& l);
+    void read_done(leg& l, int res);
+    void write_done(leg& l, int res);
 };
 
 }   // namespace socketley::quic

@@ -13,6 +13,7 @@
 #   * the routing: a server name no storage has relayed anywhere
 #   * the node: a connection that does not begin with the preamble served
 #   * --smb quic without --tls taken with no --domain to be relayed by
+#   * a relay leg freed under the completion that saw the storage end first, which the shard then read (and died)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -96,4 +97,17 @@ except Exception as e:
 PY
 )
 check "a connection to the node without the preamble is closed unanswered" "$got" closed
+
+# The storage ends first under an idle session (everything it sent acknowledged): the relay's leg is let go once,
+# after the completion that saw the end, and the entrance's shard serves on (a freed leg read there ended it).
+( sleep 6; echo exit ) | qsmb "$PB" "" >/dev/null 2>&1 &
+idle=$!
+sleep 2
+"$BIN" stop files >/dev/null 2>&1
+sleep 1
+"$BIN" start files >/dev/null 2>&1
+wait "$idle" 2>/dev/null
+for _ in $(seq 1 50); do [ "$(qsmb "$PB" ls | grep -c ' a.txt ')" = 1 ] && break; sleep 0.2; done
+check "the storage stopped under an idle session: the entrance's worker never restarted, and relays the next one" \
+    "$(qsmb "$PB" ls | grep -c ' a.txt ') $("$BIN" ls 2>/dev/null | grep -E '^[0-9a-f]+ +door ' | grep -c 'restart')" "1 0"
 drive_done
