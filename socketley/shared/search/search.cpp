@@ -831,7 +831,54 @@ public:
                         if (lw.docs[e] >= lo && lw.docs[e] - lo < entry_of.size())
                             entry_of[lw.docs[e] - lo] = static_cast<uint32_t>(e);
                     std::vector<uint8_t> best(lw.docs.size(), 3);
+                    // Both sorted: of the right places only the nearest after and before each left one.
+                    const auto near = [&](size_t le, const uint32_t* r0, const uint32_t* r1) {
+                        uint8_t& b = best[le];
+                        for (const uint32_t* l = lw.pos_begin(le); l != lw.pos_end(le) && b; ++l)
+                        {
+                            if (!searchable(*l))
+                                continue;
+                            const uint32_t* after = std::upper_bound(r0, r1, *l);
+                            for (const uint32_t* r = after; r != r1; ++r)
+                                if (searchable(*r))
+                                {
+                                    b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
+                                    break;
+                                }
+                            for (const uint32_t* r = after; r != r0;)
+                                if (--r, *r != *l && searchable(*r))
+                                {
+                                    b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
+                                    break;
+                                }
+                        }
+                    };
+                    std::vector<uint32_t> rp;   // a right word's places in one document, read in place
                     each_term_word(i, right, range, [&](size_t word) {
+                        const size_t from = s.word_post[word], n = s.word_post[word + 1] - from;
+                        if (n > 256 && lw.docs.size() * 32 < n)
+                        {
+                            // Far fewer left documents than the right word has entries ("define" against "and",
+                            // under "a"): each looked up in them, ascending, as each_entry_in() does -- not every
+                            // entry of every word under a short start walked (W5's 'define a', 0.6 s first asked).
+                            const size_t end = from + n;
+                            size_t cur = from;
+                            for (size_t le = 0; le < lw.docs.size() && cur < end; ++le)
+                            {
+                                if (!best[le])
+                                    continue;
+                                const ordinal o = lw.docs[le];
+                                cur = s.post_doc.lower_bound(cur, end, o);
+                                if (cur >= end || s.post_doc.at(cur) != o)
+                                    continue;
+                                const uint32_t a = s.post_pos.at(cur), z = s.post_pos.at(cur + 1);
+                                rp.clear();
+                                if (a < z)
+                                    s.positions.each(a, z, [&rp](uint32_t p) { rp.push_back(p); });
+                                near(le, rp.data(), rp.data() + rp.size());
+                            }
+                            return;
+                        }
                         const segment::posting rw = s.posting_of(word);
                         for (size_t e = 0; e < rw.docs.size(); ++e)
                         {
@@ -839,30 +886,8 @@ public:
                             if (o < lo || o - lo >= entry_of.size() || entry_of[o - lo] == UINT32_MAX)
                                 continue;
                             const uint32_t le = entry_of[o - lo];
-                            uint8_t& b = best[le];
-                            if (!b)
-                                continue;
-                            // Both sorted: of the right places only the nearest after and before each left one.
-                            const uint32_t* r0 = rw.pos_begin(e);
-                            const uint32_t* r1 = rw.pos_end(e);
-                            for (const uint32_t* l = lw.pos_begin(le); l != lw.pos_end(le) && b; ++l)
-                            {
-                                if (!searchable(*l))
-                                    continue;
-                                const uint32_t* after = std::upper_bound(r0, r1, *l);
-                                for (const uint32_t* r = after; r != r1; ++r)
-                                    if (searchable(*r))
-                                    {
-                                        b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
-                                        break;
-                                    }
-                                for (const uint32_t* r = after; r != r0;)
-                                    if (--r, *r != *l && searchable(*r))
-                                    {
-                                        b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
-                                        break;
-                                    }
-                            }
+                            if (best[le])
+                                near(le, rw.pos_begin(e), rw.pos_end(e));
                         }
                     });
                     std::vector<ordinal> by[3];

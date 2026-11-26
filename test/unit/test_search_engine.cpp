@@ -1568,6 +1568,58 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         }
 }
 
+TEST_CASE("a rare word before a short start: its pair groups looked up in the common words' entries, ranked as one by one")
+{
+    // "and", "apple" and "are" in every document, "zebra" in a few of them at every distance from them: a pair of
+    // "zebra" onto the range "a" looks each zebra document up in the common words' entries instead of walking them,
+    // and ranks as each document's own rank does (with details).
+    auto s = std::make_shared<index_settings>();
+    s->searchable = {"title", "body"};
+    auto ix = memory_index(s);
+    std::mt19937 rng(5);
+    const std::vector<std::string> filler = {"one", "two", "three", "four", "five", "six"};
+    for (int batch = 0; batch < 2; ++batch)
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < 1500; ++i)
+        {
+            std::string body;
+            const int zebra_at = i % 37 == 0 ? static_cast<int>(rng() % 12) : -1;
+            for (int k = 0; k < 12; ++k)
+            {
+                if (k == zebra_at)
+                    body += "zebra ";
+                body += (k % 4 == 0 ? "and" : k % 4 == 1 ? "apple" : k % 4 == 2 ? "are" : filler[rng() % filler.size()]) + std::string(" ");
+            }
+            docs.push_back(R"({"id":")" + std::to_string(batch * 2000 + i) + R"(","title":")" + filler[rng() % filler.size()] +
+                           R"(","body":")" + body + R"("})");
+        }
+        add(*ix, docs);
+    }
+    remove(*ix, "37");
+    for (const std::string query : {"zebra a", "zebra ap", "zebra and", "two zebra a"})
+    {
+        search_request fast = q(query);
+        fast.limit = 1000;
+        search_request each = fast;
+        each.show_details = true;
+        const auto a = ids(*ix->current(), fast);
+        CHECK(!a.empty());
+        CHECK(a == ids(*ix->current(), each));
+        const auto scored = [&](search_request r) {
+            r.show_score = true;
+            search_result res;
+            search_error err;
+            REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+            std::vector<std::pair<std::string, double>> out;
+            for (const auto& h : res.hits)
+                out.emplace_back(value_at(parse(h.json), "id")->s, h.score);
+            return out;
+        };
+        CHECK(scored(fast) == scored(each));
+    }
+}
+
 TEST_CASE("documents at a typo level of the terms rank by their words' kept groups as by every document's rank")
 {
     // Words of five letters and more, each with neighbours one edit away ("where", "were", "here"; "played",
