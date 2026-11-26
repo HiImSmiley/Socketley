@@ -72,6 +72,9 @@ CFLAGS="-I$ROOT/sdk/include/linux"
 CFLAGS="$CFLAGS -isystem $ROOT/thirdparty/liburing"
 CFLAGS="$CFLAGS -isystem $ROOT/thirdparty/sol2"
 CFLAGS="$CFLAGS -isystem $ROOT/thirdparty/luajit"
+# As premake5.lua builds the engine: sol2 not to look for a <lua.hpp>, or on a system with another Lua's headers (Arch's
+# 5.5 in /usr/include) it takes that one, which includes that Lua's lua.h in place of LuaJIT's.
+CFLAGS="$CFLAGS -DSOL_NO_LUA_HPP=1"
 
 LIBS="-L$LIBDIR -L$ROOT/thirdparty/luajit -L$ROOT/thirdparty/liburing"
 TLSLIBS="-lssl -lcrypto"
