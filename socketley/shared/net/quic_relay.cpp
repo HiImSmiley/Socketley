@@ -94,13 +94,22 @@ relay::relay(event_loop& loop, std::string alpn, pick_fn pick)
 
 relay::~relay()
 {
-    // Legs still in the ring keep their memory until the loop is gone with them; their descriptors are closed.
+    // A leg whose read or write the ring still holds outlives the relay, for the life of the process: the kernel
+    // writes into its buffer and the loop reads its request when the completion comes, with no owner left to take it.
+    static std::vector<std::unique_ptr<leg>> outliving;
     for (auto& [l, own] : m_legs)
+    {
+        const bool in_ring = own->reading || own->writing;
         if (own->fd >= 0)
         {
-            ::close(own->fd);
+            if (in_ring)
+                m_loop.submit_cancel_fd(own->fd);
+            m_loop.close_fd(own->fd);
             own->fd = -1;
         }
+        if (in_ring)
+            outliving.push_back(std::move(own));
+    }
     m_loop.deregister_owner(this);
 }
 
