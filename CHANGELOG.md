@@ -37,6 +37,8 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- `sdk/socketley-config --libs` links Snowball's stemmers where the engine was built with them: a program built
+  against the SDK from a tree with `thirdparty/libstemmer` failed to link on `sb_stemmer_new`.
 - After a power cut, a journal whose size had reached the disk before its last blocks did (`--fsync interval` or
   `never`) is read up to its last whole record: the zeros at its end were read as empty records, and a search
   runtime refused the whole index, writes synced long before the cut included. The cache, db, idp, sync and the
