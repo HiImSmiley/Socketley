@@ -474,8 +474,16 @@ void search_run::cluster_apply_entry(const raft::entry& e)
     t.received = ce.received;
     t.details = std::move(ce.details);
     t.raft_index = e.index;
+    cluster_take(std::move(t));
+}
+
+void search_run::cluster_take(task&& t)
+{
+    // A task of the cluster's under the uid the log gave it, to run here: in the list in its place, or over the one this
+    // node holds under that uid.
+    const uint64_t uid = t.uid;
     t.enqueued_ns = now_ns();
-    if (have != m_task_by_uid.end())
+    if (const auto have = m_task_by_uid.find(uid); have != m_task_by_uid.end())
     {
         *have->second = std::move(t);
         persist_task(*have->second);
@@ -512,33 +520,45 @@ void search_run::cluster_compact()
 
 void search_run::cluster_restore(const raft::snapshot& snap)
 {
-    // A snapshot from the leader: its keys taken, then every index copied from the leader over /~replicate, the
-    // entries after it held until the copy has run.
+    // A snapshot from the leader: its keys taken, then what the entries it stands for wrote fetched from the leader
+    // over /~replicate, the entries after it held until that has run.  A node that applied the log up to some task
+    // asks for the writes after it, as a replica that went away a while does; the leader sends a copy of every index
+    // only where it cannot (nothing applied here, or a task since deleted from its list).
     cluster_state& c = *m_cluster;
     jvalue v;
+    uint64_t upto = 0;
     if (json::json_reader(snap.data, json::json_policy{16, true, false, false}).document(v))
+    {
         if (const jvalue* keys = value_at(v, "keys"); keys && keys->k == jvalue::kind::string)
         {
             replace_file(m_dir + "/keys.json", keys->s, durability::data_and_dir);
             load_api_keys();
         }
+        if (const jvalue* u = value_at(v, "uid"); u && u->k == jvalue::kind::number)
+            std::from_chars(u->s.data(), u->s.data() + u->s.size(), upto);
+    }
     c.applied = std::max(c.applied, snap.index);
     c.snap_index = snap.index;
     const std::string leader = cluster_leader_url();
     if (leader.empty() || c.restoring)
         return;
     c.restoring = true;
+    c.restore_upto = std::max(upto, c.applied_uid);
+    c.restore_copy = false;
+    c.restore_since = c.applied_uid;
+    c.restore_taken = 0;
     ++c.restores;
     LOG_INFO(("search " + std::string(m_owner.get_name()) + ": installing a snapshot at " + std::to_string(snap.index) +
-              ", the indexes copied from " + leader).c_str());
+              " (task " + std::to_string(c.restore_upto) + "), the writes after task " + std::to_string(c.applied_uid) +
+              " taken from " + leader).c_str());
     stop_replica();
     {
         std::lock_guard lk(m_replica_mu);
         m_replica_source.clear();
     }
-    m_replica_seq = 0;
+    m_replica_seq = c.applied_uid;
     m_replica_stop = false;
-    m_replica = std::thread([this, leader, key = c.key] { replica_main(leader, {}, key); });
+    m_replica = std::thread([this, leader, key = c.key, until = c.restore_upto] { replica_main(leader, {}, key, until); });
 }
 
 void search_run::cluster_restored()
@@ -560,8 +580,15 @@ void search_run::cluster_restored()
     c.held_back.clear();
     for (const raft::entry& e : held)
         cluster_apply_entry(e);
-    LOG_INFO(("search " + std::string(m_owner.get_name()) + ": the snapshot is in; " + std::to_string(held.size()) +
-              " entries after it run").c_str());
+    // Where the node stands now, as after entries run: a restart asks from here, not from before the snapshot.
+    const std::string path = m_dir + "/raft-applied";
+    const std::string text = std::to_string(c.applied) + " " + std::to_string(c.applied_uid) + "\n";
+    m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+    LOG_INFO(("search " + std::string(m_owner.get_name()) + ": the snapshot is in, " +
+              (c.restore_copy ? std::string("by a copy of every index")
+                              : "by the " + std::to_string(c.restore_taken) + " writes after task " +
+                                    std::to_string(c.restore_since)) +
+              "; " + std::to_string(held.size()) + " entries after it run").c_str());
     schedule();
 }
 

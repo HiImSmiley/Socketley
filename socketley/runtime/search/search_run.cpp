@@ -940,6 +940,8 @@ std::string search_run::stats() const
         line("cluster_members", "", n.voters().size());
         line("cluster_snapshots", "", m_cluster->snapshots);
         line("cluster_restores", "", m_cluster->restores);
+        line("cluster_restore_copies", "", m_cluster->restore_copies);
+        line("cluster_restore_tasks", "", m_cluster->restore_tasks);
         line("cluster_restoring", "", m_cluster->restoring ? 1 : 0);
     }
     if (m_bucket)
@@ -1753,7 +1755,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 answer(c, no, r.origin);
                 continue;
             }
-            open_replica_stream(c, r);
+            open_replica_stream(c, r, node);
             continue;
         }
         // The API the request speaks: one --apis leaves out is not found, one named but not answered yet is 501.

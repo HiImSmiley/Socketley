@@ -494,6 +494,9 @@ private:
         uint64_t sent{0};
         bool copying{false};
         uint64_t synced{0};
+        // A cluster node installing a snapshot: the task the snapshot names, sent as `synced` once the tasks up to it
+        // are; 0 for a replica, which follows on.
+        uint64_t until{0};
         std::vector<std::string> left;
         std::string uid;
         std::vector<std::shared_ptr<const view>> views;
@@ -509,7 +512,7 @@ private:
     uint64_t m_replica_mark{0};    // every task up to it has ended
     uint64_t m_replica_floor{0};   // the last task deleted from the list; a replica before it is sent a copy
     std::string m_replica_id;      // this runtime's replication id, kept in <dir>/replication-id
-    void open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
+    void open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r, bool node);
     void feed_replicas();
     bool feed_replica(replica_stream& s, socketley::http::server_conn& c);
     void ping_replicas();
@@ -533,7 +536,7 @@ private:
     void start_replica();
     void stop_replica();
     // `secret` the key itself where it is not read from `key_path` (a cluster node copying its leader).
-    void replica_main(std::string url, std::string key_path, std::string secret = {});
+    void replica_main(std::string url, std::string key_path, std::string secret = {}, uint64_t until = 0);
     void take_replicated();
     void save_replica_seq();
     bool replica() const;
@@ -572,8 +575,14 @@ private:
         // is in and its tasks have run.
         bool restoring{false}, restore_idle_wait{false};
         uint64_t restore_uid{0};
+        // The last task the snapshot holds; whether the leader sent a copy of every index (a node with nothing applied,
+        // or behind a task the leader deleted) rather than the tasks after this node's last one alone.
+        uint64_t restore_upto{0};
+        bool restore_copy{false};
         std::vector<socketley::raft::entry> held_back;
-        uint64_t restores{0};
+        uint64_t restores{0}, restore_copies{0}, restore_tasks{0};
+        // This restore's: the task it asked from, and the writes it took (each one's log line says which way it came).
+        uint64_t restore_since{0}, restore_taken{0};
         // The nodes file as last read, and what it asks the membership to be.
         int64_t nodes_mtime{0};
         std::vector<socketley::raft::node_id> wanted;
@@ -597,6 +606,7 @@ private:
     bool m_cluster_local{false};
     std::string keys_json() const;   // tasks enqueued for this node alone (a snapshot's copy), not proposed
     void cluster_apply_entry(const socketley::raft::entry& e);
+    void cluster_take(task&& t);
     void cluster_restore(const socketley::raft::snapshot& snap);
     void cluster_restored();
     void cluster_compact();

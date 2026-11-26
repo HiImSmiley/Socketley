@@ -347,8 +347,9 @@ file holding one keeps the lines read before it, as any refused file does.
   until a search needs them, so a mail index of 200,000 messages no longer holds its postings in memory.
   `--nodes file` (a storage cluster's form) makes search runtimes one cluster: every write task goes through a Raft
   log and runs on each node once a majority holds it, so a task that succeeded outlives the leader; followers answer
-  searches and send writes to the leader with 307.  The log is compacted to snapshots (a node behind one copies the
-  indexes from the leader), nodes are added and removed by editing the nodes file (`join` on a new node), and API
+  searches and send writes to the leader with 307.  The log is compacted to snapshots (a node behind one takes the
+  writes after its last task from the leader, and only a node with nothing, or behind a task the leader has deleted,
+  copies the indexes), nodes are added and removed by editing the nodes file (`join` on a new node), and API
   keys are the leader's on every node.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.  The graph walks int8 codes

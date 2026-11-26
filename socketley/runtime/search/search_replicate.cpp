@@ -59,7 +59,7 @@ bool search_run::replicated_type(const task& t)
 
 // ---- the source ----
 
-void search_run::open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r)
+void search_run::open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r, bool node)
 {
     if (m_replica_id.empty())
     {
@@ -72,20 +72,27 @@ void search_run::open_replica_stream(const std::shared_ptr<socketley::http::serv
             replace_file(m_dir + "/replication-id", m_replica_id + "\n", durability::data_and_dir);
         }
     }
-    uint64_t since = 0;
+    uint64_t since = 0, until = 0;
     std::string from;
     for (const auto& [k, v] : query_object(r.query).members)
         if (k == "since")
             std::from_chars(v.s.data(), v.s.data() + v.s.size(), since);
         else if (k == "id")
             from = v.s;
+        else if (k == "until")
+            std::from_chars(v.s.data(), v.s.data() + v.s.size(), until);
+    // Another node of the cluster installing a snapshot (the nodes' key, `until` the snapshot's last task): its task
+    // uids are this node's, whichever node it last followed, so its `since` holds without this runtime's id.
+    if (!node)
+        until = 0;
     c->out += socketley::http::sse::head();
     socketley::http::sse::event(c->out, {}, "hello", "{\"id\":" + jstr(m_replica_id) + "}");
     replica_stream s;
     s.conn = c;
     s.sent = since;
+    s.until = until;
     // A replica of another source, a new one, one ahead of these tasks or behind what they still hold takes a copy.
-    if (from != m_replica_id || since == 0 || since >= m_next_task || since < m_replica_floor)
+    if ((!until && from != m_replica_id) || since == 0 || since >= m_next_task || since < m_replica_floor)
     {
         s.copying = true;
         s.synced = m_replica_mark;
@@ -217,6 +224,14 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
             s.at += pg.taken;
             if (pg.n)
                 socketley::http::sse::event(c.out, {}, "docs", pg.d);
+            wrote = true;
+            continue;
+        }
+        // A cluster node installing a snapshot is told where the snapshot's tasks end, the log holding what follows.
+        if (s.until && s.sent >= s.until)
+        {
+            socketley::http::sse::event(c.out, std::to_string(s.sent), "synced", "{}");
+            s.until = 0;
             wrote = true;
             continue;
         }
@@ -368,7 +383,7 @@ void search_run::stop_replica()
     m_replica_inbox.clear();
 }
 
-void search_run::replica_main(std::string base, std::string key_path, std::string secret)
+void search_run::replica_main(std::string base, std::string key_path, std::string secret, uint64_t until)
 {
     if (secret.empty())
         if (std::string text; read_whole_file(key_path, text))
@@ -391,7 +406,8 @@ void search_run::replica_main(std::string base, std::string key_path, std::strin
             std::lock_guard lk(m_replica_mu);
             source = m_replica_source;
         }
-        const std::string url = base + "/~replicate?since=" + std::to_string(m_replica_seq.load()) + "&id=" + source;
+        const std::string url = base + "/~replicate?since=" + std::to_string(m_replica_seq.load()) + "&id=" + source +
+                                (until ? "&until=" + std::to_string(until) : std::string());
         std::string buf;
         auto last = std::chrono::steady_clock::now();
         int status = 0;
@@ -467,9 +483,11 @@ void search_run::take_replicated()
     if (evs.empty())
         return;
     const json::json_policy policy{64, true, false, false};
-    bool moved = false;
-    // A cluster node installing a snapshot: the copy's tasks are its own, never proposed, and the copy ends at
-    // `synced`, the log bringing what follows.
+    bool moved = false, took = false;
+    // A cluster node installing a snapshot: what it is sent is never proposed, and it ends at the `synced` of the
+    // snapshot's last task, the log bringing what follows.  Sent the writes after its last task alone, it takes each
+    // under the task uid the log gave it, as the entry would have; sent a copy of every index, the copy's tasks are its
+    // own, and so are the writes after the copy up to the snapshot's last task.
     const bool restoring = m_cluster && m_cluster->restoring;
     struct local_scope
     {
@@ -481,15 +499,29 @@ void search_run::take_replicated()
         m_cluster_local = true;
     for (auto& e : evs)
     {
+        // What came after the snapshot's end, before the stream was let go of, is the log's.
+        if (restoring && m_replica_stop)
+            break;
         if (restoring && e.name == "synced")
         {
+            // The end of a copy taken before the snapshot's last task: the writes up to it follow.
+            if (e.id < m_cluster->restore_upto)
+            {
+                m_replica_seq = e.id;
+                continue;
+            }
             m_cluster->restore_uid = e.id;
             m_replica_stop = true;
             cluster_restored();
             break;
         }
-        if (restoring && e.name == "task")
-            continue;
+        if (restoring && e.name == "reset")
+        {
+            // A stream that breaks now asks for the copy again, since what this node held goes first.
+            m_cluster->restore_copy = true;
+            ++m_cluster->restore_copies;
+            m_replica_seq = 0;
+        }
         jvalue v;
         if (e.name == "hello")
         {
@@ -589,6 +621,8 @@ void search_run::take_replicated()
             if (!type || !uid || !body)
                 continue;
             task t;
+            if (restoring && !m_cluster->restore_copy)
+                t.uid = e.id;
             t.type = *type;
             t.index_uid = *uid;
             t.primary_key = text("primaryKey");
@@ -607,13 +641,24 @@ void search_run::take_replicated()
                         t.details.replace(at, end - at, "null");
                     }
             }
-            enqueue(std::move(t));
+            if (t.uid)
+            {
+                ++m_cluster->restore_tasks;
+                ++m_cluster->restore_taken;
+                cluster_take(std::move(t));
+                took = true;
+            }
+            else
+                enqueue(std::move(t));
             ++m_replicated;
             m_replica_seq = e.id;
             moved = true;
         }
     }
-    if (moved)
+    if (took)
+        schedule();
+    // A cluster node keeps where it is in the log, never a source's place.
+    if (moved && !restoring)
         save_replica_seq();
 }
 
