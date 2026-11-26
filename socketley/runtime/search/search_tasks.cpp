@@ -59,8 +59,17 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
     return out;
 }
 
+void search_run::drop_parsed(task& t)
+{
+    if (!t.parsed)
+        return;
+    m_parsed_bytes -= std::min<uint64_t>(m_parsed_bytes, t.body.size());
+    t.parsed.reset();
+}
+
 void search_run::finish(task& t, std::string details, std::string error)
 {
+    drop_parsed(t);
     // The runtime's own vector write is told to no one; a failure goes to the log and the documents are asked again.
     if (t.internal)
     {
@@ -816,7 +825,15 @@ void search_run::run_batch(std::vector<task*> batch)
             std::vector<jvalue> docs;
             bool update = false, skip = false;
             api_error err;
-            if (!task_documents(*t, docs, update, skip, err))
+            if (t->parsed)
+            {
+                docs = std::move(*t->parsed);
+                drop_parsed(*t);
+                const std::string_view head = std::string_view(t->body).substr(0, t->body.find('\n'));
+                update = head.find(" update") != std::string_view::npos;
+                skip = head.find(" skip") != std::string_view::npos;
+            }
+            else if (!task_documents(*t, docs, update, skip, err))
             {
                 fails_alone(i, err);
                 return;
@@ -1123,17 +1140,23 @@ void search_run::run_batch(std::vector<task*> batch)
     if (ix->journal && (head.type == "documentAdditionOrUpdate" || head.type == "documentDeletion" ||
                         head.type == "documentEdition"))
     {
-        journal_batch jb;
-        jb.pk = pk_hint;
-        jb.ops = ops;
+        // The ops are journaled as they are, a deletion by filter carrying its filter's text for the replay.
         bool first_filter = true;
-        for (write_op& op : jb.ops)
+        for (write_op& op : ops)
             if (op.k == write_op::kind::remove_filter)
             {
                 op.filter_text = first_filter ? filter_text : std::string();
                 first_filter = false;
             }
-        // Staged before it is journaled, so a batch that fails leaves no record a start would apply.
+        // Encoded before stage() takes the documents, journaled once it staged, so a batch that fails leaves no record
+        // a start would apply.
+        std::string record, why;
+        const bool too_large = !encode_journal_ops(pk_hint, false, ops, record, why);
+        if (too_large)
+        {
+            fail_all(batch, api_fail("payload_too_large", "The batch holds " + why + ", which an index keeps no record of."));
+            return;
+        }
         auto staged = std::make_shared<staged_batch>(ix->parts[0]->stage(ops, pk_hint, settings, settings_text));
         if (!staged->error.empty())
         {
@@ -1154,12 +1177,9 @@ void search_run::run_batch(std::vector<task*> batch)
             fail_all(batch, api_fail(staged->error_code, staged->error));
             return;
         }
-        std::string why;
-        bool too_large = false;
-        if (!ix->journal->append(jb, why, &too_large))
+        if (!ix->journal->append_record(std::move(record), why))
         {
-            fail_all(batch, too_large ? api_fail("payload_too_large", "The batch holds " + why + ", which an index keeps no record of.")
-                                      : api_fail("io_error", why));
+            fail_all(batch, api_fail("io_error", why));
             return;
         }
         index* lib = ix->parts[0].get();

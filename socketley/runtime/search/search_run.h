@@ -129,6 +129,9 @@ struct task
     // In a cluster (--nodes): proposed and not yet committed, so not run; and the log entry that carries it.
     bool held{false};
     uint64_t raft_index{0};
+    // A document write's documents as the door read them, handed to its run so it does not read them again; never
+    // kept on disk, and absent after a restart or past the runtime's bound, when the run reads the body.
+    std::shared_ptr<std::vector<jvalue>> parsed;
 };
 
 class search_run : public io_handler, public socketley::http::conn_hooks, public request_origin
@@ -1009,6 +1012,10 @@ private:
     // The indexes.json entries of indexes that did not open at start, written back as they were.
     std::map<std::string, std::string> m_unopened;
     uint64_t m_held_bytes{0};
+    // The body bytes whose documents wait read (task::parsed), at most parsed_bound of them.
+    uint64_t m_parsed_bytes{0};
+    static constexpr uint64_t parsed_bound = 64u << 20;
+    void drop_parsed(task& t);
 
     std::vector<api_key> m_api_keys;
     struct file_key

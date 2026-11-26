@@ -147,6 +147,16 @@ bool index_journal::append(const journal_batch& b, std::string& why, bool* too_l
     return m_cur->commit_many({std::move(record)}, nullptr, why);
 }
 
+bool index_journal::append_record(std::string record, std::string& why)
+{
+    if (!m_cur)
+    {
+        why = "the index's journal is not open";
+        return false;
+    }
+    return m_cur->commit_many({std::move(record)}, nullptr, why);
+}
+
 void index_journal::when_durable(std::function<void(bool)> then)
 {
     if (!m_cur)

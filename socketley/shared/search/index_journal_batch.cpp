@@ -18,18 +18,24 @@ constexpr uint8_t record_version = 1;
 
 bool encode_journal_batch(const journal_batch& b, std::string& out, std::string& why)
 {
-    if (b.pk && b.pk->size() > journal_max_pk)
+    return encode_journal_ops(b.pk, b.force_pk, b.ops, out, why);
+}
+
+bool encode_journal_ops(const std::optional<std::string>& pk, bool force_pk, const std::vector<write_op>& ops,
+                        std::string& out, std::string& why)
+{
+    if (pk && pk->size() > journal_max_pk)
     {
         why = "a primary key of more than " + std::to_string(journal_max_pk) + " bytes";
         return false;
     }
     socketley::bytes::writer w;
     w.u8(record_version);
-    w.flag(b.pk.has_value());
-    w.bytes(b.pk.value_or(std::string()));
-    w.flag(b.force_pk);
-    w.u32(static_cast<uint32_t>(b.ops.size()));
-    for (const write_op& op : b.ops)
+    w.flag(pk.has_value());
+    w.bytes(pk.value_or(std::string()));
+    w.flag(force_pk);
+    w.u32(static_cast<uint32_t>(ops.size()));
+    for (const write_op& op : ops)
     {
         w.u8(static_cast<uint8_t>(op.k));
         w.flag(op.only_existing);

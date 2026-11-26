@@ -1852,9 +1852,20 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         t.type = "documentAdditionOrUpdate";
         t.received = docs.size();
         // A document's `_acl` is kept only from a writer with the master key (8.4.1); `acl` in the head says so.
-        t.body = kind + " " + std::string(1, delim) + (m == "PUT" ? " update" : " replace") + (skip ? " skip" : "") +
-                 (w.master ? " acl" : "") + "\n" + r.body;
-        t.details = "{\"receivedDocuments\":" + std::to_string(docs.size()) + ",\"indexedDocuments\":null}";
+        const std::string head = kind + " " + std::string(1, delim) + (m == "PUT" ? " update" : " replace") +
+                                 (skip ? " skip" : "") + (w.master ? " acl" : "") + "\n";
+        // The body copied once, behind its head, and the request's let go.
+        t.body.reserve(head.size() + r.body.size());
+        t.body = head;
+        t.body += r.body;
+        std::string().swap(r.body);
+        // What was read here goes to the run, within the bound of what waits read.
+        if (m_parsed_bytes + t.body.size() <= parsed_bound)
+        {
+            m_parsed_bytes += t.body.size();
+            t.parsed = std::make_shared<std::vector<jvalue>>(std::move(docs));
+        }
+        t.details = "{\"receivedDocuments\":" + std::to_string(t.received) + ",\"indexedDocuments\":null}";
         ++m_owner.m_stat_writes;
         return enqueue(std::move(t));
     }
