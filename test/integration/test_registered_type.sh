@@ -6,7 +6,8 @@
 # loads its code: the behaviour lives in a binary the supervisor forks and
 # execs, built here against libsocketley_sdk from the tree under test.  What
 # this file holds down is the whole seam: the type's flags come from the
-# manifest, a misspelled key is refused by name, the runtime starts and is
+# manifest, a key the state file writes for any type refused (a stream's notify_targets, dns' zones), a misspelled
+# key is refused by name, the runtime starts and is
 # visible everywhere a built-in is, its fields persist under "extra", and a
 # daemon restart brings it back running with those fields applied -- proved by
 # an edit whose effect can only be observed after the restart re-reads disk.
@@ -117,6 +118,18 @@ manifest_version = 1
 [config.domain]
 kind = "string"
 EOF
+# Keys the state writer emits for other types (a stream's notify_targets, dns' zones): a registered type's field by
+# that name would be written back and read as theirs.
+for k in notify_targets zones; do
+    cat > "$HOME/.config/socketley/types/st_$k.toml" <<EOF
+name = "st_$k"
+exec = "$WORKER"
+manifest_version = 1
+
+[config.$k]
+kind = "string"
+EOF
+done
 
 daemon_start "$BIN"
 
@@ -124,6 +137,13 @@ OUT=$("$BIN" create domtype d1 -p $((PORT+9)) 2>&1)
 if [ $? -ne 0 ] && grep -q '"domain" is reserved' "$SOCKETLEY_DLOG"; then ok; else
     bad "a manifest naming a key the common flags use is refused" "create said: $OUT; log: $(grep -i domtype "$SOCKETLEY_DLOG" | head -2)"
 fi
+n=10
+for k in notify_targets zones; do
+    OUT=$("$BIN" create "st_$k" "r_$k" -p $((PORT+n)) 2>&1); rc=$?; n=$((n+1))
+    if [ "$rc" -ne 0 ] && grep -q "\"$k\" is reserved" "$SOCKETLEY_DLOG"; then ok; else
+        bad "a manifest naming a key the state file writes for another type ($k) is refused" "create said: $OUT; log: $(grep -i "st_$k" "$SOCKETLEY_DLOG" | head -2)"
+    fi
+done
 
 # ── The schema is the flag set ──────────────────────────────────────────────
 OUT=$("$BIN" create greeter typo -p $((PORT+1)) --greting hello 2>&1)
