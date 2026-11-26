@@ -1,5 +1,6 @@
 #pragma once
-// A --keys file: `name secret [admin]` a line, '#' starting a comment, as mcp, db, metrics and the stream read it.
+// A --keys file: `name secret [admin]` a line, a '#' that begins a word starting a comment, as mcp, db, metrics
+// and the stream read it.
 #include <cstddef>
 #include <string>
 #include <string_view>

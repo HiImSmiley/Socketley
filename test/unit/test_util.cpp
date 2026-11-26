@@ -565,7 +565,7 @@ TEST_CASE("service_keys: a --keys file's lines, name secret [admin], and the lin
     CHECK(!socketley::parse_service_keys("x 0123456789abcdef admin extra\n", 16, k, why));
     // The same name twice is refused, and a '#' inside a secret is the secret's.
     CHECK(!socketley::parse_service_keys("a 0123456789abcdef\na 0123456789abcdef\n", 16, k, why));
-    CHECK(why.starts_with("line 2 "));
+    CHECK(why.starts_with("line 2: "));
     REQUIRE(socketley::parse_service_keys("a 0123456789#bcdef\n", 16, k, why));
     CHECK(k[0].secret == "0123456789#bcdef");
     CHECK(socketley::parse_service_keys("", 16, k, why));

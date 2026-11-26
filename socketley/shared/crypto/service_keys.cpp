@@ -14,8 +14,13 @@ bool parse_service_keys(std::string_view text, size_t min_secret, std::vector<se
         const size_t nl = text.find('\n');
         std::string_view line = text.substr(0, nl);
         text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
-        if (const size_t hash = line.find('#'); hash != std::string_view::npos)
-            line = line.substr(0, hash);
+        // A comment begins at a '#' that begins a word; one inside a word is the word's, a secret's included.
+        for (size_t hash = line.find('#'); hash != std::string_view::npos; hash = line.find('#', hash + 1))
+            if (hash == 0 || line[hash - 1] == ' ' || line[hash - 1] == '\t')
+            {
+                line = line.substr(0, hash);
+                break;
+            }
         std::vector<std::string_view> words;
         for (size_t at = 0; at < line.size();)
         {
