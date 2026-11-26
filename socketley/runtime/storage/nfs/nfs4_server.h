@@ -273,6 +273,8 @@ private:
     void do_read(const std::shared_ptr<compound>& c);
     void do_write(const std::shared_ptr<compound>& c);
     void do_commit(const std::shared_ptr<compound>& c);
+    // The opens writing through `st` hold bytes not committed again (a commit refused), for their COMMIT or CLOSE.
+    void redirty(const std::shared_ptr<fs::staging>& st);
     void do_create(const std::shared_ptr<compound>& c);
     void do_remove(const std::shared_ptr<compound>& c);
     void do_rename(const std::shared_ptr<compound>& c);

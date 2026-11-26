@@ -2566,10 +2566,14 @@ void connection::do_write(const std::shared_ptr<compound>& c)
             if (stable != unstable4 && st2 && st2->staging)
             {
                 st2->dirty = false;
-                st2->staging->commit([alive, answer](fs::fs_err ce)
+                st2->staging->commit([this, alive, answer, st = st2->staging](fs::fs_err ce)
                 {
-                    if (*alive)
-                        answer(ce == fs::fs_err::ok ? file_sync4 : unstable4);
+                    if (!*alive)
+                        return;
+                    // Not committed, the bytes are still the open's to commit: its COMMIT or CLOSE tries again.
+                    if (ce != fs::fs_err::ok)
+                        redirty(st);
+                    answer(ce == fs::fs_err::ok ? file_sync4 : unstable4);
                 });
                 return;
             }
@@ -2617,9 +2621,16 @@ void connection::do_commit(const std::shared_ptr<compound>& c)
             todo.push_back(s.staging);
         }
     auto left = std::make_shared<size_t>(todo.size());
+    auto failed = std::make_shared<fs::fs_err>(fs::fs_err::ok);
     auto alive = m_alive;
-    const auto answer = [this, c]()
+    const auto answer = [this, c, failed]()
     {
+        // A commit the store refused (the share's quota, no space) is the client's fsync's error, not a success.
+        if (*failed != fs::fs_err::ok)
+        {
+            done(c, op_commit, status_of(*failed));
+            return;
+        }
         xdr::writer w;
         w.fixed(m_cfg.write_verifier);
         done(c, op_commit, ok, w.out());
@@ -2630,11 +2641,26 @@ void connection::do_commit(const std::shared_ptr<compound>& c)
         return;
     }
     for (auto& st : todo)
-        st->commit([alive, left, answer](fs::fs_err)
+        st->commit([this, alive, left, failed, answer, st](fs::fs_err e)
         {
-            if (--*left == 0 && *alive)
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+            {
+                redirty(st);
+                if (*failed == fs::fs_err::ok)
+                    *failed = e;
+            }
+            if (--*left == 0)
                 answer();
         });
+}
+
+void connection::redirty(const std::shared_ptr<fs::staging>& st)
+{
+    for (auto& [other, s] : m_st.states)
+        if (s.staging == st)
+            s.dirty = true;
 }
 
 // ─── Names ──────────────────────────────────────────────────────────────────
