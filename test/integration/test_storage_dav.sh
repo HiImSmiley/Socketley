@@ -144,8 +144,8 @@ check "a PROPFIND whose body is no XML is 400" \
 # Overwrite: T takes away what is at the Destination, a folder too (RFC 4918 9.8.4, 9.9.3).
 code -u "$A" -X MKCOL "$U/~dav/docs/coll" >/dev/null
 code -u "$A" -T /dev/null "$U/~dav/docs/coll/inner.txt" >/dev/null
-check "a file COPY onto a folder with Overwrite: T replaces it" \
-    "$(code -u "$A" -X COPY -H "Destination: $U/~dav/docs/coll/" -H 'Overwrite: T' "$U/~dav/docs/plain")" 201
+check "a file COPY onto a folder with Overwrite: T replaces it (204, it was there)" \
+    "$(code -u "$A" -X COPY -H "Destination: $U/~dav/docs/coll/" -H 'Overwrite: T' "$U/~dav/docs/plain")" 204
 check "and the folder's files went with it" "$(code -u "$A" "$U/~dav/docs/coll/inner.txt")" 404
 check "and the file is there in its place" "$(code -u "$A" "$U/~dav/docs/coll")" 200
 code -u "$A" -X MKCOL "$U/~dav/docs/src2" >/dev/null; code -u "$A" -T /dev/null "$U/~dav/docs/src2/x.txt" >/dev/null
@@ -229,7 +229,8 @@ check "to a free name it is made" "$(code -u "$A" -X COPY -H "$(dst 'docs/b/two%
 # Depth: 0 copies the collection and none of its members (RFC 4918 9.8.3); litmus 0.17 copy_shallow asks it.
 check "a COPY of a folder with Depth: 0 makes the folder alone" \
       "$(code -u "$A" -X COPY -H "$(dst docs/shallow/)" -H 'Depth: 0' "$U/~dav/docs/a/") $(names "$A" docs/shallow/)" "201 shallow"
-check "without it, a file is replaced" "$(code -u "$A" -X COPY -H "$(dst 'docs/b/two%20(1).txt')" "$U/~dav/docs/b/moved.txt") $(curl -s -u "$A" "$U/~dav/docs/b/two%20(1).txt")" "201 one"
+# A Destination that was there and is replaced is 204 No Content (RFC 4918 9.8.5), one made 201.
+check "without it, a file is replaced" "$(code -u "$A" -X COPY -H "$(dst 'docs/b/two%20(1).txt')" "$U/~dav/docs/b/moved.txt") $(curl -s -u "$A" "$U/~dav/docs/b/two%20(1).txt")" "204 one"
 curl -s -u "$A" -o /dev/null -X DELETE "$U/~dav/docs/b/two.txt"; curl -s -u "$A" -o /dev/null -X DELETE "$U/~dav/docs/b/two%20(1).txt"
 printf 'kept' | s3 -T - -H 'x-amz-meta-owner: ada' -H 'Content-Language: de' -H 'x-amz-tagging: k=v' -o /dev/null "$U/docs/m/x.txt"
 code -u "$A" -X MOVE -H "$(dst docs/n/)" "$U/~dav/docs/m/" >/dev/null

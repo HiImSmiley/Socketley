@@ -53,9 +53,10 @@ done
 same "a folder MOVE" "$(mv_ 1 src/ dst/)" 201
 same "a file onto a free name" "$(mv_ 0 dst/f1.txt renamed.txt)" 201
 same "onto a taken one with Overwrite: F" "$(mv_ 1 dst/f2.txt renamed.txt -H 'Overwrite: F')" 412
-same "and without" "$(mv_ 2 dst/f2.txt renamed.txt)" 201
+# A Destination replaced is 204 (RFC 4918 9.9.4), one made 201.
+same "and without" "$(mv_ 2 dst/f2.txt renamed.txt)" 204
 same "a second file onto a taken name" "$(mv_ 3 dst/f3.txt other.txt)" 201
-same "and a third onto that one" "$(mv_ 0 dst/f4.txt other.txt)" 201
+same "and a third onto that one" "$(mv_ 0 dst/f4.txt other.txt)" 204
 
 # Every shard answers the same of every name, before and after each restart.
 look() {

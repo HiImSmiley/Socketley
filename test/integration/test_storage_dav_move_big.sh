@@ -150,8 +150,8 @@ check("a MOVE with Overwrite: F onto a file is 412", req(nodes[1], "MOVE", "/~da
       headers={"Destination": "http://x/~dav/bkt/renamed.txt", "Overwrite": "F"})[0] == 412)
 check("which leaves both", req(nodes[0], "GET", "/bkt/dst/f00002.txt")[0] == 200 and
       req(nodes[0], "GET", "/bkt/renamed.txt") == (200, b"file 1\n"))
-check("without it, the file is replaced", req(nodes[1], "MOVE", "/~dav/bkt/dst/f00002.txt",
-      headers={"Destination": "http://x/~dav/bkt/renamed.txt"})[0] == 201 and
+check("without it, the file is replaced (204, it was there)", req(nodes[1], "MOVE", "/~dav/bkt/dst/f00002.txt",
+      headers={"Destination": "http://x/~dav/bkt/renamed.txt"})[0] == 204 and
       req(nodes[2], "GET", "/bkt/renamed.txt") == (200, b"file 2\n"))
 
 # A bucket that keeps versions cannot rename in place and copies, as before.

@@ -1462,9 +1462,16 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                     return;
                 if (s != st::ok || (p.objects.empty() && p.prefixes.empty()))
                 {
-                    go(true);
+                    // A file at the Destination is replaced, which the answer says.
+                    m_store.stat_object(dst_b, dst_k, [weak, go](st fs, const object_meta& fm)
+                    {
+                        if (auto c3 = weak.lock(); c3 && !c3->dead)
+                            c3->dav_replaced = fs == st::ok && !is_delete_marker(fm);
+                        go(true);
+                    });
                     return;
                 }
+                c2->dav_replaced = true;
                 if (const std::string_view o = c2->req.header("overwrite"); o == "F" || o == "f")
                 {
                     app_reply(c2, 412, "The Destination exists, and Overwrite is F.\n");
@@ -2351,19 +2358,20 @@ void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, s
                 send_response(c2, std::move(resp));
                 return;
             }
+            const int made = c2->dav_replaced ? 204 : 201;
             if (!move)
             {
                 response out;
-                out.status = 201;
+                out.status = made;
                 send_response(c2, std::move(out));
                 return;
             }
             std::weak_ptr<conn> weak = c2;
-            m_store.remove_version(b, k, {}, [this, weak, b, k](remove_result rr)
+            m_store.remove_version(b, k, {}, [this, weak, b, k, made](remove_result rr)
             {
                 if (rr.status == st::ok && rr.existed)
                     notify_delete(b, k);
-                const int status = rr.status == st::ok ? 201 : 500;
+                const int status = rr.status == st::ok ? made : 500;
                 dav_locks_gone(b, k, false, [this, weak, status]()
                 {
                     if (auto c3 = weak.lock(); c3 && !c3->dead)
@@ -2438,7 +2446,7 @@ void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std:
                         if (auto c3 = weak.lock(); c3 && !c3->dead)
                         {
                             response out;
-                            out.status = 201;
+                            out.status = c3->dav_replaced ? 204 : 201;
                             send_response(c3, std::move(out));
                         }
                     });

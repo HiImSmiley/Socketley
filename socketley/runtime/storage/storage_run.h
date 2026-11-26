@@ -617,6 +617,8 @@ struct conn
     uint8_t     share_grants{0};
     // The request whose WebDAV change has been through the drives' open table (dav_drive_gate) and goes on.
     std::string drive_gated;
+    // A WebDAV COPY or MOVE whose Destination held a file or a folder it replaces: 204, not 201 (RFC 4918 9.8.5).
+    bool        dav_replaced{false};
     std::string share_bucket, share_prefix;
     // A drive's request: the directory lease of its own client its changes leave unbroken (fs::who::parent_lease).
     std::string parent_lease;

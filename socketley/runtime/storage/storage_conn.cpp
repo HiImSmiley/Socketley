@@ -1995,6 +1995,7 @@ void storage_run::reset_request(const std::shared_ptr<conn>& c)
     c->policy_admitted = false;
     c->cors_head.clear();
     c->hide_missing = false;
+    c->dav_replaced = false;
     c->acl_need = 0;
     c->by_acl   = false;
     c->by_idp   = false;
