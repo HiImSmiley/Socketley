@@ -2370,12 +2370,13 @@ bool event_loop::submit_file_read(int file_fd, char* buf, uint32_t len, uint64_t
 }
 
 bool event_loop::submit_file_write(int fd, const char* buf, uint32_t len, uint64_t offset,
-                                   io_request* req, bool link)
+                                   io_request* req, bool link, int rw_flags)
 {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return false;
 
     io_uring_prep_write(sqe, fd, buf, len, offset);
+    sqe->rw_flags = rw_flags;
     if (link)
         sqe->flags |= IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe, req);

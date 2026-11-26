@@ -349,8 +349,9 @@ public:
     // Disk operations for a durable log, where `link` makes the next submission
     // start only once this one has succeeded (IOSQE_IO_LINK), and a chain must
     // be preceded by reserve_sqes() so no submit falls inside it.
+    // `rw_flags` as pwritev2 takes them (RWF_DONTCACHE for data seldom read again, shared/persist/page_cache.h).
     bool submit_file_write(int fd, const char* buf, uint32_t len, uint64_t offset,
-                           io_request* req, bool link);
+                           io_request* req, bool link, int rw_flags = 0);
     bool submit_fsync(int fd, bool datasync, io_request* req, bool link);
     bool submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
                          io_request* req, bool link);
