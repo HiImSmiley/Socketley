@@ -217,6 +217,9 @@ private:
     std::optional<api_error> tenant_token(std::string_view token, who& w);
     // The filter an idp token's search of `ix` is held to: its tenantFilter with the account put in.
     static std::string idp_filter(const api_index& ix, const who& w);
+    // The filters every search by `w` of `ix` is held to, through whichever API it came: an idp token's tenantFilter
+    // and a tenant token's rule for the index; false with `err` where it may not search the index.
+    bool asker_filters(const who& w, const api_index& ix, std::vector<filter_node>& out, api_error& err) const;
 
     // ---- the API ----
     response r_indexes(request& r, who& w);
@@ -420,8 +423,13 @@ private:
         bool on_disk{false};   // a segment of it is read from its file
         // The `_acl` tokens of an asker that is not the master key, which a search of it is held to; none for the master.
         std::optional<std::vector<std::string>> tokens;
+        // The filters of an idp or tenant token the search is held to, and why it may not search at all.
+        std::vector<filter_node> filters;
+        std::string refusal;
     };
     // `targets` as searched now, or by a point in time's views where `pit` holds them.
+    // What an asker may find of `v`: what its `_acl` tokens open held to its filters, every live document for the master.
+    static bitmap es_seen(const es_target& t, const view& v);
     std::vector<es_target> es_snapshot(const std::vector<api_index*>& targets,
                                        const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit = nullptr,
                                        const who* asker = nullptr) const;

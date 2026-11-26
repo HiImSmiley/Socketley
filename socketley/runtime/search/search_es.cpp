@@ -748,13 +748,26 @@ std::vector<search_run::es_target> search_run::es_snapshot(
                     t.views = pviews;
         t.types = es_types(*ix);
         if (asker && !asker->master)
+        {
             t.tokens = acl_tokens_of(*asker);
+            api_error e;
+            if (!asker_filters(*asker, *ix, t.filters, e))
+                t.refusal = e.message;
+        }
         for (const auto& v : t.views)
             for (const auto& sg : v->segs)
                 t.on_disk = t.on_disk || sg->file != nullptr;
         out.push_back(std::move(t));
     }
     return out;
+}
+
+bitmap search_run::es_seen(const es_target& t, const view& v)
+{
+    bitmap seen = t.tokens ? acl_visible(v, *t.tokens) : v.live;
+    for (const filter_node& f : t.filters)
+        seen &= v.filtered(f);
+    return seen;
 }
 
 void search_run::es_warm(const es_result& res) const
@@ -768,6 +781,13 @@ void search_run::es_warm(const es_result& res) const
 bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& body,
                            const std::map<std::string, std::string>& params, es_result& out, es_error& err) const
 {
+    // An index the asker's filters cannot be held to is searched by nobody, rather than without them.
+    for (const es_target& t : targets)
+        if (!t.refusal.empty())
+        {
+            err = es_error{403, "security_exception", "action [indices:data/read/search] is unauthorized: " + t.refusal};
+            return false;
+        }
     // A retriever (ES 8.14): standard and knn are a query and a knn search; rrf fuses the ranked lists of the ones it
     // holds by reciprocal rank, each hit scored the sum of 1 / (rank_constant + its rank) over the lists it is in.
     if (const jvalue* ret = es_at(body, "retriever"))
@@ -1015,8 +1035,9 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
                                                      : run_query(*v, per_view[vi], stats, scores);
             if (hits.matched > hits.docs.size())
                 beyond += hits.matched - hits.docs.size();
-            // An asker that is not the master key finds, counts and aggregates only what its `_acl` tokens open.
-            const bitmap seen = t.tokens ? acl_visible(*v, *t.tokens) : v->live;
+            // An asker that is not the master key finds, counts and aggregates only what its `_acl` tokens open, and
+            // an idp or tenant token only what its filters let through.
+            const bitmap seen = es_seen(t, *v);
             if (t.tokens)
                 hits.docs &= seen;
             if (aggs)
@@ -1276,7 +1297,7 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
                             {
                                 auto it = opened.find(v.get());
                                 if (it == opened.end())
-                                    it = opened.emplace(v.get(), acl_visible(*v, *t.tokens)).first;
+                                    it = opened.emplace(v.get(), es_seen(t, *v)).first;
                                 seen = &it->second;
                             }
                             const int fid = field.empty() ? -1 : v->fields->find(field);

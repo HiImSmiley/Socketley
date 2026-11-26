@@ -1385,6 +1385,55 @@ std::string search_run::idp_filter(const api_index& ix, const who& w)
     return out;
 }
 
+bool search_run::asker_filters(const who& w, const api_index& ix, std::vector<filter_node>& out, api_error& err) const
+{
+    // An idp token's search is held to the index's tenantFilter, which may_index() found set.
+    const schema_line* decl = declared(ix.uid);
+    const bool whole = decl && (decl->access == index_access::shared || open_to_anyone(decl->access));
+    if (w.idp && !(whole && ix.tenant_filter.empty()))
+    {
+        if (ix.tenant_filter.empty())
+        {
+            err = api_fail("invalid_api_key", "The index `" + ix.uid + "` has no `" + std::string(tenant_filter_setting) +
+                                                  "`, so an idp token cannot search it.");
+            return false;
+        }
+        jvalue f;
+        f.k = jvalue::kind::string;
+        f.s = idp_filter(ix, w);
+        if (!read_filter(f, out, err, "invalid_search_filter"))
+            return false;
+    }
+    // A tenant token's rule for this index: the exact uid, else the longest pattern.
+    if (w.tenant)
+    {
+        const std::string& uid = ix.uid;
+        const std::pair<std::string, std::string>* best = nullptr;
+        for (const auto& rule : w.rules)
+        {
+            const bool exact = rule.first == uid;
+            const bool covers = exact || rule.first == "*" ||
+                                (rule.first.back() == '*' &&
+                                 uid.compare(0, rule.first.size() - 1, rule.first, 0, rule.first.size() - 1) == 0);
+            if (covers && (!best || exact || (best->first != uid && rule.first.size() > best->first.size())))
+                best = &rule;
+        }
+        if (best && !best->second.empty())
+        {
+            jvalue f;
+            // A rule that does not read is no licence to read everything.
+            if (!json::json_reader(best->second, json::json_policy{64, false, false, true}).document(f))
+            {
+                err = api_fail("invalid_search_filter", "The tenant token's filter for `" + uid + "` is not JSON.");
+                return false;
+            }
+            if (!read_filter(f, out, err, "invalid_search_filter"))
+                return false;
+        }
+    }
+    return true;
+}
+
 std::optional<api_error> search_run::tenant_token(std::string_view token, who& w)
 {
     const auto fail = [](std::string why) {

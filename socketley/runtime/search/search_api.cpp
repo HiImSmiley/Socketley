@@ -2019,43 +2019,9 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
         storage_tokens(uid, tokens);
         req.acl_tokens = &tokens;
     }
-    // An idp token's search is held to the index's tenantFilter, which may_index() found set.
-    const schema_line* decl = declared(uid);
-    const bool whole = decl && (decl->access == index_access::shared || open_to_anyone(decl->access));
-    if (w.idp && !(whole && ix->tenant_filter.empty()))
-    {
-        if (ix->tenant_filter.empty())
-        {
-            err = api_fail("invalid_api_key", "The index `" + uid + "` has no `" + std::string(tenant_filter_setting) +
-                                                  "`, so an idp token cannot search it.");
-            return false;
-        }
-        jvalue f;
-        f.k = jvalue::kind::string;
-        f.s = idp_filter(*ix, w);
-        if (!read_filter(f, req.filters, err, "invalid_search_filter"))
-            return false;
-    }
-    // A tenant token's rule for this index: the exact uid, else the longest pattern.
-    if (w.tenant)
-    {
-        const std::pair<std::string, std::string>* best = nullptr;
-        for (const auto& rule : w.rules)
-        {
-            const bool exact = rule.first == uid;
-            const bool covers = exact || rule.first == "*" ||
-                                (rule.first.back() == '*' && uid.compare(0, rule.first.size() - 1, rule.first, 0, rule.first.size() - 1) == 0);
-            if (covers && (!best || exact || (best->first != uid && rule.first.size() > best->first.size())))
-                best = &rule;
-        }
-        if (best && !best->second.empty())
-        {
-            bool good = false;
-            const jvalue f = parse_json(best->second, good);
-            if (good && !read_filter(f, req.filters, err, "invalid_search_filter"))
-                return false;
-        }
-    }
+    // An idp token's tenantFilter and a tenant token's rule, the one decision every API's search goes through.
+    if (!asker_filters(w, *ix, req.filters, err))
+        return false;
     const auto filterable_list = [&](bool each) {
         std::vector<std::string> names;
         for (const auto& f : s.filterable)
