@@ -72,13 +72,8 @@ grep -q '^consumer_lag_max:60$' <<<"$st" && grep -q '^consumer_lag_partitions:6$
     || bad "and its max, its partitions and group_lag.g/t" "$(grep lag <<<"$st")"
 secs=$(awk -F: '/^group_lag_seconds.g\/t:/ {print $2}' <<<"$st")
 [ "${secs:-0}" -ge 10 ] && ok || bad "group_lag_seconds.g/t counts from the committed record's time (10 s and more)" "$secs"
-# The partitions are counted by the shards' tick walk, at most a second old (stream_run::stats, bb011e672): asked for up
-# to two seconds, the lag figures, read live, must hold at once.
-ps_ok() { "$BIN" ps --json 2>/dev/null | python3 -c 'import json, sys
-d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
-s = [r for r in rows if r.get("name") == "s"][0]
-sys.exit(0 if (s.get("stream") or {}).get("partitions") == 7 else 1)'; }
-for _ in $(seq 1 20); do ps_ok && break; sleep 0.1; done
+# Asked at once after the topics are made: a shard's partitions are counted as it opens or lets go of them, not at
+# its next walk (which left ps --json one partition short, three runs in three).
 "$BIN" ps --json 2>/dev/null | python3 -c '
 import json, sys
 d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
@@ -99,6 +94,22 @@ sleep 11
 produce 50
 twelve() { [ "$(lagged)" -ge 12 ]; }
 wait_for 20 twelve && ok || bad "caught up and behind again, on_lag is called again" "$(lagged) calls"
+
+# A topic made through the CLI is in ps --json's partitions as soon as its create is answered: a stream of one shard,
+# its partitions counted where they open (before, the next walk counted them, up to a second after the answer).
+"$BIN" create stream one -p $((P + 20)) --anonymous --dir "$T/one" -s >/dev/null 2>&1 && ok \
+    || bad "a stream of one shard is made" "$(tail -2 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$((P + 20)) " && break; sleep 0.1; done
+sleep 1.5
+parts_of_one() { "$BIN" ps --json 2>/dev/null | python3 -c 'import json, sys
+d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
+print(([r for r in rows if r.get("name") == "one"][0].get("stream") or {}).get("partitions", 0))'; }
+before=$(parts_of_one); seen=""
+for n in 1 2 3; do
+    "$BIN" one topic create "fresh$n" --partitions 5 >/dev/null 2>&1 || bad "topic fresh$n is made" ""
+    seen+="$(( $(parts_of_one) - before )) "; before=$(parts_of_one)
+done
+[ "$seen" = "5 5 5 " ] && ok || bad "a topic of five partitions is in ps --json's partitions at its create's answer, three times" "$seen"
 
 # The alert rules the stream ships load into a metrics runtime.
 if [ -f "$RULES" ]; then
