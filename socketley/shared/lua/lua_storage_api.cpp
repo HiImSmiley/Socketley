@@ -24,6 +24,14 @@ const char* usage(op kind)
             return "socketley.storage.delete(runtime, bucket, key [, callback])";
         case op::list:
             return "socketley.storage.list(runtime, bucket [, prefix] [, {delimiter=, max_keys=, start_after=}] [, callback])";
+        case op::versions:
+            return "socketley.storage.versions(runtime, bucket, key [, callback])";
+        case op::restore:
+            return "socketley.storage.restore(runtime, bucket, key, version_id [, callback])";
+        case op::sessions:
+            return "socketley.storage.sessions(runtime [, callback])";
+        case op::disconnect:
+            return "socketley.storage.disconnect(runtime, session_id|user|address [, callback])";
         case op::users:
         case op::put_begin:
         case op::put_more:
@@ -33,10 +41,6 @@ const char* usage(op kind)
         case op::move:
         case op::move_prefix:
         case op::changes_since:
-        case op::versions:
-        case op::restore:
-        case op::sessions:
-        case op::disconnect:
             break;   // the identity provider's and the mail runtime's, which no script is given
     }
     return "";
@@ -245,9 +249,12 @@ lua_storage_client::lua_storage_client(lua_context& ctx, runtime_instance& owner
 
 void lua_storage_client::install(sol::state& lua, sol::table& sk)
 {
+    // versions and restore of a bucket the asking runtime may use (storage_rpc.h, "Who asks"); sessions and
+    // disconnect of the network drives for the storage's own script (share_P76 §13, "Aufrufe socketley.storage...").
     static constexpr function fns[] = {
         {"put", int(op::put)}, {"get", int(op::get)}, {"head", int(op::head)}, {"delete", int(op::del)},
-        {"list", int(op::list)},
+        {"list", int(op::list)}, {"versions", int(op::versions)}, {"restore", int(op::restore)},
+        {"sessions", int(op::sessions)}, {"disconnect", int(op::disconnect)},
     };
     install_table(lua, sk, "storage", fns);
 }
@@ -269,6 +276,15 @@ lua_storage_client::mode lua_storage_client::begin(lua_State* L, int tag)
     std::string target;
 
     const auto shape = [&] { return refuse(std::string("usage: ") + usage(kind)); };
+
+    // The drives' sessions name no bucket: the runtime alone, and for disconnect whom to end.
+    if (kind == op::sessions || kind == op::disconnect)
+    {
+        if (!string_at(L, 1, target) || target.empty() || logical != (kind == op::sessions ? 1 : 2) ||
+            (kind == op::disconnect && (!text_at(L, 2, rq.key) || rq.key.empty())))
+            return shape();
+        return send(L, tag, target, storage_rpc::encode(rq));
+    }
 
     if (logical < 2 || !string_at(L, 1, target) || target.empty() ||
         !string_at(L, 2, rq.bucket) || rq.bucket.empty())
@@ -325,6 +341,17 @@ lua_storage_client::mode lua_storage_client::begin(lua_State* L, int tag)
             }
             break;
         }
+        case op::versions:
+            if (logical != 3 || !string_at(L, 3, rq.key) || rq.key.empty())
+                return shape();
+            break;
+        case op::restore:
+            if (logical != 4 || !string_at(L, 3, rq.key) || rq.key.empty() || !text_at(L, 4, rq.version_id) ||
+                rq.version_id.empty())
+                return shape();
+            break;
+        case op::sessions:
+        case op::disconnect:
         case op::users:
         case op::put_begin:
         case op::put_more:
@@ -334,10 +361,6 @@ lua_storage_client::mode lua_storage_client::begin(lua_State* L, int tag)
         case op::move:
         case op::move_prefix:
         case op::changes_since:
-        case op::versions:
-        case op::restore:
-        case op::sessions:
-        case op::disconnect:
             return shape();   // the identity provider's and the mail runtime's, which no script is given
     }
 
@@ -380,6 +403,51 @@ int lua_storage_client::push_values(lua_State* L, int tag, request_status st, st
         case op::users:
             lua_pushnil(L);   // the identity provider's, which no script is given
             return 1;
+        case op::restore:
+            lua_pushboolean(L, 1);
+            return 1;
+        case op::disconnect:
+            // How many connections it ended.
+            lua_pushinteger(L, static_cast<lua_Integer>(r->info.size));
+            return 1;
+        case op::versions:
+        case op::sessions:
+        {
+            // Each a table of its metadata, as the CLI's verb shows it: a version's id, latest and marker beside its
+            // size, etag and time; a session's id beside user, address, protocol, security, opens, since, device.
+            lua_createtable(L, static_cast<int>(r->objects.size()), 0);
+            int i = 1;
+            for (const auto& o : r->objects)
+            {
+                lua_createtable(L, 0, static_cast<int>(o.metadata.size()) + 4);
+                if (kind == op::versions)
+                {
+                    lua_pushinteger(L, static_cast<lua_Integer>(o.size));
+                    lua_setfield(L, -2, "size");
+                    lua_pushlstring(L, o.etag.data(), o.etag.size());
+                    lua_setfield(L, -2, "etag");
+                    lua_pushinteger(L, static_cast<lua_Integer>(o.mtime_ms));
+                    lua_setfield(L, -2, "mtime_ms");
+                }
+                else
+                {
+                    lua_pushlstring(L, o.key.data(), o.key.size());
+                    lua_setfield(L, -2, "id");
+                }
+                for (const auto& [k, v] : o.metadata)
+                {
+                    lua_pushlstring(L, k.data(), k.size());
+                    // A version's latest and marker are "1" or empty on the wire, booleans to a script.
+                    if (kind == op::versions && (k == "latest" || k == "marker"))
+                        lua_pushboolean(L, v == "1");
+                    else
+                        lua_pushlstring(L, v.data(), v.size());
+                    lua_rawset(L, -3);
+                }
+                lua_rawseti(L, -2, i++);
+            }
+            return 1;
+        }
         case op::put_begin:
         case op::put_more:
         case op::make_bucket:
@@ -388,10 +456,6 @@ int lua_storage_client::push_values(lua_State* L, int tag, request_status st, st
         case op::move:
         case op::move_prefix:
         case op::changes_since:
-        case op::versions:
-        case op::restore:
-        case op::sessions:
-        case op::disconnect:
             // The mail runtime's and the other runtimes' (storage_rpc v5), which no script asks.
             lua_pushnil(L);
             return 1;

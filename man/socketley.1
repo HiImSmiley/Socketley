@@ -17456,7 +17456,25 @@ socketley.storage.get(runtime, bucket, key [, callback])
 socketley.storage.head(runtime, bucket, key [, callback])
 socketley.storage.delete(runtime, bucket, key [, callback])
 socketley.storage.list(runtime, bucket [, prefix] [, {delimiter=, max_keys=, start_after=}] [, callback])
+socketley.storage.versions(runtime, bucket, key [, callback])
+socketley.storage.restore(runtime, bucket, key, version_id [, callback])
+socketley.storage.sessions(runtime [, callback])
+socketley.storage.disconnect(runtime, session_id|user|address [, callback])
 .fi
+.PP
+.B versions
+and
+.B restore
+reach a bucket of the asking runtime's own only: one named after it, or its name and
+.B \-
+before anything.
+.B sessions
+and
+.B disconnect
+are the network drives', for the storage runtime's own script (an
+.B on_session
+that ends a user's other sessions, say); another runtime's script is answered
+.BR AccessDenied .
 .PP
 Some callbacks can pause:
 .BR on_message ,
@@ -17498,6 +17516,38 @@ returns the data and that table.
 returns
 .BR true ,
 also for a key that was not there, as S3 does.
+.IP \(bu 2
+.B versions
+returns a list, the latest first, of tables with
+.BR version_id ,
+.BR latest ,
+.B marker
+(a delete marker),
+.BR size ,
+.B etag
+and
+.BR mtime_ms .
+.B restore
+returns
+.BR true .
+.IP \(bu 2
+.B sessions
+returns a list of tables with
+.B id
+and the session's
+.BR user ,
+.BR address ,
+.BR protocol ,
+.BR security ,
+.BR opens ,
+.B since
+and
+.BR device ,
+as
+.B socketley <storage> sessions
+shows them;
+.B disconnect
+returns how many connections it ended.
 .IP \(bu 2
 .B list
 returns a table with
