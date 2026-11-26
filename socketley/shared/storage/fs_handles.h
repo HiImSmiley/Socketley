@@ -118,6 +118,11 @@ struct open_ask
     // file's (smbtorture smb2.lease.request, smb2.oplock.stream1) and no object behind it, its bytes being the
     // protocol's.
     std::string stream;
+    // The open found no file of the name and makes it (new_name); a CREATE that must make it (only_new). Two that
+    // both found it free are told apart here, where every open is entered in turn: the second is refused `exists`
+    // (only_new) or told the file existed (open_got::existed) -- smbtorture smb2.create.multi, smb2.create.mkdir-dup.
+    bool new_name{false};
+    bool only_new{false};
 };
 // The table's key of `key`'s open as `ask` names it: the file's, or one of its named streams'.
 inline std::string table_key(std::string key, const open_ask& ask)
@@ -145,6 +150,8 @@ struct open_got
     uint64_t size{0};
     int64_t  mtime_ms{0};
     uint32_t mtime_sub_ns{0};
+    // An open of a new name (open_ask::new_name) that found the name another open had made before it.
+    bool     existed{false};
 };
 
 // A key's locks and leases as shard 0 tells every shard of them, and read back; false for bytes that are no such

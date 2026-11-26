@@ -542,6 +542,15 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         return fs_err::delete_pending;
     const uint32_t uses = ask.uses & use_all, shares = ask.shares & use_all;
     const std::string k(key);
+    // A name two opens both found free is the first one's: the second CREATE is refused, an OPEN_IF finds it made.
+    bool existed = false;
+    if (ask.new_name)
+        if (const auto made = m_opens.find(k); made != m_opens.end() && !made->second.empty())
+        {
+            if (ask.only_new)
+                return fs_err::exists;
+            existed = true;
+        }
     // An open that deletes the file meets every open of its named streams: one that does not share deleting refuses
     // it (MS-FSA 2.1.5.1.2: a stream's open keeps its file).
     if ((uses & use_delete) && file.size() == key.size())
@@ -689,6 +698,7 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     if (conflict)
         return fs_err::sharing;
     got = {};
+    got.existed = existed;
     std::string held;
     // A lease of another file of no state is still a lease. A directory's is a lease alone (no oplock), of reads and
     // handles: what is written in it is its files'.

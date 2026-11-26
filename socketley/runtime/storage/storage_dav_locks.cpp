@@ -592,7 +592,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 !r.bytes(ask.lease.key, 64) || !r.u32(ask.lease.want) || !r.u32(epoch) ||
                 !r.flag(ask.lease.level_only) || !r.flag(ask.overwrite) || !r.flag(ask.directory) ||
                 !r.flag(ask.may_wait) || !r.flag(ask.not_stat) || !r.flag(ask.not_stat_oplock) || !r.flag(ask.waited) || !r.flag(ask.delete_on_close) || !r.bytes(ask.app, 16) || !r.flag(ask.app_versioned) || !r.u64(ask.app_high) ||
-                !r.u64(ask.app_low) || !r.bytes(ask.client, 16))
+                !r.u64(ask.app_low) || !r.bytes(ask.client, 16) || !r.flag(ask.new_name) || !r.flag(ask.only_new))
                 break;
             ask.lease.epoch = static_cast<uint16_t>(epoch);
             fs::open_got got;
@@ -607,6 +607,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             w.u32(got.epoch);
             w.flag(got.breaking);
             w.flag(!got.flush.empty());
+            w.flag(got.existed);
             std::string out = err_reply(s) + w.take();
             // An open of the instance closed for this one changed what the key holds (its ranges too).
             // The opens closed for this one's application instance are told so once what they wrote is committed
@@ -1000,6 +1001,8 @@ std::string storage_run::open_call(std::string_view bucket_key, uint64_t id, con
     bw.u64(ask.app_high);
     bw.u64(ask.app_low);
     bw.bytes(ask.client);
+    bw.flag(ask.new_name);
+    bw.flag(ask.only_new);
     return "H" + bw.take();
 }
 

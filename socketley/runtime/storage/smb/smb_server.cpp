@@ -4303,6 +4303,10 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             ask.not_stat = (q.desired_access & ~stat_access) != 0;
             ask.not_stat_oplock = (q.desired_access & ~stat_access_oplock) != 0;
             ask.delete_on_close = !dir && (q.options & opt_delete_on_close);
+            // A name it found free is the first CREATE's that the table enters: another made at once is refused or
+            // opened (smbtorture smb2.create.multi, smb2.create.mkdir-dup).
+            ask.new_name = action == action_created;
+            ask.only_new = q.disposition == disp_create;
             // A CREATE may wait anywhere in its compound: the related requests after it wait with it.
             ask.may_wait = true;
             lease_ctx asked;
@@ -4489,7 +4493,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     now.attrs = o.n.attrs = asked_attrs;
                 }
             create_resp a;
-            a.action = action;
+            a.action = got.existed && action == action_created ? action_opened : action;
             a.basics = basics_of(now);
             a.id = o.id;
             if (o.durable)

@@ -6105,7 +6105,8 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
         bytes::reader r(more);
         uint32_t epoch = 0;
         if (e == fs::fs_err::ok &&
-            (!r.u32(got.lease_state) || !r.u32(epoch) || !r.flag(got.breaking) || !r.flag(got.flushed)))
+            (!r.u32(got.lease_state) || !r.u32(epoch) || !r.flag(got.breaking) || !r.flag(got.flushed) ||
+             !r.flag(got.existed)))
             e = fs::fs_err::io;
         got.epoch = static_cast<uint16_t>(epoch);
         if (e != fs::fs_err::ok)

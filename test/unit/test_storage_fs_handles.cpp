@@ -893,3 +893,28 @@ TEST_CASE("a named stream set to be removed is pending until its last close, whi
     CHECK(t.admit(sk, 3, stream, 0, got, br) == fs_err::ok);
     CHECK(t.admit("b/f", 4, asking(use_read, use_all), 0, got, br) == fs_err::ok);
 }
+
+TEST_CASE("two opens that both found a name free: the first entered has it, a second CREATE is refused and an OPEN_IF "
+          "finds it made (smbtorture smb2.create.multi, smb2.create.mkdir-dup)")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    open_ask first = asking(use_read | use_write, use_all);
+    first.new_name = true;
+    first.only_new = true;
+    REQUIRE(t.admit("b/new.txt", 1, first, 0, got, br) == fs_err::ok);
+    CHECK_FALSE(got.existed);
+    // Before, the second was admitted beside it, and both answered CREATED.
+    open_got second;
+    CHECK(t.admit("b/new.txt", 2, first, 0, second, br) == fs_err::exists);
+    open_ask open_if = first;
+    open_if.only_new = false;
+    open_got third;
+    REQUIRE(t.admit("b/new.txt", 3, open_if, 0, third, br) == fs_err::ok);
+    CHECK(third.existed);
+    // A name nobody holds is new to the next one.
+    open_got fourth;
+    REQUIRE(t.admit("b/other.txt", 4, open_if, 0, fourth, br) == fs_err::ok);
+    CHECK_FALSE(fourth.existed);
+}
