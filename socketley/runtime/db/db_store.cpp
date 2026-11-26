@@ -43,16 +43,10 @@ error fail(int status, std::string_view code, std::string message)
     return error{status, std::string(code), std::move(message)};
 }
 
-// How deep a value nests, the object it is in counting as none, which json_reader's bound is measured against.
-size_t depth_of(const jvalue& v)
-{
-    size_t d = 0;
-    for (const auto& i : v.items)
-        d = std::max(d, 1 + depth_of(i));
-    for (const auto& [k, m] : v.members)
-        d = std::max(d, 1 + depth_of(m));
-    return d;
-}
+// How deep a document may nest: what db's readers read (json_reader's default, json_max_depth), so a document a patch
+// deepened is held to what is read back.  db's own value; the depth itself is measured as everywhere,
+// json::nesting_depth (shared/json/json_doc.h, the one decision on nesting in shared/util/nesting.h).
+constexpr int db_document_depth = socketley::json::json_max_depth;
 
 bool is_integer(const jvalue& v)
 {
@@ -2092,9 +2086,8 @@ bool store::write(const principal& who, std::vector<write_op>& ops, std::string&
             nd.owner = who.sub;
         nd.v = old ? old->v + 1 : 1;
         nd.seq = seq;
-        if (depth_of(op.body) > socketley::json::json_max_depth)
-            return refuse(fail(400, "too_deep", "a document nests at most " +
-                                                    std::to_string(socketley::json::json_max_depth) + " deep"));
+        if (socketley::json::nesting_depth(op.body, db_document_depth) > db_document_depth)
+            return refuse(fail(400, "too_deep", "a document nests at most " + std::to_string(db_document_depth) + " deep"));
         // Written once into a buffer kept for it and copied out at its size, rather than grown from nothing.
         m_json.clear();
         json::write_into(m_json, op.body);
