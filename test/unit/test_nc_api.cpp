@@ -71,3 +71,61 @@ TEST_CASE("OCS's statuscode is 100 in v1 and 200 in v2, the failure's own otherw
     CHECK(permissions(false, true) == "RGDNVW");
     CHECK(permissions(true, true) == "RGDNVCK");
 }
+
+TEST_CASE("the trash's and the versions' paths: an item names where it was and when, a version its file id")
+{
+    using k = history_path::kind;
+    CHECK(parse_history(true, "trash").k == k::trash);
+    CHECK(parse_history(true, "trash/").k == k::trash);
+    // An item's name as trash_item_name writes it, decoded as classify gives it.
+    const std::string name = trash_item_name("fotos", "Urlaub 2026/a.d1.txt", 1764000000);
+    CHECK(name == "fotos%2FUrlaub%202026%2Fa.d1.txt.d1764000000");
+    const target t = classify("/remote.php/dav/trashbin/ann/trash/" + name);
+    REQUIRE(t.r == route::trashbin);
+    const history_path item = parse_history(true, t.rest);
+    CHECK(item.k == k::trash_item);
+    CHECK(item.place == "fotos");
+    CHECK(item.key == "Urlaub 2026/a.d1.txt");
+    CHECK(item.deleted == 1764000000);
+    CHECK(parse_history(true, "restore/a.txt").k == k::trash_restore);
+    for (const char* bad : {"trash/fotos.d5", "trash/fotos/a", "trash/fotos/a.dx", "trash//a.d5", "other", "restore/"})
+        CHECK_MESSAGE(parse_history(true, bad).k == k::none, bad);
+
+    const history_path vs = parse_history(false, "versions/12345");
+    CHECK(vs.k == k::versions);
+    CHECK(vs.file_id == 12345);
+    const history_path v = parse_history(false, "versions/12345/3f2a");
+    CHECK(v.k == k::version);
+    CHECK(v.version == "3f2a");
+    CHECK(parse_history(false, "restore/target").k == k::version_restore);
+    for (const char* bad : {"versions", "versions/x", "versions/0", "versions/1/a/b", "versions/99999999999999999999999"})
+        CHECK_MESSAGE(parse_history(false, bad).k == k::none, bad);
+}
+
+TEST_CASE("a trash item's properties name the file, where it was and when; a version's its size, time and ETag")
+{
+    const std::string p = trash_props("fotos", "a/b<c>.txt", 1764000000, 5, 42, false);
+    CHECK(p.find("<nc:trashbin-filename xmlns:nc=\"http://nextcloud.org/ns\">b&lt;c&gt;.txt</nc:trashbin-filename>") !=
+          std::string::npos);
+    CHECK(p.find(">fotos/a/b&lt;c&gt;.txt</nc:trashbin-original-location>") != std::string::npos);
+    CHECK(p.find(">1764000000</nc:trashbin-deletion-time>") != std::string::npos);
+    CHECK(p.find("<D:getcontentlength>5</D:getcontentlength>") != std::string::npos);
+    CHECK(p.find(">42</oc:fileid>") != std::string::npos);
+    const std::string v = version_props(7, 1764000000000, "\"e1\"", "");
+    CHECK(v.find("<D:getlastmodified>Mon, 24 Nov 2025 16:00:00 GMT</D:getlastmodified>") != std::string::npos);
+    CHECK(v.find("<D:getetag>&quot;e1&quot;</D:getetag>") != std::string::npos);
+    CHECK(v.find("application/octet-stream") != std::string::npos);
+}
+
+TEST_CASE("a picture or a video has a preview, as wide as the smallest still that covers what is asked")
+{
+    CHECK(previewable("image/jpeg"));
+    CHECK(previewable("video/mp4"));
+    CHECK_FALSE(previewable("text/plain"));
+    CHECK_FALSE(previewable(""));
+    CHECK(preview_width(0, 0) == 256);
+    CHECK(preview_width(32, 32) == 64);
+    CHECK(preview_width(250, 300) == 320);
+    CHECK(preview_width(1280, 720) == 1280);
+    CHECK(preview_width(4000, 10) == 1920);
+}

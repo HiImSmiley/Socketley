@@ -1,8 +1,12 @@
 #include "nc_api.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
 
+#include "../../../shared/http/dav_xml.h"
 #include "../../../shared/json/json_escape.h"
+#include "../../../shared/util/xml_doc.h"
 
 namespace socketley::storage::nextcloud
 {
@@ -202,6 +206,136 @@ std::string oc_props(uint64_t file_id, bool directory, bool writable, uint64_t s
     x += "<oc:size xmlns:oc=\"http://owncloud.org/ns\">" + std::to_string(size) + "</oc:size>";
     x += "<nc:has-preview xmlns:nc=\"http://nextcloud.org/ns\">" + std::string(preview ? "true" : "false") +
          "</nc:has-preview>";
+    return x;
+}
+
+namespace
+{
+
+std::string xml_escape(std::string_view in)
+{
+    std::string out;
+    xml::escape_to(out, in, true);
+    return out;
+}
+
+}   // namespace
+
+bool previewable(std::string_view content_type)
+{
+    return content_type.starts_with("image/") || content_type.starts_with("video/");
+}
+
+uint64_t preview_width(uint64_t x, uint64_t y)
+{
+    const uint64_t want = std::max(x, y);
+    if (want == 0)
+        return 256;
+    for (const uint64_t w : {64, 128, 256, 320, 480, 640, 960, 1280})
+        if (w >= want)
+            return w;
+    return 1920;
+}
+
+history_path parse_history(bool trashbin, std::string_view rest)
+{
+    history_path h;
+    using k = history_path::kind;
+    const auto digits = [](std::string_view v, auto& out)
+    {
+        if (v.empty() || v.size() > 20 || v.find_first_not_of("0123456789") != std::string_view::npos)
+            return false;
+        const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
+        return ec == std::errc{} && end == v.data() + v.size();
+    };
+    if (!rest.empty() && rest.back() == '/')
+        rest.remove_suffix(1);
+    if (trashbin)
+    {
+        if (rest == "trash")
+            h.k = k::trash;
+        else if (rest.starts_with("restore/") && rest.size() > 8)
+            h.k = k::trash_restore;
+        else if (rest.starts_with("trash/"))
+        {
+            // "<place>/<key>.d<seconds>": the place its first name, the key the rest.
+            const std::string_view item = rest.substr(6);
+            const size_t d = item.rfind(".d");
+            const size_t slash = item.find('/');
+            if (d != std::string_view::npos && slash != std::string_view::npos && slash > 0 && slash + 1 < d &&
+                digits(item.substr(d + 2), h.deleted))
+            {
+                h.k = k::trash_item;
+                h.place = std::string(item.substr(0, slash));
+                h.key = std::string(item.substr(slash + 1, d - slash - 1));
+            }
+        }
+        return h;
+    }
+    if (rest == "restore" || rest.starts_with("restore/"))
+    {
+        h.k = k::version_restore;
+        return h;
+    }
+    if (!rest.starts_with("versions/"))
+        return h;
+    rest.remove_prefix(9);
+    const size_t slash = rest.find('/');
+    if (!digits(rest.substr(0, slash), h.file_id) || h.file_id == 0)
+        return h;
+    if (slash == std::string_view::npos)
+        h.k = k::versions;
+    else if (slash + 1 < rest.size() && rest.find('/', slash + 1) == std::string_view::npos)
+    {
+        h.k = k::version;
+        h.version = std::string(rest.substr(slash + 1));
+    }
+    return h;
+}
+
+std::string trash_item_name(std::string_view place, std::string_view key, int64_t deleted_secs)
+{
+    static constexpr char hexd[] = "0123456789ABCDEF";
+    const std::string path = std::string(place) + "/" + std::string(key);
+    std::string o;
+    for (const unsigned char ch : path)
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' ||
+            ch == '_' || ch == '.' || ch == '~')
+            o += static_cast<char>(ch);
+        else
+        {
+            o += '%';
+            o += hexd[ch >> 4];
+            o += hexd[ch & 15];
+        }
+    return o + ".d" + std::to_string(deleted_secs);
+}
+
+std::string trash_props(std::string_view place, std::string_view key, int64_t deleted_secs, uint64_t size,
+                        uint64_t file_id, bool directory)
+{
+    const size_t slash = key.rfind('/');
+    const std::string_view leaf = slash == std::string_view::npos ? key : key.substr(slash + 1);
+    std::string x = "<D:resourcetype>" + std::string(directory ? "<D:collection/>" : "") + "</D:resourcetype>";
+    x += "<D:getcontentlength>" + std::to_string(size) + "</D:getcontentlength>";
+    x += "<nc:trashbin-filename xmlns:nc=\"http://nextcloud.org/ns\">" + xml_escape(leaf) +
+         "</nc:trashbin-filename>";
+    x += "<nc:trashbin-original-location xmlns:nc=\"http://nextcloud.org/ns\">" +
+         xml_escape(std::string(place) + "/" + std::string(key)) + "</nc:trashbin-original-location>";
+    x += "<nc:trashbin-deletion-time xmlns:nc=\"http://nextcloud.org/ns\">" + std::to_string(deleted_secs) +
+         "</nc:trashbin-deletion-time>";
+    x += "<oc:fileid xmlns:oc=\"http://owncloud.org/ns\">" + std::to_string(file_id) + "</oc:fileid>";
+    x += "<oc:id xmlns:oc=\"http://owncloud.org/ns\">" + oc_id(file_id) + "</oc:id>";
+    return x;
+}
+
+std::string version_props(uint64_t size, int64_t mtime_ms, std::string_view etag, std::string_view content_type)
+{
+    std::string x = "<D:resourcetype/><D:getcontentlength>" + std::to_string(size) + "</D:getcontentlength>";
+    x += "<D:getlastmodified>" + http::dav::http_date_ms(mtime_ms) + "</D:getlastmodified>";
+    x += "<D:getetag>" + xml_escape(etag) + "</D:getetag>";
+    x += "<D:getcontenttype>" + xml_escape(content_type.empty() ? "application/octet-stream" : content_type) +
+         "</D:getcontenttype>";
     return x;
 }
 

@@ -64,7 +64,41 @@ std::string permissions(bool directory, bool writable);
 // The id Nextcloud's clients know a server instance by, in oc:id.
 inline constexpr std::string_view instance_id = "ocsocketley";
 
+// Whether a file of `content_type` has a preview (nc:has-preview): a picture or a video, which /~media/ makes one of.
+bool previewable(std::string_view content_type);
+// The width of the still a preview of `x` by `y` asks for: the smallest of /~media/'s widths that covers both, 256
+// where neither is given.
+uint64_t preview_width(uint64_t x, uint64_t y);
+
 // A key's file id in oc:id form: eight digits at least, then the instance.
 std::string oc_id(uint64_t file_id);
+
+// What a path under trashbin/<user>/ or versions/<user>/ (target::rest) asks for.
+struct history_path
+{
+    enum class kind : uint8_t
+    {
+        none,
+        trash,          // trash: the user's deleted files
+        trash_item,     // trash/<item>: one of them, `place` and `key` where it was, `deleted` when
+        trash_restore,  // restore/<name>: where a MOVE of an item brings it back
+        versions,       // versions/<fileid>: a file's earlier versions
+        version,        // versions/<fileid>/<version>: one of them
+        version_restore,  // restore[/target]: where a COPY or MOVE of a version makes it the file's
+    };
+    kind        k{kind::none};
+    std::string place, key, version;
+    uint64_t    file_id{0};
+    int64_t     deleted{0};
+};
+history_path parse_history(bool trashbin, std::string_view rest);
+
+// A trash item's last name (percent-encoded, one segment): where it was, "<place>/<key>", and the second it was
+// deleted at after ".d", as Nextcloud names one.
+std::string trash_item_name(std::string_view place, std::string_view key, int64_t deleted_secs);
+// The properties of a trash item and of an earlier version, as a PROPFIND's prop holds them.
+std::string trash_props(std::string_view place, std::string_view key, int64_t deleted_secs, uint64_t size,
+                        uint64_t file_id, bool directory);
+std::string version_props(uint64_t size, int64_t mtime_ms, std::string_view etag, std::string_view content_type);
 
 }   // namespace socketley::storage::nextcloud

@@ -1203,6 +1203,16 @@ public:
     bool nc_request(const std::shared_ptr<conn>& c);
     void nc_body(const std::shared_ptr<conn>& c);
     void nc_history(const std::shared_ptr<conn>& c, const nextcloud::target& t);
+    // The bucket of the user's that holds the file of id `fid` and its key there, both empty when none does.
+    void nc_find_id(const std::shared_ptr<conn>& c, uint64_t fid, std::function<void(std::string, std::string)> cb);
+    // A file's earlier versions as the versions view lists them (`base` the user's root of it).
+    void nc_versions(const std::shared_ptr<conn>& c, std::string base, uint64_t fid);
+    // The user's deleted files in every bucket it lists that keeps versions, as the trash view lists them; with
+    // `purge`, each of them removed with all its versions instead (an emptied trash).
+    void nc_trash(const std::shared_ptr<conn>& c, std::string base, bool purge);
+    // Every version of `key` removed, a file in the trash deleted for good.
+    void nc_purge_key(const std::shared_ptr<conn>& c, std::string bucket, std::string key,
+                      std::function<void(int)> done);
     void nc_upload(const std::shared_ptr<conn>& c, std::string user, std::string rest);
     // The chunks under `chunks` of `bucket`, in order, made the file `key` by the file layer, then removed.
     void nc_assemble(const std::shared_ptr<conn>& c, std::string bucket, std::string chunks, std::string key);

@@ -4943,7 +4943,8 @@ project "test_nc_api"
         "socketley"
     }
 
-    files { "test/unit/test_nc_api.cpp", "socketley/runtime/storage/nextcloud/nc_api.cpp" }
+    files { "test/unit/test_nc_api.cpp", "socketley/runtime/storage/nextcloud/nc_api.cpp",
+            "socketley/shared/http/dav_xml.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

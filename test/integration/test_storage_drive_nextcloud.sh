@@ -16,7 +16,10 @@
 #   * remote.php not the user's files (another user's reachable), without
 #     oc:fileid/oc:permissions, or a folder ETag that never changes (the
 #     desktop client then never looks inside)
-#   * chunks put together out of order, or kept after the file was made, or an abandoned upload's kept for ever
+#   * chunks put together out of order, or kept after the file was made, or an abandoned upload's kept for ever, or a
+#     cancelled one's (DELETE without a Destination) kept at all
+#   * a file's earlier versions not listed, not readable or not restored; a deleted file missing from the trash, not
+#     brought back by a MOVE, or kept after a DELETE of it
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -104,6 +107,49 @@ sleep 3
 code -u "$ANN" -X MKCOL -H "Destination: $F/fotos/next.bin" "$U/remote.php/dav/uploads/ann/next-1" >/dev/null
 for _ in $(seq 1 50); do [ "$(chunks)" = 0 ] && break; sleep 0.1; done
 check "and goes when the next upload begins after its time" "$(chunks)" 0
+
+# An upload given up with a DELETE that names no Destination (the apps' cancel): its chunks go at once.
+UP3="$U/remote.php/dav/uploads/ann/cancelled-1"
+D3="Destination: $F/fotos/cancelled.bin"
+code -u "$ANN" -X MKCOL -H "$D3" "$UP3" >/dev/null
+code -u "$ANN" -X PUT -H "$D3" --data-binary @"$T/c3" "$UP3/00001" >/dev/null
+check "a cancelled upload's chunk lies in the bucket" "$(chunks)" 1
+check "its DELETE without a Destination is taken" "$(code -u "$ANN" -X DELETE "$UP3")" 204
+for _ in $(seq 1 50); do [ "$(chunks)" = 0 ] && break; sleep 0.1; done
+check "and its chunk is gone" "$(chunks)" 0
+
+# The versions and the trash, in a bucket that keeps versions.
+s3 "$ANN" -o /dev/null -X PUT "$U/docs"
+s3 "$ANN" -o /dev/null -X PUT "$U/docs?versioning" -d '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>'
+code -u "$ANN" -X PUT --data-binary 'first words' "$F/docs/v.txt" >/dev/null
+code -u "$ANN" -X PUT --data-binary 'second words' "$F/docs/v.txt" >/dev/null
+fid=$(nc -u "$ANN" -X PROPFIND -H 'Depth: 0' --data "$props" "$F/docs/v.txt" | grep -o '<oc:fileid[^>]*>[0-9]*' | grep -o '[0-9]*$')
+VS="$U/remote.php/dav/versions/ann/versions/$fid"
+vlist=$(nc -u "$ANN" -X PROPFIND -H 'Depth: 1' "$VS")
+vhref=$(grep -o "<D:href>/remote.php/dav/versions/ann/versions/$fid/[^<]*" <<<"$vlist" | sed 's/<D:href>//' | head -1)
+check "the versions view lists the file's one earlier version" \
+    "$(grep -o "<D:href>/remote.php/dav/versions/ann/versions/$fid/[^<]*" <<<"$vlist" | wc -l | tr -d ' ')" 1
+check "with its size" "$(grep -o '<D:getcontentlength>[0-9]*' <<<"$vlist" | tail -1 | grep -o '[0-9]*$')" 11
+check "which reads as it was" "$(nc -u "$ANN" "$U$vhref")" "first words"
+check "a COPY to restore/target makes it the file's again" \
+    "$(code -u "$ANN" -X COPY -H "Destination: $U/remote.php/dav/versions/ann/restore/target" "$U$vhref") $(s3 "$ANN" "$U/docs/v.txt")" \
+    "204 first words"
+check "a file id that is no file's is 404" "$(code -u "$ANN" -X PROPFIND -H 'Depth: 1' "$U/remote.php/dav/versions/ann/versions/1")" 404
+code -u "$ANN" -X PUT --data-binary 'binned' "$F/docs/gone.txt" >/dev/null
+code -u "$ANN" -X DELETE "$F/docs/gone.txt" >/dev/null
+TR="$U/remote.php/dav/trashbin/ann/trash"
+tlist=$(nc -u "$ANN" -X PROPFIND -H 'Depth: 1' "$TR")
+item=$(grep -o '<D:href>/remote.php/dav/trashbin/ann/trash/docs%2Fgone.txt.d[0-9]*' <<<"$tlist" | sed 's/<D:href>//' | head -1)
+check "the trash lists the deleted file where it was" \
+    "$([ -n "$item" ] && echo listed) $(grep -o '<nc:trashbin-original-location[^>]*>[^<]*' <<<"$tlist" | sed 's/.*>//' | grep -c '^docs/gone.txt$')" "listed 1"
+check "a MOVE of it to restore/ brings it back" \
+    "$(code -u "$ANN" -X MOVE -H "Destination: $U/remote.php/dav/trashbin/ann/restore/gone.txt" "$U$item") $(s3 "$ANN" "$U/docs/gone.txt")" \
+    "204 binned"
+code -u "$ANN" -X DELETE "$F/docs/gone.txt" >/dev/null
+item=$(nc -u "$ANN" -X PROPFIND -H 'Depth: 1' "$TR" | grep -o '<D:href>/remote.php/dav/trashbin/ann/trash/docs%2Fgone.txt.d[0-9]*' | sed 's/<D:href>//' | head -1)
+check "a DELETE of it removes it for good" "$(code -u "$ANN" -X DELETE "$U$item")" 204
+check "and nothing of it is left" "$(s3 "$ANN" "$U/docs?versions&prefix=gone.txt" | grep -c '<Key>gone.txt</Key>')" 0
+check "another user's trash is refused" "$(code -u "$ANN" -X PROPFIND -H 'Depth: 1' "$U/remote.php/dav/trashbin/ben/trash")" 403
 
 if command -v nextcloudcmd >/dev/null 2>&1; then
     mkdir -p "$T/sync"; echo 'made on the desktop' > "$T/sync/desk.txt"

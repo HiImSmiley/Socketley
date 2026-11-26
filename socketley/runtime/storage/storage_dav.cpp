@@ -1633,7 +1633,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                         if (e.key != prefix)
                             file_response(x, dav_href(bucket, e.key, v), last_name(e.key), e.meta,
                                           locks(e.key) + (c2->nextcloud ? nextcloud::oc_props(file_id_of(e.meta, bucket, e.key), false,
-                                                                                              writable, e.meta.size, false)
+                                                                                              writable, e.meta.size,
+                                                                                              nextcloud::previewable(e.meta.content_type.str()))
                                                                         : std::string()));
                 }
                 x += "</D:multistatus>";
@@ -1703,7 +1704,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             const bool writable = !(c2->dav_share && c2->dav_share->read_only);
             file_response(x, dav_href(bucket, key, c2->dav_share.get()), last_name(key), m,
                           dav_lockdiscovery(bucket, key, c2->dav_share.get()) + dead_xml(decode_dead(kept)) +
-                              (c2->nextcloud ? nextcloud::oc_props(file_id_of(m, bucket, key), false, writable, m.size, false)
+                              (c2->nextcloud ? nextcloud::oc_props(file_id_of(m, bucket, key), false, writable, m.size,
+                                                                 nextcloud::previewable(m.content_type.str()))
                                              : std::string()));
             x += "</D:multistatus>";
             app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");

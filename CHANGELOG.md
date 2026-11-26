@@ -118,6 +118,12 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- The Nextcloud clients' trash, versions and previews over a storage drive: `remote.php/dav/trashbin`
+  lists the deleted files of the user's versioned buckets, restores one (MOVE) and deletes one or
+  all for good (DELETE); `remote.php/dav/versions` lists a file's earlier versions, reads one and
+  makes it the file's again (COPY or MOVE to `restore/target`); `index.php/core/preview` is the
+  still the media pages make of a picture or a video. A chunked upload cancelled without a
+  Destination leaves no chunk behind.
 - Network drives and the mesh: a share file's `from = mesh:<node>[/tag:<t>]`
   offers a share to the addresses a mesh runtime of the daemon names, by the
   `whois` file each mesh node now writes beside its state at every netmap
