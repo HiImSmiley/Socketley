@@ -46,8 +46,10 @@ struct front_conn : http::server_conn
 {
     std::shared_ptr<link> l;
     // Whether the far end is the entrance or another process of this user, root or the daemon's account, whose
-    // X-Forwarded-For is believed: -1 until a request carries the field, then learnt once for the connection.
+    // X-Forwarded-For is believed: -1 until its first request, then learnt once for the connection.
     int8_t forwards{-1};
+    // What another local user's attempts are counted under, "uid <n>", so they bar him and not 127.0.0.1.
+    std::string local_user;
 };
 
 std::string_view header_of(std::string_view head, std::string_view name)
@@ -401,12 +403,21 @@ std::string control_run::client_of(http::server_conn& c, std::string_view head) 
     std::string ip = buf;
     // Only the entrance on this machine is trusted to name the client: a process of this user, root or the daemon's
     // account (peer_uid.h), not any local user who connects to the port and writes the header himself.
-    std::string_view xff = header_of(head, "x-forwarded-for");
-    if (!xff.empty() && socketley::is_entrance_hop(c.peer))
+    if (socketley::is_entrance_hop(c.peer))
     {
         auto& f = static_cast<front_conn&>(c);
         if (f.forwards < 0)
-            f.forwards = socketley::peer_forwards(c.fd, c.peer) ? 1 : 0;
+        {
+            uid_t uid = 0;
+            const bool known = socketley::local_peer_uid(c.fd, c.peer, uid);
+            f.forwards = known && socketley::peer_trusted(uid) ? 1 : 0;
+            if (known && f.forwards == 0)
+                f.local_user = "uid " + std::to_string(uid);
+        }
+        // Another user of this machine is a client of his own, or his refusals would bar everyone on 127.0.0.1.
+        if (!f.local_user.empty())
+            return f.local_user;
+        std::string_view xff = header_of(head, "x-forwarded-for");
         if (const size_t comma = xff.rfind(','); comma != std::string_view::npos)
             xff = xff.substr(comma + 1);
         ip_block b;

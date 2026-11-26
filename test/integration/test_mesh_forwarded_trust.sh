@@ -5,7 +5,8 @@
 # The address the field names is the one refused attempts count against; ten of them bar it for five minutes. The test
 # runs in a user namespace of two users (lib_userns_two.sh: uid 0 is this user, uid 1 another).
 #
-#   another      twelve refused requests of uid 1 in the name of 198.51.100.20 do not bar 198.51.100.20
+#   another      twelve refused requests of uid 1 in the name of 198.51.100.20 do not bar 198.51.100.20, nor this
+#                machine's own clients on 127.0.0.1: they count against uid 1, who is then barred himself
 #   this user    twelve of this user's in the name of 198.51.100.21 do, as the entrance's would
 set -uo pipefail
 
@@ -47,6 +48,9 @@ mine() { local i; for i in $(seq 12); do ask "$1" >/dev/null; done; }
 
 expect "another user is answered at all" "$(other 198.51.100.20 | cut -c1)" "4"
 expect "the address another user named is not barred by his refusals" "$(ask 198.51.100.20)" "404"
+expect "nor is 127.0.0.1, for this user's own clients" \
+    "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/.mesh/wg/none")" "404"
+expect "he is, himself" "$(other 198.51.100.22 | tail -c 4)" "429"
 mine 198.51.100.21
 expect "the address this user's process named is, as the entrance's clients are" "$(ask 198.51.100.21)" "429"
 
