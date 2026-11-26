@@ -899,13 +899,12 @@ public:
                         }
                     };
                     std::vector<uint32_t> rp;   // a right word's places in one document, read in place
-                    each_term_word(i, right, range, [&](size_t word) {
+                    // One right word: far fewer left documents than it has entries ("define" against "and", under
+                    // "a") are each looked up in them, ascending, as each_entry_in() does; otherwise its entries walked.
+                    const auto right_word = [&](size_t word) {
                         const size_t from = s.word_post[word], n = s.word_post[word + 1] - from;
                         if (n > 256 && lw.docs.size() * 32 < n)
                         {
-                            // Far fewer left documents than the right word has entries ("define" against "and",
-                            // under "a"): each looked up in them, ascending, as each_entry_in() does -- not every
-                            // entry of every word under a short start walked (W5's 'define a', 0.6 s first asked).
                             const size_t end = from + n;
                             size_t cur = from;
                             for (size_t le = 0; le < lw.docs.size() && cur < end; ++le)
@@ -934,7 +933,51 @@ public:
                             if (best[le])
                                 near(le, rw.pos_begin(e), rw.pos_end(e));
                         }
-                    });
+                    };
+                    // Words [wlo, whi) under the start: their entries stand together in the postings, so they are read
+                    // as one run, page by page in place, the places only of entries a left document holds -- not each
+                    // word's posting opened on its own (W5's cold pass: pair_costs 26 %, half of it posting_of and
+                    // the pages it asks for, tens of thousands of words under a letter).
+                    const auto right_run = [&](size_t wlo, size_t whi) {
+                        if (wlo >= whi)
+                            return;
+                        const size_t from = s.word_post[wlo], to = s.word_post[whi];
+                        if (from >= to)
+                            return;
+                        size_t k = from;
+                        s.post_doc.each(from, to, [&](uint32_t o) {
+                            const size_t e = k++;
+                            if (o < lo || o - lo >= entry_of.size())
+                                return;
+                            const uint32_t le = entry_of[o - lo];
+                            if (le == UINT32_MAX || !best[le])
+                                return;
+                            // Only a hit's bounds read, not the run's copied: a letter's run is millions of entries.
+                            const uint32_t a = s.post_pos.at(e), z = s.post_pos.at(e + 1);
+                            rp.clear();
+                            if (a < z)
+                                s.positions.each(a, z, [&rp](uint32_t p) { rp.push_back(p); });
+                            near(le, rp.data(), rp.data() + rp.size());
+                        });
+                    };
+                    if (const size_t at = s.first_word_at_or_after(right); at < s.words.size() && s.words[at] == right)
+                        right_word(at);
+                    if (range)
+                    {
+                        const auto under = prefix_range(right)[i];
+                        size_t run_from = under.first;
+                        for (size_t w = under.first; w < under.second; ++w)
+                        {
+                            const size_t n = s.word_post[w + 1] - s.word_post[w];
+                            if (n > 256 && lw.docs.size() * 32 < n)
+                            {
+                                right_run(run_from, w);
+                                right_word(w);
+                                run_from = w + 1;
+                            }
+                        }
+                        right_run(run_from, under.second);
+                    }
                     std::vector<ordinal> by[3];
                     for (size_t e = 0; e < lw.docs.size(); ++e)
                         if (best[e] < 3)
