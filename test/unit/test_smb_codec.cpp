@@ -332,6 +332,14 @@ TEST_CASE("CREATE with its contexts, and the answer with its own")
     bad = msg;
     bad[64 + 46] = static_cast<char>(name.size() - 1);
     CHECK_FALSE(parse_create(bad, r));
+    // A context's name of fewer than four bytes, which Windows answers INVALID_PARAMETER (smbtorture smb2.create.blob,
+    // "bad tag length"); four or more of any bytes is a context nobody knows, which is passed over.
+    for (const char len : {'\0', '\1', '\3'})
+    {
+        bad = msg;
+        bad[ctx_at + 6] = len;
+        CHECK_FALSE(parse_create(bad, r));
+    }
 
     create_resp a;
     a.action = action_created;

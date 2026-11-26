@@ -578,7 +578,8 @@ bool parse_create(std::string_view msg, create_req& out)
         const uint16_t name_off = le16(ctx, 4), nlen = le16(ctx, 6), data_off = le16(ctx, 10);
         const uint32_t dlen = le32(ctx, 12);
         const size_t whole = next ? next : ctx.size();
-        if (whole > ctx.size() || (next && (next % 8 || next < 16)) || name_off > whole || nlen > whole - name_off ||
+        // A name is four bytes at least (MS-SMB2 2.2.13.2; Windows answers a shorter one INVALID_PARAMETER).
+        if (whole > ctx.size() || (next && (next % 8 || next < 16)) || name_off > whole || nlen < 4 || nlen > whole - name_off ||
             (dlen && (data_off > whole || dlen > whole - data_off)))
             return false;
         create_context c;
