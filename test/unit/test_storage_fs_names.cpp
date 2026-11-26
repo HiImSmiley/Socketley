@@ -2,6 +2,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <chrono>
+#include <string>
+#include <vector>
+
 #include "shared/storage/fs_names.h"
 
 using namespace socketley::fs;
@@ -76,6 +80,109 @@ TEST_CASE("Windows' wildcards, DOS_STAR, DOS_QM and DOS_DOT among them, case bli
     // A long pattern of stars against a long name ends at once.
     CHECK_FALSE(dos_match(std::string(500, '*') + "z", std::string(255, 'a')));
     CHECK_FALSE(dos_match(std::string(2000, '?'), "x"));
+}
+
+namespace
+{
+
+// The matcher as it was written first, each (pattern, name) position asked once: what the rows are held to.
+struct reference
+{
+    std::string p, n;
+    size_t last_dot{std::string::npos};
+    std::vector<int> memo;
+
+    bool at(size_t i, size_t j)
+    {
+        int& m = memo[i * (n.size() + 1) + j];
+        if (m == 0)
+            m = step(i, j) ? 1 : 2;
+        return m == 1;
+    }
+    bool step(size_t i, size_t j)
+    {
+        if (i == p.size())
+            return j == n.size();
+        switch (p[i])
+        {
+            case '*':
+                return at(i + 1, j) || (j < n.size() && at(i, j + 1));
+            case '?':
+                return j < n.size() && at(i + 1, j + 1);
+            case '<':
+            {
+                const size_t stop = last_dot != std::string::npos && last_dot >= j ? last_dot + 1 : n.size();
+                for (size_t k = j; k <= stop; ++k)
+                    if (at(i + 1, k))
+                        return true;
+                return false;
+            }
+            case '>':
+                return j < n.size() && n[j] != '.' ? at(i + 1, j + 1) : at(i + 1, j);
+            case '"':
+                return j < n.size() && n[j] == '.' ? at(i + 1, j + 1) : j == n.size() && at(i + 1, j);
+            default:
+                return j < n.size() && p[i] == n[j] && at(i + 1, j + 1);
+        }
+    }
+    static bool match(const std::string& pattern, const std::string& name)
+    {
+        if (pattern == "*" || pattern == "<")
+            return true;
+        reference r{pattern, name, name.rfind('.'), std::vector<int>((pattern.size() + 1) * (name.size() + 1), 0)};
+        return r.at(0, 0);
+    }
+};
+
+}   // namespace
+
+TEST_CASE("a pattern taken apart once matches as the first matcher did, for every short pattern and name of its letters")
+{
+    // Every pattern of up to 5 and every name of up to 5 of these: 9^5 by 3^5 pairs and their shorter ones.
+    const std::string in_pattern = "ab.*?<>\"", in_name = "ab.";
+    std::vector<std::string> patterns{""}, names{""};
+    for (size_t at = 0, len = 0; len < 5; ++len)
+        for (const size_t end = patterns.size(); at < end; ++at)
+            for (const char c : in_pattern)
+                patterns.push_back(patterns[at] + c);
+    for (size_t at = 0, len = 0; len < 5; ++len)
+        for (const size_t end = names.size(); at < end; ++at)
+            for (const char c : in_name)
+                names.push_back(names[at] + c);
+    size_t differ = 0, matched = 0;
+    for (const std::string& p : patterns)
+    {
+        dos_pattern prepared(p, true);
+        for (const std::string& n : names)
+        {
+            const bool want = reference::match(p, n);
+            matched += want;
+            differ += prepared.matches(n) != want;
+        }
+    }
+    CHECK(differ == 0);
+    CHECK(matched > 100000);
+}
+
+TEST_CASE("a pattern of DOS_STARs costs a name pattern times name steps, and one longer than a name matches nothing "
+          "(audit full-1 M1: 1023 '<' and 255 letters were 33 million steps for each name of a listing)")
+{
+    const std::string name(255, 'a');
+    // As long as a pattern may be: answered for a thousand names in well under the second one name took.
+    dos_pattern hostile(std::string(254, '<') + "\x01");
+    const auto start = std::chrono::steady_clock::now();
+    size_t hits = 0;
+    for (int i = 0; i < 1000; ++i)
+        hits += hostile.matches(name);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    CHECK(hits == 0);
+    CHECK(ms < 2000);
+    // Longer than a name may be it is no listing's, whatever it is made of; runs of '*' count once.
+    CHECK_FALSE(dos_match(std::string(1023, '<') + "\x01", name));
+    CHECK_FALSE(dos_match(std::string(256, '?'), name));
+    CHECK(dos_match(std::string(2000, '*') + "a", name));
+    CHECK(dos_match(std::string(255, '?'), name));
+    CHECK(dos_match(std::string(255, '>'), "short"));
 }
 
 TEST_CASE("FILETIME and milliseconds since 1970")

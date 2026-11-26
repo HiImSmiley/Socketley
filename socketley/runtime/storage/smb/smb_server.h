@@ -25,6 +25,7 @@
 #include "smb_info.h"
 #include "smb_rpc.h"
 #include "../../../shared/storage/fs_backing.h"
+#include "../../../shared/storage/fs_names.h"
 
 namespace socketley::storage::smb
 {
@@ -231,6 +232,12 @@ public:
     static constexpr size_t   max_signing_in   = 4;
     static constexpr size_t   max_signin_bytes = 1024;
     static constexpr uint64_t signin_ms        = 10000;
+    // Before a session of the connection was valid (audit full-1 M5): a frame is a NEGOTIATE or a SESSION_SETUP, whose
+    // token is at most 64 KiB, and a connection with no session, never one or none any more, ends after this long.
+    static constexpr size_t   max_frame_signing_in = 128 * 1024;
+    static constexpr uint64_t sessionless_ms       = 60000;
+    // Past it a WRITE to a pipe is refused until its answers are read; no answer of \srvsvc or \lsarpc is as long.
+    static constexpr size_t   max_pipe_unread      = 256 * 1024;
     // The most message ids a client may hold unused at once, and what a session or a connection may hold besides
     // (share_P76 9.3, audit R12-H10): each past it is INSUFFICIENT_RESOURCES.
     static constexpr uint64_t credits_window    = 8192;
@@ -246,6 +253,8 @@ public:
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
+    // The longest frame the connection takes now: a signed-in client's, or a sign-in's.
+    size_t frame_max() const { return m_had_session ? max_frame : max_frame_signing_in; }
     size_t opens() const { return m_opens.size(); }
     size_t leased_keys() const { return m_lease_opens.size(); }
     size_t pending() const { return m_pending.size(); }
@@ -405,6 +414,8 @@ private:
         bool       listing_more{false};
         std::string list_after;
         std::string pattern;
+        // The listing's pattern, taken apart once for all its names.
+        fs::dos_pattern matcher;
         // IPC$'s \srvsvc, and what it answered that the client has not read yet.
         std::shared_ptr<rpc::pipe> pipe;
         std::string pipe_out;
@@ -432,6 +443,8 @@ private:
         uint32_t   watch_filter{0};
         uint32_t   notify_cap{0};
         std::vector<std::pair<uint32_t, std::string>> notify_events;
+        // The bytes build_notify_info makes of them, counted as each comes.
+        size_t     notify_bytes{0};
         bool       notify_over{false};
         std::deque<std::pair<uint64_t, uint32_t>> notify_queue;
     };
@@ -856,6 +869,9 @@ private:
     bool                 m_wan{false};
     // When the connection was taken, which it has a bound to negotiate in.
     uint64_t             m_born_ms{0};
+    // Whether a session of it was ever valid, and when one last was (0: never).
+    bool                 m_had_session{false};
+    uint64_t             m_session_seen_ms{0};
     // 3.1.1's hash over NEGOTIATE, which each session's starts from.
     std::string          m_preauth;
     // What a 3.0 client's VALIDATE_NEGOTIATE_INFO is checked against.

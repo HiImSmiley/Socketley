@@ -300,7 +300,7 @@ private:
         {
             const std::string_view rest = std::string_view(c.in).substr(c.off);
             size_t len = 0;
-            const frame_status f = frame_length(rest, max_frame, len);
+            const frame_status f = frame_length(rest, connection::max_frame_signing_in, len);
             if (f == frame_status::need_more || (f == frame_status::ok && rest.size() < 4 + len))
                 return;
             const std::string_view fr = f == frame_status::ok ? rest.substr(4, len) : std::string_view{};
@@ -320,7 +320,7 @@ private:
             }
             const std::string_view rest = std::string_view(c.in).substr(c.off);
             size_t len = 0;
-            const frame_status f = frame_length(rest, max_frame, len);
+            const frame_status f = frame_length(rest, c.smb->frame_max(), len);
             if (f == frame_status::need_more || (f == frame_status::ok && rest.size() < 4 + len))
                 break;
             if (f == frame_status::bad)
@@ -584,7 +584,7 @@ bool listener::route(const std::shared_ptr<http::server_conn>& sc)
 {
     auto* c = static_cast<conn*>(sc.get());
     size_t len = 0;
-    const frame_status f = frame_length(c->in, max_frame, len);
+    const frame_status f = frame_length(c->in, connection::max_frame_signing_in, len);
     if (f == frame_status::need_more || (f == frame_status::ok && c->in.size() < 4 + len))
         return false;
     const std::string_view fr = f == frame_status::ok ? c->in.view(4, len) : std::string_view{};
@@ -873,7 +873,7 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
     while (http::conn_server::takes_more(*c) && !c->smb->busy())
     {
         size_t len = 0;
-        const frame_status f = frame_length(c->in, max_frame, len);
+        const frame_status f = frame_length(c->in, c->smb->frame_max(), len);
         if (f == frame_status::need_more || (f == frame_status::ok && c->in.size() < 4 + len))
             break;
         if (f == frame_status::bad)

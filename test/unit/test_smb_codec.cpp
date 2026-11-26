@@ -537,4 +537,13 @@ TEST_CASE("CHANGE_NOTIFY's entries are 4-byte aligned, chained by NextEntryOffse
     CHECK(info.substr(36 + 6, 2) == std::string("\\\0", 2));
     CHECK(info.size() == 36 + 20);
     CHECK(build_notify_info({}).empty());
+    // Counted as each change comes, the length is the answer's: with the padding between, and none after the last.
+    std::vector<std::pair<uint32_t, std::string>> many;
+    size_t counted = 0;
+    for (const char* name : {"a", "sub/bb.txt", "\xC3\xBC" "ber.docx", "\xF0\x9F\x98\x80", "abc", "\xFF not a name"})
+    {
+        many.emplace_back(action_renamed_new, name);
+        counted = notify_info_size(counted, name);
+        CHECK(counted == build_notify_info(many).size());
+    }
 }

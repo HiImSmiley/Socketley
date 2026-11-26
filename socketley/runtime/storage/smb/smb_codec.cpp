@@ -867,6 +867,14 @@ std::string build_notify_info(const std::vector<std::pair<uint32_t, std::string>
     return out;
 }
 
+size_t notify_info_size(size_t had, std::string_view name)
+{
+    std::string u16;
+    if (!socketley::unicode::to_utf16le(name, u16))
+        return had;
+    return (had + 3) / 4 * 4 + 12 + u16.size();
+}
+
 bool parse_lease_ctx(std::string_view d, lease_ctx& out)
 {
     if (d.size() != 32 && d.size() != 52)

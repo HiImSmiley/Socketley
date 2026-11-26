@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <openssl/sha.h>
 
@@ -62,6 +63,20 @@ std::string_view leaf(std::string_view key);
 // '<' DOS_STAR, '>' DOS_QM and '"' DOS_DOT (a client's own translation of "*.*" and friends), with letters
 // compared by simple case folding unless `exact`.
 bool dos_match(std::string_view pattern, std::string_view name, bool exact = false);
+
+// dos_match's pattern taken apart once for the many names of a listing; one of more than name_max characters, its
+// runs of '*' counted as one, matches nothing.
+class dos_pattern
+{
+public:
+    explicit dos_pattern(std::string_view pattern = "*", bool exact = false);
+    bool matches(std::string_view name);
+
+private:
+    std::vector<uint32_t> m_p, m_fold, m_n, m_nf;
+    std::vector<uint8_t> m_row, m_next;
+    bool m_all{false}, m_none{false}, m_plain{false}, m_exact{false};
+};
 
 // Seconds since 1970 and the nanoseconds past them as ns since 1970, held to what 64 bits of ns hold (1677 to 2262)
 // rather than wrapped: a client's seconds (scp's T record, rsync's, NFS's nfstime4) are any 64-bit number.

@@ -1,5 +1,6 @@
 #include "fs_names.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -13,8 +14,6 @@ namespace
 {
 
 constexpr size_t key_max = 1024;
-// Past this a pattern is no listing's, and the matcher's table stays small.
-constexpr size_t pattern_max = 1024;
 
 bool code_points(std::string_view s, std::vector<uint32_t>& out)
 {
@@ -29,64 +28,10 @@ bool code_points(std::string_view s, std::vector<uint32_t>& out)
     return true;
 }
 
-struct matcher
+bool wildcard(uint32_t c)
 {
-    const std::vector<uint32_t>& p;
-    const std::vector<uint32_t>& n;
-    bool exact;
-    // Each (pattern, name) position: 0 not yet asked, 1 matches, 2 does not.
-    std::vector<uint8_t> memo;
-    size_t last_dot;
-
-    bool same(uint32_t a, uint32_t b) const
-    {
-        return a == b || (!exact && unicode::fold(a) == unicode::fold(b));
-    }
-
-    bool at(size_t i, size_t j)
-    {
-        uint8_t& m = memo[i * (n.size() + 1) + j];
-        if (m)
-            return m == 1;
-        const bool r = step(i, j);
-        m = r ? 1 : 2;
-        return r;
-    }
-
-    bool step(size_t i, size_t j)
-    {
-        if (i == p.size())
-            return j == n.size();
-        switch (p[i])
-        {
-            case '*':
-                return at(i + 1, j) || (j < n.size() && at(i, j + 1));
-            case '?':
-                return j < n.size() && at(i + 1, j + 1);
-            // DOS_STAR: any run that ends no later than just past the name's last period.
-            case '<':
-            {
-                const size_t stop = last_dot != SIZE_MAX && last_dot >= j ? last_dot + 1 : n.size();
-                for (size_t k = j; k <= stop; ++k)
-                    if (at(i + 1, k))
-                        return true;
-                return false;
-            }
-            // DOS_QM: one character, or none at a period or the name's end.
-            case '>':
-                if (j < n.size() && n[j] != '.')
-                    return at(i + 1, j + 1);
-                return at(i + 1, j);
-            // DOS_DOT: a period, or nothing past the name's end.
-            case '"':
-                if (j < n.size() && n[j] == '.')
-                    return at(i + 1, j + 1);
-                return j == n.size() && at(i + 1, j);
-            default:
-                return j < n.size() && same(p[i], n[j]) && at(i + 1, j + 1);
-        }
-    }
-};
+    return c == '*' || c == '?' || c == '<' || c == '>' || c == '"';
+}
 
 }   // namespace
 
@@ -215,18 +160,119 @@ std::string_view leaf(std::string_view key)
     return slash == std::string_view::npos ? key : key.substr(slash + 1);
 }
 
-bool dos_match(std::string_view pattern, std::string_view name, bool exact)
+dos_pattern::dos_pattern(std::string_view pattern, bool exact) : m_exact(exact)
 {
     if (pattern == "*" || pattern == "<")
+    {
+        m_all = true;
+        return;
+    }
+    std::vector<uint32_t> p;
+    if (!code_points(pattern, p))
+    {
+        m_none = true;
+        return;
+    }
+    // A run of '*' is one '*'.
+    for (const uint32_t c : p)
+        if (c != '*' || m_p.empty() || m_p.back() != '*')
+            m_p.push_back(c);
+    // Longer than a name may be, it is no listing's: each name then costs at most name_max squared steps.
+    if (m_p.size() > name_max)
+    {
+        m_none = true;
+        return;
+    }
+    m_plain = std::none_of(m_p.begin(), m_p.end(), wildcard);
+    m_fold = m_p;
+    if (!m_exact)
+        for (uint32_t& c : m_fold)
+            c = unicode::fold(c);
+}
+
+bool dos_pattern::matches(std::string_view name)
+{
+    if (m_all)
         return true;
-    std::vector<uint32_t> p, n;
-    if (pattern.size() > pattern_max || !code_points(pattern, p) || !code_points(name, n))
+    if (m_none || !code_points(name, m_n))
         return false;
-    matcher m{p, n, exact, std::vector<uint8_t>((p.size() + 1) * (n.size() + 1), 0), SIZE_MAX};
-    for (size_t k = 0; k < n.size(); ++k)
-        if (n[k] == '.')
-            m.last_dot = k;
-    return m.at(0, 0);
+    const size_t len = m_n.size();
+    m_nf = m_n;
+    if (!m_exact)
+        for (uint32_t& c : m_nf)
+            c = unicode::fold(c);
+    const auto same = [this](size_t i, size_t j) { return m_p[i] == m_n[j] || (!m_exact && m_fold[i] == m_nf[j]); };
+    if (m_plain)
+    {
+        if (len != m_p.size())
+            return false;
+        for (size_t i = 0; i < len; ++i)
+            if (!same(i, i))
+                return false;
+        return true;
+    }
+    size_t last_dot = SIZE_MAX;
+    for (size_t k = 0; k < len; ++k)
+        if (m_n[k] == '.')
+            last_dot = k;
+    // Whether the pattern from element i matches the name from position j, a row for each i from the pattern's end
+    // back: each element reads the row after it alone, so a name costs pattern times name steps and two rows.
+    m_next.assign(len + 1, 0);
+    m_next[len] = 1;
+    m_row.assign(len + 1, 0);
+    for (size_t i = m_p.size(); i-- > 0;)
+    {
+        switch (m_p[i])
+        {
+            case '*':
+            {
+                uint8_t any = 0;
+                for (size_t j = len + 1; j-- > 0;)
+                    m_row[j] = any |= m_next[j];
+                break;
+            }
+            case '?':
+                for (size_t j = 0; j < len; ++j)
+                    m_row[j] = m_next[j + 1];
+                m_row[len] = 0;
+                break;
+            // DOS_STAR: any run that ends no later than just past the name's last period.
+            case '<':
+            {
+                const size_t past = last_dot == SIZE_MAX ? 0 : last_dot + 1;
+                uint8_t any = 0;
+                for (size_t j = len + 1; j-- > past;)
+                    m_row[j] = any |= m_next[j];
+                any = m_next[past];
+                for (size_t j = past; j-- > 0;)
+                    m_row[j] = any |= m_next[j];
+                break;
+            }
+            // DOS_QM: one character, or none at a period or the name's end.
+            case '>':
+                for (size_t j = 0; j < len; ++j)
+                    m_row[j] = m_n[j] != '.' ? m_next[j + 1] : m_next[j];
+                m_row[len] = m_next[len];
+                break;
+            // DOS_DOT: a period, or nothing past the name's end.
+            case '"':
+                for (size_t j = 0; j < len; ++j)
+                    m_row[j] = m_n[j] == '.' ? m_next[j + 1] : 0;
+                m_row[len] = m_next[len];
+                break;
+            default:
+                for (size_t j = 0; j < len; ++j)
+                    m_row[j] = same(i, j) ? m_next[j + 1] : 0;
+                m_row[len] = 0;
+        }
+        m_row.swap(m_next);
+    }
+    return m_next[0] != 0;
+}
+
+bool dos_match(std::string_view pattern, std::string_view name, bool exact)
+{
+    return dos_pattern(pattern, exact).matches(name);
 }
 
 namespace

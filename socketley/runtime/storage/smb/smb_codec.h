@@ -76,6 +76,7 @@ inline constexpr uint32_t virus_infected          = 0xC0000906;
 inline constexpr uint32_t file_is_a_directory     = 0xC00000BA;
 inline constexpr uint32_t not_supported           = 0xC00000BB;
 inline constexpr uint32_t request_out_of_sequence = 0xC000042A;
+inline constexpr uint32_t pipe_busy               = 0xC00000AE;
 inline constexpr uint32_t pipe_disconnected       = 0xC00000B0;
 inline constexpr uint32_t invalid_oplock_protocol = 0xC00000E3;
 inline constexpr uint32_t unexpected_io_error     = 0xC00000E9;
@@ -453,6 +454,8 @@ inline constexpr uint32_t action_added = 1, action_removed = 2, action_modified 
 // FILE_NOTIFY_INFORMATION entries, one for each action and name (relative to the watched folder, '/' between its parts,
 // written with backslashes in UTF-16LE), each on a 4-byte boundary with NextEntryOffset pointing at the next.
 std::string build_notify_info(const std::vector<std::pair<uint32_t, std::string>>& changes);
+// The length of build_notify_info's answer of `had` bytes once a change of `name` is added to it.
+size_t notify_info_size(size_t had, std::string_view name);
 
 // ─── Oplocks and leases ─────────────────────────────────────────────────────
 inline constexpr uint8_t oplock_none = 0, oplock_level2 = 1, oplock_exclusive = 8, oplock_batch = 9, oplock_lease = 0xFF;

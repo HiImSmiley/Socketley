@@ -1064,6 +1064,17 @@ Three more come with the fleet:
   renamed and made folders through it, and a guest removed files of a guest
   share. The `CREATE` is answered `STATUS_ACCESS_DENIED`, and every drive's
   write, removal and rename is refused where the storage judges it.
+- **What an SMB client may make a storage hold or work at is bounded**: a
+  connection that had negotiated and never signed in was let send a frame of
+  8 MiB and stay for two hours, at 1,024 connections a shard; it takes a
+  sign-in's frames alone now (128 KiB) and ends a minute after it was made, or
+  after its last session ended. The answers of `\srvsvc` and `\lsarpc` that a
+  client never read were kept without end; past 256 KiB a `WRITE` to the pipe
+  is `STATUS_PIPE_BUSY` until they are read. A listing's pattern of 1,023 `<`
+  cost every name of the folder some 30 million steps on the loop that serves
+  the shard's other clients, S3 among them; a pattern is matched in pattern
+  times name steps, and one longer than a name may be (255 characters, runs of
+  `*` counted once) lists nothing.
 
 ### Added
 

@@ -598,8 +598,11 @@ void connection::deliver(std::string frame)
 
 void connection::keep_open(open o)
 {
-    if (const auto s = m_sessions.find(o.session); s != m_sessions.end())
-        ++s->second.opens;
+    // One whose session or tree ended while the store made it is not kept: no request could reach or close it.
+    const auto s = m_sessions.find(o.session);
+    if (s == m_sessions.end() || !s->second.trees.contains(o.tree))
+        return;
+    ++s->second.opens;
     index_lease(o);
     m_opens.emplace(o.id.volatile_id, std::move(o));
 }
@@ -3071,6 +3074,7 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
     }
     s.key = std::move(key);
     s.valid = true;
+    m_had_session = true;
     s.who.guest = s.guest;
     if (s.guest && !s.mesh_user.empty())
     {
@@ -4923,6 +4927,15 @@ void connection::tick()
         deliver({});
         return;
     }
+    // Nor does one live on without a session: it held a place of the listener's, and what it may send, for hours.
+    if (!m_reauth_saved.empty() ||
+        std::any_of(m_sessions.begin(), m_sessions.end(), [](const auto& s) { return s.second.valid; }))
+        m_session_seen_ms = now;
+    else if (now >= std::max(m_session_seen_ms, m_born_ms) + sessionless_ms)
+    {
+        deliver({});
+        return;
+    }
     // A session holds while its user is one of the storage's, and an idp's drive password's while its account and
     // device do: a removed user's and a revoked device's end within this tick, the next request answered
     // USER_SESSION_DELETED.
@@ -5498,12 +5511,16 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
     if (!o->notify_over)
     {
         for (auto& g : got)
+        {
+            o->notify_bytes = notify_info_size(o->notify_bytes, g.second);
             o->notify_events.push_back(std::move(g));
+        }
         // More than the first request's buffer holds is a folder to list again (STATUS_NOTIFY_ENUM_DIR), the changes
         // given up, as is more than a bound of them.
-        if (o->notify_events.size() > 4096 || build_notify_info(o->notify_events).size() > o->notify_cap)
+        if (o->notify_events.size() > 4096 || o->notify_bytes > o->notify_cap)
         {
             o->notify_events.clear();
+            o->notify_bytes = 0;
             o->notify_over = true;
         }
     }
@@ -5530,6 +5547,7 @@ std::pair<uint32_t, std::string> connection::notify_take(open& o, uint32_t room)
     // Changes that do not fit the answer are given up for a listing again, as Windows does.
     std::string info = build_notify_info(o.notify_events);
     o.notify_events.clear();
+    o.notify_bytes = 0;
     if (info.size() > room)
         return {status::notify_enum_dir, build_buffer_resp({})};
     return {status::success, build_buffer_resp(info)};
@@ -5759,9 +5777,12 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
     const size_t head = room + read_head_size;
     w->compress = room && m_compress_send.algorithm && ((q.flags & read_request_compressed) || m_wan);
     // A buffer of a sent answer's when one is kept (spare_buffers, H8): no fault-and-zero of a fresh MiB per READ.
+    // Room for what the file has past the offset, not for what was asked: a client reads a file of 4 KiB with its
+    // read size of 4 or 8 MiB.
+    const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(q.length, size - q.offset));
     auto buf = std::make_shared<std::string>();
-    socketley::spare::take(*buf, head + q.length);
-    buf->resize_and_overwrite(head + q.length, [](char*, size_t n) { return n; });
+    socketley::spare::take(*buf, head + want);
+    buf->resize_and_overwrite(head + want, [](char*, size_t n) { return n; });
     char* dst = buf->data() + head;
     auto alive = m_alive;
     const auto give = [this, alive, q, r, buf, room, head](fs::fs_err e, uint32_t got)
@@ -5786,7 +5807,7 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
         buf->resize(head + got);
         r(status::success, answer_body(std::move(*buf), room));
     };
-    if (!read_open(*o, q.offset, q.length, dst, give))
+    if (!read_open(*o, q.offset, want, dst, give))
         r(status::file_closed, {});
 }
 
@@ -5831,6 +5852,12 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
     }
     if (o->pipe)
     {
+        // A client that writes requests and reads no answer is held to what one answer may be (audit full-1 M4).
+        if (o->pipe_out.size() >= max_pipe_unread)
+        {
+            r(status::pipe_busy, {});
+            return;
+        }
         std::string a = o->pipe->answer(q.data);
         if (a.empty())
         {
@@ -6062,10 +6089,11 @@ void connection::do_query_directory(uint64_t vid, std::string_view msg, reply r)
         o->list_after.clear();
         o->listing_more = true;
         o->pattern = q.pattern;
+        o->matcher = fs::dos_pattern(q.pattern);
         first = true;
         // A folder lists itself and its parent first, as NTFS does.
         for (const char* dot : {".", ".."})
-            if (fs::dos_match(q.pattern, dot))
+            if (o->matcher.matches(dot))
             {
                 fs::entry e;
                 e.name = dot;
@@ -6101,7 +6129,7 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
     while (o->listed_at < o->listed.size())
     {
         const fs::entry& e = o->listed[o->listed_at];
-        if (!fs::dos_match(o->pattern, e.name))
+        if (!o->matcher.matches(e.name))
         {
             ++o->listed_at;
             continue;

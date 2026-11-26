@@ -838,6 +838,75 @@ std::string rpc_request(uint16_t opnum, const std::string& stub)
 
 }   // namespace
 
+TEST_CASE("a pipe's answers nobody reads are held to a bound: a WRITE past it is PIPE_BUSY until they are read "
+          "(audit full-1 M4: each WRITE's answer was appended without end)")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("IPC$") == status::success);
+    file_id pipe_id;
+    REQUIRE(c.create("srvsvc", disp_open, 0, pipe_id) == status::success);
+    REQUIRE(c.write(pipe_id, 0, rpc_bind()) == status::success);
+    const std::string ask = rpc_request(15, std::string(4, '\0') + std::string("\x01\0\0\0\x01\0\0\0", 8));
+    // 256 KiB of answers nobody reads is some thousands of NetShareEnumAll at most.
+    uint32_t st = status::success;
+    size_t taken = 0;
+    while (st == status::success && taken < 100000)
+    {
+        st = c.write(pipe_id, 0, ask);
+        taken += st == status::success;
+    }
+    CHECK(st == status::pipe_busy);
+    CHECK(taken > 8);
+    CHECK(taken < 20000);
+    // Read, and it takes requests again.
+    std::string rest;
+    for (int i = 0; i < 64 && c.write(pipe_id, 0, ask) != status::success; ++i)
+        c.read(pipe_id, 0, 65536, rest);
+    CHECK(c.write(pipe_id, 0, ask) == status::success);
+}
+
+TEST_CASE("before a session is valid a connection takes a sign-in's frames alone, and without a session it ends in a "
+          "minute (audit full-1 M5: 8 MiB a frame and two hours for anyone who negotiated)")
+{
+    client c;
+    CHECK(c.conn->frame_max() == connection::max_frame_signing_in);
+    c.negotiate({dialect_311});
+    CHECK(c.conn->frame_max() == connection::max_frame_signing_in);
+    // Negotiated and never signed in: gone after the minute, not before.
+    c.now_ft += 59ull * 10000000;
+    c.sent.clear();
+    c.conn->tick();
+    CHECK(c.sent.empty());
+    c.now_ft += 2ull * 10000000;
+    c.conn->tick();
+    REQUIRE(c.sent.size() == 1);
+    CHECK(c.sent.front().empty());
+
+    // Signed in it takes a client's frames, and lives while its session does.
+    client d;
+    d.negotiate({dialect_311});
+    REQUIRE(d.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    CHECK(d.conn->frame_max() == max_frame);
+    d.now_ft += 3600ull * 10000000;
+    d.sent.clear();
+    d.conn->tick();
+    CHECK(d.sent.empty());
+    // Logged off, it has the minute again.
+    header h;
+    d.send(cmd::logoff, std::string("\x04\0\0\0", 4), h);
+    REQUIRE(h.status == status::success);
+    d.sent.clear();
+    d.now_ft += 30ull * 10000000;
+    d.conn->tick();
+    CHECK(d.sent.empty());
+    d.now_ft += 61ull * 10000000;
+    d.conn->tick();
+    REQUIRE(d.sent.size() == 1);
+    CHECK(d.sent.front().empty());
+}
+
 TEST_CASE("IPC$'s \\srvsvc lists the shares over IOCTL and over WRITE and READ, a long answer read in parts")
 {
     client c;
