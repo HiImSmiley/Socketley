@@ -101,7 +101,8 @@ s_client() { echo | timeout 10 openssl s_client -connect 127.0.0.1:853 -CAfile "
     -alpn dot "$@" 2>&1; }
 out=$(s_client -tls1_3)
 has "openssl s_client: ALPN dot negotiated" "$out" "ALPN protocol: dot"
-has "and the certificate --cert names" "$out" "CN = resolver.lab"
+# OpenSSL 3.0 writes "CN = name", 3.5 "CN=name".
+has "and the certificate --cert names" "${out// = /=}" "CN=resolver.lab"
 has "verified against the CA" "$out" "Verify return code: 0 (ok)"
 has "over TLS 1.3" "$out" "TLSv1.3"
 has "and over TLS 1.2" "$(s_client -tls1_2)" "TLSv1.2"
