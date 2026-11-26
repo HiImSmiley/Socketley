@@ -410,6 +410,8 @@ connection::connection(const server_config& cfg, fs::backing& store, std::string
       m_sid_names(cfg.sid_names ? cfg.sid_names : std::make_shared<rpc::sid_names>())
 {
     m_born_ms = m_now() / 10000;
+    if (m_cfg.sessions)
+        m_order = ++m_cfg.sessions->made;
     m_lock_watch = std::make_shared<std::function<void()>>([this]() { retry_locks(); });
     m_store.watch_locks(m_lock_watch);
 }
@@ -4959,13 +4961,29 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
                                          b.from, b.to);
     // A session that seals has everything to its client sealed (MS-SMB2 3.3.4.1.4), with its own key here.
     const auto s = m_sessions.find(o->session);
-    if (s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals))
+    const bool sealed = s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals);
+    if (sealed)
         msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
                            o->session, msg);
     std::string out;
     write_frame_length(out, msg.size());
     out += msg;
-    push_any(std::move(out));
+    // A lease's break goes out on the client's oldest connection, which acknowledges it for this one (lease_elsewhere);
+    // a sealed one stays here, under its session's key.
+    connection* on = o->leased && !sealed ? lease_channel() : this;
+    on->push_any(std::move(out));
+}
+
+connection* connection::lease_channel()
+{
+    connection* best = this;
+    if (!m_cfg.sessions)
+        return best;
+    for (const auto& [id, c] : m_cfg.sessions->by_id)
+        if (c && c != best && !c->m_ended && c->m_order && c->m_order < best->m_order &&
+            c->m_offer.client_guid == m_offer.client_guid)
+            best = c;
+    return best;
 }
 
 std::pair<connection*, uint64_t> connection::lease_elsewhere(const std::array<uint8_t, 16>& key, uint64_t sid) const

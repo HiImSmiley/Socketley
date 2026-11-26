@@ -142,6 +142,8 @@ class connection;
 struct session_registry
 {
     std::unordered_map<uint64_t, connection*> by_id;
+    // The connections in the order they were made: a client's lease breaks go out on its oldest one still there.
+    uint64_t made{0};
 };
 
 // The shard a session ID was given on.
@@ -608,6 +610,9 @@ private:
     std::pair<connection*, uint64_t> lease_elsewhere(const std::array<uint8_t, 16>& key, uint64_t sid) const;
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);
+    // The connection a lease break of this client goes out on: its oldest one of this shard still there (MS-SMB2
+    // 3.3.4.7 leaves which to the server; Windows and Samba use that one, smbtorture smb2.lease.v2_complex1).
+    connection* lease_channel();
     // The lease or oplock a CREATE asks, into `ask` (a lease is the client's GUID and its key; an oplock a lease of
     // its own named by this connection): `asked` the lease context, `leased` or `oplock` which it was.
     void lease_ask(const create_req& q, bool dir, fs::open_ask& ask, lease_ctx& asked, bool& leased, bool& oplock);
@@ -738,6 +743,8 @@ private:
     void keep_open(open o);
     void drop_open(uint64_t vid);
     bool                 m_ended{false};
+    // Its place among the shard's connections (session_registry::made), 0 with no registry.
+    uint64_t             m_order{0};
     // MS-SMB2 3.3.1.1's command sequence window: the message ids the client may still use, [m_seq_low, m_seq_high),
     // and which of them it already has; each id is taken once, a request outside it or reused ends the connection.
     // consume(channel, ...) below; and the credits an answer grants, as many as asked up to what keeps the window

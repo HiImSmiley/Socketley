@@ -2630,6 +2630,52 @@ TEST_CASE("a lease is its client's: a break acknowledged on another connection o
     CHECK(done.status == status::success);
 }
 
+TEST_CASE("a client's lease break goes out on its oldest connection, whichever holds the open (smbtorture "
+          "smb2.lease.v2_complex1)")
+{
+    client a;
+    client b(&a.store);
+    const auto registry = std::make_shared<session_registry>();
+    for (client* c : {&a, &b})
+    {
+        c->cfg.sessions = registry;
+        c->conn = std::make_unique<connection>(c->cfg, c->store, "127.0.0.1:1234",
+                                               [c](std::string f) { c->sent.push_back(std::move(f)); },
+                                               [c] { return c->now_ft; });
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    const std::string key1(16, '\x41'), key2(16, '\x42');
+    constexpr uint32_t R = 1;
+    header h;
+    std::string body = a.create_leased("readme.txt", disp_open, h, 0, key1, R);
+    REQUIRE(h.status == status::success);
+    const file_id fa{g64(body, 64), g64(body, 72)};
+    body = b.create_leased("readme.txt", disp_open, h, 0, key2, R);
+    REQUIRE(h.status == status::success);
+    REQUIRE(client::lease_of(body) == R);
+    // A write through a's open breaks key2, whose one open is b's: the break goes out on a, the older connection.
+    a.sent.clear();
+    b.sent.clear();
+    REQUIRE(a.write(fa, 0, "a writes") == status::success);
+    a.store.wake();
+    const auto breaks_of = [](const std::vector<std::string>& frames, const std::string& key)
+    {
+        int n = 0;
+        for (const std::string& f : frames)
+        {
+            header x;
+            if (parse_header(f.substr(4), x) && x.command == static_cast<uint16_t>(cmd::oplock_break) &&
+                f.substr(4 + header_size + 8, 16) == key)
+                ++n;
+        }
+        return n;
+    };
+    CHECK(breaks_of(a.sent, key2) == 1);
+    CHECK(breaks_of(b.sent, key2) == 0);
+}
+
 TEST_CASE("a rename breaks the other leases' handles as it is taken, before its file is committed")
 {
     // smbtorture smb2.lease.rename_wait: the client copies the break when the next answer comes, the rename still
