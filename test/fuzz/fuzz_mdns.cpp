@@ -5,7 +5,7 @@
 //
 // What must hold beside no report from the sanitizers: a reply reads back whole (header counts and records, as
 // record_reader walks it), a legacy reply carries the question's ID, a multicast one ID 0; and every record
-// take_answer() keeps is of the name asked, with a TTL of 10 s at most.
+// take_answer() keeps is of the name asked, with a TTL of 10 s at most and data that reads without its packet.
 
 #include <cstring>
 #include <string>
@@ -91,6 +91,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             FUZZ_CHECK(r.owner == name, "a record of another name kept");
             FUZZ_CHECK(r.ttl <= 10, "a TTL past 10 s kept");
             FUZZ_CHECK(qtype == dn::type::ANY || r.type == qtype, "a record of another type kept");
+            // Its data stands alone: no pointer into the packet it came in, which the client's answer is not.
+            std::string again;
+            const auto* d = reinterpret_cast<const uint8_t*>(r.rdata.data());
+            FUZZ_CHECK(r.rdata.size() <= 0xFFFF &&
+                           dn::expand_rdata(d, r.rdata.size(), r.type, 0, static_cast<uint16_t>(r.rdata.size()), again) &&
+                           again == r.rdata,
+                       "a record kept whose data does not read alone");
         }
     }
     return 0;

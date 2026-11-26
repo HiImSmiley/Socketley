@@ -95,6 +95,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
     }
     for (const auto& r : out)
+    {
         FUZZ_CHECK(!r.owner.empty() && r.owner.size() <= dn::max_name, "a record whose owner is no name");
+        // Its data stands alone: no pointer into the message it came in.
+        std::string again;
+        const auto* d = reinterpret_cast<const uint8_t*>(r.rdata.data());
+        FUZZ_CHECK(r.rdata.size() <= 0xFFFF &&
+                       dn::expand_rdata(d, r.rdata.size(), r.type, 0, static_cast<uint16_t>(r.rdata.size()), again) &&
+                       again == r.rdata,
+                   "a record kept whose data does not read alone");
+    }
     return 0;
 }

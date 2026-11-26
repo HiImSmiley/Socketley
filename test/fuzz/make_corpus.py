@@ -2808,6 +2808,9 @@ def mdns_seeds():
         "a_printer": _mdns(1, 0, 0x8400, answers=[("printer.local", 1, 0x8001, 120, bytes([10, 0, 0, 9]))]),
         "a_ptr_compressed": _mdns(1, 0, 0x8400, answers=[("printer.local", 1, 1, 10, bytes([10, 0, 0, 9])),
                                                           (ptr, 12, 1, 10, ptr)]),
+        # Data that is not its type's (audit full-4 11): an MX of one byte, a PTR whose pointer leaves the packet.
+        "a_mx_one_byte": _mdns(1, 0, 0x8400, answers=[("printer.local", 15, 1, 10, b"\x00")]),
+        "a_ptr_past_end": _mdns(1, 0, 0x8400, answers=[("printer.local", 12, 1, 10, b"\xc0\xff")]),
     }
 
 
@@ -2842,6 +2845,8 @@ def dnsxfr_seeds():
         "m2_split_last_unsigned": framed(2, first, second, unsigned_last=True),
         "m0_refused": framed(0, msg(5, [])),
         "m0_no_soa_first": framed(0, msg(0, body + [soa])),
+        # A CNAME whose pointer leaves the message (audit full-4 11): the transfer fails, the record is not kept raw.
+        "m0_cname_past_end": framed(0, msg(0, [soa, _rr(_dns_name("bad.example.rpz.lab"), 5, b"\xc0\xff", 60), soa])),
     }
 
 

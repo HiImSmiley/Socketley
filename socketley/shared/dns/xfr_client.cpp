@@ -231,8 +231,9 @@ taker::state taker::take(const uint8_t* msg, size_t n, int64_t now_s, std::strin
         x.type = r.type;
         x.rclass = r.rclass;
         x.ttl = r.ttl;
+        // A record whose data is not its type's ends the transfer: kept raw, its pointers meant another message.
         if (!expand_rdata(msg, n, r.type, r.rdata_at, r.rdlen, x.rdata))
-            x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
+            return fail("a record whose data does not read");
         if (r.type == type::SOA && x.owner == m_zone)
         {
             // The SOA opens the transfer and its second appearance closes it.

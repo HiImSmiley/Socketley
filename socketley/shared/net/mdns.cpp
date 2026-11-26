@@ -184,8 +184,9 @@ void take_answer(const uint8_t* buf, size_t n, std::string_view name, uint16_t q
         x.owner.assign(r.owner_name());
         x.type = r.type;
         x.ttl = std::min<uint32_t>(r.ttl, 10);
+        // Data that is not its type's is left out: kept raw, its pointers were read against the client's answer.
         if (!dns::expand_rdata(buf, n, r.type, r.rdata_at, r.rdlen, x.rdata))
-            x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
+            continue;
         out.push_back(std::move(x));
     }
 }
