@@ -2305,6 +2305,21 @@ int take_idp_pair(const parsed_args& pa, size_t& i, Idp set_idp, Audience set_au
     }
 }
 
+// --notify-targets, the file of `name url` lines events go to, the same on every runtime that sends them: 0 taken, 1
+// refused.
+template <class Set>
+int take_notify_targets(const parsed_args& pa, size_t& i, Set set)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (next.empty() || next.front() != '/')
+    {
+        flag_out() << "--notify-targets requires the absolute path of a file of `name url` lines\n";
+        return 1;
+    }
+    set(pa.args[++i]);
+    return 0;
+}
+
 int parse_db_flags(db_instance* db, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
@@ -2671,13 +2686,7 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             return 0;
         }
         case fnv1a("--notify-targets"):
-            if (next.empty() || next.front() != '/')
-            {
-                flag_out() << "--notify-targets requires the absolute path of a file with one target a line: name url\n";
-                return 1;
-            }
-            se->set_notify_targets(pa.args[++i]);
-            return 0;
+            return take_notify_targets(pa, i, [&](std::string_view v) { se->set_notify_targets(v); });
         case fnv1a("--schema"):
             if (next.empty() || next.front() != '/')
             {
@@ -3624,8 +3633,7 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
             return file("--aliases requires the absolute path of a file of `address target` lines\n",
                         &mail_instance::set_aliases);
         case fnv1a("--notify-targets"):
-            return file("--notify-targets requires the absolute path of a file of `name url` lines\n",
-                        &mail_instance::set_notify_targets);
+            return take_notify_targets(pa, i, [&](std::string_view v) { ml->set_notify_targets(v); });
         case fnv1a("--relay"):
             if (!next.starts_with("smtp://") && !next.starts_with("smtps://"))
             {
@@ -3994,15 +4002,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         }
         // The webhooks event notifications go to, a file of `name url` lines read at every start.
         case fnv1a("--notify-targets"):
-        {
-            if (i + 1 >= pa.count || pa.args[i + 1].empty())
-            {
-                flag_out() << "--notify-targets requires a file path\n";
-                return 1;
-            }
-            stg->set_notify_targets(pa.args[++i]);
-            return 0;
-        }
+            return take_notify_targets(pa, i, [&](std::string_view v) { stg->set_notify_targets(v); });
         // The network drives' shares, a file of [name] sections read at every start and again whenever it changes.
         case fnv1a("--shares"):
         {
