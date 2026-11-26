@@ -994,10 +994,21 @@ void storage_run::nc_assemble(const std::shared_ptr<conn>& c, std::string bucket
                             app_reply(c, fs::http_status(ce), "The file could not be made.\n");
                             return;
                         }
-                        // The chunks go once the file stands.
+                        // The chunks go once the file stands, and the MOVE is answered once they are gone, so a listing
+                        // after it shows none.
+                        auto left = std::make_shared<size_t>(j->parts.size());
+                        if (*left == 0)
+                        {
+                            app_reply(c, 201, {});
+                            return;
+                        }
                         for (const list_entry& p : j->parts)
-                            m_store.remove_version(bucket, p.key, version_of(p.meta).id, [](remove_result) {});
-                        app_reply(c, 201, {});
+                            m_store.remove_version(bucket, p.key, version_of(p.meta).id, [this, weak, left](remove_result)
+                            {
+                                if (--*left == 0)
+                                    if (auto c2 = weak.lock(); c2 && !c2->dead)
+                                        app_reply(c2, 201, {});
+                            });
                     });
                     return;
                 }
