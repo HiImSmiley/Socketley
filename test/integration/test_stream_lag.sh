@@ -72,6 +72,13 @@ grep -q '^consumer_lag_max:60$' <<<"$st" && grep -q '^consumer_lag_partitions:6$
     || bad "and its max, its partitions and group_lag.g/t" "$(grep lag <<<"$st")"
 secs=$(awk -F: '/^group_lag_seconds.g\/t:/ {print $2}' <<<"$st")
 [ "${secs:-0}" -ge 10 ] && ok || bad "group_lag_seconds.g/t counts from the committed record's time (10 s and more)" "$secs"
+# The partitions are counted by the shards' tick walk, at most a second old (stream_run::stats, bb011e672): asked for up
+# to two seconds, the lag figures, read live, must hold at once.
+ps_ok() { "$BIN" ps --json 2>/dev/null | python3 -c 'import json, sys
+d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
+s = [r for r in rows if r.get("name") == "s"][0]
+sys.exit(0 if (s.get("stream") or {}).get("partitions") == 7 else 1)'; }
+for _ in $(seq 1 20); do ps_ok && break; sleep 0.1; done
 "$BIN" ps --json 2>/dev/null | python3 -c '
 import json, sys
 d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
