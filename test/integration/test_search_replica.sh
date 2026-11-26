@@ -12,6 +12,8 @@
 #   * the stream open to a key that is not an admin key
 #   * a restart of either side starting over with a copy (replica_resets) or skipping a task
 #   * a source killed mid-follow losing a write the copy should hold
+#   * a copy behind a task the source deleted not sent a copy, or its worker aborted taking it while it holds an
+#     index (the reset walked the indexes while each deletion it enqueued took one out: bad_alloc in a cluster)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -71,5 +73,22 @@ same "after a kill -9 of the source every write is on the copy" "$(wait_docs "$B
 same "still without a second copy" "$(stat_of rep replica_resets)" "0"
 same "and the copy answers what the source answers" "$(api "$B" POST /indexes/books/search --data '{"q":"","sort":[]}' | jq_py 'print(d["estimatedTotalHits"])') $(api "$A" POST /indexes/books/search --data '{"q":""}' | jq_py 'print(d["estimatedTotalHits"])')" "6 6"
 
+# The copy away while the source takes a write and then deletes its task: the copy cannot take the writes after its
+# last one, so it is sent a copy -- and drops the index it holds first (each deletion enqueued from a list of the
+# names, not while walking the map the first deletion takes the index out of: that read a freed name, bad_alloc).
+"$BIN" stop rep >/dev/null 2>&1
+t=$(api "$A" POST /indexes/books/documents --data '[{"id":8,"title":"Solaris","genre":"sf"}]' | task_of); wait_task "$A" "$t" >/dev/null
+td=$(api "$A" DELETE "/tasks?uids=$t" | task_of)
+same "a write the copy has not taken, its task deleted on the source" "$(wait_task "$A" "$td") $(api "$A" GET "/tasks/$t" -o /dev/null -w '%{http_code}')" "succeeded 404"
+t=$(api "$A" POST /indexes/books/documents --data '[{"id":9,"title":"Ubik II","genre":"sf"}]' | task_of); wait_task "$A" "$t" >/dev/null
+"$BIN" start rep >/dev/null 2>&1; wait_health "$B"
+same "the copy back behind it holds every document" "$(wait_docs "$B" books 8 300)" "8"
+# The worker's figures reach `stats` a publish later than its documents reach a search: waited for.
+for _ in $(seq 1 50); do [ "$(stat_of rep replica_resets)" = 1 ] && break; sleep 0.1; done
+same "by a copy, the index it held dropped first" "$(stat_of rep replica_resets)" "1"
+sf='{"q":"","filter":"genre = sf","sort":[],"limit":100}'
+same "with the source's settings" "$(api "$B" POST /indexes/books/search --data "$sf" | hit_ids | tr ',' '\n' | sort -n | tr '\n' ' ') $(api "$B" POST /indexes/books/search --data '{"q":"sand"}' | hit_ids)" \
+    "$(api "$A" POST /indexes/books/search --data "$sf" | hit_ids | tr ',' '\n' | sort -n | tr '\n' ' ') 1"
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 18 ] || exit 1
