@@ -9,6 +9,7 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a template of thousands of nested tags taken by the parser's recursion (a worker run off its stack)
+#   * a template's loops multiplied without a budget (nested fors over two items: 2^n steps, the worker held)
 #   * a document refused at a depth in one form and taken at it in another (a list's wrapper counted, or ES's 64)
 #   * a document taken deeper than a reader of it reads: a hit rendered from a document read at 64 (empty), a journal
 #     read at 128 refusing the index at the restart, a replica's copy read at 64 skipping it
@@ -51,6 +52,11 @@ same "a template's tags nested three deep render" "$(body /render-template | jq_
 python3 -c 'import json; print(json.dumps({"template":{"kind":"inlineDocumentTemplate","inline":"{% if true %}"*20000+"x"+"{% endif %}"*20000},"input":{"kind":"inlineDocument","inline":{"id":"7"}}}))' > "$T/body"
 same "20,000 nested are refused, and the runtime answers on" \
     "$(body /render-template | jq_py 'print(d.get("code"), "nests deeper" in d.get("message",""))') $(up "$P")" "template_rendering_error True 200"
+for _ in $(seq 1 50); do [ "$(up "$P")" = 200 ] && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
+# Loops multiply: 40 nested over a list of two would run 2^40 times, a body writing nothing -- a render has steps.
+python3 -c 'import json; print(json.dumps({"template":{"kind":"inlineDocumentTemplate","inline":"{% for a in doc.l %}"*40+"{% endfor %}"*40},"input":{"kind":"inlineDocument","inline":{"l":[1,2]}}}))' > "$T/body"
+same "40 nested loops over two items end within their steps, and the runtime answers on" \
+    "$(body /render-template --max-time 10 | jq_py 'print(repr(d.get("rendered")))') $(up "$P")" "'' 200"
 for _ in $(seq 1 50); do [ "$(up "$P")" = 200 ] && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
 
 # ── documents: 128 deep taken in every form, 129 in none ───────────────────
@@ -108,4 +114,4 @@ same "a replica's copy and its stream hold the deep documents" \
     "$(wait_docs "$R" r 6 300) $(api "$R" GET /indexes/r/documents/1 | deepest) $(api "$R" GET /indexes/r/documents/11 | deepest)" "6 128 128"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 15 ] || exit 1

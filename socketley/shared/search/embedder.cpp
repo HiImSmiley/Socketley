@@ -932,14 +932,29 @@ jvalue apply(const filter_call& f, jvalue v, const std::vector<frame>& scope)
     return v;
 }
 
+// What one render may spend.  A template's loops multiply -- n nested `{% for %}` over a list of two run 2^n times,
+// and with a body that writes nothing no bound on the bytes stops them (fuzz_search_template: 120 nested within the
+// nesting bound ran past its 30 s) -- so a render has steps as well as bytes, and /render-template, which asks for
+// no cut, a ceiling on the bytes.  Spent, a render stops where it is, as at its byte bound.
+constexpr uint64_t max_render_steps = 1'000'000;
+constexpr size_t max_render_bytes = 16u << 20;
+
+struct render_budget
+{
+    size_t bytes;     // past these nothing more is made
+    uint64_t steps;   // the nodes still to be visited
+    bool spent(const std::string& out) const { return steps == 0 || out.size() > bytes; }
+};
+
 void render_nodes(const std::vector<doc_template::node>& nodes, std::vector<frame>& scope, std::string& out,
-                  size_t budget)
+                  render_budget& budget)
 {
     for (const doc_template::node& n : nodes)
     {
         // Past the bound nothing more is kept, so nothing more is made.
-        if (budget && out.size() > budget)
+        if (budget.spent(out))
             return;
+        --budget.steps;
         switch (n.k)
         {
         case doc_template::node::kind::text: out += n.text; break;
@@ -982,7 +997,7 @@ void render_nodes(const std::vector<doc_template::node>& nodes, std::vector<fram
                 scope.push_back({"forloop", &loop});
                 render_nodes(n.body, scope, out, budget);
                 scope.resize(scope.size() - 2);
-                if (budget && out.size() > budget)
+                if (budget.spent(out))
                     return;
             }
             break;
@@ -1097,7 +1112,8 @@ std::string doc_template::render(const jvalue& doc, const std::vector<std::strin
         const jvalue* media = value_at(doc, "media");
         std::vector<frame> scope{{"q", q ? q : &none}, {"media", media ? media : &none}};
         std::string out;
-        render_nodes(m_nodes, scope, out, 0);
+        render_budget budget{max_render_bytes, max_render_steps};
+        render_nodes(m_nodes, scope, out, budget);
         return out;
     }
     jvalue fields;
@@ -1120,7 +1136,8 @@ std::string doc_template::render(const jvalue& doc, const std::vector<std::strin
         }
     std::vector<frame> scope{{"doc", &doc}, {"fields", &fields}};
     std::string out;
-    render_nodes(m_nodes, scope, out, max_bytes);
+    render_budget budget{max_bytes ? max_bytes : max_render_bytes, max_render_steps};
+    render_nodes(m_nodes, scope, out, budget);
     if (max_bytes && out.size() > max_bytes)
     {
         size_t at = max_bytes;
