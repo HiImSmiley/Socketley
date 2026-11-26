@@ -370,6 +370,16 @@ want "a reply naming one string many times is refused at 64 MiB" "longer than th
 want "and a script after them has its whole heap again" ":50000000 |" \
   '[["EVAL","return #string.rep(\"a\", 50000000)","0"]]'
 want "a rep of nothing is nothing" '$0 |' '[["EVAL","return string.rep(\"\", 2000000000)","0"]]'
+# Every table the base library brings is behind the read-only stand-in, `coroutine` with string, table and math: left
+# writable it was a place one client's script left a value for the next client's.
+want "a script cannot write into the coroutine table" "readonly table" \
+  '[["EVAL","coroutine.leak = ARGV[1] return 1","0","secret"]]'
+deny "and the next script finds nothing there" "secret" '$3' \
+  '[["EVAL","return tostring(coroutine.leak)","0"]]'
+want "nor replace one of its functions" "readonly table" \
+  '[["EVAL","coroutine.wrap = function() return 1 end return 1","0"]]'
+want "while coroutines themselves still run" ":7 |" \
+  '[["EVAL","local co = coroutine.wrap(function() coroutine.yield(3) coroutine.yield(4) end) return co() + co()","0"]]'
 want "the cache answers after them" "PONG" '[["PING"]]'
 
 echo ""
