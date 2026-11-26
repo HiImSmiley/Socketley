@@ -13,6 +13,7 @@
 #include "shared/loop/event_loop.h"
 #include "shared/loop/file_io.h"
 #include "shared/loop/hash_pool.h"
+#include "shared/persist/page_cache.h"
 #include "shared/util/base64.h"
 
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1459,6 +1461,69 @@ TEST_CASE("a body shorter or longer than its declared size is not stored and lea
         REQUIRE(r.get("bkt", "k", got) == st::ok);
         CHECK(got == "first");
         CHECK(stdfs::is_empty(d.path + "/bkt/tmp"));
+    }
+}
+
+namespace {
+
+// How many of [off, off + len) of `fd`'s pages are in the page cache.
+size_t resident_pages(int fd, uint64_t off, uint64_t len)
+{
+    const long page = ::sysconf(_SC_PAGESIZE);
+    const uint64_t start = off / page * page;
+    const size_t span = static_cast<size_t>(off + len - start);
+    void* m = ::mmap(nullptr, span, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(start));
+    REQUIRE(m != MAP_FAILED);
+    std::vector<unsigned char> in((span + page - 1) / page);
+    REQUIRE(::mincore(m, span, in.data()) == 0);
+    ::munmap(m, span);
+    return static_cast<size_t>(std::count_if(in.begin(), in.end(), [](unsigned char c) { return c & 1; }));
+}
+
+}   // namespace
+
+TEST_CASE("a body of a MiB or more is written past the page cache, a small one stays in it")
+{
+    // A stored object is seldom read again soon, and 4 GiB of uploads left in the cache push out what is read.
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    {
+        const int probe = ::open(d.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        REQUIRE(probe >= 0);
+        const int f = ::openat(probe, "probe", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        REQUIRE(f >= 0);
+        REQUIRE(::write(f, "x", 1) == 1);
+        const bool takes = socketley::page_cache::dontcache(f);
+        ::close(f);
+        ::close(probe);
+        if (!takes)
+        {
+            MESSAGE("the filesystem of " << d.path << " does not take RWF_DONTCACHE; nothing to see");
+            return;
+        }
+    }
+    const std::string big(4u << 20, 'b');
+    const std::string small(64u << 10, 's');
+    REQUIRE(r.put("bkt", "big", big).status == st::ok);
+    REQUIRE(r.put("bkt", "small", small).status == st::ok);
+    for (const auto& [key, len, cold] : {std::tuple{"big", big.size(), true}, std::tuple{"small", small.size(), false}})
+    {
+        open_result o;
+        bool fired = false;
+        r.store->open_object("bkt", key, 0, [&](open_result got) { o = std::move(got); fired = true; });
+        REQUIRE(r.until([&] { return fired; }));
+        REQUIRE(o.status == st::ok);
+        // Written back, which is when a page written past the cache is let go.
+        REQUIRE(::fdatasync(o.fd) == 0);
+        const size_t in = resident_pages(o.fd, o.data_off, len);
+        const size_t all = (len + 4095) / 4096;
+        INFO(key << ": " << in << " of " << all << " pages cached");
+        if (cold)
+            CHECK(in <= all / 16);
+        else
+            CHECK(in == all);
+        ::close(o.fd);
     }
 }
 

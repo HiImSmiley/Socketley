@@ -671,6 +671,9 @@ private:
                uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal, bool wide = false);
     void pump();
     void flush(stage& s);
+    // The flags a body's write to `fd` goes out with: RWF_DONTCACHE for one of a MiB or more, which a reader seldom
+    // asks for again soon and which would otherwise push out of the page cache what is read.
+    int body_write_flags(int fd) const;
     // The bytes a buffer takes before it is written: an encrypted body's are whole chunks.
     size_t limit(const stage& s) const { return m_seal && s.file_off != 0 ? m_cap - m_header_len : m_cap; }
     // Seals an encrypted buffer's chunks, then writes them where the body's layout puts them.
@@ -735,6 +738,8 @@ private:
     st         m_status{st::ok};
     // A body placed into another file by place_body(), and the syncs still owed before the commit.
     bool        m_placed{false};
+    // A body large enough (or of a size not known) to be written past the page cache.
+    bool        m_cold{false};
     bool        m_placing{false};
     int         m_place_fd{-1};
     uint64_t    m_place_off{0};

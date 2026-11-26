@@ -22,6 +22,7 @@ struct file_io::op
     std::string path;
     std::string path2;
     int         flags{0};
+    // A read's preadv2 or a write's pwritev2 flags.
     int         rw_flags{0};
     mode_t      mode{0};
     bool        datasync{false};
@@ -91,7 +92,8 @@ bool file_io::submit(op* o)
             break;
         case op_file_write:
             queued = m_loop->submit_file_write(o->fd, o->wbuf + o->written, o->len - o->written,
-                                               o->off == at_stream ? at_stream : o->off + o->written, &o->req, false);
+                                               o->off == at_stream ? at_stream : o->off + o->written, &o->req, false,
+                                               o->rw_flags);
             break;
         case op_connect:
             queued = m_loop->submit_connect(o->fd, reinterpret_cast<const struct sockaddr*>(&o->addr), o->addr_len,
@@ -275,7 +277,7 @@ bool file_io::pread(int fd, char* buf, uint32_t len, uint64_t off, done cb, int 
     return true;
 }
 
-bool file_io::pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb)
+bool file_io::pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb, int rw_flags)
 {
     auto* o = new op;
     o->kind = op_file_write;
@@ -283,6 +285,7 @@ bool file_io::pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done c
     o->wbuf = buf;
     o->len = len;
     o->off = off;
+    o->rw_flags = rw_flags;
     o->cb = std::move(cb);
     if (!submit(o))
     {

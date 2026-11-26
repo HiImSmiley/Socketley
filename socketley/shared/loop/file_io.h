@@ -59,7 +59,8 @@ public:
     // error for the write, which is continued across a short count.
     // `rw_flags` as preadv2 takes them: RWF_DONTCACHE for a read that should leave the page cache as it found it.
     bool pread(int fd, char* buf, uint32_t len, uint64_t off, done cb, int rw_flags = 0);
-    bool pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb);
+    // `rw_flags` as pwritev2 takes them: RWF_DONTCACHE for data seldom read again (shared/persist/page_cache.h).
+    bool pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb, int rw_flags = 0);
 
     // The offset of a descriptor with no position of its own, a socket's, which a continued write keeps.
     static constexpr uint64_t at_stream = UINT64_MAX;

@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 
+#include "../../shared/persist/page_cache.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/base64.h"
 
@@ -21,6 +22,9 @@ namespace
 constexpr size_t hash_batch      = 64 * 1024;
 // What the end of a body may be hashed on the loop up to, rather than paying a hop for it.
 constexpr size_t hash_inline_max = 16 * 1024;
+// A body from this size on is written past the page cache (RWF_DONTCACHE); a smaller one, a thumbnail or a config,
+// is more likely read again soon, and a write that kicks its own writeback costs more than its pages are worth.
+constexpr uint64_t cold_min = 1u << 20;
 
 st write_status(int64_t res)
 {
@@ -96,6 +100,7 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
         m_stage[1].data = std::make_shared_for_overwrite<char[]>(m_cap);
 
     m_whole = size_known ? expected : UINT64_MAX;
+    m_cold  = !size_known || expected >= cold_min;
     if (size_known)
     {
         m_reserved = expected;
@@ -439,12 +444,17 @@ void put_op::flush(stage& s)
             if (!*self->m_alive)
                 return;
             self->on_write_done(*sp, r);
-        });
+        }, body_write_flags(fd));
     if (!queued)
     {
         s.state = stage_state::free;
         fail(st::io_error);
     }
+}
+
+int put_op::body_write_flags(int fd) const
+{
+    return m_cold && !m_pooled ? page_cache::write_flags(fd) : 0;
 }
 
 void put_op::flush_sealed(stage& s)
@@ -533,7 +543,7 @@ void put_op::write_sealed_tail()
             }
             self->m_tail_sealed = true;
             self->maybe_finish();
-        });
+        }, body_write_flags(fd));
     if (!queued)
         fail(st::io_error);
 }
@@ -560,7 +570,7 @@ void put_op::write_sealed(stage& s, size_t lead, size_t n, bool last)
             if (!*self->m_alive)
                 return;
             self->on_write_done(*sp, r);
-        });
+        }, body_write_flags(fd));
     if (!queued)
     {
         s.state = stage_state::free;
@@ -756,7 +766,9 @@ void put_op::maybe_finish()
                 }
                 self->m_header_done = true;
                 self->maybe_finish();
-            });
+            // As the body went: a header written into the first pages without the flag keeps the large folio they
+            // share with the body's start in the cache.
+            }, body_write_flags(m_tmp_fd));
         if (!queued)
             fail(st::io_error);
         return;
