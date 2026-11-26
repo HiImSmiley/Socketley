@@ -32,6 +32,8 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - a search key held to index patterns is held to them on `/render-template`, `POST /indexes/<uid>/fields` and
   `GET /tasks/events` too, and `documents/edit` by a key that is not the master key edits only the documents its
   `_acl` tokens open and leaves every `_acl` as it was;
+Six refusals are new, and a setup that relied on what they refuse needs a change:
+Thirteen refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -64,6 +66,7 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   `--clients` alone (`403` for a token made for a resource server or for an
   application known only by its metadata address), and one account holds at most
   64 authorization codes that were not exchanged yet (`temporarily_unavailable`);
+  sent the bytes;
 - a storage's FTP port (`--ftp`, `--ftps`) takes a password in the clear only from
   this machine and private networks, shows such a session only the shares whose
   `from` names it and the guest shares, takes PORT and EPRT only to the client's own
@@ -73,7 +76,7 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   or one whose sizes do not add up, ends the connection; a share file's `protocols`
   now takes `ftp`, and refuses only names it does not know;
 - a guest of the network drives (`--anonymous`) reaches only shares with
-  `guest = on`, from private networks unless the share's `from` says otherwise
+  `guest`, from private networks unless the share's `from` says otherwise
   (without a share file: every bucket, from private networks only), and writes only
   where `write = *`; an SMB Security Descriptor set or given at a create is refused
   (STATUS_ACCESS_DENIED) unless it says what the rights already do, and
