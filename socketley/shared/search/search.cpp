@@ -528,6 +528,9 @@ public:
             if (w != UINT32_MAX)
                 rows.push_back({o, w, d});
         };
+        // Rows in document order where they came so (a summary's, the word's own), merged rather than sorted: a
+        // letter's summary holds most of the segment's documents.
+        bool ordered = true;
         if (range)
         {
             if (const segment::prefix_summary* sum = s.prefix_of(prefix))
@@ -535,6 +538,7 @@ public:
                     take(sum->docs[k], sum->least.data() + sum->off[k], sum->least.data() + sum->off[k + 1]);
             else
             {
+                ordered = false;
                 const auto under = prefix_range(prefix)[i];
                 for (size_t at = under.first; at < under.second; ++at)
                 {
@@ -544,13 +548,18 @@ public:
                 }
             }
         }
+        const size_t first_run = rows.size();
         if (const size_t at = s.first_word_at_or_after(prefix); at < s.words.size() && s.words[at] == prefix)
         {
             const segment::posting pv = s.posting_of(at);
             for (size_t e = 0; e < pv.docs.size(); ++e)
                 take(pv.docs[e], pv.pos_begin(e), pv.pos_end(e));
         }
-        std::sort(rows.begin(), rows.end(), [](const row& a, const row& b) { return a.o < b.o; });
+        const auto by_doc = [](const row& a, const row& b) { return a.o < b.o; };
+        if (!ordered)
+            std::sort(rows.begin(), rows.end(), by_doc);
+        else if (first_run > 0 && first_run < rows.size())
+            std::inplace_merge(rows.begin(), rows.begin() + static_cast<ptrdiff_t>(first_run), rows.end(), by_doc);
         std::map<uint32_t, std::vector<ordinal>> by_w, by_d;
         for (size_t k = 0; k < rows.size();)
         {
@@ -646,25 +655,61 @@ public:
             auto one = kept_derived<term_place_sets>(s, key);
             if (!one)
             {
-                std::map<uint32_t, std::vector<ordinal>> by;
-                each_term_word(i, w, range, [&](size_t word) {
-                    const segment::posting pv = s.posting_of(word);
-                    for (size_t e = 0; e < pv.docs.size(); ++e)
-                        for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
-                            if (searchable(*p))
-                            {
-                                auto& v = by[bucketed(pos_at(*p))];
-                                if (v.empty() || v.back() != pv.docs[e])
-                                    v.push_back(pv.docs[e]);
-                            }
-                });
                 auto made_one = std::make_shared<term_place_sets>();
                 size_t bytes = key.size() + 64;
-                for (auto& [b, docs] : by)
+                if (range && !s.ordinals.empty())
                 {
-                    std::sort(docs.begin(), docs.end());
-                    made_one->at.emplace_back(b, bitmap::from_sorted(docs));
-                    bytes += made_one->at.back().second.memory();
+                    // Every word under a start: a bit per document and place, not each place's documents pushed word
+                    // by word and sorted -- for a letter, millions of them, a third of its first ask.
+                    const ordinal lo = s.ordinals.front();
+                    const size_t words64 = (static_cast<size_t>(s.ordinals.back() - lo) + 64) / 64;
+                    std::map<uint32_t, std::vector<uint64_t>> bits;
+                    each_term_word(i, w, range, [&](size_t word) {
+                        const segment::posting pv = s.posting_of(word);
+                        for (size_t e = 0; e < pv.docs.size(); ++e)
+                        {
+                            const size_t d = pv.docs[e] - lo;
+                            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                                if (searchable(*p))
+                                {
+                                    auto& v = bits[bucketed(pos_at(*p))];
+                                    if (v.empty())
+                                        v.assign(words64, 0);
+                                    v[d >> 6] |= uint64_t{1} << (d & 63);
+                                }
+                        }
+                    });
+                    std::vector<ordinal> docs;
+                    for (const auto& [b, v] : bits)
+                    {
+                        docs.clear();
+                        for (size_t k = 0; k < v.size(); ++k)
+                            for (uint64_t x = v[k]; x; x &= x - 1)
+                                docs.push_back(static_cast<ordinal>(lo + k * 64 + static_cast<size_t>(__builtin_ctzll(x))));
+                        made_one->at.emplace_back(b, bitmap::from_sorted(docs));
+                        bytes += made_one->at.back().second.memory();
+                    }
+                }
+                else
+                {
+                    std::map<uint32_t, std::vector<ordinal>> by;
+                    each_term_word(i, w, range, [&](size_t word) {
+                        const segment::posting pv = s.posting_of(word);
+                        for (size_t e = 0; e < pv.docs.size(); ++e)
+                            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                                if (searchable(*p))
+                                {
+                                    auto& v = by[bucketed(pos_at(*p))];
+                                    if (v.empty() || v.back() != pv.docs[e])
+                                        v.push_back(pv.docs[e]);
+                                }
+                    });
+                    for (auto& [b, docs] : by)
+                    {
+                        std::sort(docs.begin(), docs.end());
+                        made_one->at.emplace_back(b, bitmap::from_sorted(docs));
+                        bytes += made_one->at.back().second.memory();
+                    }
                 }
                 one = keep_derived(s, key, std::move(made_one), bytes);
             }

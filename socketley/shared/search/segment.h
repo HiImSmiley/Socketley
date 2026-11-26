@@ -303,6 +303,8 @@ struct segment
     // Made the first time a search asks for a start and kept for the next, so a segment no search reads by prefix (an
     // owner's index with prefix search off) holds none; null for a start that has fewer than 100 words under it.
     const prefix_summary* prefix_of(std::string_view start) const;
+    // Every start of one letter with 100 words or more under it made now, as a segment is flushed or merged.
+    void warm_prefixes() const;
     struct prefix_cache
     {
         std::mutex mu;
@@ -319,6 +321,7 @@ struct segment
         ~prefix_cache() { all_derived.fetch_sub(derived_bytes, std::memory_order_relaxed); }
     };
     std::shared_ptr<prefix_cache> prefixes{std::make_shared<prefix_cache>()};
+    std::unique_ptr<prefix_summary> make_prefix_summary(std::string_view start) const;
     void index_keys();
 
     size_t size() const { return ordinals.size(); }

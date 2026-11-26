@@ -1684,6 +1684,9 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
         else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
             b.ok = false;
     }
+    // The short starts' summaries made here, off the searches, as the merged segment is not published yet.
+    if (b.ok)
+        merged->warm_prefixes();
     b.seg = std::move(merged);
     return b;
 }
@@ -1762,6 +1765,8 @@ std::optional<built_batch> index::flush(uint64_t journal_from) const
         (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error)) ||
         !merged->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
         b.ok = false;
+    if (b.ok)
+        merged->warm_prefixes();
     b.seg = std::move(merged);
     m_pending_journal = journal_from;
     return b;

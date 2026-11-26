@@ -1568,6 +1568,77 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         }
 }
 
+TEST_CASE("a short start's summary holds every document under it and the least place of each field, as its postings do")
+{
+    // The summary of a start (per document under it, the least place in each field) is what a range's documents
+    // and its rank groups are read from, by the ranking with details too -- so a summary that drops a document or
+    // a field is the same wrong answer both ways, and is checked here against the postings themselves.
+    auto s = std::make_shared<index_settings>();
+    s->searchable = {"title", "body", "tags"};
+    auto ix = memory_index(s);
+    std::mt19937 rng(17);
+    const auto word = [&] {
+        static const char* starts[] = {"c", "ca", "co", "cr", "d"};
+        return std::string(starts[rng() % 5]) + std::to_string(rng() % 300);
+    };
+    for (int batch = 0; batch < 3; ++batch)
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < 500; ++i)
+        {
+            std::string t, b, g;
+            for (int k = 0; k < 1 + static_cast<int>(rng() % 3); ++k) t += word() + " ";
+            for (int k = 0; k < static_cast<int>(rng() % 25); ++k) b += word() + " ";
+            for (int k = 0; k < static_cast<int>(rng() % 3); ++k) g += word() + " ";
+            docs.push_back(R"({"id":")" + std::to_string(batch * 1000 + i) + R"(","title":")" + t + R"(","body":")" + b +
+                           R"(","tags":")" + g + R"("})");
+        }
+        add(*ix, docs);
+    }
+    const auto v = ix->current();
+    size_t checked = 0;
+    for (const auto& seg : v->segs)
+        for (const std::string start : {"c", "ca", "co", "cr", "d"})
+        {
+            // The postings' own answer: per document under the start, the least place of each field.
+            std::map<ordinal, std::map<uint16_t, uint32_t>> want;
+            for (size_t k = 0; k < seg->words.size(); ++k)
+            {
+                const std::string& w = seg->words[k];
+                if (w.size() <= start.size() || w.compare(0, start.size(), start) != 0)
+                    continue;
+                const segment::posting pv = seg->posting_of(k);
+                for (size_t e = 0; e < pv.docs.size(); ++e)
+                    for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                    {
+                        auto& least = want[pv.docs[e]];
+                        const auto it = least.find(pos_fid(*p));
+                        if (it == least.end() || *p < it->second)
+                            least[pos_fid(*p)] = *p;
+                    }
+            }
+            const segment::prefix_summary* sum = seg->prefix_of(start);
+            if (!sum)
+                continue;   // fewer than 100 words under it in this segment
+            ++checked;
+            std::map<ordinal, std::map<uint16_t, uint32_t>> got;
+            REQUIRE(sum->off.size() == sum->docs.size() + 1);
+            for (size_t k = 0; k < sum->docs.size(); ++k)
+            {
+                if (k)
+                    CHECK(sum->docs[k - 1] < sum->docs[k]);
+                for (uint32_t x = sum->off[k]; x < sum->off[k + 1]; ++x)
+                {
+                    if (x > sum->off[k])
+                        CHECK(pos_fid(sum->least[x - 1]) < pos_fid(sum->least[x]));
+                    got[sum->docs[k]][pos_fid(sum->least[x])] = sum->least[x];
+                }
+            }
+            CHECK(got == want);
+        }
+    CHECK(checked >= 3);
+}
+
 TEST_CASE("a rare word before a short start: its pair groups looked up in the common words' entries, ranked as one by one")
 {
     // "and", "apple" and "are" in every document, "zebra" in a few of them at every distance from them: a pair of

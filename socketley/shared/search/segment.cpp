@@ -214,10 +214,26 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
 {
     if (key.empty() || key.size() > 4)
         return nullptr;
+    const std::string k(key);
+    {
+        std::lock_guard lock(prefixes->mu);
+        if (const auto it = prefixes->made.find(k); it != prefixes->made.end())
+            return it->second.get();
+    }
+    // Made outside the lock: a short start's summary reads every entry under it (some 100 ms for "a" at 1M
+    // documents), and every other search's start in this segment waited behind it.  Two searches asking at once both
+    // make it; the first kept stays.
+    std::unique_ptr<prefix_summary> made = make_prefix_summary(key);
     std::lock_guard lock(prefixes->mu);
-    auto [it, fresh] = prefixes->made.try_emplace(std::string(key));
-    if (!fresh)
-        return it->second.get();
+    auto [it, fresh] = prefixes->made.try_emplace(k, std::move(made));
+    if (fresh && it->second)
+        prefixes->bytes += key.size() + 64 +
+                           4 * (it->second->docs.capacity() + it->second->off.capacity() + it->second->least.capacity());
+    return it->second.get();
+}
+
+std::unique_ptr<segment::prefix_summary> segment::make_prefix_summary(std::string_view key) const
+{
     const size_t i = static_cast<size_t>(std::lower_bound(words.begin(), words.end(), key) - words.begin());
     size_t j = i;
     while (j < words.size() && std::string_view(words[j]).starts_with(key))
@@ -226,13 +242,20 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
     const size_t from = i < words.size() && words[i] == key ? i + 1 : i;
     if (j < from + 100)
         return nullptr;
+    auto s = std::make_unique<prefix_summary>();
+    if (ordinals.empty())
+    {
+        s->off.push_back(0);
+        return s;
+    }
+    // Per entry the first place of each field (positions ascend by field, then place: the first of a field is its
+    // least), as (document, place).
     std::vector<std::pair<ordinal, uint32_t>> found;
     for (size_t k = from; k < j; ++k)
     {
         const posting pv = posting_of(k);
         for (size_t e = 0; e < pv.docs.size(); ++e)
         {
-            // Positions ascend by field, then place: the first of each field is its least.
             uint32_t field = 0xffffffffu;
             for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
                 if (pos_fid(*p) != field)
@@ -242,23 +265,55 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
                 }
         }
     }
-    std::sort(found.begin(), found.end());
-    auto s = std::make_unique<prefix_summary>();
+    // Grouped by document in one counting pass over the segment's ordinals, not sorted: millions of pairs under a
+    // letter, and the sort was most of the summary's cost.  Each document's few places are then sorted alone.
+    const ordinal lo = ordinals.front();
+    const size_t span = static_cast<size_t>(ordinals.back() - lo) + 1;
+    std::vector<uint32_t> at(span + 1, 0);
     for (const auto& [doc, pos] : found)
+        ++at[doc - lo + 1];
+    for (size_t d = 1; d <= span; ++d)
+        at[d] += at[d - 1];
+    std::vector<uint32_t> places(found.size());
     {
-        if (s->docs.empty() || s->docs.back() != doc)
-        {
-            s->docs.push_back(doc);
-            s->off.push_back(static_cast<uint32_t>(s->least.size()));
-        }
-        else if (pos_fid(s->least.back()) == pos_fid(pos))
+        std::vector<uint32_t> next(at.begin(), at.end() - 1);
+        for (const auto& [doc, pos] : found)
+            places[next[doc - lo]++] = pos;
+    }
+    found.clear();
+    found.shrink_to_fit();
+    for (size_t d = 0; d < span; ++d)
+    {
+        const uint32_t a = at[d], b = at[d + 1];
+        if (a == b)
             continue;
-        s->least.push_back(pos);
+        std::sort(places.begin() + a, places.begin() + b);
+        s->docs.push_back(static_cast<ordinal>(lo + d));
+        s->off.push_back(static_cast<uint32_t>(s->least.size()));
+        for (uint32_t x = a; x < b; ++x)
+            if (x == a || pos_fid(places[x]) != pos_fid(s->least.back()))
+                s->least.push_back(places[x]);
     }
     s->off.push_back(static_cast<uint32_t>(s->least.size()));
-    prefixes->bytes += key.size() + 64 + 4 * (s->docs.capacity() + s->off.capacity() + s->least.capacity());
-    it->second = std::move(s);
-    return it->second.get();
+    return s;
+}
+
+void segment::warm_prefixes() const
+{
+    // Every start of one letter with 100 words or more under it, made now (as a segment is flushed or merged, off the
+    // searches) rather than by the first search that types it -- W5's slowest keystrokes were those first asks, a
+    // letter typed after a word ('define a' 0.6 s, 'worcester s', 'what is t'), as Meilisearch makes its prefix
+    // databases at indexing.  One letter only: the summaries stay with the segment, and those of every two-byte start
+    // would take several hundred MB at a million documents; a two-letter start is made when it is first typed.  ASCII
+    // only (a byte cut out of a UTF-8 sequence is no start), and no stem ("\x01" + stem).
+    char prev = 0;
+    for (const std::string& w : words)
+    {
+        if (w.empty() || w[0] == prev || static_cast<unsigned char>(w[0]) < 0x20 || static_cast<unsigned char>(w[0]) >= 0x80)
+            continue;
+        prev = w[0];
+        (void)prefix_of(std::string_view(w.data(), 1));
+    }
 }
 
 void segment::run_set::index_runs()
