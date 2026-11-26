@@ -4,14 +4,14 @@
 # jobs write a 16 MiB file each with crc32c headers over 16 kernel cifs mounts of a 4-shard runtime (one connection
 # each, no fsync); at once after, while the files are committed, they are copied out of an NFS mount, over SFTP
 # (rclone) and over S3 GET. Once all is committed, the files as S3 has them then must verify whole (fio's crc32c), and
-# every copy made before must be a version of its file whole: the old body or the new one, never a mix of them, nor a
-# hole -- an earlier commit of a file being written is its first bytes, so a copy is a prefix of the final file.
-# Four rounds.
+# every copy made before must be a state of its file the writes passed through: fio lays a file out at its whole size
+# first and writes each block of it once, so an earlier commit is the final file with blocks not written yet still
+# zero -- each 512-byte sector of a copy is its final bytes or zero, never another's bytes. Four rounds.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * a reader of another protocol given a body before its bytes are in it, or bytes of two versions: a copy that is
-#     not a prefix of its final file (zeros where its bytes are, "bad magic header 0" in the old fio check)
+#   * a reader of another protocol given bytes from the wrong place, a header's or another file's: a sector of a copy
+#     neither its final bytes nor zero, or a copy longer than its file
 #   * a commit that lands wrong: the final files not verifying whole, or a writer's commit taken for another client's
 #     change and kept beside the file as a conflict copy, the file left an earlier commit of it
 #     (`j3.33 (conflict AKIADRIVEANN00000000 ...).0` in the share)
@@ -69,22 +69,29 @@ verify() {   # verify <dir> <out> <name>: fio's crc32c check of the 64 files of 
         --group_reporting > "$2" 2>&1
 }
 bad_of() { grep -ci 'verify.*bad\|bad magic\|crc32c.*wanted' "$1"; }
-# prefixes <final dir> <copy dir>: the copies that are not their final file's first bytes, by name.
-prefixes() {
+# states <final dir> <copy dir>: the copies that are no state their file passed through, by name: a sector that is
+# neither the final file's there nor zero.
+states() {
     python3 - "$1" "$2" <<'PY'
 import os, sys
 final, copies = sys.argv[1], sys.argv[2]
+zero = bytes(512)
 for name in sorted(os.listdir(copies)):
     if not os.path.exists(os.path.join(final, name)):
         print("%s: a name the writers never wrote" % name)
         continue
     with open(os.path.join(copies, name), "rb") as c, open(os.path.join(final, name), "rb") as f:
         got, want = c.read(), f.read()
-    if len(got) > len(want) or got != want[:len(got)]:
-        at = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), min(len(got), len(want)))
-        print("%s: %d bytes, the final file has %d; first difference at %d" % (name, len(got), len(want), at))
+    if len(got) > len(want):
+        print("%s: %d bytes, more than the final file's %d" % (name, len(got), len(want)))
+        continue
+    bad = [i for i in range(0, len(got), 512) if got[i:i + 512] != want[i:i + 512] and got[i:i + 512] != zero[:len(got[i:i + 512])]]
+    if bad:
+        print("%s: %d sectors neither the final bytes nor zero, the first at %d" % (name, len(bad), bad[0]))
 PY
 }
+# early <copy dir>: how many copies were an earlier state, not yet the final file -- a reader that came while commits landed.
+early() { local n=0 c; for c in "$1"/*; do [ -f "$c" ] && ! cmp -s "$c" "$T/final/${c##*/}" && n=$((n + 1)); done; echo $n; }
 final_bad=0; mixed=0; failed=0
 for r in 1 2 3 4; do
     # A name of its own each round, so no file has a version from a round before.
@@ -107,18 +114,19 @@ for r in 1 2 3 4; do
     verify "$T/final" "$T/vf$r.out" "j$r"
     fb=$(bad_of "$T/vf$r.out")
     [ "$fb" -gt 0 ] && grep -i 'bad magic\|wanted' "$T/vf$r.out" | head -4 | sed 's/^/    final: /'
-    nm=$(prefixes "$T/final" "$T/nfs-c" | tee "$T/pn$r" | grep -c .)
-    sm=$(prefixes "$T/final" "$T/sftp" | tee "$T/ps$r" | grep -c .)
-    tm=$(prefixes "$T/final" "$T/s3" | tee "$T/pt$r" | grep -c .)
+    nm=$(states "$T/final" "$T/nfs-c" | tee "$T/pn$r" | grep -c .)
+    sm=$(states "$T/final" "$T/sftp" | tee "$T/ps$r" | grep -c .)
+    tm=$(states "$T/final" "$T/s3" | tee "$T/pt$r" | grep -c .)
+    ea="NFS $(early "$T/nfs-c"), SFTP $(early "$T/sftp"), S3 $(early "$T/s3")"
     touch "$T/nfs$r.err"
     fl=$(( $(wc -l < "$T/nfs$r.err") + $(grep '^rc=[1-9]' "$T/rc$r.out" | wc -l) + $(grep -v '^200$' "$T/s3codes$r" | wc -l) ))
-    echo "  round $r: final $fb bad blocks; copies not a whole version: NFS $nm, SFTP $sm, S3 $tm; reads failed $fl"
+    echo "  round $r: final $fb bad blocks; copies no state of their file: NFS $nm, SFTP $sm, S3 $tm; reads failed $fl; earlier states read: $ea"
     cat "$T/pn$r" "$T/ps$r" "$T/pt$r" | head -4 | sed 's/^/    /'
     final_bad=$((final_bad + fb)); mixed=$((mixed + nm + sm + tm)); failed=$((failed + fl))
     rm -rf "$T/nfs-c" "$T/sftp" "$T/s3" "$T/final"
 done
 check "the files once committed are what was written" "$final_bad" 0
-check "every copy made over NFS, SFTP or S3 while the commits landed is one version whole" "$mixed" 0
+check "every copy made over NFS, SFTP or S3 while the commits landed is a state its file passed through" "$mixed" 0
 check "and every read was answered" "$failed" 0
 check "no writer's commit was kept as a conflict copy" "$(s3 "$ANN" "$U/fotos?list-type=2" | grep -o '<Key>[^<]*conflict[^<]*</Key>' | wc -l)" 0
 drive_done
