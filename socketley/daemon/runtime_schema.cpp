@@ -198,7 +198,7 @@ constexpr row rows[] = {
     {"--idp-audience", "U", "list", "Audiences", "The clients whose access tokens --forward takes.", "Tunnel", {}, "socketley"},
     {"--resources", "I", "list", "Resource servers", "Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document.", "Identity", {}, "https://mcp.example.com/mcp"},
     {"--ssh-ca", "I", "int", "SSH certificates", "Sign SSH certificates for signed-in users, valid for this many hours; off unless given.", "Identity", {}, "8"},
-    {"--kerberos", "I", "port", "Kerberos KDC", "Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords.", "Identity", {}, "88"},
+    {"--kerberos", "I", "int", "Kerberos KDC", "Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords.", "Identity", {}, "88"},
     {"--schema", "B", "path", "Schema", "The collections, a line each: name, access (private, owner, shared, public, catalog) and indexed fields.", "Database", {}, "/etc/socketley/db.schema"},
     {"--keys", "B", "path", "Keys", "Service keys a backend sends as Authorization: Bearer, one name and secret per line.", "Database", {}, "/etc/socketley/db.keys"},
     {"--idp", "B", "text", "Identity provider", "The idp runtime whose accounts own documents and sign in by its cookie or access tokens; a stream ends with its sign-in.", "Database", {}, "auth"},

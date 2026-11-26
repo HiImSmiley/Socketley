@@ -533,6 +533,16 @@ Three more come with the fleet:
   reclaimed.
 
 - Network drives (SMB, NFS, SFTP):
+  - A file saved more than once in one open is no longer kept beside itself as
+    "name (conflict <user> <time>).ext": the save after a small one (written into
+    the object in place), or after any save into a bucket that encrypts its
+    objects, took the drive's own last save for another client's change, and the
+    file was left a save from midway -- zeros where its later bytes were. In a
+    bucket that encrypts, such a save counted the whole file against the share's
+    quota again and could be refused.
+  - Over NFS, an fsync whose save the storage refused (the share's quota, no
+    space left) now fails with that error (EDQUOT, ENOSPC). It answered success,
+    and the bytes were not kept.
   - An SMB compound now answers as MS-SMB2 3.3.5.2.7 and Samba do. An
     unrelated request that names the related FileId closes nothing (it is
     FILE_CLOSED). The related requests after a failed CREATE get the CREATE's
