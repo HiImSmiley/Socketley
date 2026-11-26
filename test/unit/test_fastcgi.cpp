@@ -3,6 +3,8 @@
 
 #include "shared/http/fastcgi.h"
 
+#include <algorithm>
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -240,4 +242,50 @@ TEST_CASE("fastcgi: the CGI variables of a request, with the headers a server co
     CHECK_FALSE(has("HTTPS"));
     CHECK_FALSE(has("PATH_INFO"));
     CHECK_FALSE(has("CONTENT_LENGTH"));
+}
+
+// A head of 16 KiB holds some three thousand fields of two letters, and each was once looked for among all before it.
+TEST_CASE("cgi_params: the fields of a head are named in time that grows with their number, not its square")
+{
+    // The fields are views, so their names are kept beside the request.
+    const auto fields = [](size_t n, std::vector<std::string>& names) {
+        fcgi::request_info r;
+        r.method = "GET";
+        names.clear();
+        for (size_t i = 0; i < n; i++)
+            names.push_back("x" + std::to_string(i));
+        for (const std::string& name : names)
+            r.headers.emplace_back(name, "v");
+        return r;
+    };
+    // The least of five runs each, so a pause of the machine is not taken for the work.
+    const auto least = [&](size_t n) {
+        std::vector<std::string> names;
+        const fcgi::request_info r = fields(n, names);
+        auto best = std::chrono::steady_clock::duration::max();
+        for (int run = 0; run < 5; run++)
+        {
+            const auto began = std::chrono::steady_clock::now();
+            const auto p = fcgi::cgi_params(r);
+            best = std::min(best, std::chrono::steady_clock::now() - began);
+            CHECK(p.size() >= n);
+        }
+        return std::chrono::duration<double>(best).count();
+    };
+    const double small = least(4000), large = least(32000);
+    // Eight times the fields are eight times the work, sixty-four times it when each is compared with every other.
+    CHECK(large < small * 24);
+
+    std::vector<std::string> names;
+    fcgi::request_info r = fields(3, names);
+    r.headers.emplace_back("X1", "w");
+    const auto p = fcgi::cgi_params(r);
+    size_t seen = 0;
+    for (const auto& [n, v] : p)
+        if (n == "HTTP_X1")
+        {
+            seen++;
+            CHECK(v == "v, w");
+        }
+    CHECK(seen == 1);
 }

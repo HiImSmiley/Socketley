@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
 
 namespace socketley::fastcgi
 {
@@ -236,6 +237,9 @@ std::vector<std::pair<std::string, std::string>> cgi_params(const request_info& 
     if (r.https)
         put("HTTPS", "on");
     bool content_type = false;
+    // Where each field's variable is, so a head of thousands of fields is not searched once for each of them.
+    std::unordered_map<std::string, size_t> at;
+    at.reserve(r.headers.size());
     for (const auto& [name, value] : r.headers)
     {
         if (iequals(name, "content-type"))
@@ -251,9 +255,9 @@ std::vector<std::pair<std::string, std::string>> cgi_params(const request_info& 
         std::string var = "HTTP_";
         for (const char c : name)
             var += c == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        const auto same = std::find_if(p.begin(), p.end(), [&](const auto& e) { return e.first == var; });
-        if (same != p.end())
-            same->second += (var == "HTTP_COOKIE" ? "; " : ", ") + std::string(value);
+        const auto [same, fresh] = at.try_emplace(var, p.size());
+        if (!fresh)
+            p[same->second].second += (var == "HTTP_COOKIE" ? "; " : ", ") + std::string(value);
         else
             put(std::move(var), value);
     }
