@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/runtime/retired_runs.h"
+#include "../../shared/runtime/run_holder.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "../../shared/ipc/request_channel.h"
 #include "../../shared/ipc/call_markers.h"
@@ -105,6 +105,5 @@ private:
     std::string m_tags;
     std::string m_hub;
 
-    std::unique_ptr<socketley::mesh::mesh_run> m_run;
-    socketley::retired_runs<socketley::mesh::mesh_run> m_graveyard;
+    socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

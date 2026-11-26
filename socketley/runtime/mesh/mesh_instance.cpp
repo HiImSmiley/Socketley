@@ -98,42 +98,32 @@ bool mesh_instance::setup(event_loop& loop)
         run = std::make_unique<socketley::mesh::control_run>(*this, loop);
     else
         run = std::make_unique<socketley::mesh::node_run>(*this, loop);
-    std::string why;
-    if (!run->start(why))
-    {
-        LOG_ERROR(("mesh " + std::string(get_name()) + ": " + why).c_str());
-        m_graveyard.retire(std::move(run));
-        return false;
-    }
-    m_run = std::move(run);
-    return true;
+    return m_runs.setup("mesh", get_name(), std::move(run));
 }
 
 void mesh_instance::teardown(event_loop&)
 {
-    m_graveyard.retire(std::move(m_run));
+    m_runs.teardown();
 }
 
 bool mesh_instance::runs_drained()
 {
-    return m_graveyard.drain();
+    return m_runs.drained();
 }
 
 void mesh_instance::on_loop_turn()
 {
-    m_graveyard.reap();
-    if (m_run)
-        m_run->on_loop_turn();
+    m_runs.on_loop_turn();
 }
 
 size_t mesh_instance::get_connection_count() const
 {
-    return m_run ? m_run->conn_count() : 0;
+    return m_runs ? m_runs->conn_count() : 0;
 }
 
 std::string mesh_instance::stats_lines() const
 {
-    return m_run ? m_run->stats() : std::string();
+    return m_runs ? m_runs->stats() : std::string();
 }
 
 void mesh_instance::listen_addresses(std::vector<std::string>& out) const
@@ -154,8 +144,9 @@ uint16_t mesh_instance::effective_port() const
 bool mesh_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
     // Only what the daemon's mesh verbs send; any other runtime's request is no call this runtime takes.
-    if (!m_run || !payload.starts_with(socketley::mesh::call_marker))
+    auto* run = m_runs.get();
+    if (!run || !payload.starts_with(socketley::mesh::call_marker))
         return false;
-    m_run->call(ticket, payload.substr(socketley::mesh::call_marker.size()));
+    run->call(ticket, payload.substr(socketley::mesh::call_marker.size()));
     return true;
 }

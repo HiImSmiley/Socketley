@@ -35,6 +35,21 @@ public:
         return true;
     }
 
+    // The same for a run the caller made, where `Run` is the base of the kinds an instance may hold (a mesh's
+    // coordination or node).
+    bool setup(const char* kind, std::string_view name, std::unique_ptr<Run> run)
+    {
+        std::string why;
+        if (!run->start(why))
+        {
+            LOG_ERROR((std::string(kind) + " " + std::string(name) + ": " + why).c_str());
+            m_graveyard.retire(std::move(run));
+            return false;
+        }
+        m_run = std::move(run);
+        return true;
+    }
+
     // Stopped now; freed once the ring has given back everything it owes the run.
     void teardown() { m_graveyard.retire(std::move(m_run)); }
 
