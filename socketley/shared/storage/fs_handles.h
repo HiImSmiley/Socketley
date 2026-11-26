@@ -255,6 +255,14 @@ public:
     void grant_handles(bool on) { m_grant_handles = on; }
 
     size_t size() const { return m_keys.size(); }
+    // The byte-range locks held, every key's.
+    size_t range_count() const
+    {
+        size_t n = 0;
+        for (const auto& [key, held] : m_ranges)
+            n += held.size();
+        return n;
+    }
     std::vector<open_entry> opens_of(std::string_view key) const;
     const std::vector<range_lock>& ranges_of(std::string_view key) const;
     std::vector<lease_entry> leases_of(std::string_view key) const;

@@ -224,3 +224,37 @@ TEST_CASE("a network drive's figures: the fixed labels before the field's own, e
     // None of them is left to the catch-all.
     CHECK(out.find("stat=\"share_smb_") == std::string::npos);
 }
+
+TEST_CASE("a network drive's locks, watchers, credits, sealed bytes and commit times are series of their own")
+{
+    latency_histogram c0;
+    c0.observe_ns(100 * us);
+    std::string text = "[shard 0]\nshare_locks:3\nshare_notify_watchers:1\nshare_smb_credits:256\n"
+                       "share_smb_sealed_in_aes_128_gcm:1000\nshare_smb_sealed_out_aes_128_gcm:4000\n";
+    c0.put(text, "share_commit_latency");
+    text += "[shard 1]\nshare_locks:0\nshare_notify_watchers:2\nshare_smb_credits:130\n"
+            "share_smb_sealed_out_aes_256_gcm:50\n";
+    mc::figures f;
+    f.parse(runtime_storage, text);
+    std::string out;
+    {
+        socketley::metric_text::writer w(out);
+        const mc::source src{"st", &f};
+        mc::emit(*mc::entry_for(runtime_storage), std::span<const mc::source>(&src, 1), w);
+    }
+    CAPTURE(out);
+    CHECK(out.find("# TYPE socketley_storage_share_locks gauge\nsocketley_storage_share_locks{name=\"st\"} 3\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_notify_watchers{name=\"st\"} 3\n") != std::string::npos);
+    CHECK(out.find("socketley_storage_smb_credits_granted{name=\"st\"} 386\n") != std::string::npos);
+    CHECK(out.find("socketley_storage_smb_encrypted_bytes_total{name=\"st\",direction=\"in\",cipher=\"aes_128_gcm\"} 1000\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_smb_encrypted_bytes_total{name=\"st\",direction=\"out\",cipher=\"aes_128_gcm\"} 4000\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_smb_encrypted_bytes_total{name=\"st\",direction=\"out\",cipher=\"aes_256_gcm\"} 50\n") !=
+          std::string::npos);
+    CHECK(out.find("# TYPE socketley_storage_share_commit_seconds histogram\n") != std::string::npos);
+    CHECK(out.find("socketley_storage_share_commit_seconds_count{name=\"st\"} 1\n") != std::string::npos);
+    // None of them is left to the catch-all.
+    CHECK(out.find("stat=\"share_") == std::string::npos);
+}

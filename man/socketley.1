@@ -17255,12 +17255,22 @@ and
 .B _moves_total
 (kind: file, dir, clone, ranged, pumped),
 .BR _staged_bytes ,
-.B _audit_lines_total
-and
+.BR _audit_lines_total ,
 .BR _worm_refused_total ,
+.B _locks
+(byte-range locks held),
+.B _notify_watchers
+(folders watched for changes)
+and the histogram
+.B _commit_seconds
+(a file's close to its bytes being the object's),
 each
 .B socketley_storage_share_
-before its name, and
+before its name; SMB adds
+.B socketley_storage_smb_credits_granted
+(credits granted and not used yet) and
+.B socketley_storage_smb_encrypted_bytes_total
+(direction: in, out; cipher: aes_128_ccm, aes_128_gcm, aes_256_ccm, aes_256_gcm), and
 .B \-\-clamav
 adds
 .B socketley_storage_av_total

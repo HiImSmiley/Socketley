@@ -1117,6 +1117,9 @@ void connection::proceed(const std::shared_ptr<work>& w, bool opened)
     if (transform_session(w->frame, sid))
     {
         const auto s = m_sessions.find(sid);
+        if (const uint16_t c = cipher(); m_cfg.counters && c < m_cfg.counters->sealed_in.size() &&
+                                         w->frame.size() > transform_size)
+            m_cfg.counters->sealed_in[c] += w->frame.size() - transform_size;
         char* at = w->buf->data() + (w->frame.data() - w->buf->data());
         if (s == m_sessions.end() || !s->second.valid ||
             (!opened && !open_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.decrypt, at, w->frame.size())))
@@ -1444,8 +1447,7 @@ std::string connection::framed_joined(work& wk)
     {
         const auto s = m_sessions.find(w->sealed_session);
         if (s != m_sessions.end())
-            frame = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                                 w->sealed_session, frame);
+            frame = seal_out(w->sealed_session, s->second.keys.encrypt, s->second.nonce, frame);
     }
     std::string out;
     write_frame_length(out, frame.size());
@@ -1488,6 +1490,8 @@ connection::crypt_job connection::crypt_of(work& w)
             j.key = s->second.keys.encrypt;
             j.nonce = ++s->second.nonce;
             j.sid = w.sealed_session;
+            if (m_cfg.counters && j.cipher < m_cfg.counters->sealed_out.size())
+                m_cfg.counters->sealed_out[j.cipher] += j.m.size() - j.start;
         }
     }
     else if (parsed && h.session_id)
@@ -1646,8 +1650,7 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
     if (s != m_sessions.end() && s->second.valid)
     {
         if (p.sealed)
-            msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                               p.req.session_id, msg);
+            msg = seal_out(p.req.session_id, s->second.keys.encrypt, s->second.nonce, msg);
         else if (!s->second.guest)
             sign(m_dialect, m_signing, signing_key(p.channel, p.req.session_id), msg);
         std::string out;
@@ -5032,8 +5035,7 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
     const auto s = m_sessions.find(o->session);
     const bool sealed = s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals);
     if (sealed)
-        msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                           o->session, msg);
+        msg = seal_out(o->session, s->second.keys.encrypt, s->second.nonce, msg);
     std::string out;
     write_frame_length(out, msg.size());
     out += msg;
@@ -6538,6 +6540,29 @@ void connection::describe(std::vector<session_view>& sessions, std::vector<open_
         v.cached = o.cached;
         opens.push_back(std::move(v));
     }
+}
+
+void connection::gauges(smb_gauges& g) const
+{
+    for (const auto& [vid, o] : m_opens)
+        if (o.watch_asked)
+            ++g.watchers;
+    g.credits += m_seq_high - m_seq_low;
+    for (const auto& [id, ch] : m_channels)
+        g.credits += ch.seq_high - ch.seq_low;
+}
+
+uint16_t connection::cipher() const
+{
+    return m_cipher ? m_cipher : cipher_aes128_ccm;
+}
+
+std::string connection::seal_out(uint64_t sid, std::string_view encrypt_key, uint64_t& nonce, std::string_view msg)
+{
+    const uint16_t c = cipher();
+    if (m_cfg.counters && c < m_cfg.counters->sealed_out.size())
+        m_cfg.counters->sealed_out[c] += msg.size();
+    return seal_message(c, encrypt_key, ++nonce, sid, msg);
 }
 
 bool connection::matches(std::string_view who) const

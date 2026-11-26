@@ -133,6 +133,8 @@ constexpr family storage_share_commits{"socketley_storage_share_commits_total", 
                                        "Files network drives committed as objects, by result."};
 constexpr family storage_share_moves{"socketley_storage_share_moves_total", kind::counter,
                                      "Renames and server-side copies, by kind."};
+constexpr family storage_share_sealed{"socketley_storage_smb_encrypted_bytes_total", kind::counter,
+                                      "SMB message bytes taken and sent sealed, by cipher and direction."};
 constexpr family storage_av{"socketley_storage_av_total", kind::counter,
                             "Objects streamed to clamd after they were written (--clamav), by what it said: clean, "
                             "found or unscanned."};
@@ -250,6 +252,15 @@ constexpr field storage_fields[] = {
     counter("share_worm_refused", "socketley_storage_share_worm_refused_total",
             "Changes of files a share's worm holds, refused."),
     gauge("share_staged_bytes", "socketley_storage_share_staged_bytes", "Bytes network drives hold in files being written."),
+    field{"share_smb_sealed_in_", storage_share_sealed, "cipher", {}, merge::sum, true, false, {}, false, "direction", "in"},
+    field{"share_smb_sealed_out_", storage_share_sealed, "cipher", {}, merge::sum, true, false, {}, false, "direction", "out"},
+    gauge("share_smb_credits", "socketley_storage_smb_credits_granted",
+          "SMB credits granted and not used yet, every connection's and channel's."),
+    gauge("share_notify_watchers", "socketley_storage_share_notify_watchers",
+          "Folders network drive clients watch for changes (CHANGE_NOTIFY)."),
+    gauge("share_locks", "socketley_storage_share_locks", "Byte-range locks network drive clients hold."),
+    histogram("share_commit_latency", "socketley_storage_share_commit_seconds",
+              "Network drive files from the close that asks their commit to their bytes being the object's."),
     // Every shard holds a whole copy of these.
     unnamed("max_bytes", merge::first),
     unnamed("tls", merge::first),

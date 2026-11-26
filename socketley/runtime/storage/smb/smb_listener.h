@@ -52,6 +52,7 @@ public:
     size_t connections() const;
     size_t sessions() const;
     void describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const;
+    void gauges(smb_gauges& g) const;
     // Every connection with a session that is `who` (connection::matches) ended; how many.
     size_t disconnect(std::string_view who);
     // The application the runtime's QUIC endpoint speaks SMB by, made on the first ask; never with no QUIC endpoint.

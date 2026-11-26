@@ -690,6 +690,19 @@ void listener::describe(std::vector<session_view>& sessions, std::vector<open_vi
         m_relay->for_each(each);
 }
 
+void listener::gauges(smb_gauges& g) const
+{
+    const auto each = [&](const std::shared_ptr<http::server_conn>& c)
+    {
+        const auto* s = static_cast<const conn*>(c.get());
+        if (s->smb && !c->dead && (!s->channel || !s->smb->primary_alive()))
+            s->smb->gauges(g);
+    };
+    m_server.for_each(each);
+    if (m_relay)
+        m_relay->for_each(each);
+}
+
 size_t listener::disconnect(std::string_view who)
 {
     std::vector<std::shared_ptr<http::server_conn>> all;

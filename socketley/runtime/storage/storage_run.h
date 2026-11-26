@@ -130,6 +130,8 @@ struct storage_counters
     uint64_t lock_home_unreached{0};
     // The network drives (share_P76 8.7): commits of a staging by how they ended, renames of files and of folders.
     uint64_t drive_commits_ok{0};
+    // A commit's time from the close that asked it to the bytes being the object's, whatever it ended in.
+    socketley::latency_histogram drive_commit_latency;
     uint64_t drive_commits_conflict{0};
     uint64_t drive_commits_quota{0};
     uint64_t drive_commits_failed{0};

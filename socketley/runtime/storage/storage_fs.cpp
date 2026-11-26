@@ -1316,8 +1316,11 @@ public:
             return;
         }
         // Committed, the bytes are the object's and counted with the store's; until then this file holds them.
-        cb = [alive = m_alive, this, cb = std::move(cb)](fs::fs_err e)
+        cb = [alive = m_alive, this, began = std::chrono::steady_clock::now(), cb = std::move(cb)](fs::fs_err e)
         {
+            if (*alive)
+                m_run.m_c.drive_commit_latency.observe_ns(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()));
             if (*alive)
                 ++(e == fs::fs_err::ok         ? m_run.m_c.drive_commits_ok
                    : e == fs::fs_err::no_space ? m_run.m_c.drive_commits_quota
@@ -7602,7 +7605,22 @@ std::string storage_run::drive_stats()
         line("share_smb_compressed_out", c->compressed_out);
         line("share_smb_channels_bound", c->channels_bound);
         line("share_smb_relayed_to_shard", c->relayed_to_shard);
+        static constexpr std::string_view ciphers[] = {"", "aes_128_ccm", "aes_128_gcm", "aes_256_ccm", "aes_256_gcm"};
+        for (size_t i = 1; i < c->sealed_in.size(); ++i)
+        {
+            if (c->sealed_in[i])
+                line(std::string("share_smb_sealed_in_") + std::string(ciphers[i]), c->sealed_in[i]);
+            if (c->sealed_out[i])
+                line(std::string("share_smb_sealed_out_") + std::string(ciphers[i]), c->sealed_out[i]);
+        }
     }
+    smb::smb_gauges g;
+    if (m_smb)
+        m_smb->gauges(g);
+    line("share_smb_credits", g.credits);
+    line("share_notify_watchers", g.watchers);
+    // The table in use is shard 0's; the others' hold none, so the sum over the shards is the drives'.
+    line("share_locks", m_handles.range_count());
     line("share_commits_ok", m_c.drive_commits_ok);
     line("share_commits_conflict", m_c.drive_commits_conflict);
     line("share_commits_quota", m_c.drive_commits_quota);
@@ -7633,6 +7651,7 @@ std::string storage_run::drive_stats()
         if (const auto sp = wp.lock())
             staged += sp->size();
     line("share_staged_bytes", staged);
+    m_c.drive_commit_latency.put(out, "share_commit_latency");
     return out;
 }
 

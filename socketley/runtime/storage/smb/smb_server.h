@@ -62,6 +62,16 @@ struct smb_counters
     uint64_t compressed_in{0}, compressed_out{0}, channels_bound{0};
     // Connections this shard's QUIC endpoint took for a client another shard serves, relayed there.
     uint64_t relayed_to_shard{0};
+    // Message bytes taken and sent sealed (a transform header's, before compression), by cipher id (1 AES-128-CCM,
+    // 2 AES-128-GCM, 3 AES-256-CCM, 4 AES-256-GCM).
+    std::array<uint64_t, 5> sealed_in{}, sealed_out{};
+};
+// What a shard's SMB connections hold now (share_P76 8.7): the folders watched by a CHANGE_NOTIFY waiting or kept,
+// and the credits granted and not used yet, every channel's.
+struct smb_gauges
+{
+    uint64_t watchers{0};
+    uint64_t credits{0};
 };
 
 // Opens kept while their client is away (durable handles, MS-SMB2 3.3.5.9.6/7/10/12), by persistent id: who may take
@@ -261,6 +271,7 @@ public:
     uint16_t dialect() const { return m_dialect; }
     // Its signed-in sessions and their open files, as the CLI lists them.
     void describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const;
+    void gauges(smb_gauges& g) const;
     // Whether a session of it is `who`: its id (hex, as `sessions` prints it), its user or its client's address.
     bool matches(std::string_view who) const;
     // Ended at once, as a revocation ends it.
@@ -530,6 +541,9 @@ private:
         std::string done();
     };
     crypt_job crypt_of(work& w);
+    // `msg` sealed for session `sid` under its key and next nonce, counted in sealed_out.
+    std::string seal_out(uint64_t sid, std::string_view encrypt_key, uint64_t& nonce, std::string_view msg);
+    uint16_t cipher() const;
     offload_fn m_offload;
     // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants, or a
     // CREATE for another client's lease to be broken (`retry`, called with the async id).
