@@ -11,7 +11,7 @@
 //   * every address read has the family and the length its field says.
 //
 // WHAT THIS TARGET DOES NOT COVER: the Noise records the messages are sealed in (fuzz_noise.cpp) and the frames of the
-// multiplexed link (fuzz_tunnel_mux.cpp).
+// multiplexed link (fuzz_link_mux.cpp).
 
 #include "fuzz_common.h"
 #include "runtime/mesh/mesh_wire.h"

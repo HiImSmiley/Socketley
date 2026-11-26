@@ -40,8 +40,6 @@ namespace
 constexpr size_t max_front = 1024;
 constexpr size_t max_legs = 4096;
 constexpr size_t max_head = 16 * 1024;
-constexpr int64_t ping_every = 15;
-constexpr int64_t silent_limit = 45;
 // An agent's dial the edge has not answered with its upgrade in this long is given up and made again.
 constexpr int64_t answer_limit = 30;
 // A share holds two hours unless asked for less or more, a day at most, and each person and the edge hold only so many.
@@ -54,7 +52,6 @@ constexpr size_t shares_per_edge = 32;
 // this, which a game would rather lose than wait for.
 constexpr int64_t flow_idle_s = 60;
 constexpr size_t max_flows = 1024;
-constexpr size_t udp_queue_limit = 256 * 1024;
 // What one receive takes: any datagram at an edge's port, and at an agent's flow what a home service answers with.
 constexpr size_t edge_udp_buf = 65536;
 constexpr size_t flow_udp_buf = 9216;
@@ -303,7 +300,7 @@ void leg_hooks::give_credit(leg& g, size_t n)
     g.left += n;
     const size_t back = std::min(g.left, g.unacked);
     // A frame per 64 KiB at most, and whatever is left once the socket has written everything.
-    if (!g.l || back == 0 || (back < max_payload && g.unsent() != 0))
+    if (!g.l || back == 0 || (back < mux::max_payload && g.unsent() != 0))
         return;
     // The link's round trip, which tells a window that limits the stream from a reader that does.
     const auto t = g.l->transport.lock();
@@ -590,16 +587,16 @@ void tunnel_run::tick()
             end_link(*l, "the sign-in no longer holds");
             continue;
         }
-        if (now - l->last_heard > silent_limit)
+        if (now - l->last_heard > mux::silent_limit_s)
         {
             LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": the link " +
                       (m_edge ? "of \"" + l->who + "\"" : "to " + m_host) + " was silent for " +
-                      std::to_string(silent_limit) + " s and is closed").c_str());
+                      std::to_string(mux::silent_limit_s) + " s and is closed").c_str());
             if (auto t = l->transport.lock())
                 transports.close_conn(t);
             continue;
         }
-        if (now - l->last_ping >= ping_every)
+        if (now - l->last_ping >= mux::ping_every_s)
         {
             l->last_ping = now;
             l->s.ping("tunnel..", l->out);
@@ -790,7 +787,7 @@ void tunnel_run::send_datagram(link& l, uint32_t flow, std::string_view service,
 {
     const auto t = l.transport.lock();
     const size_t queued = l.out.size() + (t ? t->out.size() + (t->sending.size() - t->sent) : 0);
-    if (!t || t->dead || queued > udp_queue_limit || !l.s.datagram(flow, service, bytes, l.out))
+    if (!t || t->dead || queued > mux::datagram_queue_limit || !l.s.datagram(flow, service, bytes, l.out))
     {
         ++m_c.datagrams_dropped;
         return;

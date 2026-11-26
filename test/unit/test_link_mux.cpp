@@ -1,12 +1,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
-#include "shared/net/tunnel_mux.h"
+#include "shared/net/link_mux.h"
+#include "runtime/tunnel/tunnel_registry.h"
 
 #include <algorithm>
 #include <string>
 #include <vector>
 
+using namespace socketley::mux;
 using namespace socketley::tunnel;
 
 namespace
@@ -334,7 +336,6 @@ TEST_CASE("the same bytes give the same events however they are cut")
 
 // ─── The edge's agents file ─────────────────────────────────────────────────
 
-#include "runtime/tunnel/tunnel_registry.h"
 
 TEST_CASE("the agents file is read as written, and refuses what it cannot be")
 {

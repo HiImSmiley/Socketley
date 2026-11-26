@@ -1,8 +1,10 @@
-#include "tunnel_mux.h"
+#include "link_mux.h"
+
+#include "../util/byte_codec.h"
 
 #include <algorithm>
 
-namespace socketley::tunnel
+namespace socketley::mux
 {
 
 namespace
@@ -10,27 +12,12 @@ namespace
 
 uint32_t get_u32(std::string_view s, size_t at)
 {
-    uint32_t v = 0;
-    for (size_t i = 0; i < 4; ++i)
-        v = (v << 8) | static_cast<unsigned char>(s[at + i]);
-    return v;
+    return bytes::load_be32(s.data() + at);
 }
 
 uint16_t get_u16(std::string_view s, size_t at)
 {
-    return static_cast<uint16_t>((static_cast<unsigned char>(s[at]) << 8) | static_cast<unsigned char>(s[at + 1]));
-}
-
-void put_u32(std::string& out, uint32_t v)
-{
-    for (int sh = 24; sh >= 0; sh -= 8)
-        out.push_back(static_cast<char>((v >> sh) & 0xff));
-}
-
-void put_u16(std::string& out, uint16_t v)
-{
-    out.push_back(static_cast<char>(v >> 8));
-    out.push_back(static_cast<char>(v & 0xff));
+    return bytes::load_be16(s.data() + at);
 }
 
 // A u16-length string from the front of `in`, taken off it; false when it runs past the end.
@@ -62,40 +49,72 @@ bool session::fail(std::string why)
 
 void session::put(frame_type t, uint32_t stream, std::string_view payload, std::string& out) const
 {
-    put_u32(out, static_cast<uint32_t>(payload.size()));
+    bytes::append_be32(out, static_cast<uint32_t>(payload.size()));
     out.push_back(static_cast<char>(t));
-    put_u32(out, stream);
+    bytes::append_be32(out, stream);
     out.append(payload);
 }
 
-bool session::feed(std::string_view bytes, std::string& out)
+size_t session::frames(std::string_view in, std::string& out, bool& ok)
 {
-    if (!m_error.empty())
-        return false;
-    m_in.append(bytes);
     size_t at = 0;
-    while (m_in.size() - at >= header_size)
+    while (in.size() - at >= header_size)
     {
-        const uint32_t len = get_u32(m_in, at);
-        const auto t = static_cast<frame_type>(static_cast<unsigned char>(m_in[at + 4]));
-        const uint32_t stream = get_u32(m_in, at + 5);
-        // A session that refused its bytes keeps none of them: it is dead, and holds nothing while it is closed.
+        const uint32_t len = get_u32(in, at);
+        const auto t = static_cast<frame_type>(static_cast<unsigned char>(in[at + 4]));
+        const uint32_t stream = get_u32(in, at + 5);
         if (len > max_payload)
         {
-            m_in.clear();
-            return fail("a frame of " + std::to_string(len) + " bytes, past the limit of " + std::to_string(max_payload));
+            ok = fail("a frame of " + std::to_string(len) + " bytes, past the limit of " + std::to_string(max_payload));
+            return at;
         }
-        if (m_in.size() - at < header_size + len)
+        if (in.size() - at < header_size + len)
             break;
-        const std::string_view payload = std::string_view(m_in).substr(at + header_size, len);
-        if (!frame(t, stream, payload, out))
+        if (!frame(t, stream, in.substr(at + header_size, len), out))
         {
-            m_in.clear();
-            return false;
+            ok = false;
+            return at;
         }
         at += header_size + len;
     }
-    m_in.erase(0, at);
+    return at;
+}
+
+bool session::feed(std::string_view in, std::string& out)
+{
+    if (!m_error.empty())
+        return false;
+    bool ok = true;
+    // A frame the last read left cut is made whole first, from as much of these bytes as it needs.
+    if (!m_in.empty())
+    {
+        if (m_in.size() < header_size)
+        {
+            const size_t take = std::min(header_size - m_in.size(), in.size());
+            m_in.append(in.data(), take);
+            in.remove_prefix(take);
+            if (m_in.size() < header_size)
+                return true;
+        }
+        // A length past the limit is refused by frames() below, with nothing more taken for it.
+        if (const uint32_t len = get_u32(m_in, 0); len <= max_payload)
+        {
+            const size_t take = std::min(header_size + len - m_in.size(), in.size());
+            m_in.append(in.data(), take);
+            in.remove_prefix(take);
+            if (m_in.size() < header_size + len)
+                return true;
+        }
+        frames(m_in, out, ok);
+        // A session that refused its bytes keeps none of them: it is dead, and holds nothing while it is closed.
+        m_in.clear();
+        if (!ok)
+            return false;
+    }
+    const size_t used = frames(in, out, ok);
+    if (!ok)
+        return false;
+    m_in.assign(in.substr(used));
     return true;
 }
 
@@ -233,9 +252,9 @@ void session::hello(const fields& f, std::string& out)
     std::string p(1, static_cast<char>(version));
     for (const auto& [name, value] : f)
     {
-        put_u16(p, static_cast<uint16_t>(std::min<size_t>(name.size(), 0xffff)));
+        bytes::append_be16(p, static_cast<uint16_t>(std::min<size_t>(name.size(), 0xffff)));
         p.append(name, 0, 0xffff);
-        put_u16(p, static_cast<uint16_t>(std::min<size_t>(value.size(), 0xffff)));
+        bytes::append_be16(p, static_cast<uint16_t>(std::min<size_t>(value.size(), 0xffff)));
         p.append(value, 0, 0xffff);
     }
     put(frame_type::hello, 0, p, out);
@@ -249,7 +268,7 @@ uint32_t session::open(std::string_view target, std::string_view peer, std::stri
     const uint32_t id = m_next;
     m_next += 2;
     std::string p;
-    put_u16(p, static_cast<uint16_t>(target.size()));
+    bytes::append_be16(p, static_cast<uint16_t>(target.size()));
     p.append(target);
     p.append(peer);
     put(frame_type::open, id, p, out);
@@ -307,22 +326,25 @@ void session::consumed(uint32_t stream, size_t n, std::string& out, uint64_t now
     }
     s.last_grant_us = now_us;
     std::string p;
-    put_u32(p, grant);
+    bytes::append_be32(p, grant);
     put(frame_type::window, stream, p, out);
     s.recv_credit += grant;
     s.unacked = 0;
 }
 
-bool session::datagram(uint32_t flow, std::string_view service, std::string_view bytes, std::string& out)
+bool session::datagram(uint32_t flow, std::string_view service, std::string_view payload, std::string& out)
 {
-    if (flow == 0 || service.empty() || service.size() > max_target || 2 + service.size() + bytes.size() > max_payload)
+    if (flow == 0 || service.empty() || service.size() > max_target || 2 + service.size() + payload.size() > max_payload)
         return false;
-    std::string p;
-    p.reserve(2 + service.size() + bytes.size());
-    put_u16(p, static_cast<uint16_t>(service.size()));
-    p.append(service);
-    p.append(bytes);
-    put(frame_type::datagram, flow, p, out);
+    // Written straight into `out`: a relay's datagrams make no string of their own on the way.
+    const size_t len = 2 + service.size() + payload.size();
+    out.reserve(out.size() + header_size + len);
+    bytes::append_be32(out, static_cast<uint32_t>(len));
+    out.push_back(static_cast<char>(frame_type::datagram));
+    bytes::append_be32(out, flow);
+    bytes::append_be16(out, static_cast<uint16_t>(service.size()));
+    out.append(service);
+    out.append(payload);
     return true;
 }
 
@@ -345,4 +367,4 @@ uint32_t session::credit(uint32_t stream) const
     return it == m_streams.end() || it->second.sent_close ? 0 : it->second.send_credit;
 }
 
-}   // namespace socketley::tunnel
+}   // namespace socketley::mux

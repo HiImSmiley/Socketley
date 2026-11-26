@@ -3,7 +3,7 @@
 // machine's services under the edge's names; and the agent on that machine that dials and holds the connection.
 //
 //   edge    accepts agents and people on its port behind the entrance, each connection one multiplexed link
-//           (tunnel_mux.h); serves every HTTP service an agent was invited to offer on a socket the entrance routes
+//           (link_mux.h); serves every HTTP service an agent was invited to offer on a socket the entrance routes
 //           <service>.<domain> to, and every TCP service on a port of its own; and carries a person's stream to a
 //           --forward target, as ssh's ProxyCommand asks it to.
 //   agent   dials --to over TLS, joins with the invitation the edge gave once and with its key after, and opens a

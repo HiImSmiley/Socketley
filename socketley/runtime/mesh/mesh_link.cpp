@@ -75,14 +75,14 @@ void link::goaway(std::string_view why)
     m_mux.goaway(why, m_plain_out);
 }
 
-void link::on_hello(const tunnel::fields&) {}
+void link::on_hello(const mux::fields&) {}
 
 void link::on_open(uint32_t stream, std::string_view target, std::string_view)
 {
     // One stream of messages from the far side; a second, or one for anything else, is refused.
     if (target != "mesh" || m_their_stream)
     {
-        m_mux.reset(stream, tunnel::reset_code::refused, m_plain_out);
+        m_mux.reset(stream, mux::reset_code::refused, m_plain_out);
         return;
     }
     m_their_stream = stream;
@@ -110,7 +110,7 @@ void link::on_close(uint32_t stream)
         m_mux.close(stream, m_plain_out);
 }
 
-void link::on_reset(uint32_t stream, tunnel::reset_code)
+void link::on_reset(uint32_t stream, mux::reset_code)
 {
     if (stream == m_stream)
     {

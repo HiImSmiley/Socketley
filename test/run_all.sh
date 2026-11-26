@@ -309,7 +309,7 @@ fuzz_corpus_of() {
         fuzz_ws_reassembly)  corpus=wsreassembly ;;
         fuzz_resp_dispatch)  corpus=respdispatch ;;
         fuzz_sieve_budget)   corpus=sievebudget ;;
-        fuzz_tunnel_mux)     corpus=tunnelmux ;;
+        fuzz_link_mux)     corpus=tunnelmux ;;
         fuzz_noise)          corpus=noise ;;
         fuzz_netlink)        corpus=netlink ;;
         fuzz_wg_config)      corpus=wgconfig ;;

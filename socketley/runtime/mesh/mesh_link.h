@@ -1,6 +1,6 @@
 #pragma once
 // One socketley-mesh/1 connection after its Noise handshake, the same at a coordination and at a node: Noise
-// transport records on the connection, inside them the multiplexed frames of tunnel_mux.h, and on those one stream of
+// transport records on the connection, inside them the multiplexed frames of link_mux.h, and on those one stream of
 // mesh_wire messages each way and the relay's datagrams.  Pure: ciphertext in, events and ciphertext out.
 #include <cstdint>
 #include <string>
@@ -9,7 +9,7 @@
 
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_transport.h"
-#include "../../shared/net/tunnel_mux.h"
+#include "../../shared/net/link_mux.h"
 
 namespace socketley::mesh
 {
@@ -29,13 +29,11 @@ public:
 
 // A relay datagram's service name on the link, the only one there is.
 inline constexpr std::string_view relay_service = "wg";
-// What a link holds unsent before a relayed datagram is dropped rather than queued behind it, as the tunnel's UDP does.
-inline constexpr size_t datagram_queue_limit = 256 * 1024;
-// A quiet link is pinged this often, and given up when nothing came for this long.
-inline constexpr int64_t ping_every_s = 15;
-inline constexpr int64_t silent_limit_s = 45;
+using mux::datagram_queue_limit;
+using mux::ping_every_s;
+using mux::silent_limit_s;
 
-class link : public tunnel::events
+class link : public mux::events
 {
 public:
     link(bool dialled, noise::transport t, link_events& ev);
@@ -66,11 +64,11 @@ public:
     uint64_t datagrams_in{0};
     uint64_t datagrams_out{0};
 
-    void on_hello(const tunnel::fields& f) override;
+    void on_hello(const mux::fields& f) override;
     void on_open(uint32_t stream, std::string_view target, std::string_view peer) override;
     void on_data(uint32_t stream, std::string_view bytes) override;
     void on_close(uint32_t stream) override;
-    void on_reset(uint32_t stream, tunnel::reset_code code) override;
+    void on_reset(uint32_t stream, mux::reset_code code) override;
     void on_window(uint32_t stream) override;
     void on_pong(std::string_view token) override;
     void on_goaway(std::string_view why) override;
@@ -81,7 +79,7 @@ private:
 
     noise::transport m_noise;
     link_events& m_ev;
-    tunnel::session m_mux;
+    mux::session m_mux;
     std::string m_plain_out;
     std::string m_plain_in;
     std::string m_error;

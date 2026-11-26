@@ -36,14 +36,15 @@
 #include "../shared/util/text_list.h"
 #include "../shared/net/peer_address.h"
 #include "../shared/net/public_suffix.h"
-#include "../shared/net/tunnel_mux.h"
+#include "../runtime/tunnel/tunnel_upgrade.h"
+#include "../shared/net/link_mux.h"
 #include "../shared/http/session_verifier.h"
 #include "../shared/net/endpoint.h"
 
 namespace
 {
 
-namespace tn = socketley::tunnel;
+namespace tn = socketley::mux;
 
 // The edge's connection, TLS when it is https, read and written whole.
 struct conn
@@ -299,7 +300,7 @@ int open_link(const edge_address& ea, const std::string& token, const std::strin
         std::cerr << err << "\n";
         return 2;
     }
-    if (!c.write("GET /.tunnel HTTP/1.1\r\nHost: " + ea.authority + "\r\nUpgrade: " + std::string(tn::upgrade_token) +
+    if (!c.write("GET /.tunnel HTTP/1.1\r\nHost: " + ea.authority + "\r\nUpgrade: " + std::string(socketley::tunnel::upgrade_token) +
                  "\r\nConnection: Upgrade\r\nAuthorization: Bearer " + token + "\r\n" + headers + "\r\n"))
     {
         std::cerr << "the edge closed the connection\n";

@@ -1,5 +1,5 @@
 #pragma once
-// The tunnel's multiplexing: many byte streams over one connection, either side opening them, each with its own
+// A link's multiplexing, the tunnel's and the mesh's: many byte streams over one connection, either side opening them, each with its own
 // credit so one slow reader holds back only its own stream.  Pure: bytes in, events and bytes out, no socket.
 //
 // ─── THE WIRE ───────────────────────────────────────────────────────────────
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace socketley::tunnel
+namespace socketley::mux
 {
 
 inline constexpr uint8_t version = 1;
@@ -34,6 +34,12 @@ inline constexpr uint32_t initial_window = 256 * 1024;
 inline constexpr uint32_t max_window = 8u << 20;
 inline constexpr size_t max_target = 255;
 inline constexpr size_t max_hello = 4096;
+// A quiet link is pinged this often and given up when nothing came for this long, the rule of both links.
+inline constexpr int64_t ping_every_s = 15;
+inline constexpr int64_t silent_limit_s = 45;
+// What a link holds unsent before a datagram is dropped rather than queued behind it: a game or a WireGuard packet
+// would rather be lost than late.
+inline constexpr size_t datagram_queue_limit = 256 * 1024;
 
 enum class frame_type : uint8_t
 {
@@ -88,7 +94,7 @@ public:
     // Bytes read from the connection, with what the protocol answers by itself (a pong, a refused stream) appended
     // to `out`; false, with error() set, once the far side broke the protocol, after which the connection is to be
     // closed.  Events are told from inside, and a handler may call every method here but feed.
-    bool feed(std::string_view bytes, std::string& out);
+    bool feed(std::string_view in, std::string& out);
     const std::string& error() const { return m_error; }
 
     // What goes out on the connection, appended to `out`.
@@ -105,14 +111,14 @@ public:
     void ping(std::string_view token, std::string& out);
     // A datagram of `flow` for `service` sent; false for a flow of 0, a service no open could name, or bytes past a
     // frame, which the caller drops as a full socket would.
-    bool datagram(uint32_t flow, std::string_view service, std::string_view bytes, std::string& out);
+    bool datagram(uint32_t flow, std::string_view service, std::string_view payload, std::string& out);
     void goaway(std::string_view why, std::string& out);
 
     // What the stream may still be sent, 0 for one not open for writing.
     uint32_t credit(uint32_t stream) const;
     bool is_open(uint32_t stream) const { return m_streams.contains(stream); }
     size_t stream_count() const { return m_streams.size(); }
-    // What feed() holds of a frame not yet whole, which the caller's buffer need not.
+    // What feed() holds of a frame not yet whole: only that, whole frames are read from the caller's bytes.
     size_t buffered() const { return m_in.size(); }
 
 private:
@@ -130,6 +136,8 @@ private:
     };
 
     bool frame(frame_type t, uint32_t stream, std::string_view payload, std::string& out);
+    // The whole frames at the front of `in` handled, the bytes they took; `ok` false once one broke the protocol.
+    size_t frames(std::string_view in, std::string& out, bool& ok);
     bool fail(std::string why);
     void put(frame_type t, uint32_t stream, std::string_view payload, std::string& out) const;
     // A stream both sides have closed is forgotten.
@@ -149,7 +157,4 @@ private:
     std::unordered_map<uint32_t, stream_state> m_streams;
 };
 
-// The HTTP/1.1 upgrade a dialling side opens with and the answer it waits for.
-inline constexpr std::string_view upgrade_token = "socketley-tunnel/1";
-
-}   // namespace socketley::tunnel
+}   // namespace socketley::mux

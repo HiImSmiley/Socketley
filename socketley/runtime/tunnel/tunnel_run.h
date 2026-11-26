@@ -24,7 +24,8 @@
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/net/async_resolver.h"
-#include "../../shared/net/tunnel_mux.h"
+#include "tunnel_upgrade.h"
+#include "../../shared/net/link_mux.h"
 #include "../../shared/util/said_once.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -38,6 +39,13 @@ class session_verifier;
 
 namespace socketley::tunnel
 {
+
+// The tunnel's link is a link_mux session.
+using mux::events;
+using mux::fields;
+using mux::frame_type;
+using mux::reset_code;
+using mux::session;
 
 class tunnel_run;
 class link;

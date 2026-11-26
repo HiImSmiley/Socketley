@@ -2826,7 +2826,7 @@ project "fuzz_overload"
 
 -- ─── Fuzz: the tunnel's multiplexing, and the SSH certificate reader ───
 
-project "fuzz_tunnel_mux"
+project "fuzz_link_mux"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
@@ -2834,10 +2834,10 @@ project "fuzz_tunnel_mux"
     includedirs { "socketley", "test/fuzz" }
 
     files {
-        "test/fuzz/fuzz_tunnel_mux.cpp",
+        "test/fuzz/fuzz_link_mux.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/tunnel_mux.cpp"
+        "socketley/shared/net/link_mux.cpp"
     }
 
     fuzz_target_settings()
@@ -6381,7 +6381,7 @@ project "test_ssh_ca"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
-project "test_tunnel_mux"
+project "test_link_mux"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
@@ -6393,7 +6393,7 @@ project "test_tunnel_mux"
         "socketley"
     }
 
-    files { "test/unit/test_tunnel_mux.cpp", "socketley/shared/net/tunnel_mux.cpp", "socketley/runtime/tunnel/tunnel_registry.cpp",
+    files { "test/unit/test_link_mux.cpp", "socketley/shared/net/link_mux.cpp", "socketley/runtime/tunnel/tunnel_registry.cpp",
             "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
             "socketley/shared/persist/paths.cpp" }
     links { "crypto", "dl" }

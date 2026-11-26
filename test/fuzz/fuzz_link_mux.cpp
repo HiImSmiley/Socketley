@@ -1,4 +1,4 @@
-// Fuzz target: the tunnel's multiplexing (socketley/shared/net/tunnel_mux.h), which an edge runs on every byte an
+// Fuzz target: the tunnel's multiplexing (socketley/shared/net/link_mux.h), which an edge runs on every byte an
 // agent or a person sends once they have upgraded, and an agent on every byte the edge sends.
 //
 // The first input byte picks the side (bit 0: the one that dialled) and how the rest is cut (the next byte the
@@ -13,7 +13,7 @@
 // WHAT THIS TARGET DOES NOT COVER: the sockets each stream is carried to (tunnel_run.cpp), and the upgrade before it.
 
 #include "fuzz_common.h"
-#include "shared/net/tunnel_mux.h"
+#include "shared/net/link_mux.h"
 
 #include <string>
 #include <vector>
@@ -21,7 +21,7 @@
 namespace
 {
 
-namespace tn = socketley::tunnel;
+namespace tn = socketley::mux;
 
 constexpr uint32_t max_streams = 8;
 
