@@ -391,13 +391,40 @@ fi
 
 # SIGKILL, so the file is left behind with a frozen heartbeat — the shape a
 # crashed container, a `Restart=on-failure` and a `docker kill` all leave.
-HB_BEFORE=$(grep -o '"heartbeat":[0-9]*' "$RJ_DIR/rejoin1.json" 2>/dev/null | cut -d: -f2 || true)
+# Killed the moment a heartbeat is fresh, so the whole 10 s window is the restart's: read at any point of the 2 s
+# between heartbeats it began up to 2 s short, and in the full pair the restart missed it (11 s).
+hb() { grep -o '"heartbeat":[0-9]*' "$RJ_DIR/rejoin1.json" 2>/dev/null | cut -d: -f2 || true; }
+HB_BEFORE=$(hb)
+for _ in $(seq 1 30); do [ "$(hb)" != "$HB_BEFORE" ] && break; sleep 0.1; done
+HB_BEFORE=$(hb)
 kill -9 "$RJ_PID" 2>/dev/null || true
 wait "$RJ_PID" 2>/dev/null || true
 rm -f "$SOCK_RJ"
 spawn_daemon "$SOCK_RJ" "$TMPD/rejoin.log"; RJ_PID2=$SPAWNED_PID
 DAEMON_PIDS+=($RJ_PID2)
 
+# The test has to have reached the hole it aims at, because every build rejoins
+# once the heartbeat is stale.
+AGE=$(( $(date +%s) - ${HB_BEFORE:-0} ))
+if [ "$AGE" -ge 10 ]; then
+    echo "  FATAL: the staleness window closed (${AGE}s) before the restart got"
+    echo "         there; this run would pass without testing anything."
+    exit 2
+fi
+
+RC=0
+RJOUT=$(rj daemon --name rejoin1 --cluster "$RJ_DIR" 2>&1) || RC=$?
+TOTAL=$((TOTAL+1))
+if [ "$RC" -eq 0 ]; then
+    PASS=$((PASS+1))
+else
+    FAIL=$((FAIL+1))
+    echo "  FAIL: rejoin refused ${AGE}s into the 10s window (exit $RC)"
+    echo "  GOT: $RJOUT"
+fi
+
+# After the rejoin, so the window above is the restart's alone; what the restarted daemon restored is the same either
+# way.
 # The only restart in this file is the only place the state directory's
 # ownership can be observed, so it is asserted rather than arranged around --
 # on one shared HOME this daemon restored the other two daemons' runtimes onto
@@ -432,25 +459,6 @@ else
     echo "  GOT: $RJ_INV"
 fi
 
-# The test has to have reached the hole it aims at, because every build rejoins
-# once the heartbeat is stale.
-AGE=$(( $(date +%s) - ${HB_BEFORE:-0} ))
-if [ "$AGE" -ge 10 ]; then
-    echo "  FATAL: the staleness window closed (${AGE}s) before the restart got"
-    echo "         there; this run would pass without testing anything."
-    exit 2
-fi
-
-RC=0
-RJOUT=$(rj daemon --name rejoin1 --cluster "$RJ_DIR" 2>&1) || RC=$?
-TOTAL=$((TOTAL+1))
-if [ "$RC" -eq 0 ]; then
-    PASS=$((PASS+1))
-else
-    FAIL=$((FAIL+1))
-    echo "  FAIL: rejoin refused ${AGE}s into the 10s window (exit $RC)"
-    echo "  GOT: $RJOUT"
-fi
 
 # Up and serving is not the same as in the cluster, and the gap between them is
 # the whole defect: assert both, from the peer's side.
