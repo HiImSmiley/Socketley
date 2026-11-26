@@ -59,6 +59,7 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/said_once.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/persist/replaced_file.h"
@@ -553,16 +554,31 @@ private:
         return add_option(out, n, cap, meta, 10, data, sizeof data);
     }
     // An RFC 2136 UPDATE answered (dns_update.h), what it did said in the log.
-    size_t take_update(const uint8_t* q, size_t len, uint8_t* out, size_t cap)
+    size_t take_update(const uint8_t* q, size_t len, uint8_t* out, size_t cap, const sockaddr_storage& from)
     {
-        std::string said;
-        const size_t n = socketley::dns::answer_update(*m_zones, m_owner.get_name(), m_owner.get_keys_path(), q, len,
-                                                       out, cap, said);
+        update_said said;
+        const size_t n = socketley::dns::answer_update(*m_zones, m_owner.get_name(), m_update_keys,
+                                                       m_owner.get_keys_path(), q, len, out, cap, said);
         ++m_c.updates;
-        if (!said.empty())
-            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + said).c_str());
+        if (said.text.empty())
+            return n;
+        std::string line = "dns " + std::string(m_owner.get_name()) + ": " + said.text;
+        // An UPDATE no key signed is anyone's to send, from any address it writes: its line once a minute an address.
+        if (uint64_t since = 0; !said.proven)
+        {
+            const std::string peer = peer_text(from);
+            if (!m_update_said.due(peer, wall::now_sec_coarse(), since))
+                return n;
+            line += ", from " + peer;
+            if (since)
+                line += ", and " + std::to_string(since) + " refused update(s) more since it was last said";
+        }
+        LOG_INFO(line.c_str());
         return n;
     }
+    // The --keys an UPDATE is signed with, and what was last said of the unsigned ones.
+    update_keys m_update_keys;
+    socketley::said_once m_update_said{64};
     static std::string checks_text(const zone_checks& c);
     // The resolver role, with --recursion or --forward.
     std::unique_ptr<resolve_role> m_role;
@@ -1231,7 +1247,7 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
 
     answer_meta meta;
     const bool xfr = !m_transfer.empty() && ip_block::any_contains(m_transfer, reinterpret_cast<const sockaddr*>(&src));
-    size_t n = is_update(q, len) ? take_update(q, len, out, reply_buf)
+    size_t n = is_update(q, len) ? take_update(q, len, out, reply_buf, src)
                                  : answer(*m_zones, q, len, out, reply_buf, /*tcp=*/false, xfr, meta);
     n = with_cookie(out, n, reply_buf, meta, src);
     if (meta.notify_ack)
@@ -1645,7 +1661,7 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
             continue;
         }
         answer_meta meta;
-        size_t n = is_update(q, len) ? take_update(q, len, out + 2, max_message)
+        size_t n = is_update(q, len) ? take_update(q, len, out + 2, max_message, c->peer)
                                      : answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
         n = with_cookie(out + 2, n, max_message, meta, c->peer);
         if (meta.xfr)

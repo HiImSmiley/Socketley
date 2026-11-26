@@ -7,6 +7,7 @@
 #include "../../shared/dns/tsig.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/net/dns_feed.h"
+#include "../../shared/net/scoped_fd.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/wall_clock.h"
@@ -98,11 +99,63 @@ std::string response(const uint8_t* q, size_t zone_end, uint8_t rc)
     return r;
 }
 
+// A type that names no record of its own, which RFC 2136 3.4.1.2 lets no update add.
+bool meta_type(uint16_t t)
+{
+    return t == 0 || t == type::OPT || (t >= 249 && t <= 254);
+}
+
 }   // namespace
 
-size_t answer_update(const zone_set& zones, std::string_view runtime, const std::string& keys_path, const uint8_t* q,
-                     size_t len, uint8_t* out, size_t cap, std::string& said)
+const tsig::key* update_keys::find(const std::string& path, std::string_view owner, int64_t now_s)
 {
+    if (path != m_path || now_s != m_looked)
+    {
+        struct stat st{};
+        const bool there = !path.empty() && ::stat(path.c_str(), &st) == 0;
+        const bool same = path == m_path && there && m_size == st.st_size && m_ino == st.st_ino &&
+                          m_mtime.tv_sec == st.st_mtim.tv_sec && m_mtime.tv_nsec == st.st_mtim.tv_nsec;
+        m_looked = now_s;
+        if (!same)
+        {
+            m_path = path;
+            m_keys.clear();
+            m_size = there ? st.st_size : -1;
+            m_ino = there ? st.st_ino : 0;
+            m_mtime = there ? st.st_mtim : timespec{};
+            std::vector<socketley::service_key> keys;
+            if (std::string text, why;
+                there && socketley::read_file(path, text, socketley::read_options{true, size_t(1) << 20, false}) &&
+                socketley::parse_service_keys(text, 16, keys, why))
+                for (auto& k : keys)
+                {
+                    entry e;
+                    if (!name_from_text(k.name + ".", {}, e.key.name))
+                        continue;
+                    e.key.secret = std::move(k.secret);
+                    e.admin = k.admin;
+                    m_keys.push_back(std::move(e));
+                }
+        }
+    }
+    for (const entry& e : m_keys)
+        if (e.key.name == owner)
+            return &e.key;
+    return nullptr;
+}
+
+bool update_keys::admin(const tsig::key& k) const
+{
+    for (const entry& e : m_keys)
+        if (&e.key == &k)
+            return e.admin;
+    return false;
+}
+
+size_t answer_update(const zone_set& zones, std::string_view runtime, update_keys& keys, const std::string& keys_path,
+                     const uint8_t* q, size_t len, uint8_t* out, size_t cap, update_said& log)
+{
+    std::string& said = log.text;
     if (!is_update(q, len) || (q[2] & 0x80) || rd16(q + 4) != 1)
         return 0;
     uint8_t zname[max_name];
@@ -126,30 +179,12 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
         return finish(response(q, zone_end, rc_notauth));
     }
 
-    // The keys of --keys, a secret's bytes the HMAC key, found by the name the TSIG gives.
-    std::vector<socketley::service_key> keys;
-    std::vector<tsig::key> tkeys;
-    if (std::string text, why; !keys_path.empty() &&
-                               socketley::read_file(keys_path, text, socketley::read_options{true, size_t(1) << 20, false}) &&
-                               socketley::parse_service_keys(text, 16, keys, why))
-        for (const auto& k : keys)
-        {
-            tsig::key t;
-            if (name_from_text(k.name + ".", {}, t.name))
-            {
-                t.secret = k.secret;
-                tkeys.push_back(std::move(t));
-            }
-        }
-    const tsig::request_check rc = tsig::verify_request(
-        q, len,
-        [&](std::string_view owner) -> const tsig::key* {
-            for (const auto& k : tkeys)
-                if (k.name == owner)
-                    return &k;
-            return nullptr;
-        },
-        wall::now_sec());
+    // The keys of --keys, a secret's bytes the HMAC key, found by the name the TSIG gives; an UPDATE with no TSIG asks
+    // for none.
+    // One reading of the clock, so the keys are looked at once for this UPDATE and the key found stays where it is.
+    const int64_t now = wall::now_sec();
+    const tsig::request_check rc =
+        tsig::verify_request(q, len, [&](std::string_view owner) { return keys.find(keys_path, owner, now); }, now);
     if (!rc.present)
     {
         said = "update for " + zone_text + " refused: not signed (TSIG)";
@@ -168,11 +203,8 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
     }
     const tsig::key& key = *rc.used;
     const std::string key_text = without_dot(to_text(key.name));
-    bool admin = false;
-    std::string wire_of_key;
-    for (const auto& k : keys)
-        if (k.admin && name_from_text(k.name + ".", {}, wire_of_key) && wire_of_key == key.name)
-            admin = true;
+    const bool admin = keys.admin(key);
+    log.proven = true;
     const auto signed_answer = [&](uint8_t code) {
         std::string r = response(q, zone_end, code);
         tsig::sign_response(r, key, rc.mac, wall::now_sec(), 0, {}, rc.alg);
@@ -204,21 +236,35 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
                    " is outside the zone";
             return signed_answer(rc_notzone);
         }
-        c.challenge = c.owner.starts_with(acme_label) && (c.type == type::TXT || c.type == type::ANY);
+        // A challenge is a TXT record, or the whole name deleted (class and type ANY): ANY in another class is none,
+        // and went to the admin's records.
+        c.challenge = c.owner.starts_with(acme_label) &&
+                      (c.type == type::TXT || (c.type == type::ANY && r.rclass == rclass::ANY));
         if (!admin && !c.challenge)
         {
             said = "update for " + zone_text + " by " + key_text + " refused: a key without admin changes TXT records "
                    "of _acme-challenge names alone, not " + without_dot(to_text(c.owner)) + " " + type_text(c.type);
             return signed_answer(rcode::REFUSED);
         }
+        // RFC 2136 3.4.1.2: no record of a meta type is added or deleted, a set or a name is deleted with no data,
+        // and a deletion carries no TTL.
+        const bool well_formed =
+            r.rclass == rclass::IN     ? !meta_type(c.type) && c.type != type::ANY
+            : r.rclass == rclass::NONE ? !meta_type(c.type) && c.type != type::ANY && c.ttl == 0
+            : r.rclass == rclass::ANY  ? !meta_type(c.type) && c.ttl == 0 && r.rdlen == 0
+                                       : false;
+        if (!well_formed)
+        {
+            said = "update for " + zone_text + " by " + key_text + " refused: " + without_dot(to_text(c.owner)) + " " +
+                   type_text(c.type) + " is no record an update adds or deletes";
+            return signed_answer(rcode::FORMERR);
+        }
         if (r.rclass == rclass::IN)
             c.what = change::op::add;
         else if (r.rclass == rclass::NONE)
             c.what = change::op::del_rr;
-        else if (r.rclass == rclass::ANY)
-            c.what = c.type == type::ANY ? change::op::del_name : change::op::del_set;
         else
-            return signed_answer(rcode::FORMERR);
+            c.what = c.type == type::ANY ? change::op::del_name : change::op::del_set;
         if (c.challenge && r.type == type::TXT && r.rdlen)
             c.value = character_strings(rr.rdata(r), r.rdlen);
         if (!c.challenge || c.type != type::TXT)
@@ -233,11 +279,11 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
     std::string done;
     std::vector<std::pair<std::string, std::string>> feed;
     bool feed_read = false;
-    std::string records_text;
+    std::vector<std::string> lines;
     bool records_read = false, records_changed = false;
     const std::string records_name = "update-" + std::string(runtime);
     const std::string records_path = dns_feed::dir() + "/records-" + records_name;
-    int lock = -1;
+    scoped_fd lock;
     for (const change& c : changes)
     {
         const std::string owner_text = without_dot(to_text(c.owner));
@@ -270,16 +316,21 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
         if (!records_read)
         {
             // One writer at a time across the shards, which each take UPDATEs.
-            lock = ::open((records_path + ".lock").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-            if (lock >= 0 && ::flock(lock, LOCK_EX) != 0) {}
-            socketley::read_file(records_path, records_text, socketley::read_options{true, size_t(4) << 20, false});
+            lock.reset(::open((records_path + ".lock").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+            if (lock && ::flock(lock.get(), LOCK_EX) != 0) {}
+            // A file that cannot be read whole is left as it is: written from what was read, it lost every record.
+            std::string text, why;
+            if (!socketley::read_file(records_path, text, socketley::read_options{true, update_records_max, false}, &why))
+            {
+                said = "update for " + zone_text + " by " + key_text + " failed: " + why;
+                return signed_answer(rcode::SERVFAIL);
+            }
+            std::istringstream in(text);
+            for (std::string l; std::getline(in, l);)
+                if (!l.empty())
+                    lines.push_back(std::move(l));
             records_read = true;
         }
-        std::vector<std::string> lines;
-        std::istringstream in(records_text);
-        for (std::string l; std::getline(in, l);)
-            if (!l.empty())
-                lines.push_back(l);
         const std::string prefix = owner_text + ". ";
         const auto same_set = [&](const std::string& l) {
             if (!l.starts_with(prefix))
@@ -309,19 +360,24 @@ size_t answer_update(const zone_set& zones, std::string_view runtime, const std:
         }
         else
             std::erase_if(lines, same_set);
-        records_text.clear();
-        for (const auto& l : lines)
-            records_text += l + "\n";
         records_changed = true;
         done += std::string(c.what == change::op::add ? " add " : " delete ") + owner_text + " " + type_text(c.type);
     }
-    bool written = true;
     if (records_changed)
-        written = dns_feed::write_records(records_name, records_text);
-    if (lock >= 0)
-        ::close(lock);
-    if (!written)
-        return signed_answer(rcode::SERVFAIL);
+    {
+        std::string records_text;
+        for (const auto& l : lines)
+            records_text += l + "\n";
+        // No larger than it is read back: one line more would make the next UPDATE's read fail.
+        if (records_text.size() > update_records_max)
+        {
+            said = "update for " + zone_text + " by " + key_text + " refused: this runtime's updated records would pass " +
+                   std::to_string(update_records_max >> 20) + " MiB";
+            return signed_answer(rcode::REFUSED);
+        }
+        if (!dns_feed::write_records(records_name, records_text))
+            return signed_answer(rcode::SERVFAIL);
+    }
     said = "update for " + zone_text + " by " + key_text + ":" + (done.empty() ? std::string(" nothing") : done);
     return signed_answer(rcode::NOERROR);
 }

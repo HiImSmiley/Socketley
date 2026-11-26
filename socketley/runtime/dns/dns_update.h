@@ -10,11 +10,47 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include <sys/stat.h>
+
+#include "../../shared/dns/tsig.h"
 
 namespace socketley::dns
 {
 
 struct zone_set;
+
+// The keys of --keys as an UPDATE's TSIG names them, read when a signed UPDATE first asks and again when the file is
+// another, which is looked at once a second at most: no packet reads a file.
+class update_keys
+{
+public:
+    // The key named `owner` (lower case wire), null for none; `admin` says whether it may change any record.
+    const tsig::key* find(const std::string& path, std::string_view owner, int64_t now_s);
+    bool admin(const tsig::key& k) const;
+
+private:
+    struct entry
+    {
+        tsig::key key;
+        bool admin{false};
+    };
+    std::vector<entry> m_keys;
+    std::string m_path;
+    int64_t m_looked{-1};
+    struct timespec m_mtime{};
+    off_t m_size{-1};
+    ino_t m_ino{0};
+};
+
+// What an UPDATE did or why it was refused, for the runtime's log.
+struct update_said
+{
+    std::string text;
+    // The sender signed with a key of --keys; a line of anyone else is one anyone can cause.
+    bool proven{false};
+};
 
 // Whether `q` is an UPDATE (opcode 5).
 inline bool is_update(const uint8_t* q, size_t len)
@@ -22,9 +58,12 @@ inline bool is_update(const uint8_t* q, size_t len)
     return len >= 12 && ((q[2] >> 3) & 0x0F) == 5;
 }
 
+// The most an admin's records of one runtime may be, records-update-<runtime> whole.
+inline constexpr size_t update_records_max = size_t(4) << 20;
+
 // The response to the UPDATE `q`, written to `out` (`cap` bytes); its length, 0 for none. What was done, or refused
 // and why, goes into `said` for the runtime's log.
-size_t answer_update(const zone_set& zones, std::string_view runtime, const std::string& keys_path, const uint8_t* q,
-                     size_t len, uint8_t* out, size_t cap, std::string& said);
+size_t answer_update(const zone_set& zones, std::string_view runtime, update_keys& keys, const std::string& keys_path,
+                     const uint8_t* q, size_t len, uint8_t* out, size_t cap, update_said& said);
 
 }   // namespace socketley::dns
