@@ -19,6 +19,8 @@
 # a whole run and what lets a python child read its ports out of the
 # environment.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_clock.sh"
+# botocore signs in Python for every boto3 test, all of which source this file, since a distribution's python3-awscrt (1.0.0.dev0) refuses its own signing configuration.
+export BOTO_DISABLE_CRT=true
 
 # Already claimed by this shell (or handed down deliberately by a parent that
 # claimed one): use it and do not claim a second.
