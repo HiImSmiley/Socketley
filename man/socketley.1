@@ -3932,6 +3932,39 @@ the limit is the runtime's, not each shard's.
 A shard counts its siblings' connections as they published them on their last
 turn, so connections accepted on two shards in the same instant can pass the
 limit by a few.
+.IP
+The runtimes that answer HTTP on a port of their own (idp, db, mcp, metrics,
+web, search, a stream's
+.B \-\-web
+and a resolver's
+.BR \-\-doh )
+bound a request before it is whole, and none of these bounds is configurable.
+A request must be complete within 10 seconds of its first byte, and one second
+more for each 4 KiB it has brought; later bytes do not move that deadline, and a
+TLS handshake has the same 10 seconds. A request that misses it is answered
+.B "408 Request Timeout"
+and its connection closed, which the runtime notices within a few seconds of the
+deadline.
+One address holds at most a sixteenth of the runtime's connections (of
+.B \-\-max\-connections
+where it is given, of the runtime's own default otherwise) and never fewer than
+sixteen; an IPv6 address counts as its /64, and a further connection from that
+address is closed as it is accepted. Connections from this machine (127.0.0.0/8
+and ::1), which is where the entrance connects from, are not counted, so a
+reverse proxy on another machine needs a
+.B \-\-max\-connections
+of sixteen times the connections it keeps.
+The requests that are not whole yet hold 256 MiB together in one worker (for a
+search runtime four of its largest bodies where that is more); past it the
+connection whose request arrives slowest is closed.
+Where
+.B \-\-keys
+or
+.B \-\-idp
+guards a db, mcp or metrics runtime, a request is refused by its head: a wrong
+or missing credential is answered
+.B 401
+before the body is read, and the connection closed.
 .TP
 .BI "\-\-read\-buffer " "size"
 The most data the runtime accumulates from one connection before it refuses
@@ -18267,7 +18300,14 @@ that sign-in, including its newest token, and every access token its refreshes
 gave, at
 .BR /userinfo
 and at every runtime that verifies them, the newest one included.
-An authorization code is good once and lives a minute. If the client it was given
+An authorization code is good once and lives a minute. One account holds at
+most 64 codes that were not exchanged yet, and 1024 with those exchanged within
+the hour; a request past that is answered at the application's address with
+.BR temporarily_unavailable .
+A scope longer than 1024 bytes, a nonce longer than 255 or a code challenge
+longer than 128 is
+.BR invalid_request .
+If the client it was given
 to exchanges it a second time, the exchange is refused with
 .B invalid_grant
 and the tokens of the first exchange are revoked (RFC 6749 4.1.2): its refresh
@@ -18329,8 +18369,12 @@ resting while
 .B \-\-search\-builtin
 is given.
 .B GET /users?q=\fItext\fB&limit=\fIn\fR
-(up to 50, 10 unless given) with an access token of the provider finds
-accounts as a person types their name: from the first character, with typos
+(up to 50, 10 unless given) with an access token given to a client of
+.B \-\-clients
+finds accounts as a person types their name (a token made for a resource
+server, or for an application known only by the address of its metadata
+document, is answered
+.BR 403 ): from the first character, with typos
 forgiven, an exact username first, then the usernames it begins, then typos,
 then display names. An account sees each found account's
 .BR sub ,
@@ -18349,7 +18393,9 @@ and
 and every account. The account page's
 .B Show me in people search
 hides an account from everyone but admins. An account searches at most 60
-times a minute (429 past it); without a token the answer is 401. The
+times a minute (429 past it); without a token the answer is 401. The webmail's
+recipient field and the storage share dialog ask for the user who types, who
+sees and may search what an account does here. The
 accounts are kept in an index of the search library in memory, made at the
 first search and brought up to each change of an account before the next.
 .B GET /groups?q=\fItext\fB&limit=\fIn\fR
