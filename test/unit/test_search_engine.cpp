@@ -1568,6 +1568,64 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
         }
 }
 
+TEST_CASE("a phrase of two words finds exactly the documents where the second follows the first in one field")
+{
+    // Two common words in most documents, over three segments with a deletion and a replacement: a quoted phrase of
+    // two finds the documents where the second stands right after the first in the same field -- checked against the
+    // texts themselves, since a split's documents are read the same way with details and without.
+    auto s = std::make_shared<index_settings>();
+    s->searchable = {"title", "body"};
+    auto ix = memory_index(s);
+    std::mt19937 rng(29);
+    const std::vector<std::string> vocab = {"the", "a", "of", "and", "an", "at", "is", "it", "to", "in"};
+    std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> texts;
+    const auto words = [&](int n) {
+        std::vector<std::string> w;
+        for (int k = 0; k < n; ++k)
+            w.push_back(vocab[rng() % vocab.size()]);
+        return w;
+    };
+    const auto join = [](const std::vector<std::string>& w) {
+        std::string out;
+        for (const auto& x : w)
+            out += x + " ";
+        return out;
+    };
+    for (int batch = 0; batch < 3; ++batch)
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < 700; ++i)
+        {
+            const std::string id = std::to_string(batch * 500 + i);
+            auto t = words(1 + static_cast<int>(rng() % 4)), b = words(static_cast<int>(rng() % 15));
+            texts[id] = {t, b};
+            docs.push_back(R"({"id":")" + id + R"(","title":")" + join(t) + R"(","body":")" + join(b) + R"("})");
+        }
+        add(*ix, docs);
+    }
+    remove(*ix, "7");
+    texts.erase("7");
+    const auto follows = [](const std::vector<std::string>& f, const std::string& x, const std::string& y) {
+        for (size_t k = 0; k + 1 < f.size(); ++k)
+            if (f[k] == x && f[k + 1] == y)
+                return true;
+        return false;
+    };
+    for (const auto& [x, y] : std::vector<std::pair<std::string, std::string>>{{"the", "a"}, {"a", "the"}, {"of", "the"},
+                                                                               {"in", "it"}, {"to", "to"}})
+    {
+        std::set<std::string> want;
+        for (const auto& [id, tb] : texts)
+            if (follows(tb.first, x, y) || follows(tb.second, x, y))
+                want.insert(id);
+        search_request r = q("\"" + x + " " + y + "\"");
+        r.limit = 5000;
+        const auto got = ids(*ix->current(), r);
+        CHECK(std::set<std::string>(got.begin(), got.end()) == want);
+        CHECK(got.size() == want.size());
+    }
+}
+
 TEST_CASE("a short start's summary holds every document under it and the least place of each field, as its postings do")
 {
     // The summary of a start (per document under it, the least place in each field) is what a range's documents

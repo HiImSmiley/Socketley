@@ -1185,6 +1185,68 @@ public:
         });
     }
 
+    // The live documents where `b` stands `back` places after `a` in one field the search reads: both words' entries
+    // walked together per segment, in document order, a shared document's places met by two cursors -- not every
+    // place of each word made into a sorted list for one search (a split of "thea" into "the a", two of the
+    // commonest words, millions of places, made again at every keystroke after "the": W5's slowest).
+    bitmap adjacent_docs(const std::string& a, const std::string& b, uint32_t back)
+    {
+        const auto& at_a = word_at(a);
+        const auto& at_b = word_at(b);
+        std::vector<ordinal> keep;
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            if (at_a[i] < 0 || at_b[i] < 0)
+                continue;
+            const segment& s = *m_v.segs[i];
+            const bitmap& gone = *m_v.deleted[i];
+            const segment::posting pa = s.posting_of(static_cast<size_t>(at_a[i]));
+            const segment::posting pb = s.posting_of(static_cast<size_t>(at_b[i]));
+            size_t x = 0, y = 0;
+            while (x < pa.docs.size() && y < pb.docs.size())
+            {
+                const ordinal oa = pa.docs[x], ob = pb.docs[y];
+                if (oa < ob)
+                {
+                    ++x;
+                    continue;
+                }
+                if (ob < oa)
+                {
+                    ++y;
+                    continue;
+                }
+                if (gone.empty() || !gone.contains(oa))
+                {
+                    // Both ascend by field, then place: a place of `b` less `back` met with one of `a`.
+                    const uint32_t *p = pa.pos_begin(x), *pe = pa.pos_end(x);
+                    const uint32_t *q = pb.pos_begin(y), *qe = pb.pos_end(y);
+                    bool hit = false;
+                    while (p != pe && q != qe && !hit)
+                    {
+                        if (!searchable(*p))
+                            ++p;
+                        else if (!searchable(*q) || pos_at(*q) < back)
+                            ++q;
+                        else if (*p < *q - back)
+                            ++p;
+                        else if (*q - back < *p)
+                            ++q;
+                        else
+                            hit = true;
+                    }
+                    if (hit)
+                        keep.push_back(oa);
+                }
+                ++x;
+                ++y;
+            }
+        }
+        std::sort(keep.begin(), keep.end());
+        keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+        return bitmap::from_sorted(keep);
+    }
+
     // Every (document, place) of `w` through the fields a search reads, sorted; made once a search.
     const std::vector<std::pair<ordinal, uint32_t>>& pairs(const std::string& w)
     {
@@ -2393,6 +2455,15 @@ void searcher::build_nodes()
                 return bitmap::from_sorted(keep);
             }
         }
+        // Two words (a split's halves, a phrase of two): their entries walked together, no list of places made.
+        size_t k1 = k0 + 1;
+        while (k1 < ws.size() && ws[k1].empty())
+            ++k1;
+        size_t k2 = k1 + 1;
+        while (k2 < ws.size() && ws[k2].empty())
+            ++k2;
+        if (k1 < ws.size() && k2 >= ws.size())
+            return m_words.adjacent_docs(ws[k0], ws[k1], static_cast<uint32_t>(k1 - k0));
         std::vector<std::pair<ordinal, uint32_t>> cur = m_words.pairs(ws[k0]), next;
         for (size_t k = k0 + 1; k < ws.size() && !cur.empty(); ++k)
         {
