@@ -6527,7 +6527,7 @@ project "test_mesh"
     }
 
     files { "test/unit/test_mesh.cpp", "socketley/runtime/mesh/mesh_wire.cpp", "socketley/runtime/mesh/mesh_registry.cpp",
-            "socketley/shared/util/base64.cpp" }
+            "socketley/shared/util/base64.cpp", "socketley/shared/net/mesh_whois.cpp", "socketley/shared/persist/paths.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"

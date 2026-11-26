@@ -3,6 +3,13 @@
 
 #include "runtime/mesh/mesh_registry.h"
 #include "runtime/mesh/mesh_wire.h"
+#include "shared/net/mesh_whois.h"
+#include "shared/persist/replaced_file.h"
+
+#include <arpa/inet.h>
+#include <cstdlib>
+#include <filesystem>
+#include <unistd.h>
 
 #include <string>
 
@@ -352,4 +359,113 @@ TEST_CASE("a field with a blank or a line break is never written raw, so no valu
     REQUIRE(back.nodes.size() == 2);
     CHECK(back.nodes[0].hub.empty());
     CHECK(back.nodes[1].hub.empty());
+}
+
+// ─── whois: the file a node keeps of who each address of its network is ───
+
+namespace
+{
+
+std::string addr_key(const char* t)
+{
+    ip_block b = block(t);
+    return std::string(reinterpret_cast<const char*>(b.addr), b.family == AF_INET ? 4 : 16);
+}
+
+sockaddr_storage sa(const char* t)
+{
+    sockaddr_storage s{};
+    if (std::string_view(t).find(':') == std::string_view::npos)
+    {
+        auto* in = reinterpret_cast<sockaddr_in*>(&s);
+        in->sin_family = AF_INET;
+        REQUIRE(::inet_pton(AF_INET, t, &in->sin_addr) == 1);
+    }
+    else
+    {
+        auto* in6 = reinterpret_cast<sockaddr_in6*>(&s);
+        in6->sin6_family = AF_INET6;
+        REQUIRE(::inet_pton(AF_INET6, t, &in6->sin6_addr) == 1);
+    }
+    return s;
+}
+
+}   // namespace
+
+TEST_CASE("whois: a table read back is the table written, blanks for empty fields")
+{
+    net::whois_table t;
+    t.ranges = {block("100.64.0.0/10"), block("fd7a:115c:a1e0::/48")};
+    t.by_address[addr_key("100.64.0.1")] = {"laptop", "alice", "", false};
+    t.by_address[addr_key("fd7a:115c:a1e0::1")] = {"laptop", "alice", "", false};
+    t.by_address[addr_key("100.64.0.9")] = {"nas", "", "tag:server,tag:backup", true};
+    const std::string text = net::render_whois(t);
+    CHECK(text.starts_with("socketley-mesh-whois 1\nrange 100.64.0.0/10\nrange fd7a:115c:a1e0::/48\n"));
+    CHECK(text.find("100.64.0.9 nas - tag:server,tag:backup member\n") != std::string::npos);
+    CHECK(text.find("100.64.0.1 laptop alice -\n") != std::string::npos);
+    net::whois_table back;
+    std::string why;
+    REQUIRE(net::parse_whois(text, back, why));
+    CHECK(back.ranges.size() == 2);
+    REQUIRE(back.by_address.size() == 3);
+    const net::mesh_identity& nas = back.by_address.at(addr_key("100.64.0.9"));
+    CHECK((nas.name == "nas" && nas.user.empty() && nas.tags == "tag:server,tag:backup" && nas.member));
+    CHECK(back.by_address.at(addr_key("fd7a:115c:a1e0::1")).user == "alice");
+}
+
+TEST_CASE("whois: a file that is not one is refused, naming its line")
+{
+    net::whois_table t;
+    t.by_address[addr_key("10.0.0.1")] = {"kept", "", "", false};
+    std::string why;
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 2\n", t, why));
+    CHECK(why == "not a whois file of this build");
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a b -\n100.64.0.0/24 net - -\n", t, why));
+    CHECK(why == "line 3 is no address of the network");
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a b - extra\n", t, why));
+    CHECK(why == "line 2 is no address of the network");
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a b -", t, why));
+    CHECK(why == "line 2 is cut short");
+    // A refused text leaves the table it was given.
+    CHECK(t.by_address.count(addr_key("10.0.0.1")) == 1);
+}
+
+TEST_CASE("whois: a reader looks an address up, an IPv4 peer of an IPv6 socket too, and keeps its table over a broken file")
+{
+    char dir[] = "/tmp/socketley-whois-XXXXXX";
+    REQUIRE(::mkdtemp(dir) != nullptr);
+    const char* home = std::getenv("HOME");
+    const std::string home_before = home ? home : "";
+    ::setenv("HOME", dir, 1);
+    const std::string path = net::whois_path("n1");
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+
+    net::whois_table t;
+    t.ranges = {block("100.64.0.0/10")};
+    t.by_address[addr_key("100.64.0.7")] = {"web", "bob", "", false};
+    REQUIRE(socketley::replace_file(path, net::render_whois(t), socketley::durability::none, nullptr));
+    net::mesh_whois w("n1");
+    std::string why;
+    CHECK(w.refresh(why));
+    sockaddr_storage a = sa("100.64.0.7"), mapped = sa("::ffff:100.64.0.7"), other = sa("100.64.0.8"), far = sa("192.0.2.1");
+    const net::mesh_identity* id = w.lookup(reinterpret_cast<sockaddr*>(&a));
+    REQUIRE(id != nullptr);
+    CHECK(id->name == "web");
+    CHECK(w.lookup(reinterpret_cast<sockaddr*>(&mapped)) == id);
+    CHECK(w.lookup(reinterpret_cast<sockaddr*>(&other)) == nullptr);
+    CHECK(w.is_mesh_address(reinterpret_cast<sockaddr*>(&other)));
+    CHECK_FALSE(w.is_mesh_address(reinterpret_cast<sockaddr*>(&far)));
+
+    // A write that does not read is said, and the identities before it stay.
+    REQUIRE(socketley::replace_file(path, "socketley-mesh-whois 1\nbroken\n", socketley::durability::none, nullptr));
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2));
+    CHECK_FALSE(w.refresh(why));
+    CHECK(why.find("line 2") != std::string::npos);
+    CHECK(w.lookup(reinterpret_cast<sockaddr*>(&a)) != nullptr);
+
+    std::filesystem::remove_all(dir);
+    if (home_before.empty())
+        ::unsetenv("HOME");
+    else
+        ::setenv("HOME", home_before.c_str(), 1);
 }
