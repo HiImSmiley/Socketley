@@ -1032,7 +1032,7 @@ void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket
     // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204. A Nextcloud client
     // that sent its file's time hears it was taken (else it sets it again with a PROPPATCH).
     const bool oc_mtime = !c->req.header("x-oc-mtime").empty();
-    c->on_answer = [this, oc_mtime](const std::shared_ptr<conn>& cc, response& resp)
+    c->on_answer = [this, oc_mtime, bucket, key](const std::shared_ptr<conn>& cc, response& resp)
     {
         if (resp.status == 200)
         {
@@ -1043,7 +1043,27 @@ void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket
                 resp.headers.emplace_back("X-OC-MTime", "accepted");
         }
         dav_quota_status(resp);
-        send_response(cc, std::move(resp));
+        if (resp.status != 201 || !cc->nextcloud)
+        {
+            send_response(cc, std::move(resp));
+            return;
+        }
+        // A Nextcloud client keeps the file's id and ETag from the answer; without them its next sync takes every
+        // file it uploaded for changed and writes its metadata again.
+        auto out = std::make_shared<response>(std::move(resp));
+        std::weak_ptr<conn> weak = cc;
+        m_store.stat_object(bucket, key, [this, weak, out, bucket, key](st s, const object_meta& m)
+        {
+            auto c2 = weak.lock();
+            if (!c2 || c2->dead)
+                return;
+            if (s == st::ok)
+            {
+                out->headers.emplace_back("OC-FileId", nextcloud::oc_id(file_id_of(m, bucket, key)));
+                out->headers.emplace_back("OC-ETag", "\"" + std::string(m.etag()) + "\"");
+            }
+            send_response(c2, std::move(*out));
+        });
     };
     app_forward(c, "PUT", std::move(bucket), std::move(key));
 }
@@ -1177,10 +1197,22 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
             s3_error err;
             object_meta meta;
             meta.content_type = "application/x-directory";
-            auto w = put_whole(bucket, marker, std::move(meta), std::string{}, [this, weak](st s2, const put_result*)
+            auto w = put_whole(bucket, marker, std::move(meta), std::string{}, [this, weak, bucket, marker](st s2, const put_result*)
             {
-                if (auto c2 = weak.lock(); c2 && !c2->dead)
+                auto c2 = weak.lock();
+                if (!c2 || c2->dead)
+                    return;
+                if (s2 != st::ok || !c2->nextcloud)
+                {
                     app_reply(c2, s2 == st::ok ? 201 : s2 == st::no_such_bucket ? 409 : 507);
+                    return;
+                }
+                // The folder's id and ETag as its listing gives them, which a Nextcloud client keeps from here.
+                response out;
+                out.status = 201;
+                out.headers.emplace_back("OC-FileId", nextcloud::oc_id(fs::default_file_id(bucket, marker)));
+                out.headers.emplace_back("OC-ETag", "\"" + std::to_string(m_store.folder_change_count(bucket, marker)) + "\"");
+                send_response(c2, std::move(out));
             }, err);
             if (!w)
                 app_reply(cc2, err.status ? err.status : 500, err.message + "\n");
