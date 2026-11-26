@@ -3,6 +3,7 @@
 // connection a stream is carried to), and what the edge and the agent each do with them.
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <string>
@@ -332,6 +333,26 @@ private:
     std::vector<std::string> m_forward;
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
 
+    // A service's flows in the order they were last heard, those the service never answered apart: a full table
+    // gives up its longest-silent unanswered flow for a new visitor, an answered one only when there is no other, so
+    // datagrams from made-up addresses push out each other and not the visitors a service talks to.
+    struct flow_order
+    {
+        using spot = std::list<uint32_t>::iterator;
+        std::list<uint32_t> fresh, held;
+        size_t size() const { return fresh.size() + held.size(); }
+        spot add(uint32_t flow) { return fresh.insert(fresh.end(), flow); }
+        // Heard again: last in its list, and in the answered one from its first answer on.
+        void heard(spot at, bool& answered, bool answer)
+        {
+            std::list<uint32_t>& from = answered ? held : fresh;
+            answered = answered || answer;
+            std::list<uint32_t>& to = answered ? held : fresh;
+            to.splice(to.end(), from, at);
+        }
+        void drop(spot at, bool answered) { (answered ? held : fresh).erase(at); }
+        uint32_t oldest() const { return fresh.empty() ? held.front() : fresh.front(); }
+    };
     // A UDP service's port at the edge and its visitors' flows, each visitor's address one flow.
     struct udp_flow
     {
@@ -339,6 +360,8 @@ private:
         socklen_t len{0};
         int64_t last{0};
         std::string key;
+        bool answered{false};
+        flow_order::spot at{};
     };
     struct udp_service
     {
@@ -347,6 +370,7 @@ private:
         std::unique_ptr<udp_port> port;
         std::unordered_map<std::string, uint32_t, string_hash, string_equal> by_peer;
         std::unordered_map<uint32_t, udp_flow> flows;
+        flow_order order;
     };
     std::map<std::string, udp_service> m_udp;
     uint32_t m_next_flow{1};
@@ -356,8 +380,13 @@ private:
         std::unique_ptr<udp_port> port;
         std::string service;
         int64_t last{0};
+        bool answered{false};
+        flow_order::spot at{};
     };
     std::unordered_map<uint32_t, agent_flow> m_flows;
+    // Each offer's flows in order, so one service's visitors are bounded apart from another's.
+    std::unordered_map<std::string, flow_order, string_hash, string_equal> m_flow_order;
+    void drop_agent_flow(std::unordered_map<uint32_t, agent_flow>::iterator it);
     std::vector<std::unique_ptr<udp_port>> m_udp_dying;
 
     // The agent's connection to the edge and its dialler of offers.

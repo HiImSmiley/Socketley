@@ -50,8 +50,9 @@ constexpr int64_t share_default_s = 2 * 3600;
 constexpr int64_t share_max_s = 24 * 3600;
 constexpr size_t shares_per_person = 3;
 constexpr size_t shares_per_edge = 32;
-// A UDP flow is forgotten after a minute of silence, a service or an agent holds so many at once, and a datagram is
-// dropped rather than queued behind more than this, which a game would rather lose than wait for.
+// A UDP flow is forgotten after a minute of silence, a service holds so many at once at the edge and at its agent
+// (one more takes the place of the longest silent), and a datagram is dropped rather than queued behind more than
+// this, which a game would rather lose than wait for.
 constexpr int64_t flow_idle_s = 60;
 constexpr size_t max_flows = 1024;
 constexpr size_t udp_queue_limit = 256 * 1024;
@@ -530,6 +531,7 @@ void tunnel_run::stop()
     for (auto& [id, f] : m_flows)
         retire_udp(std::move(f.port));
     m_flows.clear();
+    m_flow_order.clear();
 }
 
 bool tunnel_run::drained() const
@@ -879,19 +881,23 @@ void tunnel_run::udp_visitor(const std::string& service, const udp_port& p, std:
     if (const auto f = u.by_peer.find(key); f != u.by_peer.end())
     {
         flow = f->second;
-        u.flows[flow].last = now;
+        udp_flow& had = u.flows[flow];
+        had.last = now;
+        u.order.heard(had.at, had.answered, false);
     }
     else
     {
         if (u.flows.size() >= max_flows)
         {
-            ++m_c.datagrams_dropped;
-            return;
+            const auto gone = u.flows.find(u.order.oldest());
+            u.order.drop(gone->second.at, gone->second.answered);
+            u.by_peer.erase(gone->second.key);
+            u.flows.erase(gone);
         }
         flow = m_next_flow++;
         if (m_next_flow == 0)
             m_next_flow = 1;
-        u.flows[flow] = udp_flow{p.from, p.msg.msg_namelen, now, key};
+        u.flows[flow] = udp_flow{p.from, p.msg.msg_namelen, now, key, false, u.order.add(flow)};
         u.by_peer.emplace(std::move(key), flow);
     }
     const auto a = m_agent_links.find(u.agent);
@@ -915,6 +921,7 @@ void tunnel_run::udp_from_agent(link& l, uint32_t flow, std::string_view service
     if (f == it->second.flows.end())
         return;
     f->second.last = wall::now_sec();
+    it->second.order.heard(f->second.at, f->second.answered, true);
     m_c.bytes_out += bytes.size();
     if (::sendto(it->second.port->fd, bytes.data(), bytes.size(), MSG_DONTWAIT,
                  reinterpret_cast<const sockaddr*>(&f->second.peer), f->second.len) < 0)
@@ -930,9 +937,8 @@ void tunnel_run::udp_from_edge(link&, uint32_t flow, std::string_view service, s
         const auto o = m_offers.find(std::string(service));
         endpoint ep;
         std::string why;
-        auto p = o == m_offers.end() || m_flows.size() >= max_flows || !target_endpoint(o->second, ep)
-                     ? nullptr
-                     : open_udp(ep, true, flow_udp_buf, why);
+        auto p = o == m_offers.end() || !target_endpoint(o->second, ep) ? nullptr
+                                                                         : open_udp(ep, true, flow_udp_buf, why);
         if (!p)
         {
             ++m_c.datagrams_dropped;
@@ -941,7 +947,10 @@ void tunnel_run::udp_from_edge(link&, uint32_t flow, std::string_view service, s
         const std::string svc(service);
         p->got = [this, flow, svc](udp_port&, std::string_view answer) {
             if (const auto f = m_flows.find(flow); f != m_flows.end())
+            {
                 f->second.last = wall::now_sec();
+                m_flow_order[svc].heard(f->second.at, f->second.answered, true);
+            }
             if (link* e = edge_link())
                 send_datagram(*e, flow, svc, answer);
         };
@@ -951,14 +960,31 @@ void tunnel_run::udp_from_edge(link&, uint32_t flow, std::string_view service, s
             ++m_c.datagrams_dropped;
             return;
         }
-        it = m_flows.emplace(flow, agent_flow{std::move(p), svc, 0}).first;
+        // The edge gave this offer's longest-silent flow up for the new one, and so does its agent.
+        flow_order& order = m_flow_order[svc];
+        if (order.size() >= max_flows)
+            drop_agent_flow(m_flows.find(order.oldest()));
+        it = m_flows.emplace(flow, agent_flow{std::move(p), svc, 0, false, m_flow_order[svc].add(flow)}).first;
     }
     if (it->second.service != service)
         return;
     it->second.last = wall::now_sec();
+    m_flow_order[it->second.service].heard(it->second.at, it->second.answered, false);
     m_c.bytes_out += bytes.size();
     if (::send(it->second.port->fd, bytes.data(), bytes.size(), MSG_DONTWAIT) < 0)
         ++m_c.datagrams_dropped;
+}
+
+void tunnel_run::drop_agent_flow(std::unordered_map<uint32_t, agent_flow>::iterator it)
+{
+    if (const auto o = m_flow_order.find(it->second.service); o != m_flow_order.end())
+    {
+        o->second.drop(it->second.at, it->second.answered);
+        if (o->second.size() == 0)
+            m_flow_order.erase(o);
+    }
+    retire_udp(std::move(it->second.port));
+    m_flows.erase(it);
 }
 
 void tunnel_run::reload_udp()
@@ -998,7 +1024,7 @@ void tunnel_run::reload_udp()
             const std::string name = s.name;
             p->got = [this, name](udp_port& port, std::string_view bytes) { udp_visitor(name, port, bytes); };
             arm_udp(*p);
-            m_udp.emplace(s.name, udp_service{a.name, s, std::move(p), {}, {}});
+            m_udp.emplace(s.name, udp_service{a.name, s, std::move(p), {}, {}, {}});
         }
 }
 
@@ -1013,6 +1039,7 @@ void tunnel_run::tend_udp(int64_t now)
                 ++f;
                 continue;
             }
+            u.order.drop(f->second.at, f->second.answered);
             u.by_peer.erase(f->second.key);
             f = u.flows.erase(f);
         }
@@ -1028,8 +1055,7 @@ void tunnel_run::tend_udp(int64_t now)
             ++f;
             continue;
         }
-        retire_udp(std::move(f->second.port));
-        f = m_flows.erase(f);
+        drop_agent_flow(f++);
     }
 }
 
@@ -2018,6 +2044,7 @@ void tunnel_run::edge_gone()
     for (auto& [id, f] : m_flows)
         retire_udp(std::move(f.port));
     m_flows.clear();
+    m_flow_order.clear();
     // Tried again after a pause that doubles to half a minute, spread so a fleet does not come back at once.
     m_next_dial = wall::now_sec() + m_backoff + static_cast<int64_t>(random_u64() % 2);
     m_backoff = std::min(m_backoff * 2, max_backoff);

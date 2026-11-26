@@ -8,6 +8,8 @@
 #   * datagrams lost on loopback when many come at once, or a large one cut
 #   * a TCP and a UDP service of one port number taken for a clash
 #   * a datagram carried, or a port kept, while the agent is away or the service is gone
+#   * a full flow table shutting every new visitor out for a minute (1024 datagrams from made-up addresses did it),
+#     or making room by dropping a visitor the service is talking to
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -29,7 +31,8 @@ PM=$((SL_PORT_BASE + 1994))
 unset SOCKETLEY_CONFIG
 mkdir -p "$HOME/.config/socketley"
 printf 'config = {\n    metrics_port = %s\n}\n' "$PM" > "$HOME/.config/socketley/config.lua"
-# The service at home: each datagram answered with "echo " before it.
+# The service at home: each datagram answered with "echo " before it, "port?" with the port it came from (the agent's
+# socket of that flow), and one that begins "mute" not at all.
 python3 - "$PU" "$PT" <<'PY' &
 import socket, sys, threading
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.1", int(sys.argv[1])))
@@ -40,7 +43,9 @@ def tcp():
 threading.Thread(target=tcp, daemon=True).start()
 while True:
     d, a = u.recvfrom(65536)
-    u.sendto(b"echo " + d, a)
+    if d.startswith(b"mute"):
+        continue
+    u.sendto(b"port %d" % a[1] if d == b"port?" else b"echo " + d, a)
 PY
 HOMESVC=$!
 trap 'kill $HOMESVC 2>/dev/null; daemon_stop' EXIT
@@ -113,6 +118,38 @@ for _ in $(seq 1 50); do [ "$("$BIN" stats t | sed -n 's/^datagrams_dropped://p'
 "$BIN" start home >/dev/null 2>&1
 for _ in $(seq 1 50); do [ "$(ask_once back)" = "echo back" ] && break; sleep 0.2; done
 [ "$(ask_once back)" = "echo back" ] && ok || bad "and once it is back the service answers again" "$(ask_once back)"
+
+# A full flow table: 1100 visitors the service never answers push out each other, not the visitor it talks to, and
+# the next visitor is carried.
+out=$(ulimit -n 4096; python3 - "$PG" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+def ask(s, payload, tries=10):
+    s.settimeout(0.3)
+    for _ in range(tries):
+        s.sendto(payload, ("127.0.0.1", port))
+        try:
+            return s.recvfrom(100)[0].decode()
+        except socket.timeout:
+            pass
+    return "(nothing)"
+v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+before = ask(v, b"port?")
+crowd = []
+for i in range(1100):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.sendto(b"mute %d" % i, ("127.0.0.1", port))
+    crowd.append(s)
+    if i % 50 == 49:
+        time.sleep(0.02)
+time.sleep(0.5)
+print("new", ask(socket.socket(socket.AF_INET, socket.SOCK_DGRAM), b"late"))
+print("kept", before.startswith("port ") and before == ask(v, b"port?"), before)
+PY
+)
+grep -qx "new echo late" <<<"$out" && ok || bad "a visitor after 1100 unanswered ones is carried" "$out"
+grep -q "^kept True" <<<"$out" && ok || bad "and the visitor the service talks to keeps its flow" "$out"
+[ "$("$BIN" stats t | sed -n 's/^flows://p')" -le 1024 ] && ok || bad "the edge holds no more flows than its bound" "$("$BIN" stats t | grep flows)"
 
 # The metrics say what was carried and what was dropped.
 for _ in $(seq 1 50); do body_now=$(curl -s "http://127.0.0.1:$PM/metrics") && grep -q '^socketley_tunnel_datagrams_dropped_total{name="t"} [1-9]' <<<"$body_now" && break; sleep 0.2; done
