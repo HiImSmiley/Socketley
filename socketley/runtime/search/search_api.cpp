@@ -1068,16 +1068,10 @@ search_run::response search_run::route(request& r)
             uint64_t uid = 0;
             std::from_chars(p[1].data(), p[1].data() + p[1].size(), uid);
             const auto it = m_task_by_uid.find(uid);
-            // A key reads the documents of its own indexes' tasks only, and only while they wait, as Meilisearch.
+            // A key reads the documents of its own indexes' tasks only, as GET /tasks/<uid> shows only those.
             if (it == m_task_by_uid.end() || (w.key && !w.master && !it->second->index_uid.empty() &&
                                               may_index(w, it->second->index_uid, false)))
                 return fail(api_fail("task_not_found", "Task `" + p[1] + "` not found."));
-            if (it->second->status != "enqueued" && it->second->status != "processing")
-            {
-                response x;
-                x.extra = "Content-Type: application/x-ndjson\r\n";
-                return x;
-            }
             std::vector<jvalue> docs;
             bool update = false, skip = false;
             api_error err;
