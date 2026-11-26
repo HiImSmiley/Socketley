@@ -1659,7 +1659,7 @@ private:
         const uint64_t ticket = ch.park_served(this, cookie, sink);
         if (ticket == 0)
             return request_status::overloaded;
-        m_deferred.emplace(cookie, deferred_reply{wire_ticket, link_serial});
+        m_deferred.emplace(cookie, deferred_reply{wire_ticket, link_serial, link_serial == 0 && m_daemon_asking});
         if (sink->serve_deferred(ticket, target, payload))
             return request_status::ok;
         ch.withdraw(ticket);
@@ -1679,7 +1679,7 @@ private:
         const uint64_t ticket = ch.park_served(this, cookie, nullptr);
         if (ticket == 0)
             return request_status::overloaded;
-        m_deferred.emplace(cookie, deferred_reply{wire_ticket, link_serial});
+        m_deferred.emplace(cookie, deferred_reply{wire_ticket, link_serial, link_serial == 0 && m_daemon_asking});
         worker_proto::verb_call call;
         if (!worker_proto::decode_verb(payload, call))
             ch.complete_deferred(ticket, request_status::ok, "error: the verb did not arrive whole");
@@ -1713,6 +1713,8 @@ private:
                             std::to_string(worker_proto::part_limit >> 20) + " MiB)";
                 reply = too_large;
             }
+            if (to.daemon_asked)
+                stats_before_answer();
             answer_daemon(to.wire_ticket, static_cast<uint8_t>(st), reply);
             return;
         }
@@ -2231,6 +2233,14 @@ private:
         // that serves clients' commands.
         const request_stamp stamp{std::string(q.from), q.relayed};
         const request_channel::stamp_scope serving(stamp);
+        // The daemon's or its CLI's own request, which a `stats` right after its answer is to see the effect of.
+        const bool daemon_asked = q.from.empty() && !q.relayed;
+        m_daemon_asking = daemon_asked;
+        struct asking_reset
+        {
+            bool& flag;
+            ~asking_reset() { flag = false; }
+        } reset_asking{m_daemon_asking};
         if (q.relayed && (worker_proto::is_verb(q.payload) || !m_rt || !m_rt->as_request_sink() ||
                           !m_rt->as_request_sink()->takes_relayed()))
         {
@@ -2267,7 +2277,17 @@ private:
             }
         }
 
+        if (daemon_asked)
+            stats_before_answer();
         answer_daemon(q.ticket, st, reply);
+    }
+
+    // The figures, when they moved, queued ahead of an answer to the daemon's own request: the two go out in order on
+    // the one socket, so the daemon has read the change before its asker hears the answer, and a `stats` right after
+    // a command no longer reads the frame from before it, held back by the publish interval (stats_interval).
+    void stats_before_answer()
+    {
+        if (!push_stats()) {}
     }
 
     // Let past the backlog's cap as far as owed_cap, as the daemon lets an answer go on to the asker; past that
@@ -2954,7 +2974,11 @@ private:
     {
         uint64_t wire_ticket{0};
         uint64_t link_serial{0};
+        // Asked by the daemon or its CLI (no runtime stamped it): answered after the figures it changed.
+        bool     daemon_asked{false};
     };
+    // The chan_req being taken now is the daemon's or its CLI's own (on_chan_req).
+    bool                                         m_daemon_asking{false};
     std::unordered_map<uint64_t, deferred_reply> m_deferred;
     uint64_t                                     m_next_deferred{1};
     // Requests of other runtimes this one has answered, over the daemon or a link, inline or from a later turn.
