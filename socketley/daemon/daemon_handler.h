@@ -41,7 +41,7 @@ struct ipc_connection
     int fd;
     io_request read_req;
     io_request write_req;
-    char read_buf[4096];
+    char read_buf[65536];
 
     // Scratch for the command being processed, never storage the ring reads
     // from, because append_response() copies it into out_buf and only that is
@@ -59,6 +59,8 @@ struct ipc_connection
     bool write_pending = false;
 
     std::string partial;
+    // How much of `partial` was searched for a line's end and held none, so a long line is searched once, not once a read.
+    size_t scanned = 0;
 
     bool interactive = false;
     std::string interactive_name;

@@ -284,6 +284,14 @@ static std::string instance_server_mode_refusal(const runtime_instance* inst)
     return {};
 }
 
+// Where the first line of what a connection has sent ends, searched from where the last search stopped.
+static size_t line_end(ipc_connection* conn)
+{
+    const size_t pos = conn->partial.find('\n', std::min(conn->scanned, conn->partial.size()));
+    conn->scanned = pos == std::string::npos ? conn->partial.size() : 0;
+    return pos;
+}
+
 // Who is on the other end of this connection, or 0 when the socket cannot say.
 static pid_t peer_pid(int conn_fd)
 {
@@ -1329,7 +1337,7 @@ void daemon_handler::handle_read(struct io_uring_cqe* cqe, io_request* req)
     // A line is held whole until its end, as a frame is up to max_payload: one that never ends is not let grow
     // past that bound either.
     if (SOCKETLEY_UNLIKELY(conn->partial.size() > ipc_frame::max_payload + ipc_frame::header_size) &&
-        conn->partial[0] != ipc_frame::marker && conn->partial.find('\n') == std::string::npos)
+        conn->partial[0] != ipc_frame::marker && line_end(conn) == std::string::npos)
     {
         LOG_ERROR("daemon: a CLI connection sent a line longer than the limit with no end to it; closing it");
         close_client(it);
@@ -1340,7 +1348,7 @@ void daemon_handler::handle_read(struct io_uring_cqe* cqe, io_request* req)
     if (conn->interactive)
     {
         size_t pos;
-        while ((pos = conn->partial.find('\n')) != std::string::npos)
+        while ((pos = line_end(conn)) != std::string::npos)
         {
             std::string line = conn->partial.substr(0, pos);
             conn->partial.erase(0, pos + 1);
@@ -1355,6 +1363,7 @@ void daemon_handler::handle_read(struct io_uring_cqe* cqe, io_request* req)
             if (!inst || inst->get_state() != runtime_running)
             {
                 conn->partial.clear();
+                conn->scanned = 0;
                 break;
             }
 
@@ -1472,7 +1481,7 @@ void daemon_handler::serve_commands(client_map::iterator it, bool queued)
         }
         else
         {
-            const size_t pos = conn->partial.find('\n');
+            const size_t pos = line_end(conn);
             if (pos == std::string::npos)
                 break;
             command = conn->partial.substr(0, pos);
