@@ -385,7 +385,7 @@ want fuzz_mail_sessions && build fuzz_mail_sessions "$ROOT/test/fuzz/fuzz_mail_s
     "$ROOT/socketley/shared/search/tokenizer.cpp" "$ROOT/socketley/shared/search/unicode_segment.cpp" \
     "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/util/lz4.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp" \
-    "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/util/regex.cpp" fuzz_mail_sessions -std=c++23 \
+    "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/util/regex.cpp" -std=c++23 \
     -lssl -lcrypto
 want fuzz_mcp && build fuzz_mcp "$ROOT/test/fuzz/fuzz_mcp.cpp" "$ROOT/socketley/runtime/mcp/mcp_protocol.cpp" \
     "$ROOT/socketley/runtime/mcp/mcp_schema.cpp" "$ROOT/socketley/shared/util/regex.cpp"
