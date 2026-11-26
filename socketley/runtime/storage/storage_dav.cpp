@@ -1668,7 +1668,10 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 // A share's own folder is the share, by its name.
                 const std::string_view shown = v && prefix == v->prefix && !v->name.empty() ? std::string_view(v->name)
                                                : prefix.empty() ? std::string_view(bucket) : last_name(prefix);
-                dir_response(x, dav_href(bucket, prefix, v), shown, 0, {},
+                // A Nextcloud client refuses an item with no modify time ("invalid modification time") and a folder
+                // has none of its own: the bucket's creation, which no change below it moves (its ETag does).
+                const int64_t folder_ms = c2->nextcloud ? m_store.bucket_created_ms(bucket) : 0;
+                dir_response(x, dav_href(bucket, prefix, v), shown, folder_ms, {},
                              dav_lockdiscovery(bucket, prefix, v) + *quota + nc_dir(0, prefix));
                 if (children)
                 {
@@ -1679,7 +1682,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                                    ? dav_lockdiscovery(bucket, path, v) : std::string{};
                     };
                     for (size_t i = 0; i < pg.prefixes.size(); ++i)
-                        dir_response(x, dav_href(bucket, pg.prefixes[i], v), last_name(pg.prefixes[i]), 0, {},
+                        dir_response(x, dav_href(bucket, pg.prefixes[i], v), last_name(pg.prefixes[i]), folder_ms, {},
                                      locks(pg.prefixes[i]) + nc_dir(i + 1, pg.prefixes[i]));
                     for (const list_entry& e : pg.objects)
                         if (e.key != prefix)

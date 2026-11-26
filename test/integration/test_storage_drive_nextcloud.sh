@@ -6,7 +6,7 @@
 # that moves with a change below it, and refuses another user's files; a chunked upload (v2) becomes the file of its
 # chunks in order when .file is moved, and leaves no chunk behind; an upload left unfinished goes when the user begins
 # another after its time (SOCKETLEY_STORAGE_NC_UPLOAD_TTL, two seconds here). With nextcloudcmd installed, it syncs a
-# folder both ways.
+# folder both ways, and again after a change.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -156,6 +156,11 @@ if command -v nextcloudcmd >/dev/null 2>&1; then
     nextcloudcmd --non-interactive -u "$KA" -p "$SA" --path /fotos "$T/sync" "$U" >"$T/ncc.out" 2>&1
     check "nextcloudcmd brought the server's files down" "$(cat "$T/sync/a.txt" 2>/dev/null)" "from the client"
     check "and the desktop's up" "$(s3 "$ANN" "$U/fotos/desk.txt")" "made on the desktop"
+    # Again after a change, as the client runs every few seconds: folders with a modify time, or it refuses them.
+    echo 'changed on the desktop' > "$T/sync/desk.txt"
+    nextcloudcmd --non-interactive -u "$KA" -p "$SA" --path /fotos "$T/sync" "$U" >"$T/ncc2.out" 2>&1
+    check "a second sync after a change succeeds" "$? $(grep -c 'invalid modification time' "$T/ncc2.out")" "0 0"
+    check "and brings the change up" "$(s3 "$ANN" "$U/fotos/desk.txt")" "changed on the desktop"
 else
     echo "  (nextcloudcmd is not installed: the sync itself not run)"
 fi
