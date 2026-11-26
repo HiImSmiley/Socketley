@@ -36,6 +36,9 @@ public:
     bool is_open() const { return m_fd >= 0 && !m_closing; }
     // `m` sent once those before it are answered, its sequence number set here and an ACK asked for unless it dumps.
     void ask(message m, each_fn each, done_fn done);
+    // A transaction of several messages sent as one datagram (nf_tables' batches), all under one sequence number, an
+    // ACK asked for on parts[ack]: `done` once the kernel answers, with the first error it gives.
+    void ask_batch(std::vector<message> parts, size_t ack, done_fn done);
     // True when the completion was the channel's, and it is taken.
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
     // No request waits or is in flight.

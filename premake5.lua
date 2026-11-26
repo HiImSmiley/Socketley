@@ -6590,7 +6590,7 @@ project "test_netlink"
         "socketley"
     }
 
-    files { "test/unit/test_netlink.cpp", "socketley/shared/net/rtnl.cpp", "socketley/shared/net/wg_netlink.cpp",
+    files { "test/unit/test_netlink.cpp", "socketley/shared/net/rtnl.cpp", "socketley/shared/net/wg_netlink.cpp", "socketley/shared/net/nft.cpp",
             "socketley/shared/crypto/noise_primitives.cpp" }
     links { "crypto", "dl" }
 

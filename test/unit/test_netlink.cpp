@@ -2,6 +2,7 @@
 #include "doctest.h"
 
 #include "shared/net/netlink_codec.h"
+#include "shared/net/nft.h"
 #include "shared/net/rtnl.h"
 #include "shared/net/wg_netlink.h"
 
@@ -565,4 +566,161 @@ TEST_CASE("kernel: 1500 peers go in several requests and come back whole from a 
     apply(fam, "sl-d", w, &d, &n);
     CHECK(n == 0);
     REQUIRE(ask(NETLINK_ROUTE, rtnl::del_link(link_index("sl-d"))).err == 0);
+}
+
+// One transaction asked and read to the answer of its acked part.
+answer ask_batch(std::vector<nl::message> parts, size_t ack)
+{
+    static uint32_t seq = 100000;
+    answer a;
+    const int fd = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+    REQUIRE(fd >= 0);
+    const int one = 1;
+    ::setsockopt(fd, SOL_NETLINK, NETLINK_EXT_ACK, &one, sizeof one);
+    const uint32_t s = ++seq;
+    std::string all;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        parts[i].set_seq(s);
+        std::string b = parts[i].bytes();
+        if (i == ack)
+        {
+            nlmsghdr h{};
+            std::memcpy(&h, b.data(), sizeof h);
+            h.nlmsg_flags |= NLM_F_ACK;
+            std::memcpy(b.data(), &h, sizeof h);
+        }
+        all += b;
+    }
+    sockaddr_nl k{};
+    k.nl_family = AF_NETLINK;
+    REQUIRE(::sendto(fd, all.data(), all.size(), 0, reinterpret_cast<sockaddr*>(&k), sizeof k) ==
+            static_cast<ssize_t>(all.size()));
+    std::vector<char> buf(1 << 16);
+    while (a.err == 1)
+    {
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        REQUIRE(n > 0);
+        std::string_view d(buf.data(), static_cast<size_t>(n));
+        nl::header x;
+        bool bad = false;
+        while (nl::next_message(d, x, bad))
+            if (x.seq == s && x.type == NLMSG_ERROR)
+            {
+                int err = 0;
+                std::string text;
+                nl::error_of(x, err, text);
+                a.err = err;
+                a.text = text;
+                break;
+            }
+    }
+    ::close(fd);
+    return a;
+}
+
+std::string run(const std::string& cmd)
+{
+    std::string out;
+    if (FILE* f = ::popen((cmd + " 2>&1").c_str(), "r"))
+    {
+        char b[4096];
+        size_t n;
+        while ((n = ::fread(b, 1, sizeof b, f)) > 0)
+            out.append(b, n);
+        ::pclose(f);
+    }
+    return out;
+}
+
+TEST_CASE("kernel: an nftables table replaced in one transaction, overlapping allowances made disjoint, then gone")
+{
+    NEED_NAMESPACE();
+    std::vector<nft::allow> allow;
+    const auto add = [&](const char* src, uint8_t proto, uint16_t lo, uint16_t hi) {
+        nft::allow a;
+        REQUIRE(ip_block::parse(src, a.src));
+        a.proto = proto;
+        a.lo = lo;
+        a.hi = hi;
+        allow.push_back(a);
+    };
+    add("100.71.0.2", 6, 443, 443);
+    add("100.71.0.0/24", 6, 400, 500);       // holds the one above: it keeps only what the /24 does not give
+    add("100.71.0.2", 6, 22, 22);
+    add("100.71.0.2", 6, 22, 23);            // merged with the one above
+    add("100.71.0.3", 1, 0, 65535);
+    add("fd7a:115c:a1e0::2", 17, 53, 53);
+    size_t ack = 0;
+    std::vector<nl::message> parts = nft::replace_table("socketley_mesh_t", "sl-t", allow, ack);
+    answer a = ask_batch(std::move(parts), ack);
+    if (a.err == -EPROTONOSUPPORT || a.err == -ENOENT)
+    {
+        MESSAGE("SKIP: no nf_tables here: " << a.text);
+        return;
+    }
+    INFO(a.text);
+    REQUIRE(a.err == 0);
+    const std::string listed = run("timeout 5 nft list table inet socketley_mesh_t");
+    MESSAGE(listed);
+    if (listed.find("not found") == std::string::npos && listed.find("table inet") != std::string::npos)
+    {
+        CHECK(listed.find("hook prerouting priority") != std::string::npos);
+        CHECK(listed.find("allow4") != std::string::npos);
+        CHECK(listed.find("allow6") != std::string::npos);
+        CHECK(listed.find("drop") != std::string::npos);
+    }
+    // The chain as a dump of every chain tells it.
+    bool found = false;
+    {
+        const int fd = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+        REQUIRE(fd >= 0);
+        nl::message m = nft::dump_chains();
+        m.set_seq(7);
+        const std::string& b = m.bytes();
+        sockaddr_nl k{};
+        k.nl_family = AF_NETLINK;
+        REQUIRE(::sendto(fd, b.data(), b.size(), 0, reinterpret_cast<sockaddr*>(&k), sizeof k) > 0);
+        std::vector<char> buf(1 << 16);
+        bool done = false;
+        while (!done)
+        {
+            const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+            REQUIRE(n > 0);
+            std::string_view d(buf.data(), static_cast<size_t>(n));
+            nl::header x;
+            bool bad = false;
+            while (nl::next_message(d, x, bad))
+            {
+                if (x.type == NLMSG_DONE || x.type == NLMSG_ERROR)
+                    done = true;
+                nft::chain_info c;
+                if (nft::parse_chain(x, c) && c.table == "socketley_mesh_t")
+                {
+                    found = true;
+                    CHECK(c.name == "in");
+                    CHECK(c.base);
+                    CHECK(c.hook == 0);
+                    CHECK(c.priority == -150);
+                    CHECK(c.policy == 1);
+                }
+            }
+        }
+        ::close(fd);
+    }
+    CHECK(found);
+    // Replaced whole by a smaller one, then removed, and a second removal is no error.
+    allow.resize(1);
+    parts = nft::replace_table("socketley_mesh_t", "sl-t", allow, ack);
+    a = ask_batch(std::move(parts), ack);
+    INFO(a.text);
+    CHECK(a.err == 0);
+    parts = nft::delete_table("socketley_mesh_t", ack);
+    a = ask_batch(std::move(parts), ack);
+    CHECK(a.err == 0);
+    parts = nft::delete_table("socketley_mesh_t", ack);
+    a = ask_batch(std::move(parts), ack);
+    CHECK(a.err == 0);
+    const std::string gone = run("timeout 5 nft list table inet socketley_mesh_t");
+    CHECK(gone.find("hook prerouting") == std::string::npos);
 }

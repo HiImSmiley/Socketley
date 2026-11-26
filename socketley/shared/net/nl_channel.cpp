@@ -1,6 +1,7 @@
 #include "nl_channel.h"
 
 #include <cerrno>
+#include <algorithm>
 #include <cstring>
 
 #include <unistd.h>
@@ -78,6 +79,40 @@ void nl_channel::ask(message m, each_fn each, done_fn done)
         std::memcpy(r.bytes.data(), &h, sizeof h);
     }
     r.each = std::move(each);
+    r.done = std::move(done);
+    m_queue.push_back(std::move(r));
+    pump();
+}
+
+void nl_channel::ask_batch(std::vector<message> parts, size_t ack, done_fn done)
+{
+    if (!is_open() || ack >= parts.size())
+    {
+        if (done)
+            done(-EBADF, "the netlink socket is closed");
+        return;
+    }
+    request r;
+    r.seq = m_seq++;
+    if (m_seq == 0)
+        m_seq = 1;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        parts[i].set_seq(r.seq);
+        std::string b = parts[i].bytes();
+        if (i == ack)
+        {
+            nlmsghdr h{};
+            std::memcpy(&h, b.data(), sizeof h);
+            h.nlmsg_flags |= NLM_F_ACK;
+            std::memcpy(b.data(), &h, sizeof h);
+        }
+        r.bytes += b;
+    }
+    // A table's elements can pass the default 208 KiB a datagram may hold; the transaction goes whole or not at all.
+    const int want = static_cast<int>(std::min<size_t>(r.bytes.size() + (64u << 10), 64u << 20));
+    if (::setsockopt(m_fd, SOL_SOCKET, SO_SNDBUFFORCE, &want, sizeof want) < 0 &&
+        ::setsockopt(m_fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof want) < 0) {}
     r.done = std::move(done);
     m_queue.push_back(std::move(r));
     pump();
