@@ -89,9 +89,10 @@ public:
             if (!alive.expired())
                 serve(*raw);
         });
-        c->smb->set_wan(is_public_address(reinterpret_cast<const sockaddr*>(&qc.remote)));
+        // The state is the connection's now (set_state took it): `raw` is what names it.
+        raw->smb->set_wan(is_public_address(reinterpret_cast<const sockaddr*>(&qc.remote)));
         // Bound as a channel of another connection's session: from its next frame on, that connection takes them.
-        c->smb->set_on_bound([raw, alive](std::shared_ptr<connection> primary, uint32_t channel)
+        raw->smb->set_on_bound([raw, alive](std::shared_ptr<connection> primary, uint32_t channel)
         {
             if (alive.expired())
                 return;
