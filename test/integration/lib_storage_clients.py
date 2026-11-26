@@ -101,7 +101,29 @@ def date_header():
                                lambda request, **kw: sent.update({k.lower(): v for k, v in request.headers.items()}))
     check("a put signed with only Date: ... -0000 is accepted",
           code_of(lambda: dated.put_object(Bucket="cl-misc", Key="dated", Body=b"d")) == (None, None))
-    check("and it really carried no x-amz-date", "x-amz-date" not in sent and "date" in sent, sent.keys())
+    if "x-amz-date" not in sent:
+        check("and it really carried no x-amz-date", "date" in sent, sent.keys())
+        return
+    # A newer botocore writes x-amz-date beside Date itself, so the request dated by Date alone is signed here by hand.
+    import datetime, hashlib, http.client
+    import lib_s3_signing as sg
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp, body = now.strftime("%Y%m%dT%H%M%SZ"), b"d"
+    ph = hashlib.sha256(body).hexdigest()
+    hdrs = {"date": email.utils.format_datetime(now, usegmt=True), "host": "127.0.0.1:%d" % PORT,
+            "x-amz-content-sha256": ph}
+    names = sorted(hdrs)
+    creq = "\n".join(["PUT", "/cl-misc/dated-by-hand", "", "".join("%s:%s\n" % (n, hdrs[n]) for n in names),
+                      ";".join(names), ph])
+    scope = "%s/us-east-1/s3/aws4_request" % stamp[:8]
+    sts = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, sg.sha256hex(creq.encode())])
+    sig = sg._hm(sg.signing_key(SECRET, stamp[:8]), sts).hex()
+    hdrs["authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (
+        ACCESS, scope, ";".join(names), sig)
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    conn.request("PUT", "/cl-misc/dated-by-hand", body, {k: v for k, v in hdrs.items() if k != "host"})
+    st = conn.getresponse().status
+    check("and a put signed by hand with Date alone, no x-amz-date, is accepted", st == 200, st)
 
 # ─── Content-MD5 present and empty ──────────────────────────────────────────
 def empty_content_md5():
