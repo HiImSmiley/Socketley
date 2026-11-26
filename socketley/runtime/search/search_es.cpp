@@ -10,6 +10,7 @@
 #include <set>
 #include <tuple>
 
+#include "../../shared/crypto/enrollment.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/persist/replaced_file.h"
@@ -1775,6 +1776,9 @@ search_run::response search_run::route_es(request& r)
         jvalue body;
         if (!read_body(body))
             return fail(400, "parse_exception", "request body is required");
+        // Every index and alias an action names is checked against the key before any action is applied, as ES applies
+        // them all or none: an alias needs indexes.update on it and its index, a removal indexes.delete.
+        for (int apply = 0; apply < 2; ++apply)
         if (const jvalue* acts = es_at(body, "actions"); acts && acts->k == jvalue::kind::array)
             for (const jvalue& a : acts->items)
                 for (const auto& [verb, spec] : a.members)
@@ -1798,6 +1802,16 @@ search_run::response search_run::route_es(request& r)
                             else
                                 als.push_back(text_of(*x));
                         }
+                    if (!apply)
+                    {
+                        for (const std::string& ix : idx)
+                            if (auto e = auth(verb == "remove_index" ? "indexes.delete" : "indexes.update", ix))
+                                return *e;
+                        for (const std::string& al : als)
+                            if (auto e = auth("indexes.update", al))
+                                return *e;
+                        continue;
+                    }
                     for (const std::string& al : als)
                         for (const std::string& ix : idx)
                         {
@@ -1945,14 +1959,25 @@ search_run::response search_run::route_es(request& r)
     // ---- search across indexes ----
     const bool search_path = (first == "_search" || first == "_count" || first == "_msearch") ||
                              (p.size() >= 2 && (p[1] == "_search" || p[1] == "_count" || p[1] == "_msearch"));
+    // What a search keeps open belongs to the credential that opened it: no other reads it on, or frees it.
+    const std::string owner = socketley::crypto::enrollment::hash_secret(authed.authorization);
     if (first == "_search" && p.size() >= 2 && p[1] == "scroll")
-        return es_scroll(r, params);
+    {
+        if (auto e = auth("search"))
+            return *e;
+        return es_scroll(r, params, owner);
+    }
     if (first == "_pit" && m == "DELETE")
     {
+        if (auto e = auth("search"))
+            return *e;
         jvalue body;
         read_body(body);
         const jvalue* id = es_at(body, "id");
-        const bool gone = id && m_es_pits.erase(text_of(*id));
+        const auto it = id ? m_es_pits.find(text_of(*id)) : m_es_pits.end();
+        const bool gone = it != m_es_pits.end() && it->second.owner == owner;
+        if (gone)
+            m_es_pits.erase(it);
         return ok(std::string("{\"succeeded\":") + (gone ? "true" : "false") + ",\"num_freed\":" + (gone ? "1" : "0") + "}");
     }
     if (p.size() == 2 && p[1] == "_pit" && m == "POST")
@@ -1964,13 +1989,19 @@ search_run::response search_run::route_es(request& r)
         for (api_index* ix : targets)
             if (auto e = auth("search", ix->uid))
                 return *e;
+        int64_t keep = 60'000;
+        if (const auto it = params.find("keep_alive"); it != params.end())
+            if (!es_keep_alive(it->second, keep, err))
+                return es_fail(r, err);
+        es_expire();
+        if (m_es_pits.size() >= es_max_contexts)
+            return fail(429, "es_rejected_execution_exception", "Trying to create too many point in time contexts. Must be "
+                                                                "less than or equal to: [" + std::to_string(es_max_contexts) + "].");
         es_pit pit;
         for (api_index* ix : targets)
             pit.views.push_back({ix->uid, ix->views()});
-        int64_t keep = 60'000;
-        if (const auto it = params.find("keep_alive"); it != params.end())
-            parse_fixed_interval(it->second, keep);
         pit.until_ms = wall_ms() + keep;
+        pit.owner = owner;
         const std::string id = uuid_v7();
         m_es_pits[id] = std::move(pit);
         return ok("{\"id\":" + q(id) + ",\"_shards\":" + shards_json() + "}");
@@ -1985,6 +2016,18 @@ search_run::response search_run::route_es(request& r)
         jvalue body;
         if (!read_body(body))
             return fail(400, "parse_exception", "request body is not JSON");
+        // A scroll's keep_alive and count are bounded as ES bounds them, before anything is searched.
+        if (const auto it = params.find("scroll"); it != params.end() && !count)
+        {
+            int64_t keep = 0;
+            es_error err;
+            if (!es_keep_alive(it->second, keep, err))
+                return es_fail(r, err);
+            es_expire();
+            if (m_es_scrolls.size() >= es_max_contexts)
+                return fail(429, "es_rejected_execution_exception", "Trying to create too many scroll contexts. Must be "
+                                                                    "less than or equal to: [" + std::to_string(es_max_contexts) + "].");
+        }
         // A point in time names its own indexes and their views as they were.
         std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>> pit_views;
         std::vector<api_index*> targets;
@@ -1992,7 +2035,7 @@ search_run::response search_run::route_es(request& r)
         {
             const jvalue* id = es_at(*pit, "id");
             const auto it = id ? m_es_pits.find(text_of(*id)) : m_es_pits.end();
-            if (it == m_es_pits.end())
+            if (it == m_es_pits.end() || it->second.owner != owner)
                 return fail(404, "search_context_missing_exception", "No search context found for id [" +
                                                                          (id ? text_of(*id) : std::string()) + "]");
             for (const auto& [uid, views] : it->second.views)
@@ -2044,7 +2087,7 @@ search_run::response search_run::route_es(request& r)
         else
             job->body = body;
         // The answer, made on the loop: the count, or the page with a scroll kept for the next ones.
-        const auto finish = [this, rq = r, body, params, count, t0, job]() -> response {
+        const auto finish = [this, rq = r, body, params, count, t0, job, owner]() -> response {
             es_result& res = job->res;
             if (!job->ok)
                 return es_fail(rq, job->err);
@@ -2054,7 +2097,19 @@ search_run::response search_run::route_es(request& r)
             if (const auto it = params.find("scroll"); it != params.end())
             {
                 // A scroll keeps every hit in order; each call of _search/scroll hands out the next page.
+                size_t held = 0;
+                for (const auto& [sid, s] : m_es_scrolls)
+                    held += s.hits.size();
+                if (held + res.hits.size() > es_max_scroll_hits)
+                {
+                    es_error full{429, "es_rejected_execution_exception",
+                                  "The open scrolls hold " + std::to_string(held) + " hits and this one " +
+                                      std::to_string(res.hits.size()) + ", past " + std::to_string(es_max_scroll_hits) +
+                                      "; clear scrolls or page with search_after."};
+                    return es_fail(rq, full);
+                }
                 es_scroll_state st;
+                st.owner = owner;
                 st.hits = std::move(res.hits);
                 st.at = res.size;
                 st.size = res.size;
@@ -2064,7 +2119,8 @@ search_run::response search_run::route_es(request& r)
                 st.sorted_by_score = res.sorted_by_score;
                 st.sorts = res.sorts;
                 int64_t keep = 60'000;
-                parse_fixed_interval(it->second, keep);
+                es_error unused;
+                if (!es_keep_alive(it->second, keep, unused)) {}
                 st.until_ms = wall_ms() + keep;
                 const std::string id = uuid_v7();
                 es_result first_page;
@@ -2223,6 +2279,8 @@ search_run::response search_run::route_es(request& r)
     }
     if (first == "_refresh" || first == "_flush" || first == "_forcemerge")
     {
+        if (auto e = auth("indexes.get"))
+            return *e;
         std::vector<uint64_t> waits;
         for (const auto& [uid, ix] : m_indexes)
             for (const uint64_t u : es_pending(uid))
@@ -2239,7 +2297,14 @@ search_run::response search_run::route_es(request& r)
         if (m == "HEAD")
         {
             es_error err;
-            return ok({}, es_targets(uid, err, false).empty() ? 404 : 200);
+            const auto targets = es_targets(uid, err, false);
+            for (api_index* ix : targets)
+                if (auto e = auth("indexes.get", ix->uid))
+                    return *e;
+            if (targets.empty())
+                if (auto e = auth("indexes.get"))
+                    return *e;
+            return ok({}, targets.empty() ? 404 : 200);
         }
         if (m == "PUT")
         {
@@ -2321,10 +2386,12 @@ search_run::response search_run::route_es(request& r)
         const auto targets = es_targets(uid, err, true);
         if (targets.empty())
             return es_fail(r, err.status == 404 ? err : es_error{404, "index_not_found_exception", "no such index [" + uid + "]"});
+        // Each index the expression resolves to is checked, never the expression: pub*,secret is two indexes.
+        for (api_index* ix : targets)
+            if (auto e = auth(m == "PUT" || m == "POST" ? "settings.update" : "settings.get", ix->uid))
+                return *e;
         if (m == "PUT" || m == "POST")
         {
-            if (auto e = auth("settings.update", uid))
-                return *e;
             jvalue body;
             if (!read_body(body))
                 return fail(400, "parse_exception", "request body is not JSON");
@@ -2389,6 +2456,9 @@ search_run::response search_run::route_es(request& r)
         const auto targets = es_targets(uid, err, true);
         if (targets.empty())
             return es_fail(r, err.status == 404 ? err : es_error{404, "index_not_found_exception", "no such index [" + uid + "]"});
+        for (api_index* ix : targets)
+            if (auto e = auth(m == "PUT" ? "settings.update" : "settings.get", ix->uid))
+                return *e;
         if (m == "PUT")
         {
             jvalue body;
@@ -2405,6 +2475,8 @@ search_run::response search_run::route_es(request& r)
     }
     if (action == "_refresh" || action == "_flush" || action == "_forcemerge")
     {
+        if (auto e = auth("indexes.get", uid))
+            return *e;
         if (!find_index(uid))
             return fail(404, "index_not_found_exception", "no such index [" + uid + "]");
         return es_wait(r, es_pending(uid), [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
@@ -2413,7 +2485,8 @@ search_run::response search_run::route_es(request& r)
         return es_document(r, w, authed, uid, params);
     if (action == "_delete_by_query" || action == "_update_by_query")
     {
-        if (auto e = auth(action == "_delete_by_query" ? "documents.delete" : "documents.add", uid))
+        const std::string act = action == "_delete_by_query" ? "documents.delete" : "documents.add";
+        if (auto e = auth(act))
             return *e;
         jvalue body;
         if (!read_body(body))
@@ -2424,6 +2497,9 @@ search_run::response search_run::route_es(request& r)
         const auto targets = es_targets(uid, err, true);
         if (targets.empty())
             return es_fail(r, err);
+        for (api_index* ix : targets)
+            if (auto e = auth(act, ix->uid))
+                return *e;
         const int64_t t0 = now_ns();
         es_result res;
         res.keep_all = true;
@@ -2441,9 +2517,10 @@ search_run::response search_run::route_es(request& r)
             const doc_text d = h.v->doc(h.o);
             if (action == "_delete_by_query")
             {
+                // The document's key is its index's primary key, `_id` only for what the ES API wrote.
                 jvalue j;
                 json::json_reader(d.text, json::json_policy{json::document_depth, true, false, false}).document(j);
-                if (const jvalue* k = es_at(j, "_id"))
+                if (const jvalue* k = h.v->primary_key ? value_at(j, *h.v->primary_key) : es_at(j, "_id"))
                     keys[h.index].push_back(text_of(*k));
             }
             else
@@ -3035,7 +3112,26 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
     return finish();
 }
 
-search_run::response search_run::es_scroll(request& r, const std::map<std::string, std::string>& params)
+bool search_run::es_keep_alive(std::string_view text, int64_t& keep, es_error& err)
+{
+    if (!parse_fixed_interval(text, keep) || keep <= 0)
+    {
+        err = es_error{400, "illegal_argument_exception", "failed to parse setting [keep_alive] with value [" +
+                                                              std::string(text) + "] as a time value"};
+        return false;
+    }
+    if (keep > es_max_keep_ms)
+    {
+        err = es_error{400, "illegal_argument_exception",
+                       "Keep alive for request (" + std::string(text) + ") is too large. It must be less than (1d). "
+                       "This limit can be set by changing the [search.max_keep_alive] cluster level setting."};
+        return false;
+    }
+    return true;
+}
+
+search_run::response search_run::es_scroll(request& r, const std::map<std::string, std::string>& params,
+                                           const std::string& owner)
 {
     jvalue body;
     json::json_reader(r.body.empty() ? std::string_view("{}") : std::string_view(r.body),
@@ -3046,23 +3142,29 @@ search_run::response search_run::es_scroll(request& r, const std::map<std::strin
                                                    : std::string();
     if (r.method == "DELETE")
     {
+        // Only the asker's own: `_all` is every scroll it opened, never another's.
         size_t freed = 0;
+        const auto free_one = [&](const std::string& x) {
+            const auto f = m_es_scrolls.find(x);
+            if (f == m_es_scrolls.end() || f->second.owner != owner)
+                return;
+            m_es_scrolls.erase(f);
+            ++freed;
+        };
         if (const jvalue* ids = es_at(body, "scroll_id"); ids && ids->k == jvalue::kind::array)
             for (const jvalue& x : ids->items)
-                freed += m_es_scrolls.erase(text_of(x));
+                free_one(text_of(x));
         else if (id == "_all" || (r.parts.size() > 2 && r.parts[2] == "_all"))
-        {
-            freed = m_es_scrolls.size();
-            m_es_scrolls.clear();
-        }
+            freed = std::erase_if(m_es_scrolls, [&](const auto& kv) { return kv.second.owner == owner; });
         else
-            freed = m_es_scrolls.erase(id);
+            free_one(id);
         return es_out(r, 200, std::string("{\"succeeded\":true,\"num_freed\":") + std::to_string(freed) + "}");
     }
     const auto it = m_es_scrolls.find(id);
-    if (it == m_es_scrolls.end() || it->second.until_ms < wall_ms())
+    if (it == m_es_scrolls.end() || it->second.until_ms < wall_ms() || it->second.owner != owner)
     {
-        if (it != m_es_scrolls.end())
+        // An expired one goes; another credential's stays its owner's.
+        if (it != m_es_scrolls.end() && it->second.until_ms < wall_ms())
             m_es_scrolls.erase(it);
         es_error err;
         err.status = 404;
@@ -3072,10 +3174,11 @@ search_run::response search_run::es_scroll(request& r, const std::map<std::strin
     }
     es_scroll_state& s = it->second;
     int64_t keep = 60'000;
-    if (const jvalue* k = es_at(body, "scroll"))
-        parse_fixed_interval(text_of(*k), keep);
-    else if (params.count("scroll"))
-        parse_fixed_interval(params.at("scroll"), keep);
+    es_error err;
+    if (const jvalue* k = es_at(body, "scroll"); k && !es_keep_alive(text_of(*k), keep, err))
+        return es_fail(r, err);
+    if (!es_at(body, "scroll") && params.count("scroll") && !es_keep_alive(params.at("scroll"), keep, err))
+        return es_fail(r, err);
     s.until_ms = wall_ms() + keep;
     es_result page;
     const size_t from = std::min(s.at, s.hits.size());

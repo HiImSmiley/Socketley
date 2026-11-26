@@ -370,12 +370,21 @@ private:
         bool sorted_by_score{true};
         std::vector<es_sort> sorts;
         int64_t until_ms{0};
+        // The SHA-256 of the credential that made it, the only one that reads or frees it.
+        std::string owner;
     };
     struct es_pit
     {
         std::vector<std::pair<std::string, std::vector<std::shared_ptr<const view>>>> views;
         int64_t until_ms{0};
+        std::string owner;
     };
+    // ES's bounds on what searches may keep open: contexts each, their keep_alive, and the hits scrolls hold in all.
+    static constexpr size_t es_max_contexts = 500;
+    static constexpr int64_t es_max_keep_ms = 24 * 3600 * 1000;
+    static constexpr size_t es_max_scroll_hits = 5'000'000;
+    // The keep_alive `text` asks for, false with `err` set past es_max_keep_ms or where it does not read.
+    static bool es_keep_alive(std::string_view text, int64_t& keep, es_error& err);
     struct source_filter_spec
     {
         bool none{false};
@@ -449,7 +458,8 @@ private:
                      const std::map<std::string, std::string>& params);
     response es_msearch(request& r, who& w, const request& authed, const std::string& names,
                         const std::map<std::string, std::string>& params);
-    response es_scroll(request& r, const std::map<std::string, std::string>& params);
+    // A scroll read on or freed by `owner`, the hash of the credential that asks.
+    response es_scroll(request& r, const std::map<std::string, std::string>& params, const std::string& owner);
     void es_expire();
     // --keep: indexes named by a day past it are deleted.
     void retire_day_indexes();
