@@ -4969,6 +4969,7 @@ project "test_util"
     }
 
     links { "dl" }
+    links(tls_libs())
 
     files { "test/unit/test_util.cpp", "socketley/shared/crypto/service_keys.cpp" }
 

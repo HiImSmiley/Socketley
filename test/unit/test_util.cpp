@@ -559,7 +559,7 @@ TEST_CASE("service_keys: a --keys file's lines, name secret [admin], and the lin
     CHECK((k[0].name == "backend" && k[0].secret == "0123456789abcdef" && !k[0].admin));
     CHECK((k[1].name == "ops" && k[1].admin));
     CHECK(!socketley::parse_service_keys("a 0123456789abcdef\nshort tooshort\n", 16, k, why));
-    CHECK(why.starts_with("line 2 "));
+    CHECK(why.starts_with("line 2: "));
     CHECK(!socketley::parse_service_keys("x 0123456789abcdef root\n", 16, k, why));
     CHECK(!socketley::parse_service_keys("x 0123456789abcdef admin extra\n", 16, k, why));
     CHECK(socketley::parse_service_keys("", 16, k, why));
