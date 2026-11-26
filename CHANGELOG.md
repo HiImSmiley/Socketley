@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Five refusals are new, and a setup that relied on what they refuse needs a change:
+Six refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -22,6 +22,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 - `socketley.cache.command` sends to a cache runtime alone: a script that names a
   runtime of another type is answered nil and the reason, and that runtime is not
   sent the bytes.
+- a registered type's manifest naming a key the state file writes for any type (a stream's `notify_targets`, a
+  dns runtime's `zones`, `storage`, `credentials` and the rest) is refused at `create`: its field was written back
+  under that name and read as the other type's.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -36,6 +39,10 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
+
+- `sdk/socketley-config --cflags` tells sol2 not to look for a `<lua.hpp>`, as the engine's own build does: on a
+  system with another Lua's headers (Arch's 5.5 in /usr/include) a program built against the SDK failed in sol2's
+  headers ("unsupported Lua version").
 
 - A resolver's one-shot mDNS answer leaves out a record whose data is not its type's, where it was passed on raw with
   compression pointers that meant the sender's packet; a zone transfer with such a record fails and the copy held stays.
@@ -345,6 +352,13 @@ file holding one keeps the lines read before it, as any refused file does.
   `--cache`, `tier status|restore`), mirrors between sites with the same offsets (`--replicate`, `mirror
   add|list|promote`, active-active without loops), NATS and JetStream on the same log (`--nats`), JBOD (`--dir`
   a list), `--scrub`, DescribeQuorum and UpdateFeatures.
+- stream: every Kafka API at Kafka 4.4's newest version, each version with what it means: Produce v13 and Fetch
+  v18 by topic id, the new leader and its address in a `NOT_LEADER_OR_FOLLOWER` answer (KIP-951), OffsetCommit and
+  OffsetFetch v10, TxnOffsetCommit v6, ListOffsets v11 with `-6` (the earliest local offset of a tiered topic),
+  ApiVersions v5 (`REBOOTSTRAP_REQUIRED` to a client that reached another cluster), FindCoordinator v6 for share
+  state, AddPartitionsToTxn v5 with a broker's `verify_only` batches, DescribeCluster v2 with the fenced brokers.
+- `socketley export` and `restore` take a stream: its indexes and checkpoints written and held while its
+  directory is copied (`stream <name> checkpoint --hold`), and every acknowledged record read back after a restore.
 
 - A cache speaks RESP3: `HELLO 3` (with `AUTH` and `SETNAME`) switches a connection to it, and
   each reply then takes the type Redis 8 gives it -- `HGETALL` and `CONFIG GET` a map, `SMEMBERS`
@@ -797,6 +811,11 @@ file holding one keeps the lines read before it, as any refused file does.
   backpressure per stream); SMB over QUIC runs on it.
 
 ### Changed
+
+- A raft WAL and a stream's segment once it is in the tier's bucket let go of the page cache: written with
+  RWF_DONTCACHE where the filesystem takes it (Linux 6.14), else dropped once synced or uploaded. Data read only at
+  a recovery, or from the bucket, no longer pushes out what is read. The tier writes the pieces it reads into its
+  cache file through the ring, not from the loop.
 
 - A search runtime orders a facet's values in time linear in them (150,000 distinct values: 14 s to 61 ms), reads
   `distinctAttribute` from the field's column instead of building a table of the whole index per search, looks for
