@@ -222,6 +222,9 @@ check "a MOVE onto a file with Overwrite: F is 412, and changes nothing" \
 check "as is a COPY" "$(code -u "$A" -X COPY -H "$(dst docs/b/moved.txt)" -H 'Overwrite: F' "$U/~dav/docs/b/two.txt") $(curl -s -u "$A" "$U/~dav/docs/b/moved.txt")" "412 one"
 check "and a folder's onto one that holds files" "$(code -u "$A" -X COPY -H "$(dst docs/b/)" -H 'Overwrite: F' "$U/~dav/docs/a/") $(names "$A" docs/b/)" "412 b moved.txt two.txt"
 check "to a free name it is made" "$(code -u "$A" -X COPY -H "$(dst 'docs/b/two%20(1).txt')" -H 'Overwrite: F' "$U/~dav/docs/b/two.txt") $(curl -s -u "$A" "$U/~dav/docs/b/two%20(1).txt")" "201 two"
+# Depth: 0 copies the collection and none of its members (RFC 4918 9.8.3); litmus 0.17 copy_shallow asks it.
+check "a COPY of a folder with Depth: 0 makes the folder alone" \
+      "$(code -u "$A" -X COPY -H "$(dst docs/shallow/)" -H 'Depth: 0' "$U/~dav/docs/a/") $(names "$A" docs/shallow/)" "201 shallow"
 check "without it, a file is replaced" "$(code -u "$A" -X COPY -H "$(dst 'docs/b/two%20(1).txt')" "$U/~dav/docs/b/moved.txt") $(curl -s -u "$A" "$U/~dav/docs/b/two%20(1).txt")" "201 one"
 curl -s -u "$A" -o /dev/null -X DELETE "$U/~dav/docs/b/two.txt"; curl -s -u "$A" -o /dev/null -X DELETE "$U/~dav/docs/b/two%20(1).txt"
 printf 'kept' | s3 -T - -H 'x-amz-meta-owner: ada' -H 'Content-Language: de' -H 'x-amz-tagging: k=v' -o /dev/null "$U/docs/m/x.txt"

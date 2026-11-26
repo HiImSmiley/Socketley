@@ -966,13 +966,16 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                     return;
                 }
                 const bool copy = method == "COPY";
+                // A COPY of Depth 0 takes the folder alone, none of what it holds (RFC 4918 9.8.3).
+                const bool shallow = copy && cc->req.header("depth") == "0";
                 std::weak_ptr<conn> weak = cc;
-                dav_unless_taken(cc, dst_b, dst_k, true, [this, weak, b, prefix, dst_b, dst_k, copy]()
+                dav_unless_taken(cc, dst_b, dst_k, true, [this, weak, b, prefix, dst_b, dst_k, copy, shallow]()
                 {
                     auto c2 = weak.lock();
                     if (!c2 || c2->dead)
                         return;
-                    dav_clear(c2, dst_b, dst_k.substr(0, dst_k.size() - 1), [this, weak, b, prefix, dst_b, dst_k, copy](bool ok)
+                    dav_clear(c2, dst_b, dst_k.substr(0, dst_k.size() - 1),
+                              [this, weak, b, prefix, dst_b, dst_k, copy, shallow](bool ok)
                     {
                         auto c3 = weak.lock();
                         if (!c3 || c3->dead)
@@ -980,6 +983,25 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                         if (!ok)
                         {
                             app_reply(c3, 403, "What is at the Destination could not be taken away.\n");
+                            return;
+                        }
+                        if (shallow)
+                        {
+                            if (!app_allowed(c3, "PUT", dst_b, dst_k))
+                            {
+                                app_reply(c3, 403, "Access denied.\n");
+                                return;
+                            }
+                            s3_error err;
+                            object_meta meta;
+                            meta.content_type = "application/x-directory";
+                            auto w = put_whole(dst_b, dst_k, std::move(meta), std::string{}, [this, weak](st s2, const put_result*)
+                            {
+                                if (auto c4 = weak.lock(); c4 && !c4->dead)
+                                    app_reply(c4, s2 == st::ok ? 201 : s2 == st::no_such_bucket ? 409 : 507);
+                            }, err);
+                            if (!w)
+                                app_reply(c3, err.status ? err.status : 500, err.message + "\n");
                             return;
                         }
                         dav_tree(c3, b, prefix, dst_b, dst_k, copy);
