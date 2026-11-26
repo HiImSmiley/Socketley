@@ -97,9 +97,6 @@ struct field
     std::string_view fixed_value{};
     std::string_view fixed2_name{};
     std::string_view fixed2_value{};
-    // A histogram of fine_latency_histogram's buckets (a microsecond first) rather than latency_histogram's. Last,
-    // so the entries that name a field's fixed labels by place keep them.
-    bool             fine{false};
 };
 
 // How many series one prefixed field of one runtime writes; the rest are summed into one labelled `_other`, so a
