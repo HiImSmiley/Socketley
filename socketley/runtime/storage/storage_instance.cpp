@@ -242,6 +242,11 @@ std::string storage_instance::nfs_shard_socket(std::string_view runtime_name, ui
                                                 std::string(runtime_name) + ".nfs" + std::to_string(shard));
 }
 
+std::string storage_instance::low_port_note(uint16_t port)
+{
+    return port < 1024 && ::geteuid() != 0 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "";
+}
+
 bool storage_instance::smb_quic() const
 {
     socketley::storage::smb::smb_flag f;
@@ -432,7 +437,7 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
     {
         LOG_ERROR(("storage: port " + std::to_string(port) + " could not be bound: " +
-                   std::string(std::strerror(errno))).c_str());
+                   std::string(std::strerror(errno)) + low_port_note(port)).c_str());
         ::close(fd);
         return false;
     }

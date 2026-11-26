@@ -318,7 +318,7 @@ bool storage_run::sftp_start(std::string& err)
     if (!side->port->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
     {
         err = "storage: --sftp " + std::to_string(port) + ": " + why +
-              (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+              storage_instance::low_port_note(port);
         return false;
     }
     m_sftp = std::move(side);

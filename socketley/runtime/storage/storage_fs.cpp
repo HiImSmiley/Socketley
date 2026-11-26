@@ -7228,7 +7228,7 @@ bool storage_run::nfs_start(std::string& err)
     if (!m_nfs->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
     {
         err = "storage: --nfs " + std::to_string(port) + ": " + why +
-              (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+              storage_instance::low_port_note(port);
         m_nfs.reset();
         return false;
     }
@@ -7267,7 +7267,7 @@ bool storage_run::ftp_start(std::string& err)
         if (!m_ftp->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, implicit, why))
         {
             err = std::string("storage: ") + (implicit ? "--ftps " : "--ftp ") + std::to_string(port) + ": " + why +
-                  (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+                  storage_instance::low_port_note(port);
             m_ftp->stop();
             return false;
         }
@@ -7362,7 +7362,7 @@ bool storage_run::fs_start(std::string& err)
     if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
     {
         err = "storage: --smb " + std::to_string(port) + ": " + why +
-              (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+              storage_instance::low_port_note(port);
         m_smb.reset();
         return false;
     }
