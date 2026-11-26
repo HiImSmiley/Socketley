@@ -82,7 +82,7 @@ The eviction policy used when maxmemory is reached. **noeviction** rejects write
 
 ### `--resp`
 
-Forces the RESP2 protocol (the Redis wire protocol) on all connections. By default, the cache switches a connection to RESP when its first byte is '*'. With this flag, every connection uses RESP regardless.
+Forces the RESP protocol (the Redis wire protocol, RESP2 until a HELLO 3) on all connections. By default, the cache switches a connection to RESP when its first byte is '*'. With this flag, every connection uses RESP regardless.
 
 ### `--replicate host:port`
 
@@ -575,7 +575,7 @@ Removes a range of members by rank or by score, and returns how many it removed.
 
 **Streams:**
 
-The stream commands follow Redis 7.0: the same arguments, answers and errors. The line protocol splits words on spaces, so a field or value cannot contain a space there. It answers an array one element per line, followed by "end". An empty stream is still a key, as in Redis.
+The stream commands follow Redis 8.0: the same arguments, answers and errors. The line protocol splits words on spaces, so a field or value cannot contain a space there. It answers an array one element per line, followed by "end". An empty stream is still a key, as in Redis.
 
 #### `xadd key [nomkstream] [maxlen|minid [=|~] n [limit n]] *|id field value ...`
 
@@ -599,7 +599,7 @@ Removes entries from the oldest end and returns how many it removed.
 
 #### `xread [count n] [block ms] streams key [key ...] id [id ...]`
 
-Returns the entries past each given id, one per line as "key id field value ...". **$** means the last id at the time of the read. When there is nothing yet, **block** waits for the next **xadd** to any of the keys; 0 waits forever. A blocking read inside **multi** answers "nil" at once, and a script may not wait at all. On a sharded cache every key must belong to one shard. A blocking read is served only by the shard that owns its streams, through that shard's own cluster port.
+Returns the entries past each given id, one per line as "key id field value ...". **$** means the last id at the time of the read, and **+** the last entry itself. When there is nothing yet, **block** waits for the next **xadd** to any of the keys; 0 waits forever. A blocking read inside **multi** or a script answers "nil" at once. On a sharded cache every key must belong to one shard. A blocking read is served only by the shard that owns its streams, through that shard's own cluster port.
 
 #### `xgroup create key group id|$ [mkstream] [entriesread n]` / `xgroup setid|destroy|createconsumer|delconsumer key group ...`
 
@@ -686,9 +686,9 @@ These commands manage the script cache. **eval** loads a script as well as runni
 
 A client library sends these commands before it sends any of its own. Answering them lets the connection finish being set up. Refusing one by name lets the client fall back instead of failing.
 
-#### `hello [protover]`
+#### `hello [2|3 [auth user password] [setname name]]`
 
-Performs the protocol handshake. Only RESP2 is supported. **hello** with no argument or with **2** answers a flat array of name and value pairs: the server, the version, the protocol, this connection's id, whether the cache is clustered, and whether it is a replica. **hello 3** is refused with **-NOPROTO**. That is what Redis before version 6 answers, and every client falls back from it. An unknown-command error, by contrast, is not a protocol negotiation failure, and a client need not handle it as one.
+Performs the protocol handshake, as Redis 8 does. **hello** with no argument or with **2** answers a flat array of name and value pairs: the server, the version, the protocol, this connection's id, whether the cache is clustered, and whether it is a replica. **hello 3** answers the same as a map and switches the connection to RESP3: from then on each reply takes the type Redis 8 gives it under RESP3 (HGETALL and CONFIG GET a map, SMEMBERS a set, ZSCORE a double, a miss **_**, INFO a verbatim string), and a published message, a (un)subscribe confirmation and a tracking invalidation arrive as pushes. The version is that of the Redis dialect spoken, 8.0.0, which clients read to decide what the server can do; socketley's own is INFO's socketley_version. **auth** takes any password for the user default, which has none here, and refuses any other user with **-WRONGPASS**; **setname** names the connection as CLIENT SETNAME does. A version other than 2 or 3 is refused with **-NOPROTO**.
 
 #### `info`
 
@@ -804,7 +804,7 @@ Type enforcement: a key can hold only one data type. A write to a key that holds
 
 ## RESP Protocol (Redis Compatibility)
 
-The cache supports the RESP2 wire protocol, so Redis clients (redis-cli and Redis client libraries) can use it. RESP mode is detected automatically when a connection's first byte is '*', and can be forced with **--resp**.
+The cache supports the RESP2 wire protocol and, after HELLO 3, RESP3, so Redis clients (redis-cli and Redis client libraries, node-redis 5, Lettuce, redis-py with protocol=3, Rueidis) can use it. RESP mode is detected automatically when a connection's first byte is '*', and can be forced with **--resp**.
 
 The supported Redis commands are listed below; command names are case-insensitive. A command not listed here is answered with an error that names it, never silently ignored.
 
@@ -840,7 +840,7 @@ ZADD, ZREM, ZSCORE, ZCARD, ZCOUNT, ZINCRBY, ZRANK, ZREVRANK, ZRANGE, ZREVRANGE, 
 
 XADD, XLEN, XRANGE, XREVRANGE, XREAD (BLOCK), XDEL, XTRIM, XSETID, XGROUP (CREATE, SETID, DESTROY, CREATECONSUMER, DELCONSUMER), XREADGROUP (BLOCK, NOACK), XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO (STREAM [FULL], GROUPS, CONSUMERS)
 
-Replies and errors match Redis 7.0's; **test_cache_streams_vs_redis.sh** compares them against a redis-server. The radix-tree-nodes field of XINFO STREAM counts no tree, because the entries are stored in blocks indexed by a sorted array. XADD, XGROUP CREATE and CREATECONSUMER are refused with OOM at the memory limit, as Redis refuses its denyoom commands. XREADGROUP and XCLAIM are not refused, which is also Redis's rule. An XREAD naming streams on several shards is answered **-CROSSSLOT**.
+Replies and errors match Redis 8.0's; **test_cache_streams_vs_redis.sh** compares them against a redis-server. The radix-tree-nodes field of XINFO STREAM counts no tree, because the entries are stored in blocks indexed by a sorted array. XADD, XGROUP CREATE and CREATECONSUMER are refused with OOM at the memory limit, as Redis refuses its denyoom commands. XREADGROUP and XCLAIM are not refused, which is also Redis's rule. An XREAD naming streams on several shards is answered **-CROSSSLOT**.
 
 **Pub/Sub**
 
@@ -856,7 +856,11 @@ EVAL, EVALSHA, SCRIPT LOAD, SCRIPT EXISTS, SCRIPT FLUSH
 
 **Connection and server**
 
-PING, ECHO, AUTH, HELLO, SELECT, QUIT, RESET, CLIENT (GETNAME, SETNAME, ID, REPLY, SETINFO), CONFIG GET/SET, COMMAND, INFO, CLUSTER
+PING, ECHO, AUTH, HELLO, SELECT, QUIT, RESET, CLIENT (GETNAME, SETNAME, ID, INFO, LIST, TRACKING, CACHING, TRACKINGINFO, GETREDIR, REPLY, SETINFO), CONFIG GET/SET, COMMAND, INFO, CLUSTER
+
+**Client-side caching**
+
+CLIENT TRACKING ON tells a connection when a key it read changes, so a client may keep what it read: in the default mode once per key it read, until it reads the key again; with BCAST and PREFIX whenever a key under a prefix changes; with OPTIN only the reads after CLIENT CACHING YES, with OPTOUT all but those after CLIENT CACHING NO; with NOLOOP not for its own writes. A flush, an eviction and an expiry are told too, a flush or an eviction as the whole keyspace. The invalidation is a push on a RESP3 connection, a message on __redis__:invalidate to a REDIRECT target, and nothing to a RESP2 connection without one, as in Redis. A write pays one test for it while no connection tracks. A sharded cache refuses CLIENT TRACKING: a key is written on its own shard's process, which a tracker on another does not see.
 
 **Where the answers differ from Redis on purpose**
 
