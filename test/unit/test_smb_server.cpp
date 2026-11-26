@@ -1544,6 +1544,50 @@ TEST_CASE("a CREATE finds its lease's other opens by the key, not by every open:
     CHECK(c.conn->leased_keys() == 0);
 }
 
+TEST_CASE("a named stream has a lease of its own beside its file's, broken by another client's open of the stream "
+          "and not of the file (smbtorture smb2.lease.request, smb2.oplock.stream1)")
+{
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    const std::string kf(16, '\x31'), ks(16, '\x32'), kb(16, '\x33');
+    constexpr uint32_t R = 1, H = 2, W = 4;
+    header h;
+    // The stream made and closed first, as smbtorture does: a stream's bytes are the store's from its close.
+    std::string body = a.create_leased("readme.txt:s1", disp_create, h, 0);
+    REQUIRE(h.status == status::success);
+    REQUIRE(a.close({g64(body, 64), g64(body, 72)}) == status::success);
+    body = a.create_leased("readme.txt", disp_open, h, 0, kf, R | H | W);
+    REQUIRE(h.status == status::success);
+    REQUIRE(client::lease_of(body) == (R | H | W));
+    // The stream, under a key of its own, is granted all it asks with the file's lease held: nothing of it broken
+    // (what a's connection is sent after its own CREATE's answer).
+    body = a.create_leased("readme.txt:s1", disp_open, h, 0, ks, R | H | W);
+    REQUIRE(h.status == status::success);
+    CHECK(client::lease_of(body) == (R | H | W));
+    const file_id fs1{g64(body, 64), g64(body, 72)};
+    a.sent.clear();
+    a.store.wake();
+    CHECK(a.sent.empty());
+    // Another client's open of the stream breaks the stream's lease, the file's not; it does not wait for that.
+    body = b.create_leased("readme.txt:s1", disp_open, h, 0, kb, R | H);
+    REQUIRE(h.status == status::success);
+    CHECK(client::lease_of(body) == (R | H));
+    a.store.wake();
+    REQUIRE(a.sent.size() == 1);
+    const std::string nb = a.sent[0].substr(4 + header_size);
+    CHECK(nb.substr(8, 16) == ks);
+    CHECK(g32(nb, 24) == (R | H | W));
+    CHECK(g32(nb, 28) == (R | H));
+    CHECK(a.ack_lease(ks, R | H) == status::success);
+    CHECK(a.close(fs1) == status::success);
+}
+
 TEST_CASE("leases and oplocks: granted, broken for another client, the other's CREATE waits for the acknowledgment")
 {
     client a;

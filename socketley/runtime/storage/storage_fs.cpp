@@ -5795,7 +5795,8 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
             cb(e, nullptr, {});
             return;
         }
-        auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, key, id,
+        // A named stream's handle is its entry of the table alone: its key is the stream's there, and it reads nothing.
+        auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, ask.stream.empty() ? key : fs::table_key(key, ask), id,
                                                   got.lease_state || got.breaking ? ask.lease.key : std::string{});
         if (token)
             h->held_at(home, token);
@@ -5810,7 +5811,7 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
             g.mtime_ms = fs::ms_of_filetime_floor(shown_mtime_ft(m, &sub), &g.mtime_sub_ns);
             g.mtime_sub_ns += sub;
         };
-        if (key.empty() || key.back() == '/')
+        if (key.empty() || key.back() == '/' || !ask.stream.empty())
         {
             cb(fs::fs_err::ok, h, got);
             return;

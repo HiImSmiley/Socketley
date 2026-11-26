@@ -924,7 +924,7 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
 std::string storage_run::open_call(std::string_view bucket_key, uint64_t id, const fs::open_ask& ask)
 {
     bytes::writer bw;
-    bw.bytes(bucket_key);
+    bw.bytes(fs::table_key(std::string(bucket_key), ask));
     bw.u64(id);
     bw.u32(ask.uses);
     bw.u32(ask.shares);

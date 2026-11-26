@@ -1772,6 +1772,12 @@ void connection::release(fs::backing& m_store, open& o, const fs::share& share_r
 {
     const fs::share* sh = &share_ref;
     const auto who_of = [&who_ref](const open&) { return who_ref; };
+    // A named stream's open lets go of its entry of the table; its bytes are written below, never the file removed.
+    if (!o.stream.empty() && o.handle)
+    {
+        o.handle->closing([](bool, bool) {});
+        o.handle.reset();
+    }
     // As a CLOSE would: removed when it was to be (when this was its last open), its writes made the object
     // otherwise. A staging holds itself through its commit, so neither waits for this connection.
     if (o.handle)
@@ -2811,7 +2817,6 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     o.session = sid;
     o.tree = tid;
     o.id.volatile_id = m_next_open++;
-    const uint64_t vid = o.id.volatile_id;
     create_resp a;
     a.action = action_opened;
     a.basics = basics_of(o.n);
@@ -2827,24 +2832,7 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
         a.oplock = oplock_of_cached(o.cached);
     // No context answers the DHnC or DH2C itself (MS-SMB2 2.2.14.2 has none, 3.3.5.9.7 and 3.3.5.9.12 give the lease's
     // alone): an empty one is no structure a client can read, and smbprotocol fails the reconnect on it.
-    auto alive = m_alive;
-    if (o.handle)
-    {
-        o.handle->on_break([this, alive, vid](const fs::lease_break& b)
-        {
-            if (*alive)
-                send_break(vid, b);
-        });
-        o.handle->on_flush([this, alive, vid](std::function<void()> done)
-        {
-            if (!*alive)
-            {
-                done();
-                return;
-            }
-            commit(vid, [done](uint32_t) { done(); });
-        });
-    }
+    route_breaks(o);
     w->last_id = o.id;
     keep_open(std::move(o));
     r(status::success, build_create(a));
@@ -3354,6 +3342,77 @@ std::string connection::aapl_reply(std::string_view req, const fs::share& share,
     return {};
 }
 
+void connection::lease_ask(const create_req& q, bool dir, fs::open_ask& ask, lease_ctx& asked, bool& leased,
+                           bool& oplock)
+{
+    leased = oplock = false;
+    if (q.oplock == oplock_lease && m_dialect >= dialect_210)
+        for (const create_context& c : q.contexts)
+            if (c.name == "RqLs" && parse_lease_ctx(c.data, asked))
+            {
+                leased = true;
+                ask.lease.key.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+                ask.lease.key.append(reinterpret_cast<const char*>(asked.key.data()), 16);
+                ask.lease.want = asked.state & (fs::cache_read | fs::cache_handle | fs::cache_write);
+                ask.lease.epoch = asked.epoch;
+            }
+    if (!leased && (q.oplock == oplock_level2 || q.oplock == oplock_exclusive || q.oplock == oplock_batch) && !dir)
+    {
+        if (m_oplock_prefix.empty())
+            m_oplock_prefix = "o" + random_bytes(8);
+        oplock = true;
+        ask.lease.key = m_oplock_prefix + std::to_string(m_next_oplock++);
+        ask.lease.want = cached_of_oplock(q.oplock);
+        ask.lease.level_only = true;
+    }
+}
+
+void connection::lease_answer(create_resp& a, const open& o, const lease_ctx& asked, bool leased, bool oplock,
+                              const fs::open_got& got)
+{
+    if (leased)
+    {
+        a.oplock = oplock_lease;
+        // In the lease's version, which its first open set: a v1 context on a v2 lease is answered v2, its epoch with
+        // it (MS-SMB2 3.3.5.9.11; smbtorture smb2.lease.v2_epoch2).
+        lease_ctx l = asked;
+        l.v2 = o.lease_v2;
+        l.state = got.lease_state;
+        l.flags = (got.breaking ? 2 : 0) | (asked.v2 ? asked.flags & lease_flag_parent_key : 0);
+        // A parent key the client sent without PARENT_LEASE_KEY_SET is none, and answered as none (MS-SMB2 2.2.14.2.12;
+        // smbtorture smb2.lease.v2_flags_parentkey).
+        if (!(l.flags & lease_flag_parent_key))
+            l.parent = {};
+        l.epoch = got.epoch;
+        a.contexts.emplace_back("RqLs", build_lease_ctx(l));
+    }
+    else if (oplock)
+        a.oplock = oplock_of_cached(got.lease_state);
+}
+
+void connection::route_breaks(const open& o)
+{
+    if (!o.handle)
+        return;
+    auto alive = m_alive;
+    const uint64_t vid = o.id.volatile_id;
+    o.handle->on_break([this, alive, vid](const fs::lease_break& b)
+    {
+        if (*alive)
+            send_break(vid, b);
+    });
+    // Another shard's open of the file reads what this one wrote once it is committed.
+    o.handle->on_flush([this, alive, vid](std::function<void()> done)
+    {
+        if (!*alive)
+        {
+            done();
+            return;
+        }
+        commit(vid, [done](uint32_t) { done(); });
+    });
+}
+
 void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
                                std::string key, std::string stream, reply r)
 {
@@ -3478,21 +3537,63 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
                 o.n.size = o.stream_bytes.size();
                 // A stream made, or made empty, is one at its close even when nothing is written to it.
                 o.dirty = fresh;
-                create_resp a;
-                a.action = action;
-                a.basics = basics_of(o.n);
-                a.id = o.id;
-                for (const create_context& c : q.contexts)
-                    if (c.name == "MxAc")
+                // Its entry of the table: share modes among the opens of this stream, and a lease or an oplock of its
+                // own beside the file's (smbtorture smb2.lease.request, smb2.oplock.stream1 and batch26). It does not
+                // wait for the breaks it makes: they go out and the open goes on, as an NFS one does.
+                fs::open_ask ask;
+                ask.uses = fs::uses_of_access(q.desired_access, writes) | (fresh ? fs::use_write : 0);
+                ask.shares = q.share_access & fs::use_all;
+                ask.overwrite = fresh && exists;
+                ask.not_stat = (q.desired_access & ~stat_access) != 0;
+                ask.not_stat_oplock = (q.desired_access & ~stat_access_oplock) != 0;
+                ask.may_wait = false;
+                ask.stream = stream;
+                lease_ctx asked;
+                bool leased = false, oplock = false;
+                lease_ask(q, false, ask, asked, leased, oplock);
+                auto op = std::make_shared<open>(std::move(o));
+                const fs::share sh = si->second.trees.at(tid).share;
+                m_store.open(si->second.who, sh, key, ask,
+                             [this, alive, w, q, op, action, writes, asked, leased, oplock, r](
+                                 fs::fs_err oe, std::shared_ptr<fs::handle> hd, fs::open_got got)
+                {
+                    if (!*alive)
                     {
-                        std::string d;
-                        put32(d, 0);
-                        put32(d, writes ? access_read | access_writes : access_read);
-                        a.contexts.emplace_back("MxAc", d);
+                        if (hd)
+                            hd->closing([](bool, bool) {});
+                        return;
                     }
-                w->last_id = o.id;
-                keep_open(std::move(o));
-                r(status::success, build_create(a));
+                    if (oe != fs::fs_err::ok)
+                    {
+                        r(status_of(oe), {});
+                        return;
+                    }
+                    open& o = *op;
+                    o.handle = std::move(hd);
+                    o.leased = leased;
+                    o.oplock = oplock && got.lease_state;
+                    o.lease = asked;
+                    o.lease_v2 = asked.v2;
+                    o.cached = got.lease_state;
+                    o.client_guid.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+                    create_resp a;
+                    a.action = action;
+                    a.basics = basics_of(o.n);
+                    a.id = o.id;
+                    lease_answer(a, o, asked, leased, oplock, got);
+                    for (const create_context& c : q.contexts)
+                        if (c.name == "MxAc")
+                        {
+                            std::string d;
+                            put32(d, 0);
+                            put32(d, writes ? access_read | access_writes : access_read);
+                            a.contexts.emplace_back("MxAc", d);
+                        }
+                    w->last_id = o.id;
+                    route_breaks(o);
+                    keep_open(std::move(o));
+                    r(status::success, build_create(a));
+                });
             });
         });
     };
@@ -4132,28 +4233,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             ask.delete_on_close = !dir && (q.options & opt_delete_on_close);
             // A CREATE may wait anywhere in its compound: the related requests after it wait with it.
             ask.may_wait = true;
-            // A lease is the client's GUID and its key; an oplock a lease of its own named by this connection.
             lease_ctx asked;
             bool leased = false, oplock = false;
-            if (q.oplock == oplock_lease && m_dialect >= dialect_210)
-                for (const create_context& c : q.contexts)
-                    if (c.name == "RqLs" && parse_lease_ctx(c.data, asked))
-                    {
-                        leased = true;
-                        ask.lease.key.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
-                        ask.lease.key.append(reinterpret_cast<const char*>(asked.key.data()), 16);
-                        ask.lease.want = asked.state & (fs::cache_read | fs::cache_handle | fs::cache_write);
-                        ask.lease.epoch = asked.epoch;
-                    }
-            if (!leased && (q.oplock == oplock_level2 || q.oplock == oplock_exclusive || q.oplock == oplock_batch) && !dir)
-            {
-                if (m_oplock_prefix.empty())
-                    m_oplock_prefix = "o" + random_bytes(8);
-                oplock = true;
-                ask.lease.key = m_oplock_prefix + std::to_string(m_next_oplock++);
-                ask.lease.want = cached_of_oplock(q.oplock);
-                ask.lease.level_only = true;
-            }
+            lease_ask(q, dir, ask, asked, leased, oplock);
             // An application instance (MS-SMB2 3.3.5.9.13, .15): the open another client made of this file under the
             // same AppInstanceId is closed first, or this CREATE refused where that one's version is not older.
             open app;
@@ -4357,24 +4439,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 m_store.ids_of(who, pe.uid, pe.gid);
                 a.contexts.emplace_back(std::string(posix_guid), posix_tail(pe));
             }
-            if (leased)
-            {
-                a.oplock = oplock_lease;
-                // In the lease's version, which its first open set: a v1 context on a v2 lease is answered v2, its
-                // epoch with it (MS-SMB2 3.3.5.9.11; smbtorture smb2.lease.v2_epoch2).
-                lease_ctx l = asked;
-                l.v2 = o.lease_v2;
-                l.state = got.lease_state;
-                l.flags = (got.breaking ? 2 : 0) | (asked.v2 ? asked.flags & lease_flag_parent_key : 0);
-                // A parent key the client sent without PARENT_LEASE_KEY_SET is none, and answered as none
-                // (MS-SMB2 2.2.14.2.12; smbtorture smb2.lease.v2_flags_parentkey).
-                if (!(l.flags & lease_flag_parent_key))
-                    l.parent = {};
-                l.epoch = got.epoch;
-                a.contexts.emplace_back("RqLs", build_lease_ctx(l));
-            }
-            else if (oplock)
-                a.oplock = oplock_of_cached(got.lease_state);
+            lease_answer(a, o, asked, leased, oplock, got);
             for (const create_context& c : q.contexts)
             {
                 if (c.name == "MxAc")
@@ -4405,24 +4470,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // one version a save and S3 never reads it empty.
             const bool made_now = o.fresh && action == action_created;
             const bool emptied_now = o.fresh && !made_now && !dir;
-            if (o.handle)
-            {
-                o.handle->on_break([this, alive, vid](const fs::lease_break& b)
-                {
-                    if (*alive)
-                        send_break(vid, b);
-                });
-                // Another shard's open of the file reads what this one wrote once it is committed.
-                o.handle->on_flush([this, alive, vid](std::function<void()> done)
-                {
-                    if (!*alive)
-                    {
-                        done();
-                        return;
-                    }
-                    commit(vid, [done](uint32_t) { done(); });
-                });
-            }
+            route_breaks(o);
             // Extended attributes the CREATE gave (an ExtA context), set once the file is there.
             auto eas = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
             for (const create_context& c : q.contexts)
@@ -5753,6 +5801,9 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
             r(status::insufficient_resources, {});
             return;
         }
+        // Every other client's cache of the stream is stale now.
+        if (o->handle)
+            o->handle->written();
         if (o->stream_bytes.size() < at + q.data.size())
             o->stream_bytes.resize(static_cast<size_t>(at + q.data.size()));
         std::memcpy(o->stream_bytes.data() + at, q.data.data(), q.data.size());

@@ -577,6 +577,9 @@ public:
         const uint64_t id = next_handle++;
         open_got got;
         std::vector<lease_break> breaks;
+        // A named stream's open is an entry of its own (its bytes are the protocol's).
+        const bool stream = !ask.stream.empty();
+        key = table_key(std::move(key), ask);
         const auto before = handles->leases_of(key);
         const fs_err e = handles->admit(key, id, ask, now_ms, got, breaks);
         breaks_sent(std::move(breaks));
@@ -596,7 +599,7 @@ public:
         h->alive = m_alive;
         h->id = id;
         h->key = key;
-        if (const auto it = objects.find(key); it != objects.end())
+        if (const auto it = objects.find(key); !stream && it != objects.end())
             h->bytes = it->second;
         cb(fs_err::ok, h, got);
     }

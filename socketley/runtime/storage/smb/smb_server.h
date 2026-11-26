@@ -608,6 +608,14 @@ private:
     std::pair<connection*, uint64_t> lease_elsewhere(const std::array<uint8_t, 16>& key, uint64_t sid) const;
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);
+    // The lease or oplock a CREATE asks, into `ask` (a lease is the client's GUID and its key; an oplock a lease of
+    // its own named by this connection): `asked` the lease context, `leased` or `oplock` which it was.
+    void lease_ask(const create_req& q, bool dir, fs::open_ask& ask, lease_ctx& asked, bool& leased, bool& oplock);
+    // The CREATE's answer of what the table granted: the lease context in the lease's version, or the oplock level.
+    void lease_answer(create_resp& a, const open& o, const lease_ctx& asked, bool leased, bool oplock,
+                      const fs::open_got& got);
+    // Where the open `vid`'s handle sends its breaks and its asks to commit: this connection.
+    void route_breaks(const open& o);
     void do_close(uint64_t vid, std::string_view msg, reply r);
     void do_read(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_change_notify(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);

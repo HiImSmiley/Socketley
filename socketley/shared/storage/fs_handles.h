@@ -113,7 +113,21 @@ struct open_ask
     bool        app_versioned{false};
     uint64_t    app_high{0}, app_low{0};
     std::string client;
+    // A named stream of the file (SMB's `file:name`), empty for the file: an entry of its own in the table, keyed
+    // `<key>\0<stream>` (a '\0' no key has), with share modes and a lease of its own beside the file's (smbtorture
+    // smb2.lease.request, smb2.oplock.stream1) and no object behind it, its bytes being the protocol's.
+    std::string stream;
 };
+// The table's key of `key`'s open as `ask` names it: the file's, or one of its named streams'.
+inline std::string table_key(std::string key, const open_ask& ask)
+{
+    if (!ask.stream.empty())
+    {
+        key += '\0';
+        key += ask.stream;
+    }
+    return key;
+}
 struct open_got
 {
     uint32_t lease_state{0};
