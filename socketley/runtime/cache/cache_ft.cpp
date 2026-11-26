@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fstream>
+#include <iostream>
 #include <sstream>
 #include <functional>
 #include <optional>
@@ -12,11 +13,15 @@
 
 #include "cache_store.h"
 #include "resp_parser.h"
+#include "../../shared/ipc/cache_command.h"
 #include "../../shared/json/json_doc.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/search/index.h"
 #include "../../shared/search/query.h"
 #include "../../shared/search/segment.h"
 #include "../../shared/search/text.h"
+#include "../../shared/util/nesting.h"
+#include "../../shared/util/number_parse.h"
 #include "../../cli/command_hashing.h"
 
 namespace
@@ -82,6 +87,32 @@ void error(std::string& rb, std::string_view m)
 {
     resp::encode_error_into(rb, m);
 }
+
+// How many of the `left` arguments after it a count takes, read whole: anything else is refused.
+bool count_of(std::string_view word, size_t left, size_t& n)
+{
+    return socketley::parse_whole(word, n) && n <= left;
+}
+
+bool finite_of(std::string_view word, double& d)
+{
+    const auto r = std::from_chars(word.data(), word.data() + word.size(), d);
+    return r.ec == std::errc{} && r.ptr == word.data() + word.size() && std::isfinite(d);
+}
+
+int64_t steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// The most dimensions a VECTOR field takes (Redis's bound), neighbours a KNN asks for, and rows LIMIT pages over.
+constexpr uint32_t max_dim = 32768;
+constexpr size_t max_knn = 10000;
+constexpr size_t max_limit = 1'000'000;
+
+// What opens the definitions file: one written another way is left unread.
+constexpr std::string_view defs_magic = "socketley-ft 1";
 
 }   // namespace
 
@@ -174,78 +205,93 @@ bool cache_ft::matches(const ft_index& f, std::string_view key) const
     return false;
 }
 
-void cache_ft::noted(uint32_t h, const std::string_view* args, int argc)
+void cache_ft::touched(std::string_view key)
 {
-    if (m_indexes.empty() || argc < 1)
-        return;
-    // A write of one key, or of several named in its arguments, notes those; anything else reads every index again.
-    switch (h)
+    for (auto& [name, f] : m_indexes)
+        if (!f->full && matches(*f, key))
+            f->dirty.emplace(key);
+}
+
+void cache_ft::touched_all()
+{
+    for (auto& [name, f] : m_indexes)
+        f->full = true;
+}
+
+bool cache_ft::writes(std::string_view verb)
+{
+    switch (fnv1a_lower(verb))
     {
-        case fnv1a("hset"): case fnv1a("hmset"): case fnv1a("hsetnx"): case fnv1a("hdel"):
-        case fnv1a("hincrby"): case fnv1a("hincrbyfloat"): case fnv1a("expire"): case fnv1a("pexpire"):
-        case fnv1a("expireat"): case fnv1a("pexpireat"): case fnv1a("persist"): case fnv1a("set"):
-        case fnv1a("getdel"): case fnv1a("hgetdel"): case fnv1a("hsetex"): case fnv1a("hgetex"):
-            if (argc >= 2)
-                for (auto& [name, f] : m_indexes)
-                    if (matches(*f, args[1]))
-                        f->dirty.emplace(args[1]);
-            return;
-        case fnv1a("del"): case fnv1a("unlink"):
-            for (int i = 1; i < argc; ++i)
-                for (auto& [name, f] : m_indexes)
-                    if (matches(*f, args[i]))
-                        f->dirty.emplace(args[i]);
-            return;
-        case fnv1a("rename"): case fnv1a("renamenx"): case fnv1a("copy"): case fnv1a("move"):
-            for (int i = 1; i < std::min(argc, 3); ++i)
-                for (auto& [name, f] : m_indexes)
-                    if (matches(*f, args[i]))
-                        f->dirty.emplace(args[i]);
-            return;
+        case fnv1a("ft.create"): case fnv1a("ft.alter"): case fnv1a("ft.dropindex"): case fnv1a("ft.synupdate"):
+        case fnv1a("ft.dictadd"): case fnv1a("ft.dictdel"):
+            return true;
         default:
-            break;
+            return false;
     }
-    // Reads and the commands of other types change no hash; the rest may change any.
-    static constexpr uint32_t whole[] = {fnv1a("eval"), fnv1a("evalsha"), fnv1a("fcall"), fnv1a("flushall"),
-                                         fnv1a("flushdb"), fnv1a("restore"), fnv1a("load"), fnv1a("flush"),
-                                         fnv1a("exec"), fnv1a("swapdb")};
-    if (std::find(std::begin(whole), std::end(whole), h) != std::end(whole))
-        for (auto& [name, f] : m_indexes)
-            f->full = true;
+}
+
+void cache_ft::mortal_set(ft_index& f, const std::string& key, int64_t deadline)
+{
+    if (const auto it = f.mortal_of.find(key); it != f.mortal_of.end())
+    {
+        if (it->second == deadline)
+            return;
+        f.mortal.erase({it->second, key});
+        f.mortal_of.erase(it);
+    }
+    if (deadline < 0)
+        return;
+    f.mortal.emplace(deadline, key);
+    f.mortal_of.emplace(key, deadline);
+}
+
+void cache_ft::catch_up(ft_index& f)
+{
+    const int64_t now = steady_ms();
+    while (!f.mortal.empty() && f.mortal.begin()->first <= now)
+    {
+        std::string key = f.mortal.begin()->second;
+        f.mortal.erase(f.mortal.begin());
+        f.mortal_of.erase(key);
+        f.dirty.insert(std::move(key));
+    }
 }
 
 void cache_ft::save() const
 {
     if (m_defs_path.empty())
         return;
+    // Each record its parts as <length>:<bytes> and the file its records the same way, so a name of any bytes reads
+    // back as it was written.
     std::string out;
+    const auto record = [&](const std::vector<std::string_view>& parts) {
+        std::string one;
+        socketley::stream_args_encode(one, parts.data(), parts.size());
+        const std::string_view whole(one);
+        socketley::stream_args_encode(out, &whole, 1);
+    };
+    record({defs_magic});
     for (const auto& [name, f] : m_indexes)
     {
-        std::string line = "I";
-        for (const std::string& a : f->definition)
-            line += '\x1f' + a;
-        out += line + "\n";
+        std::vector<std::string_view> parts{"I"};
+        parts.insert(parts.end(), f->definition.begin(), f->definition.end());
+        record(parts);
         for (const auto& [group, terms] : f->synonyms)
         {
-            std::string sl = "S\x1f" + name + "\x1f" + group;
-            for (const std::string& t : terms)
-                sl += '\x1f' + t;
-            out += sl + "\n";
+            parts.assign({"S", name, group});
+            parts.insert(parts.end(), terms.begin(), terms.end());
+            record(parts);
         }
     }
     for (const auto& [d, terms] : m_dicts)
     {
-        std::string dl = "D\x1f" + d;
-        for (const std::string& t : terms)
-            dl += '\x1f' + t;
-        out += dl + "\n";
+        std::vector<std::string_view> parts{"D", d};
+        parts.insert(parts.end(), terms.begin(), terms.end());
+        record(parts);
     }
-    const std::string tmp = m_defs_path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc | std::ios::binary);
-        f << out;
-    }
-    std::rename(tmp.c_str(), m_defs_path.c_str());
+    std::string why;
+    if (!socketley::replace_file(m_defs_path, out, socketley::durability::none, &why))
+        std::cerr << "[cache] the FT.* definitions were not written: " << why << "\n";
 }
 
 void cache_ft::load()
@@ -253,40 +299,51 @@ void cache_ft::load()
     m_loaded = true;
     if (m_defs_path.empty())
         return;
-    std::ifstream in(m_defs_path, std::ios::binary);
-    std::string line;
-    while (std::getline(in, line))
+    std::string in, why;
+    if (!socketley::read_file(m_defs_path, in, {.missing_ok = true, .max_bytes = size_t{1} << 30}, &why))
     {
-        std::vector<std::string> parts;
-        size_t at = 0;
-        while (at <= line.size())
-        {
-            const size_t e = std::min(line.find('\x1f', at), line.size());
-            parts.emplace_back(line.substr(at, e - at));
-            if (e >= line.size())
-                break;
-            at = e + 1;
-        }
-        if (parts.empty())
+        std::cerr << "[cache] the FT.* definitions were not read: " << why << "\n";
+        return;
+    }
+    std::vector<std::string_view> records;
+    if (in.empty())
+        return;
+    std::vector<std::string_view> head;
+    if (!socketley::stream_args_decode(in, records) || records.empty() ||
+        !socketley::stream_args_decode(records[0], head) || head.size() != 1 || head[0] != defs_magic)
+    {
+        std::cerr << "[cache] " << m_defs_path << " is no FT.* definitions file of this version, left unread\n";
+        return;
+    }
+    for (size_t r = 1; r < records.size(); ++r)
+    {
+        std::vector<std::string_view> parts;
+        if (!socketley::stream_args_decode(records[r], parts) || parts.empty())
             continue;
-        std::string why;
         if (parts[0] == "I")
-            create(std::vector<std::string>(parts.begin() + 1, parts.end()), why);
+        {
+            if (auto f = parse(std::vector<std::string>(parts.begin() + 1, parts.end()), why))
+                m_indexes[f->name] = std::move(f);
+        }
         else if (parts[0] == "S" && parts.size() >= 3)
         {
-            if (auto it = m_indexes.find(parts[1]); it != m_indexes.end())
-                it->second->synonyms[parts[2]] = std::vector<std::string>(parts.begin() + 3, parts.end());
+            if (auto it = m_indexes.find(std::string(parts[1])); it != m_indexes.end())
+                it->second->synonyms[std::string(parts[2])] = std::vector<std::string>(parts.begin() + 3, parts.end());
         }
         else if (parts[0] == "D" && parts.size() >= 2)
-            m_dicts[parts[1]].insert(parts.begin() + 2, parts.end());
+            m_dicts[std::string(parts[1])].insert(parts.begin() + 2, parts.end());
     }
 }
 
-bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
+std::unique_ptr<cache_ft::ft_index> cache_ft::parse(const std::vector<std::string>& a, std::string& why) const
 {
     // FT.CREATE's arguments after its name: ON HASH, PREFIX n p..., STOPWORDS n w..., and SCHEMA's fields.
+    const auto refused = [&](std::string m) {
+        why = std::move(m);
+        return std::unique_ptr<ft_index>();
+    };
     if (a.empty())
-        return why = "wrong number of arguments for 'FT.CREATE' command", false;
+        return refused("wrong number of arguments for 'FT.CREATE' command");
     auto f = std::make_unique<ft_index>();
     f->name = a[0];
     f->definition = a;
@@ -298,16 +355,14 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
         if (w == "on")
         {
             if (i + 1 >= a.size() || lower(a[i + 1]) != "hash")
-                return why = "only ON HASH is served", false;
+                return refused("only ON HASH is served");
             i += 2;
         }
         else if (w == "prefix" || w == "stopwords")
         {
-            if (i + 1 >= a.size())
-                return why = "Bad arguments for " + a[i], false;
-            const size_t n = static_cast<size_t>(std::atol(a[i + 1].c_str()));
-            if (i + 2 + n > a.size())
-                return why = "Bad arguments for " + a[i], false;
+            size_t n = 0;
+            if (i + 1 >= a.size() || !count_of(a[i + 1], a.size() - i - 2, n))
+                return refused("Bad arguments for " + a[i]);
             if (w == "prefix")
                 for (size_t k = 0; k < n; ++k)
                     f->prefixes.push_back(a[i + 2 + k]);
@@ -325,7 +380,7 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
             ++i;   // NOOFFSETS, NOHL, NOFIELDS, NOFREQS, SKIPINITIALSCAN, MAXTEXTFIELDS
     }
     if (!schema)
-        return why = "Fields arguments are missing", false;
+        return refused("Fields arguments are missing");
     while (i < a.size())
     {
         field fd;
@@ -343,7 +398,7 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
                 const size_t dot = rest.find('.');
                 const std::string_view step = rest.substr(0, dot);
                 if (step.empty() || step.find_first_of("[]*?@'\" ") != std::string_view::npos)
-                    return why = "Field `" + fd.name + "`: a path is $.field.member..., of plain names", false;
+                    return refused("Field `" + fd.name + "`: a path is $.field.member..., of plain names");
                 if (fd.hash_field.empty())
                     fd.hash_field = std::string(step);
                 else
@@ -357,7 +412,7 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
                 fd.name = fd.hash_field;
         }
         if (i >= a.size())
-            return why = "Field `" + fd.name + "` has no type", false;
+            return refused("Field `" + fd.name + "` has no type");
         const std::string type = lower(a[i++]);
         if (type == "text")
             fd.k = field::kind::text;
@@ -369,24 +424,31 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
         {
             fd.k = field::kind::vector;
             if (i + 1 >= a.size())
-                return why = "Bad arguments for vector field `" + fd.name + "`", false;
+                return refused("Bad arguments for vector field `" + fd.name + "`");
             ++i;   // the algorithm, FLAT or HNSW: both are the graph here
-            const size_t n = static_cast<size_t>(std::atol(a[i++].c_str()));
-            for (size_t k = 0; k + 1 < n && i + 1 < a.size(); k += 2, i += 2)
+            size_t n = 0;
+            if (!count_of(a[i], a.size() - i - 1, n) || n % 2 != 0)
+                return refused("Bad arguments for vector field `" + fd.name + "`: its number of attributes");
+            ++i;
+            for (size_t k = 0; k < n; k += 2, i += 2)
             {
                 const std::string attr = lower(a[i]);
                 if (attr == "dim")
-                    fd.dim = static_cast<uint32_t>(std::atol(a[i + 1].c_str()));
+                {
+                    if (!socketley::parse_whole(a[i + 1], fd.dim) || fd.dim == 0 || fd.dim > max_dim)
+                        return refused("Bad arguments for vector field `" + fd.name + "`: DIM is 1 to " +
+                                       std::to_string(max_dim));
+                }
                 else if (attr == "distance_metric")
                     fd.metric = a[i + 1];
                 else if (attr == "type" && lower(a[i + 1]) != "float32")
-                    return why = "only TYPE FLOAT32 vectors are served", false;
+                    return refused("only TYPE FLOAT32 vectors are served");
             }
             if (!fd.dim)
-                return why = "Missing mandatory parameter: cannot create vector field `" + fd.name + "` without DIM", false;
+                return refused("Missing mandatory parameter: cannot create vector field `" + fd.name + "` without DIM");
         }
         else
-            return why = "Field type " + a[i - 1] + " of `" + fd.name + "` is not served (TEXT, NUMERIC, TAG, VECTOR)", false;
+            return refused("Field type " + a[i - 1] + " of `" + fd.name + "` is not served (TEXT, NUMERIC, TAG, VECTOR)");
         // The field's options, up to the next field.
         while (i < a.size())
         {
@@ -394,7 +456,10 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
             if (o == "sortable")
                 fd.sortable = true;
             else if (o == "weight" && i + 1 < a.size())
-                fd.weight = std::atof(a[++i].c_str());
+            {
+                if (!finite_of(a[++i], fd.weight))
+                    return refused("Bad arguments for WEIGHT of `" + fd.name + "`: a number");
+            }
             else if (o == "separator" && i + 1 < a.size())
                 fd.separator = a[++i].empty() ? ',' : a[i][0];
             else if (o == "casesensitive")
@@ -409,25 +474,30 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
         f->fields.push_back(std::move(fd));
     }
     if (f->fields.empty())
-        return why = "Fields arguments are missing", false;
-    m_indexes[f->name] = std::move(f);
-    return true;
+        return refused("Fields arguments are missing");
+    return f;
 }
 
 void cache_ft::apply(ft_index& f, std::vector<std::string> keys, std::string& why)
 {
     std::vector<s::write_op> ops;
     std::vector<std::pair<std::string_view, std::string_view>> page;
+    const int64_t now = steady_ms();
     for (const std::string& key : keys)
     {
         s::write_op op;
+        m_store.check_expiry(key);
         if (!matches(f, key) || m_store.hlen(key) <= 0)
         {
+            mortal_set(f, key, -1);
             op.k = s::write_op::kind::remove;
             op.key = key_in(key);
             ops.push_back(std::move(op));
             continue;
         }
+        // A hash with a TTL is looked at again a millisecond past its end, when the store has dropped it.
+        const int64_t left = m_store.get_pttl(key);
+        mortal_set(f, key, left < 0 ? -1 : now + left + 1);
         jvalue doc;
         doc.k = jvalue::kind::object;
         doc.members.emplace_back("__key", str(key_in(key)));
@@ -616,6 +686,8 @@ bool cache_ft::refresh(ft_index& f, std::string& why)
         f.ix->adopt_settings(st);
         f.full = false;
         f.dirty.clear();
+        f.mortal.clear();
+        f.mortal_of.clear();
         std::vector<std::string> keys;
         for (const std::string& p : f.prefixes.empty() ? std::vector<std::string>{""} : f.prefixes)
         {
@@ -634,6 +706,7 @@ bool cache_ft::refresh(ft_index& f, std::string& why)
         apply(f, std::move(keys), why);
         return why.empty();
     }
+    catch_up(f);
     if (f.dirty.empty())
         return true;
     std::vector<std::string> keys(f.dirty.begin(), f.dirty.end());
@@ -657,6 +730,7 @@ struct qparser
     std::map<std::string, std::vector<float>> params;
     const std::map<std::string, std::vector<std::string>>* synonyms;
     std::string why;
+    int depth{0};
 
     void ws()
     {
@@ -740,6 +814,10 @@ struct qparser
         if (!more())
             return why = "Syntax error: the query ends too early", false;
         const char c = s[at];
+        // A group and a field's atom each descend once more, as deep as any request's grammar may (nesting.h).
+        const socketley::nesting_guard level(depth);
+        if (!level)
+            return why = "Syntax error: nested deeper than " + std::to_string(socketley::max_nesting), false;
         if (c == '(')
         {
             ++at;
@@ -948,6 +1026,8 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
     size_t offset = 0, num = 10;
     std::map<std::string, std::string> params;
     std::vector<s::filter_node> filters;
+    // A count is at most the arguments left after it, so `i` only ever moves on.
+    const auto left = [&](int i) { return static_cast<size_t>(argc - i - 2); };
     for (int i = 3; i < argc; ++i)
     {
         const std::string w = lower(args[i]);
@@ -957,10 +1037,12 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
             withscores = true;
         else if (w == "return" && i + 1 < argc)
         {
-            const int n = std::atoi(std::string(args[i + 1]).c_str());
-            for (int k = 0; k < n && i + 2 + k < argc; ++k)
+            size_t n = 0;
+            if (!count_of(args[i + 1], left(i), n))
+                return error(rb, "Bad arguments for RETURN: its number of fields");
+            for (size_t k = 0; k < n; ++k)
                 ret.emplace_back(args[i + 2 + k]);
-            i += 1 + n;
+            i += 1 + static_cast<int>(n);
         }
         else if (w == "sortby" && i + 1 < argc)
         {
@@ -972,16 +1054,18 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
         }
         else if (w == "limit" && i + 2 < argc)
         {
-            offset = static_cast<size_t>(std::atol(std::string(args[i + 1]).c_str()));
-            num = static_cast<size_t>(std::atol(std::string(args[i + 2]).c_str()));
+            if (!count_of(args[i + 1], max_limit, offset) || !count_of(args[i + 2], max_limit, num))
+                return error(rb, "LIMIT takes an offset and a number of 0 to " + std::to_string(max_limit));
             i += 2;
         }
         else if (w == "params" && i + 1 < argc)
         {
-            const int n = std::atoi(std::string(args[i + 1]).c_str());
-            for (int k = 0; k + 1 < n && i + 3 + k < argc; k += 2)
+            size_t n = 0;
+            if (!count_of(args[i + 1], left(i), n) || n % 2 != 0)
+                return error(rb, "Bad arguments for PARAMS: its number of names and values");
+            for (size_t k = 0; k < n; k += 2)
                 params[std::string(args[i + 2 + k])] = std::string(args[i + 3 + k]);
-            i += 1 + n;
+            i += 1 + static_cast<int>(n);
         }
         else if (w == "filter" && i + 3 < argc)
         {
@@ -1035,7 +1119,8 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
         {
             if (lower(t[i]) == "knn" && i + 3 < t.size() + 1 && i + 2 < t.size())
             {
-                knn_k = static_cast<size_t>(std::atol(t[i + 1].c_str()));
+                if (!count_of(t[i + 1], max_knn, knn_k) || knn_k == 0)
+                    return error(rb, "Syntax error: KNN takes a number of neighbours of 1 to " + std::to_string(max_knn));
                 knn_field = t[i + 2].starts_with('@') ? t[i + 2].substr(1) : t[i + 2];
                 if (i + 3 < t.size())
                     knn_param = t[i + 3].starts_with('$') ? t[i + 3].substr(1) : t[i + 3];
@@ -1227,23 +1312,30 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
     std::string sort_by;
     bool desc = false;
     size_t offset = 0, num = 10;
+    // A count is at most the arguments left after it, so `i` only ever moves on.
+    const auto left = [&](int i) { return static_cast<size_t>(argc - i - 1); };
     for (int i = 3; i < argc; ++i)
     {
         const std::string w = lower(args[i]);
         if (w == "groupby" && i + 2 < argc)
         {
+            size_t n = 0;
+            if (!count_of(args[i + 1], left(i + 1), n) || n == 0)
+                return error(rb, "Bad arguments for GROUPBY: its number of fields");
             group = std::string(args[i + 2]);
             if (group.starts_with('@'))
                 group.erase(0, 1);
-            i += 1 + std::atoi(std::string(args[i + 1]).c_str());
+            i += 1 + static_cast<int>(n);
         }
         else if (w == "reduce" && i + 2 < argc)
         {
             reducer r{lower(args[i + 1]), {}, {}};
-            const int n = std::atoi(std::string(args[i + 2]).c_str());
-            if (n > 0 && i + 3 < argc)
+            size_t n = 0;
+            if (!count_of(args[i + 2], left(i + 2), n))
+                return error(rb, "Bad arguments for REDUCE: its number of arguments");
+            if (n > 0)
                 r.field = std::string(args[i + 3]).substr(args[i + 3].starts_with('@') ? 1 : 0);
-            i += 2 + n;
+            i += 2 + static_cast<int>(n);
             if (i + 2 < argc && lower(args[i + 1]) == "as")
             {
                 r.as = std::string(args[i + 2]);
@@ -1255,18 +1347,20 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
         }
         else if (w == "sortby" && i + 2 < argc)
         {
-            const int n = std::atoi(std::string(args[i + 1]).c_str());
+            size_t n = 0;
+            if (!count_of(args[i + 1], left(i + 1), n) || n == 0)
+                return error(rb, "Bad arguments for SORTBY: its number of arguments");
             sort_by = std::string(args[i + 2]);
             if (sort_by.starts_with('@'))
                 sort_by.erase(0, 1);
-            if (n > 1 && i + 3 < argc)
+            if (n > 1)
                 desc = lower(args[i + 3]) == "desc";
-            i += 1 + n;
+            i += 1 + static_cast<int>(n);
         }
         else if (w == "limit" && i + 2 < argc)
         {
-            offset = static_cast<size_t>(std::atol(std::string(args[i + 1]).c_str()));
-            num = static_cast<size_t>(std::atol(std::string(args[i + 2]).c_str()));
+            if (!count_of(args[i + 1], max_limit, offset) || !count_of(args[i + 2], max_limit, num))
+                return error(rb, "LIMIT takes an offset and a number of 0 to " + std::to_string(max_limit));
             i += 2;
         }
     }
@@ -1298,8 +1392,10 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
                 if (!r.field.empty())
                 {
                     const field* rf = field_of(f, r.field);
-                    if (const auto x = value_of(key, rf, r.field))
-                        a.values[r.field].push_back(std::atof(x->c_str()));
+                    // A value that is no finite number is left out of the sums, as a missing one is.
+                    double d = 0;
+                    if (const auto x = value_of(key, rf, r.field); x && finite_of(*x, d))
+                        a.values[r.field].push_back(d);
                 }
         }
         return true;
@@ -1333,8 +1429,8 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
         std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
             const auto get = [&](const auto& r) {
                 for (const auto& [k, val] : r.second)
-                    if (k == sort_by)
-                        return std::atof(val.c_str());
+                    if (double d = 0; k == sort_by)
+                        return finite_of(val, d) ? d : 0.0;
                 return 0.0;
             };
             return desc ? get(a) > get(b) : get(a) < get(b);
@@ -1388,10 +1484,27 @@ void cache_ft::info(const ft_index& f, std::string& rb) const
     resp::encode_integer_into(rb, 0);
 }
 
-void cache_ft::command(const std::string_view* args, int argc, std::string& rb)
+void cache_ft::command(const std::string_view* args, int argc, std::string& rb, std::vector<std::string>& doomed)
 {
     if (!m_loaded)
         load();
+    // The keys the memory limit took since the last answer, each noted as a write of it is; a count ahead of the
+    // names (the log full, or begun after them) has every index read again.
+    if (const uint64_t ev = m_store.evicted(); ev != m_evicted_seen)
+    {
+        if (ev - m_evicted_seen != m_evicted.size())
+            touched_all();
+        else
+            for (const std::string& k : m_evicted)
+                touched(k);
+        m_evicted.clear();
+        m_evicted_seen = ev;
+    }
+    const struct evictions_logged
+    {
+        cache_ft& ft;
+        ~evictions_logged() { ft.m_store.log_evictions(ft.any() ? &ft.m_evicted : nullptr); }
+    } logged{*this};
     const std::string cmd = lower(args[0]);
     std::string why;
     if (cmd == "ft._list")
@@ -1429,8 +1542,10 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb)
         std::vector<std::string> a;
         for (int i = 1; i < argc; ++i)
             a.emplace_back(args[i]);
-        if (!create(a, why))
+        auto made = parse(a, why);
+        if (!made)
             return error(rb, why);
+        m_indexes[name] = std::move(made);
         save();
         return resp::encode_ok_into(rb);
     }
@@ -1441,18 +1556,15 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb)
     if (cmd == "ft.dropindex")
     {
         const bool dd = argc > 2 && lower(args[2]) == "dd";
-        std::vector<std::string> keys;
         if (dd && refresh(f, why))
             f.ix->current()->live.each([&](uint32_t o) {
                 jvalue doc;
                 socketley::json::json_reader(f.ix->current()->doc(o).text, socketley::json::json_policy{16, true, false, false})
                     .document(doc);
                 if (const jvalue* k = s::value_at(doc, "__key"))
-                    keys.push_back(key_out(k->s));
+                    doomed.push_back(key_out(k->s));
                 return true;
             });
-        for (const std::string& k : keys)
-            m_store.del(k);
         m_indexes.erase(it);
         save();
         return resp::encode_ok_into(rb);
@@ -1465,11 +1577,12 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb)
         std::vector<std::string> a = f.definition;
         for (int i = 4; i < argc; ++i)
             a.emplace_back(args[i]);
-        auto keep = std::move(f.synonyms);
-        m_indexes.erase(it);
-        if (!create(a, why))
+        // The index as it was until the longer definition is read whole.
+        auto made = parse(a, why);
+        if (!made)
             return error(rb, why);
-        m_indexes[name]->synonyms = std::move(keep);
+        made->synonyms = std::move(f.synonyms);
+        it->second = std::move(made);
         save();
         return resp::encode_ok_into(rb);
     }

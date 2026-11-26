@@ -3978,6 +3978,8 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         drop_lru(victim);
         m_expiry.erase(victim);
         ++m_evicted;
+        if (__builtin_expect(m_evict_log != nullptr, 0) && m_evict_log->size() < evict_log_max)
+            m_evict_log->push_back(victim);
 
         // Delete from whichever container holds it
         if (auto it = m_data.find(victim); it != m_data.end())

@@ -6312,7 +6312,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             std::vector<std::string> queued;
             queued.swap(conn->multi_queue);
             const bool broken = conn->multi_broken;
-            const bool wdirty = conn->watch_dirty;
+            const bool wdirty = conn->watch_dirty || watch_lost(conn);
             conn->in_multi     = false;
             conn->multi_broken = false;
             conn->multi_bytes  = 0;
@@ -6352,7 +6352,11 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
     // A command added here must be classified in cache_shard_map.h, because an
     // unnamed hash reads `unknown` and is served where it was asked -- right
     // for a command that does not exist and wrong for a real one.
-    switch (fnv1a_lower(cmd))
+    const uint32_t cmd_hash = fnv1a_lower(cmd);
+    // Whoever watches what this may write cannot commit, and the FT.* indexes take it up: one test while neither is.
+    if (SOCKETLEY_UNLIKELY(!m_watching.empty() || m_ft != nullptr))
+        note_text_write(cmd_hash, args);
+    switch (cmd_hash)
     {
         // ─── Strings ───
 
@@ -8700,6 +8704,8 @@ bool cache_instance::lua_exists(std::string_view key)
 // that chokepoint and this API used to walk past both.
 void cache_instance::log_lua_mutation(std::initializer_list<std::string_view> parts)
 {
+    if (SOCKETLEY_UNLIKELY(!m_watching.empty() || m_ft != nullptr) && parts.size() >= 2)
+        note_key_written(parts.begin()[1]);
     if (!mutation_log_wanted())
         return;
     // Only the last part survives a space, because the reader splits the rest on it.
@@ -10120,7 +10126,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             std::vector<std::string> queued;
             queued.swap(conn->multi_queue);
             const bool broken = conn->multi_broken;
-            const bool dirty  = conn->watch_dirty;
+            const bool dirty  = conn->watch_dirty || watch_lost(conn);
             conn->in_multi = false; conn->multi_broken = false; conn->multi_bytes = 0;
             // Either way the watch is over: EXEC ends it whether it ran or
             // not, so a retry loop starts from a fresh WATCH rather than an
@@ -10235,9 +10241,26 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             resp::encode_error_into(rb, "FT.* is served by a cache of one shard; this one has several");
             return;
         }
+        // A read-only cache keeps its definitions and its keys, as it keeps them from every other writing verb.
+        if (m_mode == cache_mode_readonly && cache_ft::writes(args[0]))
+        {
+            resp::encode_error_into(rb, "readonly mode");
+            return;
+        }
         if (!m_ft)
             m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
-        m_ft->command(args, argc, rb);
+        std::vector<std::string> doomed;
+        m_ft->command(args, argc, rb, doomed);
+        // FT.DROPINDEX DD's hashes go as a DEL of each goes -- the journal, the followers, WATCH, the trackers and
+        // on_delete -- its own answer set aside as EXEC sets a queued command's.
+        for (const std::string& k : doomed)
+        {
+            std::string held;
+            held.swap(rb);
+            std::string_view del[2] = {"DEL", k};
+            process_resp_command_local(conn, del, 2);
+            rb.swap(held);
+        }
         return;
     }
 
@@ -12730,7 +12753,12 @@ void cache_instance::watch_keys(client_connection* conn, std::string_view* args,
         // The set already knows whether this connection watches this key, so the
         // duplicate check is its insert result and not a scan of conn->watched.
         if (m_watchers[std::string(args[i])].insert(conn->fd).second)
+        {
             conn->watched.emplace_back(args[i]);
+            m_store.check_expiry(args[i]);
+            if (m_store.exists(args[i]))
+                conn->watched_live.emplace_back(args[i]);
+        }
     }
     if (!conn->watched.empty()) m_watching.insert(conn->fd);
 }
@@ -12746,6 +12774,7 @@ void cache_instance::unwatch_all(client_connection* conn)
         if (it->second.empty()) m_watchers.erase(it);
     }
     conn->watched.clear();
+    conn->watched_live.clear();
     conn->watch_dirty = false;
     m_watching.erase(conn->fd);
 }
@@ -12765,27 +12794,48 @@ void cache_instance::drop_watches(int fd)
     }
 }
 
+void cache_instance::watchers_dirty(const std::unordered_set<int>& fds)
+{
+    for (int fd : fds)
+    {
+        // A descriptor and not a pointer, so it is looked up rather than
+        // trusted -- the same rule the subscriber set follows.
+        if (fd < 0 || fd >= MAX_FDS) continue;
+        if (auto* c = m_conn_idx[fd]) c->watch_dirty = true;
+    }
+}
+
+void cache_instance::ft_note_write(uint32_t h, std::string_view* args, int argc)
+{
+    if (cache_is_read_only(h))
+        return;
+    // A flush or a load changes every key and names none; any other write names its keys in the command table, a
+    // script's and a transaction's commands each as they run.
+    switch (h)
+    {
+        case fnv1a("flushall"): case fnv1a("flushdb"): case fnv1a("flush"): case fnv1a("load"): case fnv1a("swapdb"):
+            m_ft->touched_all();
+            return;
+        default:
+            break;
+    }
+    std::vector<std::string_view> keys;
+    command_keys(h, args, argc, keys);
+    for (const std::string_view k : keys)
+        m_ft->touched(k);
+}
+
 void cache_instance::note_write_for_watch(uint32_t h, std::string_view* args, int argc)
 {
     // The FT.* indexes note the keys a write may change, to take them up before they answer next.
-    if (m_ft && m_ft->any())
-        m_ft->noted(h, args, argc);
+    if (SOCKETLEY_UNLIKELY(m_ft != nullptr) && m_ft->any())
+        ft_note_write(h, args, argc);
     // Nobody is watching, which is nearly always, and this is the whole cost
     // of carrying the feature for everybody who does not use it.
     if (SOCKETLEY_LIKELY(m_watching.empty()))
         return;
     if (cache_is_read_only(h))
         return;
-
-    const auto dirty = [this](const std::unordered_set<int>& fds) {
-        for (int fd : fds)
-        {
-            // A descriptor and not a pointer, so it is looked up rather than
-            // trusted -- the same rule the subscriber set follows.
-            if (fd < 0 || fd >= MAX_FDS) continue;
-            if (auto* c = m_conn_idx[fd]) c->watch_dirty = true;
-        }
-    };
 
     // A single-key write names its key, which is the case worth being exact
     // about: two clients on two different keys must not abort each other.
@@ -12794,7 +12844,7 @@ void cache_instance::note_write_for_watch(uint32_t h, std::string_view* args, in
         const int ki = cache_key_arg(h);
         if (argc <= ki) return;             // a usage error changes nothing
         auto it = m_watchers.find(args[ki]);
-        if (it != m_watchers.end()) dirty(it->second);
+        if (it != m_watchers.end()) watchers_dirty(it->second);
         return;
     }
 
@@ -12803,7 +12853,67 @@ void cache_instance::note_write_for_watch(uint32_t h, std::string_view* args, in
     // compare-and-set loop that is a retry rather than a wrong answer; the
     // other direction would be a transaction committing over a change it never
     // saw.
-    dirty(m_watching);
+    watchers_dirty(m_watching);
+}
+
+// The same for a line of the text protocol -- the daemon's `send`, another runtime's request, a follower's stream --
+// which writes the keys RESP writes and went past both.
+void cache_instance::note_text_write(uint32_t h, std::string_view args)
+{
+    if (cache_is_read_only(h))
+        return;
+    const bool one = cache_classify_text(h) == cache_cmd_class::single_key;
+    const std::string_view key = one ? cache_text_key(h, args) : std::string_view{};
+    if (one && key.empty())
+        return;                             // a usage error changes nothing
+    if (m_ft && m_ft->any())
+    {
+        if (one)
+            m_ft->touched(key);
+        else if (h == fnv1a("flushall") || h == fnv1a("flushdb") || h == fnv1a("flush") || h == fnv1a("load"))
+            m_ft->touched_all();
+        else
+            // A line of several keys has them among its words, and a word that is no key costs one lookup.
+            for (std::string_view rest = args; !rest.empty();)
+            {
+                const size_t sp = rest.find(' ');
+                m_ft->touched(rest.substr(0, sp));
+                rest = sp == std::string_view::npos ? std::string_view{} : rest.substr(sp + 1);
+            }
+    }
+    if (SOCKETLEY_LIKELY(m_watching.empty()))
+        return;
+    if (!one)
+    {
+        watchers_dirty(m_watching);
+        return;
+    }
+    if (auto it = m_watchers.find(key); it != m_watchers.end())
+        watchers_dirty(it->second);
+}
+
+// And for a key a runtime's own script wrote through socketley.cache, which is no command at all.
+void cache_instance::note_key_written(std::string_view key)
+{
+    if (m_ft && m_ft->any())
+        m_ft->touched(key);
+    if (SOCKETLEY_LIKELY(m_watching.empty()))
+        return;
+    if (auto it = m_watchers.find(key); it != m_watchers.end())
+        watchers_dirty(it->second);
+}
+
+// A key that was there at WATCH and is gone with no write noted went by its TTL or the memory limit, which Redis
+// (6.0.9 on) counts as a change too.
+bool cache_instance::watch_lost(client_connection* conn)
+{
+    for (const std::string& k : conn->watched_live)
+    {
+        m_store.check_expiry(k);
+        if (!m_store.exists(k))
+            return true;
+    }
+    return false;
 }
 
 // ─── BLPOP / BRPOP ──────────────────────────────────────────────────────────

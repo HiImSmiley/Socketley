@@ -319,6 +319,7 @@ struct client_connection
         blocked = false;
         quit_after_flush = false;
         watched.clear();
+        watched_live.clear();
         watch_dirty = false;
         sub_count = 0;
         ho_state = handoff::none;
@@ -342,6 +343,10 @@ struct client_connection
         rl.stop();
         SKL_TRACE_RESET(*this);
     }
+
+    // The watched keys that held a value at WATCH, which EXEC looks for again (a TTL or the memory limit took it);
+    // last in the struct, where it moves nothing a command reads.
+    std::vector<std::string> watched_live;
 };
 
 // The port a cache listens on when none was configured.  Named once because
@@ -1209,6 +1214,16 @@ private:
     // A command that is not a read has run: whoever is watching what it may
     // have touched cannot commit any more.
     void note_write_for_watch(uint32_t h, std::string_view* args, int argc);
+    // The same for a line of the text protocol, and for one key a runtime's own script wrote.
+    void note_text_write(uint32_t h, std::string_view args);
+    void note_key_written(std::string_view key);
+    void watchers_dirty(const std::unordered_set<int>& fds);
+    // Whether a key that held a value at WATCH holds none now.
+    bool watch_lost(client_connection* conn);
+    // A RESP write's keys given to the FT.* indexes.
+    void ft_note_write(uint32_t h, std::string_view* args, int argc);
+    // The keys a command names, by the command table (cache_tracking.cpp).
+    static void command_keys(uint32_t h, const std::string_view* args, int argc, std::vector<std::string_view>& out);
 
     // Park the caller; false when it could be answered at once after all.
     bool block_pop(client_connection* conn, std::string_view* args, int argc,

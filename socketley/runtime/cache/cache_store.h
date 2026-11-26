@@ -614,6 +614,10 @@ public:
     eviction_policy get_eviction() const { return m_eviction; }
     // How many keys the memory limit has evicted since the store was made.
     uint64_t evicted() const { return m_evicted; }
+    // Each evicted key's name appended to `log` while one is given and it holds fewer than evict_log_max, for an owner
+    // that keeps something a key outside the store; a count ahead of the log says names were left out.
+    static constexpr size_t evict_log_max = 65536;
+    void log_evictions(std::vector<std::string>* log) { m_evict_log = log; }
     // Inline fast-path: most configs have no memory limit
     bool check_memory(size_t needed)
     {
@@ -997,4 +1001,6 @@ private:
     std::unordered_map<int, name_set> m_fd_patterns;
     channel_observer m_chan_observer{nullptr};
     void*            m_chan_observer_ctx{nullptr};
+    // Where log_evictions() has try_evict() write its victims' names; last, so it moves no member a command reads.
+    std::vector<std::string>* m_evict_log{nullptr};
 };
