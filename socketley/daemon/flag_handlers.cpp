@@ -2302,6 +2302,23 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
     }
 }
 
+// --notify-targets, the one flag and text of every runtime whose events go to webhooks (mesh_P85 14.3 L14): the
+// absolute path of a file of `name url` lines, as the CLI makes a relative one. 0 taken, 1 refused, -1 for any other
+// flag.
+template <class Set>
+int take_notify_targets(const parsed_args& pa, size_t& i, Set set)
+{
+    if (pa.hashes[i] != fnv1a("--notify-targets"))
+        return -1;
+    if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].front() != '/')
+    {
+        flag_out() << "--notify-targets requires the absolute path of a file of `name url` lines\n";
+        return 1;
+    }
+    set(pa.args[++i]);
+    return 0;
+}
+
 // --idp and --idp-audience, the same pair on every runtime that takes an idp's sign-ins: 0 taken, 1 refused, -1
 // for any other flag.
 template <class Idp, class Audience>

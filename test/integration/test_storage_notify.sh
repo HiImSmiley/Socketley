@@ -151,6 +151,11 @@ fi
 "$BIN" remove nbad >/dev/null 2>&1
 out=$("$BIN" create storage nbad -p "$P1" --dir "$SOCKETLEY_TMPD/bad" --anonymous --notify-targets 2>&1)
 [ $? -eq 1 ] && ok "--notify-targets with no file is refused" || bad "--notify-targets with no file is refused" "$out"
+# One flag, one text, on every runtime that sends events (mesh_P85 14.3 L14): storage said "requires a file path".
+want='--notify-targets requires the absolute path of a file of `name url` lines'
+mout=$("$BIN" create mail mbad -p $((P1 + 40)) --notify-targets 2>&1)
+[ "$out" = "$want" ] && [ "$mout" = "$want" ] && ok "and storage and mail say it in one text" \
+    || bad "and storage and mail say it in one text" "storage '$out', mail '$mout'"
 
 # ── one shard ───────────────────────────────────────────────────────────────
 DATA="$SOCKETLEY_TMPD/objects"
