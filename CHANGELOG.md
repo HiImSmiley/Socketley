@@ -94,6 +94,12 @@ file holding one keeps the lines read before it, as any refused file does.
   similarity in the order they were written, and `DELETE /dynamic-search-rules`, `/render-template` and `/network`
   no longer taken for Elasticsearch's index routes.
 
+- A search runtime's Elasticsearch `_bulk` reads the whole body before it applies a line, as Elasticsearch does: a
+  malformed action line, or an action Elasticsearch does not have, refuses the request with 400 and nothing of it is
+  done, where the indexes the lines before it auto-created were left behind. A `query_string` that ends in `NOT` no
+  longer reads a byte past its end (found by fuzzing). A search's typo and prefix terms take less time: their
+  documents are joined and taken apart in place (W5 keystrokes 3-8 % and W3 searches 4-10 % less CPU at one client).
+
 - A resolver that is removed takes its cache snapshot with it: one made again
   under the same name loaded what the removed one kept and answered from it.
 
