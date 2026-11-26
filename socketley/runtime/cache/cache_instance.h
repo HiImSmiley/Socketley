@@ -174,6 +174,8 @@ struct client_connection
     bool     tr_bcast{false}, tr_optin{false}, tr_optout{false}, tr_noloop{false};
     int8_t   tr_caching{-1};
     int      tr_redirect{-1};
+    // Its redirect target's connection ended, so nothing is sent to that descriptor's next owner.
+    bool     tr_redirect_broken{false};
     uint64_t tr_epoch{0};
     std::vector<std::string> tr_prefixes;
 
@@ -309,6 +311,7 @@ struct client_connection
         tracking = tr_bcast = tr_optin = tr_optout = tr_noloop = false;
         tr_caching = -1;
         tr_redirect = -1;
+        tr_redirect_broken = false;
         tr_epoch = 0;
         tr_prefixes.clear();
         is_follower = false;
@@ -997,6 +1000,8 @@ private:
     uint64_t                 m_tr_evicted_seen{0};
     // CLIENT TRACKING, CACHING, TRACKINGINFO and GETREDIR, answered into `rb`.
     void client_tracking(client_connection* conn, std::string_view* args, int argc, std::string& rb);
+    // A closing descriptor ends every redirect to it.
+    void tracking_target_gone(int fd);
     void client_caching(client_connection* conn, std::string_view* args, int argc, std::string& rb);
     void client_trackinginfo(const client_connection* conn, std::string& rb) const;
     // A command about to run: the keys it may write, kept to invalidate once it has answered.

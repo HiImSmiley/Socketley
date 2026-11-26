@@ -19,6 +19,8 @@
 #include <new>
 #include <type_traits>
 
+#include "../util/invariants.h"
+
 namespace socketley
 {
 
@@ -52,11 +54,18 @@ public:
     fd_table(const fd_table&) = delete;
     fd_table& operator=(const fd_table&) = delete;
 
-    T&       operator[](size_t i)       { return m_data[i]; }
-    const T& operator[](size_t i) const { return m_data[i]; }
+    T&       operator[](size_t i)       { held(i); return m_data[i]; }
+    const T& operator[](size_t i) const { held(i); return m_data[i]; }
     size_t   size() const { return m_entries; }
 
 private:
+    // An index past the table is a number a caller never bounded; the invariants build stops on it.
+    void held(size_t i) const
+    {
+        if (i >= m_entries)
+            SKL_INV_FAIL("fd_table indexed past its entries", "fd_table::operator[]");
+    }
+
     size_t m_entries;
     T*     m_data;
 };

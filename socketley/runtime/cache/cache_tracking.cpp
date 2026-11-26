@@ -2,15 +2,19 @@
 // whenever a key under one of its prefixes does, OPTIN and OPTOUT decide by CLIENT CACHING which reads count, NOLOOP
 // leaves out the tracker's own writes, and a flush or an eviction tells every tracker the whole keyspace.  The
 // invalidation is a push (`>2 invalidate [key]`) on a RESP3 connection, a message on __redis__:invalidate to a RESP2
-// REDIRECT target, and nothing on a RESP2 connection without one, which is Redis's rule too.
+// REDIRECT target that has subscribed to something, and nothing on a RESP2 connection without one or to a target
+// that reads replies, which is Redis's rule too.  A redirect ends with its target's connection: the descriptor's next
+// owner is told nothing.
 #include "cache_instance.h"
 #include "resp_parser.h"
 #include "resp_command_table.h"
 #include "../../cli/command_hashing.h"
 #include "../../shared/ipc/cache_shard_map.h"
+#include "../../shared/util/number_parse.h"
 
 #include <algorithm>
 #include <array>
+#include <iostream>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,40 +40,6 @@ const resp_command_info* command_info(uint32_t h)
     return it != table.end() && it->first == h ? it->second : nullptr;
 }
 
-// The keys a command names, by the command table's first/last/step (a negative last counts from the end), EVAL's by
-// its key count and XREAD's by the half after STREAMS.
-void command_keys(uint32_t h, const std::string_view* args, int argc, std::vector<std::string_view>& out)
-{
-    out.clear();
-    if (h == fnv1a("eval") || h == fnv1a("evalsha"))
-    {
-        int64_t n = 0;
-        if (argc >= 3)
-        {
-            for (const char c : args[2])
-                if (c < '0' || c > '9') return;
-            for (const char c : args[2]) n = n * 10 + (c - '0');
-        }
-        for (int64_t i = 0; i < n && 3 + i < argc; ++i) out.push_back(args[3 + i]);
-        return;
-    }
-    if (h == fnv1a("xread") || h == fnv1a("xreadgroup"))
-    {
-        for (int i = 1; i < argc; ++i)
-            if (fnv1a_lower(args[i]) == fnv1a("streams"))
-            {
-                const int n = (argc - i - 1) / 2;
-                for (int k = 0; k < n; ++k) out.push_back(args[i + 1 + k]);
-                return;
-            }
-        return;
-    }
-    const resp_command_info* c = command_info(h);
-    if (!c || c->first_key <= 0 || c->step <= 0) return;
-    const int last = c->last_key < 0 ? argc + c->last_key : c->last_key;
-    for (int i = c->first_key; i <= last && i < argc; i += c->step) out.push_back(args[i]);
-}
-
 void put_invalidate(std::string& out, bool push, const std::string* key)
 {
     if (push) out.append(">2\r\n$10\r\ninvalidate\r\n", 21);
@@ -92,10 +62,39 @@ bool has_prefix(std::string_view key, const std::vector<std::string>& prefixes)
 
 }   // namespace
 
+// The keys a command names, by the command table's first/last/step (a negative last counts from the end), EVAL's by
+// its key count and XREAD's by the half after STREAMS.
+void cache_instance::command_keys(uint32_t h, const std::string_view* args, int argc, std::vector<std::string_view>& out)
+{
+    out.clear();
+    if (h == fnv1a("eval") || h == fnv1a("evalsha"))
+    {
+        int n = 0;
+        if (argc < 3 || !socketley::parse_whole(args[2], n)) return;
+        for (int i = 0; i < n && 3 + i < argc; ++i) out.push_back(args[3 + i]);
+        return;
+    }
+    if (h == fnv1a("xread") || h == fnv1a("xreadgroup"))
+    {
+        for (int i = 1; i < argc; ++i)
+            if (fnv1a_lower(args[i]) == fnv1a("streams"))
+            {
+                const int n = (argc - i - 1) / 2;
+                for (int k = 0; k < n; ++k) out.push_back(args[i + 1 + k]);
+                return;
+            }
+        return;
+    }
+    const resp_command_info* c = command_info(h);
+    if (!c || c->first_key <= 0 || c->step <= 0) return;
+    const int last = c->last_key < 0 ? argc + c->last_key : c->last_key;
+    for (int i = c->first_key; i <= last && i < argc; i += c->step) out.push_back(args[i]);
+}
+
 void cache_instance::client_tracking(client_connection* conn, std::string_view* args, int argc, std::string& rb)
 {
     const uint32_t onoff = fnv1a_lower(args[2]);
-    int64_t redir = -1;
+    int redir = -1;
     bool bcast = false, optin = false, optout = false, noloop = false;
     std::vector<std::string_view> prefixes;
     for (int j = 3; j < argc; ++j)
@@ -110,16 +109,13 @@ void cache_instance::client_tracking(client_connection* conn, std::string_view* 
                 resp::encode_error_code_into(rb, "ERR A client can only redirect to a single other client");
                 return;
             }
-            int64_t id = 0;
-            bool num = !args[j].empty();
-            for (const char c : args[j]) num = num && c >= '0' && c <= '9';
-            if (num) for (const char c : args[j]) id = id * 10 + (c - '0');
-            if (!num || id >= MAX_FDS)
+            int id = -1;
+            if (!socketley::parse_whole(args[j], id) || id < 0 || id >= MAX_FDS)
             {
                 resp::encode_error_code_into(rb, "ERR value is not an integer or out of range");
                 return;
             }
-            if (!m_conn_idx[static_cast<int>(id)])
+            if (!m_conn_idx[id])
             {
                 resp::encode_error_code_into(rb, "ERR The client ID you want redirect to does not exist");
                 return;
@@ -212,7 +208,8 @@ void cache_instance::client_tracking(client_connection* conn, std::string_view* 
     conn->tr_optin = optin;
     conn->tr_optout = optout;
     conn->tr_noloop = noloop;
-    conn->tr_redirect = static_cast<int>(redir);
+    conn->tr_redirect = redir;
+    conn->tr_redirect_broken = false;
     for (const std::string_view p : prefixes) conn->tr_prefixes.emplace_back(p);
     resp::encode_ok_into(rb);
 }
@@ -269,7 +266,8 @@ void cache_instance::client_trackinginfo(const client_connection* conn, std::str
             if (conn->tr_caching == 0) flags.push_back("caching-no");
         }
         if (conn->tr_noloop) flags.push_back("noloop");
-        if (conn->tr_redirect >= 0 && !m_conn_idx[conn->tr_redirect]) flags.push_back("broken_redirect");
+        if (conn->tr_redirect >= 0 && (conn->tr_redirect_broken || !m_conn_idx[conn->tr_redirect]))
+            flags.push_back("broken_redirect");
     }
     // RESP2's flat form; a HELLO 3 connection's reply is made a map with `flags` a set (resp3_shape_of).
     resp::encode_array_header_into(rb, 6);
@@ -310,10 +308,13 @@ void cache_instance::tracking_note_read(client_connection* conn, uint32_t h, std
     for (const std::string_view k : keys)
     {
         auto [it, fresh] = m_tracked.try_emplace(std::string(k));
+        // One entry a descriptor, in descriptor order: its latest owner's epoch, so a key nobody writes holds at most
+        // MAX_FDS readers however many connections came and went.
         std::vector<tracker>& readers = it->second;
-        if (std::none_of(readers.begin(), readers.end(),
-                         [&](const tracker& t) { return t.fd == conn->fd && t.epoch == conn->tr_epoch; }))
-            readers.push_back(tracker{conn->fd, conn->tr_epoch});
+        const auto at = std::lower_bound(readers.begin(), readers.end(), conn->fd,
+                                         [](const tracker& t, int fd) { return t.fd < fd; });
+        if (at != readers.end() && at->fd == conn->fd) at->epoch = conn->tr_epoch;
+        else readers.insert(at, tracker{conn->fd, conn->tr_epoch});
         if (fresh && m_tracked.size() > tracking_max_keys)
         {
             // The table is full: some other key is told as changed and forgotten, as Redis makes room.
@@ -367,17 +368,27 @@ void cache_instance::tracking_send(const tracker& t, const std::string* key, cli
     client_connection* to = c;
     if (c->tr_redirect >= 0)
     {
+        if (c->tr_redirect_broken) return;
         to = m_conn_idx[c->tr_redirect];
         if (!to || to->closing) return;
     }
     if (!to->resp_mode) return;
     const bool push = to->resp_proto == 3;
-    // A RESP2 connection without a redirect has nowhere to be told, as in Redis.
-    if (!push && to == c) return;
+    // A RESP2 connection without a redirect has nowhere to be told, as in Redis, and a RESP2 target is told only
+    // once it subscribed: a message in a stream of replies would be read as the answer to its next command.
+    if (!push && (to == c || to->sub_count == 0)) return;
     // The writer's own invalidation follows its reply; anyone else's is queued and sent now, as a publish is.
     if (to == writer)
     {
         put_invalidate(to->response_buf, push, key);
+        return;
+    }
+    // The bound publish holds a subscriber to: one that stopped reading is dropped, said once.
+    if (to->write_queue.bytes() >= write_buffer_bytes())
+    {
+        std::cerr << "[cache] client " << to->fd << " is not draining its tracking invalidations ("
+                  << to->write_queue.bytes() << " bytes queued), closing\n";
+        to->closing = true;
         return;
     }
     std::string frame;
@@ -422,8 +433,16 @@ void cache_instance::tracking_off(client_connection* conn)
     conn->tracking = conn->tr_bcast = conn->tr_optin = conn->tr_optout = conn->tr_noloop = false;
     conn->tr_caching = -1;
     conn->tr_redirect = -1;
+    conn->tr_redirect_broken = false;
     conn->tr_epoch = 0;
     conn->tr_prefixes.clear();
+}
+
+void cache_instance::tracking_target_gone(int fd)
+{
+    for (const int t : m_trackers)
+        if (client_connection* c = m_conn_idx[t]; c && c->tr_redirect == fd)
+            c->tr_redirect_broken = true;
 }
 
 void cache_instance::tracking_text_command(client_connection* conn, std::string_view line)
