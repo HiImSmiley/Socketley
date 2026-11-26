@@ -1099,6 +1099,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --web port (REST Proxy, /~sse/topic, /~in/topic),       ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --origins list (pages that may call --web)              ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --keys file (name secret [admin], by SASL PLAIN)        ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --principal-rules rules (mTLS DN), --group-delay 3s     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --routes file (records to cache, db, mqtt, stream, a    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        webhook; <topic>.dlq for what cannot be delivered)      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --topics file (declared topics, applied on change)       ${CYAN}│${NC}"
