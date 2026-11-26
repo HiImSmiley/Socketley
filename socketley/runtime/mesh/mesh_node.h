@@ -20,6 +20,7 @@
 #include "../../shared/net/nl_channel.h"
 #include "../../shared/net/raw_udp.h"
 #include "../../shared/net/reconnect_policy.h"
+#include "../../shared/net/udp_port.h"
 #include "../../shared/net/upgrade_dial.h"
 #include "../../shared/net/wg_netlink.h"
 
@@ -32,17 +33,8 @@ class node_run;
 // it, and what the relay brings from the peer leaves it for the WireGuard port.
 struct shim
 {
-    int fd{-1};
+    std::unique_ptr<net::udp_port> io;
     uint16_t port{0};
-    uint32_t peer{0};
-    io_request req{};
-    msghdr msg{};
-    iovec iov{};
-    sockaddr_storage from{};
-    std::vector<char> buf;
-    bool pending{false};
-    // Closed once the ring has answered the receive that was cancelled under it.
-    bool dying{false};
 };
 
 class node_run : public mesh_run, public link_events, public net::upgrade_dial::events
@@ -94,9 +86,6 @@ private:
     // The path to a peer: its hub's or its own address directly, or a shim through the relay.
     sockaddr_storage endpoint_for(const peer_info& p);
     shim* shim_for(uint32_t peer);
-    bool arm_shim(shim& s);
-    void on_shim(shim& s, int res);
-    void retire_shim(std::unique_ptr<shim> s);
     bool save_control(std::string& why);
     void set_forwarding();
     // Disco: every peer's candidates pinged from the WireGuard port, a pong's address taken as the way to it, and
@@ -178,8 +167,8 @@ private:
     // Each peer's box key, made once from its disco key when a netmap names it.
     std::unordered_map<uint32_t, std::pair<noise::key, noise::key>> m_box_keys;
 
-    std::unordered_map<uint32_t, std::unique_ptr<shim>> m_shims;
-    std::vector<std::unique_ptr<shim>> m_dying;
+    std::unordered_map<uint32_t, shim> m_shims;
+    net::udp_ports m_udp;
 
     struct counters
     {

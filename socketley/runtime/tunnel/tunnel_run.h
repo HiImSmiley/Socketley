@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "tunnel_registry.h"
+#include "../../shared/net/udp_port.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
@@ -75,21 +76,7 @@ struct leg : http::server_conn
     bool parked{false};
 };
 
-// A UDP socket of the tunnel and its one receive in flight: a UDP service's port at the edge, or a flow's own socket
-// at an agent, which says what came to `got`.
-struct udp_port
-{
-    int fd{-1};
-    io_request req{};
-    msghdr msg{};
-    iovec iov{};
-    sockaddr_storage from{};
-    std::vector<char> buf;
-    bool pending{false};
-    // Closed once the ring has answered the receive that was cancelled under it.
-    bool dying{false};
-    std::function<void(udp_port&, std::string_view)> got;
-};
+using net::udp_port;
 
 // One multiplexed connection: an agent or a person at the edge, or the edge at an agent.
 class link : public events
@@ -245,10 +232,7 @@ private:
     void dial_leg(link& l, uint32_t stream, std::string_view target, std::string_view peer);
 
     // ── UDP, at both ends ──
-    bool arm_udp(udp_port& p);
-    void on_udp(udp_port& p, int res);
     // A socket given up, closed at once or once the ring owes it nothing.
-    void retire_udp(std::unique_ptr<udp_port> p);
     // A datagram for the link, dropped when the link already holds more than a datagram should wait behind.
     void send_datagram(link& l, uint32_t flow, std::string_view service, std::string_view bytes);
     // At the edge, a visitor's datagram on a service's port carried to its agent, and an agent's back to its visitor.
@@ -388,7 +372,7 @@ private:
     // Each offer's flows in order, so one service's visitors are bounded apart from another's.
     std::unordered_map<std::string, flow_order, string_hash, string_equal> m_flow_order;
     void drop_agent_flow(std::unordered_map<uint32_t, agent_flow>::iterator it);
-    std::vector<std::unique_ptr<udp_port>> m_udp_dying;
+    net::udp_ports m_udp_ports;
 
     // The agent's connection to the edge and its dialler of offers.
     std::unique_ptr<upstream_hooks> m_up;

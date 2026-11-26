@@ -144,7 +144,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 }   // namespace
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_raw(loop, this)
+    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_raw(loop, this), m_udp(loop, *this)
 {
 }
 
@@ -269,7 +269,7 @@ void node_run::stop()
     if (m_dial)
         m_dial->stop();
     for (auto& [id, s] : m_shims)
-        retire_shim(std::move(s));
+        m_udp.retire(std::move(s.io));
     m_shims.clear();
     m_raw.close();
     // What this node made in the kernel goes with it: the interface, and with it its addresses and routes; the rules
@@ -293,7 +293,7 @@ void node_run::stop()
 
 bool node_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_dying.empty() && !m_deleting && m_raw.drained();
+    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained();
 }
 
 void node_run::on_loop_turn()
@@ -316,11 +316,8 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
     }
     if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe))
         return;
-    if (req->type == op_recvmsg && req->owner == this && req->buffer)
-    {
-        on_shim(*reinterpret_cast<shim*>(req->buffer), cqe->res);
+    if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
-    }
     if (m_dial)
         m_dial->on_cqe(req, cqe);
 }
@@ -631,7 +628,7 @@ wg::wanted node_run::wanted_device()
             gone.push_back(id);
     for (const uint32_t id : gone)
     {
-        retire_shim(std::move(m_shims[id]));
+        m_udp.retire(std::move(m_shims[id].io));
         m_shims.erase(id);
     }
     return w;
@@ -879,83 +876,35 @@ void node_run::report_endpoints()
 shim* node_run::shim_for(uint32_t peer)
 {
     if (const auto it = m_shims.find(peer); it != m_shims.end())
-        return it->second.get();
-    auto s = std::make_unique<shim>();
-    s->peer = peer;
-    s->fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        return &it->second;
+    std::string why;
     sockaddr_storage at = loopback(0);
     socklen_t len = sizeof(sockaddr_in);
-    if (s->fd < 0 || ::bind(s->fd, reinterpret_cast<sockaddr*>(&at), len) < 0 ||
-        ::getsockname(s->fd, reinterpret_cast<sockaddr*>(&at), &len) < 0)
+    auto io = net::open_udp(at, len, false, shim_buf, why);
+    if (!io || ::getsockname(io->fd, reinterpret_cast<sockaddr*>(&at), &len) < 0)
     {
-        if (s->fd >= 0)
-            ::close(s->fd);
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no loopback socket for a relayed peer: " +
-                  std::strerror(errno)).c_str());
+                  (io ? std::string(std::strerror(errno)) : why)).c_str());
+        if (io)
+            m_udp.retire(std::move(io));
         return nullptr;
     }
-    s->port = ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port);
-    s->buf.resize(shim_buf);
-    shim* p = s.get();
-    m_shims.emplace(peer, std::move(s));
-    arm_shim(*p);
-    return p;
-}
-
-bool node_run::arm_shim(shim& s)
-{
-    s.iov = iovec{s.buf.data(), s.buf.size()};
-    s.msg = msghdr{};
-    s.msg.msg_name = &s.from;
-    s.msg.msg_namelen = sizeof s.from;
-    s.msg.msg_iov = &s.iov;
-    s.msg.msg_iovlen = 1;
-    s.req = io_request{this, reinterpret_cast<char*>(&s), s.fd, 0, op_recvmsg};
-    s.pending = m_loop.submit_recvmsg(s.fd, &s.msg, &s.req);
-    return s.pending;
-}
-
-void node_run::on_shim(shim& s, int res)
-{
-    s.pending = false;
-    if (s.dying)
-    {
-        const auto it = std::find_if(m_dying.begin(), m_dying.end(), [&](const auto& d) { return d.get() == &s; });
-        if (it != m_dying.end())
-        {
-            ::close(s.fd);
-            m_dying.erase(it);
-        }
-        return;
-    }
-    // Only what the kernel's WireGuard sent: from this machine's loopback and its port.
-    const auto& from = reinterpret_cast<const sockaddr_in&>(s.from);
-    if (res > 0 && !(s.msg.msg_flags & MSG_TRUNC) && from.sin_family == AF_INET &&
-        from.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ntohs(from.sin_port) == m_port)
-    {
-        if (m_link && m_link->send_datagram(s.peer, std::string_view(s.buf.data(), static_cast<size_t>(res)),
-                                            m_dial ? m_dial->backlog() : 0))
+    // Only what the kernel's WireGuard sent goes on: from this machine's loopback and its port.
+    io->got = [this, peer](net::udp_port& u, std::string_view bytes) {
+        const auto& from = reinterpret_cast<const sockaddr_in&>(u.from);
+        if (from.sin_family != AF_INET || from.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || ntohs(from.sin_port) != m_port)
+            return;
+        if (m_link && m_link->send_datagram(peer, bytes, m_dial ? m_dial->backlog() : 0))
             ++m_c.relay_out;
         else
             ++m_c.relay_dropped;
         flush();
-    }
-    if (!m_stopped)
-        arm_shim(s);
-}
-
-void node_run::retire_shim(std::unique_ptr<shim> s)
-{
-    if (!s)
-        return;
-    if (!s->pending)
-    {
-        ::close(s->fd);
-        return;
-    }
-    s->dying = true;
-    if (!m_loop.submit_cancel_request(&s->req)) {}
-    m_dying.push_back(std::move(s));
+    };
+    shim& s = m_shims[peer];
+    s.port = ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port);
+    s.io = std::move(io);
+    m_udp.arm(*s.io);
+    return &s;
 }
 
 void node_run::datagram(link&, uint32_t flow, std::string_view bytes)
@@ -973,7 +922,7 @@ void node_run::datagram(link&, uint32_t flow, std::string_view bytes)
         return;
     }
     const sockaddr_storage wg = loopback(m_port);
-    if (::sendto(s->fd, bytes.data(), bytes.size(), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&wg),
+    if (::sendto(s->io->fd, bytes.data(), bytes.size(), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&wg),
                  sizeof(sockaddr_in)) < 0)
         ++m_c.relay_dropped;
     else
