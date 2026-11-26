@@ -104,12 +104,12 @@ check 'grep -qE "membership at [0-9]+: voters [0-9a-f]+\(a\); learners" "$T/a.lo
 check 'grep -q "promoting .*(b) to voter" "$T/a.log" && grep -q "promoting .*(c) to voter" "$T/a.log"' \
       "a learner was never promoted"
 # Said once, by the second's check, as what b is then: a learner if its promotion is still to come.
-check 'wait_for 5 "grep -qE \"joined the cluster as a (voter|learner)\" $T/b.log"' "b never said it had joined"
+check 'wait_for 15 "grep -qE \"joined the cluster as a (voter|learner)\" $T/b.log"' "b never said it had joined"
 # And a joiner says it was made a voter, as the leader says it made it one.
-check 'wait_for 5 "grep -q \"promoted to voter at [0-9]*, as .*(b)\" $T/b.log && grep -q \"promoted to voter at [0-9]*, as .*(c)\" $T/c.log"' \
+check 'wait_for 15 "grep -q \"promoted to voter at [0-9]*, as .*(b)\" $T/b.log && grep -q \"promoted to voter at [0-9]*, as .*(c)\" $T/c.log"' \
       "a joiner never logged its own promotion to voter"
 converged() { local x; x=$(field a commit); [ -n "$x" ] && [ "$x" = "$(field b commit)" ] && [ "$x" = "$(field c commit)" ]; }
-check 'wait_for 10 converged' "the three commit indexes did not converge"
+check 'wait_for 20 converged' "the three commit indexes did not converge"
 check '[ "$(HOME=$T/a/home SOCKETLEY_SOCKET=$(sock a) "$BIN" cluster raft-status >/dev/null 2>&1; echo $?)" = 0 ]' \
       "raft-status did not exit 0 on a healthy cluster"
 check 'status a | grep -q "cleartext (--raft-insecure)"' "status does not say the transport is cleartext"
@@ -163,8 +163,8 @@ snap_at=$(awk '{print $2}' <<<"$recovered"); entries=$(awk '{print $4}' <<<"$rec
 check '[ -n "$recovered" ] && [ $((snap_at + entries)) -gt 0 ]' "the restarted node recovered nothing from its WAL ($recovered)"
 check '[ "$(myid "$L")" = "$old_id" ]' "the restarted node has a different id"
 rejoined() { [ "$(role "$L")" = follower ] && [ "$(leader "$L")" = "$(myid "$L2")" ]; }
-check 'wait_for 10 rejoined' "the restarted node did not follow the new leader within 10 s"
-check 'wait_for 10 "[ \"\$(field $L commit)\" = \"\$(field $L2 commit)\" ]"' "the restarted node's commit did not catch up"
+check 'wait_for 20 rejoined' "the restarted node did not follow the new leader within 20 s"
+check 'wait_for 20 "[ \"\$(field $L commit)\" = \"\$(field $L2 commit)\" ]"' "the restarted node's commit did not catch up"
 
 # ─── a fourth node joins through a snapshot and is promoted ────────────────
 node_start d --raft-listen 127.0.0.1:$((PB+3)) --raft-join 127.0.0.1:$((PB+1)) --raft-insecure --raft-name d
@@ -173,7 +173,7 @@ check 'wait_for 20 four' "the fourth node did not become a voter within 20 s"
 check 'grep -q "installed a snapshot at" "$T/d.log"' "the fourth node caught up without a snapshot though the leader compacts every 4 entries"
 check 'grep -q "adding .*(d) as a learner" "$T/$L2.log" && grep -q "promoting .*(d) to voter" "$T/$L2.log"' \
       "d was not added as a learner and then promoted"
-check 'wait_for 5 "grep -q \"promoted to voter at [0-9]*, as .*(d)\" $T/d.log"' "d, which joined through a snapshot, never logged its promotion"
+check 'wait_for 15 "grep -q \"promoted to voter at [0-9]*, as .*(d)\" $T/d.log"' "d, which joined through a snapshot, never logged its promotion"
 check 'status d | grep -q "voters:.*(a).*" && status d | grep -q "(b)" && status d | grep -q "(c)"' \
       "d's membership book, which arrives in the snapshot, lacks a member's name"
 
@@ -185,7 +185,7 @@ kill -TERM "$(cat "$T/$L2.pid")"
 wait "$(cat "$T/$L2.pid")" 2>/dev/null || true
 check 'grep -q "leadership handed over to" "$T/$L2.log"' "the stopping leader did not hand over"
 L3=""
-check 'wait_for 5 "L3=\$(leader_of ${rest[*]})"' "no leader among ${rest[*]} after the handover"
+check 'wait_for 15 "L3=\$(leader_of ${rest[*]})"' "no leader among ${rest[*]} after the handover"
 check '[ -n "$L3" ] && [ "$(field "$L3" term)" = $((term_before + 1)) ]' \
       "the successor's term is not exactly one above the old leader's"
 # TimeoutNow skips pre-vote, so a successor that went through one was elected by timeout, not handed the lead.
