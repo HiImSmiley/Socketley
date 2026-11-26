@@ -5693,6 +5693,16 @@ void storage_backing::read_into_as(std::shared_ptr<conn> c, const fs::share& s, 
             done(fs::fs_err::virus);
             return;
         }
+        // Another open of the key on this shard writing it: its bytes are the file's until its commit, as its size is
+        // to a stat -- a read of the object alone gave an NFS client the old bytes at the new length.
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
+            live && !live->settled())
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            live->read_into(off, len, dst, cb);
+            return;
+        }
         // Bytes stored sealed, packed or in a tier: their plaintext, as S3 and WebDAV give it.
         if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
         {
