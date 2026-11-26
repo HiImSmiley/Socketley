@@ -15,7 +15,8 @@
 #   * the list going stale: a case listed as red that is green -- unless its reason begins "flaky:" (a case whose
 #     outcome hangs on timing, as dir.many on dir.one's leftover file), which may go either way
 # SMBTORTURE names the binary (default: smbtorture on PATH); the list was made with 4.23.13, and another version may
-# differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only.
+# differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only; SMBTORTURE_KEEP names a
+# directory its subunit output is copied to, the reasons of the listed reds as they are now among it.
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -99,4 +100,6 @@ for suite in $SUITES; do
 done
 FAIL=$((FAIL + new_red + now_green))
 echo "  $new_red red not on the list, $now_green on the list and green"
+# smbtorture's own words for every case, red and listed ones too, kept where SMBTORTURE_KEEP says.
+[ -n "${SMBTORTURE_KEEP:-}" ] && mkdir -p "$SMBTORTURE_KEEP" && cp "$T"/*.subunit "$SMBTORTURE_KEEP"/ 2>/dev/null
 drive_done
