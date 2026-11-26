@@ -119,10 +119,7 @@ struct item
     bool failed{false};
 };
 
-struct prop_name
-{
-    std::string ns, name;
-};
+using socketley::http::dav::prop_name;
 
 std::string_view prop_value(const std::vector<std::pair<std::string, std::string>>& props, std::string_view k)
 {
@@ -547,21 +544,11 @@ struct op : std::enable_shared_from_this<op>
     // The properties a body's <prop> asks for, none for allprop or no body.
     static bool asked_props(const xml::node* parent, std::vector<prop_name>& out, bool& data)
     {
-        out.clear();
         data = false;
-        const xml::node* p = parent ? parent->child("prop", ns_dav) : nullptr;
-        if (!p)
+        if (!socketley::http::dav::asked_props(parent, out))
             return false;
-        // Each property once and at most 64: each is rendered for every entry, and calendar-data 100 times over a
-        // thousand hrefs made 100 GB of answer.
-        for (const auto& k : p->kids)
-        {
-            if (out.size() >= 64 ||
-                std::any_of(out.begin(), out.end(), [&](const prop_name& n) { return n.ns == k.ns && n.name == k.name; }))
-                continue;
-            out.push_back({k.ns, k.name});
+        for (const prop_name& k : out)
             data = data || (k.name == "calendar-data" && k.ns == ns_cal) || (k.name == "address-data" && k.ns == ns_card);
-        }
         return true;
     }
 

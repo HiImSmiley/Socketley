@@ -236,10 +236,11 @@ std::string shaped_propfind(std::string_view body, std::string x)
     xml::node req;
     if (body.empty() || !xml::reader(body).document(req) || req.child("allprop", "DAV:"))
         return x;
-    const xml::node* asked = req.child("prop", "DAV:");
+    std::vector<http::dav::prop_name> asked;
+    const bool some = http::dav::asked_props(&req, asked);
     const bool names = req.child("propname", "DAV:") != nullptr;
     xml::node ms;
-    if ((!asked && !names) || !xml::reader(x).document(ms))
+    if ((!some && !names) || !xml::reader(x).document(ms))
         return x;
     // Each response's properties, in the order the responses stand.
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> rs;
@@ -279,7 +280,7 @@ std::string shaped_propfind(std::string_view body, std::string x)
         if (at == std::string::npos)
             return x;
         std::string missing;
-        for (const xml::node& p : asked->kids)
+        for (const http::dav::prop_name& p : asked)
             if (std::find(props.begin(), props.end(), std::make_pair(p.ns, p.name)) == props.end())
                 missing += empty_prop(p.ns, p.name);
         out.append(x, from, at - from);

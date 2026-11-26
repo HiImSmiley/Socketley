@@ -5,6 +5,12 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
+
+namespace socketley::xml
+{
+struct node;
+}
 
 namespace socketley::http::dav
 {
@@ -29,6 +35,15 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
 std::string element(std::string_view ns, std::string_view name, std::string_view inner, std::string_view prefix);
 // <P:href>path</P:href>, the path escaped as XML (percent-encode it first).
 std::string href(std::string_view prefix, std::string_view path);
+
+// A property a request names, by its namespace and name.
+struct prop_name
+{
+    std::string ns, name;
+};
+// The properties `parent`'s DAV:prop asks for, each once and at most 64 (each is rendered for every response, and a
+// hundred of them over a thousand hrefs made gigabytes of answer); false where it has none.
+bool asked_props(const xml::node* parent, std::vector<prop_name>& out);
 
 // The dates a property is written in: RFC 1123 (getlastmodified) and ISO 8601 (creationdate), from ms since 1970.
 std::string http_date_ms(int64_t ms);

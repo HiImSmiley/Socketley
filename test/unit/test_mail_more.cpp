@@ -22,6 +22,7 @@
 #include "runtime/mail/mail_mime.h"
 #include "runtime/mail/imap_store.h"
 #include "runtime/mail/dav_store.h"
+#include "shared/http/dav_xml.h"
 #include "runtime/mail/mail_reports.h"
 #include "runtime/mail/mail_verify.h"
 #include "runtime/mail/mail_rspamd.h"
@@ -895,6 +896,20 @@ TEST_CASE("xml: elements know their namespace through prefixes and defaults, att
         socketley::xml::node n;
         CHECK_FALSE(socketley::xml::reader(bad).document(n));
     }
+    // A PROPFIND's or REPORT's <prop>: each property once and at most 64, false where there is none.
+    std::string many = "<d:propfind xmlns:d=\"DAV:\" xmlns:x=\"urn:x\"><d:prop><d:getetag/><d:getetag/>";
+    for (int i = 0; i < 100; ++i)
+        many += "<x:p" + std::to_string(i) + "/>";
+    many += "</d:prop></d:propfind>";
+    socketley::xml::node pf;
+    REQUIRE(socketley::xml::reader(many).document(pf));
+    std::vector<socketley::http::dav::prop_name> asked;
+    REQUIRE(socketley::http::dav::asked_props(&pf, asked));
+    CHECK(asked.size() == 64);
+    CHECK((asked[0].ns == "DAV:" && asked[0].name == "getetag" && asked[1].name == "p0"));
+    socketley::xml::node all;
+    REQUIRE(socketley::xml::reader("<d:propfind xmlns:d=\"DAV:\"><d:allprop/></d:propfind>").document(all));
+    CHECK_FALSE(socketley::http::dav::asked_props(&all, asked));
     // xmlns="" undoes a default namespace, which a prefix bound to none may not (litmus props:propfind_invalid2).
     socketley::xml::node undone;
     REQUIRE(socketley::xml::reader("<a xmlns=\"urn:x\"><b xmlns=\"\"/></a>").document(undone));

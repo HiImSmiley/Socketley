@@ -1,5 +1,6 @@
 #include "dav_xml.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 
@@ -94,6 +95,19 @@ std::string iso8601_ms(int64_t ms)
                                 tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
                                 static_cast<int>(((ms % 1000) + 1000) % 1000));
     return std::string(buf, n > 0 ? static_cast<size_t>(n) : 0);
+}
+
+bool asked_props(const xml::node* parent, std::vector<prop_name>& out)
+{
+    out.clear();
+    const xml::node* p = parent ? parent->child("prop", "DAV:") : nullptr;
+    if (!p)
+        return false;
+    for (const auto& k : p->kids)
+        if (out.size() < 64 &&
+            std::none_of(out.begin(), out.end(), [&](const prop_name& n) { return n.ns == k.ns && n.name == k.name; }))
+            out.push_back({k.ns, k.name});
+    return true;
 }
 
 }   // namespace socketley::http::dav
