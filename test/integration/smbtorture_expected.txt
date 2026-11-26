@@ -55,8 +55,8 @@ smb2.setinfo.setinfo	open (share-lead, 2026-11-24): (setinfo.c:218) BASIC_INFORM
 smb2.streams.names	not built: two opens of one named stream take no part in share modes with each other
 smb2.streams.rename	not built: a named stream is not renamed (RENAME_INFORMATION on a stream is NOT_SUPPORTED)
 smb2.streams.rename2	not built: a named stream is not renamed
-smb2.streams.attributes2	a stream's own attributes and times: the drive keeps a stream's bytes only, it shows its file's
-smb2.streams.delete	not built: a file's delete is not checked against its streams' opens
+smb2.streams.attributes2	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code: whether a stream's attributes read as its file's when asked is a matter of timing (the drive keeps a stream's bytes only)
+smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code (a file's delete meets its streams' opens since then): the order its closes reach shard 0 in decides
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.timestamps.delayed-write-vs-seteof	open (share-lead, 2026-11-24): timestamps.c:585: setinfo EOF hasn't updated writetime
 smb2.timestamps.delayed-write-vs-flush	open (share-lead, 2026-11-24): timestamps.c:755: finfo.all_info.out.write_time was Tue Nov 24 02:40:45 2026 CET, expected Tue Nov 24 02:40:45 2026 CET: Writetime not updated
