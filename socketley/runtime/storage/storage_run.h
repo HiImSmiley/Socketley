@@ -818,6 +818,7 @@ public:
     // The share file's `recycle`: each bucket's lifecycle rules socketley-recycle-<share> made to match it, the ones
     // of shares gone or without it taken away; in storage_protect.cpp.
     void recycle_apply(const share_set& shares);
+    void recycle_tick();
     // A share's `worm`: the version just committed through `s` held unchangeable by a COMPLIANCE retention.
     void worm_hold(const fs::share& s, std::string key, const object_meta& m);
     // Whether the version `m` cannot be changed through a share with `worm` now; audited as refused when it cannot.
@@ -1967,6 +1968,9 @@ private:
     socketley::watched<std::vector<share_snapshot>> m_snapshots;
     uint64_t m_snapshots_looked{0};
     uint64_t m_shares_looked{0};
+    // When recycle_apply last ran on a share file that did not change, and the buckets it told were keeping nothing.
+    uint64_t m_recycle_looked{0};
+    std::set<std::string> m_recycle_unkept;
     authenticator*    m_auth;
     // The --idp runtime's sessions, verified here against the key it publishes.
     socketley::idp::session_verifier m_idp;

@@ -413,6 +413,12 @@ Three more come with the fleet:
   FSCTL_SET_ZERO_DATA FILE_WRITE_DATA, FSCTL_QUERY_ALLOCATED_RANGES
   FILE_READ_DATA. FSCTL_SET_COMPRESSION with a format is NOT_SUPPORTED, and
   FSCTL_QUERY_NETWORK_INTERFACE_INFO naming a file is INVALID_PARAMETER.
+
+- A share file's `recycle = <n>d` gives its bucket the lifecycle rule also when the bucket is made, or its
+  versioning turned on, after the file was read: the first shard looks every few seconds, where the rule
+  was made only when the file changed. The log says once, not at every look, that a bucket without
+  versions keeps nothing.
+
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
   own answer for the name, which may name an address that no longer answers; takes an answer that
   carries the name in another type only as the name's NODATA; and counts an AA answer that is an

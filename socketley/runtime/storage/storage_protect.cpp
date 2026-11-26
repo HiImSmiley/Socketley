@@ -402,10 +402,13 @@ void storage_run::recycle_apply(const share_set& shares)
             continue;
         if (!wanted.empty() && m_store.bucket_versioning(bucket) == versioning::off)
         {
-            LOG_WARN(("storage: --shares: recycle on a share of " + bucket +
-                      ", a bucket that keeps no versions, keeps nothing; turn its versioning on").c_str());
+            // Said once a bucket, and again for a file read anew, though it is looked at every few seconds.
+            if (m_recycle_unkept.insert(bucket).second)
+                LOG_WARN(("storage: --shares: recycle on a share of " + bucket +
+                          ", a bucket that keeps no versions, keeps nothing; turn its versioning on").c_str());
             continue;
         }
+        m_recycle_unkept.erase(bucket);
         lifecycle_config next;
         bool ours_before = false;
         if (const auto lc = m_store.lifecycle(bucket))
@@ -438,6 +441,23 @@ void storage_run::recycle_apply(const share_set& shares)
                 LOG_WARN(("storage: --shares: the recycle rules of " + bucket + " could not be set").c_str());
         });
     }
+}
+
+void storage_run::recycle_tick()
+{
+    // A bucket made, or its versioning turned on, after the file was read gets its rules within seconds.
+    if (m_store.shard() != 0 || !m_shares.configured())
+        return;
+    const uint64_t now = m_store.now_ms();
+    if (now - m_recycle_looked < 5000)
+        return;
+    // A file read anew by this look was applied as it was read.
+    const uint64_t before = m_recycle_looked;
+    const share_set* shares = current_shares();
+    if (!shares || m_recycle_looked != before)
+        return;
+    m_recycle_looked = now;
+    recycle_apply(*shares);
 }
 
 // ─── worm ───────────────────────────────────────────────────────────────────

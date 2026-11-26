@@ -764,6 +764,7 @@ void storage_run::sweep()
     }
     lifecycle_tick();
     share_burn_tick();
+    recycle_tick();
     m_scrub.tick();
     m_compact.tick();
     m_tier.tick();

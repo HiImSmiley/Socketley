@@ -3392,7 +3392,11 @@ const share_set* storage_run::current_shares()
             LOG_WARN(("storage: --shares: " + why + "; the shares read before stay").c_str());
         // The lifecycle rules `recycle` keeps, made by the first shard as the file it read says.
         if (read && m_store.shard() == 0)
+        {
+            m_recycle_unkept.clear();
+            m_recycle_looked = now;
             recycle_apply(m_shares.value());
+        }
         // A mesh node the new file names without its whois file admits no one by mesh, which the log says.
         if (read)
             if (const std::string mesh_why = mesh_refusal(m_shares.value()); !mesh_why.empty())
