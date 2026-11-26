@@ -114,8 +114,9 @@ struct open_ask
     uint64_t    app_high{0}, app_low{0};
     std::string client;
     // A named stream of the file (SMB's `file:name`), empty for the file: an entry of its own in the table, keyed
-    // `<key>\0<stream>` (a '\0' no key has), with share modes and a lease of its own beside the file's (smbtorture
-    // smb2.lease.request, smb2.oplock.stream1) and no object behind it, its bytes being the protocol's.
+    // `<key>\0\0<stream>` (two '\0', which no bucket or key has), with share modes and a lease of its own beside the
+    // file's (smbtorture smb2.lease.request, smb2.oplock.stream1) and no object behind it, its bytes being the
+    // protocol's.
     std::string stream;
 };
 // The table's key of `key`'s open as `ask` names it: the file's, or one of its named streams'.
@@ -123,7 +124,7 @@ inline std::string table_key(std::string key, const open_ask& ask)
 {
     if (!ask.stream.empty())
     {
-        key += '\0';
+        key.append(2, '\0');
         key += ask.stream;
     }
     return key;
@@ -298,6 +299,9 @@ private:
     std::vector<std::pair<std::string, std::string>> m_tree_moves;
     // The file each lease key is held on, which no other file may be leased under (MS-SMB2 3.3.5.9.8).
     std::unordered_map<std::string, std::string> m_lease_files;
+    // The named streams of a file that have opens (their keys of the table, `<file>\0\0<stream>`): an open of the file
+    // that deletes is judged against theirs (smbtorture smb2.streams.delete).
+    std::unordered_map<std::string, std::unordered_set<std::string>> m_streams_of;
 };
 
 }   // namespace socketley::fs

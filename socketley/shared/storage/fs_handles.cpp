@@ -10,6 +10,13 @@ namespace socketley::fs
 namespace
 {
 
+// The file a key of the table is of: itself, or the file of a named stream's `<file>\0\0<stream>` (table_key).
+std::string_view file_part(std::string_view k)
+{
+    const size_t stream = k.find(std::string_view("\0\0", 2));
+    return stream == std::string_view::npos ? k : k.substr(0, stream);
+}
+
 constexpr uint32_t read_data = 0x00000001, write_data = 0x00000002, append_data = 0x00000004, execute = 0x00000020,
                    del = 0x00010000, maximum_allowed = 0x02000000, generic_all = 0x10000000,
                    generic_execute = 0x20000000, generic_write = 0x40000000, generic_read = 0x80000000;
@@ -199,7 +206,17 @@ std::vector<std::string> handle_table::release(uint64_t id)
     {
         std::erase_if(it->second, [id](const open_entry& e) { return e.id == id; });
         if (it->second.empty())
+        {
+            // A stream's last open: its file no longer judges a delete against it.
+            if (const std::string_view file = file_part(k->second); file.size() != k->second.size())
+                if (const auto st = m_streams_of.find(std::string(file)); st != m_streams_of.end())
+                {
+                    st->second.erase(k->second);
+                    if (st->second.empty())
+                        m_streams_of.erase(st);
+                }
             m_opens.erase(it);
+        }
     }
     m_keys.erase(k);
     return changed;
@@ -505,10 +522,21 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
 {
     if (moving(key))
         return fs_err::sharing;
-    if (m_delete_pending.contains(std::string(key)))
+    // A file to be removed takes no open of itself or of its streams (smbtorture smb2.streams.delete).
+    const std::string_view file = file_part(key);
+    if (m_delete_pending.contains(std::string(key)) || (file.size() != key.size() && m_delete_pending.contains(std::string(file))))
         return fs_err::delete_pending;
     const uint32_t uses = ask.uses & use_all, shares = ask.shares & use_all;
     const std::string k(key);
+    // An open that deletes the file meets every open of its named streams: one that does not share deleting refuses
+    // it (MS-FSA 2.1.5.1.2: a stream's open keeps its file).
+    if ((uses & use_delete) && file.size() == key.size())
+        if (const auto st = m_streams_of.find(k); st != m_streams_of.end())
+            for (const std::string& sk : st->second)
+                if (const auto so = m_opens.find(sk); so != m_opens.end())
+                    for (const open_entry& e : so->second)
+                        if (e.uses != 0 && !(e.shares & use_delete))
+                            return fs_err::sharing;
     if (!ask.lease.key.empty())
         if (const auto f = m_lease_files.find(ask.lease.key); f != m_lease_files.end() && f->second != k)
             return fs_err::lease_elsewhere;
@@ -718,6 +746,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     got.flush.insert(got.flush.end(), forced_writers.begin(), forced_writers.end());
     m_opens[k].push_back({id, uses, shares, held, ask.app, ask.app_versioned, ask.app_high, ask.app_low, ask.client});
     m_keys[id] = k;
+    if (file.size() != k.size())
+        m_streams_of[std::string(file)].insert(k);
     return fs_err::ok;
 }
 

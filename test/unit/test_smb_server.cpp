@@ -2630,6 +2630,26 @@ TEST_CASE("a lease is its client's: a break acknowledged on another connection o
     CHECK(done.status == status::success);
 }
 
+TEST_CASE("an open of a file that deletes it meets its named streams' opens: one that does not share deleting refuses "
+          "it (smbtorture smb2.streams.delete)")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    constexpr uint32_t del = 0x00010000;
+    file_id st, x;
+    REQUIRE(c.create("readme.txt:s1", disp_create, 0, st, 0x0012019f, 0) == status::success);
+    CHECK(c.create("readme.txt", disp_open, opt_delete_on_close, x, del) == status::sharing_violation);
+    CHECK(c.create("readme.txt", disp_open, 0, x, del) == status::sharing_violation);
+    REQUIRE(c.close(st) == status::success);
+    // A stream open that shares deleting lets it be.
+    REQUIRE(c.create("readme.txt:s1", disp_open, 0, st, 0x00000003, 7) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, 0, x, del) == status::success);
+    CHECK(c.close(x) == status::success);
+    CHECK(c.close(st) == status::success);
+}
+
 TEST_CASE("a client's lease break goes out on its oldest connection, whichever holds the open (smbtorture "
           "smb2.lease.v2_complex1)")
 {
