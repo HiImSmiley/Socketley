@@ -135,7 +135,7 @@ private:
         bool busy{false};
         std::string path;
         // A file carried in parts (shared/storage/s3_client's put_file).
-        std::shared_ptr<socketley::s3::put_file_op> put;
+        std::shared_ptr<socketley::storage::put_file_op> put;
         std::unique_ptr<fetch> get;
     };
 
@@ -197,7 +197,6 @@ private:
                                                     std::string_view query,
                                                     std::vector<std::pair<std::string, std::string>> extra,
                                                     std::string body = {}) const;
-    static socketley::s3::client_credentials credentials_of(const target& t);
     void carry(target& t, lane& l, const job& j);
     // A file past multipart_above, carried in parts.
     void begin_upload(target& t, lane& l, const job& j, std::shared_ptr<int> fd);

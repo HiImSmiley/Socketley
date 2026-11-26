@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+
+#include <openssl/evp.h>
 #include <shared_mutex>
 
 #include "../../shared/util/logging.h"
@@ -21,10 +23,12 @@
 #include "../../shared/util/text_list.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/runtime/runtime_manager.h"
-#include "../../shared/storage/s3_sigv4.h"
-#include "../storage/s3_names.h"
-#include "../../shared/http/url.h"
 #include "../../shared/storage/s3_client.h"
+#include "../../shared/storage/s3_delta.h"
+#include "../../shared/util/xxhash.h"
+#include "../storage/s3_names.h"
+#include "../storage/object_format.h"
+#include "../../shared/http/url.h"
 #include "../../shared/storage/storage_target.h"
 
 namespace socketley::sync
@@ -41,12 +45,12 @@ namespace
 // Directory entries looked at in one loop turn: enough that a large tree is walked quickly, few enough that a stop
 // is answered within a turn.
 constexpr int walk_slice_entries = 512;
-// A file's body is read in pieces this large, which is one read of a local disk and not a stall worth measuring.
-constexpr uint32_t body_piece = 1u << 20;
 // How long a target is given to answer one object.
 constexpr int answer_secs = 120;
 // A file larger than this goes in parts, since one request carries at most 5 GiB and a part lost costs only itself.
 constexpr uint64_t multipart_above = 512ull << 20;
+// A changed file of at least this much is sent as its difference from the storage's copy where the storage can.
+constexpr uint64_t delta_min = 4ull << 20;
 constexpr uint64_t part_size = 64ull << 20;
 // Exchanges in flight to one target at once: a small file costs a round trip and the far side's sync, which several
 // at a time overlap; the AWS CLI's default is ten.
@@ -696,6 +700,30 @@ void sync_run::check_path(const std::string& rel)
             t.queue.push_back(job{'d', rel, 0, 0});
 }
 
+void sync_run::check_rename(const std::string& from, const std::string& to)
+{
+    struct stat st{}, lst{};
+    const std::string full = std::string(m_rt.get_dir()) + "/" + to;
+    const bool plain = ::lstat(full.c_str(), &lst) == 0 && S_ISREG(lst.st_mode) && ::stat(full.c_str(), &st) == 0;
+    bool all = plain;
+    for (auto& t : m_targets)
+    {
+        const index_entry* had = plain ? m_index.find(t.name, from) : nullptr;
+        if (!had || had->size != uint64_t(st.st_size) || had->mtime_ns != mtime_of(st) || m_index.find(t.name, to))
+        {
+            all = false;
+            continue;
+        }
+        t.queue.push_back(job{'m', to, uint64_t(st.st_size), mtime_of(st), from});
+    }
+    // A target that did not hold the old name as it is takes the new one and loses the old as any change does.
+    if (!all)
+    {
+        check_path(from);
+        check_path(to);
+    }
+}
+
 void sync_run::watch_dir(const std::string& rel)
 {
     if (m_inotify < 0 || m_watch_full)
@@ -798,8 +826,25 @@ void sync_run::on_watch(int64_t res)
         // Created and not yet closed is still being written; the close says when it is whole.
         if ((ev.mask & IN_CREATE) && !(ev.mask & ~(IN_CREATE | IN_ISDIR)))
             continue;
+        // A rename's halves are paired by their cookie, so the storage renames rather than takes the bytes again.
+        if ((ev.mask & IN_MOVED_FROM) && ev.cookie)
+        {
+            m_moved_from[ev.cookie] = rel;
+            continue;
+        }
+        if ((ev.mask & IN_MOVED_TO) && ev.cookie)
+            if (const auto mf = m_moved_from.find(ev.cookie); mf != m_moved_from.end())
+            {
+                m_renamed.emplace_back(std::move(mf->second), rel);
+                m_moved_from.erase(mf);
+                continue;
+            }
         m_changed.insert(rel);
     }
+    // An old name whose new one did not come with it moved out of --dir: it is gone here.
+    for (auto& [cookie, from] : m_moved_from)
+        m_changed.insert(std::move(from));
+    m_moved_from.clear();
     arm_watch();
 }
 
@@ -815,41 +860,6 @@ http_request sync_run::signed_request(const target& t, std::string_view method, 
     rq.body = std::move(body);
     rq.answer_secs = answer_secs;
     return rq;
-}
-
-void sync_run::body_from(const target& t, http_request& rq, const std::shared_ptr<int>& fd, uint64_t off,
-                         uint64_t len) const
-{
-    // Without TLS the bytes go from the file to the socket by splice and never pass through this process.
-    if (!t.http.tls)
-    {
-        rq.file_fd = *fd;
-        rq.file_off = off;
-        rq.file_len = len;
-        return;
-    }
-    // With it they are read a piece at a time, so a file larger than memory still goes.
-    auto left = std::make_shared<uint64_t>(len);
-    auto at = std::make_shared<uint64_t>(off);
-    rq.source = [left, at, fd](socketley::http_body_give give)
-    {
-        if (*left == 0)
-        {
-            give(true, {});
-            return;
-        }
-        static thread_local std::string piece;
-        piece.resize(std::min<uint64_t>(*left, body_piece));
-        const ssize_t n = ::pread(*fd, piece.data(), piece.size(), static_cast<off_t>(*at));
-        if (n <= 0)
-        {
-            give(false, {});
-            return;
-        }
-        *at += uint64_t(n);
-        *left -= uint64_t(n);
-        give(true, std::string_view(piece.data(), size_t(n)));
-    };
 }
 
 void sync_run::carry(target& t, lane& l, const job& j)
@@ -886,12 +896,28 @@ void sync_run::carry(target& t, lane& l, const job& j)
     job now = j;
     now.size = uint64_t(st.st_size);
     now.mtime_ns = mtime_of(st);
-    if (const index_entry* had = m_index.find(t.name, j.path);
-        had && had->size == now.size && had->mtime_ns == now.mtime_ns)
+    std::string base;
+    if (const index_entry* had = m_index.find(t.name, j.path))
     {
-        l.busy = false;
+        if (had->size == now.size && had->mtime_ns == now.mtime_ns)
+        {
+            l.busy = false;
+            return;
+        }
+        base = had->etag;
+    }
+    // A large file the storage has a copy of goes as its difference from that copy, where the storage can say it.
+    if (now.size >= delta_min && !base.empty() && t.delta >= 0)
+    {
+        send_delta(t, l, now, fd, std::move(base));
         return;
     }
+    send_whole(t, l, now, fd);
+}
+
+void sync_run::send_whole(target& t, lane& l, const job& j, std::shared_ptr<int> fd)
+{
+    const job& now = j;
     if (now.size > multipart_above)
     {
         begin_upload(t, l, now, fd);
@@ -900,11 +926,11 @@ void sync_run::carry(target& t, lane& l, const job& j)
     std::vector<std::pair<std::string, std::string>> headers = {
         {"content-length", std::to_string(now.size)},
         // The time the file had here, so a job carried back out later knows it.
-        {"x-amz-meta-mtime", std::to_string(now.mtime_ns)}};
+        {"x-amz-meta-mtime", storage::mtime_meta_value(now.mtime_ns)}};
     if (const auto c = condition(t, now.path); !c.first.empty())
         headers.push_back(c);
     http_request rq = signed_request(t, "PUT", now.path, {}, std::move(headers));
-    body_from(t, rq, fd, 0, now.size);
+    socketley::storage::body_from_file(rq, fd, 0, now.size, t.http.tls);
     l.peer->exchange(std::move(rq), [this, &t, &l, now, fd](http_answer a) {
         if (a.status / 100 == 2)
             carried(t, l, now, std::string(a.header("etag")));
@@ -913,120 +939,251 @@ void sync_run::carry(target& t, lane& l, const job& j)
     });
 }
 
+// The copy's signature asked for (which also says whether the target can give the copy's blocks); the file read
+// a piece at a time and searched for those blocks, its MD5 beside; then one PUT of the literals and the blocks' numbers,
+// which the storage rebuilds the file from and commits whole or not at all. Anything that does not go so -- a target
+// without the extension, a copy that is not the one last carried, more literal than is worth it, a refused PUT --
+// sends the file whole; a file written to while it was read goes again once it is written.
+void sync_run::send_delta(target& t, lane& l, const job& j, std::shared_ptr<int> fd, std::string base)
+{
+    namespace delta = socketley::s3::delta;
+    // Sums by XXH64 asked for; a storage from before answers MD5's, and the file's check is then its MD5 too.
+    const std::string query = std::string(delta::query) + "=" + std::string(delta::xxh64_version);
+    const auto whole = [this, &t, &l, j, fd]() { send_whole(t, l, j, fd); };
+    // A signature fetched for this file before, on a try the file's writing cut short, is the copy's still: the
+    // storage refuses the PUT (412) where the copy changed since.
+    const std::string sig_key = t.name + '\0' + j.path;
+    const auto go = [this, &t, &l, j, fd, base, whole, query, sig_key](std::shared_ptr<delta::signature> sig)
+    {
+        struct pass
+        {
+            std::shared_ptr<delta::signature> sig;
+            std::unique_ptr<socketley::block_delta::matcher> search;
+            delta::token_writer out;
+            EVP_MD_CTX* md5{EVP_MD_CTX_new()};
+            bool by_md5{true};
+            socketley::xxhash::xxh64_state xxh{0};
+            std::string buf;
+            uint64_t off{0};
+            bool too_much{false};
+            ~pass() { EVP_MD_CTX_free(md5); }
+        };
+        auto p = std::make_shared<pass>();
+        p->sig = sig;
+        p->by_md5 = sig->kind == socketley::block_delta::sum_kind::md5;
+        EVP_DigestInit_ex(p->md5, EVP_md5(), nullptr);
+        pass* raw = p.get();
+        const uint64_t budget = std::min<uint64_t>(delta::max_body, j.size / 2);
+        p->search = std::make_unique<socketley::block_delta::matcher>(
+            sig->sums, sig->layout.block, sig->layout.remainder, sig->seed, sig->strong, 1u << 20,
+            [raw, budget](std::string_view bytes)
+            {
+                if (raw->too_much)
+                    return;
+                raw->out.literal(bytes);
+                raw->too_much = raw->out.size() > budget;
+            },
+            [raw](uint32_t k)
+            {
+                if (!raw->too_much)
+                    raw->out.block(k);
+            },
+            sig->kind);
+        p->buf.resize(256u << 10);
+        auto step = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> w_step = step;
+        *step = [this, &t, &l, j, fd, base, whole, query, p, w_step, sig_key]()
+        {
+            auto step = w_step.lock();
+            if (!step)
+                return;
+            if (p->too_much)
+            {
+                whole();
+                return;
+            }
+            if (p->off < j.size)
+            {
+                const auto n = static_cast<uint32_t>(std::min<uint64_t>(p->buf.size(), j.size - p->off));
+                if (!m_io.pread(*fd, p->buf.data(), n, p->off, [p, step, whole](int64_t r)
+                    {
+                        if (r <= 0)
+                        {
+                            whole();
+                            return;
+                        }
+                        const std::string_view got(p->buf.data(), static_cast<size_t>(r));
+                        if (p->by_md5)
+                            EVP_DigestUpdate(p->md5, got.data(), got.size());
+                        else
+                            p->xxh.update(got.data(), got.size());
+                        p->search->feed(got);
+                        p->off += static_cast<uint64_t>(r);
+                        (*step)();
+                    }))
+                    whole();
+                return;
+            }
+            p->search->finish();
+            if (p->too_much)
+            {
+                m_delta_sigs.erase(sig_key);
+                whole();
+                return;
+            }
+            // Written to while it was read: neither its difference nor its whole is the file yet. It goes again once
+            // it is written, as an upload in parts does.
+            struct stat st{};
+            if (::fstat(*fd, &st) != 0 || uint64_t(st.st_size) != j.size || mtime_of(st) != j.mtime_ns)
+            {
+                l.busy = false;
+                note(j.path + ": changed while it was read; it is carried again once it is written");
+                owe_retry();
+                return;
+            }
+            static constexpr char digits[] = "0123456789abcdef";
+            std::string check_hex;
+            if (p->by_md5)
+            {
+                unsigned char md[EVP_MAX_MD_SIZE];
+                unsigned int mdlen = 0;
+                EVP_DigestFinal_ex(p->md5, md, &mdlen);
+                for (unsigned int i = 0; i < mdlen; ++i)
+                {
+                    check_hex += digits[md[i] >> 4];
+                    check_hex += digits[md[i] & 15];
+                }
+            }
+            else
+                for (uint64_t h = p->xxh.digest(), i = 0; i < 16; ++i)
+                    check_hex += digits[(h >> (60 - 4 * i)) & 15];
+            const uint64_t literal = p->out.literal_bytes();
+            std::string body = p->out.finish();
+            std::vector<std::pair<std::string, std::string>> headers = {
+                {"content-length", std::to_string(body.size())},
+                {std::string(delta::base_header), base},
+                {std::string(delta::size_header), std::to_string(j.size)},
+                {std::string(p->by_md5 ? delta::md5_header : delta::xxh64_header), check_hex},
+                {"x-amz-meta-mtime", storage::mtime_meta_value(j.mtime_ns)}};
+            m_delta_sigs.erase(sig_key);
+            l.peer->exchange(signed_request(t, "PUT", j.path, query, std::move(headers), std::move(body)),
+                             [this, &t, &l, j, whole, literal](http_answer a)
+            {
+                if (a.status / 100 == 2)
+                {
+                    ++m_stats.delta_carried;
+                    m_stats.delta_literal_bytes += literal;
+                    carried(t, l, j, std::string(a.header("etag")));
+                    return;
+                }
+                // Changed on the storage since it was signed: what any upload is told when another changed it.
+                if (a.status == 412)
+                {
+                    refused(t, l, j, a);
+                    return;
+                }
+                whole();
+            });
+        };
+        (*step)();
+    };
+    if (const auto it = m_delta_sigs.find(sig_key); it != m_delta_sigs.end() && it->second.first == base)
+    {
+        go(it->second.second);
+        return;
+    }
+    // One byte asked for, which is all an S3 that ignores the query sends of the object; a socketley storage answers
+    // the signature whole and says so.
+    l.peer->exchange(signed_request(t, "GET", j.path, query, {{"range", "bytes=0-0"}}),
+                     [this, &t, base, whole, go, sig_key](http_answer a)
+    {
+        // An answer about the object says whether the target speaks it; an error says neither.
+        if (a.status / 100 == 2)
+            t.delta = http_trim_ows(a.header(delta::able_header)) == "1" ? 1 : -1;
+        auto sig = std::make_shared<delta::signature>();
+        const std::string etag(http_trim_ows(a.header("etag")));
+        // The copy the storage has must be the one this side last carried, or the PUT would replace another's change.
+        if (a.status != 200 || http_trim_ows(a.header(delta::able_header)) != "1" ||
+            (etag != base && etag != "\"" + base + "\"") || !delta::decode_signature(a.body, *sig))
+        {
+            whole();
+            return;
+        }
+        m_delta_sigs[sig_key] = {base, sig};
+        go(sig);
+    });
+}
+
 void sync_run::begin_upload(target& t, lane& l, const job& j, std::shared_ptr<int> fd)
 {
-    auto up = std::make_unique<upload>();
-    up->j = j;
-    up->fd = std::move(fd);
-    // S3 takes at most 10,000 parts of at least 5 MiB, the last excepted.
-    up->part = std::max<uint64_t>(part_size, (j.size + 9999) / 10000);
-    l.mpu = std::move(up);
-    http_request rq = signed_request(t, "POST", j.path, "uploads=",
-                                     {{"content-length", "0"}, {"x-amz-meta-mtime", std::to_string(j.mtime_ns)}});
-    l.peer->exchange(std::move(rq), [this, &t, &l](http_answer a) {
-        if (!l.mpu)
-            return;
-        l.mpu->id = xml_text(a.body, "UploadId");
-        if (a.status / 100 != 2 || l.mpu->id.empty())
-        {
-            const job j = l.mpu->j;
-            l.mpu.reset();
-            refused(t, l, j, a);
-            return;
-        }
-        send_part(t, l);
-    });
-}
-
-void sync_run::send_part(target& t, lane& l)
-{
-    upload& up = *l.mpu;
+    socketley::storage::put_file_spec spec;
+    spec.path = "/" + t.bucket + "/" + encode_key(key_of(j.path));
+    spec.target = t.http;
+    spec.cred = t.cred;
+    spec.agent = "socketley-sync";
+    spec.fd = fd;
+    spec.size = j.size;
+    spec.headers = {{"x-amz-meta-mtime", storage::mtime_meta_value(j.mtime_ns)}};
+    if (const auto c = condition(t, j.path); !c.first.empty())
+        spec.condition.push_back(c);
+    spec.multipart_above = multipart_above;
+    spec.part_size = part_size;
+    spec.answer_secs = answer_secs;
     // A file that changed under the upload would be assembled from two versions of itself.
-    struct stat st{};
-    if (::fstat(*up.fd, &st) != 0 || uint64_t(st.st_size) != up.j.size ||
-        mtime_of(st) != up.j.mtime_ns)
+    spec.unchanged = [fd, j]()
     {
-        abort_upload(t, l, up.j.path + ": changed while it was carried; it is carried again once it is written");
-        return;
-    }
-    const uint64_t n = up.etags.size() + 1;
-    const uint64_t off = (n - 1) * up.part;
-    const uint64_t len = std::min(up.part, up.j.size - off);
-    std::string query = "partNumber=" + std::to_string(n) + "&uploadId=";
-    socketley::http::url_encode_to(query, up.id, false);
-    http_request rq = signed_request(t, "PUT", up.j.path, query, {{"content-length", std::to_string(len)}});
-    body_from(t, rq, up.fd, off, len);
-    l.peer->exchange(std::move(rq), [this, &t, &l](http_answer a) {
-        if (!l.mpu)
-            return;
-        const std::string etag(a.header("etag"));
-        if (a.status / 100 != 2 || etag.empty())
+        struct stat st{};
+        return ::fstat(*fd, &st) == 0 && uint64_t(st.st_size) == j.size && mtime_of(st) == j.mtime_ns;
+    };
+    l.put = socketley::storage::put_file(*l.peer, std::move(spec), [this, &t, &l, j](socketley::storage::put_file_result r)
+    {
+        l.put.reset();
+        if (r.ok)
         {
-            const job j = l.mpu->j;
-            abort_upload(t, l, {});
-            refused(t, l, j, a);
+            carried(t, l, j, std::move(r.etag));
             return;
         }
-        l.mpu->etags.push_back(etag);
-        if (l.mpu->etags.size() * l.mpu->part >= l.mpu->j.size)
-            complete_upload(t, l);
-        else
-            send_part(t, l);
+        if (!r.why.empty())
+        {
+            l.busy = false;
+            note(j.path + ": " + r.why + "; it is carried again once it is written");
+            owe_retry();
+            return;
+        }
+        refused(t, l, j, r.last);
     });
 }
 
-void sync_run::complete_upload(target& t, lane& l)
+void sync_run::move(target& t, lane& l, const job& j)
 {
-    upload& up = *l.mpu;
-    std::string xml = "<CompleteMultipartUpload>";
-    for (size_t i = 0; i < up.etags.size(); ++i)
-        xml += "<Part><PartNumber>" + std::to_string(i + 1) + "</PartNumber><ETag>" + up.etags[i] + "</ETag></Part>";
-    xml += "</CompleteMultipartUpload>";
-    std::string query = "uploadId=";
-    socketley::http::url_encode_to(query, up.id, false);
-    // The length taken before the body is moved into the call, whose arguments may be read in any order.
-    const std::string length = std::to_string(xml.size());
-    std::vector<std::pair<std::string, std::string>> headers = {{"content-length", length},
-                                                                {"content-type", "application/xml"}};
-    if (const auto c = condition(t, up.j.path); !c.first.empty())
-        headers.push_back(c);
-    http_request rq = signed_request(t, "POST", up.j.path, query, std::move(headers), std::move(xml));
-    l.peer->exchange(std::move(rq), [this, &t, &l](http_answer a) {
-        if (!l.mpu)
-            return;
-        const job j = l.mpu->j;
-        // S3 may answer 200 and still say in the body that the upload failed.
+    std::string source = "/" + t.bucket + "/" + encode_key(key_of(j.from));
+    std::vector<std::pair<std::string, std::string>> headers = {
+        {"content-length", "0"},
+        {"x-amz-copy-source", std::move(source)},
+        {std::string(socketley::storage::move_header), "true"}};
+    l.peer->exchange(signed_request(t, "PUT", j.path, {}, std::move(headers)), [this, &t, &l, j](http_answer a) {
+        // S3 may answer a copy 200 and still say in the body that it failed.
         if (a.status / 100 != 2 || a.body.find("<Error>") != std::string::npos)
         {
-            abort_upload(t, l, {});
-            refused(t, l, j, a);
+            // Carried and removed as any change, which a target that cannot copy takes.
+            l.busy = false;
+            t.queue.push_back(job{'p', j.path, j.size, j.mtime_ns});
+            t.queue.push_back(job{'d', j.from, 0, 0});
             return;
         }
-        l.mpu.reset();
+        const bool moved = http_trim_ows(a.header(socketley::storage::moved_header)) == "true";
         carried(t, l, j, xml_text(a.body, "ETag"));
+        if (moved)
+        {
+            std::string why;
+            if (!m_index.gone(t.name, j.from, why))
+                note(why);
+            ++m_stats.moved;
+            return;
+        }
+        // Another S3 copied it: the old key goes as a removal does.
+        t.queue.push_front(job{'d', j.from, 0, 0});
     });
-}
-
-void sync_run::abort_upload(target& t, lane& l, const std::string& why)
-{
-    if (!l.mpu)
-        return;
-    const std::string id = l.mpu->id;
-    const job j = l.mpu->j;
-    l.mpu.reset();
-    // The parts sent are taken away rather than left to hold space until the storage expires them.
-    if (!id.empty() && l.peer && !l.peer->busy())
-    {
-        std::string query = "uploadId=";
-        socketley::http::url_encode_to(query, id, false);
-        l.peer->exchange(signed_request(t, "DELETE", j.path, query, {}), [](http_answer) {});
-    }
-    if (!why.empty())
-    {
-        l.busy = false;
-        note(why);
-        owe_retry();
-    }
 }
 
 void sync_run::remove(target& t, lane& l, const job& j)
@@ -1123,6 +1280,8 @@ void sync_run::pump(target& t)
             l.path = j.path;
             if (j.kind == 'p')
                 carry(t, l, j);
+            else if (j.kind == 'm')
+                move(t, l, j);
             else
                 remove(t, l, j);
         }
@@ -1163,10 +1322,14 @@ void sync_run::turn()
         if (m_rewalk)
         {
             m_changed.clear();
+            m_renamed.clear();
             begin_walk();
         }
-        else if (!m_changed.empty())
+        else if (!m_changed.empty() || !m_renamed.empty())
         {
+            for (const auto& [from, to] : m_renamed)
+                check_rename(from, to);
+            m_renamed.clear();
             for (const auto& rel : m_changed)
                 check_path(rel);
             m_changed.clear();
@@ -1667,6 +1830,10 @@ void sync_run::fetch_range(target& t, lane& l)
             fetch_end(t, l, false);
             return;
         }
+        // The time the file was last written where it was made (rclone's and the drives' x-amz-meta-mtime), given it here.
+        if (f.got == 0)
+            if (int64_t ns = 0; storage::parse_mtime_meta(http_trim_ows(a.header("x-amz-meta-mtime")), ns))
+                f.mtime_ns = ns;
         for (size_t off = 0; off < a.body.size();)
         {
             const ssize_t n = ::pwrite(f.fd, a.body.data() + off, a.body.size() - off, off_t(f.got + off));
@@ -1694,6 +1861,12 @@ void sync_run::fetch_end(target& t, lane& l, bool whole)
     l.busy = false;
     if (!f)
         return;
+    if (whole && f->fd >= 0 && f->mtime_ns >= 0)
+    {
+        const timespec times[2] = {{0, UTIME_OMIT}, {time_t(f->mtime_ns / 1000000000), long(f->mtime_ns % 1000000000)}};
+        if (::futimens(f->fd, times) != 0)
+            note(f->rel + ": giving it its time failed: " + std::strerror(errno));
+    }
     // Synced through the ring, so the lane brings its next file while the disk takes this one.
     if (whole && f->fd >= 0 && !m_stopped)
     {
