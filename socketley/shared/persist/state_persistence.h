@@ -106,6 +106,8 @@ struct runtime_config
     bool managed = false;
     std::string exec_path;
     int32_t pid = 0;  // PID of external process (0 = unknown)
+    // What tells that process from a later one of the same number (process_identity.h); empty in a file of before.
+    std::string pid_identity;
 
     // Server/Client
     uint8_t mode = 0;       // server_mode or client_mode

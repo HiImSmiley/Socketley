@@ -8,6 +8,7 @@
 #include "raft_host.h"
 #include "type_manifest.h"
 #include "../shared/loop/event_loop.h"
+#include "../shared/runtime/process_identity.h"
 #include "../shared/runtime/runtime_manager.h"
 #include "../shared/util/logging.h"
 #include "../shared/persist/paths.h"
@@ -467,6 +468,8 @@ static void restore_runtimes(state_persistence& persistence,
     // separate loops over the same list and a state file cannot say "and this
     // one did not come up".
     std::unordered_set<std::string, string_hash, string_equal> scriptless;
+    // Attached runtimes whose process is not the one that attached any more: left stopped, as nothing serves them.
+    std::unordered_set<std::string, string_hash, string_equal> gone;
 
     // Pass 1: Create all runtimes and apply configs
     for (const auto& cfg : configs)
@@ -538,8 +541,16 @@ static void restore_runtimes(state_persistence& persistence,
                 instance->mark_managed(cfg.exec_path);
             else
                 instance->mark_external();
+            // Its process only while it is still that process: after a restart the number may be anyone's, and a
+            // state file of before the identity was kept names none, so its pid is not taken either.
             if (cfg.pid > 0)
-                instance->set_pid(static_cast<pid_t>(cfg.pid));
+            {
+                const auto pid = static_cast<pid_t>(cfg.pid);
+                if (const int fd = cfg.pid_identity.empty() ? -1 : socketley::open_process(pid, cfg.pid_identity); fd >= 0)
+                    instance->hold_process(pid, fd, cfg.pid_identity);
+                else if (!cfg.managed)
+                    gone.insert(cfg.name);
+            }
         }
 
         // The common fields from the one list, because the second copy that
@@ -600,7 +611,7 @@ static void restore_runtimes(state_persistence& persistence,
 
         // Its script did not load, and pass 1 said so and marked it.  Starting
         // it here would be the very thing that refusal was for.
-        if (scriptless.count(cfg.name))
+        if (scriptless.count(cfg.name) || gone.count(cfg.name))
             continue;
 
         // Named, because a daemon restoring several runtimes would otherwise

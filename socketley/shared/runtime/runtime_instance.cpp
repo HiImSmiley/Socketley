@@ -1,6 +1,7 @@
 #include <malloc.h>
 #include <climits>
 #include "runtime_instance.h"
+#include "process_identity.h"
 #include "stats_text.h"
 #include "../net/dns_cache_reads.h"
 #include "../ipc/worker_env.h"
@@ -40,7 +41,11 @@ runtime_instance::runtime_instance(runtime_type type, std::string_view name)
     m_state_log.set_label("--log");
 }
 
-runtime_instance::~runtime_instance() = default;
+runtime_instance::~runtime_instance()
+{
+    if (m_pidfd >= 0)
+        ::close(m_pidfd);
+}
 
 void runtime_instance::tick_handler::on_cqe(struct io_uring_cqe* cqe)
 {
@@ -208,6 +213,10 @@ bool runtime_instance::start(event_loop& loop)
     {
         if (m_managed && !m_exec_path.empty())
         {
+            // The child a killed daemon left behind is still this runtime's while its pidfd is held: asked to go, so
+            // the one started now is not a second beside it.
+            if (m_pidfd >= 0)
+                socketley::signal_process(m_pidfd, SIGTERM);
             // Reap any zombie from a previous stop() before forking a new child
             if (m_pid > 0)
                 waitpid(m_pid, nullptr, WNOHANG);
@@ -241,7 +250,7 @@ bool runtime_instance::start(event_loop& loop)
                 execve(path, argv, child_env.envp());
                 _exit(127);
             }
-            m_pid = child;
+            hold_process(child, socketley::open_process(child), socketley::process_identity(child));
         }
         store_state(runtime_running);
         m_start_time = std::chrono::system_clock::now();
@@ -333,7 +342,12 @@ bool runtime_instance::stop(event_loop& loop)
     {
         if (m_pid > 0)
         {
-            kill(m_pid, SIGTERM);   // ask the external process to shut down
+            // Asked to shut down through its pidfd: a number alone may be another process's by now, and only a
+            // child of this daemon not yet reaped keeps its number.
+            if (m_pidfd >= 0)
+                socketley::signal_process(m_pidfd, SIGTERM);
+            else if (m_managed)
+                kill(m_pid, SIGTERM);
             if (m_managed)
                 waitpid(m_pid, nullptr, WNOHANG);  // reap immediately if already dead
         }
@@ -1013,7 +1027,18 @@ bool runtime_instance::is_lua_created() const { return m_lua_created; }
 // order.
 void runtime_instance::mark_external() { m_external = true; m_out_of_process = false; }
 bool runtime_instance::is_external() const { return m_external; }
-void runtime_instance::set_pid(pid_t pid) { m_pid = pid; }
+void runtime_instance::set_pid(pid_t pid) { hold_process(pid, -1, {}); }
+
+void runtime_instance::hold_process(pid_t pid, int pidfd, std::string identity)
+{
+    if (m_pidfd >= 0)
+        ::close(m_pidfd);
+    m_pid = pid;
+    m_pidfd = pidfd;
+    m_pid_identity = std::move(identity);
+}
+
+bool runtime_instance::process_gone() const { return socketley::process_ended(m_pidfd); }
 pid_t runtime_instance::get_pid() const { return m_pid; }
 void runtime_instance::set_shard_pid(uint32_t shard, pid_t pid)
 {

@@ -9,6 +9,8 @@
 #include "../shared/runtime/type_registry.h"
 #include "../shared/runtime/stats_text.h"
 #include "../shared/loop/event_loop.h"
+#include "../shared/net/scoped_fd.h"
+#include "../shared/runtime/process_identity.h"
 #include "../shared/runtime/runtime_manager.h"
 #include "../shared/runtime/runtime_definitions.h"
 #include "../shared/util/time_format.h"
@@ -7519,6 +7521,9 @@ int daemon_handler::cmd_attach(ipc_connection* conn, const parsed_args& pa)
 
     // Parse optional flags (need --managed and --pid early for re-attach check)
     pid_t pid = 0;
+    // Opened before the pid's owner is judged, so the process judged is the one held and later signalled.
+    scoped_fd pidfd;
+    std::string pid_identity;
     std::string owner_name;
     for (size_t i = 4; i < pa.count; ++i)
     {
@@ -7532,6 +7537,13 @@ int daemon_handler::cmd_attach(ipc_connection* conn, const parsed_args& pa)
             if (e != std::errc{} || p != sv.data() + sv.size() || pid <= 0)
             {
                 conn->write_buf = "invalid pid: " + std::string(sv) + "\n";
+                return 1;
+            }
+            pidfd.reset(socketley::open_process(pid));
+            pid_identity = socketley::process_identity(pid);
+            if (!pidfd || pid_identity.empty())
+            {
+                conn->write_buf = "no process " + std::string(sv) + " to attach to\n";
                 return 1;
             }
             if (const std::string msg = attach_pid_refusal(conn->fd, pid); !msg.empty())
@@ -7578,7 +7590,7 @@ int daemon_handler::cmd_attach(ipc_connection* conn, const parsed_args& pa)
             // Re-attach: update port/pid on existing managed runtime
             existing->set_port(port);
             if (pid > 0)
-                existing->set_pid(pid);
+                existing->hold_process(pid, pidfd.release(), std::move(pid_identity));
             if (!owner_name.empty())
                 existing->set_owner(owner_name);
             if (m_persistence)
@@ -7622,7 +7634,7 @@ int daemon_handler::cmd_attach(ipc_connection* conn, const parsed_args& pa)
     if (!owner_name.empty())
         inst->set_owner(owner_name);
     if (pid > 0)
-        inst->set_pid(pid);
+        inst->hold_process(pid, pidfd.release(), std::move(pid_identity));
 
     // Mark as external — must come before start() so it skips io_uring setup
     inst->mark_external();
@@ -9847,6 +9859,15 @@ void daemon_handler::check_managed_health()
     std::shared_lock lock(m_manager.mutex);
     for (auto& [name, inst] : m_manager.list())
     {
+        // An attached runtime whose process has ended is stopped, where `ls` showed it up for as long as the daemon ran.
+        if (inst->is_external() && !inst->is_managed() && inst->get_state() == runtime_running && inst->process_gone())
+        {
+            lock.unlock();
+            inst->stop(m_loop);
+            if (m_persistence)
+                m_persistence->save_runtime(inst.get());
+            return;
+        }
         if (!inst->is_managed() || inst->get_state() != runtime_running)
             continue;
         pid_t pid = inst->get_pid();

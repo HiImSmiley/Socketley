@@ -248,7 +248,8 @@ key_kind kind_of(std::string_view schema_kind)
 
 bool volatile_key(std::string_view key)
 {
-    static constexpr std::string_view keys[] = {"name", "id", "type", "was_running", "owner", "pid", "shard_index",
+    static constexpr std::string_view keys[] = {"name", "id", "type", "was_running", "owner", "pid", "pid_identity",
+                                                "shard_index",
                                                 "mesh_wired", "managed", "exec_path", "child_policy", "companion_path",
                                                 "external_runtime", "cluster_replica"};
     return std::find(std::begin(keys), std::end(keys), key) != std::end(keys);

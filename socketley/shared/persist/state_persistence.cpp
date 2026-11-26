@@ -841,6 +841,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         cfg.managed = instance->is_managed();
         cfg.exec_path = instance->get_exec_path();
         cfg.pid = static_cast<int32_t>(instance->get_pid());
+        cfg.pid_identity = instance->get_pid_identity();
         if (!cfg.managed)
             cfg.was_running = false;  // prevent daemon from trying to re-bind on restart
     }
@@ -1393,6 +1394,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         }
         if (cfg.pid > 0)
             append_int_field("pid", cfg.pid);
+        if (cfg.pid > 0 && !cfg.pid_identity.empty())
+            append_str_field("pid_identity", cfg.pid_identity);
     }
 
     // Type-specific
@@ -2073,6 +2076,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
     cfg.managed = json_get_bool(d, "managed");
     cfg.exec_path = json_get_string(d, "exec_path");
     cfg.pid = static_cast<int32_t>(json_get_int(d, "pid"));
+    cfg.pid_identity = json_get_string(d, "pid_identity");
 
     // Type-specific
     switch (cfg.type)

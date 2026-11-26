@@ -76,7 +76,7 @@ constexpr std::string_view reserved_keys[] = {
     "write_buffer", "write-buffer", "read_buffer", "read-buffer",
     "drain", "reconnect", "connections", "tls", "cert_path", "key_path", "ca_path", "target",
     "cache_name", "group", "owner", "child_policy", "shards", "shard_index",
-    "cpus", "external_runtime", "managed", "exec_path", "pid",
+    "cpus", "external_runtime", "managed", "exec_path", "pid", "pid_identity",
     "mode", "send_to", "udp", "master_pw", "http_dir", "http_cache", "no_inject",
     "upstreams", "protocol", "strategy", "backends", "health_check",
     "health_interval", "health_path", "health_threshold", "circuit_threshold", "root", "fastcgi_root", "index", "fallback", "lua_pages", "partitions", "auto_create", "keep_forever", "compress",

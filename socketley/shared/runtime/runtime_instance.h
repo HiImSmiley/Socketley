@@ -548,6 +548,12 @@ public:
     bool is_external() const;
     void set_pid(pid_t pid);
     pid_t get_pid() const;
+    // The process an external runtime is, held by `pidfd` (taken over, -1 for none) and named by `identity`
+    // (process_identity.h), so stop() signals that process or nobody, never a later one given its number.
+    void hold_process(pid_t pid, int pidfd, std::string identity);
+    std::string_view get_pid_identity() const { return m_pid_identity; }
+    // Whether the process held has ended; false for none held.
+    bool process_gone() const;
 
     // The process each shard runs in, 0 where none does, kept for the metrics thread to read while the loop changes it.
     void set_shard_pid(uint32_t shard, pid_t pid);
@@ -1185,6 +1191,9 @@ private:
     bool m_endpoint_live{true};
     std::string m_exec_path;
     pid_t m_pid = 0;           // PID of external process (used by stop() to send SIGTERM)
+    // A pidfd on that process and what names it across a restart; stop() signals through the pidfd.
+    int m_pidfd = -1;
+    std::string m_pid_identity;
     std::array<std::atomic<pid_t>, max_shards> m_shard_pids{};
     child_policy m_child_policy = child_policy::stop;
 
