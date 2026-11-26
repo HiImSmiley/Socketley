@@ -2094,13 +2094,21 @@ void storage_run::ui_users(const std::shared_ptr<conn>& c)
             m_asker = std::make_unique<socketley::runtime_asker>(mgr->requests(), std::string(m_owner.get_name()));
         std::string line = q;
         std::replace(line.begin(), line.end(), '\n', ' ');
+        // The idp is told who asks, and answers what a user may see of the others, as often as /users lets one search.
+        std::string asker = c->user->id;
+        std::replace(asker.begin(), asker.end(), '\n', ' ');
         std::weak_ptr<conn> weak = c;
         const bool asked = m_asker->ask(
-            m_owner.get_idp(), std::string(socketley::idp::command_marker) + "find-users\n" + line + "\n10",
+            m_owner.get_idp(), std::string(socketley::idp::command_marker) + "find-users\n" + line + "\n10\n" + asker,
             [this, weak](request_status st, std::string_view reply) {
                 auto cc = weak.lock();
                 if (!cc || cc->dead)
                     return;
+                if (st == request_status::ok && reply == socketley::idp::people_slow_down)
+                {
+                    app_reply(cc, 429, "Too many searches of people; wait a minute.\n");
+                    return;
+                }
                 socketley::json::jvalue d;
                 if (st != request_status::ok || reply.starts_with("error") ||
                     !socketley::json::json_reader(reply).document(d))
@@ -2113,10 +2121,6 @@ void storage_run::ui_users(const std::shared_ptr<conn>& c)
                 if (const auto* list = socketley::json::member(d, "users"); list && list->k == socketley::json::jvalue::kind::array)
                     for (const auto& u : list->items)
                     {
-                        const auto* hidden = socketley::json::member(u, "hidden");
-                        const auto* disabled = socketley::json::member(u, "disabled");
-                        if ((hidden && hidden->b) || (disabled && disabled->b))
-                            continue;
                         o += first ? "{\"id\":" : ",{\"id\":";
                         first = false;
                         o += socketley::json::quote(socketley::json::string_of(u, "username"));

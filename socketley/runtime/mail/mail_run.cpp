@@ -3755,7 +3755,7 @@ void mail_run::trace(const std::string& id, const std::string& from, const std::
                  .c_str());
 }
 
-void mail_run::web_people(std::string q, std::function<void(int, std::string)> done)
+void mail_run::web_people(const std::string& user, std::string q, std::function<void(int, std::string)> done)
 {
     auto* mgr = m_owner.get_runtime_manager();
     if (m_owner.get_idp().empty() || !mgr)
@@ -3771,14 +3771,21 @@ void mail_run::web_people(std::string q, std::function<void(int, std::string)> d
     }
     if (!m_asker)
         m_asker = std::make_unique<socketley::runtime_asker>(mgr->requests(), std::string(m_owner.get_name()));
-    // The idp answers as to an operator; what one user may see of another is kept: no account hidden or disabled,
-    // and the address the mailboxes give a user name, not the account's own e-mail.
+    // The idp is told who asks, and answers what a user may see of the others, found by their names alone and as
+    // often as its own /users lets one search; the address is the one the mailboxes give a user name.
     const std::string domain = m_domains.empty() ? std::string() : m_domains.front();
     auto once = std::make_shared<std::function<void(int, std::string)>>(std::move(done));
+    std::string asker = user;
+    std::replace(asker.begin(), asker.end(), '\n', ' ');
     const bool asked = m_asker->ask(
-        m_owner.get_idp(), std::string(socketley::idp::command_marker) + "find-users\n" + q + "\n10",
+        m_owner.get_idp(), std::string(socketley::idp::command_marker) + "find-users\n" + q + "\n10\n" + asker,
         [once, domain](request_status st, std::string_view reply) {
             socketley::json::jvalue d;
+            if (st == request_status::ok && reply == socketley::idp::people_slow_down)
+            {
+                (*once)(429, "{\"error\":\"too many searches of people; wait a minute\"}");
+                return;
+            }
             if (st != request_status::ok || reply.starts_with("error") || !socketley::json::json_reader(reply).document(d))
             {
                 (*once)(502, "{\"error\":\"the identity provider did not answer\"}");
@@ -3789,10 +3796,8 @@ void mail_run::web_people(std::string q, std::function<void(int, std::string)> d
             if (const auto* list = socketley::json::member(d, "users"); list && list->k == socketley::json::jvalue::kind::array)
                 for (const auto& u : list->items)
                 {
-                    const auto* hidden = socketley::json::member(u, "hidden");
-                    const auto* disabled = socketley::json::member(u, "disabled");
                     const std::string name(socketley::json::string_of(u, "username"));
-                    if ((hidden && hidden->b) || (disabled && disabled->b) || name.empty())
+                    if (name.empty())
                         continue;
                     const std::string email = name.find('@') != std::string::npos || domain.empty() ? name : name + "@" + domain;
                     o += first ? "{\"name\":" : ",{\"name\":";

@@ -4127,16 +4127,20 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         return;
     }
     const std::string action = args[0];
-    // A script's people search (socketley.idp.find_users): `find-users <text> <limit>`, seen as an admin sees it.
+    // `find-users <text> <limit> [<who asks>]`: a script's search (socketley.idp.find_users) sees what an admin sees; a
+    // runtime asking for one of its users names them, who sees what /users shows a user and asks as often.
     if (action == "find-users")
     {
         size_t limit = 10;
         if (args.size() > 2)
             std::from_chars(args[2].data(), args[2].data() + args[2].size(), limit);
+        const bool for_user = args.size() > 3 && !args[3].empty();
         std::string out, why;
         if (!m_owner.get_search_builtin())
             out = "error: " + std::string(m_owner.get_name()) + " keeps no people search; edit it with --search-builtin";
-        else if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
+        else if (for_user && !m_people.may_search("asked:" + args[3], wall::now_ms()))
+            out = std::string(people_slow_down);
+        else if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, !for_user, out, why))
             out = "error: people search failed: " + why;
         answer_command(ticket, out);
         return;

@@ -104,7 +104,7 @@ public:
     spool& queue() { return m_spool; }
     // The webmail's filter rules, the Sieve script "webmail" (jmap_session::hooks::filters), off the loop.
     void web_filters(const std::string& user, std::optional<std::string> script, std::function<void(int, std::string)> done);
-    void web_people(std::string q, std::function<void(int, std::string)> done);
+    void web_people(const std::string& user, std::string q, std::function<void(int, std::string)> done);
     // What a mail client is told of how to reach the mailbox of `email` (jmap_session::hooks::client_setup).
     std::string client_setup(std::string_view kind, const std::string& email) const;
     // A message of `user`'s, at `key`, learned by the spam filter as spam or not, on whichever shard it was moved.
@@ -321,9 +321,9 @@ private:
         {
             run->web_filters(user, std::move(script), std::move(done));
         }
-        void people(const std::string& /*user*/, std::string q, std::function<void(int, std::string)> done) override
+        void people(const std::string& user, std::string q, std::function<void(int, std::string)> done) override
         {
-            run->web_people(std::move(q), std::move(done));
+            run->web_people(user, std::move(q), std::move(done));
         }
         void push(const std::string& url, const std::string& p256dh, const std::string& auth, std::string body) override
         {

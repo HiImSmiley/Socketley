@@ -65,6 +65,8 @@ namespace socketley::idp
 
 // What marks a request channel payload as a `socketley idp-user` command, its arguments a line each after it.
 inline constexpr std::string_view command_marker = "\x02skl-idp\n";
+// What find-users answers a user who searched too often in a minute.
+inline constexpr std::string_view people_slow_down = "error: too many searches of people; wait a minute";
 
 // What marks a request channel payload as one shard's question to another.
 inline constexpr std::string_view cross_marker = "\x02skl-idp-shard\n";
