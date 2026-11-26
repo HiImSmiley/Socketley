@@ -20,12 +20,15 @@ namespace
 struct zlib
 {
     using compress2_fn = int (*)(uint8_t*, unsigned long*, const uint8_t*, unsigned long, int);
+    using bound_fn = unsigned long (*)(unsigned long);
     void*        lib{dlopen("libz.so.1", RTLD_NOW)};
     compress2_fn compress2{lib ? reinterpret_cast<compress2_fn>(dlsym(lib, "compress2")) : nullptr};
+    bound_fn     bound{lib ? reinterpret_cast<bound_fn>(dlsym(lib, "compressBound")) : nullptr};
 
     std::string deflate(const std::string& in, int level) const
     {
-        unsigned long n = in.size() + in.size() / 1000 + 64;
+        // The library's own bound: zlib-ng's level 1 grows noise by ~12 %, past what zlib's would need.
+        unsigned long n = bound ? bound(in.size()) : in.size() + in.size() / 1000 + 64;
         std::string out(n, '\0');
         if (compress2(reinterpret_cast<uint8_t*>(out.data()), &n, reinterpret_cast<const uint8_t*>(in.data()),
                       in.size(), level) != 0)
