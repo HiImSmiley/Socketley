@@ -15894,8 +15894,10 @@ Nextcloud's clients (the desktop client and
 .BR nextcloudcmd ,
 the Android and iOS apps) connect to the storage's address as to a Nextcloud
 server: status.php, OCS's capabilities and user, Login Flow v2 (a page of the
-storage where the user gives an access key and its secret, or a user and its
-password, which the app is given), and
+storage where the user gives an access key and its secret, a user and its
+password, or the user's drive password of the
+.B \-\-idp
+runtime, which the app is given), and
 .BI /remote.php/dav/files/ user /
 (and
 .BR /remote.php/webdav/ ),
@@ -15914,9 +15916,24 @@ named
 .B index.php
 or
 .B remote.php
-is Nextcloud's. The trash and versions views are answered empty (the drives'
-.B #recycle
-and Previous Versions hold them).
+is Nextcloud's. The trash
+.RB ( /remote.php/dav/trashbin/ \fIuser\fB/trash )
+lists the deleted files of the user's buckets that keep versions; a MOVE of one
+brings it back and a DELETE removes it with all its versions. A file's versions
+.RB ( /remote.php/dav/versions/ \fIuser\fB/versions/ \fIfileid\fR)
+are its earlier versions, read with GET and made the file's again by a COPY to
+.BR restore/target .
+A preview
+.RB ( /index.php/core/preview?fileId= ...)
+is the still
+.B /~media/
+makes of a picture or a video. Over
+.BR /~dav/ ,
+a user of the
+.B \-\-idp
+runtime signs in with Basic and a drive password of it
+.RB ( "socketley idp-user" " " \fIidp\fB " drive-password" ),
+which the idp checks; its answer stands five minutes.
 .PP
 With
 .BR \-\-smb ,

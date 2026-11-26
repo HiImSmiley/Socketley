@@ -507,6 +507,49 @@ void storage_run::login_missed(conn& c)
     m_misses.missed(miss_key(c), std::chrono::steady_clock::now());
 }
 
+storage_run::idp_basic_verdict storage_run::idp_basic(const std::shared_ptr<conn>& c, std::string_view user,
+                                                       std::string_view password, auth_verdict& v)
+{
+    // Only where an idp is named, and over HTTP/1, whose connection reads nothing more while the request waits.
+    if (std::string(m_owner.get_idp()).empty() || c->ph != phase::head || user.empty() || password.empty())
+        return idp_basic_verdict::refused;
+    const std::string id = sha256_hex(std::string(user) + '\0' + std::string(password));
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    if (const auto it = m_idp_basic.find(id); it != m_idp_basic.end())
+    {
+        if (it->second.second > now)
+        {
+            v = m_auth->authorize_identity(it->second.first);
+            return v.allowed ? idp_basic_verdict::taken : idp_basic_verdict::refused;
+        }
+        m_idp_basic.erase(it);
+    }
+    if (c->idp_refused_basic == id)
+        return idp_basic_verdict::refused;
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    fs::who w;
+    w.address = c->peer;
+    w.protocol = "webdav";
+    std::weak_ptr<conn> weak = c;
+    m_fs_backing->check_password(w, std::string(user), std::string(password), [this, weak, id](fs::ntlm_check r)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (r.ok && !r.username.empty())
+        {
+            if (m_idp_basic.size() >= 10000)
+                m_idp_basic.clear();
+            m_idp_basic[id] = {r.username, static_cast<int64_t>(m_store.now_ms()) + 300000};
+        }
+        else
+            cc->idp_refused_basic = id;
+        dispatch(cc);
+    });
+    return idp_basic_verdict::pending;
+}
+
 bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view realm)
 {
     const std::string_view h = c->req.header("authorization");
@@ -535,6 +578,15 @@ bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view rea
             v = m_auth->authorize_basic(name, secret);
             if (!v.allowed)
                 v = m_auth->authorize_password(name, secret);
+            if (!v.allowed)
+                switch (idp_basic(c, name, secret, v))
+                {
+                    case idp_basic_verdict::pending:
+                        return false;
+                    case idp_basic_verdict::taken:
+                    case idp_basic_verdict::refused:
+                        break;
+                }
         }
         else
             v.allowed = false;

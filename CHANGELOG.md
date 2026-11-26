@@ -118,6 +118,9 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A user of a storage's `--idp` runtime signs in to `/~dav/` and the Nextcloud clients with a drive
+  password of it (Basic, and Login Flow v2's form), as SMB, NFS, SFTP and FTP took one already; the
+  idp checks it and its answer stands five minutes.
 - The Nextcloud clients' trash, versions and previews over a storage drive: `remote.php/dav/trashbin`
   lists the deleted files of the user's versioned buckets, restores one (MOVE) and deletes one or
   all for good (DELETE); `remote.php/dav/versions` lists a file's earlier versions, reads one and

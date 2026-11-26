@@ -17,6 +17,7 @@
 #include "s3_names.h"
 #include "storage_dav.h"
 #include "storage_fs.h"
+#include "storage_instance.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/persist/replaced_file.h"
@@ -352,22 +353,45 @@ void storage_run::nc_body(const std::shared_ptr<conn>& c)
     auth_verdict v = m_auth ? m_auth->authorize_basic(user, password) : auth_verdict{};
     if (m_auth && !v.allowed)
         v = m_auth->authorize_password(user, password);
-    if (!m_auth || !v.allowed || user.empty() || user.find('\n') != std::string::npos ||
-        password.find('\n') != std::string::npos)
+    const bool usable = m_auth && !user.empty() && user.find('\n') == std::string::npos &&
+                        password.find('\n') == std::string::npos;
+    const auto grant = [this, action, token = t.rest, user, password](const std::shared_ptr<conn>& cc, bool ok)
     {
-        login_missed(*c);
-        app_reply(c, 403, login_page(action, "That user and password are not taken here. Try again."),
+        if (!ok)
+        {
+            login_missed(*cc);
+            app_reply(cc, 403, login_page(action, "That user and password are not taken here. Try again."),
+                      "text/html; charset=utf-8");
+            return;
+        }
+        if (!socketley::replace_file(nc_login_path(token), "ok\n" + user + "\n" + password, socketley::durability::none))
+        {
+            app_reply(cc, 503, "The sign-in could not be kept; try again.\n");
+            return;
+        }
+        app_reply(cc, 200, "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;margin:4rem auto;max-width:24rem\">"
+                           "<h1>Connected</h1><p>The app may reach your files now. You can close this window.</p></body></html>",
                   "text/html; charset=utf-8");
-        return;
-    }
-    if (!socketley::replace_file(nc_login_path(t.rest), "ok\n" + user + "\n" + password, socketley::durability::none))
+    };
+    if (v.allowed || !usable || std::string(m_owner.get_idp()).empty())
     {
-        app_reply(c, 503, "The sign-in could not be kept; try again.\n");
+        grant(c, v.allowed && usable);
         return;
     }
-    app_reply(c, 200, "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;margin:4rem auto;max-width:24rem\">"
-                      "<h1>Connected</h1><p>The app may reach your files now. You can close this window.</p></body></html>",
-              "text/html; charset=utf-8");
+    // A drive password of the --idp runtime, which the app then signs in with over Basic as well.
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    fs::who w;
+    w.address = c->peer;
+    w.protocol = "webdav";
+    std::weak_ptr<conn> weak = c;
+    m_fs_backing->check_password(w, user, password, [this, weak, grant](fs::ntlm_check r)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        grant(cc, r.ok && !r.username.empty() && m_auth->authorize_identity(r.username).allowed);
+    });
 }
 
 void storage_run::nc_history(const std::shared_ptr<conn>& c, const nextcloud::target& t)

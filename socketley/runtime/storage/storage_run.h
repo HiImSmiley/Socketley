@@ -635,6 +635,8 @@ struct conn
     // Signed in by the --idp runtime's cookie rather than this storage's own.
     bool        by_idp{false};
     bool        by_idp_refused{false};
+    // The Basic credentials (their hash) the idp refused as a drive password, for this request's second dispatch.
+    std::string idp_refused_basic;
     // The S3 error code the answer carries, for the access log.
     std::string error_code;
     // Given the answer before it is sent, by an application that turns an S3 answer into its own; it sends it on.
@@ -1334,6 +1336,11 @@ public:
     // HTTP Basic credentials, the web interface's session cookie, or none on a runtime that takes none; false after
     // answering 401.
     bool app_login(const std::shared_ptr<conn>& c, std::string_view realm);
+    // A Basic sign-in with a drive password of the --idp runtime, which only the idp can check: taken from an
+    // answer of the last few minutes, or the request waits for one and is dispatched again (pending).
+    enum class idp_basic_verdict : uint8_t { taken, refused, pending };
+    idp_basic_verdict idp_basic(const std::shared_ptr<conn>& c, std::string_view user, std::string_view password,
+                                auth_verdict& v);
     // A WebDAV path that begins with a share's name made the share's view (conn::dav_share), false when it was
     // answered: a share not offered to this request. A Destination's share is the request's own, or refused.
     bool dav_route(const std::shared_ptr<conn>& c);
@@ -1896,6 +1903,9 @@ private:
     shard_node        m_node;
     // The network drives: the store as the file layer sees it, and SMB's port.
     std::shared_ptr<storage_backing> m_fs_backing;
+    // Drive passwords the --idp runtime took over Basic, by the hash of user and password: the account's username and
+    // until when the answer stands (five minutes, so a revoked device is out within them).
+    std::unordered_map<std::string, std::pair<std::string, int64_t>> m_idp_basic;
     std::shared_ptr<smb::listener>   m_smb;
     std::shared_ptr<smb::smb_counters> m_smb_counters;
     // NFS's port, on shard 0 (nfs/nfs_listener.h).
