@@ -120,24 +120,33 @@ import socket, sys, time
 port = int(sys.argv[1]); n = 24; quiet = 6
 subs, idle = [], []
 for _ in range(n):
-    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(2)
+    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(15)
     s.sendall(b'subscribe ch\n'); s.recv(100); subs.append(s)
 # Connected, never subscribed.  A subscribe that had been fanned out would have
 # registered somebody else's descriptor number on the shards these landed on.
 for _ in range(quiet):
     s = socket.create_connection(('127.0.0.1', port)); s.settimeout(2); idle.append(s)
 
-pub = socket.create_connection(('127.0.0.1', port)); pub.settimeout(4)
+pub = socket.create_connection(('127.0.0.1', port)); pub.settimeout(15)
 pub.sendall(b'publish ch hello\n')
 reported = pub.recv(100).decode().strip()
-time.sleep(0.7)
 
+# Each subscriber read until its message is there or 15 s are gone (the RESP round below too); the never-subscribed
+# ones after, each given 2 s to show a stray.
 reached = deliveries = 0
+end = time.time() + 15
 for s in subs:
-    try:
-        c = s.recv(65536).count(b'message ch hello')
-    except socket.timeout:
-        c = 0
+    buf = b''
+    while b'message ch hello' not in buf and time.time() < end:
+        s.settimeout(max(0.05, end - time.time()))
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        buf += d
+    c = buf.count(b'message ch hello')
     if c: reached += 1
     deliveries += c
 strays = 0
@@ -205,16 +214,28 @@ import socket, sys, time
 port = int(sys.argv[1]); n = 16
 subs = []
 for _ in range(n):
-    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(2)
+    # Timeouts a loaded machine keeps: at 2 s a subscribe's answer missed it in the full pair, and the script died
+    # before it printed (reported '' reached  deliveries  of).
+    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(15)
     s.sendall(b'*2\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n'); s.recv(200); subs.append(s)
-pub = socket.create_connection(('127.0.0.1', port)); pub.settimeout(4)
+pub = socket.create_connection(('127.0.0.1', port)); pub.settimeout(15)
 pub.sendall(b'*3\r\n$7\r\npublish\r\n$2\r\nch\r\n$5\r\nhello\r\n')
 reported = pub.recv(100).decode().strip()
-time.sleep(0.7)
+# Each subscriber read until its message is there or 15 s are gone, not once after a fixed 0.7 s.
 reached = deliveries = 0
+end = time.time() + 15
 for s in subs:
-    try: c = s.recv(65536).count(b'hello')
-    except socket.timeout: c = 0
+    buf = b''
+    while b'hello' not in buf and time.time() < end:
+        s.settimeout(max(0.05, end - time.time()))
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        buf += d
+    c = buf.count(b'hello')
     if c: reached += 1
     deliveries += c
 for s in subs: s.close()

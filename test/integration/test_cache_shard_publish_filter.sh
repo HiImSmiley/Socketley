@@ -94,8 +94,10 @@ crossings() {
 CHURN=$(python3 - "$P4" <<'PY'
 import socket, sys, time, random
 port = int(sys.argv[1])
+# Timeouts a loaded machine keeps: at 3 s a publish's answer missed it in the full pair, and the script died in the
+# last round (count  reached  strays).
 def conn():
-    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(3); return s
+    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(15); return s
 def sub(s, ch):
     s.sendall(b'subscribe %s\n' % ch); s.recv(100)
 def drain(socks, want, deadline=2.0):
@@ -121,9 +123,10 @@ def publish(pub, ch, msg):
 def round_(name, pub, ch, subs, others, expect_count):
     time.sleep(0.2)
     n = publish(pub, ch, name.encode())
-    got = drain(subs, 1)
+    # Up to 10 s for the subscribers to have it; the 2 s as before for the others to show a stray.
+    got = drain(subs, 1, 10.0)
     reached = sum(1 for s in subs if got[s].count(b'message %s %s' % (ch, name.encode())) == 1)
-    stray = drain(others, 1) if others else {}
+    stray = drain(others, 1, 2.0) if others else {}
     strays = sum(1 for s in others if b'message ' in stray.get(s, b''))
     print('%s %d %d/%d %d' % (name, n, reached, len(subs), strays))
 random.seed(7)
