@@ -169,7 +169,14 @@ th = threading.Thread(target=opener); th.start()
 time.sleep(0.3)
 o, _ = d.open("tree", access=READ | DELETE, options=CreateOptions.FILE_DIRECTORY_FILE)
 name = "moved".encode("utf-16-le")
-print("tree_rename=%x" % d.set_info(o, 1, 10, struct.pack("<B7xQI", 0, 0, len(name)) + name))
+# A folder with a file open under it is not renamed (ACCESS_DENIED, as Windows has it and smbtorture's
+# smb2.rename checks): tried again, as the Finder and Explorer do, until the other client's open is closed.
+for _ in range(200):
+    st = d.set_info(o, 1, 10, struct.pack("<B7xQI", 0, 0, len(name)) + name)
+    if st != 0xC0000022:
+        break
+    time.sleep(0.01)
+print("tree_rename=%x" % st)
 o.close()
 time.sleep(0.5)
 stop.append(1); th.join()
@@ -197,7 +204,7 @@ check "an object id of 64 bytes" "$(v objectid)" "0:64"
 check "kept through a rename" "$(v objectid_kept)" 1
 check "no compression" "$(v get_compression)" "0:0000"
 check "SET_COMPRESSION of none is taken" "$(v set_compression_none)" 0
-check "and of LZNT1 refused" "$(v set_compression_lznt1)" c0000010
+check "and of LZNT1 refused as not supported (a volume that compresses nothing)" "$(v set_compression_lznt1)" c00000bb
 check "snapshots into 15 bytes is INVALID_PARAMETER" "$(v snapshots_15)" c000000d
 check "into 16 it answers" "$(v snapshots_16)" 0
 check "a regular file is no reparse point" "$(v reparse)" c0000275
