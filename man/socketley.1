@@ -23289,7 +23289,10 @@ and a time), aliases, and
 .B /keys
 with Typesense's scoped keys, whose embedded
 .B filter_by
-joins every search's. A search runs as a Meilisearch search of the same index,
+joins every search's; a scoped key only searches, only where its parent key may do nothing but search, and not past
+its
+.BR expires_at .
+A search runs as a Meilisearch search of the same index,
 so keys, tenant tokens and rights hold alike; a
 .B sort_by
 without
@@ -23364,7 +23367,10 @@ fusing their ranked lists by reciprocal rank),
 (the first hit of each value of a field),
 .B suggest
 (term: words within two edits that live documents hold), scroll and point in
-time. The Query DSL:
+time. A scroll or point in time is read, searched and freed only with the credential that opened it, at most 500 of
+each are open (429 past them), a
+.B keep_alive
+is at most 24 hours (400 past it), and the open scrolls hold at most five million hits. The Query DSL:
 .BR match ,
 .BR match_phrase ,
 .BR match_phrase_prefix ,
