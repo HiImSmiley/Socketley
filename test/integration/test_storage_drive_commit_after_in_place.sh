@@ -2,7 +2,7 @@
 # Integration test: a commit made in place is the file's last commit to the commit after it -- not another client's
 # change. One open over NFS writes a file through three commits (each fsync is one): most of it (a rename commit), a
 # few bytes (a commit in place), and most of it again (a rename commit, which asks whether the key is still its last
-# commit). The file must end as written, with no conflict copy beside it. The fio test of reads while commits land (test_storage_drive_smb_read_while_committed.sh) found it as zero
+# commit) -- on two shards, where a COMMIT is a commit. The file must end as written, with no conflict copy beside it. The fio test of reads while commits land (test_storage_drive_smb_read_while_committed.sh) found it as zero
 # blocks: from 494f0431e every commit after one in place went beside the file, which kept a commit of it made midway.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
@@ -39,7 +39,9 @@ PN=$((SL_PORT_BASE + 1951))
 printf '[fotos]\nbucket = fotos\nfrom   = 127.0.0.0/8\nsquash = %s\n' "$KA" > "$T/shares"
 printf '[sealed]\nbucket = sealed\nfrom   = 127.0.0.0/8\nsquash = %s\nquota  = 7M\n' "$KA" >> "$T/shares"
 head -c 32 /dev/urandom > "$T/sse.key"; chmod 600 "$T/sse.key"
-drive_start drinplace --nfs "127.0.0.1:$PN" --shares "$T/shares" --sse-key-file "$T/sse.key"
+# Two shards: with one, an NFS COMMIT makes the bytes durable without a version (ada085e0f, durable_defers), and the
+# open would have one commit, its CLOSE; with more, every COMMIT is a commit, which this test needs three of.
+drive_start drinplace --nfs "127.0.0.1:$PN" --shares "$T/shares" --sse-key-file "$T/sse.key" --shards 2
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PN") 2>/dev/null && break; sleep 0.1; done
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 head -c $((3 << 20)) /dev/urandom > "$T/base"
@@ -48,7 +50,9 @@ s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/base" "$U/fotos/g.bin"
 MNT=$(mktemp -d /tmp/socketley-nfs-XXXXXX)
 sudo -n mount -t nfs4 127.0.0.1:/fotos "$MNT" -o "vers=4.2,port=$PN,proto=tcp,hard,timeo=600,actimeo=0" > "$T/mount.out" 2>&1 ||
     { echo "  FAIL [mount]: $(cat "$T/mount.out")"; exit 1; }
-in_place() { "$BIN" stats drinplace 2>/dev/null | sed -n 's/^share_commits_in_place[: =]*\([0-9]*\).*/\1/p' | head -1; }
+# A counter summed over the shards, each of which says its own.
+counter() { "$BIN" stats drinplace 2>/dev/null | awk -F: -v k="$1" '$1 == k {n += $2} END {print n + 0}'; }
+in_place() { counter share_commits_in_place; }
 before=$(in_place)
 # One open, three commits: 2 MiB of 3 (a rename commit), 4 KiB (in place), 2 MiB again (a rename commit).
 # And g.bin: the same two, then a truncation (SETATTR size), which a commit in place never follows (a rename commit).
@@ -89,7 +93,7 @@ check "and g.bin, truncated after its commit in place" "$(s3 "$ANN" "$U/fotos/g.
 s3 "$ANN" -o /dev/null -X PUT "$U/sealed"
 s3 "$ANN" -o /dev/null -X PUT --data '<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>' "$U/sealed?encryption"
 s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/base" "$U/sealed/s.bin"
-streamed() { "$BIN" stats drinplace 2>/dev/null | sed -n 's/^share_commits_stream[: =]*\([0-9]*\).*/\1/p' | head -1; }
+streamed() { counter share_commits_stream; }
 s_before=$(streamed)
 MNT=$(mktemp -d /tmp/socketley-nfs-XXXXXX)
 sudo -n mount -t nfs4 127.0.0.1:/sealed "$MNT" -o "vers=4.2,port=$PN,proto=tcp,hard,timeo=600,actimeo=0" > "$T/mount.out" 2>&1 ||
