@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "tunnel_registry.h"
+#include "../../shared/net/reconnect_policy.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/http_framing.h"
@@ -400,7 +401,8 @@ private:
     std::string m_credential;
     bool m_joining{false};
     int64_t m_next_dial{0};
-    int64_t m_backoff{1};
+    // 1 s doubled to 30, plus up to a second at random, so a fleet of agents does not come back at once.
+    reconnect_policy m_backoff{1000, 30000, 2000};
 
     struct counters
     {

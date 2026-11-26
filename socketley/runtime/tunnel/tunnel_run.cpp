@@ -44,7 +44,6 @@ constexpr int64_t ping_every = 15;
 constexpr int64_t silent_limit = 45;
 // An agent's dial the edge has not answered with its upgrade in this long is given up and made again.
 constexpr int64_t answer_limit = 30;
-constexpr int64_t max_backoff = 30;
 // A share holds two hours unless asked for less or more, a day at most, and each person and the edge hold only so many.
 constexpr int64_t share_default_s = 2 * 3600;
 constexpr int64_t share_max_s = 24 * 3600;
@@ -2018,7 +2017,7 @@ void tunnel_run::from_edge(const std::shared_ptr<http::server_conn>& c, std::str
         }
         u.l = std::make_shared<link>(*this, link::kind::edge, m_host, c);
         ++m_c.links;
-        m_backoff = 1;
+        m_backoff.reset();
         std::string names;
         for (const auto& [name, addr] : m_offers)
             names += (names.empty() ? "" : ",") + name;
@@ -2046,8 +2045,7 @@ void tunnel_run::edge_gone()
     m_flows.clear();
     m_flow_order.clear();
     // Tried again after a pause that doubles to half a minute, spread so a fleet does not come back at once.
-    m_next_dial = wall::now_sec() + m_backoff + static_cast<int64_t>(random_u64() % 2);
-    m_backoff = std::min(m_backoff * 2, max_backoff);
+    m_next_dial = wall::now_sec() + m_backoff.next() / 1000;
 }
 
 }   // namespace socketley::tunnel

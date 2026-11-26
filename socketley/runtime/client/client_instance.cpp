@@ -1,3 +1,4 @@
+#include "../../shared/net/reconnect_policy.h"
 #include "../../shared/net/socket_tuning.h"
 #include "client_instance.h"
 #include "../../shared/net/unix_listener.h"
@@ -827,16 +828,11 @@ bool client_instance::schedule_reconnect(conn_t* conn)
     if (conn->reconnect_pending)
         return true; // Already armed — that IS the clock running
 
-    // Exponential backoff: 1, 2, 4, 8 and then 16 seconds for ever, plus up to
-    // half a second of jitter -- the shift's own cap is the ceiling, and the
-    // std::min(base, 30) that used to stand beside it could never bind.
-    int delay_sec = 1 << std::min(conn->reconnect_attempt, 4);
-    // Time-based jitter: 0-499ms (avoids thundering herd with deterministic values)
-    auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
-    int jitter_ms = static_cast<int>((ns ^ (ns >> 17)) % 500);
-
-    conn->timeout_ts.tv_sec = delay_sec;
-    conn->timeout_ts.tv_nsec = jitter_ms * 1000000LL;
+    // 1, 2, 4, 8 and then 16 seconds for ever, plus up to half a second at random.
+    const int64_t pause_ms =
+        socketley::reconnect_policy{1000, 16000, 500}.pause_after(static_cast<uint32_t>(conn->reconnect_attempt) + 1);
+    conn->timeout_ts.tv_sec = pause_ms / 1000;
+    conn->timeout_ts.tv_nsec = (pause_ms % 1000) * 1000000LL;
 
     // The cached address goes with the attempt that just ended.  It was only
     // ever cleared when connect() failed SYNCHRONOUSLY, and a non-blocking

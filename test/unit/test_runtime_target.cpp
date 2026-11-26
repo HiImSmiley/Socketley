@@ -155,3 +155,30 @@ TEST_CASE("the pause doubles from its first step up to its cap, and starts again
         notifier.next();
     CHECK(notifier.next() == 8000);
 }
+
+TEST_CASE("the steps of the client, the server and the tunnel agent, each with its jitter and never past it")
+{
+    // client and server: 1, 2, 4, 8 and then 16 s, plus less than half a second.
+    const reconnect_policy dial{1000, 16000, 500};
+    const int64_t steps[] = {1000, 2000, 4000, 8000, 16000, 16000, 16000};
+    bool varied = false;
+    for (uint32_t n = 1; n <= 7; ++n)
+        for (int k = 0; k < 50; ++k)
+        {
+            const int64_t p = dial.pause_after(n);
+            CHECK(p >= steps[n - 1]);
+            CHECK(p < steps[n - 1] + 500);
+            varied |= p != steps[n - 1];
+        }
+    CHECK(varied);
+    // The tunnel agent: 1 s doubled to 30, plus up to a second, counted in whole seconds.
+    reconnect_policy agent{1000, 30000, 2000};
+    for (int64_t want : {1, 2, 4, 8, 16, 30, 30})
+    {
+        const int64_t s = agent.next() / 1000;
+        CHECK(s >= want);
+        CHECK(s <= want + 1);
+    }
+    agent.reset();
+    CHECK(agent.next() / 1000 <= 2);
+}

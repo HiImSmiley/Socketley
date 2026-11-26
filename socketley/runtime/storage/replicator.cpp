@@ -12,6 +12,7 @@
 #include "cluster.h"
 #include "s3_names.h"
 #include "s3_tagging.h"
+#include "../../shared/net/reconnect_policy.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/util/logging.h"
@@ -848,7 +849,7 @@ void replicator::back_off(lane& l)
 {
     ++m_c.retries;
     ++l.failures;
-    const int64_t pause = std::min(backoff_cap_ms, backoff_first_ms << std::min<uint32_t>(l.failures - 1, 16));
+    const int64_t pause = reconnect_policy{backoff_first_ms, backoff_cap_ms}.pause_after(l.failures);
     l.next_try = std::chrono::steady_clock::now() + std::chrono::milliseconds(pause);
     arm_timer();
 }

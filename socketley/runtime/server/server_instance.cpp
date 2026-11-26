@@ -1,3 +1,4 @@
+#include "../../shared/net/reconnect_policy.h"
 #include "../../shared/crypto/cert_keeper.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
@@ -8943,16 +8944,9 @@ void server_instance::upstream_schedule_reconnect(upstream_connection* uc)
     if (!m_loop || uc->timeout_pending)
         return;
 
-    // Exponential backoff, 1, 2, 4, 8 and then 16 seconds, with up to half a
-    // second of jitter.  SIXTEEN and not thirty: the shift is capped at four,
-    // so base_sec never passes 16 and the std::min against 30 that used to sit
-    // here could not fire.  The same dead pair stood in the client until it
-    // was measured -- dials at 1, 2, 4, 8.1, 16.2, 32.7, 49.1 seconds, which
-    // is 16 from the fifth on -- and the comment is corrected rather than the
-    // code, because a thirty-second ceiling buys nothing sixteen does not and
-    // costs fourteen more seconds of outage after the target comes back.
-    int delay_sec = 1 << std::min(uc->reconnect_attempt, 4);
-    int jitter_ms = (uc->reconnect_attempt * 137) % 500;
+    // 1, 2, 4, 8 and then 16 seconds, plus up to half a second at random, as the client dials.
+    int64_t pause_ms =
+        socketley::reconnect_policy{1000, 16000, 500}.pause_after(static_cast<uint32_t>(uc->reconnect_attempt) + 1);
 
     // The address that just failed us goes with the attempt.  has_cached_addr
     // was set once and never cleared -- there was no path that cleared it at
@@ -8963,15 +8957,12 @@ void server_instance::upstream_schedule_reconnect(upstream_connection* uc)
     // the resolver.
     uc->has_cached_addr = false;
     if (uc->resolving)
-    {
-        delay_sec = 0;
-        jitter_ms = 100;
-    }
+        pause_ms = 100;
     else
         m_resolver.forget(uc->target.resolved_host);
 
-    uc->timeout_ts.tv_sec = delay_sec;
-    uc->timeout_ts.tv_nsec = jitter_ms * 1000000LL;
+    uc->timeout_ts.tv_sec = pause_ms / 1000;
+    uc->timeout_ts.tv_nsec = (pause_ms % 1000) * 1000000LL;
     uc->timeout_req = { this, nullptr, -1, 0, op_timeout, uc->generation };
     uc->timeout_pending = m_loop->submit_timeout(&uc->timeout_ts, &uc->timeout_req);
 }

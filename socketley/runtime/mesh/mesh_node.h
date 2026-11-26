@@ -128,7 +128,7 @@ private:
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;
     std::unique_ptr<link> m_link;
-    reconnect_policy m_backoff{1000, 30000};
+    reconnect_policy m_backoff{1000, 30000, 1000};
     int64_t m_next_dial_ms{0};
     state m_state{state::connecting};
     std::string m_why;
