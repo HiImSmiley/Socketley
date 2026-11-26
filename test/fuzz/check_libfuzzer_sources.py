@@ -28,7 +28,10 @@ for block in blocks[1:]:
         continue
     sources = set()
     for files in re.findall(r"files\s*\{(.*?)\}", block, flags=re.S):
-        sources.update(s for s in re.findall(r'"([^"]+\.cpp)"', files) if not s.endswith("fuzz_replay_main.cpp"))
+        for s in re.findall(r'"([^"]+\.cpp)"', files):
+            # premake's "dir/**.cpp" is every .cpp under dir, so it is compared as the files it names.
+            found = [str(f.relative_to(root)) for f in sorted(root.glob(s.replace("**.cpp", "**/*.cpp")))] if "*" in s else [s]
+            sources.update(f for f in found if not f.endswith("fuzz_replay_main.cpp"))
     projects[name] = sources
 
 # build_libfuzzer.sh: ALL_TARGETS, and each "want X && build X ..." line with its continuations; arrays it expands
