@@ -61,7 +61,7 @@ print(("ok " if s else "bad ") + "the stream's describe gives settings" + ("" if
 missing = sorted(set(k) - set(s)); # The stream's own topic settings (socketley's, in stream_topics.cpp): webhook inboxes, sources (CDC, a bucket),
 # mirrors, AMQP queues, read replicas, validate=lua, lag alerts, a restored topic's cluster.
 OWN = {"amqp", "mirror", "mirror.origin", "remote.readreplica", "remote.storage.cluster", "validate", "lag.alert.ms",
-       "source", "source.collection", "source.key"}
+       "source", "source.collection", "source.key", "source.name", "source.schemas"}
 extra = sorted(n for n in set(s) - set(k) if n not in OWN and not n.startswith("inbox"))
 print(("ok " if not missing else "bad ") + "every setting Kafka has, the stream has" + ("" if not missing else " -- missing: " + ", ".join(missing)))
 print(("ok " if not extra else "bad ") + "and none Kafka has not but the stream's own" + ("" if not extra else " -- extra: " + ", ".join(extra)))
