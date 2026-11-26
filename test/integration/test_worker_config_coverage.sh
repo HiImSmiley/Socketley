@@ -105,6 +105,7 @@ excused = {
     'managed':          'likewise',
     'exec_path':        'likewise',
     'pid':              "the daemon's record of a managed child",
+    'pid_identity':     "what tells that child's process from a later one given its number",
     'lua_script':       'loaded by the worker itself: a failure to load means '
                         'different things on the two sides (exit_config_refused)',
     'present':          'not configuration at all -- it records which keys the '
