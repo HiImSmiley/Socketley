@@ -11,6 +11,7 @@
 #include <openssl/params.h>
 
 #include "../../shared/crypto/jws.h"
+#include "../../shared/ipc/call_markers.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/http/url.h"
@@ -518,6 +519,17 @@ std::string email_problem(std::string_view email)
             return {};
         rest.remove_prefix(dot + 1);
     }
+}
+
+bool channel_request_allowed(std::string_view own_name, std::string_view from, std::string_view payload)
+{
+    if (payload.starts_with(cross_marker))
+        return from == own_name;
+    if (!payload.starts_with(command_marker) || from.empty() || from == own_name)
+        return true;
+    payload.remove_prefix(command_marker.size());
+    const std::string_view action = payload.substr(0, payload.find('\n'));
+    return action == "lookup" || action == "verify" || action == "ntlm" || action == "find-users" || action == "find-groups";
 }
 
 bool form_origin_allowed(std::string_view origin, std::string_view issuer, std::string_view cookie_domain)

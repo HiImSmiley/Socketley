@@ -12,6 +12,7 @@
 #include "runtime/idp/idp_logic.h"
 #include "runtime/idp/idp_ssh_certs.h"
 #include "shared/crypto/jws.h"
+#include "shared/ipc/call_markers.h"
 #include "shared/json/json_escape.h"
 #include "shared/util/base64.h"
 #include "shared/util/random_id.h"
@@ -1036,4 +1037,29 @@ TEST_CASE("an idp's SSH certificates are read back as written, and a line that i
     CHECK_FALSE(socketley::idp::parse_ssh_certs("x abc 1 issued\n", none));
     CHECK(socketley::idp::parse_ssh_certs("\n\n", none));
     CHECK(none.empty());
+}
+
+TEST_CASE("a shard's call is taken from this provider's shards alone, and of another runtime only what it asks for its users")
+{
+    using socketley::idp::channel_request_allowed;
+    const std::string cross = std::string(socketley::idp::cross_marker) + "update";
+    const auto command = [](std::string_view action) { return std::string(socketley::idp::command_marker) + std::string(action) + "\nalice"; };
+    // A worker of another runtime that names an account's groups is not this provider's shard.
+    CHECK(channel_request_allowed("auth", "auth", cross));
+    CHECK_FALSE(channel_request_allowed("auth", "files", cross));
+    CHECK_FALSE(channel_request_allowed("auth", "", cross));
+    // `socketley idp-user` comes from the daemon, and a shard passes it on under this provider's name.
+    for (const char* action : {"add", "passwd", "set", "disable", "remove", "list", "show", "ssh-host", "app-password"})
+    {
+        CHECK(channel_request_allowed("auth", "", command(action)));
+        CHECK(channel_request_allowed("auth", "auth", command(action)));
+        CHECK_FALSE(channel_request_allowed("auth", "files", command(action)));
+    }
+    for (const char* action : {"lookup", "verify", "ntlm", "find-users", "find-groups"})
+        CHECK(channel_request_allowed("auth", "files", command(action)));
+    // An action that only begins as one a runtime may ask is not that one.
+    CHECK_FALSE(channel_request_allowed("auth", "files", command("lookup-and-set")));
+    CHECK_FALSE(channel_request_allowed("auth", "files", std::string(socketley::idp::command_marker)));
+    // What is neither is the instance's to turn away, as it did.
+    CHECK(channel_request_allowed("auth", "files", "anything else"));
 }

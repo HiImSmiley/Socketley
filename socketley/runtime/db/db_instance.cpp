@@ -72,6 +72,9 @@ bool db_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_
     // A reading shard's write for shard 0, and shard 0's word that more of its log is on the disk.
     if (m_run && payload.starts_with(socketley::db::cross_marker))
     {
+        // Only a shard of this database writes through shard 0; the principal such a call names is believed.
+        if (request_channel::serving().from != get_name())
+            return false;
         m_run->cross_call(ticket, payload);
         return true;
     }

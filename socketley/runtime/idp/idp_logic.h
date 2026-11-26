@@ -107,6 +107,11 @@ bool return_allowed(std::string_view url, std::string_view issuer, std::string_v
 
 // Whether a form a browser posted came from a page return_allowed() would send it to, `origin` being its Origin or
 // else its Referer; true when it names none, as a client that is no browser sends neither.
+// Whether a request over the daemon's channel is one this provider takes from `from`, the runtime the channel says
+// asks ("" the daemon, for `socketley idp-user`): a shard's call from a shard of this provider alone, and of the
+// commands another runtime only what it asks for its users (lookup, verify, ntlm, find-users, find-groups).
+bool channel_request_allowed(std::string_view own_name, std::string_view from, std::string_view payload);
+
 bool form_origin_allowed(std::string_view origin, std::string_view issuer, std::string_view cookie_domain);
 
 // Why `email` is no plain address, local@domain in ASCII without quotes, comments or control characters; empty when

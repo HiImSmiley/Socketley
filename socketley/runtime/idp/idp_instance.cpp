@@ -94,6 +94,9 @@ void idp_instance::on_loop_turn()
 
 bool idp_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    // An account is written and a code taken at the word of this provider's own shards and the daemon, no one else's.
+    if (!socketley::idp::channel_request_allowed(get_name(), request_channel::serving().from, payload))
+        return false;
     // Another shard's question about a code it was handed, an account it changes, or a failed sign-in.
     if (m_run && payload.starts_with(socketley::idp::cross_marker))
     {
