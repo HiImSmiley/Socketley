@@ -15,7 +15,7 @@ namespace socketley::page_cache
 {
 
 // Whether `fd`'s filesystem takes RWF_DONTCACHE, asked once a filesystem: a kernel before 6.14, or a filesystem
-// without it, refuses a one-byte read with EOPNOTSUPP.
+// without it, refuses a one-byte read with EOPNOTSUPP. A write-only `fd` is asked through a read-only one of its own.
 bool dontcache(int fd);
 
 // RWF_DONTCACHE when `fd` takes it, else 0: the flags a write that is seldom read again goes out with.
