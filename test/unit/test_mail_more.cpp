@@ -890,11 +890,15 @@ TEST_CASE("xml: elements know their namespace through prefixes and defaults, att
     CHECK(prop->kids[2].ns.empty());
     CHECK(prop->kids[2].text == "<AB&");
     for (const char* bad : {"<a>", "<a></b>", "<a><![CDATA[x]]></a>", "<!DOCTYPE a><a/>", "<a>x<b/></a>", "<a b=c/>",
-                            "<a>&bogus;</a>", "<a/><b/>", "<a/>junk"})
+                            "<a>&bogus;</a>", "<a/><b/>", "<a/>junk", "<a xmlns:p=\"\"/>"})
     {
         socketley::xml::node n;
         CHECK_FALSE(socketley::xml::reader(bad).document(n));
     }
+    // xmlns="" undoes a default namespace, which a prefix bound to none may not (litmus props:propfind_invalid2).
+    socketley::xml::node undone;
+    REQUIRE(socketley::xml::reader("<a xmlns=\"urn:x\"><b xmlns=\"\"/></a>").document(undone));
+    CHECK(undone.kids.at(0).ns.empty());
     std::string deep;
     for (int i = 0; i < 40; ++i)
         deep += "<a>";

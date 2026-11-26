@@ -282,7 +282,12 @@ private:
             if (an == "xmlns")
                 scope.emplace_back("", value);
             else if (an.starts_with("xmlns:"))
+            {
+                // A prefix bound to no namespace is not well-formed (Namespaces in XML 1.0, 2.2); only xmlns="" undoes one.
+                if (value.empty())
+                    return false;
                 scope.emplace_back(std::string(an.substr(6)), value);
+            }
             else
                 raw_attrs.emplace_back(std::string(an), std::move(value));
         }

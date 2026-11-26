@@ -27,14 +27,10 @@ EXPECTED="
 basic:put_no_parent
 basic:mkcol_no_parent
 copymove:copy_nodestcoll
-props:propfind_invalid2
-props:propget
 "
 # put_no_parent, mkcol_no_parent, copy_nodestcoll: a bucket's folders are implicit, as S3's keys are, so a PUT, MKCOL
 # or COPY under a folder that was never made makes it; test_storage_dav and clients that upload a tree in one go
 # (curl -T) rely on it.
-# propfind_invalid2: an empty namespace declaration (xmlns:foo="") is taken by the shared XML reader.
-# propget: dead properties are not kept yet (they are answered as set), which every props test reads back.
 
 daemon_isolate stgdavlit
 trap 'daemon_stop' EXIT

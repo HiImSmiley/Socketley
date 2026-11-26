@@ -217,18 +217,97 @@ std::vector<dead_prop> decode_dead(std::string_view in)
 }
 
 // The properties as elements of a PROPFIND's prop, each in its own namespace.
+// A property's empty element, in its namespace: one in no namespace undoes the default one, as a prefix may not be
+// bound to none.
+std::string empty_prop(std::string_view ns, std::string_view name)
+{
+    std::string x = ns.empty() ? "<" : "<x:";
+    x += name;
+    x += ns.empty() ? " xmlns=\"" : " xmlns:x=\"";
+    xml_escape_to(x, ns);
+    x += "\"/>";
+    return x;
+}
+
+// A PROPFIND's multistatus as its body asks (RFC 4918 9.1): as it is for allprop or no body; for prop, the properties
+// asked that a response lacks named under a 404 propstat of its own; for propname, each response's names alone.
+std::string shaped_propfind(std::string_view body, std::string x)
+{
+    xml::node req;
+    if (body.empty() || !xml::reader(body).document(req) || req.child("allprop", "DAV:"))
+        return x;
+    const xml::node* asked = req.child("prop", "DAV:");
+    const bool names = req.child("propname", "DAV:") != nullptr;
+    xml::node ms;
+    if ((!asked && !names) || !xml::reader(x).document(ms))
+        return x;
+    // Each response's properties, in the order the responses stand.
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> rs;
+    for (const xml::node& r : ms.kids)
+    {
+        if (r.name != "response" || r.ns != "DAV:")
+            continue;
+        auto& one = rs.emplace_back();
+        if (const xml::node* h = r.child("href", "DAV:"))
+            one.first = h->text;
+        for (const xml::node& ps : r.kids)
+            if (const xml::node* pr = ps.name == "propstat" ? ps.child("prop", "DAV:") : nullptr)
+                for (const xml::node& p : pr->kids)
+                    one.second.emplace_back(p.ns, p.name);
+    }
+    std::string out;
+    if (names)
+    {
+        out = multistatus_head;
+        for (const auto& [href, props] : rs)
+        {
+            out += "<D:response><D:href>";
+            xml_escape_to(out, href);
+            out += "</D:href><D:propstat><D:prop>";
+            for (const auto& [ns, name] : props)
+                out += empty_prop(ns, name);
+            out += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+        }
+        out += "</D:multistatus>";
+        return out;
+    }
+    constexpr std::string_view close = "</D:response>";
+    size_t from = 0;
+    for (const auto& [href, props] : rs)
+    {
+        const size_t at = x.find(close, from);
+        if (at == std::string::npos)
+            return x;
+        std::string missing;
+        for (const xml::node& p : asked->kids)
+            if (std::find(props.begin(), props.end(), std::make_pair(p.ns, p.name)) == props.end())
+                missing += empty_prop(p.ns, p.name);
+        out.append(x, from, at - from);
+        if (!missing.empty())
+            out += "<D:propstat><D:prop>" + missing + "</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>";
+        out += close;
+        from = at + close.size();
+    }
+    out.append(x, from, std::string::npos);
+    return out;
+}
+
 std::string dead_xml(const std::vector<dead_prop>& props)
 {
     std::string x;
     for (const dead_prop& p : props)
     {
-        x += "<x:";
+        // One in no namespace undoes the default one; a prefix may not be bound to none.
+        const std::string_view pre = p.ns.empty() ? std::string_view() : std::string_view("x:");
+        x += '<';
+        x += pre;
         x += p.name;
-        x += " xmlns:x=\"";
+        x += p.ns.empty() ? " xmlns=\"" : " xmlns:x=\"";
         xml_escape_to(x, p.ns);
         x += "\">";
         xml_escape_to(x, p.value);
-        x += "</x:";
+        x += "</";
+        x += pre;
         x += p.name;
         x += '>';
     }
@@ -1635,7 +1714,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                                  b.owner.empty() ? default_owner : std::string_view(b.owner));
         }
         x += "</D:multistatus>";
-        app_reply(c, 207, std::move(x), "application/xml; charset=utf-8");
+        app_reply(c, 207, shaped_propfind(c->body, std::move(x)), "application/xml; charset=utf-8");
         return;
     }
     if (!m_store.has_bucket(bucket))
@@ -1732,7 +1811,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                                                                         : std::string()));
                 }
                 x += "</D:multistatus>";
-                app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");
+                app_reply(c2, 207, shaped_propfind(c2->body, std::move(x)), "application/xml; charset=utf-8");
             };
             if (!cc->nextcloud)
             {
@@ -1802,7 +1881,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                                                                  nextcloud::previewable(m.content_type.str()))
                                              : std::string()));
             x += "</D:multistatus>";
-            app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");
+            app_reply(c2, 207, shaped_propfind(c2->body, std::move(x)), "application/xml; charset=utf-8");
         });
     });
 }
@@ -1846,13 +1925,7 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
         xml_escape_to(x, dav_href(bucket, key, cc->dav_share.get()));
         x += "</D:href><D:propstat><D:prop>";
         for (const change& ch : *changes)
-        {
-            x += "<x:";
-            x += ch.p.name;
-            x += " xmlns:x=\"";
-            xml_escape_to(x, ch.p.ns);
-            x += "\"/>";
-        }
+            x += empty_prop(ch.p.ns, ch.p.name);
         x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
         app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
     };
@@ -1871,8 +1944,9 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
         decoded_header::fs_fields fs = o.fs;
         bool fs_changed = false;
         int64_t mtime_ns = -1;
-        std::vector<dead_prop> dead_set;
-        std::vector<std::pair<std::string, std::string>> dead_removed;
+        // The dead properties' sets and removals in the order the request gives them (RFC 4918 9.2: a remove after a
+        // set of the same property leaves it removed).
+        std::vector<std::pair<dead_prop, bool>> dead_ops;
         for (const change& ch : *changes)
         {
             if (ch.p.ns == ns_win32)
@@ -1913,33 +1987,29 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                     mtime_ns = s * 1000000000;
                 continue;
             }
-            if (ch.remove)
-                dead_removed.emplace_back(ch.p.ns, ch.p.name);
-            else
-                dead_set.push_back(ch.p);
+            dead_ops.emplace_back(ch.p, ch.remove);
         }
         const uint64_t fid = file_id_of(o.meta, bucket, key);
-        const auto dead_step = [this, bucket, fid, dead_set, dead_removed, answer]()
+        const auto dead_step = [this, bucket, fid, dead_ops, answer]()
         {
-            if (dead_set.empty() && dead_removed.empty())
+            if (dead_ops.empty())
             {
                 answer(207);
                 return;
             }
             m_store.stream_read(bucket, fid, std::string(dead_props_stream),
-                                [this, bucket, fid, dead_set, dead_removed, answer](st, std::string kept)
+                                [this, bucket, fid, dead_ops, answer](st, std::string kept)
             {
                 std::vector<dead_prop> props = decode_dead(kept);
                 const auto drop = [&props](std::string_view ns, std::string_view name)
                 {
                     std::erase_if(props, [&](const dead_prop& p) { return p.ns == ns && p.name == name; });
                 };
-                for (const auto& [ns, name] : dead_removed)
-                    drop(ns, name);
-                for (const dead_prop& p : dead_set)
+                for (const auto& [p, remove] : dead_ops)
                 {
                     drop(p.ns, p.name);
-                    props.push_back(p);
+                    if (!remove)
+                        props.push_back(p);
                 }
                 const auto done = [answer](st r) { answer(r == st::ok || r == st::no_such_key ? 207 : 500); };
                 if (props.empty())
@@ -2990,7 +3060,7 @@ void storage_run::dav_apple(const std::shared_ptr<conn>& c, std::string bucket, 
                 std::string x(multistatus_head);
                 file_response(x, dav_href(bucket, key, c->dav_share.get()), last_name(key), shown);
                 x += "</D:multistatus>";
-                app_reply(c, 207, std::move(x), "application/xml; charset=utf-8");
+                app_reply(c, 207, shaped_propfind(c->body, std::move(x)), "application/xml; charset=utf-8");
                 return;
             }
             response resp;
