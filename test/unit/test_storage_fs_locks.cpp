@@ -165,6 +165,72 @@ TEST_CASE("the locks of what is removed or moved go with it, and another shard's
     CHECK_FALSE(decode_lock(encode_lock(e) + "x", back));
 }
 
+TEST_CASE("one principal holds a bounded number of locks and all owners a bounded number of bytes, which leaves the "
+          "others theirs (audit full-1 M3: 65,536 for everyone together, and 8 KiB of owner each)")
+{
+    lock_table t;
+    lock_entry e;
+    // Shared locks of one file stand beside each other, so one user could take the whole table with them.
+    size_t taken = 0;
+    while (t.lock("b", "x", false, lock_scope::shared, 600, "o", "mallory", 1000, e) == fs_err::ok && taken < 70000)
+        ++taken;
+    CHECK(taken == lock_table::max_locks_each);
+    CHECK(t.lock("b", "x", false, lock_scope::shared, 600, "o", "mallory", 1000, e) == fs_err::busy);
+    // Another user's lock is taken all the same, and mallory's again once one of hers is given up or runs out.
+    CHECK(t.lock("b", "y", false, lock_scope::exclusive, 600, "o", "alice", 1000, e) == fs_err::ok);
+    lock_entry hers;
+    REQUIRE(t.lock("b", "z", false, lock_scope::shared, 600, "o", "bob", 1000, hers) == fs_err::ok);
+    REQUIRE(t.unlock("b", "z", hers.token, "bob", 1000) == fs_err::ok);
+    t.sweep(1000 + 601 * 1000);
+    CHECK(t.size() == 0);
+    CHECK(t.lock("b", "x", false, lock_scope::shared, 600, "o", "mallory", 700000, e) == fs_err::ok);
+
+    // The owners' bytes together: 8 KiB each from many principals stops at max_owner_bytes, not at 512 MiB.
+    lock_table big;
+    const std::string owner(8192, 'o');
+    size_t kept = 0;
+    for (size_t i = 0; i < 5000; ++i)
+        kept += big.lock("b", "x", false, lock_scope::shared, 600, owner, "user" + std::to_string(i), 1000, e) == fs_err::ok;
+    CHECK(kept == lock_table::max_owner_bytes / owner.size());
+    CHECK(big.lock("b", "x", false, lock_scope::shared, 600, "", "late", 1000, e) == fs_err::ok);
+}
+
+TEST_CASE("the table is given a page at a time, in the tokens' order, every live lock once (audit full-1 M3: a dump "
+          "cut at 4 MiB was taken for the whole table)")
+{
+    lock_table t;
+    lock_entry e;
+    const std::string owner(4000, 'o');
+    for (size_t i = 0; i < 300; ++i)
+        REQUIRE(t.lock("b", "f" + std::to_string(i), false, lock_scope::exclusive, 600, owner, "u" + std::to_string(i % 7),
+                       1000, e) == fs_err::ok);
+    // One that ran out is in no page.
+    REQUIRE(t.lock("b", "gone", false, lock_scope::exclusive, 1, "o", "u", 1000, e) == fs_err::ok);
+    lock_table copy;
+    std::string after;
+    size_t pages = 0;
+    for (bool more = true; more && pages < 100; ++pages)
+    {
+        const std::vector<lock_entry> some = t.page(after, 64 * 1024, 5000, more);
+        REQUIRE(!some.empty());
+        CHECK(some.size() <= 17);
+        for (const lock_entry& one : some)
+        {
+            CHECK(one.token > after);
+            after = one.token;
+            copy.apply(one);
+        }
+    }
+    CHECK(pages > 15);
+    CHECK(copy.size() == 300);
+    // Past the last token there is nothing more, and room for less than one lock still gives one.
+    bool more = true;
+    CHECK(t.page(after, 64 * 1024, 5000, more).empty());
+    CHECK_FALSE(more);
+    CHECK(t.page({}, 1, 5000, more).size() == 1);
+    CHECK(more);
+}
+
 TEST_CASE("an If header gives its lists, its tokens and its ETags, and what is not one is refused")
 {
     if_header h = parse_if("(<opaquelocktoken:abc>)");

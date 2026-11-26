@@ -1082,6 +1082,15 @@ Three more come with the fleet:
   the shard's other clients, S3 among them; a pattern is matched in pattern
   times name steps, and one longer than a name may be (255 characters, runs of
   `*` counted once) lists nothing.
+- **One user's WebDAV locks leave the others theirs**: the drive's lock table
+  had one bound for everyone together, so whoever may write one file took all
+  65,536 with shared locks of it, each with an owner of up to 8 KiB kept by
+  every shard, and every other client's `LOCK` was answered 503 for the hour
+  they last. A user holds 1,024 at most and the owners 16 MiB together, each
+  answered 503 past it. A shard that starts takes in its siblings' locks, and
+  shard 0's byte-range locks and leases, a page at a time: a table of more than
+  4 MiB was cut there and taken for whole, so the shard let a write past a lock
+  it had not been told of.
 
 ### Added
 

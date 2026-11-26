@@ -73,9 +73,13 @@ public:
     // Longer is asked for (Windows asks Infinite), and a client refreshes before this runs out.
     static constexpr uint32_t max_timeout_s     = 3600;
     static constexpr size_t   max_locks         = 65536;
+    // What one principal may hold of them, and the bytes of every lock's owner together: whoever may lock one file
+    // could take them all, and each shard keeps the table.
+    static constexpr size_t   max_locks_each    = 1024;
+    static constexpr size_t   max_owner_bytes   = 16u << 20;
 
     // A new lock, `out` its entry: lock_conflict when a lock it overlaps is exclusive or it is and any is, busy past
-    // max_locks, io when no random token could be had.
+    // max_locks, the principal's max_locks_each or max_owner_bytes, io when no random token could be had.
     fs_err lock(std::string_view bucket, std::string_view root, bool infinite, lock_scope scope, uint32_t timeout_s,
                 std::string owner, std::string principal, int64_t now_ms, lock_entry& out);
     // A live lock's new timeout, given back to its principal alone.
@@ -103,6 +107,9 @@ public:
     void apply(const lock_entry& e);
     void forget(std::string_view token);
     std::vector<lock_entry> all(int64_t now_ms) const;
+    // The live locks whose tokens come after `after`, in the tokens' order, as many as fit `room` bytes encoded and
+    // one at least; `more` when others follow, which the last one's token asks for.
+    std::vector<lock_entry> page(std::string_view after, size_t room, int64_t now_ms, bool& more) const;
     // The lock of `token`, live or not; null for none.
     const lock_entry* find(std::string_view token) const
     {
@@ -115,6 +122,9 @@ private:
     // Each lock by its token, and its token under bucket '\0' root, in order so a folder's locks are one range.
     std::unordered_map<std::string, lock_entry> m_by_token;
     std::multimap<std::string, std::string>     m_by_root;
+    // How many each principal holds, and the bytes of all their owners, kept where a lock is put in and taken out.
+    std::unordered_map<std::string, size_t>     m_held_by;
+    size_t                                      m_owner_bytes{0};
 
     static std::string root_key(std::string_view bucket, std::string_view root);
     void erase(const std::string& token);

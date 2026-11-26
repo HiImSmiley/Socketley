@@ -103,7 +103,9 @@ fs_err lock_table::lock(std::string_view bucket, std::string_view root, bool inf
     for (const lock_entry* e : near)
         if (scope == lock_scope::exclusive || e->scope == lock_scope::exclusive)
             return fs_err::lock_conflict;
-    if (m_by_token.size() >= max_locks)
+    const auto mine = m_held_by.find(principal);
+    if (m_by_token.size() >= max_locks || (mine != m_held_by.end() && mine->second >= max_locks_each) ||
+        m_owner_bytes + owner.size() > max_owner_bytes)
         return fs_err::busy;
     const std::string id = random_hex(16);
     if (id.empty())
@@ -240,6 +242,8 @@ void lock_table::apply(const lock_entry& e)
     erase(e.token);
     m_by_token.emplace(e.token, e);
     m_by_root.emplace(root_key(e.bucket, e.root), e.token);
+    ++m_held_by[e.principal];
+    m_owner_bytes += e.owner.size();
 }
 
 void lock_table::forget(std::string_view token)
@@ -256,6 +260,31 @@ std::vector<lock_entry> lock_table::all(int64_t now_ms) const
     return out;
 }
 
+std::vector<lock_entry> lock_table::page(std::string_view after, size_t room, int64_t now_ms, bool& more) const
+{
+    std::vector<const lock_entry*> rest;
+    for (const auto& [t, e] : m_by_token)
+        if (t > after && live(e, now_ms))
+            rest.push_back(&e);
+    std::sort(rest.begin(), rest.end(), [](const lock_entry* a, const lock_entry* b) { return a->token < b->token; });
+    std::vector<lock_entry> out;
+    size_t bytes = 0;
+    more = false;
+    for (const lock_entry* e : rest)
+    {
+        // What encode_lock makes of it, near enough: its strings, their lengths and the fixed fields.
+        const size_t one = e->token.size() + e->bucket.size() + e->root.size() + e->owner.size() + e->principal.size() + 64;
+        if (!out.empty() && bytes + one > room)
+        {
+            more = true;
+            break;
+        }
+        bytes += one;
+        out.push_back(*e);
+    }
+    return out;
+}
+
 void lock_table::erase(const std::string& token)
 {
     const auto it = m_by_token.find(token);
@@ -268,6 +297,9 @@ void lock_table::erase(const std::string& token)
             m_by_root.erase(r);
             break;
         }
+    if (const auto held = m_held_by.find(it->second.principal); held != m_held_by.end() && --held->second == 0)
+        m_held_by.erase(held);
+    m_owner_bytes -= it->second.owner.size();
     m_by_token.erase(it);
 }
 

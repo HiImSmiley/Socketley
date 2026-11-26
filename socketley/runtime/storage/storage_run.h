@@ -1310,6 +1310,10 @@ public:
     // A starting shard asks shard 0 for every key's locks and leases; a starting shard 0 tells its siblings there
     // are none.
     void state_sync();
+    // Each a page at a time, since an answer holds less than a table may: shard 0's range locks and leases after key
+    // `after`, and sibling `peer`'s WebDAV locks after token `after`, counted off `left` at its last page.
+    void state_page(std::string after);
+    void locks_page(uint32_t peer, std::string after, std::shared_ptr<bool> all, std::shared_ptr<uint32_t> left);
     // Shard 0's breaks told each to the shard of the open that holds the lease, which tells its client.
     void breaks_sent(std::vector<fs::lease_break> breaks);
     void break_delivered(const fs::lease_break& b);

@@ -3,6 +3,8 @@
 // Every shard holds the same table and checks it where the request is. Shard 0 decides each lock, refresh, unlock and
 // drop, tells every other shard the entry it made or the token it gave up, and answers only then, so a change any
 // shard takes after the answer sees the lock. A shard that starts takes in the locks its siblings hold.
+#include <algorithm>
+
 #include "s3_notify.h"
 #include "storage_run.h"
 #include "storage_dav.h"
@@ -138,26 +140,48 @@ void storage_run::fs_tick()
     }
     if (m_locks_syncing)
         return;
-    // Every sibling's locks, which are the same table, so a shard that was gone serves none it never heard of.
+    // Every sibling's locks, which are the same table, so a shard that was gone serves none it never heard of: each
+    // sibling's a page at a time, and synced only when every one's last page is in.
     m_locks_syncing = true;
     auto all = std::make_shared<bool>(true);
-    m_node.fs_each(std::string(1, 'D'), [this, all](uint32_t, bool ok, std::string_view reply)
+    auto left = std::make_shared<uint32_t>(m_store.shards() - 1);
+    for (uint32_t peer = 0; peer < m_store.shards(); ++peer)
+        if (peer != m_store.shard())
+            locks_page(peer, {}, all, left);
+}
+
+void storage_run::locks_page(uint32_t peer, std::string after, std::shared_ptr<bool> all, std::shared_ptr<uint32_t> left)
+{
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    m_node.fs_call(peer, "D" + after, [this, alive, peer, all, left](bool ok, std::string_view reply)
     {
-        *all = *all && ok;
+        if (alive.expired() || !*alive.lock())
+            return;
         bytes::reader r(reply);
         uint32_t n = 0;
-        if (!ok || !r.u32(n))
-            return;
-        for (uint32_t i = 0; i < n; ++i)
+        bool more = false;
+        std::string last;
+        bool whole = ok && r.u32(n);
+        for (uint32_t i = 0; whole && i < n; ++i)
         {
             std::string_view one;
             fs::lock_entry e;
-            if (!r.view(one, 64 * 1024) || !fs::decode_lock(one, e))
-                return;
-            m_locks.apply(e);
+            whole = r.view(one, 64 * 1024) && fs::decode_lock(one, e);
+            if (whole)
+            {
+                last = e.token;
+                m_locks.apply(e);
+            }
         }
-    }, [this, all]()
-    {
+        whole = whole && r.flag(more) && (!more || !last.empty());
+        if (whole && more)
+        {
+            locks_page(peer, std::move(last), all, left);
+            return;
+        }
+        *all = *all && whole;
+        if (--*left != 0)
+            return;
         m_locks_syncing = false;
         m_locks_synced  = *all || ++m_locks_sync_tries > 30;
     });
@@ -180,26 +204,44 @@ void storage_run::state_sync()
         return;
     }
     m_state_told_since.clear();
-    m_node.fs_call(0, std::string(1, 'Q'), [this, alive](bool ok, std::string_view answer)
+    state_page({});
+}
+
+void storage_run::state_page(std::string after)
+{
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    m_node.fs_call(0, "Q" + after, [this, alive](bool ok, std::string_view answer)
     {
         if (alive.expired() || !*alive.lock())
             return;
-        m_state_syncing = false;
         bytes::reader r(answer.empty() ? answer : answer.substr(1));
         uint32_t n = 0;
-        if (!ok || answer.empty() || answer[0] != static_cast<char>(fs::fs_err::ok) || !r.u32(n))
-            return;
-        for (uint32_t i = 0; i < n; ++i)
+        bool more = false;
+        std::string last;
+        bool whole = ok && !answer.empty() && answer[0] == static_cast<char>(fs::fs_err::ok) && r.u32(n);
+        for (uint32_t i = 0; whole && i < n; ++i)
         {
             std::string_view one;
             std::string key;
             std::vector<fs::range_lock> held;
             std::vector<fs::lease_entry> leases;
-            if (!r.view(one, dump_max) || !fs::decode_state(one, key, held, leases))
-                return;
+            whole = r.view(one, dump_max) && fs::decode_state(one, key, held, leases);
+            if (!whole)
+                break;
+            last = key;
             if (!m_state_told_since.contains(key))
                 state_apply(key, std::move(held), std::move(leases));
         }
+        whole = whole && r.flag(more) && (!more || !last.empty());
+        // The next page, or done; a page that did not come whole leaves the shard unsynced, to ask again.
+        if (whole && more)
+        {
+            state_page(std::move(last));
+            return;
+        }
+        m_state_syncing = false;
+        if (!whole)
+            return;
         m_state_told_since.clear();
         m_state_synced = true;
     });
@@ -408,21 +450,16 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, w.take());
             return;
         }
+        // A page of the table after the token given, and whether more follow: an answer holds dump_max, the table more.
         case 'D':
         {
             bytes::writer w;
-            std::vector<std::string> enc;
-            size_t total = 0;
-            for (const fs::lock_entry& e : m_locks.all(now))
-            {
-                enc.push_back(fs::encode_lock(e));
-                total += enc.back().size() + 4;
-                if (total > dump_max)
-                    break;
-            }
-            w.u32(static_cast<uint32_t>(enc.size()));
-            for (const std::string& e : enc)
-                w.bytes(e);
+            bool more = false;
+            const std::vector<fs::lock_entry> some = m_locks.page(body.substr(1), dump_max, now, more);
+            w.u32(static_cast<uint32_t>(some.size()));
+            for (const fs::lock_entry& e : some)
+                w.bytes(fs::encode_lock(e));
+            w.flag(more);
             reply(true, w.take());
             return;
         }
@@ -859,21 +896,31 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             return;
         }
         // A shard that starts: every key's locks, which it then checks its reads and writes against.
+        // A page of them after the key given, in the keys' order, and whether more follow.
         case 'Q':
         {
             bytes::writer w;
+            std::vector<std::string> keys = m_handles.locked_keys();
+            std::sort(keys.begin(), keys.end());
+            const std::string_view after = body.substr(1);
             std::vector<std::string> enc;
             size_t total = 0;
-            for (const std::string& k : m_handles.locked_keys())
+            bool more = false;
+            for (auto k = after.empty() ? keys.begin() : std::upper_bound(keys.begin(), keys.end(), after); k != keys.end(); ++k)
             {
-                enc.push_back(fs::encode_state(k, m_handles.ranges_of(k), m_handles.leases_of(k)));
-                total += enc.back().size() + 4;
-                if (total > dump_max)
+                std::string one = fs::encode_state(*k, m_handles.ranges_of(*k), m_handles.leases_of(*k));
+                if (!enc.empty() && total + one.size() + 4 > dump_max)
+                {
+                    more = true;
                     break;
+                }
+                total += one.size() + 4;
+                enc.push_back(std::move(one));
             }
             w.u32(static_cast<uint32_t>(enc.size()));
             for (const std::string& e : enc)
                 w.bytes(e);
+            w.flag(more);
             answer(err_reply(fs::fs_err::ok) + w.take());
             return;
         }
