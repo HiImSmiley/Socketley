@@ -39,7 +39,8 @@ daemon_start "$BIN"
 
 printf 'TOPSECRETDBKEY\n' > "$T/other-runtime.keys"
 chmod 600 "$T/other-runtime.keys"
-printf 'eraser\n' | "$BIN" mqtt-passwd "$T/users" bob >/dev/null 2>&1 || bad "bob's line is written" ""
+# AlterConfigs is an admin account's since 7eedcb406, and the operator's keys are refused to it all the same.
+printf 'eraser\n' | "$BIN" mqtt-passwd "$T/users" bob --admin >/dev/null 2>&1 || bad "bob's line is written" ""
 "$BIN" create stream ev -p "$P" --users "$T/users" --web "$W" --dir "$T/d" -s >/dev/null 2>&1 \
     || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for q in "$P" "$W"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
