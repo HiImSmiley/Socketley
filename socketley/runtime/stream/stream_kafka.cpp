@@ -51,8 +51,8 @@ constexpr api_range served[] = {
     {1, 4, 18},   // Fetch (v13 topic ids, v15 the replica's state, v16 the leader's endpoint; 17-18 a follower's fields)
     {2, 1, 9},    // ListOffsets (v8 earliest-local, v9 latest-tiered: KIP-405, KIP-1005)
     {3, 0, 12},   // Metadata
-    {8, 2, 9},    // OffsetCommit: v9 is the one a KIP-848 member commits with
-    {9, 1, 9},    // OffsetFetch: v8 asks for several groups, v9 names the KIP-848 member asking
+    {8, 2, 10},   // OffsetCommit: v9 is the one a KIP-848 member commits with, v10 names topics by id
+    {9, 1, 10},   // OffsetFetch: v8 asks for several groups, v9 names the KIP-848 member asking, v10 topic ids
     {10, 0, 4},   // FindCoordinator
     {11, 0, 9},   // JoinGroup
     {12, 0, 4},   // Heartbeat
@@ -81,7 +81,7 @@ constexpr api_range served[] = {
     {25, 0, 4},   // AddOffsetsToTxn
     {26, 0, 5},   // EndTxn (v5: every end raises the epoch)
     {27, 1, 2},   // WriteTxnMarkers (kafka-transactions.sh abort)
-    {28, 0, 5},   // TxnOffsetCommit (v5: adds the group itself)
+    {28, 0, 6},   // TxnOffsetCommit (v5: adds the group itself; v6 names topics by id)
     {34, 1, 2},   // AlterReplicaLogDirs (JBOD)
     {44, 0, 1},   // IncrementalAlterConfigs
     {65, 0, 0},   // DescribeTransactions
@@ -2803,7 +2803,9 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
     {
         auto& tr = op->resp.topics.emplace_back();
         tr.name = t.name;
-        const topic_meta* tm = m_topics.find(t.name);
+        tr.topic_id = t.topic_id;
+        // From v10 a topic is named by its id (KIP-848); one no topic has is UNKNOWN_TOPIC_ID.
+        const topic_meta* tm = v >= 10 ? m_topics.find(t.topic_id) : m_topics.find(t.name);
         for (const auto& p : t.partitions)
         {
             auto& pr = tr.partitions.emplace_back();
@@ -2813,7 +2815,7 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
                 continue;
             if (!tm || p.partition_index < 0 || static_cast<size_t>(p.partition_index) >= tm->owners.size())
             {
-                pr.error_code = err::unknown_topic_or_partition;
+                pr.error_code = !tm && v >= 10 ? err::unknown_topic_id : err::unknown_topic_or_partition;
                 continue;
             }
             if (!may(*c, acl_op::read, acl_resource::topic, tm->name))
@@ -2831,9 +2833,9 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
             cm.leader_epoch = v >= 6 ? p.committed_leader_epoch : -1;
             cm.metadata = p.committed_metadata_null ? std::string() : std::string(p.committed_metadata);
             cm.commit_ms = now;
-            records.emplace_back(offset_key(q.group_id, t.name, p.partition_index),
+            records.emplace_back(offset_key(q.group_id, tm->name, p.partition_index),
                                  offset_value(cm.offset, cm.leader_epoch, cm.metadata, now));
-            op->entries.emplace_back(std::string(t.name), p.partition_index, std::move(cm));
+            op->entries.emplace_back(tm->name, p.partition_index, std::move(cm));
         }
     }
     if (records.empty())
@@ -2903,8 +2905,15 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
             if (g)
                 for (const auto& [t, parts] : g->offsets)
                 {
+                    // From v10 a topic is answered by its id: one deleted since its offsets were committed has none.
+                    const topic_meta* tm = v >= 10 ? m_topics.find(t) : nullptr;
+                    if (v >= 10 && !tm)
+                        continue;
                     auto& tr = topics.emplace_back();
                     tr.name = t;
+                    if constexpr (requires { tr.topic_id; })
+                        if (tm)
+                            tr.topic_id = tm->id;
                     for (const auto& [p, cm] : parts)
                         entry(t, p, tr.partitions.emplace_back());
                 }
@@ -2914,8 +2923,24 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
             {
                 auto& tr = topics.emplace_back();
                 tr.name = t.name;
+                std::string_view name = t.name;
+                bool unknown = false;
+                if constexpr (requires { t.topic_id; })
+                    if (v >= 10)
+                    {
+                        tr.topic_id = t.topic_id;
+                        if (const topic_meta* tm = m_topics.find(t.topic_id))
+                            name = tm->name;
+                        else
+                            unknown = true;
+                    }
                 for (const int32_t p : t.partition_indexes)
-                    entry(t.name, p, tr.partitions.emplace_back());
+                {
+                    auto& pr = tr.partitions.emplace_back();
+                    entry(name, p, pr);
+                    if (unknown)
+                        pr.error_code = err::unknown_topic_id;
+                }
             }
         return err::none;
     };

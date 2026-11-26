@@ -92,7 +92,7 @@ KNOWN_MISSING = {
 MEANT_MIN = {0: 3}
 # Known to lag Kafka 4.4's newest version: the stream's newest, pinned. A client negotiates down to it; each newer
 # version is semantics of its own, a follow-up of stream_P80, not a codec's change alone.
-KNOWN = {2: 9, 3: 12, 8: 9, 9: 9, 10: 4, 15: 5, 18: 4, 22: 4, 24: 3, 28: 5, 35: 4, 42: 2, 60: 1}
+KNOWN = {2: 9, 3: 12, 10: 4, 15: 5, 18: 4, 22: 4, 24: 3, 35: 4, 42: 2, 60: 1}
 missing = sorted(key for key in kk if key not in s and key not in MEANT and key not in KNOWN_MISSING)
 print("# known missing (KNOWN_MISSING): " + ", ".join("%s %s" % (n(key), kk[key]) for key in sorted(KNOWN_MISSING) if key in kk and key not in s))
 came = sorted(key for key in KNOWN_MISSING if key in s)

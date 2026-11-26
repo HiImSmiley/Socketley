@@ -69,8 +69,8 @@ def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + M + ": " + name + ("" if cond else " -- " + str(detail)))
 boot = k.Conn(port)
 _, vs = k.api_versions(boot)
-check("ApiVersions offers ConsumerGroupHeartbeat v0-1 and ConsumerGroupDescribe v0-1, OffsetCommit and OffsetFetch to v9",
-      vs.get(68) == (0, 1) and vs.get(69) == (0, 1) and vs.get(8, (0, 0))[1] == 9 and vs.get(9, (0, 0))[1] == 9, vs)
+check("ApiVersions offers ConsumerGroupHeartbeat v0-1 and ConsumerGroupDescribe v0-1, OffsetCommit and OffsetFetch to v10",
+      vs.get(68) == (0, 1) and vs.get(69) == (0, 1) and vs.get(8, (0, 0))[1] == 10 and vs.get(9, (0, 0))[1] == 10, vs)
 
 def coordinator(group):
     e, node, host, cport = k.find_coordinator(boot, group)

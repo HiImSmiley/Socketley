@@ -942,13 +942,16 @@ bool stream_run::txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, i
     {
         auto& tr = resp->topics.emplace_back();
         tr.name = keep->emplace_back(t.name);
-        const topic_meta* tm = m_topics.find(t.name);
+        tr.topic_id = t.topic_id;
+        // From v6 a topic is named by its id (KIP-1319); one no topic has is UNKNOWN_TOPIC_ID.
+        const topic_meta* tm = v >= 6 ? m_topics.find(t.topic_id) : m_topics.find(t.name);
+        const std::string name = tm ? tm->name : std::string(t.name);
         for (const auto& p : t.partitions)
         {
             int16_t e = all;
             if (!e && (!tm || p.partition_index < 0 || static_cast<size_t>(p.partition_index) >= tm->owners.size()))
-                e = err::unknown_topic_or_partition;
-            else if (!e && !may(*c, acl_op::read, acl_resource::topic, t.name))
+                e = !tm && v >= 6 ? err::unknown_topic_id : err::unknown_topic_or_partition;
+            else if (!e && !may(*c, acl_op::read, acl_resource::topic, name))
                 e = err::topic_authorization_failed;
             tr.partitions.push_back({p.partition_index, e});
             if (e)
@@ -958,9 +961,9 @@ bool stream_run::txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, i
             cm.leader_epoch = p.committed_leader_epoch;
             cm.metadata = p.committed_metadata_null ? std::string() : std::string(p.committed_metadata);
             cm.commit_ms = now;
-            records.emplace_back(offset_key(group, t.name, p.partition_index),
+            records.emplace_back(offset_key(group, name, p.partition_index),
                                  offset_value(cm.offset, cm.leader_epoch, cm.metadata, cm.commit_ms));
-            held.push_back({group, std::string(t.name), p.partition_index, cm});
+            held.push_back({group, name, p.partition_index, cm});
         }
     }
     if (records.empty())
