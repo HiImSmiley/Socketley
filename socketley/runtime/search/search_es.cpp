@@ -2713,43 +2713,20 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         const auto it = written.find({index, key});
         return it != written.end() ? it->second : es_state(index, key);
     };
-    std::string_view rest = r.body;
-    while (!rest.empty())
+    std::vector<es_bulk_line> lines;
     {
-        const size_t nl = rest.find('\n');
-        std::string_view line = rest.substr(0, nl);
-        rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
-        if (line.find_first_not_of(" \t\r") == std::string_view::npos)
-            continue;
-        jvalue action;
-        if (!json::json_reader(line, json::json_policy{16, true, false, true}).document(action) || action.members.size() != 1)
-        {
-            es_error err;
-            err.status = 400;
-            err.type = "illegal_argument_exception";
-            err.reason = "Malformed action/metadata line [" + std::to_string(items.size() + 1) + "], expected a simple value";
+        es_error err;
+        if (!es_bulk_lines(r.body, default_index, lines, err))
             return es_fail(r, err);
-        }
+    }
+    for (es_bulk_line& line : lines)
+    {
         item it;
-        it.op = action.members[0].first;
-        const jvalue& meta = action.members[0].second;
-        it.index = es_at(meta, "_index") ? text_of(*es_at(meta, "_index")) : default_index;
-        it.id = es_at(meta, "_id") ? text_of(*es_at(meta, "_id")) : std::string();
-        if (it.op != "index" && it.op != "create" && it.op != "update" && it.op != "delete")
-        {
-            es_error err;
-            err.status = 400;
-            err.type = "illegal_argument_exception";
-            err.reason = "Malformed action/metadata line [" + std::to_string(items.size() + 1) + "], expected one of [create, delete, index, update] but found [" + it.op + "]";
-            return es_fail(r, err);
-        }
-        std::string_view source;
-        if (it.op != "delete")
-        {
-            const size_t nl2 = rest.find('\n');
-            source = rest.substr(0, nl2);
-            rest = nl2 == std::string_view::npos ? std::string_view() : rest.substr(nl2 + 1);
-        }
+        it.op = line.op;
+        it.index = line.index;
+        it.id = line.id;
+        const jvalue& meta = line.meta;
+        const std::string_view source = line.source;
         std::string why;
         if (it.index.empty() || !es_index_name(it.index, why))
         {

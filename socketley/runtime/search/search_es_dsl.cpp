@@ -1794,4 +1794,47 @@ bool es_sorts(const jvalue& s, std::vector<es_sort>& out, es_error& err)
     return one(s);
 }
 
+bool es_bulk_lines(std::string_view body, const std::string& default_index, std::vector<es_bulk_line>& out, es_error& err)
+{
+    out.clear();
+    std::string_view rest = body;
+    while (!rest.empty())
+    {
+        const size_t nl = rest.find('\n');
+        const std::string_view line = rest.substr(0, nl);
+        rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
+        if (line.find_first_not_of(" \t\r") == std::string_view::npos)
+            continue;
+        jvalue action;
+        if (!json::json_reader(line, json::json_policy{16, true, false, true}).document(action) || action.members.size() != 1)
+        {
+            err.status = 400;
+            err.type = "illegal_argument_exception";
+            err.reason = "Malformed action/metadata line [" + std::to_string(out.size() + 1) + "], expected a simple value";
+            return false;
+        }
+        es_bulk_line b;
+        b.op = action.members[0].first;
+        b.meta = std::move(action.members[0].second);
+        b.index = key_of(b.meta, "_index") ? text_of(*key_of(b.meta, "_index")) : default_index;
+        b.id = key_of(b.meta, "_id") ? text_of(*key_of(b.meta, "_id")) : std::string();
+        if (b.op != "index" && b.op != "create" && b.op != "update" && b.op != "delete")
+        {
+            err.status = 400;
+            err.type = "illegal_argument_exception";
+            err.reason = "Malformed action/metadata line [" + std::to_string(out.size() + 1) +
+                         "], expected one of [create, delete, index, update] but found [" + b.op + "]";
+            return false;
+        }
+        if (b.op != "delete")
+        {
+            const size_t nl2 = rest.find('\n');
+            b.source = rest.substr(0, nl2);
+            rest = nl2 == std::string_view::npos ? std::string_view() : rest.substr(nl2 + 1);
+        }
+        out.push_back(std::move(b));
+    }
+    return true;
+}
+
 }   // namespace socketley::search

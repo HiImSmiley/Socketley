@@ -35,6 +35,18 @@ struct es_context
     mutable int depth{0};
 };
 
+// One action of an ES _bulk body: its verb, its index (the URL's where it names none), its id, its metadata, and its
+// source line (none for a delete).
+struct es_bulk_line
+{
+    std::string op, index, id;
+    json::jvalue meta;
+    std::string_view source;
+};
+// The action and source lines of a _bulk body in order, all read before any is applied, as ES reads them; false with
+// ES's error where an action line is malformed or names no action ES has.
+bool es_bulk_lines(std::string_view body, const std::string& default_index, std::vector<es_bulk_line>& out, es_error& err);
+
 // A document's `_id` as the index keeps it: as given where it is a key Meilisearch takes and does not begin with
 // `__`, else `__` and its bytes in hex, so every ES id has one key and back.
 std::string es_key(std::string_view id);

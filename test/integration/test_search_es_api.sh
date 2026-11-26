@@ -8,7 +8,8 @@
 #
 #   * a client refused at the handshake (product header, version, health)
 #   * a mapping not kept, a bad index name or an existing index taken
-#   * a bulk create of an existing id not 409, or one bad item failing the others
+#   * a bulk create of an existing id not 409, or one bad item failing the others; a malformed action line leaving
+#     an index made by the lines before it
 #   * a query of the DSL answered with the wrong documents or order (match, operator, phrase, bool, range on dates
 #     and numbers, fuzziness, query_string (* alone every document, a trailing NOT refused), ?q=, index patterns, ids)
 #   * highlights, terms/date_histogram/stats/cardinality, collapse or suggest answered wrongly
@@ -53,6 +54,10 @@ printf '%s\n' \
  '{"index":{"_index":"logs-b","_id":"b1"}}' '{"@timestamp":"2026-11-22T01:00:00Z","msg":"other index disk","level":"INFO","n":1}' \
  > "$T/bulk"
 same "a bulk: each item its status, a create of an existing id 409" "$(E POST '/_bulk?refresh=true' -H 'Content-Type: application/x-ndjson' --data-binary @"$T/bulk" | jq_py 'print(d["errors"], [list(i.values())[0].get("status") for i in d["items"]])')" "True [201, 201, 201, 409, 201]"
+printf '{"index":{"_index":"made-by-bulk","_id":"1"}}\n{"a":1}\n{"upsert":{"_id":"2"}}\n{}\n' > "$T/badbulk"
+same "a bulk with a malformed action line is refused whole, nothing of it applied, as ES reads every line first" \
+    "$(E POST '/_bulk' -H 'Content-Type: application/x-ndjson' --data-binary @"$T/badbulk" | jq_py 'print(d["status"], d["error"]["type"])') $(E HEAD /made-by-bulk -o /dev/null -w '%{http_code}')" \
+    "400 illegal_argument_exception 404"
 
 S() { E POST "/logs-a/_search" --data "$1"; }
 same "match, scored" "$(S '{"query":{"match":{"msg":"disk full"}}}' | jq_py 'print(d["hits"]["total"]["value"], [(h["_id"], round(h["_score"],3)) for h in d["hits"]["hits"]])')" "2 [('a/b c', 1.016), ('1', 0.818)]"
@@ -116,4 +121,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 46 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 47 ] || exit 1
