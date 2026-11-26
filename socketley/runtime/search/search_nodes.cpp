@@ -203,6 +203,7 @@ bool search_run::setup_cluster(std::string& why)
         m_task_by_uid.erase(t->uid);
         return true;
     });
+    tasks_moved();
     m_next_task = c->applied_uid + 1;
     for (const auto& t : m_tasks)
         m_next_task = std::max(m_next_task, t->uid + 1);
@@ -506,6 +507,7 @@ void search_run::cluster_take(task&& t)
     {
         *have->second = std::move(t);
         persist_task(*have->second);
+        tasks_moved();
     }
     else
     {
@@ -516,6 +518,7 @@ void search_run::cluster_take(task&& t)
                                    [](uint64_t u, const std::unique_ptr<task>& x) { return u < x->uid; });
         m_task_by_uid[ref.uid] = &ref;
         m_tasks.insert(at, std::move(owned));
+        tasks_moved();
         persist_task(ref);
     }
     m_next_task = std::max(m_next_task, uid + 1);
@@ -590,8 +593,8 @@ void search_run::cluster_restored()
     if (!c.restoring)
         return;
     // Once the copy's own tasks have run, the entries held run after it.
-    for (const auto& t : m_tasks)
-        if (t->status == "enqueued" || t->status == "processing")
+    for (size_t at = open_from(); at < m_tasks.size(); ++at)
+        if (const auto& t = m_tasks[at]; t->status == "enqueued" || t->status == "processing")
         {
             c.restore_idle_wait = true;
             return;

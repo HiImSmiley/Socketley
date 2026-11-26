@@ -489,10 +489,10 @@ search_run::response search_run::es_wait(const request& r, std::vector<uint64_t>
 std::vector<uint64_t> search_run::es_pending(const std::string& uid) const
 {
     std::vector<uint64_t> out;
-    for (auto it = m_tasks.rbegin(); it != m_tasks.rend(); ++it)
-        if ((*it)->index_uid == uid && ((*it)->status == "enqueued" || (*it)->status == "processing"))
+    for (size_t at = m_tasks.size(); at > open_from(); --at)
+        if (const task& t = *m_tasks[at - 1]; t.index_uid == uid && (t.status == "enqueued" || t.status == "processing"))
         {
-            out.push_back((*it)->uid);
+            out.push_back(t.uid);
             break;
         }
     return out;
@@ -1696,8 +1696,8 @@ search_run::response search_run::route_es(request& r)
         if (auto e = auth("stats.get"))
             return *e;
         size_t pending = 0;
-        for (const auto& t : m_tasks)
-            pending += t->status == "enqueued" || t->status == "processing";
+        for (size_t at = open_from(); at < m_tasks.size(); ++at)
+            pending += m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing";
         if (p.size() == 3)
         {
             es_error err;

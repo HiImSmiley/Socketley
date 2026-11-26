@@ -872,9 +872,9 @@ void search_run::retire_day_indexes()
         if (!parse_iso_date(day, start) || start + 86'400'000 + keep * 1000 > now_ms)
             continue;
         bool going = false;
-        for (const auto& t : m_tasks)
-            going = going || (t->index_uid == uid && t->type == "indexDeletion" &&
-                              (t->status == "enqueued" || t->status == "processing"));
+        for (size_t at = open_from(); at < m_tasks.size(); ++at)
+            going = going || (m_tasks[at]->index_uid == uid && m_tasks[at]->type == "indexDeletion" &&
+                              (m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing"));
         if (going)
             continue;
         // With --archive the index is kept in the bucket alone, once its copy there is whole; one read back stays a day.
@@ -920,8 +920,8 @@ std::string search_run::stats() const
     for (const auto& [uid, ix] : m_indexes)
         docs += ix->documents();
     size_t pending = 0;
-    for (const auto& t : m_tasks)
-        pending += t->status == "enqueued" || t->status == "processing";
+    for (size_t at = open_from(); at < m_tasks.size(); ++at)
+        pending += m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing";
     std::string out = "indexes:" + std::to_string(m_indexes.size()) + "\ndocuments:" + std::to_string(docs) +
                       "\ntasks_pending:" + std::to_string(pending) +
                       "\nsearches:" + std::to_string(m_owner.m_stat_searches) +
@@ -1256,9 +1256,9 @@ void search_run::reconcile_schema()
                 m_schema_led[l.uid] = l.text;
             api_index* ix = find_index(l.uid);
             bool making = false;
-            for (const auto& t : m_tasks)
-                making = making || (t->type == "indexCreation" && t->index_uid == l.uid &&
-                                    (t->status == "enqueued" || t->status == "processing"));
+            for (size_t at = open_from(); at < m_tasks.size(); ++at)
+                making = making || (m_tasks[at]->type == "indexCreation" && m_tasks[at]->index_uid == l.uid &&
+                                    (m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing"));
             if (!ix && !making)
             {
                 task t;
@@ -2263,6 +2263,7 @@ void search_run::load_tasks()
         m_task_by_uid[uid] = t.get();
         m_tasks.push_back(std::move(t));
     }
+    tasks_moved();
 }
 
 }   // namespace socketley::search

@@ -212,6 +212,7 @@ void search_run::drop_tasks(const std::vector<uint64_t>& gone)
     m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(),
                                  [&](const std::unique_ptr<task>& o) { return !m_task_by_uid.count(o->uid); }),
                   m_tasks.end());
+    tasks_moved();
     // A batch whose tasks are all deleted goes with them, as Meilisearch's does.
     for (auto it = m_batches.begin(); it != m_batches.end();)
     {
@@ -220,6 +221,14 @@ void search_run::drop_tasks(const std::vector<uint64_t>& gone)
             any = any || m_task_by_uid.count(u);
         it = any ? std::next(it) : m_batches.erase(it);
     }
+}
+
+size_t search_run::open_from() const
+{
+    while (m_open_from < m_tasks.size() && m_tasks[m_open_from]->status != "enqueued" &&
+           m_tasks[m_open_from]->status != "processing")
+        ++m_open_from;
+    return std::min(m_open_from, m_tasks.size());
 }
 
 void search_run::trim_tasks()
@@ -245,9 +254,9 @@ void search_run::schedule()
         return;
     trim_tasks();
     // Cancelations and deletions of tasks go before the rest.
-    for (auto& tp : m_tasks)
+    for (size_t at = open_from(); at < m_tasks.size(); ++at)
     {
-        task& t = *tp;
+        task& t = *m_tasks[at];
         if (t.status != "enqueued" || t.held || (t.type != "taskCancelation" && t.type != "taskDeletion"))
             continue;
         t.batch = m_next_batch++;
@@ -327,10 +336,11 @@ void search_run::schedule()
     if (run_vector_writes())
         return;
     task* head = nullptr;
-    for (auto& tp : m_tasks)
-        if (tp->status == "enqueued")
+    size_t head_at = open_from();
+    for (; head_at < m_tasks.size(); ++head_at)
+        if (m_tasks[head_at]->status == "enqueued")
         {
-            head = tp.get();
+            head = m_tasks[head_at].get();
             break;
         }
     // A task a cluster has not committed yet holds up those after it, which keeps the log's order.
@@ -341,15 +351,10 @@ void search_run::schedule()
     {
         // The next document additions of the same index join it, up to 1,000 tasks or 100 MB.
         size_t bytes = head->body.size();
-        bool after = false;
-        for (auto& tp : m_tasks)
+        for (size_t at = head_at + 1; at < m_tasks.size(); ++at)
         {
-            if (tp.get() == head)
-            {
-                after = true;
-                continue;
-            }
-            if (!after || tp->status != "enqueued")
+            auto& tp = m_tasks[at];
+            if (tp->status != "enqueued")
                 continue;
             if (tp->held)
                 break;

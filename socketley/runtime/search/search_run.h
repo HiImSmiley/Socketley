@@ -879,6 +879,11 @@ private:
     // Finished tasks forgotten as a taskDeletion forgets them, and past max_tasks the oldest of them.
     void drop_tasks(const std::vector<uint64_t>& gone);
     void trim_tasks();
+    // Where the first task that is not finished stands in m_tasks: every one before it is done, so each look for open
+    // tasks starts there rather than at the first task ever kept. Reset wherever the list is changed but at its end.
+    size_t open_from() const;
+    void tasks_moved() const { m_open_from = 0; }
+    mutable size_t m_open_from{0};
     void load_tasks();
     void save_meta();
     void save_keys();
