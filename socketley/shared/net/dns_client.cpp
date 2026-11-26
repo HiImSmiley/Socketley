@@ -1,6 +1,7 @@
 #include "dns_client.h"
 #include "dns_cache_reads.h"
 #include "peer_address.h"
+#include "../util/settings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,7 @@ namespace
 std::string& named_runtime()
 {
     static std::string name = [] {
-        const char* n = std::getenv("SOCKETLEY_NAME");
+        const char* n = settings::text("SOCKETLEY_NAME");
         std::string v = n ? n : "";
         if (v.size() > 63)
             v.resize(63);
