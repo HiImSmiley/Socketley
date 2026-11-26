@@ -32,11 +32,10 @@ smb2.ioctl.sparse_qar_truncated	two data ranges looked for, one answered: while 
 smb2.ioctl.sparse_punch	a punched hole still allocated: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
 smb2.ioctl.sparse_qar_ob1	a range not clipped at the hole after it: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
 smb2.ioctl.bug14769	FSCTL_SMBTORTURE_FSP_ASYNC_SLEEP is Samba's own test control, which no other server has
-smb2.lease.request	no lease on a named stream: a stream's opens are not in the handle table, so a lease would be one nothing breaks
-smb2.lease.v2_complex1	which of a client's connections carries a lease break is left to the server (MS-SMB2 3.3.4.7): the drive uses the one of the open holding the lease, the case wants the client's oldest
+smb2.lease.lock2	smbtorture 4.24's, not in 4.23.13 (open, stream-h1, 2026-11-26): an RH lease asked of a file another open holds byte-range locks of, which the drive grants none of (lease.c:3613, after smb2.lease.lease-epoch's rule)
+smb2.lease.lock3	smbtorture 4.24's, not in 4.23.13 (open, stream-h1, 2026-11-26): the same with the lock's open on another connection (lease.c:3708)
 smb2.oplock.batch22b	the case blocks its own transport with iptables (torture/smb2/block.c), which needs root; the suite runs as a user, so block_ok fails before the drive is asked anything
 smb2.oplock.batch26	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request), so an oplock would be one nothing breaks
-smb2.oplock.stream1	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request)
 smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
 smb2.rw.invalid	a byte written at 16 TiB less 64 KiB less one: Windows' DISK_FULL at its own limit, the drive's FILE_TOO_LARGE past the store's 5 TiB (every other step as Windows answers)
 smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
@@ -53,7 +52,6 @@ smb2.session.anon-encryption3	an anonymous session: the drive admits none withou
 smb2.session.anon-signing1	an anonymous session: the drive admits none without a guest share
 smb2.session.anon-signing2	an anonymous session: the drive admits none without a guest share
 smb2.setinfo.setinfo	open (share-lead, 2026-11-24): (setinfo.c:218) BASIC_INFORMATION - NT_STATUS_OK (should be NT_STATUS_INVALID_PARAMETER)
-smb2.streams.sharemodes	not built: two opens of one named stream take no part in share modes with each other (a stream open is no entry of the handle table)
 smb2.streams.names	not built: two opens of one named stream take no part in share modes with each other
 smb2.streams.rename	not built: a named stream is not renamed (RENAME_INFORMATION on a stream is NOT_SUPPORTED)
 smb2.streams.rename2	not built: a named stream is not renamed
