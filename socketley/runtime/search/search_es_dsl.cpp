@@ -11,6 +11,7 @@
 #include "../../shared/search/regex_terms.h"
 #include "../../shared/search/segment.h"
 #include "../../shared/search/text.h"
+#include "../../shared/util/nesting.h"
 
 namespace socketley::search
 {
@@ -133,6 +134,10 @@ size_t count_of(const jvalue* v, size_t fallback, size_t most)
         return 0;
     return d >= static_cast<double>(most) ? most : static_cast<size_t>(d);
 }
+
+// How deep queries nest, bool in bool and a query_string's groups among them: Elasticsearch's
+// indices.query.bool.max_nested_depth as plan 9.3 sets it, held on the shared nesting_guard (util/nesting.h).
+constexpr int es_nested_depth = 20;
 
 es_error fail(std::string reason, std::string type = "parsing_exception", int status = 400)
 {
@@ -558,13 +563,9 @@ bool score_function(const es_context& c, const jvalue& fn, query_node::function&
 bool es_query(const jvalue& q, const es_context& c, query_node& out, es_error& err)
 {
     out = query_node{};
-    // Queries nest at most 20 deep (plan 9.3), as Elasticsearch bounds bool's nesting.
-    struct deeper
-    {
-        const es_context& c;
-        ~deeper() { --c.depth; }
-    } guard{c};
-    if (++c.depth > 20)
+    // Queries nest at most 20 deep (plan 9.3), as Elasticsearch bounds bool's nesting, on the shared guard.
+    const nesting_guard deeper(c.depth, es_nested_depth);
+    if (!deeper)
     {
         err = fail("The nested depth of the query exceeds the maximum nested depth for queries set in "
                    "[indices.query.bool.max_nested_depth]");
@@ -1132,18 +1133,11 @@ struct qs_parser
 
     // A group nests as a bool query does: at most 20 deep with the queries around it (es_query's bound), so the
     // recursion ends long before the stack does (a query_string of thousands of `(` overflowed it; fuzz_search_es_dsl).
-    struct group_depth
+    bool refused_too_deep()
     {
-        const es_context& c;
-        ~group_depth() { --c.depth; }
-    };
-    bool too_deep()
-    {
-        if (c.depth < 20)
-            return false;
         err = fail("The nested depth of the query exceeds the maximum nested depth for queries set in "
                    "[indices.query.bool.max_nested_depth]");
-        return true;
+        return false;
     }
 
     bool word_char(char ch) const
@@ -1312,10 +1306,9 @@ struct qs_parser
         ws();
         if (at < s.size() && s[at] == '(')
         {
-            if (too_deep())
-                return false;
-            ++c.depth;
-            const group_depth deeper{c};
+            const nesting_guard deeper(c.depth, es_nested_depth);
+            if (!deeper)
+                return refused_too_deep();
             ++at;
             if (!expression(out))
                 return false;
@@ -1345,10 +1338,9 @@ struct qs_parser
                     fs = {{es_field(c, name), 1.0}};
                     if (at < s.size() && s[at] == '(')
                     {
-                        if (too_deep())
-                            return false;
-                        ++c.depth;
-                        const group_depth deeper{c};
+                        const nesting_guard deeper(c.depth, es_nested_depth);
+                        if (!deeper)
+                            return refused_too_deep();
                         ++at;
                         const auto keep = fields;
                         qs_parser inner{s, at, fs, default_and, simple, c, err};

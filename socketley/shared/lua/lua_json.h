@@ -1,5 +1,6 @@
 #pragma once
 #include "../json/json_escape.h"
+#include "../util/nesting.h"
 #include <cstdlib>
 // JSON for socketley.json_encode and json_decode, a header rather than
 // file-static so a parser pointed at network data can be reached by a test and
@@ -18,7 +19,8 @@ namespace socketley::lua_json {
 
 // Both sides recurse in C++ over a structure the caller chooses, so both need a
 // bottom; the callback deadline hooks Lua instructions, not the C stack.
-inline constexpr int json_max_depth = 128;
+// The nesting every recursive reader of a request holds to (util/nesting.h).
+inline constexpr int json_max_depth = max_nesting;
 
 // A decode says which of three things happened, and the object is the document
 // only on `ok` -- otherwise a truncated body is indistinguishable from a whole

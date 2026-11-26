@@ -10,12 +10,17 @@
 #include <vector>
 
 #include "json_escape.h"
+#include "../util/nesting.h"
 
 namespace socketley::json
 {
 
 // A policy nests four deep, so anything far past that is not one.
 inline constexpr int json_max_depth = 16;
+
+// How deep a document may nest (util/nesting.h): what a request's documents are read to, and what every reader of a
+// document kept -- the journal, a segment, a source's change -- reads to, so a document taken in is always read back.
+inline constexpr int document_depth = max_nesting;
 
 struct jvalue
 {
@@ -379,6 +384,27 @@ private:
 };
 
 // The value of an object's member `name`, null when it has none or is no object; the reader admits no second.
+// The depth a reader counts to the deepest value of `v` (its own 0, a member or item one more), walked without
+// recursion and given up past `stop`: a value made in memory (an edit function's) held to what a reader takes.
+inline int nesting_depth(const jvalue& v, int stop = document_depth)
+{
+    int deepest = 0;
+    std::vector<std::pair<const jvalue*, int>> left{{&v, 0}};
+    while (!left.empty())
+    {
+        const auto [x, d] = left.back();
+        left.pop_back();
+        deepest = std::max(deepest, d);
+        if (deepest > stop)
+            break;
+        for (const jvalue& i : x->items)
+            left.emplace_back(&i, d + 1);
+        for (const auto& [name, m] : x->members)
+            left.emplace_back(&m, d + 1);
+    }
+    return deepest;
+}
+
 inline const jvalue* member(const jvalue& obj, std::string_view name)
 {
     if (obj.k != jvalue::kind::object)

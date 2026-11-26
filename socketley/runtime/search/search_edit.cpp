@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../shared/search/segment.h"
+#include "../../shared/util/nesting.h"
 #include "../../shared/util/unicode.h"
 
 namespace socketley::search
@@ -19,7 +20,7 @@ namespace
 {
 
 constexpr size_t most_source = 64 * 1024;
-constexpr int most_depth = 64;
+constexpr int most_depth = 64;   // on the shared nesting_guard (util/nesting.h), below max_nesting
 constexpr uint64_t most_steps = 1'000'000;
 constexpr size_t most_string = 16u << 20;
 
@@ -350,18 +351,11 @@ private:
         m_n.push_back(std::move(n));
         return static_cast<int>(m_n.size() - 1);
     }
-    struct deeper
-    {
-        int& d;
-        explicit deeper(int& x) : d(x) { ++d; }
-        ~deeper() { --d; }
-    };
-
     // Statements up to `close` ("}" or the end, ""), as a block.
     int block_until(std::string_view close)
     {
-        deeper g(m_depth);
-        if (m_depth > most_depth)
+        const nesting_guard g(m_depth, most_depth);
+        if (!g)
             return fail("the function nests deeper than " + std::to_string(most_depth));
         std::vector<int> kids;
         while (true)
@@ -425,8 +419,8 @@ private:
 
     int if_statement()
     {
-        deeper g(m_depth);
-        if (m_depth > most_depth)
+        const nesting_guard g(m_depth, most_depth);
+        if (!g)
             return fail("the function nests deeper than " + std::to_string(most_depth));
         ++m_at;   // if
         const int c = expr();
@@ -455,8 +449,8 @@ private:
 
     int expr()
     {
-        deeper g(m_depth);
-        if (m_depth > most_depth)
+        const nesting_guard g(m_depth, most_depth);
+        if (!g)
             return fail("the function nests deeper than " + std::to_string(most_depth));
         return oror();
     }
@@ -506,8 +500,8 @@ private:
         for (const char* op : {"!", "-", "+"})
             if (take(op))
             {
-                deeper g(m_depth);
-                if (m_depth > most_depth)
+                const nesting_guard g(m_depth, most_depth);
+                if (!g)
                     return fail("the function nests deeper than " + std::to_string(most_depth));
                 const int e = unary();
                 return e < 0 ? -1 : make(nk::unary, op, {e});
