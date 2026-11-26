@@ -110,7 +110,12 @@ daemon_start() {
     # A second start in one test appends to the log, whose first "daemon started" is not this one's.
     local from
     from=$(( $( { wc -l < "$SOCKETLEY_DLOG"; } 2>/dev/null || echo 0) + 1 ))
-    "$bin" daemon "$@" >>"$SOCKETLEY_DLOG" 2>&1 &
+    # run_all.sh's SOCKETLEY_CONFIG names the build (Release, Sanitize), and the daemon reads that variable as its
+    # config file's path before ~/.config/socketley/config.lua: in the full pair no test's own config.lua was read,
+    # and every file that wrote one (a metrics port) scraped nothing. Handed on only when it names a file.
+    local cfg=()
+    [ -n "${SOCKETLEY_CONFIG:-}" ] && [ ! -f "$SOCKETLEY_CONFIG" ] && cfg=(env -u SOCKETLEY_CONFIG)
+    "${cfg[@]}" "$bin" daemon "$@" >>"$SOCKETLEY_DLOG" 2>&1 &
     SOCKETLEY_DPID=$!
     local i
     for i in $(seq 1 100); do
