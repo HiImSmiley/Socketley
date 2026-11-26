@@ -47,8 +47,8 @@ struct api_range
 
 // What this broker answers: each API from Kafka's lowest version to the highest whose fields it fills in.
 constexpr api_range served[] = {
-    {0, 3, 12},   // Produce (v12: KIP-890 part 2, the leader adds the partition to the transaction)
-    {1, 4, 12},   // Fetch
+    {0, 3, 13},   // Produce (v12: KIP-890 part 2, the leader adds the partition to the transaction; v13 topic ids)
+    {1, 4, 18},   // Fetch (v13 topic ids, v15 the replica's state, v16 the leader's endpoint; 17-18 a follower's fields)
     {2, 1, 9},    // ListOffsets (v8 earliest-local, v9 latest-tiered: KIP-405, KIP-1005)
     {3, 0, 12},   // Metadata
     {8, 2, 9},    // OffsetCommit: v9 is the one a KIP-848 member commits with
@@ -983,7 +983,7 @@ bool stream_run::add_implicitly(const std::shared_ptr<kconn>& c, int16_t v, int3
     int16_t epoch = -1;
     for (const auto& tq : q.topic_data)
     {
-        const topic_meta* tm = m_topics.find(tq.name);
+        const topic_meta* tm = v >= 13 ? m_topics.find(tq.topic_id) : m_topics.find(tq.name);
         // What the produce refuses anyway is not added.
         if (!tm || tm->internal || tm->configs.contains("mirror") || !may(*c, acl_op::write, acl_resource::topic, tm->name))
             continue;
@@ -1130,7 +1130,8 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
         auto& tr = op->resp.responses[ti];
         tr.name = tq.name;
         tr.topic_id = tq.topic_id;
-        const topic_meta* tm = m_topics.find(tq.name);
+        // From v13 a topic is named by its id (KIP-516); one no topic has is UNKNOWN_TOPIC_ID.
+        const topic_meta* tm = v >= 13 ? m_topics.find(tq.topic_id) : m_topics.find(tq.name);
         tr.partition_responses.resize(tq.partition_data.size());
         for (size_t pi = 0; pi < tq.partition_data.size(); ++pi)
         {
@@ -1148,7 +1149,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             else if (!q.transactional_id_null && !may(*c, acl_op::write, acl_resource::transactional_id, q.transactional_id))
                 e = err::transactional_id_authorization_failed;
             else if (!tm || pq.index < 0 || static_cast<size_t>(pq.index) >= tm->owners.size())
-                e = err::unknown_topic_or_partition;
+                e = !tm && v >= 13 ? err::unknown_topic_id : err::unknown_topic_or_partition;
             else if (tm->internal || topic_is_daemons(tm->name) || !may(*c, acl_op::write, acl_resource::topic, tm->name))
                 e = err::topic_authorization_failed;
             // A mirror takes only its source's records until `mirror promote`.
@@ -1429,6 +1430,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                         auto cc = op->conn.lock();
                         if (!cc || cc->dead || op->version < 0)
                             return;
+                        leader_hints(cc.get(), op->version, op->resp, op->keep);
                         respond(cc, 0, op->version, op->correlation, op->resp);
                         finish(cc);
                     };
@@ -1462,6 +1464,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                         server_of(cc)->close_conn(cc);
                         return;
                     }
+                    leader_hints(cc.get(), op->version, op->resp, op->keep);
                     respond(cc, 0, op->version, op->correlation, op->resp);
                     finish(cc);
                 });
@@ -1527,6 +1530,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             auto cc = op->conn.lock();
             if (!cc || cc->dead)
                 return;
+            leader_hints(cc.get(), op->version, op->resp, op->keep);
             respond(cc, 0, op->version, op->correlation, op->resp);
             finish(cc);
         });
@@ -1539,6 +1543,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
     }
     if (op->pending == 0)
     {
+        leader_hints(c.get(), v, op->resp, op->keep);
         respond(c, 0, v, corr, op->resp);
         return true;
     }
@@ -1865,8 +1870,81 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
     return err::none;
 }
 
+namespace
+{
+bool leader_moved(int16_t e) { return e == err::not_leader_or_follower || e == err::fenced_leader_epoch; }
+}   // namespace
+
+void stream_run::leader_hints(const kconn* c, int16_t v, k::ProduceResponse& resp,
+                              std::vector<std::shared_ptr<std::string>>& keep) const
+{
+    if (v < 10)
+        return;
+    std::set<int32_t> leaders;
+    for (auto& tr : resp.responses)
+    {
+        const topic_meta* tm = v >= 13 ? m_topics.find(tr.topic_id) : m_topics.find(tr.name);
+        for (auto& pr : tr.partition_responses)
+            if (leader_moved(pr.error_code) && tm && pr.index >= 0 && static_cast<size_t>(pr.index) < tm->owners.size())
+            {
+                pr.current_leader.leader_id = leader_broker(tm->owners[static_cast<size_t>(pr.index)]);
+                pr.current_leader.leader_epoch = epoch_of(*tm, static_cast<size_t>(pr.index));
+                pr.current_leader_set = true;
+                leaders.insert(pr.current_leader.leader_id);
+            }
+    }
+    if (leaders.empty())
+        return;
+    for (const auto& b : cluster_brokers(c))
+        if (leaders.contains(b.id))
+        {
+            auto& e = resp.node_endpoints.emplace_back();
+            e.node_id = b.id;
+            e.host = *keep.emplace_back(std::make_shared<std::string>(b.host));
+            e.port = b.port;
+            e.rack_null = b.rack.empty();
+            if (!e.rack_null)
+                e.rack = *keep.emplace_back(std::make_shared<std::string>(b.rack));
+        }
+}
+
+void stream_run::leader_hints(const kconn* c, int16_t v, k::FetchResponse& resp,
+                              std::vector<std::shared_ptr<std::string>>& keep) const
+{
+    if (v < 12)
+        return;
+    std::set<int32_t> leaders;
+    for (auto& tr : resp.responses)
+    {
+        const topic_meta* tm = v >= 13 ? m_topics.find(tr.topic_id) : m_topics.find(tr.topic);
+        for (auto& pd : tr.partitions)
+            if (leader_moved(pd.error_code) && tm && pd.partition_index >= 0 &&
+                static_cast<size_t>(pd.partition_index) < tm->owners.size())
+            {
+                pd.current_leader.leader_id = leader_broker(tm->owners[static_cast<size_t>(pd.partition_index)]);
+                pd.current_leader.leader_epoch = epoch_of(*tm, static_cast<size_t>(pd.partition_index));
+                pd.current_leader_set = true;
+                leaders.insert(pd.current_leader.leader_id);
+            }
+    }
+    if (v < 16 || leaders.empty())
+        return;
+    for (const auto& b : cluster_brokers(c))
+        if (leaders.contains(b.id))
+        {
+            auto& e = resp.node_endpoints.emplace_back();
+            e.node_id = b.id;
+            e.host = *keep.emplace_back(std::make_shared<std::string>(b.host));
+            e.port = b.port;
+            e.rack_null = b.rack.empty();
+            if (!e.rack_null)
+                e.rack = *keep.emplace_back(std::make_shared<std::string>(b.rack));
+        }
+}
+
 void stream_run::close_fetch_answer(fetch_wait& w, k::FetchResponse& resp)
 {
+    leader_hints(w.conn.lock().get(), w.version, resp, w.keep);
     // Every answer to a fetch passes here: its errors and bytes counted by topic before a session trims it.
     for (const auto& tr : resp.responses)
     {

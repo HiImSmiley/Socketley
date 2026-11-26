@@ -360,6 +360,8 @@ struct fetch_wait
     // just made), else only those that changed.
     std::shared_ptr<fetch_session> session;
     bool session_full{false};
+    // What the answer's leader hints point into (leader_hints), kept until it is written.
+    std::vector<std::shared_ptr<std::string>> keep;
 };
 
 // A fetch under --no-cluster naming partitions other shards lead: their spans asked of them once at once, and when
@@ -682,6 +684,13 @@ private:
     int16_t open_fetch_session(fetch_wait& w);
     // The answer cut to what changed for an incremental fetch, the session told what was said, and its id set.
     void close_fetch_answer(fetch_wait& w, socketley::kafka::FetchResponse& resp);
+    // KIP-951: each partition answered NOT_LEADER_OR_FOLLOWER or FENCED_LEADER_EPOCH told its leader as it is now, and
+    // the answer that leader's endpoint (Produce from v10, Fetch's leader from v12 and endpoint from v16), so a client
+    // goes there without a Metadata first. The endpoints' strings held in `keep` until the answer is written.
+    void leader_hints(const kconn* c, int16_t v, socketley::kafka::ProduceResponse& resp,
+                      std::vector<std::shared_ptr<std::string>>& keep) const;
+    void leader_hints(const kconn* c, int16_t v, socketley::kafka::FetchResponse& resp,
+                      std::vector<std::shared_ptr<std::string>>& keep) const;
     std::unordered_map<int32_t, std::shared_ptr<fetch_session>> m_sessions;
     uint64_t m_session_uses{0};
     // A new producer id for `principal` within its 100 a minute; false with how long it is to wait.
