@@ -55,6 +55,8 @@ bool index_uid_valid(std::string_view uid);
 // Whether `uid` can name an index's directory under <dir>/indexes/: one path component of printable bytes, never
 // `.` or `..`. Each API's own rule is narrower; this is the one the files rely on, checked where a name meets them.
 bool index_dir_name_ok(std::string_view uid);
+// Whether a key's index pattern (`*`, `shop-*`, `shop`) covers `uid`.
+bool index_pattern_covers(const std::string& p, const std::string& uid);
 // A directory and everything in it removed.
 void remove_tree(const std::string& path);
 // A query string's value with %xx and + undone.

@@ -1916,6 +1916,15 @@ bool index_uid_valid(std::string_view uid)
     });
 }
 
+bool index_pattern_covers(const std::string& p, const std::string& uid)
+{
+    if (p == "*")
+        return true;
+    if (!p.empty() && p.back() == '*')
+        return uid.compare(0, p.size() - 1, p, 0, p.size() - 1) == 0;
+    return p == uid;
+}
+
 bool index_dir_name_ok(std::string_view uid)
 {
     if (uid.empty() || uid.size() > 400 || uid == "." || uid == "..")

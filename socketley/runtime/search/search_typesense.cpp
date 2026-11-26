@@ -15,6 +15,7 @@
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/wall_clock.h"
 #include "search_es.h"
 #include "search_instance.h"
 #include "search_json.h"
@@ -442,12 +443,29 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
                 {
                     const std::string parent = key_of(k);
                     if (!parent.starts_with(prefix) ||
-                        socketley::base64::encode(socketley::crypto::hmac_sha256(parent, embedded_text)) != digest)
+                        !socketley::crypto::secure_equal(
+                            socketley::base64::encode(socketley::crypto::hmac_sha256(parent, embedded_text)), digest))
                         continue;
-                    if (json::json_reader(embedded_text, json::json_policy{16, true, false, false}).document(embedded))
+                    // As Typesense: a scoped key searches and does nothing else, its parent may do nothing but search,
+                    // and it ends at its expires_at.
+                    const bool search_only = !k.actions.empty() && std::all_of(k.actions.begin(), k.actions.end(), [](const std::string& a) {
+                        return a == "search" || a == "documents:search";
+                    });
+                    jvalue params_of;
+                    if (action == "search" && search_only &&
+                        json::json_reader(embedded_text, json::json_policy{16, true, false, false}).document(params_of))
                     {
-                        authed.authorization = "Bearer " + parent;
-                        e = authenticate(authed, action, w);
+                        const jvalue* until = value_at(params_of, "expires_at");
+                        int64_t end = 0;
+                        if (!until || (std::from_chars(until->s.data(), until->s.data() + until->s.size(), end).ec ==
+                                           std::errc{} &&
+                                       end > wall::now_sec()))
+                        {
+                            embedded = std::move(params_of);
+                            std::erase_if(embedded.members, [](const auto& m) { return m.first == "expires_at"; });
+                            authed.authorization = "Bearer " + parent;
+                            e = authenticate(authed, action, w);
+                        }
                     }
                     break;
                 }

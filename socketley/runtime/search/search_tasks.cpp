@@ -271,7 +271,16 @@ void search_run::schedule()
         t.batch = m_next_batch++;
         t.started_ns = now_ns();
         m_batches[*t.batch] = batch_record{*t.batch, {t.uid}, t.started_ns, 0, {}};
-        const jvalue q = query_object(t.body);
+        // The query, and on the line after it the index patterns of the key that asked, where it was not the master.
+        const size_t nl = t.body.find('\n');
+        const jvalue q = query_object(t.body.substr(0, nl));
+        std::vector<std::string> scope;
+        for (size_t at = nl == std::string::npos ? std::string::npos : nl + 1; at != std::string::npos && at <= t.body.size();)
+        {
+            const size_t c = t.body.find(',', at);
+            scope.push_back(t.body.substr(at, c == std::string::npos ? std::string::npos : c - at));
+            at = c == std::string::npos ? std::string::npos : c + 1;
+        }
         std::set<std::string> statuses, types, indexes;
         std::set<uint64_t> uids;
         for (const auto& [name, v] : q.members)
@@ -299,8 +308,13 @@ void search_run::schedule()
             }
         }
         const auto matches = [&](const task& o) {
-            return o.uid != t.uid && (statuses.empty() || statuses.count(o.status)) && (types.empty() || types.count(o.type)) &&
-                   (indexes.empty() || indexes.count(o.index_uid)) && (uids.empty() || uids.count(o.uid));
+            const bool ours = nl == std::string::npos ||
+                              (!o.index_uid.empty() && std::any_of(scope.begin(), scope.end(), [&](const std::string& p) {
+                                   return index_pattern_covers(p, o.index_uid);
+                               }));
+            return o.uid != t.uid && ours && (statuses.empty() || statuses.count(o.status)) &&
+                   (types.empty() || types.count(o.type)) && (indexes.empty() || indexes.count(o.index_uid)) &&
+                   (uids.empty() || uids.count(o.uid));
         };
         uint64_t done = 0;
         const bool del = t.type == "taskDeletion";

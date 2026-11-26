@@ -1033,12 +1033,26 @@ search_run::response search_run::route(request& r)
                                          " are missing. Available query parameters are: `uids`, `indexUids`, `statuses`, "
                                          "`types`, `canceledBy`, `beforeEnqueuedAt`, `afterEnqueuedAt`, "
                                          "`beforeStartedAt`, `afterStartedAt`, `beforeFinishedAt`, `afterFinishedAt`."));
+            // A key that is not the master key cancels and deletes the tasks of its own indexes only: its patterns go
+            // with the task, on the line after the query.
+            std::string scope;
+            if (w.key && !w.master)
+                for (const auto& pat : w.key->indexes)
+                    scope += (scope.empty() ? "" : ",") + pat;
+            const auto in_scope = [&](const task& o) {
+                if (!w.key || w.master)
+                    return true;
+                return !o.index_uid.empty() && std::any_of(w.key->indexes.begin(), w.key->indexes.end(),
+                                                           [&](const std::string& pat) { return index_pattern_covers(pat, o.index_uid); });
+            };
             uint64_t matched = 0;
             for (const auto& t : m_tasks)
-                matched += task_matches(*t, f);
+                matched += task_matches(*t, f) && in_scope(*t);
             task t;
             t.type = del ? "taskDeletion" : "taskCancelation";
             t.body = r.query;
+            if (w.key && !w.master)
+                t.body += "\n" + scope;
             t.details = "{\"matchedTasks\":" + std::to_string(matched) + (del ? ",\"deletedTasks\":null" : ",\"canceledTasks\":null") +
                         ",\"originalFilter\":" + jstr("?" + r.query) + "}";
             return enqueue(std::move(t), 200);
@@ -1054,8 +1068,16 @@ search_run::response search_run::route(request& r)
             uint64_t uid = 0;
             std::from_chars(p[1].data(), p[1].data() + p[1].size(), uid);
             const auto it = m_task_by_uid.find(uid);
-            if (it == m_task_by_uid.end())
+            // A key reads the documents of its own indexes' tasks only, and only while they wait, as Meilisearch.
+            if (it == m_task_by_uid.end() || (w.key && !w.master && !it->second->index_uid.empty() &&
+                                              may_index(w, it->second->index_uid, false)))
                 return fail(api_fail("task_not_found", "Task `" + p[1] + "` not found."));
+            if (it->second->status != "enqueued" && it->second->status != "processing")
+            {
+                response x;
+                x.extra = "Content-Type: application/x-ndjson\r\n";
+                return x;
+            }
             std::vector<jvalue> docs;
             bool update = false, skip = false;
             api_error err;

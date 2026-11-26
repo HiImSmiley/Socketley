@@ -1200,15 +1200,6 @@ bool action_covers(const std::string& granted, const std::string& wanted)
     return false;
 }
 
-bool index_pattern_covers(const std::string& p, const std::string& uid)
-{
-    if (p == "*")
-        return true;
-    if (!p.empty() && p.back() == '*')
-        return uid.compare(0, p.size() - 1, p, 0, p.size() - 1) == 0;
-    return p == uid;
-}
-
 }   // namespace
 
 std::optional<api_error> search_run::authenticate(const request& r, const std::string& action, who& w)
