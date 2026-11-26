@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -230,11 +231,14 @@ struct view
         {
             std::lock_guard lock(mu);
             made.clear();
+            order.clear();
             bytes = 0;
             return *this;
         }
         std::mutex mu;
         std::unordered_map<std::string, std::shared_ptr<const void>> made;
+        // The entries in the order they were kept, and their bytes: past the bound the oldest are let go.
+        std::deque<std::pair<std::string, size_t>> order;
         size_t bytes{0};
     };
     mutable joined_memo joined_kept;

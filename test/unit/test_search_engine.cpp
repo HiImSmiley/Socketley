@@ -1579,7 +1579,9 @@ TEST_CASE("documents at a typo level of the terms rank by their words' kept grou
     auto ix = memory_index(s);
     std::mt19937 rng(23);
     const std::vector<std::string> vocab = {"where", "were", "here", "three", "played", "placed", "plaid", "plated",
-                                            "river", "rivers", "house", "horse", "music", "is", "who", "of", "the"};
+                                            "river", "rivers", "house", "horse", "music", "is", "who", "of", "the",
+                                            // Words whose typo has a split into two words ("meanin" -> "mean in").
+                                            "mean", "in", "meaning", "into", "to", "po", "ring", "poring", "pouring"};
     const auto text = [&](int n) {
         std::string t;
         for (int k = 0; k < n; ++k)
@@ -1601,7 +1603,9 @@ TEST_CASE("documents at a typo level of the terms rank by their words' kept grou
                                     "plaed wehre", "wehre rivres huose", "were plaed", "wehre played",
                                     "huose rivres musik", "wehre plaed rivres huose", "wehre pl", "rivres ho",
                                     // A word alone at its typo levels, and a start of one.
-                                    "wehre", "plaed", "huose", "rivres", "playe", "musik"})
+                                    "wehre", "plaed", "huose", "rivres", "playe", "musik",
+                                    // A typo level holding a split ("mean in", "po ring"), alone and among others.
+                                    "meanin of poring", "meanin", "porng", "wehre meanin", "meanin rivres", "intoo the"})
     {
         search_request fast = q(query);
         fast.limit = 1000;
