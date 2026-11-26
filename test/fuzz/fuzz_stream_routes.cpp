@@ -146,9 +146,9 @@ void events(uint8_t cut, std::string_view text)
                        "a schema'd envelope lacks its schema's name or its payload's op");
             if (!c.del && !c.doc.empty())
             {
+                // The document's JSON as the db sent it: an object from a db runtime, whatever JSON from another.
                 const std::string after(json::string_of(*pay, "after"));
-                json::jvalue d;
-                FUZZ_CHECK(json::json_reader(after).document(d), "a schema'd after is not a document's JSON");
+                FUZZ_CHECK(reads_as_json(after), "a schema'd after is not the document's JSON");
             }
             // With source.name the db's logical name names the schemas and the envelope's source, not its address.
             std::string nkey, nvalue;
