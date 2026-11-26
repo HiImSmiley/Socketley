@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Six refusals are new, and a setup that relied on what they refuse needs a change:
+Eight refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -21,10 +21,21 @@ Six refusals are new, and a setup that relied on what they refuse needs a change
   (in a setup's Lua, `persistent = true` and `persistent = "/path"`);
 - `socketley.cache.command` sends to a cache runtime alone: a script that names a
   runtime of another type is answered nil and the reason, and that runtime is not
-  sent the bytes.
+  sent the bytes;
 - a registered type's manifest naming a key the state file writes for any type (a stream's `notify_targets`, a
   dns runtime's `zones`, `storage`, `credentials` and the rest) is refused at `create`: its field was written back
-  under that name and read as the other type's.
+  under that name and read as the other type's;
+- the runtimes that answer HTTP on a port of their own (idp, db, mcp, metrics, web,
+  search, a stream's `--web`, a resolver's `--doh`) close a request that is not
+  whole 10 seconds after its first byte (one second more per 4 KiB it brought,
+  answered `408`), and take from one address at most a sixteenth of their
+  connections, never fewer than sixteen. This machine's own address is not counted;
+  a reverse proxy on another machine needs a `--max-connections` of sixteen times
+  the connections it keeps;
+- an idp's `GET /users` and `GET /groups` take the access token of a client of
+  `--clients` alone (`403` for a token made for a resource server or for an
+  application known only by its metadata address), and one account holds at most
+  64 authorization codes that were not exchanged yet (`temporarily_unavailable`).
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -66,6 +77,10 @@ file holding one keeps the lines read before it, as any refused file does.
   JSON) cost the daemon six times what its bytes cost in short lines, every 4 KiB read searching the whole of it again.
 - A managed (`add`) runtime's child that a killed daemon left behind is ended when the next daemon starts the runtime
   again, where two ran side by side.
+- **PHP is handed a head of thousands of fields in linear time**: each field's `HTTP_` name was looked for among
+  all before it, some five million comparisons for one request of 16 KiB.
+- **A request's head is read once while its body arrives** (idp, db, mcp, metrics, web, search): it was parsed again
+  for each piece of the body, 256 times for a 4 MiB upload.
 - A search runtime's `tasks.log` is rewritten as it grows and the bodies finished tasks keep are bounded (64 MiB):
   it was never rewritten in normal running, so the log and the worker's memory kept every document ever sent, and
   a deleted document's text stayed on disk. The oldest finished tasks are forgotten past 100,000, as Meilisearch
@@ -200,7 +215,29 @@ file holding one keeps the lines read before it, as any refused file does.
   completion that saw the storage's end and went on reading it, which ended the proxy's shard and every connection
   on it. A leg is freed once the completion that ends it has returned, and legs the ring still holds at a stop
   keep their memory.
-
+- **An HTTP runtime bounds a request before it is whole** (idp, db, mcp, metrics, web, search, stream `--web`,
+  DoH): half a request head and a byte now and then held a connection for good, so 256 such connections took a
+  metrics runtime's port and 4096 an idp's, and nobody signed in. A request is now whole within 10 seconds of its
+  first byte and a second per 4 KiB after, or is answered `408`; one address holds a sixteenth of the connections.
+- **A db, mcp or metrics runtime refuses a request by its head**: the body was read whole, up to 4 MiB (16 MiB with
+  `--receive`), before the key was looked at, so 4096 connections without a key held 16 GiB in a worker. A wrong or
+  missing credential is answered `401` before the body, and what unfinished requests hold together is 256 MiB at most.
+- **A mail runtime's HTTP request signs in for itself alone**: the address an idp account sends as stayed on the
+  connection, and behind the entrance the next client's request came on the same one, so a `--users` account read
+  another's address from `/~mail/session` and sent as it by JMAP, signed with the domain's DKIM key.
+- **A JMAP event stream ends with its sign-in**: one opened with a bearer token or the webmail's cookie went on
+  after its account was disabled or signed out, and past its token.
+- **An idp bounds its authorization codes**: one signed-in account could ask for codes without end, each kept a
+  minute with up to 16 KiB of its request; now 64 unexchanged and 1024 in the hour per account, 100000 per shard,
+  and a scope, nonce or code challenge longer than 1024, 255 or 128 bytes is `invalid_request`.
+- **An idp's people search takes only a registered client's token**: `GET /users` and `GET /groups` answered any
+  access token of the provider, so a resource server or a self-named application read the accounts with a token
+  given for something else, and e-mail addresses and hidden accounts with an admin's.
+- **The webmail's and the storage share dialog's people search see what a user sees**: they asked the idp as an
+  operator, so an account was found by its private e-mail; now by name alone and 60 times a minute per user.
+- **An idp and a db take a shard's call from their own shards alone**, and an idp of another runtime only the
+  questions it asks for its users (`lookup`, `verify`, `ntlm`, `find-users`, `find-groups`): a worker of another
+  runtime could name an account's groups or set a password.
 - **A search runtime's Elasticsearch API holds tenant tokens and idp tokens to their filters**: a tenant token's
   `searchRules` filter and an idp token's `x-socketley-tenantFilter` held on the Meilisearch API only, so the same
   token read every tenant's documents through `POST /<index>/_search`, `_count`, `_msearch`, aggregations and
