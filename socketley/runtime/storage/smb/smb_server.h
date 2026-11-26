@@ -339,6 +339,13 @@ private:
         uint64_t   last_write_ms{0};
         // Writes handed to the staging and not answered yet.
         uint32_t   writes_out{0};
+        // The client set the last write time on this handle, or said not to move it (-1, MS-FSCC 2.4.7): the
+        // handle's writes leave it, until -2.
+        bool       write_time_fixed{false};
+        // The file's time before a write through a handle that fixed it, which the write leaves it at.
+        int64_t    held_ft{0};
+        uint8_t    held_sub{0};
+        bool       held_set{false};
         // The key FSCTL_SRV_REQUEST_RESUME_KEY gave for it, which names it as a COPYCHUNK's source.
         std::string resume_key;
         // Opened as it was at a time (a TWrp context, a @GMT path): when, and a file's version read; never written.
@@ -646,6 +653,12 @@ private:
     // An open's bytes as a READ of them reads them; false when its share is gone.
     bool read_open(open& o, uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> give);
     // Bytes into an open's staging as a WRITE puts them, `done` once they are on it.
+    // The file's last write time as its staging or another open of it on the shard has it, on the open.
+    void took_write_time(open& o);
+    // A write, a copy or a size change through the open: it moves the file's time unless the open fixed it.
+    void wrote_through(open& o);
+    // The file's time as it stands, kept by an open that fixed it, before its write.
+    void hold_write_time(open& o);
     void write_staged(open& p, uint64_t vid, uint64_t at, std::string_view data, std::shared_ptr<const void> keep,
                       std::function<void(fs::fs_err)> done);
     // `len` bytes at `from` of the file `src` holds open put at `at` of an open's staging by the file layer itself, as

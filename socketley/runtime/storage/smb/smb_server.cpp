@@ -5492,6 +5492,9 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         return;
     }
     auto alive = m_alive;
+    // The last write time as its staging has it before the commit lets it go (another handle's set time among it).
+    if (open* o = open_of(vid))
+        took_write_time(*o);
     commit(vid, [this, alive, vid, q, r](uint32_t st)
     {
         if (!*alive)
@@ -5885,6 +5888,7 @@ void connection::write_staged(open& p, uint64_t vid, uint64_t at, std::string_vi
     ++p.writes;
     ++p.writes_out;
     p.last_write_ms = m_now() / 10000;
+    hold_write_time(p);
     // Every other client's cached reads and writes of the file are stale now.
     if (p.handle)
         p.handle->written();
@@ -5899,6 +5903,7 @@ void connection::write_staged(open& p, uint64_t vid, uint64_t at, std::string_vi
             if (o->writes_out)
                 --o->writes_out;
             o->last_write_ms = m_now() / 10000;
+            wrote_through(*o);
         }
         done(e);
     });
@@ -5911,6 +5916,7 @@ void connection::copy_staged(open& p, uint64_t vid, std::shared_ptr<fs::handle> 
     ++p.writes;
     ++p.writes_out;
     p.last_write_ms = m_now() / 10000;
+    hold_write_time(p);
     if (p.handle)
         p.handle->written();
     auto alive = m_alive;
@@ -5923,9 +5929,44 @@ void connection::copy_staged(open& p, uint64_t vid, std::shared_ptr<fs::handle> 
             if (o->writes_out)
                 --o->writes_out;
             o->last_write_ms = m_now() / 10000;
+            wrote_through(*o);
         }
         done(e);
     });
+}
+
+void connection::wrote_through(open& o)
+{
+    // A handle that fixed the time leaves it where it stood before its write; any other's write is the file's time.
+    if (o.staging)
+    {
+        if (!o.write_time_fixed)
+            o.staging->time_moved();
+        else if (o.held_set)
+            o.staging->time_is(o.held_ft, o.held_sub);
+    }
+    took_write_time(o);
+}
+
+void connection::hold_write_time(open& o)
+{
+    o.held_set = o.write_time_fixed && o.staging && o.staging->mtime_ft(o.held_ft, o.held_sub);
+}
+
+void connection::took_write_time(open& o)
+{
+    // The file's last write time is its last write's (or size change's) from now on, as the staging keeps it and its
+    // commit writes it: what GETINFO and CLOSE show until then, as Windows does (smbtorture smb2.timestamps.delayed-*).
+    if (o.directory)
+        return;
+    int64_t ft = 0;
+    uint8_t sub = 0;
+    // Its own staging's, else that of another open of the file on this shard.
+    if (!(o.staging && o.staging->mtime_ft(ft, sub)))
+        if (const fs::share* sh = share_of(o); !sh || !m_store.live_mtime(*sh, o.key, ft, sub))
+            return;
+    o.n.mtime_ms = fs::ms_of_filetime_floor(ft, &o.n.mtime_sub_ns);
+    o.n.mtime_sub_ns += sub;
 }
 
 void connection::do_flush(uint64_t vid, reply r)
@@ -6147,6 +6188,8 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         r(status::invalid_parameter, {});
         return;
     }
+    // A time another handle set on the file since, which its staging holds, is this one's too.
+    took_write_time(*o);
     const auto give = [q, r](std::string data)
     {
         if (data.empty())
@@ -6756,6 +6799,13 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             take(le64(q.buffer, 0), fs::time_created);
             take(le64(q.buffer, 8), fs::time_accessed);
             take(le64(q.buffer, 16), fs::time_written);
+            // -1 stops the handle's writes moving its last write time, a time set does too, -2 lets them again.
+            const uint64_t raw_written = le64(q.buffer, 16);
+            if (raw_written == ~uint64_t{0} || t.has(fs::time_written))
+                o->write_time_fixed = true;
+            else if (raw_written == ~uint64_t{1})
+                o->write_time_fixed = false;
+
             take(le64(q.buffer, 24), fs::time_changed);
             const uint32_t attrs = le32(q.buffer, 32);
             // A folder is never temporary, nor a file a folder (MS-FSA 2.1.5.14.2).
@@ -6916,12 +6966,16 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     return;
                 }
                 p->dirty = true;
+                hold_write_time(*p);
                 if (p->handle)
                     p->handle->written();
-                p->staging->truncate(size, [this, alive, r](fs::fs_err e)
+                p->staging->truncate(size, [this, alive, vid, r](fs::fs_err e)
                 {
-                    if (*alive)
-                        r(e == fs::fs_err::ok ? status::success
+                    if (!*alive)
+                        return;
+                    if (open* o = e == fs::fs_err::ok ? open_of(vid) : nullptr)
+                        wrote_through(*o);
+                    r(e == fs::fs_err::ok ? status::success
                           : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
                           e == fs::fs_err::ok ? build_set_info() : std::string{});
                 });

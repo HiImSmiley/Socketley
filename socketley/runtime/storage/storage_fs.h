@@ -43,6 +43,7 @@ public:
     size_t request_budget() const override;
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
+    bool live_mtime(const fs::share& s, const std::string& key, int64_t& ft, uint8_t& sub) override;
     void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
     void set_link(const fs::who& w, const fs::share& s, std::string key, std::string target,
                   std::function<void(fs::fs_err)> cb) override;

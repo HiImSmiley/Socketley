@@ -58,13 +58,7 @@ smb2.streams.rename2	not built: a named stream is not renamed
 smb2.streams.attributes2	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code: whether a stream's attributes read as its file's when asked is a matter of timing (the drive keeps a stream's bytes only)
 smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code (a file's delete meets its streams' opens since then): the order its closes reach shard 0 in decides
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
-smb2.timestamps.delayed-write-vs-seteof	open (share-lead, 2026-11-24): timestamps.c:585: setinfo EOF hasn't updated writetime
-smb2.timestamps.delayed-write-vs-flush	open (share-lead, 2026-11-24): timestamps.c:755: finfo.all_info.out.write_time was Tue Nov 24 02:40:45 2026 CET, expected Tue Nov 24 02:40:45 2026 CET: Writetime not updated
-smb2.timestamps.delayed-write-vs-setbasic	open (share-lead, 2026-11-24): timestamps.c:936: Expression `ret' failed: failed
-smb2.timestamps.delayed-1write	open (share-lead, 2026-11-24): timestamps.c:1016: Write-time not updated (wrong!)
-smb2.timestamps.delayed-2write	open (share-lead, 2026-11-24): timestamps.c:1102: Write-time not updated (wrong!)
-smb2.timestamps.modern_write_time_update-1	open (share-lead, 2026-11-24): timestamps.c:1293: Expression `ret' failed: getinfo_both failed
-smb2.timestamps.modern_write_time_update-2	open (share-lead, 2026-11-24): timestamps.c:1561: Expression `ret' failed: getinfo_both failed
+smb2.timestamps.modern_write_time_update-2	the change time moved on its own by an allocation-size change (step 4) is not kept: it follows the write time unless a client set one
 smb2.twrp.listdir	open (share-lead, 2026-11-24): create.c:2608: missing 'twrp_snapshot' option
 smb2.compound.compound-padding	open (share-lead, 2026-11-24): (compound.c:1356) Incorrect value req[1]->in.body_size=19 - should be 24
 smb2.compound.interim2.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer

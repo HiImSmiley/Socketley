@@ -280,6 +280,22 @@ public:
     }
 
     uint64_t size() const override { return m_size; }
+    void time_moved() override { m_client_mtime_set = false; }
+    void time_is(int64_t ft, uint8_t sub) override { take_mtime(ft, sub); }
+    bool mtime_ft(int64_t& ft, uint8_t& sub) const override
+    {
+        if (m_client_mtime_set)
+        {
+            ft = m_client_mtime_ft;
+            sub = m_client_mtime_sub;
+            return true;
+        }
+        if (!m_written_ns)
+            return false;
+        ft = fs::filetime_of_ns(m_written_ns);
+        sub = static_cast<uint8_t>(m_written_ns - (ft - fs::filetime_1970) * 100);
+        return true;
+    }
     bool mtime_ns(int64_t& ns) const override
     {
         if (m_client_mtime_set)
@@ -2035,9 +2051,10 @@ private:
     {
         object_meta meta = m_base;
         set_drive_meta(meta, m_size, part, parts);
-        meta.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
-        // A write sets the file's modify time to now (Last-Modified), unless its client set one on this open, which then
-        // stays what it set (as NTFS stops updating a time a handle set): a time of the bytes before is not carried.
+        // The time of its last write or size change (mtime_ns), which its client saw on the open since, as the object's
+        // modify time (Last-Modified), now where it had none; a time its client set on this open stays what it set
+        // (as NTFS stops updating a time a handle set); a time of the bytes before is not carried.
+        meta.mtime_ms = m_written_ns ? m_written_ns / 1000000 : static_cast<int64_t>(m_run.m_store.now_ms());
         erase_if(meta.extra, [](const auto& e) { return e.first == mtime_extra; });
         if (m_client_mtime_set)
             meta.extra.push_back({std::string(mtime_extra), mtime_meta_value_of_filetime(m_client_mtime_ft, m_client_mtime_sub)});
@@ -5466,6 +5483,12 @@ void dot_hidden(const fs::share& s, std::string_view name, fs::node& n)
 }
 
 }   // namespace
+
+bool storage_backing::live_mtime(const fs::share& s, const std::string& key, int64_t& ft, uint8_t& sub)
+{
+    const auto live = m_run.live_staging(s.bucket, key);
+    return live && !live->settled() && live->mtime_ft(ft, sub);
+}
 
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
 {

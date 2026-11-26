@@ -251,6 +251,21 @@ public:
         (void)ns;
         return false;
     }
+    // The same as a FILETIME and the ns past its 100, which holds a time past 2262 as a client set it.
+    virtual bool mtime_ft(int64_t& ft, uint8_t& sub) const
+    {
+        int64_t ns = 0;
+        if (!mtime_ns(ns))
+            return false;
+        ft = filetime_of_ns(ns);
+        sub = static_cast<uint8_t>(ns - (ft - filetime_1970) * 100);
+        return true;
+    }
+    // A write through a handle whose writes move the file's time: a time a client set before is past, the write's
+    // is the file's (a handle that set one moves nothing, MS-FSA 2.1.5.14.2).
+    virtual void time_moved() {}
+    // The file's modify time held at `ft`: a handle's that fixed it, its own writes after leaving it there.
+    virtual void time_is(int64_t ft, uint8_t sub) { (void)ft, (void)sub; }
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
     // The same into the `len` bytes at `dst`, which outlive the call: how many it read, 0 past the end.
     virtual void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)
@@ -504,6 +519,13 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // The modify time of `key` while an open on this shard is writing it (staging::mtime_ft), false where none is:
+    // what every handle of the file shows until that open's commit, as stat does.
+    virtual bool live_mtime(const share& s, const std::string& key, int64_t& ft, uint8_t& sub)
+    {
+        (void)s, (void)key, (void)ft, (void)sub;
+        return false;
+    }
     // ─── Versions (fs_versions) ─────────────────────────────────────────────
     // A file's versions, newest first, in a bucket that keeps them (one entry, its latest, in one that does not);
     // across a rename, those of the names it had before too, each with the key it is kept under.
