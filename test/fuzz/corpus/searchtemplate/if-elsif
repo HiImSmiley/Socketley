@@ -1,0 +1,1 @@
+{% if doc.n > 2 and doc.title contains "Prince" %}big{% elsif doc.n == 0 %}none{% else %}small{% endif %}

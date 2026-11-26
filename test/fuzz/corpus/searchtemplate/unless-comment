@@ -1,0 +1,1 @@
+{% unless doc.m.k == "v" %}x{% endunless %}{% comment %}{{ nothing }}{% endcomment %}{{- doc.s | truncate: 3 -}}

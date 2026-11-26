@@ -1,0 +1,2 @@
+{% for f in fields %}{% if f.is_searchable and f.value != nil %}{{ f.name }}: {{ f.value }}
+{% endif %}{% endfor %}

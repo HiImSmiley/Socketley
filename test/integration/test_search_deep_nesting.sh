@@ -3,11 +3,12 @@
 # Integration test: how deep anything read from a request may nest (shared/util/nesting.h), held the same everywhere.
 # A document nests at most json::document_depth (128, what Meilisearch's serde_json takes) whichever way it comes --
 # alone, in a list, as NDJSON, by ES _bulk or _doc, made by an edit function -- and every reader of a document kept reads
-# that deep: a search's hit, a fetch, ES, the journal after a restart, a replica's copy and its stream.
-# (query_string's groups: test_search_es_api.)
+# that deep: a search's hit, a fetch, ES, the journal after a restart, a replica's copy and its stream.  A template's
+# tags nest at most max_nesting, refused past it instead of recursed into.  (query_string's groups: test_search_es_api.)
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
+#   * a template of thousands of nested tags taken by the parser's recursion (a worker run off its stack)
 #   * a document refused at a depth in one form and taken at it in another (a list's wrapper counted, or ES's 64)
 #   * a document taken deeper than a reader of it reads: a hit rendered from a document read at 64 (empty), a journal
 #     read at 128 refusing the index at the restart, a replica's copy read at 64 skipping it
@@ -43,6 +44,14 @@ x['w']=sys.argv[3] if len(sys.argv) > 3 else 'deep'
 print(json.dumps(d))" "$@"; }
 body() { api "$P" POST "$1" --data-binary @"$T/body" "${@:2}"; }
 status_of() { wait_task "$P" "$(task_of)"; }
+
+# ── templates ──────────────────────────────────────────────────────────────
+python3 -c 'import json; print(json.dumps({"template":{"kind":"inlineDocumentTemplate","inline":"{% if doc.ok %}"*3+"{{ doc.id }}"+"{% endif %}"*3},"input":{"kind":"inlineDocument","inline":{"id":"7","ok":True}}}))' > "$T/body"
+same "a template's tags nested three deep render" "$(body /render-template | jq_py 'print(d.get("rendered"))')" "7"
+python3 -c 'import json; print(json.dumps({"template":{"kind":"inlineDocumentTemplate","inline":"{% if true %}"*20000+"x"+"{% endif %}"*20000},"input":{"kind":"inlineDocument","inline":{"id":"7"}}}))' > "$T/body"
+same "20,000 nested are refused, and the runtime answers on" \
+    "$(body /render-template | jq_py 'print(d.get("code"), "nests deeper" in d.get("message",""))') $(up "$P")" "template_rendering_error True 200"
+for _ in $(seq 1 50); do [ "$(up "$P")" = 200 ] && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
 
 # ── documents: 128 deep taken in every form, 129 in none ───────────────────
 { nested 1 128; } > "$T/body"
@@ -99,4 +108,4 @@ same "a replica's copy and its stream hold the deep documents" \
     "$(wait_docs "$R" r 6 300) $(api "$R" GET /indexes/r/documents/1 | deepest) $(api "$R" GET /indexes/r/documents/11 | deepest)" "6 128 128"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 12 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 14 ] || exit 1

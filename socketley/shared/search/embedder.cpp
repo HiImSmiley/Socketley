@@ -7,6 +7,7 @@
 #include <functional>
 
 #include "../json/json_escape.h"
+#include "../util/nesting.h"
 #include "../util/unicode.h"
 #include "../util/xxhash.h"
 #include "index.h"
@@ -455,10 +456,19 @@ struct builder
     size_t at{0};
     std::string& why;
     std::vector<std::string> scope{"doc", "fields"};
+    int depth{0};
 
     // Nodes up to one of the tags `ends`, whose name is left in `ended`.
     bool nodes(std::vector<doc_template::node>& out, std::initializer_list<std::string_view> ends, std::string& ended)
     {
+        // `{% if %}` and `{% for %}` nest no deeper than a grammar read from a request may (util/nesting.h): a
+        // template of thousands of them ran a worker off its stack here, and again in render_nodes.
+        const nesting_guard deeper(depth);
+        if (!deeper)
+        {
+            why = "the template nests deeper than " + std::to_string(max_nesting) + " tags";
+            return false;
+        }
         while (at < p.size())
         {
             const tpiece& x = p[at++];
