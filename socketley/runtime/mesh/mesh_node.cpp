@@ -366,10 +366,44 @@ void node_run::tick()
         report_endpoints();
     if (m_state == state::running && m_disco_ok)
         disco_tick();
+    if (!m_looking && m_netfilter.is_open() && now - m_last_firewall_look >= 60)
+        look_for_firewalls();
     if (m_dial)
         m_dial->trim(now);
     flush();
     arm_tick();
+}
+
+void node_run::look_for_firewalls()
+{
+    m_looking = true;
+    m_last_firewall_look = wall::now_sec();
+    auto found = std::make_shared<std::vector<nft::chain_info>>();
+    m_netfilter.ask(nft::dump_chains(),
+                    [found, this](const netlink::header& h) {
+                        nft::chain_info c;
+                        if (nft::parse_chain(h, c) && c.base && c.policy == 0 /* NF_DROP */ && c.table != m_table_name &&
+                            (c.hook == 0 || c.hook == 1 || c.hook == 2))
+                            found->push_back(std::move(c));
+                    },
+                    [found, this](int err, const std::string&) {
+                        m_looking = false;
+                        if (err < 0)
+                            return;
+                        std::string now;
+                        for (const nft::chain_info& c : *found)
+                        {
+                            const char* fam = c.family == 1 ? "inet" : c.family == 2 ? "ip" : c.family == 10 ? "ip6" : "other";
+                            const char* hook = c.hook == 0 ? "prerouting" : c.hook == 1 ? "input" : "forward";
+                            now += std::string(now.empty() ? "" : "; ") + fam + " " + c.table + " " + c.name + " (" + hook +
+                                   ") drops by default: let " + m_ifname + " in there (ufw allow in on " + m_ifname +
+                                   ", firewall-cmd --zone=trusted --add-interface=" + m_ifname + ", or nft add rule " +
+                                   fam + " " + c.table + " " + c.name + " iifname " + m_ifname + " accept)";
+                        }
+                        if (!now.empty() && now != m_firewall)
+                            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": " + now).c_str());
+                        m_firewall = std::move(now);
+                    });
 }
 
 void node_run::dial()
@@ -1024,7 +1058,8 @@ std::string node_run::stats() const
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) +
            "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
            "\nfilter_rules:" + std::to_string(m_filter_now.size()) + "\nfilter_changes:" + std::to_string(m_c.filter_changes) +
-           "\nfilter_errors:" + std::to_string(m_c.filter_errors) + "\nlinked:" + (m_link ? "1" : "0") +
+           "\nfilter_errors:" + std::to_string(m_c.filter_errors) +
+           "\nfirewall:" + (m_firewall.empty() ? std::string("none") : m_firewall) + "\nlinked:" + (m_link ? "1" : "0") +
            "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
            "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
            "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\n";

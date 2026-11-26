@@ -13,6 +13,7 @@
 #   * a broken file or failing tests replacing the rules in force: both refused, and 8080 still let in, 9090 not
 #   * a policy cleared leaving its table: every port reached again, and no table left
 #   * `policy test` explaining nothing: the rule that allows, or that none does
+#   * a foreign firewall that drops mesh traffic left unsaid: the node names its chain and the command that helps
 # A node needs CAP_NET_ADMIN, which root in a user namespace of its own has in the network namespaces it makes.
 set -uo pipefail
 
@@ -163,6 +164,15 @@ until_filter open; r=$?
 check "the web node lets everything in again" '[ $r -eq 0 ]' "$("$BIN" stats web 2>&1 | grep filter)"
 check "the table is gone" '! nft list table inet socketley_mesh_web >/dev/null 2>&1' "$(nft list tables 2>&1)"
 check "and the web node reaches the client again" 'tcp 20 "$AC" 7070' ""
+
+# A foreign firewall whose input chain drops by default holds mesh traffic back: the node says which and what to do.
+inb nft add table inet fw
+inb nft add chain inet fw input '{ type filter hook input priority 0 ; policy drop ; }'
+bcli stop client >/dev/null 2>&1; bcli start client >/dev/null 2>&1
+fw=""
+for _ in $(seq 1 100); do fw=$(bcli stats client 2>/dev/null | sed -n 's/^firewall://p'); [ -n "$fw" ] && [ "$fw" != none ] && break; sleep 0.1; done
+check "a foreign chain that drops by default is named, with what lets the interface in" '[[ "$fw" == "inet fw input (input) drops by default: let sl-client in there"* && "$fw" == *"ufw allow in on sl-client"* ]]' "$fw"
+check "and the web node, with no such chain, says none" '[ "$("$BIN" stats web 2>/dev/null | sed -n "s/^firewall://p")" = none ]' "$("$BIN" stats web 2>&1 | grep firewall)"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 exit "$FAIL"

@@ -135,6 +135,13 @@ private:
     std::string m_filter_error;
     // The netmap's inbound rules as the table holds them: every protocol spelled out, ICMP from every source.
     std::vector<nft::allow> filter_wanted() const;
+    // Another table's base chain at prerouting, input or forward whose policy drops holds mesh traffic back whatever
+    // our table lets in, as nftables takes no table's accept for another's: found by a dump once a minute, and what
+    // to do about it said in the log once and in stats and `mesh status`.
+    void look_for_firewalls();
+    int64_t m_last_firewall_look{0};
+    bool m_looking{false};
+    std::string m_firewall;
     uint16_t m_wg_family{0};
     int m_ifindex{0};
     welcome m_self;
