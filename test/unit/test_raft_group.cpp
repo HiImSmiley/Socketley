@@ -404,10 +404,16 @@ TEST_CASE("a member stopped with its snapshot's chain on the ring and opened aga
     for (int i = 0; i < 5; ++i)
         REQUIRE(c.m[l].g->propose("a-" + std::to_string(i)).status == raft::propose_status::ok);
     // A message at a time until the follower asks its state machine for a snapshot: its chain is then on the ring.
+    // With nothing to deliver a round waits up to 1 ms for a completion, and ticks come only while no WAL writes:
+    // ticks are rounds here, not time, and an fsync slower than the rounds left the members busy until the end,
+    // or made them election timeouts (on cachyos with vm.dirty_bytes at 4 GiB).
     bool caught = false;
-    for (int round = 0; round < 20000 && !caught; ++round)
+    for (int round = 0, quiet = 0; round < 20000 && !caught; ++round)
     {
-        if (round % 50 == 49)
+        bool writing = false;
+        for (auto& [id, x] : c.m)
+            writing = writing || (x.up() && x.g->wal_for_test().busy());
+        if (!writing && ++quiet % 50 == 0)
             for (auto& [id, x] : c.m)
                 if (x.up())
                     x.g->tick();
@@ -420,7 +426,7 @@ TEST_CASE("a member stopped with its snapshot's chain on the ring and opened aga
                 it->second.g->step(msg);
         }
         else
-            c.loop.poll_completions(0);
+            c.loop.poll_completions(1);
         caught = c.m[f].snapshots_asked > asked;
     }
     REQUIRE(caught);
