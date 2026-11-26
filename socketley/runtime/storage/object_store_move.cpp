@@ -151,8 +151,7 @@ void object_store::move_slot(std::shared_ptr<move_state> mv)
         }
         mv->fd = static_cast<int>(fd);
         // The slots are in the first 4 KiB and every header fits in 64.
-        mv->head.resize(64 * 1024);
-        const bool q2 = m_io->pread(mv->fd, mv->head.data(), static_cast<uint32_t>(mv->head.size()), 0,
+        const bool q2 = m_io->pread(mv->fd, header_room(mv->head), header_read_bytes, 0,
             [this, mv](int64_t n)
             {
                 if (!*mv->alive)
@@ -341,8 +340,7 @@ void object_store::move_back(std::shared_ptr<move_state> mv, st why)
         const auto undo = [this, mv, why](int fd)
         {
             mv->fd = fd;
-            mv->head.assign(64 * 1024, '\0');
-            const bool q = m_io->pread(fd, mv->head.data(), static_cast<uint32_t>(mv->head.size()), 0,
+            const bool q = m_io->pread(fd, header_room(mv->head), header_read_bytes, 0,
                 [this, mv, why](int64_t n)
                 {
                     if (!*mv->alive)

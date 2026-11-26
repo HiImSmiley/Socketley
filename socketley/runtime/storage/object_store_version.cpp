@@ -388,8 +388,7 @@ void object_store::vop_header(std::shared_ptr<vop> v)
     });
     ch->then([this, v](file_io::done d)
     {
-        v->head.resize(64 * 1024);
-        return m_io->pread(v->fd, v->head.data(), static_cast<uint32_t>(v->head.size()), 0, [v, d](int64_t r)
+        return m_io->pread(v->fd, header_room(v->head), header_read_bytes, 0, [v, d](int64_t r)
         {
             if (r >= 0)
                 v->head.resize(static_cast<size_t>(r));

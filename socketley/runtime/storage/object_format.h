@@ -591,6 +591,16 @@ std::string encode_object_header(std::string_view key, const object_meta& m, siz
 // meta, so a writer can reserve exactly that much before the etag is known.
 size_t object_header_len(std::string_view key, const object_meta& m);
 
+// What a reader of an object's header reads from the file's start: every header fits in it, its slots are in its
+// first 4 KiB (or its wide ones behind them). `buf` is made that long without its bytes zeroed first, since the read
+// writes them; the reader shrinks it to what was read.
+inline constexpr uint32_t header_read_bytes = 64 * 1024;
+inline char* header_room(std::string& buf)
+{
+    buf.resize_and_overwrite(header_read_bytes, [](char*, size_t n) { return n; });
+    return buf.data();
+}
+
 // Wide slots: an object of wide_slots_from_bytes or more whose writer reserved wide_header_len() has its two slots
 // past its header's first 4 KiB, wide_slot_room each -- room for 2 KB of user metadata, ten tags, a rename's key and
 // the fs part -- so a change of them never writes the object's bytes again. Its header says so in its own fields

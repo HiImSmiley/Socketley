@@ -2125,8 +2125,8 @@ int64_t take_for_apply(apply_work& w)
         ::close(fd);
         return -EBUSY;
     }
-    std::string head(64 * 1024, '\0');
-    const ssize_t n = ::pread(fd, head.data(), head.size(), 0);
+    std::string head;
+    const ssize_t n = ::pread(fd, header_room(head), header_read_bytes, 0);
     decoded_header d;
     if (n > 0)
     {
@@ -2888,8 +2888,7 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
             }
             tc->fd = static_cast<int>(fd);
             // Every header fits in this, and the header's first 4 KiB are where its tag slots are.
-            tc->head.resize(64 * 1024);
-            const bool q2 = m_io->pread(tc->fd, tc->head.data(), static_cast<uint32_t>(tc->head.size()), 0,
+            const bool q2 = m_io->pread(tc->fd, header_room(tc->head), header_read_bytes, 0,
                 [this, tc](int64_t n)
                 {
                     if (!*tc->alive)
