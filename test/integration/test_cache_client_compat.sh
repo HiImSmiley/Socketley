@@ -149,6 +149,9 @@ ok "$(redis-cli -p "$P" scard s 2>/dev/null)" "1" "and they are gone"
 resp "SADD r x y z" >/dev/null
 ok "$(redis-cli -p "$P" srandmember r 5 2>/dev/null | sort -u | wc -l | tr -d ' ')" "3" "SRANDMEMBER key 5 gives every member once"
 ok "$(redis-cli -p "$P" srandmember r -5 2>/dev/null | wc -l | tr -d ' ')" "5" "SRANDMEMBER key -5 gives five, repeats allowed"
+# A count whose triple wraps past 2^64 (6148914691236517206 * 3 = 2) was compared as 2 and then refused as out of range.
+ok "$(redis-cli -p "$P" srandmember r 6148914691236517206 2>/dev/null | sort -u | wc -l | tr -d ' ')" "3" "SRANDMEMBER key with a count past any set gives every member once"
+ok "$(redis-cli -p "$P" srandmember r 9223372036854775807 2>/dev/null | sort -u | wc -l | tr -d ' ')" "3" "and so does the largest count there is"
 
 # ── EXPIRE conditions ───────────────────────────────────────────────────────
 resp "SET e1 v" "SET e2 v" "EXPIRE e2 100" >/dev/null

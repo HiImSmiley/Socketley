@@ -3148,7 +3148,7 @@ void cache_instance::resp_srandmember_count(std::string_view* args, int argc, st
     const auto draw = [] { return rng(); };
     // Drawn from the table, as Redis does, where every member was copied out for a count of one: a few members of a
     // million cost a million views each time.
-    if (count < 0 || static_cast<uint64_t>(count) * 3 < set->size())
+    if (count < 0 || static_cast<uint64_t>(count) < (set->size() + 2) / 3)
     {
         const uint64_t n = count < 0 ? (count == INT64_MIN ? uint64_t{1} << 62 : static_cast<uint64_t>(-count))
                                      : static_cast<uint64_t>(count);
