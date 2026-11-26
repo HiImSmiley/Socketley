@@ -392,6 +392,11 @@ Three more come with the fleet:
   (x-amz-meta-mtime in the same form), and to the ns for NFS and rsync. SMB's FileBasicInformation
   takes each time as given (smbtorture's timestamps.time_t_*). An object written before keeps its
   times, read from the old field, which is still written where the times fit it.
+- S3: a SigV4 signature whose SignedHeaders list is not sorted by name, as curl
+  8.5's `--aws-sigv4` writes it for SSE-C (`...-customer-key-md5` before
+  `...-customer-key`), is verified in the order the client signed it, instead of
+  answered 403 SignatureDoesNotMatch. A name listed twice, or more than 64 names,
+  is still refused.
 - SMB lock replay (MS-SMB2 3.3.5.14): a LOCK a client sends again after losing
   its answer, with the same LockSequence bucket and number, is answered success
   and not done twice. This holds for a resilient handle on SMB 2.1, and on SMB 3

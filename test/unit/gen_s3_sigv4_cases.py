@@ -276,6 +276,20 @@ def ref_paths():
     add('ref/header-signed-empty-value', 'gen_s3_sigv4_cases.py reference implementation', REF_AK, REF_SK, 'us-east-1', 's3', unix(REF_DATE), 'GET', '/bkt/k', '',
         hdrs + [('Authorization', authz(REF_AK, REF_DATE, 'us-east-1', signed, sig))])
 
+def ref_header_order():
+    # curl 8.5's --aws-sigv4 sorts its "name:value" lines, so x-amz-server-side-encryption-customer-key-md5 comes before
+    # x-amz-server-side-encryption-customer-key: names each once, signed in the order listed, verify as listed
+    key = base64.b64encode(bytes(32)).decode()
+    md5 = base64.b64encode(hashlib.md5(bytes(32)).digest()).decode()
+    hdrs = [('Host', 'storage.local:9000'), ('x-amz-date', REF_DATE), ('x-amz-content-sha256', EMPTY),
+            ('x-amz-server-side-encryption-customer-algorithm', 'AES256'),
+            ('x-amz-server-side-encryption-customer-key', key), ('x-amz-server-side-encryption-customer-key-MD5', md5)]
+    signed = ['host', 'x-amz-content-sha256', 'x-amz-date', 'x-amz-server-side-encryption-customer-algorithm',
+              'x-amz-server-side-encryption-customer-key-md5', 'x-amz-server-side-encryption-customer-key']
+    sig = sign('GET', '/bkt/k', '', hdrs, signed, EMPTY, REF_DATE, 'us-east-1', REF_SK)
+    add('ref/header-order-as-curl-signs-it', 'gen_s3_sigv4_cases.py reference implementation', REF_AK, REF_SK, 'us-east-1', 's3', unix(REF_DATE), 'GET', '/bkt/k', '',
+        hdrs + [('Authorization', authz(REF_AK, REF_DATE, 'us-east-1', signed, sig))])
+
 # ---------------------------------------------------------------- boto3 / botocore
 
 def boto3_cases():
@@ -406,5 +420,6 @@ if __name__ == '__main__':
     docs_cases()
     ref_streams()
     ref_paths()
+    ref_header_order()
     boto3_cases()
     emit()

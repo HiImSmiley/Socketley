@@ -295,7 +295,7 @@ TEST_CASE("every case verifies, and says what its payload is")
             CHECK(std::string(kind_name(res.payload)) == std::string(c.kind));
         n++;
     }
-    CHECK(n == 90);
+    CHECK(n == 91);
 }
 
 TEST_CASE("every case that declares a body hash checks the body against it")

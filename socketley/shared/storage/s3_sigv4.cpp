@@ -312,19 +312,24 @@ bool query_param(std::string_view raw_query, std::string_view name, std::string&
 }
 
 // A signed header missing from the request, or an empty name, makes the list unusable.
-// So is one not in the order SigV4 writes it, sorted and each name once: a list repeating one name 500 times had every
-// request header read and appended 500 times, twice, before a signature nobody could have made was turned away.
+// So is a name twice, or more than 64 of them: a list repeating one name 500 times had every request header read and
+// appended 500 times, twice, before a signature nobody could have made was turned away. The names are taken in the
+// order the client listed them, which is the order it signed them in: curl 8.5's --aws-sigv4 sorts its "name:value"
+// lines, so x-amz-server-side-encryption-customer-key-md5 comes before ...-key, where SigV4 sorts by name.
 bool append_canonical_headers(std::string& out, std::span<const header_field> headers, std::string_view signed_list)
 {
+    constexpr size_t max_names = 64;
     std::string_view rest = signed_list;
-    std::string_view last;
+    std::array<std::string_view, max_names> seen;
+    size_t count = 0;
     while (true)
     {
         size_t semi = rest.find(';');
         std::string_view name = rest.substr(0, semi);
-        if (name.empty() || (!last.empty() && name <= last))
+        if (name.empty() || count == max_names ||
+            std::find(seen.begin(), seen.begin() + static_cast<std::ptrdiff_t>(count), name) != seen.begin() + static_cast<std::ptrdiff_t>(count))
             return false;
-        last = name;
+        seen[count++] = name;
         bool found = false;
         out.append(name);
         out.push_back(':');
