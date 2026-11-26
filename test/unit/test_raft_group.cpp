@@ -457,8 +457,11 @@ TEST_CASE("a leader whose ring has no room defers its ready: nothing of it is se
     raft::raft_group& g = *c.m[l].g;
     g.wal_for_test().room_for_test = [](unsigned) { return false; };
     REQUIRE(g.propose("held").status == raft::propose_status::ok);
+    // Delivered and reaped, no ticks: a leader that sends nothing while its ready waits would be deposed by the
+    // followers' election timeouts, and its unwritten entry rightly lost with it.
     for (int i = 0; i < 20; ++i)
-        c.run(1);
+        c.settle();
+    CHECK(c.leader() == l);
     for (auto& [id, x] : c.m)
     {
         CAPTURE(id);
