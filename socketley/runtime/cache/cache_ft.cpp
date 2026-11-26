@@ -96,6 +96,74 @@ const cache_ft::field* cache_ft::field_of(const ft_index& f, std::string_view na
     return nullptr;
 }
 
+std::vector<std::string> cache_ft::values_of(std::string_view key, const field& fd, bool& listed) const
+{
+    listed = false;
+    std::vector<std::string> out;
+    const auto v = m_store.hget(key, fd.path.empty() ? fd.name : fd.hash_field);
+    if (!v)
+        return out;
+    if (fd.path.empty())
+    {
+        out.emplace_back(*v);
+        return out;
+    }
+    // A value that is no JSON document, or has nothing at the path, gives the field nothing, as a missing hash field.
+    jvalue doc;
+    if (!socketley::json::json_reader(*v, socketley::json::json_policy{64, false, false, true}).document(doc))
+        return out;
+    const jvalue* at = &doc;
+    for (const std::string& step : fd.path)
+    {
+        if (at->k != jvalue::kind::object)
+            return out;
+        const jvalue* next = nullptr;
+        for (const auto& [name, member] : at->members)
+            if (name == step)
+                next = &member;   // the last of a name written twice, as JSON readers take it
+        if (!next)
+            return out;
+        at = next;
+    }
+    const auto scalar = [&](const jvalue& x) {
+        switch (x.k)
+        {
+            case jvalue::kind::string: case jvalue::kind::number: out.push_back(x.s); break;
+            case jvalue::kind::boolean: out.emplace_back(x.b ? "true" : "false"); break;
+            default: break;   // null, and an object or array inside the array: nothing to index
+        }
+    };
+    if (at->k == jvalue::kind::array)
+    {
+        listed = true;
+        for (const jvalue& x : at->items)
+            scalar(x);
+    }
+    else
+        scalar(*at);
+    return out;
+}
+
+std::optional<std::string> cache_ft::value_of(std::string_view key, const field* fd, std::string_view name) const
+{
+    if (!fd || fd->path.empty())
+    {
+        if (auto v = m_store.hget(key, fd ? std::string_view(fd->name) : name))
+            return std::string(*v);
+        return std::nullopt;
+    }
+    bool listed = false;
+    const std::vector<std::string> vs = values_of(key, *fd, listed);
+    if (vs.empty() && !listed)
+        return std::nullopt;
+    if (!listed)
+        return vs[0];
+    std::string all;
+    for (const std::string& x : vs)
+        all += (all.empty() ? "" : ",") + x;
+    return all;
+}
+
 bool cache_ft::matches(const ft_index& f, std::string_view key) const
 {
     if (f.prefixes.empty())
@@ -267,6 +335,27 @@ bool cache_ft::create(const std::vector<std::string>& a, std::string& why)
             fd.alias = a[i + 1];
             i += 2;
         }
+        if (fd.name.starts_with("$."))
+        {
+            std::string_view rest = std::string_view(fd.name).substr(2);
+            while (true)
+            {
+                const size_t dot = rest.find('.');
+                const std::string_view step = rest.substr(0, dot);
+                if (step.empty() || step.find_first_of("[]*?@'\" ") != std::string_view::npos)
+                    return why = "Field `" + fd.name + "`: a path is $.field.member..., of plain names", false;
+                if (fd.hash_field.empty())
+                    fd.hash_field = std::string(step);
+                else
+                    fd.path.emplace_back(step);
+                if (dot == std::string_view::npos)
+                    break;
+                rest.remove_prefix(dot + 1);
+            }
+            // `$.f` alone is the hash field `f` itself.
+            if (fd.path.empty())
+                fd.name = fd.hash_field;
+        }
         if (i >= a.size())
             return why = "Field `" + fd.name + "` has no type", false;
         const std::string type = lower(a[i++]);
@@ -346,62 +435,119 @@ void cache_ft::apply(ft_index& f, std::vector<std::string> keys, std::string& wh
         vectors.k = jvalue::kind::object;
         for (const field& fd : f.fields)
         {
-            const auto v = m_store.hget(key, fd.name);
-            if (!v)
+            bool listed = false;
+            const std::vector<std::string> vs = values_of(key, fd, listed);
+            if (vs.empty())
                 continue;
             switch (fd.k)
             {
-                case field::kind::text: doc.members.emplace_back(fd.alias, str(std::string(*v))); break;
+                case field::kind::text:
+                {
+                    if (!listed)
+                    {
+                        doc.members.emplace_back(fd.alias, str(vs[0]));
+                        break;
+                    }
+                    jvalue texts;
+                    texts.k = jvalue::kind::array;
+                    for (const std::string& x : vs)
+                        texts.items.push_back(str(x));
+                    doc.members.emplace_back(fd.alias, texts);
+                    break;
+                }
                 case field::kind::numeric:
                 {
-                    double d = 0;
-                    const auto r = std::from_chars(v->data(), v->data() + v->size(), d);
-                    if (r.ec == std::errc{} && std::isfinite(d))
+                    jvalue nums;
+                    nums.k = jvalue::kind::array;
+                    for (const std::string& x : vs)
                     {
-                        jvalue n;
-                        n.k = jvalue::kind::number;
-                        n.s = num_text(d);
-                        doc.members.emplace_back(fd.alias, n);
+                        double d = 0;
+                        const auto r = std::from_chars(x.data(), x.data() + x.size(), d);
+                        if (r.ec == std::errc{} && std::isfinite(d))
+                        {
+                            jvalue n;
+                            n.k = jvalue::kind::number;
+                            n.s = num_text(d);
+                            nums.items.push_back(n);
+                        }
                     }
+                    if (nums.items.size() == 1 && !listed)
+                        doc.members.emplace_back(fd.alias, nums.items[0]);
+                    else if (!nums.items.empty())
+                        doc.members.emplace_back(fd.alias, nums);
                     break;
                 }
                 case field::kind::tag:
                 {
                     jvalue tags;
                     tags.k = jvalue::kind::array;
-                    size_t at = 0;
-                    while (at <= v->size())
-                    {
-                        const size_t e = std::min(v->find(fd.separator, at), v->size());
-                        std::string t(v->substr(at, e - at));
+                    const auto tag = [&](std::string t) {
                         while (!t.empty() && t.front() == ' ')
                             t.erase(0, 1);
                         while (!t.empty() && t.back() == ' ')
                             t.pop_back();
                         if (!t.empty())
                             tags.items.push_back(str(fd.case_sensitive ? t : lower(t)));
-                        if (e >= v->size())
-                            break;
-                        at = e + 1;
+                    };
+                    for (const std::string& x : vs)
+                    {
+                        // An array's items are a tag each, as Redis reads a JSON array; a string is split.
+                        if (listed)
+                        {
+                            tag(x);
+                            continue;
+                        }
+                        size_t at = 0;
+                        while (at <= x.size())
+                        {
+                            const size_t e = std::min(x.find(fd.separator, at), x.size());
+                            tag(x.substr(at, e - at));
+                            if (e >= x.size())
+                                break;
+                            at = e + 1;
+                        }
                     }
                     doc.members.emplace_back(fd.alias, tags);
                     break;
                 }
                 case field::kind::vector:
                 {
-                    // FLOAT32 little-endian, DIM of them.
-                    if (v->size() != static_cast<size_t>(fd.dim) * 4)
-                        break;
                     jvalue arr;
                     arr.k = jvalue::kind::array;
-                    for (uint32_t k = 0; k < fd.dim; ++k)
+                    if (fd.path.empty())
                     {
-                        float x = 0;
-                        std::memcpy(&x, v->data() + k * 4, 4);
-                        jvalue n;
-                        n.k = jvalue::kind::number;
-                        n.s = num_text(x);
-                        arr.items.push_back(n);
+                        // FLOAT32 little-endian, DIM of them.
+                        const std::string& v = vs[0];
+                        if (v.size() != static_cast<size_t>(fd.dim) * 4)
+                            break;
+                        for (uint32_t k = 0; k < fd.dim; ++k)
+                        {
+                            float x = 0;
+                            std::memcpy(&x, v.data() + k * 4, 4);
+                            jvalue n;
+                            n.k = jvalue::kind::number;
+                            n.s = num_text(x);
+                            arr.items.push_back(n);
+                        }
+                    }
+                    else
+                    {
+                        // A JSON array of DIM numbers.
+                        if (!listed || vs.size() != fd.dim)
+                            break;
+                        for (const std::string& x : vs)
+                        {
+                            double d = 0;
+                            const auto r = std::from_chars(x.data(), x.data() + x.size(), d);
+                            if (r.ec != std::errc{} || !std::isfinite(d))
+                                break;
+                            jvalue n;
+                            n.k = jvalue::kind::number;
+                            n.s = num_text(static_cast<float>(d));
+                            arr.items.push_back(n);
+                        }
+                        if (arr.items.size() != fd.dim)
+                            break;
                     }
                     vectors.members.emplace_back(fd.alias, arr);
                     break;
@@ -1038,9 +1184,8 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
             {
                 if (r == score_name)
                     continue;
-                const field* fd = field_of(f, r);
-                if (auto val = m_store.hget(key, fd ? fd->name : r))
-                    fields.emplace_back(r, std::string(*val));
+                if (auto val = value_of(key, field_of(f, r), r))
+                    fields.emplace_back(r, std::move(*val));
             }
         if (!score_name.empty())
         {
@@ -1142,9 +1287,9 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
         if (!k)
             return true;
         const std::string key = key_out(k->s);
-        const auto gv = m_store.hget(key, gf ? gf->name : group);
+        const auto gv = value_of(key, gf, group);
         // The group is the field's value as the hash holds it, a TAG field's whole too, as Redis 8 groups it.
-        std::vector<std::string> keys_of_doc{gv ? std::string(*gv) : std::string()};
+        std::vector<std::string> keys_of_doc{gv ? *gv : std::string()};
         for (const std::string& gk : keys_of_doc)
         {
             acc& a = groups[gk];
@@ -1153,8 +1298,8 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
                 if (!r.field.empty())
                 {
                     const field* rf = field_of(f, r.field);
-                    if (const auto x = m_store.hget(key, rf ? rf->name : r.field))
-                        a.values[r.field].push_back(std::atof(std::string(*x).c_str()));
+                    if (const auto x = value_of(key, rf, r.field))
+                        a.values[r.field].push_back(std::atof(x->c_str()));
                 }
         }
         return true;

@@ -4,10 +4,13 @@
 // VECTOR ones searched by KNN, each an index of the search library in memory.  A write's keys are noted as the cache
 // takes the command, and an index is brought up to them before it answers; a write whose keys cannot be named (EVAL,
 // FLUSHALL) has the index read again whole.  The definitions are kept beside the cache's dump and the indexes made
-// again from the hashes at the first use after a start.
+// again from the hashes at the first use after a start.  A field named `$.f.a.b` is a path into the JSON document a
+// hash field `f` holds: the document is read at indexing and what the path reaches is indexed under that name, as a
+// hash field is (there is no JSON type in the cache; one would map its paths the same way).
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -45,6 +48,9 @@ private:
         bool case_sensitive{false};
         uint32_t dim{0};
         std::string metric{"COSINE"};
+        // A `$.f.a.b` field: `f` the hash field holding the JSON document, `a`, `b` the members down to the value.
+        std::string hash_field;
+        std::vector<std::string> path;
     };
     struct ft_index
     {
@@ -66,6 +72,11 @@ private:
     void save() const;
     void load();
     const field* field_of(const ft_index& f, std::string_view name) const;
+    // What `fd` takes from `key`: the hash field's value, or the scalars its path reaches in the JSON document there
+    // (each item of an array it ends at, `listed` then set), none where there is nothing.
+    std::vector<std::string> values_of(std::string_view key, const field& fd, bool& listed) const;
+    // A field as FT.SEARCH's RETURN and FT.AGGREGATE read it: `name`'s field, or the hash field of that name.
+    std::optional<std::string> value_of(std::string_view key, const field* fd, std::string_view name) const;
 
     void search(ft_index& f, const std::string_view* args, int argc, std::string& rb);
     void aggregate(ft_index& f, const std::string_view* args, int argc, std::string& rb);
