@@ -9,6 +9,9 @@
 #   * a bad flag (a zero throttle, --dry-run where it means nothing, a node missing) taken instead of the usage
 #   * `share-groups` failing where there is no share group, or saying nothing when one is named that is not there
 #   * stats without txn_implicit_adds, bucket_source_topics or the scrub's figures
+#   * a `stats` right after a command that changed a figure reading the worker's frame from before it: four topics
+#     made one after another, each counted by the stats asked at once after it (the worker publishes at most every
+#     250 ms, and an answer to the daemon's own request is preceded by its figures)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -58,6 +61,17 @@ st=$("$BIN" stats ev 2>&1)
 for k in txn_implicit_adds bucket_source_topics scrub_segments scrub_bytes scrub_errors; do
     grep -q "^$k:" <<<"$st" && ok || bad "stats has $k" "$(grep -c '' <<<"$st") lines"
 done
+
+# Each topic made is counted by the stats asked right after it, with nothing waited for between them.
+base=$("$BIN" stats ev 2>&1 | sed -n 's/^topics:\([0-9]*\)$/\1/p')
+seen=""
+for i in 1 2 3 4; do
+    "$BIN" ev topic create "counted$i" >/dev/null 2>&1
+    seen="$seen $("$BIN" stats ev 2>&1 | sed -n 's/^topics:\([0-9]*\)$/\1/p')"
+done
+want=""
+for i in 1 2 3 4; do want="$want $((${base:-0} + i))"; done
+[ "$seen" = "$want" ] && ok || bad "a stats right after each topic create counts it" "got$seen, want$want"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
