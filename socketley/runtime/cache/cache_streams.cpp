@@ -1,4 +1,4 @@
-// The stream commands, Redis 7.0's to the error text, in one place for both
+// The stream commands, Redis 8.0's to the error text, in one place for both
 // protocols, the replication log and the readers a write wakes.
 #include "cache_instance.h"
 #include "resp_parser.h"
@@ -191,6 +191,16 @@ struct stream_commands
         return true;
     }
 
+    // Whether the command runs inside EVAL or FCALL, where nothing may wait.
+    bool in_script() const
+    {
+#ifndef SOCKETLEY_NO_LUA
+        return ci.m_script_depth > 0;
+#else
+        return false;
+#endif
+    }
+
     // The stream at `key` or null, with `bad` set when the key holds another type.
     stream_inner* lookup(sv key, bool& bad)
     {
@@ -283,8 +293,12 @@ struct stream_commands
             id = t.id;
         else if (t.id.ms == last.ms)
         {
-            // Redis answers this one with the size error, errno being all it reads.
-            if (last.seq == UINT64_MAX) { err(rb, "Elements are too large to be stored"); return; }
+            // A sequence that would overflow is an id not above the top item (Redis 8 sets EDOM for it).
+            if (last.seq == UINT64_MAX)
+            {
+                err(rb, "The ID specified in XADD is equal or smaller than the target stream top item");
+                return;
+            }
             id = { last.ms, last.seq + 1 };
         }
         else
@@ -442,7 +456,8 @@ struct stream_commands
                         ++n;
                         return more();
                     });
-                    if (n) c->active_ms = now;
+                    // Only a delivery the group keeps pending makes its consumer active; a NOACK read does not.
+                    if (n && !noack) c->active_ms = now;
                     if (moved) repl_group(key, gname, *g);
                 }
                 repl_consumer(key, gname, *c);
@@ -468,15 +483,6 @@ struct stream_commands
             const sv  o = a[i];
             if (iequals(o, "block") && more)
             {
-#ifndef SOCKETLEY_NO_LUA
-                if (ci.m_script_depth > 0)
-                {
-                    rb.append("-ERR ");
-                    resp::append_one_line(rb, a[0]);
-                    rb.append(" command is not allowed with BLOCK option from scripts\r\n");
-                    return;
-                }
-#endif
                 ++i;
                 if (!stream_strict_ll(a[i], timeout)) { err(rb, "timeout is not an integer or out of range"); return; }
                 if (timeout < 0) { err(rb, "timeout is negative"); return; }
@@ -493,7 +499,10 @@ struct stream_commands
                 ns = argc - sarg;
                 if (ns % 2)
                 {
-                    err(rb, "Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.");
+                    err(rb, grp ? "Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be "
+                                  "specified."
+                                : "Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be "
+                                  "specified.");
                     return;
                 }
                 ns /= 2;
@@ -552,6 +561,24 @@ struct stream_commands
                 id = s ? s->last_id() : stream_id{};
                 continue;
             }
+            // The stream's last entry, read as one past the id before it (Redis 8).
+            if (ida == "+")
+            {
+                if (grp)
+                {
+                    err(rb, "The + ID is meaningless in the context of XREADGROUP: you want to read the "
+                            "history of this consumer by specifying a proper ID, or use the > ID to get "
+                            "new messages. The + ID would just return an empty result set.");
+                    return;
+                }
+                id = {};
+                if (s && s->size())
+                {
+                    id = s->last_live();
+                    id.decr();
+                }
+                continue;
+            }
             if (ida == ">")
             {
                 if (!grp)
@@ -583,6 +610,17 @@ struct stream_commands
             }
             else if (s->size() && s->last_live() > gt)
                 sync = true;
+            // A group's reader is its consumer from the read on, served or not (Redis creates it before it serves).
+            if (!sync && g)
+            {
+                const int64_t now = socketley::wall::now_ms();
+                ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
+                    consumer* c = st.find_consumer(*g, cname);
+                    if (!c) c = st.create_consumer(*g, cname, now);
+                    c->seen_ms = now;
+                    repl_consumer(key, gname, *c);
+                });
+            }
             if (!sync) continue;
             ++served;
             ci.m_store.stream_get(key);
@@ -594,7 +632,8 @@ struct stream_commands
             rb.append(body);
             return;
         }
-        if (timeout == -1 || conn->in_exec) { put_null_array(rb); return; }
+        // A script's or a transaction's read never waits: it is answered as one without BLOCK.
+        if (timeout == -1 || conn->in_exec || in_script()) { put_null_array(rb); return; }
         if (conn->fd < 0 || conn == ci.m_request_conn.get())
         {
             rb.append("-ERR ");
@@ -694,7 +733,7 @@ struct stream_commands
                 "SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]",
                 "    Set the current group ID and entries_read counter.",
                 "HELP",
-                "    Prints this help.",
+                "    Print this help.",
             };
             resp::encode_array_header_into(rb, static_cast<int>(std::size(lines)));
             for (sv l : lines) resp::encode_simple_into(rb, l);
@@ -840,6 +879,12 @@ struct stream_commands
         stream_inner* s = lookup(a[1], bad);
         if (bad) return;
         if (!s) { err(rb, "no such key"); return; }
+        // Below an id already deleted, the stream would hand that id out again (Redis 8), checked before the top.
+        if (id < s->max_deleted())
+        {
+            err(rb, "The ID specified in XSETID is smaller than current max_deleted_entry_id");
+            return;
+        }
         if (s->size() > 0)
         {
             if (id < s->last_live())
@@ -1216,7 +1261,7 @@ struct stream_commands
                 "STREAM <key> [FULL [COUNT <count>]",
                 "    Show information about the stream.",
                 "HELP",
-                "    Prints this help.",
+                "    Print this help.",
             };
             resp::encode_array_header_into(rb, static_cast<int>(std::size(lines)));
             for (sv l : lines) resp::encode_simple_into(rb, l);
@@ -1237,13 +1282,16 @@ struct stream_commands
             for (const auto& [name, c] : g->consumers)
             {
                 const int64_t idle = now - c.seen_ms;
-                rb.append("*6\r\n", 4);
+                rb.append("*8\r\n", 4);
                 resp::encode_bulk_into(rb, "name");
                 resp::encode_bulk_into(rb, name);
                 resp::encode_bulk_into(rb, "pending");
                 resp::encode_integer_into(rb, static_cast<int64_t>(c.pel.size()));
                 resp::encode_bulk_into(rb, "idle");
                 resp::encode_integer_into(rb, idle < 0 ? 0 : idle);
+                // Since the consumer last read or claimed an entry, and -1 when it never has (Redis 8).
+                resp::encode_bulk_into(rb, "inactive");
+                resp::encode_integer_into(rb, c.active_ms != -1 ? now - c.active_ms : -1);
             }
             return;
         }
@@ -1364,11 +1412,13 @@ struct stream_commands
             resp::encode_array_header_into(rb, static_cast<int>(g.consumers.size()));
             for (const auto& [cn, c] : g.consumers)
             {
-                rb.append("*8\r\n", 4);
+                rb.append("*10\r\n", 5);
                 resp::encode_bulk_into(rb, "name");
                 resp::encode_bulk_into(rb, cn);
                 resp::encode_bulk_into(rb, "seen-time");
                 resp::encode_integer_into(rb, c.seen_ms);
+                resp::encode_bulk_into(rb, "active-time");
+                resp::encode_integer_into(rb, c.active_ms);
                 resp::encode_bulk_into(rb, "pel-count");
                 resp::encode_integer_into(rb, static_cast<int64_t>(c.pel.size()));
                 resp::encode_bulk_into(rb, "pending");
@@ -1671,13 +1721,21 @@ void cache_instance::serve_stream_waiter(uint64_t seq, std::string_view key)
     if (k == w.keys.size()) return;
 
     std::string reply;
+    // A group reader whose key or group is gone is told what XREADGROUP itself answers then (Redis 8 runs the
+    // read again).
+    const auto nogroup = [&] {
+        reply = "-NOGROUP No such key '";
+        resp::append_one_line(reply, key);
+        reply += "' or consumer group '";
+        resp::append_one_line(reply, w.group);
+        reply += "' in XREADGROUP with GROUP option\r\n";
+    };
     if (m_has_ttl_keys) m_store.check_expiry(key);
     stream_inner* s = m_store.stream_find(key);
     if (!s)
     {
-        // A group reader's key is gone, and with it the group it read.
         if (w.group.empty()) return;
-        reply = "-UNBLOCKED the stream key no longer exists\r\n";
+        nogroup();
     }
     else
     {
@@ -1686,7 +1744,7 @@ void cache_instance::serve_stream_waiter(uint64_t seq, std::string_view key)
         if (!w.group.empty())
         {
             g = s->find_group(w.group);
-            if (!g) reply = "-NOGROUP the consumer group this client was blocked on no longer exists\r\n";
+            if (!g) nogroup();
             else    gt = g->last;
         }
         if (reply.empty())

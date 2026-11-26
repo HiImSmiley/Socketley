@@ -312,8 +312,8 @@ w('WATCH', 'm'); c('XGROUP', 'CREATE', 'm', 'g', '0'); w('MULTI'); w('XLEN', 'm'
 check('and so does XGROUP, whose key is its third word', w('EXEC'), None)
 check('a script adds', c('EVAL', "return redis.call('XADD', KEYS[1], '3-1', 'lua', '1')", '1', 'm'), '3-1')
 check('and reads', c('EVAL', "return redis.call('XLEN', KEYS[1])", '1', 'm'), 3)
-check('a script may not block', c('EVAL', "return redis.call('XREAD', 'BLOCK', '0', 'STREAMS', KEYS[1], '$')", '1', 'm')[:65],
-      'ERR XREAD command is not allowed with BLOCK option from scripts')
+check('a script\'s BLOCK does not wait: nothing new is nil at once',
+      c('EVAL', "return redis.call('XREAD', 'BLOCK', '0', 'STREAMS', KEYS[1], '$')", '1', 'm'), None)
 check('COMMAND INFO XADD', c('COMMAND', 'INFO', 'XADD')[0][:2], ['xadd', -5])
 PY
 
@@ -349,11 +349,12 @@ c('XGROUP', 'CREATE', 'dg', 'g', '$', 'MKSTREAM')
 t, out = later(waiter, 'XREADGROUP', 'GROUP', 'g', 'c', 'BLOCK', '5000', 'STREAMS', 'dg', '>')
 time.sleep(0.3); c('XGROUP', 'DESTROY', 'dg', 'g'); t.join()
 check('a destroyed group wakes its reader with NOGROUP', out['r'][0],
-      Err('NOGROUP the consumer group this client was blocked on no longer exists'))
+      Err("NOGROUP No such key 'dg' or consumer group 'g' in XREADGROUP with GROUP option"))
 c('XGROUP', 'CREATE', 'dk', 'g', '$', 'MKSTREAM')
 t, out = later(waiter, 'XREADGROUP', 'GROUP', 'g', 'c', 'BLOCK', '5000', 'STREAMS', 'dk', '>')
 time.sleep(0.3); c('DEL', 'dk'); t.join()
-check('a deleted stream wakes a group reader', out['r'][0], Err('UNBLOCKED the stream key no longer exists'))
+check('a deleted stream wakes a group reader with NOGROUP', out['r'][0],
+      Err("NOGROUP No such key 'dk' or consumer group 'g' in XREADGROUP with GROUP option"))
 t, out = later(waiter, 'XREAD', 'BLOCK', '0', 'STREAMS', 'mx', '$')
 time.sleep(0.3); c('MULTI'); c('XADD', 'mx', '1-1', 'a', 'b'); c('XADD', 'mx', '2-1', 'a', 'b'); c('EXEC'); t.join()
 check('a reader woken by a transaction sees all of it', [e[0] for e in out['r'][0][0][1]], ['1-1', '2-1'])

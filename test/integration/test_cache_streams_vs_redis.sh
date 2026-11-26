@@ -9,8 +9,9 @@
 # Written from the documentation, every one of those is a guess; so the same
 # command sequences are sent to a redis-server started on a port of this
 # file's own and to the cache, and the replies are compared one by one.  Only
-# what is a clock differs by right: an id * made, an idle time, a delivery time
-# and radix-tree-nodes, which counts the internals of a tree this cache does not
+# what is a clock differs by right: an id * made, an idle time, a delivery time,
+# a consumer's inactive and active time (its -1, never active, is compared), and
+# radix-tree-nodes, which counts the internals of a tree this cache does not
 # have.  The system redis on 6379 is never touched.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
@@ -113,6 +114,8 @@ class Conn:
 
 MS_ID = re.compile(r'^1[0-9]{12}-[0-9]+$')
 CLOCKS = ('idle', 'seen-time', 'radix-tree-nodes')
+# A consumer's time since it last read or claimed, and when that was: clocks, but -1 says it never has.
+ACTIVE = ('inactive', 'active-time')
 
 def norm(v):
     if isinstance(v, list):
@@ -120,6 +123,8 @@ def norm(v):
         while i < len(v):
             if isinstance(v[i], str) and v[i] in CLOCKS and i + 1 < len(v):
                 out += [v[i], '<t>']; i += 2; continue
+            if isinstance(v[i], str) and v[i] in ACTIVE and i + 1 < len(v):
+                out += [v[i], -1 if v[i + 1] == -1 else '<t>']; i += 2; continue
             out.append(norm(v[i])); i += 1
         return out
     # An id made from the clock has a sequence that says only whether the
