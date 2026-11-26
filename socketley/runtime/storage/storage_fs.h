@@ -15,6 +15,7 @@ class storage_run;
 struct conn;
 struct tree_move;
 struct auth_verdict;
+struct list_entry;
 
 class storage_backing final : public fs::backing
 {
@@ -142,12 +143,16 @@ private:
     // The fs part of `key` read, changed by `edit` and written back unless it is the same (set_basics, set_written).
     void edit_fs(const fs::who& w, const fs::share& s, std::string key, std::shared_ptr<conn> c,
                  std::function<void(decoded_header::fs_fields&)> edit, std::function<void(fs::fs_err)> cb);
-    // A folder's rename, its keys listed and then each renamed.
+    // A folder's rename: a page of its keys listed (judged, renamed or renamed back, as its step says), the page's
+    // keys renamed, and its answer given.
     void list_tree(std::shared_ptr<tree_move> t, std::string resume);
     void move_tree(std::shared_ptr<tree_move> t);
     // A file's rename once its target is decided (a share that ignores case: the spelling it collides with, if any).
     void move_file(const fs::who& w, std::shared_ptr<conn> c, const fs::share& s, std::string from, std::string to,
                    bool replace, std::function<void(fs::fs_err)> cb);
+    void finish_tree(tree_move& t, fs::fs_err listed);
+    // Whether the rename's user may take `e` from its old name and put it under its new one.
+    bool may_move(const tree_move& t, const list_entry& e);
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;
     // Kerberos: the acceptor over the keytab of the --idp runtime and the share file's `keytab` (an Active Directory's),

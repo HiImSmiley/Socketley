@@ -711,6 +711,13 @@ Three more come with the fleet:
   with ACCESS_DENIED. The reader now reads the writer's bytes until the commit is
   indexed, a file it read through is closed only after its reads, and an I/O error
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
+- **A folder's rename over a drive is all of it or none of it**: its files were
+  renamed one after the other, each judged just before its own rename, so a
+  policy that refuses one file in the middle, or a rename the store refused,
+  left the folder under both names behind `STATUS_ACCESS_DENIED`. Every file is
+  judged before the first is renamed, what a later failure leaves renamed is
+  renamed back, and the folder is read a page at a time, where every key of it
+  was held in memory first.
 
 ### Security
 - **A Sieve script's answers and notices go from the user's own address**: `vacation :from` and `notify :from` took

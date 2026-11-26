@@ -6338,7 +6338,9 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
     });
 }
 
-// A folder's rename: every key under it, its marker too, renamed in the store, tree_move_inflight at a time.
+// A folder's rename: every key under it, its marker too, renamed in the store, a page of its listing at a time and
+// tree_move_inflight of them at once. All of it or none of it: every key is judged before the first is renamed, and a
+// rename that fails after that renames back what went before it.
 // Each object's rename is a chain of steps on the ring and the shard (its header read and its slot written, a link, a
 // commit, the old name removed), so what a folder's rename takes is that chain's wait divided by how many run at once;
 // where syncs are made, a journaling file system (XFS, ext4) also folds the many at once into one flush of its log.
@@ -6351,10 +6353,16 @@ struct tree_move
     std::shared_ptr<conn>   c;
     fs::share               s;
     std::string             from, to;
+    // Judging every key; then renaming them; then, after one failed, renaming back what was renamed.
+    enum class step { judging, moving, undoing } now{step::judging};
+    // The page being renamed and how far, how many renames are out, and whether any was made.
     std::vector<list_entry> keys;
     size_t                  at{0}, inflight{0};
+    bool                    found{false}, moved{false};
+    // Why the rename is refused; on the way back, where its listing goes on and whether a key would not go back.
     fs::fs_err              err{fs::fs_err::ok};
-    bool                    done{false};
+    std::string             undo_next;
+    bool                    undo_last{false}, stuck{false};
     std::function<void(fs::fs_err)> cb;
     // The client's answer itself, which cb gives once the table has let go of the folders.
     std::function<void(fs::fs_err)> client;
@@ -6363,7 +6371,9 @@ struct tree_move
 void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume)
 {
     list_query q;
-    q.prefix = t->from;
+    // What is renamed is gone from under its old name, so the renaming reads the first page again each time; the way
+    // back reads on past what would not go.
+    q.prefix = t->now == tree_move::step::undoing ? t->to : t->from;
     q.max_keys = 1000;
     if (!resume.empty())
     {
@@ -6374,56 +6384,130 @@ void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume
     {
         if (r != st::ok)
         {
-            t->cb(err_of(r));
+            if (t->now == tree_move::step::moving && t->moved)
+            {
+                t->err = err_of(r);
+                t->now = tree_move::step::undoing;
+                list_tree(t, {});
+                return;
+            }
+            if (t->now == tree_move::step::undoing)
+                t->stuck = true;
+            finish_tree(*t, err_of(r));
             return;
         }
-        for (list_entry& e : p.objects)
-            t->keys.push_back(std::move(e));
-        if (p.truncated)
+        if (t->now == tree_move::step::judging)
         {
-            list_tree(t, p.resume_at);
+            for (const list_entry& e : p.objects)
+                if (!may_move(*t, e))
+                {
+                    t->cb(fs::fs_err::access);
+                    return;
+                }
+            t->found = t->found || !p.objects.empty();
+            if (p.truncated)
+            {
+                list_tree(t, p.resume_at);
+                return;
+            }
+            if (!t->found)
+            {
+                t->cb(fs::fs_err::not_found);
+                return;
+            }
+            t->now = tree_move::step::moving;
+            list_tree(t, {});
             return;
         }
-        if (t->keys.empty())
+        t->undo_next = p.truncated ? p.resume_at : std::string();
+        t->undo_last = !p.truncated;
+        if (p.objects.empty())
         {
-            t->cb(fs::fs_err::not_found);
+            finish_tree(*t, fs::fs_err::ok);
             return;
         }
+        t->keys = std::move(p.objects);
+        t->at = 0;
         move_tree(t);
     });
 }
 
+bool storage_backing::may_move(const tree_move& t, const list_entry& e)
+{
+    return m_run.app_allowed(t.c, "DELETE", t.s.bucket, e.key) &&
+           m_run.app_allowed(t.c, "PUT", t.s.bucket, t.to + e.key.substr(t.from.size())) &&
+           m_run.app_allowed(t.c, "GET", t.s.bucket, e.key, {}, &e.meta);
+}
+
+void storage_backing::finish_tree(tree_move& t, fs::fs_err listed)
+{
+    if (t.now != tree_move::step::undoing)
+    {
+        t.cb(listed);
+        return;
+    }
+    // A key that would not go back (its old name taken meanwhile) leaves the folder in two places, as every rename
+    // that failed part way did before: said in the log, under the answer the rename had.
+    if (t.stuck)
+        LOG_WARN(("storage: the rename of " + t.s.bucket + "/" + t.from + " to " + t.to +
+                  " failed and could not all be taken back; both names hold files").c_str());
+    t.cb(t.err);
+}
+
 void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 {
-    while (t->inflight < tree_move_inflight && t->at < t->keys.size() && t->err == fs::fs_err::ok)
+    const bool undoing = t->now == tree_move::step::undoing;
+    // The renaming stops at the first key that fails; the way back goes on past one.
+    const auto failed = [&t, undoing] { return !undoing && t->err != fs::fs_err::ok; };
+    while (t->inflight < tree_move_inflight && t->at < t->keys.size() && !failed())
     {
         const list_entry e = t->keys[t->at++];
-        const std::string dst = t->to + e.key.substr(t->from.size());
-        if (!m_run.app_allowed(t->c, "DELETE", t->s.bucket, e.key) || !m_run.app_allowed(t->c, "PUT", t->s.bucket, dst) ||
-            !m_run.app_allowed(t->c, "GET", t->s.bucket, e.key, {}, &e.meta))
+        // Back under the name it had, or on under its new one: judged again, since the folder is anyone's to change
+        // between its judging and now.
+        const std::string dst = undoing ? t->from + e.key.substr(t->to.size()) : t->to + e.key.substr(t->from.size());
+        if (!undoing && !may_move(*t, e))
         {
             t->err = fs::fs_err::access;
             break;
         }
         ++t->inflight;
-        m_run.m_store.move(t->s.bucket, e.key, dst, false, m_run.origin_of(*t->c), [this, t, e, dst](st r)
+        m_run.m_store.move(t->s.bucket, e.key, dst, false, m_run.origin_of(*t->c), [this, t, e, dst, undoing](st r)
         {
             --t->inflight;
             if (r == st::ok)
             {
+                t->moved = t->moved || !undoing;
                 m_run.notify_delete(t->s.bucket, e.key);
                 m_run.notify_put(t->s.bucket, dst, e.meta);
             }
+            else if (undoing)
+                t->stuck = true;
             else if (t->err == fs::fs_err::ok)
                 t->err = err_of(r);
             move_tree(t);
         });
     }
-    if (t->inflight == 0 && !t->done && (t->at == t->keys.size() || t->err != fs::fs_err::ok))
+    if (t->inflight != 0 || (t->at < t->keys.size() && !failed()))
+        return;
+    t->keys.clear();
+    if (undoing)
     {
-        t->done = true;
-        t->cb(t->err);
+        if (t->undo_last)
+            finish_tree(*t, fs::fs_err::ok);
+        else
+            list_tree(t, t->undo_next);
+        return;
     }
+    if (t->err != fs::fs_err::ok)
+    {
+        if (!t->moved)
+        {
+            t->cb(t->err);
+            return;
+        }
+        t->now = tree_move::step::undoing;
+    }
+    list_tree(t, {});
 }
 
 namespace
