@@ -736,6 +736,12 @@ private:
     std::map<std::string, db_source> m_sources;
     // Searches of an index whose source's live values have not come yet, each run again once they have.
     static constexpr int64_t live_wait_ms = 3000;
+    // The finished tasks kept before the oldest are forgotten, and how many are left after.
+    static constexpr size_t max_tasks = 100000;
+    static constexpr size_t tasks_after_trim = 90000;
+    // The bodies finished tasks hold before tasks.log is rewritten, and what the newest keep of them after.
+    static constexpr uint64_t held_bodies_limit = 64u << 20;
+    static constexpr uint64_t kept_bodies_bytes = 32u << 20;
     std::map<std::string, std::vector<std::function<void()>>> m_live_waiters;
     bool m_live_retry{false};
     // Whether a search of `uid` waits for its source's live values; true when `r` was put off until they come.
@@ -848,6 +854,9 @@ private:
     // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
     // a replica may still be sent; one behind them is sent a copy.
     void compact_tasks(size_t keep);
+    // Finished tasks forgotten as a taskDeletion forgets them, and past max_tasks the oldest of them.
+    void drop_tasks(const std::vector<uint64_t>& gone);
+    void trim_tasks();
     void load_tasks();
     void save_meta();
     void save_keys();
@@ -967,6 +976,10 @@ private:
     int64_t m_last_update_ns{0};
     int m_log_fd{-1};
     uint64_t m_log_lines{0};
+    // The lines tasks.log held after it was last rewritten, and the body bytes finished tasks hold for the task
+    // documents route and the replicas: either past its bound rewrites the log and lets the older bodies go.
+    uint64_t m_log_base{0};
+    uint64_t m_held_bytes{0};
 
     std::vector<api_key> m_api_keys;
     struct file_key

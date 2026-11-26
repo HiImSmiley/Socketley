@@ -175,6 +175,16 @@ public:
 
     // Ends the threads, discarding whatever was queued; completions that had
     // not been drained never run.  Idempotent.
+    // stop() once every piece already handed over has run, so what an owner answered for (a log line, a record)
+    // reaches the disk before it goes; the completions are not run.
+    void stop_after_work()
+    {
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            m_drain = true;
+        }
+        stop();
+    }
     void stop()
     {
         if (m_stopped)
@@ -250,7 +260,7 @@ private:
             {
                 std::unique_lock<std::mutex> g(m_mu);
                 m_cv.wait(g, [&] { return m_quit || !m_ready.empty(); });
-                if (m_quit)
+                if (m_quit && (!m_drain || m_ready.empty()))
                     return;
                 sn = m_ready.front();
                 m_ready.pop_front();
@@ -290,6 +300,7 @@ private:
     std::mutex              m_mu;
     std::condition_variable m_cv;
     bool                    m_quit{false};
+    bool                    m_drain{false};
     std::vector<std::thread> m_th;
     std::string             m_name;
     int                     m_wake{-1};

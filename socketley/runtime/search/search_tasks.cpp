@@ -88,6 +88,7 @@ void search_run::finish(task& t, std::string details, std::string error)
         t.body.clear();
         t.body.shrink_to_fit();
     }
+    m_held_bytes += t.body.size();
     m_last_update_ns = t.finished_ns;
     if (api_index* ix = t.index_uid.empty() ? nullptr : find_index(t.index_uid))
         ix->updated_ns = t.finished_ns;
@@ -182,11 +183,62 @@ void search_run::finish_batch(std::vector<task*>& batch)
     save_meta();
 }
 
+void search_run::drop_tasks(const std::vector<uint64_t>& gone)
+{
+    if (gone.empty())
+        return;
+    for (const uint64_t u : gone)
+    {
+        const auto it = m_task_by_uid.find(u);
+        if (it == m_task_by_uid.end())
+            continue;
+        // A replica that has not taken a deleted write yet is sent a copy instead.
+        if (replicated_type(*it->second))
+            m_replica_floor = std::max(m_replica_floor, u);
+        m_held_bytes -= std::min<uint64_t>(m_held_bytes, it->second->body.size());
+        m_task_by_uid.erase(it);
+        const int fd = m_log_fd;
+        const std::string line = "{\"deleted\":\"" + std::to_string(u) + "\"}\n";
+        ++m_log_lines;
+        m_lane.submit(0, [fd, line] {
+            if (fd >= 0 && socketley::write_all(fd, line.data(), line.size())) {}
+        }, [] {});
+    }
+    m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(),
+                                 [&](const std::unique_ptr<task>& o) { return !m_task_by_uid.count(o->uid); }),
+                  m_tasks.end());
+    // A batch whose tasks are all deleted goes with them, as Meilisearch's does.
+    for (auto it = m_batches.begin(); it != m_batches.end();)
+    {
+        bool any = false;
+        for (const uint64_t u : it->second.tasks)
+            any = any || m_task_by_uid.count(u);
+        it = any ? std::next(it) : m_batches.erase(it);
+    }
+}
+
+void search_run::trim_tasks()
+{
+    // Meilisearch forgets its oldest finished tasks once it holds a million; a task here keeps more, so fewer.
+    if (m_tasks.size() <= max_tasks)
+        return;
+    std::vector<uint64_t> gone;
+    for (const auto& o : m_tasks)
+    {
+        if (m_tasks.size() - gone.size() <= tasks_after_trim)
+            break;
+        if (o->status != "enqueued" && o->status != "processing")
+            gone.push_back(o->uid);
+    }
+    drop_tasks(gone);
+}
+
 void search_run::schedule()
 {
     // Shard 0 alone runs tasks; the others hand it every write.
     if (m_busy || m_stopped || m_shard != 0)
         return;
+    trim_tasks();
     // Cancelations and deletions of tasks go before the rest.
     for (auto& tp : m_tasks)
     {
@@ -235,30 +287,8 @@ void search_run::schedule()
             for (const auto& o : m_tasks)
                 if (matches(*o) && o->status != "enqueued" && o->status != "processing")
                     gone.push_back(o->uid);
-            for (const uint64_t u : gone)
-            {
-                // A replica that has not taken a deleted write yet is sent a copy instead.
-                if (const auto it = m_task_by_uid.find(u); it != m_task_by_uid.end() && replicated_type(*it->second))
-                    m_replica_floor = std::max(m_replica_floor, u);
-                m_task_by_uid.erase(u);
-                const int fd = m_log_fd;
-                const std::string line = "{\"deleted\":\"" + std::to_string(u) + "\"}\n";
-                m_lane.submit(0, [fd, line] {
-                    if (fd >= 0 && socketley::write_all(fd, line.data(), line.size())) {}
-                }, [] {});
-            }
-            m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(),
-                                         [&](const std::unique_ptr<task>& o) { return !m_task_by_uid.count(o->uid); }),
-                          m_tasks.end());
+            drop_tasks(gone);
             done = gone.size();
-            // A batch whose tasks are all deleted goes with them, as Meilisearch's does.
-            for (auto it = m_batches.begin(); it != m_batches.end();)
-            {
-                bool any = it->first == *t.batch;
-                for (const uint64_t u : it->second.tasks)
-                    any = any || m_task_by_uid.count(u);
-                it = any ? std::next(it) : m_batches.erase(it);
-            }
         }
         else
             for (auto& o : m_tasks)

@@ -595,6 +595,8 @@ void search_run::stop()
     stop_cluster();
     if (m_bucket)
         m_bucket->stop();
+    // The task lines and index writes already answered for are written before the lane goes, not dropped with it.
+    m_lane.stop_after_work();
     m_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
@@ -2084,8 +2086,9 @@ void search_run::persist_task(const task& t)
         if (fd >= 0 && socketley::write_all(fd, line.data(), line.size()) && sync)
             ::fdatasync(fd);
     }, [] {});
-    // An append-only log grows with every write and keeps what each one sent: rewritten past twice its tasks.
-    if (m_log_lines > 2 * m_tasks.size() + 4096)
+    // An append-only log grows by two lines a task and keeps what each one sent: rewritten once it has grown by as
+    // many lines as it has tasks, and once the bodies finished tasks hold pass their bound.
+    if (m_log_lines > m_log_base + std::max<uint64_t>(4096, m_tasks.size()) || m_held_bytes > held_bodies_limit)
         compact_tasks(256);
 }
 
@@ -2094,14 +2097,16 @@ void search_run::compact_tasks(size_t keep)
     if (m_log_fd < 0)
         return;
     size_t kept = 0;
+    uint64_t kept_bytes = 0;
     for (auto it = m_tasks.rbegin(); it != m_tasks.rend(); ++it)
     {
         task& t = **it;
         if (t.status == "enqueued" || t.status == "processing" || t.body.empty())
             continue;
-        if (kept < keep)
+        if (kept < keep && kept_bytes + t.body.size() <= kept_bodies_bytes)
         {
             ++kept;
+            kept_bytes += t.body.size();
             continue;
         }
         if (replicated_type(t))
@@ -2112,7 +2117,8 @@ void search_run::compact_tasks(size_t keep)
     std::string all;
     for (const auto& t : m_tasks)
         all += task_line(*t);
-    m_log_lines = m_tasks.size();
+    m_log_lines = m_log_base = m_tasks.size();
+    m_held_bytes = kept_bytes;
     // On the lane after every line before it: the new file put in place, then opened onto the same descriptor, so
     // lines queued after this go into it.
     const int fd = m_log_fd;
@@ -2229,6 +2235,8 @@ void search_run::load_tasks()
             t->batch.reset();
             t->started_ns = 0;
         }
+        if (t->status != "enqueued")
+            m_held_bytes += t->body.size();
         m_task_by_uid[uid] = t.get();
         m_tasks.push_back(std::move(t));
     }
