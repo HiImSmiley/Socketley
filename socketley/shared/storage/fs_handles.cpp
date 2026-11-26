@@ -259,11 +259,18 @@ std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now)
     const auto k = m_keys.find(id);
     if (k == m_keys.end())
         return {};
+    // The file an entry is of goes once neither it nor any of its named streams is open (MS-FSA 2.1.5.4: a stream's
+    // open keeps its file; smbtorture smb2.streams.delete), whichever of them closes last.
     const std::string key = k->second;
+    const std::string file(file_part(key));
     std::vector<std::string> changed = release(id);
-    if (m_delete_pending.contains(key) && !m_opens.contains(key))
-    {
+    // A stream set to be removed (delete-on-close of the stream) is no longer pending once its last open closed; its
+    // bytes are its protocol's to remove, never the file.
+    if (file.size() != key.size() && m_delete_pending.contains(key) && !m_opens.contains(key))
         m_delete_pending.erase(key);
+    if (m_delete_pending.contains(file) && !m_opens.contains(file) && !m_streams_of.contains(file))
+    {
+        m_delete_pending.erase(file);
         remove_now = true;
     }
     return changed;

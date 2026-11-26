@@ -1774,10 +1774,15 @@ void connection::release(fs::backing& m_store, open& o, const fs::share& share_r
 {
     const fs::share* sh = &share_ref;
     const auto who_of = [&who_ref](const open&) { return who_ref; };
-    // A named stream's open lets go of its entry of the table; its bytes are written below, never the file removed.
+    // A named stream's open lets go of its entry of the table, and removes its file where the file was to be removed
+    // and this was the last open of it or its streams; its own bytes are written below.
     if (!o.stream.empty() && o.handle)
     {
-        o.handle->closing([](bool, bool) {});
+        o.handle->closing([&m_store, who = who_of(o), share = *sh, key = o.key](bool remove_now, bool)
+        {
+            if (remove_now)
+                m_store.remove(who, share, key, false, [](fs::fs_err) {});
+        });
         o.handle.reset();
     }
     // As a CLOSE would: removed when it was to be (when this was its last open), its writes made the object

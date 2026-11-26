@@ -845,3 +845,47 @@ TEST_CASE("leases: a WRITE while a lease is being broken -- its acknowledgment o
     REQUIRE(t.ack(1, "L1", 0, key, 0, acked) == fs_err::ok);
     CHECK(acked.empty());
 }
+
+TEST_CASE("a delete-pending file goes at the last close of it and its named streams, whichever closes last (smbtorture "
+          "smb2.streams.delete)")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    open_ask stream = asking(use_read | use_write, use_all);
+    stream.stream = "s1";
+    REQUIRE(t.admit("b/f", 1, asking(use_read | use_delete, use_all), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit(table_key("b/f", stream), 2, stream, 0, got, br) == fs_err::ok);
+    REQUIRE(t.set_delete_pending(1, true) == fs_err::ok);
+    // A stream of it takes no new open now.
+    CHECK(t.admit(table_key("b/f", stream), 3, stream, 0, got, br) == fs_err::delete_pending);
+    // The file's own close is not its last: its stream is open.
+    bool remove_now = true;
+    t.release(1, remove_now);
+    CHECK_FALSE(remove_now);
+    CHECK(t.admit("b/f", 4, asking(use_read, use_all), 0, got, br) == fs_err::delete_pending);
+    // The stream's close is: the file is removed by that closer.
+    t.release(2, remove_now);
+    CHECK(remove_now);
+    CHECK(t.admit("b/f", 5, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+}
+
+TEST_CASE("a named stream set to be removed is pending until its last close, and taken again after it; its file is not "
+          "removed for it (smbtorture smb2.streams.io)")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    open_ask stream = asking(use_read | use_write | use_delete, use_delete);
+    stream.stream = "s2";
+    const std::string sk = table_key("b/f", stream);
+    REQUIRE(t.admit(sk, 1, stream, 0, got, br) == fs_err::ok);
+    REQUIRE(t.set_delete_pending(1, true) == fs_err::ok);
+    CHECK(t.admit(sk, 2, stream, 0, got, br) == fs_err::delete_pending);
+    bool remove_now = true;
+    t.release(1, remove_now);
+    CHECK_FALSE(remove_now);
+    // The stream gone, a stream of that name is made anew; the file takes opens as before.
+    CHECK(t.admit(sk, 3, stream, 0, got, br) == fs_err::ok);
+    CHECK(t.admit("b/f", 4, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+}

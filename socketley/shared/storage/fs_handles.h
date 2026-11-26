@@ -223,8 +223,9 @@ public:
     fs_err set_delete_pending(uint64_t id, bool on, int64_t now_ms, std::vector<lease_break>& breaks, std::string& key);
     // Each of these gives back the keys whose locks it changed, which every shard is then told.
     std::vector<std::string> release(uint64_t id);
-    // release(), and whether that was the last open of a delete-pending file, which the closer then removes (the file
-    // is no longer pending in the table either way it ends).
+    // release(), and whether that was the last open of a delete-pending file or of one of its named streams, which
+    // the closer then removes -- the file, a stream's closer too (the file is no longer pending in the table either
+    // way it ends).
     std::vector<std::string> release(uint64_t id, bool& remove_now);
     // The open `id` now names `key`, a rename it made, and its locks go with it.
     std::vector<std::string> rename(uint64_t id, std::string_view key);
