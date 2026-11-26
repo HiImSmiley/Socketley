@@ -589,6 +589,16 @@ Three more come with the fleet:
   - Over NFS, an fsync whose save the storage refused (the share's quota, no
     space left) now fails with that error (EDQUOT, ENOSPC). It answered success,
     and the bytes were not kept.
+  - In a storage cluster with a share's `lock_home`, a write open on a node that
+    is not the home works again; every one was answered UNEXPECTED_IO_ERROR.
+  - A mesh node whose name holds a line end no longer makes the whois file the
+    drives read for `from = mesh:` unreadable for every share; such a node is
+    left out of it.
+  - A clamd answer that names no virus ("stream:  FOUND") is a find, held as one;
+    it was taken for a clean file.
+- An idp's Kerberos records (`_kerberos` SRV and TXT) leave a dns runtime's zone
+  when the idp is removed, and follow it when it is renamed; any runtime's
+  records do.
   - An SMB compound now answers as MS-SMB2 3.3.5.2.7 and Samba do. An
     unrelated request that names the related FileId closes nothing (it is
     FILE_CLOSED). The related requests after a failed CREATE get the CREATE's
