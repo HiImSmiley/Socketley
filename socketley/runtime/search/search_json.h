@@ -37,6 +37,8 @@ jvalue query_object(std::string_view query);
 bool search_from_query(std::string_view query, jvalue& out, api_error& err);
 // A filter as Meilisearch takes it (a string, an array of strings and arrays) parsed into ANDed trees.
 bool read_filter(const jvalue& f, std::vector<filter_node>& out, api_error& err, const std::string& code);
+// The documents of a Meilisearch payload in its three formats (kind json, ndjson, csv with `delim`); false with `err`.
+bool read_documents(std::string_view kind, char delim, std::string_view body, std::vector<jvalue>& out, api_error& err);
 
 // JSON helpers.
 std::string jstr(std::string_view s);
