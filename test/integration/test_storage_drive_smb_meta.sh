@@ -71,14 +71,21 @@ check "a renamed file keeps its stream" "$(smb "$ANN" fotos SMB3 "get b.txt:gehe
 smb "$ANN" fotos SMB3 'rename b.txt a.txt' >/dev/null
 
 # ── the Security Descriptor and \lsarpc ──
-# Samba 4.23 names the port in "client smb transports" ("smb ports" is the server's alone).
-if command -v smbcacls >/dev/null 2>&1; then
-    acl=$(smbcacls "//127.0.0.1/fotos" a.txt --option="client smb transports=tcp:$PS" -U "$KA%$SA" 2>&1)
+# smbcacls is pointed at the drive's port by "client smb transports", from Samba 4.20 on; 4.19 and before reach port
+# 445 alone ("smb ports" is the server's), so with one of them the descriptor's checks are left out, not failed.
+# SMBCACLS names the binary (default: smbcacls on PATH).
+SMBCACLS="${SMBCACLS:-$(command -v smbcacls)}"
+cacls() { "$SMBCACLS" "//127.0.0.1/fotos" "$@" --option="client smb transports=tcp:$PS" -U "$KA%$SA" 2>&1; }
+cacls_ver=$([ -n "$SMBCACLS" ] && "$SMBCACLS" --version 2>/dev/null | sed -n 's/^Version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+if [ -n "$cacls_ver" ] && [ "${cacls_ver% *}" -eq 4 ] && [ "${cacls_ver#* }" -lt 20 ]; then
+    echo "  SKIP (the descriptor and \\lsarpc): smbcacls $("$SMBCACLS" --version | cut -d' ' -f2) reaches port 445 alone; 4.20 or later is needed (set SMBCACLS)"
+elif [ -n "$SMBCACLS" ] && [ -x "$SMBCACLS" ]; then
+    acl=$(cacls a.txt)
     check "the descriptor names an owner" "$(grep -c '^OWNER:' <<<"$acl")" 1
     check "and Administrators with full control" "$(grep -cE 'ACL:(BUILTIN\\Administrators|S-1-5-32-544):ALLOWED/(0x0|OI\|CI)?/FULL' <<<"$acl")" 1
     check "the share file's reader may read" "$(grep -E "ben" <<<"$acl" | grep -cE '/(READ|R)$|0x001200a9')" 1
     check "and its writer may change (read, write, execute, delete)" "$(grep -E "cid" <<<"$acl" | grep -cE '/(CHANGE|C|RWXD)$|0x001301bf')" 1
-    owner=$(smbcacls "//127.0.0.1/fotos" a.txt --option="client smb transports=tcp:$PS" -U "$KA%$SA" --numeric 2>&1 | awk -F: '/^OWNER:/ {print $2}')
+    owner=$(cacls a.txt --numeric | awk -F: '/^OWNER:/ {print $2}')
     if command -v rpcclient >/dev/null 2>&1; then
         ls=$(rpcclient "127.0.0.1" -p "$PS" -U "$KA%$SA" -c "lookupsids $owner S-1-5-32-544 S-1-5-21-1-2-3-4242" 2>&1)
         check "lookupsids names the owner the descriptor gave" "$(grep "^$owner " <<<"$ls" | grep -vc unknown)" 1
