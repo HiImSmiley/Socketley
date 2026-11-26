@@ -118,6 +118,11 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A share that ignores case (the default, `case = insensitive`) has one file of a name in any case
+  over SMB, NFS and SFTP: a rename onto another file's name in another case is refused as a
+  collision (SMB's OBJECT_NAME_COLLISION), or where the rename replaces (NFS, SMB and SFTP when asked)
+  takes that file's place; a file's own rename into another case is taken; and NFS finds a name in
+  another case, as SMB does.
 - A file renamed over a storage drive in a bucket that keeps versions takes its past along: its
   Previous Versions and @GMT paths reach the versions from before the rename, read and restored from
   under the old name, and the old name is not shown in `#recycle` or the WebDAV trash. The old name's

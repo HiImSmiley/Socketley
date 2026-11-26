@@ -6489,6 +6489,43 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         cb(fs::fs_err::access);
         return;
     }
+    // A share that ignores case (share::case_sensitive off, as Windows and macOS clients take it) has one file of a
+    // name in any case: a rename onto another file's name in another case collides with it (MS-FSA 2.1.5.15.12), or
+    // asked to replace, replaces it; one of the file itself into another case is its rename. Found as SMB's CREATE
+    // finds a name (resolve: the case-folded keys of every shard).
+    if (s.case_sensitive || from == to)
+    {
+        move_file(w, c, s, std::move(from), std::move(to), replace, std::move(cb));
+        return;
+    }
+    resolve(w, s, to, [this, w, c, s, from, to, replace, cb](std::string found)
+    {
+        if (found == to || found == from)
+        {
+            move_file(w, c, s, from, to, replace, cb);
+            return;
+        }
+        if (!replace)
+        {
+            cb(fs::fs_err::exists);
+            return;
+        }
+        // Replaced: the other spelling goes first, as a delete of it would take it, and the file takes the name asked.
+        remove(w, s, found, false, [this, w, c, s, from, to, cb](fs::fs_err e)
+        {
+            if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+            {
+                cb(e);
+                return;
+            }
+            move_file(w, c, s, from, to, true, cb);
+        });
+    });
+}
+
+void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const fs::share& s, std::string from,
+                                std::string to, bool replace, std::function<void(fs::fs_err)> cb)
+{
     // Not onto a folder's name: a file and a folder of one name in one folder is what no client can show. Windows
     // refuses it, as a collision or, asked to replace, as access denied (MS-FSA 2.1.5.15.12).
     list_query folder_probe;

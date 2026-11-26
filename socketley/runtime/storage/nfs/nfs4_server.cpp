@@ -228,6 +228,31 @@ uint32_t read_cb_sec(xdr::reader& r, state_table::session& to)
     return chosen;
 }
 
+// A name looked up as SMB's CREATE looks it up: in a share that ignores case (share::case_sensitive off, which
+// fa_case_insensitive tells the client), a name not there in its own spelling finds the key that differs from it only in
+// case (fs::backing::resolve), and `cb` is told the key the name stands for.
+void stat_folded(fs::backing& store, const fs::who& w, const fs::share& s, std::string key,
+                 std::function<void(std::string, fs::node)> cb)
+{
+    store.stat(w, s, key, [&store, w, s, key, cb](fs::node n)
+    {
+        if (n.err != fs::fs_err::not_found || s.case_sensitive)
+        {
+            cb(key, std::move(n));
+            return;
+        }
+        store.resolve(w, s, key, [&store, w, s, key, cb, n = std::move(n)](std::string found) mutable
+        {
+            if (found == key)
+            {
+                cb(key, std::move(n));
+                return;
+            }
+            store.stat(w, s, found, [found, cb](fs::node n2) { cb(found, std::move(n2)); });
+        });
+    });
+}
+
 }   // namespace
 
 connection::connection(const nfs_config& cfg, state_table& st, fs::backing& store, std::string peer, send_fn send)
@@ -1650,7 +1675,7 @@ void connection::do_lookup(const std::shared_ptr<compound>& c, bool parent)
     }
     const fs::share share = c->cur.share;
     auto alive = m_alive;
-    m_store.stat(who_for(share), share, key, [this, alive, c, share, key](fs::node n)
+    stat_folded(m_store, who_for(share), share, key, [this, alive, c, share](std::string key, fs::node n)
     {
         if (!*alive)
             return;
@@ -2357,8 +2382,8 @@ void connection::do_open(const std::shared_ptr<compound>& c)
     const uint64_t owner_client = sess == m_st.sessions.end() ? 0 : sess->second.client;
     auto alive = m_alive;
     // What the file is, then made where asked, then opened in the open table as SMB's opens are.
-    m_store.stat(who, share, key, [this, alive, c, share, who, key, create, mode, share_access, want, share_deny,
-                                    owner_client, open_owner](fs::node n)
+    stat_folded(m_store, who, share, key, [this, alive, c, share, who, create, mode, share_access, want, share_deny,
+                                           owner_client, open_owner](std::string key, fs::node n)
     {
         if (!*alive)
             return;

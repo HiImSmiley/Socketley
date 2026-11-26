@@ -140,6 +140,9 @@ private:
     // A folder's rename, its keys listed and then each renamed.
     void list_tree(std::shared_ptr<tree_move> t, std::string resume);
     void move_tree(std::shared_ptr<tree_move> t);
+    // A file's rename once its target is decided (a share that ignores case: the spelling it collides with, if any).
+    void move_file(const fs::who& w, std::shared_ptr<conn> c, const fs::share& s, std::string from, std::string to,
+                   bool replace, std::function<void(fs::fs_err)> cb);
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;
     // Kerberos: the acceptor over the keytab of the --idp runtime and the share file's `keytab` (an Active Directory's),

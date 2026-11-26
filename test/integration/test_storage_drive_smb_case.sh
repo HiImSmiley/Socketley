@@ -10,6 +10,8 @@
 #   * a CREATE_NEW of DOCS\report.TXT that makes a second key beside the first (no collision)
 #   * two keys that differ only in case not listed both, or opened as each other
 #   * a `case = sensitive` share that finds the other case anyway
+#   * a rename onto another file's name in another case taken (two keys of one name), or a file's own rename into
+#     another case refused
 #   * a prefix share whose folded lookup reaches a key outside its prefix
 # suite: isolated
 set -uo pipefail
@@ -91,4 +93,15 @@ check "a case-sensitive share makes the other case anew" "$(collide exact 'DOCS\
 check "a case-sensitive share does not find the other case" "$(smb "$ANN" exact SMB3 "get docs\\report3.txt $T/x" | grep -c NT_STATUS_OBJECT_NAME_NOT_FOUND)" 1
 check "a prefix share finds its own key in another case" "$(smb "$ANN" sub SMB3 "get inside.txt $T/in" >/dev/null; cat "$T/in")" inside
 check "and not one outside its prefix" "$(smb "$ANN" sub SMB3 "get ..\\outside.txt $T/o; get outside.txt $T/o" | grep -c NT_STATUS_OBJECT_NAME)" 2
+
+# A rename onto another file's name in another case collides with it (MS-FSA 2.1.5.15.12); the file's own rename into
+# another case is taken.
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'alpha' "$U/fotos/Alpha.txt"
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'beta' "$U/fotos/beta.txt"
+check "a rename onto another file's name in another case collides" \
+    "$(smb "$ANN" fotos SMB3 'rename beta.txt ALPHA.txt' | grep -c NT_STATUS_OBJECT_NAME_COLLISION)" 1
+check "and leaves both files as they were" "$(s3 "$ANN" "$U/fotos/Alpha.txt") $(s3 "$ANN" "$U/fotos/beta.txt")" "alpha beta"
+check "a file's own rename into another case is taken" \
+    "$(smb "$ANN" fotos SMB3 'rename beta.txt Beta.txt' | grep -c NT_STATUS_; s3 "$ANN" "$U/fotos/Beta.txt")" "0
+beta"
 drive_done

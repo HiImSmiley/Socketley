@@ -15,6 +15,8 @@
 #     copy_file_range done by the client reading and writing every byte (COPY/CLONE not had)
 #   * a file a SMB client holds without sharing writes that NFS opens for writing anyway
 #   * an NFS client's read delegation a SMB open to write does not recall, so the client reads what it cached
+#   * a share that ignores case (the default, fa_case_insensitive) that does not find a name in another case as SMB
+#     does, or whose write to it makes a second key beside the file
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -236,4 +238,11 @@ fi
 sudo -n umount "$MNT"; rmdir "$MNT"
 MNT=$(mount_nfs fotos 4.1) || exit 1
 check "a 4.1 mount reads what 4.2 wrote" "$(sha "$MNT/copy.bin")" "$(sha "$T/src.bin")"
+
+# A share that ignores case finds a name in another case, as SMB's CREATE does (LOOKUP and OPEN).
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'read me' "$U/fotos/Readme.TXT"
+check "a name in another case finds the file over NFS" "$(cat "$MNT/readme.txt" 2>/dev/null)" "read me"
+echo written | sudo -n tee "$MNT/README.txt" >/dev/null 2>&1
+check "and a write through it is the file's, no second key" \
+    "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=" | grep -oiE '<Key>readme\.txt</Key>' | wc -l) $(s3 "$ANN" "$U/fotos/Readme.TXT")" "1 written"
 drive_done
