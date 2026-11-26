@@ -596,6 +596,9 @@ private:
         // or behind a task the leader deleted) rather than the tasks after this node's last one alone.
         uint64_t restore_upto{0};
         bool restore_copy{false};
+        // A snapshot taken and not yet installed: in the Raft log from a run that ended before its copy was in, or
+        // come while no leader to copy from was known.  Installed once one is; the entries after it wait till then.
+        std::optional<socketley::raft::snapshot> restore_pending;
         std::vector<socketley::raft::entry> held_back;
         uint64_t restores{0}, restore_copies{0}, restore_tasks{0};
         // This restore's: the task it asked from, and the writes it took (each one's log line says which way it came).

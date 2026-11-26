@@ -179,6 +179,7 @@ bool search_run::setup_cluster(std::string& why)
     o.heartbeat_ticks = 1;
     o.max_append_entries = 4;
     o.seed = socketley::random_u64();
+    const raft::snapshot stored = rec.state.snap;
     c->node = std::make_unique<raft::node>(o, std::move(rec.state));
     if (!c->wal.open(m_loop, dir, rec, why))
         return false;
@@ -191,6 +192,10 @@ bool search_run::setup_cluster(std::string& why)
         if (sp != std::string::npos)
             std::from_chars(kept.data() + sp + 1, kept.data() + kept.size(), c->applied_uid);
     }
+    // A snapshot in the log past what this node had run: its install was cut off (the worker killed during the
+    // copy), so the indexes lack what it stands for, and nothing in the log brings it again -- installed anew.
+    if (stored.index > c->applied)
+        c->restore_pending = stored;
     // A task the last run enqueued past what the log had committed is dropped: if a majority had it, it comes back.
     std::erase_if(m_tasks, [&](const std::unique_ptr<task>& t) {
         if (t->status != "enqueued" || t->uid <= c->applied_uid)
@@ -248,6 +253,20 @@ void search_run::cluster_tick()
     }
     if (m_cluster->restore_idle_wait)
         cluster_restored();
+    if (m_cluster->restore_pending && !m_cluster->restoring)
+    {
+        if (!cluster_leader_url().empty())
+        {
+            raft::snapshot s = std::move(*m_cluster->restore_pending);
+            m_cluster->restore_pending.reset();
+            cluster_restore(s);
+        }
+        else if (m_cluster->node->current_role() == raft::role::leader)
+            // It leads without the indexes its own log stands for: another leads, and this one copies from it.
+            for (const raft::node_id other : m_cluster->node->voters())
+                if (other != m_cluster->id && m_cluster->node->transfer_leadership(other))
+                    break;
+    }
     for (auto& p : m_cluster->peers)
         if (p.peer && !p.out.empty())
             p.peer->tick(std::chrono::steady_clock::now());
@@ -404,8 +423,8 @@ void search_run::cluster_apply(const raft::ready& r)
     {
         if (e.index <= c.applied)
             continue;
-        // While a snapshot's copy comes in, what follows it waits.
-        if (c.restoring)
+        // While a snapshot's copy comes in, or waits for a leader to come from, what follows it waits.
+        if (c.restoring || c.restore_pending)
         {
             c.held_back.push_back(e);
             continue;
@@ -537,11 +556,15 @@ void search_run::cluster_restore(const raft::snapshot& snap)
         if (const jvalue* u = value_at(v, "uid"); u && u->k == jvalue::kind::number)
             std::from_chars(u->s.data(), u->s.data() + u->s.size(), upto);
     }
-    c.applied = std::max(c.applied, snap.index);
-    c.snap_index = snap.index;
     const std::string leader = cluster_leader_url();
     if (leader.empty() || c.restoring)
+    {
+        // Kept for when a leader is known, or the copy in flight has ended, rather than taken as installed.
+        c.restore_pending = snap;
         return;
+    }
+    c.applied = std::max(c.applied, snap.index);
+    c.snap_index = snap.index;
     c.restoring = true;
     c.restore_upto = std::max(upto, c.applied_uid);
     c.restore_copy = false;
