@@ -1290,6 +1290,8 @@ public:
     void handle_op(std::string body, std::function<void(fs::fs_err)> cb);
     // The same, for an answer that carries more than its status.
     void handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb);
+    // The body of an open's handle_call ('H'), as its case in handle_op reads it: one writer for every caller.
+    static std::string open_call(std::string_view bucket_key, uint64_t id, const fs::open_ask& ask);
     // Shard 0 tells every shard the locks and leases of `keys` as they now are, itself first, and then calls `then`.
     void state_told(const std::vector<std::string>& keys, std::function<void()> then);
     // A key's locks and leases as this shard knows them, each waiting lock and open woken to try again.

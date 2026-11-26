@@ -5447,29 +5447,8 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
 {
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
-    bytes::writer bw;
-    bw.bytes(s.bucket + '\0' + key);
-    bw.u64(id);
-    bw.u32(ask.uses);
-    bw.u32(ask.shares);
-    bw.bytes(ask.lease.key);
-    bw.u32(ask.lease.want);
-    bw.u32(ask.lease.epoch);
-    bw.flag(ask.lease.level_only);
-    bw.flag(ask.overwrite);
-    bw.flag(ask.directory);
-    bw.flag(ask.may_wait);
-    bw.flag(ask.not_stat);
-    bw.flag(ask.not_stat_oplock);
-    bw.flag(ask.waited);
-    bw.flag(ask.delete_on_close);
-    bw.bytes(ask.app);
-    bw.flag(ask.app_versioned);
-    bw.u64(ask.app_high);
-    bw.u64(ask.app_low);
-    bw.bytes(ask.client);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.handle_call("H" + bw.take(), [this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
+    m_run.handle_call(storage_run::open_call(s.bucket + '\0' + key, id, ask),[this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
     {
         if (alive.expired() || !*alive.lock())
             return;

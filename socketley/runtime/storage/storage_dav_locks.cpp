@@ -886,6 +886,32 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
     });
 }
 
+std::string storage_run::open_call(std::string_view bucket_key, uint64_t id, const fs::open_ask& ask)
+{
+    bytes::writer bw;
+    bw.bytes(bucket_key);
+    bw.u64(id);
+    bw.u32(ask.uses);
+    bw.u32(ask.shares);
+    bw.bytes(ask.lease.key);
+    bw.u32(ask.lease.want);
+    bw.u32(ask.lease.epoch);
+    bw.flag(ask.lease.level_only);
+    bw.flag(ask.overwrite);
+    bw.flag(ask.directory);
+    bw.flag(ask.may_wait);
+    bw.flag(ask.not_stat);
+    bw.flag(ask.not_stat_oplock);
+    bw.flag(ask.waited);
+    bw.flag(ask.delete_on_close);
+    bw.bytes(ask.app);
+    bw.flag(ask.app_versioned);
+    bw.u64(ask.app_high);
+    bw.u64(ask.app_low);
+    bw.bytes(ask.client);
+    return "H" + bw.take();
+}
+
 void storage_run::handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb)
 {
     auto read = [cb](std::string_view answer)
