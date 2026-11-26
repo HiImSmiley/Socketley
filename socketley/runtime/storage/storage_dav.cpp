@@ -767,6 +767,10 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
 {
     if (c->refused)
         return false;
+    // A read-only share changes nothing by any protocol, whatever its user may do to the bucket elsewhere: the one
+    // place every drive's write, removal and rename is judged (audit full-1 H2).
+    if (c->share_read_only && method != "GET" && method != "HEAD")
+        return false;
     // Nothing to judge leaves the verdict at its allowed default, decided before any copy.
     if (!needs_judging(c->anonymous ? nullptr : c->user.get()))
         return true;

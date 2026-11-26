@@ -3471,7 +3471,9 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
     session& s = m_sessions.at(sid);
     tree& t = s.trees.at(tid);
     const bool ro = t.share.read_only || (s.who.guest && !t.share.guest_writes);
-    const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
+    // To be deleted at its close is to delete: MAXIMUM_ALLOWED grants no DELETE where the share is read only.
+    const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum)) ||
+                        (q.options & opt_delete_on_close);
     // A named stream is no folder (smbtorture smb2.streams.dir: NOT_A_DIRECTORY, as Windows answers).
     if ((ro && writes) || (q.options & opt_directory))
     {
@@ -4079,7 +4081,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     }
     const bool ro = t.share.read_only || (s.who.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
-    if (ro && writes)
+    // To be deleted at its close is to delete: MAXIMUM_ALLOWED grants no DELETE where the share is read only, so the
+    // option the check above let through with it is refused here (audit full-1 H2).
+    if (ro && (writes || (q.options & opt_delete_on_close)))
     {
         r(status::access_denied, {});
         return;

@@ -1057,6 +1057,13 @@ Three more come with the fleet:
   guest too, ended the storage's worker that way, and every client's S3 and
   drives with it. The rest of such a compound runs once the command that ended
   its wait is over, and a `LOGOFF` looks its session up again after its answer.
+- **A read-only share changes nothing, by any protocol**: SMB took
+  `FILE_DELETE_ON_CLOSE` with `MAXIMUM_ALLOWED` on a share with `read_only`, and
+  from a guest where no `write = *`, and removed the file at its close; FTP
+  asked a share's `read_only` nowhere, so whoever may write the bucket removed,
+  renamed and made folders through it, and a guest removed files of a guest
+  share. The `CREATE` is answered `STATUS_ACCESS_DENIED`, and every drive's
+  write, removal and rename is refused where the storage judges it.
 
 ### Added
 

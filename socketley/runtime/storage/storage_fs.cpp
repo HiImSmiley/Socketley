@@ -3726,6 +3726,7 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& 
                       : !c->anonymous ? s.grants
                       : s.guest_ok  ? static_cast<uint8_t>(fs::grant_read | (s.guest_writes ? fs::grant_write : 0))
                                     : 0;
+    c->share_read_only = s.read_only || (w.guest && !s.guest_writes);
     c->share_bucket = s.bucket;
     c->share_prefix = s.prefix;
     c->parent_lease = w.parent_lease;

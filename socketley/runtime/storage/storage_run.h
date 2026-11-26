@@ -617,6 +617,8 @@ struct conn
     // nothing allows is let in, one a policy denies is not (share_P76 6.3.10); only on the share's bucket, under its
     // folder, so a request through one share reaches nothing else by its rights.
     uint8_t     share_grants{0};
+    // The drive's share is read only for this request (`read_only`, or a guest where no `write = *`): it changes nothing.
+    bool        share_read_only{false};
     // The request whose WebDAV change has been through the drives' open table (dav_drive_gate) and goes on.
     std::string drive_gated;
     // A WebDAV COPY or MOVE whose Destination held a file or a folder it replaces: 204, not 201 (RFC 4918 9.8.5).
