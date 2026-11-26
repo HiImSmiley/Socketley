@@ -96,6 +96,22 @@ constexpr std::string_view reserved_keys[] = {
     // The stream's.
     "users", "acl", "dir", "keep", "fsync", "fsync_interval", "max_bytes", "max_packet", "web", "routes", "anonymous", "keys", "idp", "idp_audience", "origins", "group_delay", "dns",
     "tier_cache", "nats", "client_metrics", "scrub", "amqp",
+    // Written for a stream too (and for storage, sync, db or mail), so a registered type's key may not take them.
+    "notify_targets", "storage", "credentials", "scrub_ms", "replicate_key",
+    // Every other key the state writer emits for one type or another (state_persistence.cpp), so none is shadowed.
+    "access_key", "acls", "aliases", "allowlist", "arc_trust", "archive", "archive_credentials", "autoexpunge",
+    "backup_dir", "backup_every", "backup_keep", "bimi", "block_answer", "blocklist", "clamav", "clients",
+    "cookie_domain", "default_quota", "dkim_next", "dkim_selector", "dmarc_policy", "dmarc_rua", "dnsbl", "dnssec",
+    "dnstap", "doh", "doh_unix", "doq", "dot", "dot_probe", "downsample", "durable", "every", "exclude",
+    "federation", "forward", "greylist", "health", "hostname", "imap", "imaps", "instructions", "issuer", "jmap",
+    "join", "keepalive_max", "lmtp", "local_root", "logs", "logs_keep", "lua_ffi", "mail_domain", "max_recipients",
+    "max_series", "max_sessions", "max_size", "mdns", "mpu_expire", "mta_sts", "mta_sts_port", "no_local",
+    "no_reply", "notify", "offer", "policy", "prefix", "proxy", "public", "publish", "query_timeout",
+    "queue_lifetime", "queue_max", "quota_warn", "receive", "recipient_delimiter", "recursion",
+    "refuse_attachments", "relay", "replication_targets", "reports", "repositories", "resources", "retained_max",
+    "rrl", "rspamd", "rules", "schema", "scrape", "secret_key", "session_expiry", "session_queue", "shares",
+    "sieve", "smb", "sse_key_file", "ssh_ca", "submission", "submissions", "sync", "tiers", "tls_rpt", "to",
+    "tools", "transfer", "trust_anchor", "website_domain", "ws_port", "zones"
 };
 
 bool is_reserved(std::string_view key)
