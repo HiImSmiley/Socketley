@@ -251,6 +251,11 @@ private:
         std::string idp_sid;
         std::string local_user;
         std::string local_hash;
+        // When the access token a request or a stream was let in by expires, in seconds; 0 for no token.
+        int64_t idp_expires_s{0};
+        // Nobody is signed in on it, before each sign-in of an HTTP port is judged: its connection carries one
+        // request after another, each its own client's behind the entrance, and none inherits the one before.
+        void forget_sign_in();
         // Whether the user signed in on it may send as `a`: their username at one of the domains, the account's email,
         // or the username where it is an address.
         bool owns(const address& a) const;

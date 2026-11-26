@@ -1926,6 +1926,9 @@ void mail_run::conn::authenticate(std::string_view protocol, std::string user, s
                                   std::function<void(account, std::string)> done)
 {
     mail_run& r = *run;
+    // An HTTP request signs in for itself; a session of the other protocols signs in once and keeps what that gave.
+    if (jmap)
+        forget_sign_in();
     // An address that failed too often lately is told to come back later, its password not looked at.
     const int64_t now = wall::now_ms_coarse();
     // Behind the entrance it is the client it forwards, which loopback never exempts.
@@ -2562,8 +2565,21 @@ void mail_run::conn::login(std::string user, std::string password, std::function
     authenticate("IMAP", std::move(user), std::move(password), std::move(done));
 }
 
+void mail_run::conn::forget_sign_in()
+{
+    idp_user = false;
+    user_email.clear();
+    idp_sub.clear();
+    idp_signed_in_ms = 0;
+    idp_sid.clear();
+    local_user.clear();
+    local_hash.clear();
+    idp_expires_s = 0;
+}
+
 void mail_run::conn::bearer(std::string token, std::function<void(account, std::string)> done)
 {
+    forget_sign_in();
     socketley::idp::session_verifier::who who;
     if (!run->m_idp || !run->m_idp->check_bearer(token, who))
     {
@@ -2572,11 +2588,17 @@ void mail_run::conn::bearer(std::string token, std::function<void(account, std::
     }
     idp_user = true;
     user_email = who.email;
+    // Kept as a password's sign-in is, so a stream the token opened ends with the account's standing or the token.
+    idp_sub = who.sub;
+    idp_signed_in_ms = who.issued_ms;
+    idp_sid = who.sid;
+    idp_expires_s = who.expires;
     done(account::yes, who.username.empty() ? who.sub : who.username);
 }
 
 void mail_run::conn::cookie(std::string cookies, std::function<void(account, std::string)> done)
 {
+    forget_sign_in();
     socketley::idp::session_verifier::who who;
     if (!run->m_idp || !run->m_idp->check(cookies, who))
     {
@@ -2585,6 +2607,9 @@ void mail_run::conn::cookie(std::string cookies, std::function<void(account, std
     }
     idp_user = true;
     user_email = who.email;
+    idp_sub = who.sub;
+    idp_signed_in_ms = who.issued_ms;
+    idp_sid = who.sid;
     done(account::yes, who.username.empty() ? who.sub : who.username);
 }
 
@@ -3117,6 +3142,8 @@ void mail_run::end_lapsed_sign_ins()
             continue;
         bool admin = false;
         if (!c->idp_sub.empty() && !(m_idp && m_idp->holds(c->idp_sub, c->idp_signed_in_ms, c->idp_sid, admin)))
+            gone.push_back(c.get());
+        else if (c->idp_expires_s && c->jmap && c->jmap->streaming() && wall::now_sec_coarse() >= c->idp_expires_s)
             gone.push_back(c.get());
         else if (!c->local_user.empty())
         {
