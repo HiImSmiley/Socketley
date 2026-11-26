@@ -75,6 +75,9 @@ public:
         return m_pos == m_in.size();
     }
 
+    // Where reading stopped: after a refused document, the byte at or just past what it could not read.
+    size_t error_at() const { return m_pos; }
+
 private:
     void ws()
     {
@@ -325,8 +328,10 @@ private:
                 ++m_pos;
                 return true;
             }
-            if (m_in[m_pos++] != ',')
+            // Not stepped past when it is wrong, so error_at() names the byte itself.
+            if (m_in[m_pos] != ',')
                 return false;
+            ++m_pos;
         }
     }
 
@@ -349,8 +354,9 @@ private:
             if (!string(name))
                 return false;
             ws();
-            if (m_pos >= m_in.size() || m_in[m_pos++] != ':')
+            if (m_pos >= m_in.size() || m_in[m_pos] != ':')
                 return false;
+            ++m_pos;
             v.members.emplace_back(std::move(name), jvalue{});
             if (!value(v.members.back().second, depth + 1))
                 return false;
@@ -362,8 +368,10 @@ private:
                 ++m_pos;
                 return !m_policy.unique_names || unique_names(v);
             }
-            if (m_in[m_pos++] != ',')
+            // Not stepped past when it is wrong, so error_at() names the byte itself.
+            if (m_in[m_pos] != ',')
                 return false;
+            ++m_pos;
         }
     }
 
