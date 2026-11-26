@@ -478,6 +478,16 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 
 ### Changed
 
+- A cache's stream commands answer as Redis 8.0 does, where they answered as 7.0:
+  `XINFO CONSUMERS` names each consumer's `inactive` time and `XINFO STREAM FULL`
+  its `active-time` (a `NOACK` read leaves a consumer inactive); `XREAD` takes `+`
+  for the last entry; a group read that serves nothing still makes its consumer;
+  `XSETID` below the stream's deleted id and an `XADD ms-*` past the last sequence
+  are refused with Redis 8's texts, as is an unbalanced `XREAD`; a `BLOCK` inside
+  a script answers at once instead of being refused; and a blocked `XREADGROUP`
+  whose stream or group goes away is told `NOGROUP No such key ... in XREADGROUP
+  with GROUP option`, where it was told `UNBLOCKED` or another `NOGROUP` text.
+
 - Signing out everywhere, setting a new password and disabling an idp account
   now end its device passwords for the network drives, as they end its mail app
   passwords; disabling ends the app passwords too, which it did not. A device of

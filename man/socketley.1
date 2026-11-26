@@ -8770,7 +8770,7 @@ Emptying the set removes the key.
 .PP
 .B Streams:
 .PP
-The stream commands follow Redis 7.0: the same arguments, answers and errors.
+The stream commands follow Redis 8.0: the same arguments, answers and errors.
 The line protocol splits words on spaces, so a field or value cannot contain a
 space there.
 It answers an array one element per line, followed by "end".
@@ -8817,7 +8817,9 @@ Removes entries from the oldest end and returns how many it removed.
 Returns the entries past each given id, one per line as
 "key id field value ...".
 .B $
-means the last id at the time of the read.
+means the last id at the time of the read, and
+.B +
+the last entry itself.
 When there is nothing yet,
 .B block
 waits for the next
@@ -8825,7 +8827,7 @@ waits for the next
 to any of the keys; 0 waits forever.
 A blocking read inside
 .B multi
-answers "nil" at once, and a script may not wait at all.
+or a script answers "nil" at once.
 On a sharded cache every key must belong to one shard.
 A blocking read is served only by the shard that owns its streams, through
 that shard's own cluster port.
@@ -9376,7 +9378,7 @@ XGROUP (CREATE, SETID, DESTROY, CREATECONSUMER, DELCONSUMER), XREADGROUP (BLOCK,
 NOACK), XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO (STREAM [FULL], GROUPS,
 CONSUMERS)
 .PP
-Replies and errors match Redis 7.0's;
+Replies and errors match Redis 8.0's;
 .B test_cache_streams_vs_redis.sh
 compares them against a redis-server.
 The radix-tree-nodes field of XINFO STREAM counts no tree, because the entries
