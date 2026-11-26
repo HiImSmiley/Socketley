@@ -259,15 +259,23 @@ std::string read_services()
     return read_file(services_path());
 }
 
-bool write_records(std::string_view runtime, std::string_view text)
+// The file of a runtime's records, its name kept to the characters a file name takes; empty for a name that has none.
+static std::string records_path(std::string_view runtime)
 {
     std::string safe;
     for (char c : runtime)
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
             safe += c;
     if (safe.empty() || safe.front() == '.')
+        return {};
+    return dir() + "/records-" + safe;
+}
+
+bool write_records(std::string_view runtime, std::string_view text)
+{
+    const std::string path = records_path(runtime);
+    if (path.empty())
         return false;
-    const std::string path = dir() + "/records-" + safe;
     struct stat st{};
     const bool there = ::stat(path.c_str(), &st) == 0;
     const std::string was = there ? read_file(path) : std::string();
@@ -280,6 +288,16 @@ bool write_records(std::string_view runtime, std::string_view text)
     if (text.empty())
         return !there || change(reached, [&] { return ::unlink(path.c_str()) == 0; });
     return change(reached, [&] { return write_atomic(path, text); });
+}
+
+bool move_records(std::string_view from, std::string_view to)
+{
+    const std::string path = records_path(from);
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0)
+        return true;
+    const std::string text = read_file(path);
+    return write_records(to, text) && write_records(from, {});
 }
 
 // Beside the directory and not in it, since the directory's time dates the records and the zones are none of them.

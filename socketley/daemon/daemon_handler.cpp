@@ -2742,6 +2742,9 @@ int daemon_handler::cmd_remove(ipc_connection* conn, const parsed_args& pa)
             socketley::cgroup::host().remove(n);
             if (m_persistence)
                 m_persistence->remove_runtime(n);
+            // A runtime gone gives a dns runtime no records: an idp's _kerberos, a mail runtime's MX, a share's SRV.
+            if (!dns_feed::write_records(n, {}))
+                LOG_WARN((n + ": its DNS records were not removed").c_str());
             if (sync_job && ::unlink(sync_index_path(n).c_str()) != 0 && errno != ENOENT)
                 LOG_WARN(("sync " + n + ": its index was not removed: " + std::strerror(errno)).c_str());
             if (broker_state)
@@ -8615,6 +8618,9 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
         else if (auto* mq = was == runtime_mqtt ? static_cast<mqtt_instance*>(m_manager.get(cfg.name)) : nullptr;
                  mq && mq->get_persistent() == mqtt_default_snapshot(old_name))
             mq->set_persistent(mqtt_default_snapshot(cfg.name));
+        // Its records name its domains, not it: kept under the new name.
+        if (!dns_feed::move_records(old_name, cfg.name))
+            LOG_WARN((cfg.name + ": its DNS records stayed under " + old_name).c_str());
         instance = m_manager.get(cfg.name);
         // The children it took along name it on disk too.
         for (const auto& child : m_manager.get_children(cfg.name))

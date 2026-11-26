@@ -59,6 +59,8 @@ std::string services_path();
 
 // A runtime's records, rewritten only when they change; removed when `text` is empty.
 bool write_records(std::string_view runtime, std::string_view text);
+// A renamed runtime's records, kept under its new name (they name its domains, not it); false if they stayed.
+bool move_records(std::string_view from, std::string_view to);
 // The zones of every dns runtime, "<runtime> <origin> <address:port>" a line, rewritten only when they change.
 bool write_zones(std::string_view text);
 // One of those lines; `address` is empty in a line a build before it wrote.

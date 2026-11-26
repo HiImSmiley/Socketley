@@ -19855,7 +19855,14 @@ serves
 .B _kerberos._tcp
 (SRV) and
 .B _kerberos
-(TXT, the realm) for it, so clients that look the KDC up find it.
+(TXT, the realm) for it, so clients that look the KDC up find it. They go with the
+idp: a renamed one's records are its new name's, and a removed one's are gone.
+There is no password-change service (kpasswd, RFC 3244) and no
+.B _kpasswd
+record: a drive password is made by the idp, never chosen, so a new one comes from
+.B idp\-user ... drive\-password add
+and the old one ends with
+.BR revoke .
 .IP
 The same KDC answers over HTTPS as a KDC proxy (MS-KKDCP):
 .B POST /KdcProxy
