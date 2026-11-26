@@ -11,7 +11,7 @@
 #   * a bulk create of an existing id not 409, or one bad item failing the others; a malformed action line leaving
 #     an index made by the lines before it
 #   * a query of the DSL answered with the wrong documents or order (match, operator, phrase, bool, range on dates
-#     and numbers, fuzziness, query_string (* alone every document, a trailing NOT refused), ?q=, index patterns, ids)
+#     and numbers, fuzziness, query_string (* alone every document, a trailing NOT refused, groups nested past 20 refused), ?q=, index patterns, ids)
 #   * highlights, terms/date_histogram/stats/cardinality, collapse or suggest answered wrongly
 #   * _count, _msearch, _mget, a scroll's second page wrong
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
@@ -70,6 +70,12 @@ same "fuzziness AUTO" "$(S '{"query":{"match":{"msg":{"query":"dsik","fuzziness"
 same "query_string" "$(S '{"query":{"query_string":{"query":"msg:disk AND NOT level:WARN"}}}' | ids)" "1"
 same "a query_string ending in NOT is refused, as Elasticsearch refuses it" \
     "$(S '{"query":{"query_string":{"query":"msg:disk NOT"}}}' | jq_py 'print(d["status"], d["error"]["type"])')" "400 query_shard_exception"
+same "a query_string's groups nested" "$(S '{"query":{"query_string":{"query":"(((msg:disk AND NOT level:WARN)))"}}}' | ids)" "1"
+# Groups nest as bool queries do, at most 20 deep: 20,000 of them refused with 400, and the worker answers on (its
+# parser recursed once a group and overflowed the stack: fuzz_search_es_dsl).
+deep=$(python3 -c 'print("{\"query\":{\"query_string\":{\"query\":\"" + "(" * 20000 + "msg:disk" + ")" * 20000 + "\"}}}")')
+same "a query_string nested past the bound is refused, and the runtime answers on" \
+    "$(S "$deep" | jq_py 'print(d["status"], "nested depth" in d["error"]["reason"])') $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/health")" "400 True 200"
 same "?q=" "$(E GET '/logs-a/_search?q=user' | ids)" "2"
 same "a window past 10,000 or a negative size is refused, a negative slop read as none" "$(S '{"query":{"match_all":{}},"from":9995,"size":10}' | jq_py 'print(d["status"])') $(S '{"query":{"match_all":{}},"size":-1}' | jq_py 'print(d["status"])') $(S '{"query":{"match_phrase":{"msg":{"query":"almost full","slop":-1}}}}' | ids)" "400 400 a/b c"
 same "query_string * and *:* are every document, as Grafana sends them" "$(S '{"query":{"query_string":{"query":"*","analyze_wildcard":true}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"query_string":{"query":"*:*"}}}' | jq_py 'print(d["hits"]["total"]["value"])')" "$(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])')"
@@ -121,4 +127,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 47 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 49 ] || exit 1

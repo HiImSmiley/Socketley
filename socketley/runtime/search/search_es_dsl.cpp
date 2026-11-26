@@ -1130,6 +1130,22 @@ struct qs_parser
             ++at;
     }
 
+    // A group nests as a bool query does: at most 20 deep with the queries around it (es_query's bound), so the
+    // recursion ends long before the stack does (a query_string of thousands of `(` overflowed it; fuzz_search_es_dsl).
+    struct group_depth
+    {
+        const es_context& c;
+        ~group_depth() { --c.depth; }
+    };
+    bool too_deep()
+    {
+        if (c.depth < 20)
+            return false;
+        err = fail("The nested depth of the query exceeds the maximum nested depth for queries set in "
+                   "[indices.query.bool.max_nested_depth]");
+        return true;
+    }
+
     bool word_char(char ch) const
     {
         return !(ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')' || ch == '"' ||
@@ -1296,6 +1312,10 @@ struct qs_parser
         ws();
         if (at < s.size() && s[at] == '(')
         {
+            if (too_deep())
+                return false;
+            ++c.depth;
+            const group_depth deeper{c};
             ++at;
             if (!expression(out))
                 return false;
@@ -1325,6 +1345,10 @@ struct qs_parser
                     fs = {{es_field(c, name), 1.0}};
                     if (at < s.size() && s[at] == '(')
                     {
+                        if (too_deep())
+                            return false;
+                        ++c.depth;
+                        const group_depth deeper{c};
                         ++at;
                         const auto keep = fields;
                         qs_parser inner{s, at, fs, default_and, simple, c, err};
