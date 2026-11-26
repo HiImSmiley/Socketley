@@ -41,6 +41,9 @@
 // seconds there and 10-40 here.  A second chain in the server for this alone is
 // more machinery than the defect is worth.
 inline constexpr int http_header_deadline_secs = 10;
+// The bytes a second a request still arriving must have brought past that deadline, so a body sent a byte at a time
+// holds its connection no longer than a head does.
+inline constexpr size_t http_body_min_rate = 4096;
 
 // ─── shared header-line helpers ─────────────────────────────────────────────
 

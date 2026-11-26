@@ -173,6 +173,7 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
             why = "--doh: the certificate " + std::string(m_owner.get_cert_path()) + " or its key could not be loaded";
             return false;
         }
+        m_https.bound_requests();
         if (!m_https.listen_tcp(m_owner.get_bind_address(), port, shards > 1, /*loopback=*/false, why))
         {
             why = "--doh: " + why;
@@ -188,6 +189,7 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
         return true;
     }
     // Loopback alone: the entrance reaches it there, and only a client of this machine may speak to it unencrypted.
+    m_http.bound_requests();
     const bool ok = port ? m_http.listen_tcp(htonl(INADDR_LOOPBACK), port, shards > 1, why)
                          : m_http.listen_unix(dns_instance::doh_socket(m_owner.get_name()), why);
     if (!ok)
@@ -707,7 +709,7 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         socketley::http::request_view v;
         int refusal = 400;
         std::string content_type, xff, accept;
-        const int r = socketley::http::take_request(c->in, max_head, max_body, v, refusal,
+        const int r = socketley::http::take_request(*c, max_head, max_body, v, refusal,
                                                     [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "content-type", 12))
                 content_type.assign(value);
@@ -715,7 +717,7 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
                 accept.assign(value);
             else if (header_name_equals(f, "x-forwarded-for", 15))
                 xff.assign(value);
-        });
+        }, [] { return true; });
         if (r == 0)
             return;
         if (r < 0)

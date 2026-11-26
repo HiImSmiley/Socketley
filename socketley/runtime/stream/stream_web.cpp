@@ -40,6 +40,8 @@ namespace json = socketley::json;
 namespace sse = socketley::http::sse;
 
 constexpr size_t max_head = 16u << 10;
+// A connection with no request and no stream is closed after this long, as the other HTTP runtimes close theirs.
+constexpr int64_t idle_secs = 120;
 constexpr size_t max_body = 8u << 20;
 constexpr size_t max_conns = 4096;
 
@@ -136,6 +138,7 @@ web_front::~web_front()
 bool web_front::start(uint16_t port, std::string& why)
 {
     m_origins = socketley::http::cors::origins::parse(m_run.m_owner.get_origins());
+    m_http.bound_requests();
     if (!m_http.listen_tcp(std::string_view(), port, m_run.m_shards > 1, true, why))
         return false;
     m_http.start_accepting();
@@ -280,11 +283,11 @@ void web_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         socketley::http::request_view v;
         int status = 400;
         web_request rq;
-        const int r = socketley::http::take_request(c->in, max_head, max_body, v, status, [&](std::string_view f, std::string_view value) {
+        const int r = socketley::http::take_request(*c, max_head, max_body, v, status, [&](std::string_view f, std::string_view value) {
             const size_t colon = f.find(':');
             if (rq.fields.size() < 100)
                 rq.fields.emplace_back(std::string(f.substr(0, colon)), std::string(value));
-        });
+        }, [] { return true; });
         if (r == 0)
             break;
         if (r < 0)
@@ -1491,6 +1494,11 @@ void web_front::tick(int64_t now_ms)
     // consumer.instance.timeout.ms: an instance not asked for five minutes is let go.
     std::erase_if(m_consumers, [&](const auto& kv) { return now_ms - kv.second.last_used_ms > 300000; });
     const int64_t now_s = now_ms / 1000;
+    if (now_s != m_swept_s)
+    {
+        m_swept_s = now_s;
+        m_http.sweep(now_s, idle_secs);
+    }
     std::vector<std::shared_ptr<wconn>> live;
     std::erase_if(m_streams, [&](const std::weak_ptr<wconn>& w) {
         auto c = w.lock();

@@ -39,6 +39,8 @@ constexpr size_t  max_conns = 256;
 constexpr int64_t max_sleep_ms = 60'000;
 // How often a scrape in flight is looked at for its timeout and a stalled connection.
 constexpr int64_t watch_ms = 1000;
+// How often the connections are looked at while there are any, for a request that takes too long to arrive.
+constexpr int64_t conn_watch_ms = 5000;
 // How often --rules is looked at for a change.
 constexpr int64_t rules_check_ms = 10'000;
 
@@ -170,6 +172,7 @@ bool metrics_run::start(std::string& why)
     m_rules->persist_at(dir + "/alerts", wall::now_ms_coarse());
 
     // Loopback unless --bind names another address, which config_refusal() lets through only behind --keys or --idp.
+    m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), false, /*loopback=*/true, why))
         return false;
     m_loop.register_owner(this);
@@ -256,6 +259,8 @@ void metrics_run::arm_tick()
                            now + max_sleep_ms});
     if (m_scrape.busy() || m_store.busy())
         at = std::min(at, now + watch_ms);
+    if (!m_http.empty())
+        at = std::min(at, now + conn_watch_ms);
     const int64_t delay = std::max<int64_t>(at - now, 1);
     m_tick_at = at;
     m_tick_req = io_request{};
@@ -550,13 +555,20 @@ std::shared_ptr<socketley::http::server_conn> metrics_run::make_conn()
     return std::make_shared_for_overwrite<socketley::http::server_conn>();
 }
 
+void metrics_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
+{
+    // The first connection after a quiet spell is looked at as soon as the rest, so the timer's long sleep ends here.
+    if (m_tick_armed && m_tick_at > wall::now_ms_coarse() + conn_watch_ms && m_loop.submit_cancel_request(&m_tick_req))
+        m_tick_at = 0;
+}
+
 void metrics_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 {
     while (socketley::http::conn_server::takes_more(*c))
     {
         request rq;
         int refusal = 400;
-        const int r = take_request(*c, rq, refusal);
+        const int r = take_request(c, rq, refusal);
         if (r == 0)
             break;
         if (r < 0)
@@ -571,10 +583,16 @@ void metrics_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
     }
 }
 
-int metrics_run::take_request(socketley::http::server_conn& c, request& rq, int& refusal)
+int metrics_run::take_request(const std::shared_ptr<socketley::http::server_conn>& sc, request& rq, int& refusal)
 {
+    socketley::http::server_conn& c = *sc;
     socketley::http::request_view v;
-    const int r = socketley::http::take_request(c.in, max_head, m_owner.get_receive() ? max_write : max_body, v, refusal,
+    // A request without a key or a sign-in is refused by its head, before the body it would have had this side hold.
+    const auto admit = [&] {
+        bool admin = false;
+        return v.path == "/-/healthy" || v.path == "/-/ready" || let_in(sc, rq, admin);
+    };
+    const int r = socketley::http::take_request(c, max_head, m_owner.get_receive() ? max_write : max_body, v, refusal,
                                                 [&rq](std::string_view f, std::string_view value) {
         if (header_name_equals(f, "authorization", 13))
             rq.authorization.assign(value);
@@ -588,7 +606,7 @@ int metrics_run::take_request(socketley::http::server_conn& c, request& rq, int&
             rq.content_type.assign(value);
         else if (header_name_equals(f, "x-forwarded-for", 15))
             rq.forwarded_for.assign(value);
-    });
+    }, admit);
     if (r <= 0)
         return r;
     rq.method.assign(v.method);
@@ -666,6 +684,31 @@ bool metrics_run::admitted(const request& rq, bool& admin)
     return taken;
 }
 
+bool metrics_run::let_in(const std::shared_ptr<socketley::http::server_conn>& c, const request& rq, bool& admin)
+{
+    // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess; a cookie is no key.
+    const std::string from = !m_keys.configured() || rq.authorization.empty()
+                                 ? std::string()
+                                 : socketley::http::key_bar::client(c->peer, rq.forwarded_for);
+    if (const int64_t left = m_wrong_keys.barred_for(from))
+    {
+        ++m_c.unauthorized;
+        respond(*c, 429, "application/json",
+                R"({"status":"error","errorType":"unavailable","error":"too many wrong keys from this address"})",
+                "Retry-After: " + std::to_string(left) + "\r\n");
+        return false;
+    }
+    if (!admitted(rq, admin))
+    {
+        m_wrong_keys.missed(from);
+        ++m_c.unauthorized;
+        respond(*c, 401, "application/json",
+                R"({"status":"error","errorType":"unauthorized","error":"a key of --keys, or a sign-in of --idp, is needed"})");
+        return false;
+    }
+    return true;
+}
+
 void metrics_run::handle(const std::shared_ptr<socketley::http::server_conn>& c, request& rq)
 {
     ++m_c.requests;
@@ -683,26 +726,8 @@ void metrics_run::handle(const std::shared_ptr<socketley::http::server_conn>& c,
         return;
     }
     bool admin = false;
-    // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess; a cookie is no key.
-    const std::string from = !m_keys.configured() || rq.authorization.empty()
-                                 ? std::string()
-                                 : socketley::http::key_bar::client(c->peer, rq.forwarded_for);
-    if (const int64_t left = m_wrong_keys.barred_for(from))
-    {
-        ++m_c.unauthorized;
-        respond(*c, 429, "application/json",
-                R"({"status":"error","errorType":"unavailable","error":"too many wrong keys from this address"})",
-                "Retry-After: " + std::to_string(left) + "\r\n");
+    if (!let_in(c, rq, admin))
         return;
-    }
-    if (!admitted(rq, admin))
-    {
-        m_wrong_keys.missed(from);
-        ++m_c.unauthorized;
-        respond(*c, 401, "application/json",
-                R"({"status":"error","errorType":"unauthorized","error":"a key of --keys, or a sign-in of --idp, is needed"})");
-        return;
-    }
     // The log says who signed in from where and what each runtime did for whom, which is no figure.
     if (!admin && rq.path.starts_with("/loki/"))
     {

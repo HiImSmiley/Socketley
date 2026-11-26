@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 
 #include "http_framing.h"
+#include "../net/address_key.h"
 #include "../net/failure_bar.h"
 
 namespace socketley::http
@@ -24,15 +25,15 @@ public:
     static std::string client(const sockaddr_storage& peer, std::string_view forwarded_for)
     {
         // Only 127.0.0.1 and ::1 are the entrance: a tunnel's visitor comes from 127.0.0.2 and names no client.
-        if (!is_this_machine(key_of(peer)))
-            return key_of(peer);
+        if (!is_this_machine(socketley::address_key(peer)))
+            return socketley::address_key(peer);
         const std::string hop(http_last_forwarded_hop(forwarded_for));
         sockaddr_storage named{};
         if (::inet_pton(AF_INET, hop.c_str(), &reinterpret_cast<sockaddr_in*>(&named)->sin_addr) == 1)
             named.ss_family = AF_INET;
         else if (::inet_pton(AF_INET6, hop.c_str(), &reinterpret_cast<sockaddr_in6*>(&named)->sin6_addr) == 1)
             named.ss_family = AF_INET6;
-        const std::string key = key_of(named);
+        const std::string key = socketley::address_key(named);
         return is_this_machine(key) ? std::string() : key;
     }
 
@@ -49,19 +50,6 @@ public:
     }
 
 private:
-    // The address as the key it is counted under, ::1 as its sixteen bytes so that it is no /64 of anyone's.
-    static std::string key_of(const sockaddr_storage& a)
-    {
-        if (a.ss_family == AF_INET)
-            return std::string(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(a).sin_addr), 4);
-        if (a.ss_family != AF_INET6)
-            return {};
-        const auto& v6 = reinterpret_cast<const sockaddr_in6&>(a).sin6_addr;
-        if (IN6_IS_ADDR_V4MAPPED(&v6))
-            return std::string(reinterpret_cast<const char*>(v6.s6_addr + 12), 4);
-        return std::string(reinterpret_cast<const char*>(v6.s6_addr), IN6_IS_ADDR_LOOPBACK(&v6) ? 16 : 8);
-    }
-
     static bool is_this_machine(const std::string& key)
     {
         static const std::string lo6 = std::string(15, '\0') + '\1';

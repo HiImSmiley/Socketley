@@ -154,6 +154,7 @@ bool db_run::start(std::string& why)
     m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
     m_origins = socketley::http::cors::origins::parse(m_owner.get_origins());
 
+    m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
     m_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -1068,7 +1069,7 @@ void db_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         request rq;
         int refusal = 400;
         c->began_ns = socketley::turn_clock::now_ns();
-        const int r = take_request(*c, rq, refusal);
+        const int r = take_request(c, rq, refusal);
         if (r == 0)
             break;
         if (r < 0)
@@ -1259,10 +1260,20 @@ void db_run::tick()
 
 // ─── HTTP ───────────────────────────────────────────────────────────────────
 
-int db_run::take_request(conn& c, request& rq, int& refusal)
+int db_run::take_request(const std::shared_ptr<conn>& sc, request& rq, int& refusal)
 {
+    conn& c = *sc;
     socketley::http::request_view v;
-    const int r = socketley::http::take_request(c.in, max_head, max_body, v, refusal,
+    // A wrong key or token is refused by the head, before the body it would have had this side hold.
+    const auto admit = [&] {
+        std::string ignored;
+        reload_files(ignored);
+        principal who;
+        bool by_cookie = false;
+        grounds held;
+        return signed_in(sc, rq, cors(rq), who, by_cookie, held);
+    };
+    const int r = socketley::http::take_request(c, max_head, max_body, v, refusal,
                                                 [&rq](std::string_view f, std::string_view value) {
         if (header_name_equals(f, "cookie", 6))
         {
@@ -1286,7 +1297,7 @@ int db_run::take_request(conn& c, request& rq, int& refusal)
             rq.host.assign(value);
         else if (header_name_equals(f, "x-forwarded-for", 15))
             rq.forwarded_for.assign(value);
-    });
+    }, admit);
     if (r <= 0)
         return r;
     rq.method.assign(v.method);
@@ -1422,6 +1433,29 @@ bool db_run::who_of(const request& rq, principal& who, bool& by_cookie, std::str
     return true;
 }
 
+bool db_run::signed_in(const std::shared_ptr<conn>& c, const request& rq, const std::string& allow, principal& who,
+                       bool& by_cookie, grounds& held)
+{
+    // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess; a cookie is no key.
+    const std::string from = m_keys.empty() || rq.authorization.empty()
+                                 ? std::string()
+                                 : socketley::http::key_bar::client(c->peer, rq.forwarded_for);
+    if (const int64_t left = m_wrong_keys.barred_for(from))
+    {
+        respond(c, 429, error_body("slow_down", "too many wrong keys from this address"),
+                allow + "Retry-After: " + std::to_string(left) + "\r\n");
+        return false;
+    }
+    std::string why;
+    if (!who_of(rq, who, by_cookie, why, &held))
+    {
+        m_wrong_keys.missed(from);
+        respond(c, 401, error_body("bad_credentials", why), allow + "WWW-Authenticate: Bearer\r\n");
+        return false;
+    }
+    return true;
+}
+
 void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
 {
     std::string ignored;
@@ -1441,24 +1475,9 @@ void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
     }
     principal who;
     bool by_cookie = false;
-    std::string why;
-    // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess; a cookie is no key.
-    const std::string from = m_keys.empty() || rq.authorization.empty()
-                                 ? std::string()
-                                 : socketley::http::key_bar::client(c->peer, rq.forwarded_for);
-    if (const int64_t left = m_wrong_keys.barred_for(from))
-    {
-        respond(c, 429, error_body("slow_down", "too many wrong keys from this address"),
-                allow + "Retry-After: " + std::to_string(left) + "\r\n");
-        return;
-    }
     grounds held;
-    if (!who_of(rq, who, by_cookie, why, &held))
-    {
-        m_wrong_keys.missed(from);
-        respond(c, 401, error_body("bad_credentials", why), allow + "WWW-Authenticate: Bearer\r\n");
+    if (!signed_in(c, rq, allow, who, by_cookie, held))
         return;
-    }
     const bool reads = rq.method == "GET" || rq.method == "HEAD";
     // A browser's cookie goes along with a form another page posts, which can say neither JSON nor this host.
     if (by_cookie && !reads)

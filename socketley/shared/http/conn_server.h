@@ -19,6 +19,7 @@
 #include "../net/read_buffer.h"
 #include "../loop/event_loop_definitions.h"
 #include "../loop/ring_read.h"
+#include "request_head.h"
 
 class runtime_instance;
 class tls_context;
@@ -76,6 +77,15 @@ struct server_conn
     bool ktls_wanted{false};
     size_t sent{0};
     int64_t last{0};
+    // What `in` must hold before serve() is called again, for a request whose head named its body's length.
+    size_t need{0};
+    // The head at the front of `in` was let in by its runtime, which is asked once a request.
+    bool admitted{false};
+    // When the request at the front of `in` began to arrive, 0 with none, for a server that bounds its requests.
+    int64_t began{0};
+    // What of `in` the server's sum of unanswered input holds, and whether its address is counted.
+    size_t counted{0};
+    bool address_counted{false};
     // 16 KiB a read, growing to 256 KiB for a connection that streams (shared/net/read_buffer.h); its bytes are
     // made only for a read the ring does not lend a buffer.
     socketley::read_buffer<16384> rbuf;
@@ -144,11 +154,41 @@ public:
     virtual void connected(const std::shared_ptr<server_conn>&, int /*res*/) {}
 };
 
+// take_request() for the request at the front of `c.in`: one whose head is whole and whose body is not is shown to
+// `admit` once, and false from it is the runtime's refusal, answered, so the body is never taken.
+template <class F, class A>
+int take_request(server_conn& c, size_t max_head, size_t max_body, request_view& out, int& status, F&& field, A&& admit,
+                 std::string* dechunked = nullptr)
+{
+    const int r = take_request(c.in.view(), max_head, max_body, out, status, std::forward<F>(field), dechunked);
+    if (r != 0)
+    {
+        c.admitted = false;
+        return r;
+    }
+    if (out.head_len == 0)
+        return 0;
+    if (!c.admitted)
+    {
+        // The connection ends with a refusal, whose body is not waited for.
+        c.keep_alive = false;
+        if (!admit())
+            return 0;
+        c.keep_alive = true;
+        c.admitted = true;
+    }
+    if (!out.chunked)
+        c.need = out.head_len + out.body_len;
+    return 0;
+}
+
 class conn_server
 {
 public:
     // What may be owed to one client before its next request waits for it to read.
     static constexpr size_t out_max = 1u << 20;
+    // The requests of a bounded server that are not whole yet may hold this much together.
+    static constexpr size_t unfinished_default = 256u << 20;
     // What a standing recv may bring while its connection takes no requests before it is withdrawn.
     static constexpr size_t in_max = 64u << 10;
     // The loop's buffer group for these reads, shared by every conn_server of the process, and its geometry: one
@@ -159,6 +199,14 @@ public:
     // Every connection accepted from here on speaks TLS with `ctx`'s certificate, the runtime reading and writing
     // plaintext as before; `ctx` outlives the server.
     void use_tls(const tls_context* ctx) { m_tls = ctx; }
+    // For a runtime whose connections carry HTTP requests: sweep() closes one whose request is not whole within
+    // http_header_deadline_secs and a second for each http_body_min_rate bytes it has brought, one address holds a
+    // sixteenth of the connections at most, and past `unfinished_max` bytes of unanswered input the slowest goes.
+    void bound_requests(size_t unfinished_max = unfinished_default)
+    {
+        m_bounded = true;
+        m_unfinished_max = unfinished_max;
+    }
     // A TLS connection's send key handed to the kernel once it has `min` bytes to send at once, or its runtime asks:
     // off when SOCKETLEY_KERNEL_TLS is, or the build or the kernel has no TLS layer, said once.
     void use_kernel_tls(size_t min);
@@ -273,6 +321,16 @@ private:
     bool kernel_steps(const std::shared_ptr<server_conn>& c);
     // After serve(): the next read, unless the connection waits, closes, or owes its client too much.
     void after_serve(const std::shared_ptr<server_conn>& c);
+    // The runtime's serve(), then what it left sent and the next read armed.
+    void serve(const std::shared_ptr<server_conn>& c);
+    // A bounded server's connection after serve() saw `had` bytes: when the request now at its front began.
+    void front_moved(server_conn& c, size_t had) const;
+    // `c`'s unanswered input counted into the sum, and past the bound the slowest connection closed, or `c` itself.
+    void count_unfinished(const std::shared_ptr<server_conn>& c);
+    // Whether the request at the front has taken longer to arrive than its bytes allow.
+    bool overdue(const server_conn& c, int64_t now) const;
+    // The most connections one address may hold, a sixteenth of the server's and sixteen at least.
+    size_t per_address_cap() const;
     // A connection that is not kept alive, its last answer sent by a direct send() and closed in this turn, so the FIN
     // leaves before the client's and the TIME-WAIT is this side's; false, and nothing done, unless nothing is in flight.
     bool finish_now(const std::shared_ptr<server_conn>& c);
@@ -287,6 +345,11 @@ private:
     size_t m_ktls_min{64u << 10};
     conn_hooks& m_hooks;
     size_t m_max_conns;
+    bool m_bounded{false};
+    size_t m_unfinished_max{unfinished_default};
+    size_t m_unfinished{0};
+    // The connections each address holds, this machine's own aside.
+    std::unordered_map<std::string, uint32_t> m_per_address;
 
     int m_listen_fd{-1};
     // A dial's refusal of --congestion was said, which a runtime with no listener says once.

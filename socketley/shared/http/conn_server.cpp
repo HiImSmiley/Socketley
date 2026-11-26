@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../crypto/tls_context.h"
+#include "../net/address_key.h"
 #include "../net/socket_tuning.h"
 #include "../runtime/runtime_instance.h"
 #include "../util/logging.h"
@@ -337,10 +338,24 @@ std::shared_ptr<server_conn> conn_server::open_conn(int fd)
     // Nodelay and keepalive came with the socket from its listener (tcp_listener_defaults), or with one handed over
     // from the listener of the process that accepted it.
     c->last = wall::now_sec_coarse();
+    // One address takes its share of a bounded server's connections and no more; this machine's own is the entrance.
+    const std::string address = m_bounded ? socketley::address_key(c->peer) : std::string();
+    const bool counts = !address.empty() && !socketley::address_is_loopback(address);
+    if (counts)
+        if (const auto it = m_per_address.find(address); it != m_per_address.end() && it->second >= per_address_cap())
+        {
+            m_loop.close_fd(fd);
+            return nullptr;
+        }
     if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
     {
         m_loop.close_fd(fd);
         return nullptr;
+    }
+    if (counts)
+    {
+        ++m_per_address[address];
+        c->address_counted = true;
     }
     // The socket the key would go to, told now; a build without kernel TLS turns it off for every connection.
     if (c->ssl && m_ktls && !tls_context::allow_kernel_tls(c->ssl, fd))
@@ -389,9 +404,9 @@ bool conn_server::adopt(int fd, std::string_view backlog)
         arm_read(c);
         return true;
     }
-    m_hooks.serve(c);
-    flush(c);
-    after_serve(c);
+    if (m_bounded)
+        c->began = c->last;
+    serve(c);
     return true;
 }
 
@@ -412,8 +427,6 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
             arm_read(c);
             m_hooks.accepted(c);
         }
-        else
-            return;
     }
     // Out of descriptors, an accept again at once fails again at once, so it waits for a close or the next sweep.
     if (fd == -EMFILE || fd == -ENFILE || fd == -ENOBUFS || fd == -ENOMEM)
@@ -545,6 +558,9 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
     if (!c->keep_alive && !m_hooks.keeps_open(*c))
         return;
     c->last = wall::now_sec_coarse();
+    // A bounded server's request, or its TLS handshake, began with these bytes unless one is under way.
+    if (m_bounded && c->began == 0)
+        c->began = c->last;
     // Copied, since every runtime's serve() parses `in`; beside it while a write still reads it.
     if (c->ssl)
     {
@@ -574,20 +590,90 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
         // Kept for the request that is taken next, up to a bound, past which the socket holds the rest.
         if (got.more && c->in.size() + c->in_side.size() > in_max)
             m_reads.withdraw(c->rd);
+        count_unfinished(c);
         return;
     }
+    // A body still short of the length its head named is waited for, the head not read again for each piece of it.
+    if (c->in.size() < c->need && !c->in_held)
+    {
+        count_unfinished(c);
+        after_serve(c);
+        return;
+    }
+    serve(c);
+}
+
+void conn_server::serve(const std::shared_ptr<server_conn>& c)
+{
+    const size_t had = c->in.size();
+    c->need = 0;
     m_hooks.serve(c);
+    if (m_bounded && !c->dead)
+    {
+        front_moved(*c, had);
+        count_unfinished(c);
+    }
     flush(c);
     after_serve(c);
+}
+
+void conn_server::front_moved(server_conn& c, size_t had) const
+{
+    // Nothing taken: the request at the front is the one that was, or the TLS records brought no request yet.
+    if (c.in.size() == had)
+        return;
+    c.began = c.in.empty() ? 0 : wall::now_sec_coarse();
+}
+
+void conn_server::count_unfinished(const std::shared_ptr<server_conn>& c)
+{
+    if (!m_bounded)
+        return;
+    const size_t holds = c->dead ? 0 : c->in.size() + c->in_side.size();
+    m_unfinished += holds - c->counted;
+    c->counted = holds;
+    if (m_unfinished <= m_unfinished_max)
+        return;
+    // The one whose request arrives slowest is who holds memory longest for what it brings.
+    const int64_t now = wall::now_sec_coarse();
+    std::shared_ptr<server_conn> slowest;
+    size_t slowest_rate = 0;
+    for (const auto& [id, o] : m_conns)
+    {
+        if (o->counted == 0 || o->waiting)
+            continue;
+        const size_t rate = o->counted / static_cast<size_t>(std::max<int64_t>(now - o->began, 0) + 1);
+        if (!slowest || rate < slowest_rate)
+        {
+            slowest = o;
+            slowest_rate = rate;
+        }
+    }
+    if (slowest)
+        close_conn(slowest);
+    if (m_unfinished > m_unfinished_max)
+        close_conn(c);
+}
+
+bool conn_server::overdue(const server_conn& c, int64_t now) const
+{
+    // An answer being made or owed is not the client's to hurry, and a stream is past its request.
+    if (c.began == 0 || c.waiting || c.held || !c.keep_alive || m_hooks.keeps_open(c))
+        return false;
+    return now - c.began > http_header_deadline_secs + static_cast<int64_t>(c.in.size() / http_body_min_rate);
+}
+
+size_t conn_server::per_address_cap() const
+{
+    const size_t asked = m_rt.get_max_connections();
+    return std::max<size_t>((asked ? asked : m_max_conns) / 16, 16);
 }
 
 void conn_server::resume(const std::shared_ptr<server_conn>& c)
 {
     // What the connection brought while it waited, then more of it.
     c->waiting = false;
-    m_hooks.serve(c);
-    flush(c);
-    after_serve(c);
+    serve(c);
 }
 
 void conn_server::reads_singly(const std::shared_ptr<server_conn>& c)
@@ -637,6 +723,8 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
             return true;
         }
         c->handshaken = true;
+        // A connection opened ahead of its request is idle from here, not late.
+        c->began = 0;
     }
     char buf[16384];
     for (;;)
@@ -651,6 +739,8 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
         else
             c->in.append(buf, static_cast<size_t>(r));
     }
+    if (m_bounded && c->began == 0 && !c->in.empty())
+        c->began = c->last;
     if (tls_context::has_pending_out(c->ssl))
         flush(c);
     return true;
@@ -839,9 +929,7 @@ void conn_server::write_done(const std::shared_ptr<server_conn>& c, int res)
     if (c->held && !c->waiting && c->unsent() <= out_max / 2)
     {
         c->held = false;
-        m_hooks.serve(c);
-        flush(c);
-        after_serve(c);
+        serve(c);
         return;
     }
     flush(c);
@@ -853,6 +941,14 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
         return;
     c->dead = true;
     m_hooks.closing(c);
+    m_unfinished -= c->counted;
+    c->counted = 0;
+    if (c->address_counted)
+    {
+        c->address_counted = false;
+        if (const auto it = m_per_address.find(socketley::address_key(c->peer)); it != m_per_address.end() && --it->second == 0)
+            m_per_address.erase(it);
+    }
     if (c->ssl)
     {
         tls_context::free_ssl(c->ssl);
@@ -904,13 +1000,28 @@ void conn_server::trim(int64_t now, int64_t quiet_secs)
 void conn_server::sweep(int64_t now, int64_t idle_secs)
 {
     trim(now);
-    std::vector<std::shared_ptr<server_conn>> idle;
+    std::vector<std::shared_ptr<server_conn>> idle, late;
     // Idle with nothing owed, or owed answers the client has not read a byte of for as long.
     for (auto& [id, c] : m_conns)
         if (now - c->last > idle_secs && m_hooks.closes_idle(*c) && (c->unsent() > 0 || !c->waiting))
             idle.push_back(c);
+        else if (m_bounded && overdue(*c, now))
+            late.push_back(c);
     for (auto& c : idle)
         close_conn(c);
+    for (auto& c : late)
+    {
+        // Told why where it can be, as the server tells a head that missed its deadline: a bare close reads as a crash.
+        if (c->unsent() != 0 || (c->ssl && !c->handshaken))
+        {
+            close_conn(c);
+            continue;
+        }
+        c->began = 0;
+        c->keep_alive = false;
+        c->out = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        flush(c);
+    }
     resume_accept();
 }
 

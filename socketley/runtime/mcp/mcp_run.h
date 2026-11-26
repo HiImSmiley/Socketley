@@ -64,6 +64,14 @@ private:
     bool daemon_tool(const tool_def& t, const json::jvalue& args, const caller& who, tool_result& out);
     // Who a bearer token names, by a key of --keys or a sign-in of --idp; false when neither.
     bool authenticate(std::string_view authorization, caller& who);
+    // The fields of a request's head that decide whether it is answered.
+    struct request_fields
+    {
+        std::string authorization, origin, forwarded_for;
+    };
+    // Whether the request goes on to its handler; one that does not is answered here, from its head alone.
+    bool admits(const std::shared_ptr<socketley::http::server_conn>& c, std::string_view method, std::string_view path,
+                const request_fields& f, caller& who, std::string& cors);
     // The protected resource metadata (RFC 9728) a client finds the idp by, and where it is.
     std::string resource_metadata();
     std::string resource_metadata_url() const;

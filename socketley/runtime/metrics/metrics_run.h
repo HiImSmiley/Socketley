@@ -96,8 +96,11 @@ private:
 
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
-    int take_request(socketley::http::server_conn& c, request& rq, int& refusal);
+    int take_request(const std::shared_ptr<socketley::http::server_conn>& c, request& rq, int& refusal);
+    // admitted() with a wrong key counted against its address; false when the request was refused and answered.
+    bool let_in(const std::shared_ptr<socketley::http::server_conn>& c, const request& rq, bool& admin);
     void handle(const std::shared_ptr<socketley::http::server_conn>& c, request& rq);
     void respond(socketley::http::server_conn& c, int status, std::string_view type, std::string_view body,
                  std::string_view extra = {});

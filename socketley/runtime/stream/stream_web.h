@@ -150,6 +150,8 @@ private:
     socketley::http::conn_server m_http;
     socketley::http::cors::origins m_origins;
     std::vector<std::weak_ptr<wconn>> m_streams;
+    // The second the connections were last swept in.
+    int64_t m_swept_s{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

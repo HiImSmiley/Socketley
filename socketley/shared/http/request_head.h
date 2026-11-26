@@ -26,6 +26,7 @@ struct request_view
 
 // 1 when the request is whole, 0 when more is to come, -1 refused with `status` (400, 411, 413 or 431); `field` is
 // called with each field line and its trimmed value, the Connection ones aside, before the body is known to be whole.
+// A 0 for a head that is whole leaves `out` with the request line, `head_len`, and the body's length or `chunked`.
 // A chunked body (Transfer-Encoding: chunked, no other coding) is taken where `dechunked` is given: opened into it once
 // the last chunk is in, at most `max_body` bytes; without it such a request is refused with 411.
 template <class F>
@@ -129,6 +130,8 @@ int take_request(std::string_view in, size_t max_head, size_t max_body, request_
                 status = 413;
                 return -1;
             }
+            out.head_len = end + 4;
+            out.chunked = true;
             return 0;
         }
         dechunked->clear();
@@ -149,10 +152,10 @@ int take_request(std::string_view in, size_t max_head, size_t max_body, request_
         status = 413;
         return -1;
     }
-    if (in.size() < end + 4 + body_len)
-        return 0;
     out.head_len = end + 4;
     out.body_len = body_len;
+    if (in.size() < end + 4 + body_len)
+        return 0;
     out.close = close;
     return 1;
 }

@@ -272,6 +272,7 @@ bool web_run::start(std::string& why)
     if (!m_pool.attach(m_io))
         m_pool.stop();
     // Plain HTTP that the entrance terminates TLS for, so without --bind only this machine reaches it.
+    m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1,
                            /*loopback=*/true, why))
         return false;
@@ -931,7 +932,7 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         // A page or a script reads every field and a body of its own size; a file needs neither.
         const bool pages = m_pages || m_php;
         bool expects = false;
-        const int r = socketley::http::take_request(c->in, max_head, pages ? page_max_body : max_body, v, refusal,
+        const int r = socketley::http::take_request(*c, max_head, pages ? page_max_body : max_body, v, refusal,
                                                     [&f, &expects, pages](std::string_view line, std::string_view value) {
             if (pages)
             {
@@ -952,7 +953,7 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
                 f.if_range.assign(value);
             else if (header_name_equals(line, "accept-encoding", 15))
                 f.accept_encoding.assign(value);
-        });
+        }, [] { return true; });
         if (r == 0)
         {
             // A client that waits to be told before it sends its body is told once its head is whole.

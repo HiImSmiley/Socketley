@@ -443,6 +443,7 @@ bool idp_run::start(std::string& why)
     // Only a provider that gives tokens for a resource server takes applications known by their address.
     m_fetch_attached = !m_resources.empty() && m_fetch_pool.attach(m_io);
 
+    m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
     m_http.start_accepting();
@@ -673,7 +674,7 @@ void idp_run::tick()
 int idp_run::take_request(conn& c, request& rq, int& refusal)
 {
     socketley::http::request_view v;
-    const int r = socketley::http::take_request(c.in, max_head, max_body, v, refusal,
+    const int r = socketley::http::take_request(c, max_head, max_body, v, refusal,
                                                 [&rq](std::string_view f, std::string_view value) {
         if (header_name_equals(f, "cookie", 6))
         {
@@ -691,7 +692,7 @@ int idp_run::take_request(conn& c, request& rq, int& refusal)
             rq.referer.assign(value);
         else if (header_name_equals(f, "sec-fetch-site", 14))
             rq.fetch_site.assign(value);
-    });
+    }, [] { return true; });
     if (r <= 0)
         return r;
     rq.method.assign(v.method);

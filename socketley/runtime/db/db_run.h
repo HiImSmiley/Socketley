@@ -165,7 +165,7 @@ private:
     void arm_tick();
     void tick();
 
-    int take_request(conn& c, request& rq, int& refusal);
+    int take_request(const std::shared_ptr<conn>& c, request& rq, int& refusal);
     void handle(const std::shared_ptr<conn>& c, request& rq);
     // The documents a read could not take from memory brought through the ring, and the read made again with them.
     void fetch_and_retry(const std::shared_ptr<conn>& c, const request& rq, std::vector<location> wanted);
@@ -176,6 +176,9 @@ private:
                  uint64_t version = 0, bool head_only = false);
     std::string cors(const request& rq) const;
     bool who_of(const request& rq, principal& who, bool& by_cookie, std::string& refusal, grounds* why_in = nullptr);
+    // who_of() with a wrong key counted against its address; false when the request was refused and answered.
+    bool signed_in(const std::shared_ptr<conn>& c, const request& rq, const std::string& allow, principal& who,
+                   bool& by_cookie, grounds& held);
     // The streams whose sign-in no longer holds: the account disabled, reset, removed, given a new password or signed
     // out since, or the key gone from --keys or given another secret.
     void end_lapsed_feeds();

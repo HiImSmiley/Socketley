@@ -565,6 +565,8 @@ bool search_run::start(std::string& why)
     setup_archive();
     m_embed = std::make_unique<embed_service>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
     m_embed_due = true;
+    // Four bodies of the largest a request may bring are held unfinished at once, where that is more than the default.
+    m_http.bound_requests(std::max<size_t>(socketley::http::conn_server::unfinished_default, 4 * m_owner.get_max_packet()));
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
         return false;
     m_loop.register_owner(this);
@@ -1671,7 +1673,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         bool typesense_key = false;
         std::string ts_key;
         std::string coding, dechunked, accepted;
-        const int got = socketley::http::take_request(c->in, max_head, m_owner.get_max_packet(), v, refusal,
+        const int got = socketley::http::take_request(*c, max_head, m_owner.get_max_packet(), v, refusal,
                                                       [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "authorization", 13))
                 r.authorization.assign(value);
@@ -1701,7 +1703,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 coding.append(coding.empty() ? "" : ", ").append(value);
             else if (header_name_equals(f, "accept-encoding", 15))
                 accepted.append(accepted.empty() ? "" : ", ").append(value);
-        }, &dechunked);
+        }, [] { return true; }, &dechunked);
         if (got == 0)
             break;
         static_cast<search_conn&>(*c).coding = got > 0 ? socketley::http::answer_coding(accepted) : std::string_view();

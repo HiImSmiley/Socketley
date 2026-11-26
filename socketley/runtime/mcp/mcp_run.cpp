@@ -83,6 +83,7 @@ bool mcp_run::start(std::string& why)
         m_metadata_path = m_metadata_url.substr(m_metadata_url.find('/', m_metadata_url.find("://") + 3));
     }
     collect();
+    m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
         return false;
     m_loop.register_owner(this);
@@ -378,6 +379,75 @@ void mcp_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, int
     o += body;
 }
 
+bool mcp_run::admits(const std::shared_ptr<socketley::http::server_conn>& c, std::string_view method,
+                     std::string_view path, const request_fields& f, caller& who, std::string& cors)
+{
+    // A page of another site is not let call it, as the revision asks of every server; a client that is no
+    // browser sends no Origin.
+    const auto decided = socketley::http::cors::decide(m_origins, f.origin, false, "WWW-Authenticate");
+    cors = decided.allowed ? decided.headers : std::string();
+    if (!decided.allowed)
+    {
+        answer(c, 403, R"({"error":"this origin may not call the server"})");
+        return false;
+    }
+    // Where a client finds the idp it signs in at, asked before it has a token, at the address the revision
+    // has it look first and at the host's own.
+    if (m_idp.enabled() && (path == m_metadata_path || path == "/.well-known/oauth-protected-resource"))
+    {
+        if (method == "OPTIONS")
+            answer(c, 204, {}, "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n"
+                               "Access-Control-Max-Age: 600\r\n");
+        else if (method != "GET" && method != "HEAD")
+            answer(c, 405, {}, "Allow: GET\r\n");
+        else if (const std::string doc = resource_metadata(); doc.empty())
+            answer(c, 503, R"({"error":"the idp's key is not known yet"})", "Retry-After: 1\r\n");
+        else
+            answer(c, 200, doc, "Access-Control-Allow-Origin: *\r\n");
+        return false;
+    }
+    if (path != "/mcp" && path != "/")
+    {
+        answer(c, 404, R"({"error":"the endpoint is /mcp"})", cors);
+        return false;
+    }
+    if (method == "OPTIONS")
+    {
+        answer(c, 204, {}, cors + socketley::http::cors::preflight("POST", "Authorization, Content-Type, MCP-Protocol-Version, "
+                                                                              "Mcp-Method, Mcp-Name, Mcp-Session-Id"));
+        return false;
+    }
+    // No stream of its own and no session to end, as 2026-07-28 has it.
+    if (method != "POST")
+    {
+        answer(c, 405, {}, cors + "Allow: POST\r\n");
+        return false;
+    }
+    // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess.
+    const std::string from = m_owner.get_keys_path().empty() || f.authorization.empty()
+                                 ? std::string()
+                                 : socketley::http::key_bar::client(c->peer, f.forwarded_for);
+    if (const int64_t left = m_wrong_keys.barred_for(from))
+    {
+        answer(c, 429, R"({"error":"too many wrong keys from this address"})",
+               cors + "Retry-After: " + std::to_string(left) + "\r\n");
+        return false;
+    }
+    if ((!m_owner.get_keys_path().empty() || m_idp.enabled()) && !authenticate(f.authorization, who))
+    {
+        m_wrong_keys.missed(from);
+        // A client that can sign in is told where, and which scopes to ask for (RFC 9728 5.1).
+        const std::string challenge =
+            m_idp.enabled()
+                ? "WWW-Authenticate: Bearer resource_metadata=\"" + m_metadata_url + "\", scope=\"openid offline_access\"" +
+                      (f.authorization.empty() ? std::string() : ", error=\"invalid_token\"") + "\r\n"
+                : std::string("WWW-Authenticate: Bearer realm=\"mcp\"\r\n");
+        answer(c, 401, R"({"error":"a key or a sign-in of this server is asked for"})", cors + challenge);
+        return false;
+    }
+    return true;
+}
+
 void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 {
     while (socketley::http::conn_server::takes_more(*c))
@@ -385,22 +455,27 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         socketley::http::request_view v;
         int refusal = 400;
         headers h;
-        std::string authorization, origin, forwarded_for;
-        const int r = socketley::http::take_request(c->in, max_head, max_body, v, refusal,
-                                                    [&](std::string_view f, std::string_view value) {
-            if (header_name_equals(f, "mcp-protocol-version", 20))
-                h.protocol_version.assign(value);
-            else if (header_name_equals(f, "mcp-method", 10))
-                h.method.assign(value);
-            else if (header_name_equals(f, "mcp-name", 8))
-                h.name.assign(value);
-            else if (header_name_equals(f, "authorization", 13))
-                authorization.assign(value);
-            else if (header_name_equals(f, "origin", 6))
-                origin.assign(value);
-            else if (header_name_equals(f, "x-forwarded-for", 15))
-                forwarded_for.assign(value);
-        });
+        request_fields f;
+        caller who;
+        std::string cors;
+        // A request refused by its head is answered before its body is taken, so no one fills memory without a key.
+        const int r = socketley::http::take_request(
+            *c, max_head, max_body, v, refusal,
+            [&](std::string_view line, std::string_view value) {
+                if (header_name_equals(line, "mcp-protocol-version", 20))
+                    h.protocol_version.assign(value);
+                else if (header_name_equals(line, "mcp-method", 10))
+                    h.method.assign(value);
+                else if (header_name_equals(line, "mcp-name", 8))
+                    h.name.assign(value);
+                else if (header_name_equals(line, "authorization", 13))
+                    f.authorization.assign(value);
+                else if (header_name_equals(line, "origin", 6))
+                    f.origin.assign(value);
+                else if (header_name_equals(line, "x-forwarded-for", 15))
+                    f.forwarded_for.assign(value);
+            },
+            [&] { return admits(c, v.method, v.path, f, who, cors); });
         if (r == 0)
             break;
         if (r < 0)
@@ -414,72 +489,8 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
-
-        // A page of another site is not let call it, as the revision asks of every server; a client that is no
-        // browser sends no Origin.
-        const auto decided = socketley::http::cors::decide(m_origins, origin, false, "WWW-Authenticate");
-        const bool origin_ok = decided.allowed;
-        const std::string cors = origin_ok ? decided.headers : std::string();
-        if (!origin_ok)
-        {
-            answer(c, 403, R"({"error":"this origin may not call the server"})");
+        if (!admits(c, method, path, f, who, cors))
             continue;
-        }
-        // Where a client finds the idp it signs in at, asked before it has a token, at the address the revision
-        // has it look first and at the host's own.
-        if (m_idp.enabled() && (path == m_metadata_path || path == "/.well-known/oauth-protected-resource"))
-        {
-            if (method == "OPTIONS")
-                answer(c, 204, {}, "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n"
-                                   "Access-Control-Max-Age: 600\r\n");
-            else if (method != "GET" && method != "HEAD")
-                answer(c, 405, {}, "Allow: GET\r\n");
-            else if (const std::string doc = resource_metadata(); doc.empty())
-                answer(c, 503, R"({"error":"the idp's key is not known yet"})", "Retry-After: 1\r\n");
-            else
-                answer(c, 200, doc, "Access-Control-Allow-Origin: *\r\n");
-            continue;
-        }
-        if (path != "/mcp" && path != "/")
-        {
-            answer(c, 404, R"({"error":"the endpoint is /mcp"})", cors);
-            continue;
-        }
-        if (method == "OPTIONS")
-        {
-            answer(c, 204, {}, cors + socketley::http::cors::preflight("POST", "Authorization, Content-Type, MCP-Protocol-Version, "
-                                                                                  "Mcp-Method, Mcp-Name, Mcp-Session-Id"));
-            continue;
-        }
-        // No stream of its own and no session to end, as 2026-07-28 has it.
-        if (method != "POST")
-        {
-            answer(c, 405, {}, cors + "Allow: POST\r\n");
-            continue;
-        }
-        caller who;
-        // A wrong key is a guess at one of --keys, so it is counted where there is a key to guess.
-        const std::string from = m_owner.get_keys_path().empty() || authorization.empty()
-                                     ? std::string()
-                                     : socketley::http::key_bar::client(c->peer, forwarded_for);
-        if (const int64_t left = m_wrong_keys.barred_for(from))
-        {
-            answer(c, 429, R"({"error":"too many wrong keys from this address"})",
-                   cors + "Retry-After: " + std::to_string(left) + "\r\n");
-            continue;
-        }
-        if ((!m_owner.get_keys_path().empty() || m_idp.enabled()) && !authenticate(authorization, who))
-        {
-            m_wrong_keys.missed(from);
-            // A client that can sign in is told where, and which scopes to ask for (RFC 9728 5.1).
-            const std::string challenge =
-                m_idp.enabled()
-                    ? "WWW-Authenticate: Bearer resource_metadata=\"" + m_metadata_url + "\", scope=\"openid offline_access\"" +
-                          (authorization.empty() ? std::string() : ", error=\"invalid_token\"") + "\r\n"
-                    : std::string("WWW-Authenticate: Bearer realm=\"mcp\"\r\n");
-            answer(c, 401, R"({"error":"a key or a sign-in of this server is asked for"})", cors + challenge);
-            continue;
-        }
         collect();
         // A tool whose handler waits answers on a later turn, and nothing more is read off the connection meanwhile.
         auto in_line = std::make_shared<bool>(true);
