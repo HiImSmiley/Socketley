@@ -11,6 +11,7 @@
 #   * a chain (a site mirroring a mirror) taking the middle site for the origin, so the first takes its records back
 #   * a source's mirror.origin of any length taken (a cluster id is 22 characters; one past 64 is no origin)
 #   * mirror.origin not kept, or kept after promote (the promoted topic's records are its own from then on)
+#   * a Kafka source (which has no mirror.origin) not giving its own cluster id as the origin (with Kafka 4.4 only)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -24,6 +25,7 @@ ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
 . "$HERE/lib_stream.sh"
+. "$HERE/lib_kafka.sh"
 
 echo "=== Integration: two sites mirroring each other, without a loop ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
@@ -32,7 +34,7 @@ T=$SOCKETLEY_TMPD
 PA=$((SL_PORT_BASE + 1806))
 PB=$((SL_PORT_BASE + 1807))
 PC=$((SL_PORT_BASE + 1808))
-trap 'daemon_stop' EXIT
+trap 'kafka_stop; daemon_stop' EXIT
 daemon_start "$BIN"
 "$BIN" create stream hq -p "$PA" --shards 1 --anonymous --dir "$T/a" --replicate "branch=127.0.0.1:$PB,third=127.0.0.1:$PC" -s >/dev/null 2>&1 \
     || bad "the head office's stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -132,6 +134,30 @@ print(k.produce(k.Conn(int(sys.argv[1])), "hq.orders", 0, k.batch([(b"x", b"bran
 PY
 )
 [ "$e" = 0 ] && ok || bad "and takes produces" "$e"
+
+# A real Kafka broker as the source: it has no mirror.origin, so the mirror's is the cluster id Kafka answers in
+# Metadata, the one its storage was formatted with.
+PD=$((SL_PORT_BASE + 1813))
+PK=$((SL_PORT_BASE + 1814))
+if kafka_start "$PK"; then
+    "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "127.0.0.1:$PK" --create --topic orders --partitions 1 \
+        --replication-factor 1 >/dev/null 2>&1
+    kid=$(sed -n 's/^cluster.id=//p' "$T/kafka/data/meta.properties" 2>/dev/null)
+    "$BIN" create stream kfront -p "$PD" --shards 1 --anonymous --dir "$T/k" --replicate "kafka=127.0.0.1:$PK" -s >/dev/null 2>&1 \
+        || bad "a site mirroring a Kafka cluster is made" ""
+    for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PD " && break; sleep 0.1; done
+    out=$("$BIN" kfront mirror add kafka.orders --from kafka:orders 2>&1)
+    grep -q mirroring <<<"$out" && ok || bad "a stream mirrors a Kafka broker's topic" "$out"
+    o_k=""
+    for _ in $(seq 1 40); do
+        o_k=$("$BIN" kfront topic show kafka.orders 2>&1 | sed -n 's/.*mirror.origin=\([^ ,]*\).*/\1/p' | head -1)
+        [ -n "$o_k" ] && break; sleep 0.25
+    done
+    [ -n "$kid" ] && [ "$o_k" = "$kid" ] && ok || bad "its origin is the Kafka cluster's id" "origin '$o_k', Kafka's '$kid'"
+    kafka_stop
+else
+    echo "  (no Kafka 4.4 at KAFKA_HOME: the Kafka source's rows not run)"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
