@@ -461,7 +461,7 @@ device policy::hypothetical(std::string_view sel, const std::vector<device>& all
     if (sel.starts_with("tag:"))
         d.tags.emplace_back(sel);
     else if (sel.find('@') != std::string_view::npos)
-        d.user = std::string(sel);
+        d.user = std::string(trim_at(sel));   // alice@ is the user alice
     else if (prefix_of(sel, p))
     {
         (p.family == AF_INET ? d.v4 : d.v6) = p;

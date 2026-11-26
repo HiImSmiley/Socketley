@@ -4830,6 +4830,8 @@ idp_run::standing_update idp_run::standing_changed()
         s.admin = a.in_group("admins");
         s.disabled = a.disabled();
         s.reset = a.field("reset") == "1";
+        if (a.username.find_first_of(" \t\r\n") == std::string::npos)
+            s.username = a.username;
         // Its groups, a word each, for the runtimes that grant by them (a stream's Group:<name>).
         for (std::string_view g = a.field("groups"); !g.empty();)
         {

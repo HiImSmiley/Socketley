@@ -1063,3 +1063,21 @@ TEST_CASE("a shard's call is taken from this provider's shards alone, and of ano
     // What is neither is the instance's to turn away, as it did.
     CHECK(channel_request_allowed("auth", "files", "anything else"));
 }
+
+TEST_CASE("an account's standing carries its username beside its groups, and a file without one still reads")
+{
+    std::string doc(standing_format);
+    standing s;
+    s.groups = {"family", "ops"};
+    s.username = "alice";
+    s.ended = {"0a1b"};
+    append_standing(doc, "id-a", s);
+    append_standing(doc, "id-b", standing{});
+    standing_table t;
+    REQUIRE(parse_standing(doc, t));
+    CHECK(t["id-a"].username == "alice");
+    CHECK(t["id-a"].groups == std::vector<std::string>{"family", "ops"});
+    CHECK(t["id-a"].ended == std::vector<std::string>{"0a1b"});
+    CHECK(t["id-b"].username.empty());
+    CHECK(shapes_standing("username"));
+}

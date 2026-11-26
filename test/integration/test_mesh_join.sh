@@ -106,6 +106,17 @@ running one running; r=$?; check "the node links" '[ $r -eq 0 ]' "$("$BIN" one p
 check "the coordination names its person" '"$BIN" home nodes | grep -P "\tlaptop\t.*\talice\tonline" >/dev/null' "$("$BIN" home nodes 2>&1)"
 check "the join was logged as the person's" 'grep -q "\"alice\" asked to join a machine" "$SOCKETLEY_DLOG"'
 
+# ─── a group the idp holds, named by the policy, as the idp says it now ───
+printf '{"acls": [{"action": "accept", "src": ["group:family"], "dst": ["tag:server:22"]}]}\n' > "$T/family.hujson"
+"$BIN" home policy set "$T/family.hujson" >/dev/null 2>&1
+"$BIN" idp-user auth set alice groups=family >/dev/null 2>&1
+ex=""; for _ in $(seq 1 50); do ex=$("$BIN" home policy test alice@ tag:server:22 2>&1); [ "$ex" = "allowed by acls[0]" ] && break; sleep 0.1; done
+check "a person in the idp's group family is let in by group:family" '[ "$ex" = "allowed by acls[0]" ]' "$ex"
+"$BIN" idp-user auth set alice groups= >/dev/null 2>&1
+for _ in $(seq 1 50); do ex=$("$BIN" home policy test alice@ tag:server:22 2>&1); [ "$ex" = "denied: no rule lets it" ] && break; sleep 0.1; done
+check "and no more once the idp takes her out of it, with no sign-out" '[ "$ex" = "denied: no rule lets it" ]' "$ex"
+"$BIN" home policy clear >/dev/null 2>&1
+
 # ─── a pre-auth key, once ───
 K=$("$BIN" home key create --tags tag:server 2>&1)
 "$BIN" create mesh two --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname server -p 41660 -s >/dev/null 2>&1

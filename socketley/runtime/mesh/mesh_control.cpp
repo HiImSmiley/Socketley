@@ -1484,8 +1484,22 @@ std::vector<device> control_run::devices() const
 
 identities control_run::who() const
 {
-    // The idp's groups come with its standing (mesh_P85 P1 idp); until then a user is in the groups the file names.
-    return identities{};
+    // The idp's groups and admins as its standing says them now, so a change there holds at the next netmap.
+    identities ids;
+    if (!m_idp)
+        return ids;
+    socketley::idp::session_verifier* v = m_idp.get();
+    ids.in_group = [v](std::string_view user, std::string_view group) {
+        bool admin = false;
+        std::vector<std::string> groups;
+        return v->groups_of(user, admin, groups) && std::find(groups.begin(), groups.end(), group) != groups.end();
+    };
+    ids.admin = [v](std::string_view user) {
+        bool admin = false;
+        std::vector<std::string> groups;
+        return v->groups_of(user, admin, groups) && admin;
+    };
+    return ids;
 }
 
 bool control_run::take_policy(std::string_view text, std::string& why)

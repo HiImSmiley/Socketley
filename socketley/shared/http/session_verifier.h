@@ -57,6 +57,8 @@ struct standing
     std::vector<std::string> ended;
     // The account's groups as they are now, which a stream's --acl names as Group:<name>.
     std::vector<std::string> groups;
+    // Its username as it is now, by which a runtime that kept a name and no id (a mesh's node) finds the account.
+    std::string username;
 
     // Whether a sign-in given at `issued` milliseconds still holds.
     bool admits(int64_t issued) const { return !disabled && !reset && issued >= revoked_before; }
@@ -73,7 +75,7 @@ inline constexpr std::string_view signed_out_prefix = "so.";
 // Whether an account's standing line is made from this field.
 inline bool shapes_standing(std::string_view field)
 {
-    return field == "revoked_before" || field == "groups" || field == "disabled" || field == "reset" ||
+    return field == "revoked_before" || field == "groups" || field == "username" || field == "disabled" || field == "reset" ||
            field.starts_with(signed_out_prefix);
 }
 
@@ -82,7 +84,7 @@ inline constexpr std::string_view standing_format = "socketley-idp-standing 1\n"
 
 // One account's line, `<id> <revoked_before> <flags>` and then each ended sid, the flags `a` admin, `d` disabled and
 // `r` reset, or `-`; its groups, when it has any, as one more word `groups=<a>,<b>` (a reader before them took it for
-// a sid no session names).
+// a sid no session names), and its username alike as `user=<name>`.
 void append_standing(std::string& out, std::string_view id, const standing& s);
 // The file whole, or false and `out` untouched when it is not one, so a reader keeps what it had.
 bool parse_standing(std::string_view text, standing_table& out);
@@ -132,6 +134,8 @@ public:
     bool holds(const std::string& sub, int64_t given_ms, bool& admin);
     // And not signed out on its own by the sid `sid` names, for a sign-in check() or check_bearer() gave a sid.
     bool holds(const std::string& sub, int64_t given_ms, std::string_view sid, bool& admin);
+    // Whether the account of `username` is one this idp holds now and is not disabled, its admin bit and its groups.
+    bool groups_of(std::string_view username, bool& admin, std::vector<std::string>& groups);
 
     // The provider's issuer, where a CLI signs in, empty while its key is not known.
     std::string issuer();

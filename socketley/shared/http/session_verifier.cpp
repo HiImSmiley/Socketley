@@ -61,6 +61,8 @@ void append_standing(std::string& out, std::string_view id, const standing& s)
         for (size_t i = 0; i < s.groups.size(); ++i)
             out.append(i ? "," : "").append(s.groups[i]);
     }
+    if (!s.username.empty())
+        out.append(" user=").append(s.username);
     out += '\n';
 }
 
@@ -104,6 +106,8 @@ bool parse_standing(std::string_view text, standing_table& out)
                         g = comma == std::string_view::npos ? std::string_view{} : g.substr(comma + 1);
                     }
                 }
+                else if (sid.starts_with("user="))
+                    s.username = std::string(sid.substr(5));
                 else
                     s.ended.emplace_back(sid);
                 if (sp == std::string_view::npos)
@@ -325,6 +329,22 @@ bool session_verifier::holds(const std::string& sub, int64_t given_ms, std::stri
         return false;
     admin = s->admin;
     return true;
+}
+
+bool session_verifier::groups_of(std::string_view username, bool& admin, std::vector<std::string>& groups)
+{
+    if (!enabled() || username.empty())
+        return false;
+    reload();
+    // An idp of a home or a firm holds accounts by the hundred, and this is asked when rules are worked out.
+    for (const auto& [id, s] : m_standing)
+        if (s.username == username && !s.disabled)
+        {
+            admin = s.admin;
+            groups = s.groups;
+            return true;
+        }
+    return false;
 }
 
 std::string session_verifier::issuer()
