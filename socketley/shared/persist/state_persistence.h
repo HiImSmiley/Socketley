@@ -13,7 +13,7 @@
 #include <cstdint>
 
 #include "../runtime/runtime_definitions.h"
-#include "../net/mesh_defaults.h"
+#include "../net/service_mesh_defaults.h"
 
 struct runtime_config
 {
@@ -140,13 +140,13 @@ struct runtime_config
 
     // Proxy service mesh
     uint8_t health_check = 0;    // mesh_config::health_type
-    int health_interval = socketley::mesh_defaults::health_interval;
+    int health_interval = socketley::service_mesh_defaults::health_interval;
     std::string health_path;
-    int health_threshold = socketley::mesh_defaults::health_threshold;
-    int circuit_threshold = socketley::mesh_defaults::circuit_threshold;
-    int circuit_timeout = socketley::mesh_defaults::circuit_timeout;
+    int health_threshold = socketley::service_mesh_defaults::health_threshold;
+    int circuit_threshold = socketley::service_mesh_defaults::circuit_threshold;
+    int circuit_timeout = socketley::service_mesh_defaults::circuit_timeout;
     // 0 means "no deadline" here, so absence cannot be read off the value.
-    int backend_timeout = socketley::mesh_defaults::backend_timeout;
+    int backend_timeout = socketley::service_mesh_defaults::backend_timeout;
     int retry_count = 0;
     bool retry_all = false;
     // A server's --http or a FastCGI proxy sends a file's compressed copy beside it (--compress).
