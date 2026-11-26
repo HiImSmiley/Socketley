@@ -166,6 +166,18 @@ file holding one keeps the lines read before it, as any refused file does.
   parent and past its `expires_at`; now it is refused unless it searches with a parent that may only search, and
   after its `expires_at`.
 
+- **A mesh coordination takes from a node's hello only what it can hold**: a node's `hub` went unchecked into the
+  registry, whose lines it could add to (a pre-auth key of its own after the next start, or a line that kept the
+  coordination from starting), and into static members' configurations, where a `PostUp` line ran on the member's
+  device. A hub is a host:port now, and no registry field is written with a blank or a control byte. A node key that
+  another node, a static member or the coordination holds is refused (`member add --public-key` too): the later one
+  took the earlier one off every peer list.
+- **A mesh node's reports cost the netmaps once a second**: a node, also one waiting for approval, had every netmap
+  rebuilt with each changed `report`, and a link that never read collected them all. A node not in the network changes
+  nothing, and a link holds one netmap. A node answers a peer's call-me-maybe once a second with eight pings at most.
+- **A mesh coordination believes `X-Forwarded-For` from its own user's processes alone**, as DoH does: any local user
+  could have refusals counted against an address of his choosing. A refused stranger's hostname is logged as a label.
+
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
   its users and their password hashes, which `socketley.storage` keeps from
