@@ -111,7 +111,8 @@ private:
     void consent_post(const std::shared_ptr<conn>& c, const request& rq);
     void userinfo(const std::shared_ptr<conn>& c, const request& rq);
     // GET /users?q=&limit=: people search with an access token of this idp.
-    void users(const std::shared_ptr<conn>& c, const request& rq);
+    // GET /groups?q=&limit=: the same for the groups the accounts are in (`groups`).
+    void users(const std::shared_ptr<conn>& c, const request& rq, bool groups);
     void logout(const std::shared_ptr<conn>& c, const request& rq);
     void home(const std::shared_ptr<conn>& c, const request& rq);
     void account_page(const std::shared_ptr<conn>& c, const request& rq, std::string_view note, std::string_view error,

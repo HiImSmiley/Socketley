@@ -375,6 +375,8 @@ file holding one keeps the lines read before it, as any refused file does.
   an admin seeing e-mail and hidden accounts; "Show me in people search" on the account page; Lua
   `socketley.idp.find_users(idp, text)`.  The storage share dialog and the webmail's recipients ask it as a name is
   typed, and a mesh's `member find <text>` lists the accounts to add a member for (`member add --user` must name one).
+  `GET /groups?q=` (and Lua `socketley.idp.find_groups`) finds the groups the accounts are in, an admin seeing how
+  many are in each; a group only hidden accounts are in is found by admins alone.
 - **metrics**: LogQL `|=` and `|~` read only the lines whose trigrams can match, from postings per day file. `| json` and `| logfmt`
   make a line's fields labels, with label filters (`| status >= 500`) and groupings over them.
 - **storage**: search hits say where they matched (marked in the page), and `?versions` searches older versions.

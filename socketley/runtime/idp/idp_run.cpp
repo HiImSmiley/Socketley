@@ -828,7 +828,9 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
     else if (p == "/userinfo" && (get || post))
         userinfo(c, rq);
     else if (p == "/users" && get)
-        users(c, rq);
+        users(c, rq, false);
+    else if (p == "/groups" && get)
+        users(c, rq, true);
     else if (p == "/logout" && (get || post))
         logout(c, rq);
     else if (p == "/" && get)
@@ -843,7 +845,7 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         security_post(c, rq);
     else if (p == "/.well-known/openid-configuration" || p == "/.well-known/oauth-authorization-server" ||
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
-             p == "/token" || p == "/userinfo" || p == "/users" || p == "/logout" || p == "/" || p.starts_with("/account") ||
+             p == "/token" || p == "/userinfo" || p == "/users" || p == "/groups" || p == "/logout" || p == "/" || p.starts_with("/account") ||
              p == "/device" || p == "/device_authorization" || p == "/ssh/ca.pub" || p == "/ssh/user-cert" ||
              p == "/ssh/krl")
         respond(c, 405, "text/plain", "method not allowed\n");
@@ -3207,7 +3209,7 @@ void idp_run::userinfo(const std::shared_ptr<conn>& c, const request& rq)
             any_origin);
 }
 
-void idp_run::users(const std::shared_ptr<conn>& c, const request& rq)
+void idp_run::users(const std::shared_ptr<conn>& c, const request& rq, bool groups)
 {
     std::string_view token;
     if (!http_auth_credentials(rq.authorization, "bearer", token))
@@ -3248,9 +3250,11 @@ void idp_run::users(const std::shared_ptr<conn>& c, const request& rq)
     if (const std::string_view l = param(p, "limit"); !l.empty())
         std::from_chars(l.data(), l.data() + l.size(), limit);
     std::string out;
-    if (!m_people.find(param(p, "q"), limit, who->in_group("admins"), out, why))
+    const bool admin = who->in_group("admins");
+    if (!(groups ? m_people.find_groups(param(p, "q"), limit, admin, out, why)
+                 : m_people.find(param(p, "q"), limit, admin, out, why)))
     {
-        json_error(c, 500, "server_error", "people search failed: " + why);
+        json_error(c, 500, "server_error", std::string(groups ? "group" : "people") + " search failed: " + why);
         return;
     }
     respond(c, 200, "application/json", out, any_origin);
@@ -4074,6 +4078,20 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
             out = "error: " + std::string(m_owner.get_name()) + " keeps no people search; edit it with --search-builtin";
         else if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
             out = "error: people search failed: " + why;
+        answer_command(ticket, out);
+        return;
+    }
+    // The same for groups: `find-groups <text> <limit>`.
+    if (action == "find-groups")
+    {
+        size_t limit = 10;
+        if (args.size() > 2)
+            std::from_chars(args[2].data(), args[2].data() + args[2].size(), limit);
+        std::string out, why;
+        if (!m_owner.get_search_builtin())
+            out = "error: " + std::string(m_owner.get_name()) + " keeps no people search; edit it with --search-builtin";
+        else if (!m_people.find_groups(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
+            out = "error: group search failed: " + why;
         answer_command(ticket, out);
         return;
     }

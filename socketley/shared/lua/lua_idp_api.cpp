@@ -15,17 +15,19 @@ lua_idp_client::lua_idp_client(lua_context& ctx, runtime_instance& owner)
 
 void lua_idp_client::install(sol::state& lua, sol::table& sk)
 {
-    static constexpr function fns[] = {{"find_users", int(verb::find_users)}};
+    static constexpr function fns[] = {{"find_users", int(verb::find_users)}, {"find_groups", int(verb::find_groups)}};
     install_table(lua, sk, "idp", fns);
 }
 
 lua_idp_client::mode lua_idp_client::begin(lua_State* L, int tag)
 {
+    const bool groups = tag == int(verb::find_groups);
+    const std::string fn = groups ? "socketley.idp.find_groups" : "socketley.idp.find_users";
     const int nargs = lua_gettop(L);
     const bool has_cb = nargs >= 1 && lua_type(L, nargs) == LUA_TFUNCTION;
     const int logical = has_cb ? nargs - 1 : nargs;
     if (logical < 2 || lua_type(L, 1) != LUA_TSTRING || lua_type(L, 2) != LUA_TSTRING)
-        return refuse("usage: socketley.idp.find_users(idp, text [, {limit = n}] [, callback])");
+        return refuse("usage: " + fn + "(idp, text [, {limit = n}] [, callback])");
     size_t n = 0;
     const char* p = lua_tolstring(L, 1, &n);
     const std::string target(p, n);
@@ -47,17 +49,17 @@ lua_idp_client::mode lua_idp_client::begin(lua_State* L, int tag)
             else
             {
                 lua_pop(L, 1);
-                return refuse("socketley.idp.find_users: limit is a whole number from 1 to 50");
+                return refuse(fn + ": limit is a whole number from 1 to 50");
             }
         }
         lua_pop(L, 1);
     }
     std::string payload(socketley::idp::command_marker);
-    payload += "find-users\n" + text + "\n" + std::to_string(limit);
+    payload += (groups ? "find-groups\n" : "find-users\n") + text + "\n" + std::to_string(limit);
     return send(L, tag, target, std::move(payload));
 }
 
-int lua_idp_client::push_values(lua_State* L, int, request_status st, std::string_view reply)
+int lua_idp_client::push_values(lua_State* L, int tag, request_status st, std::string_view reply)
 {
     if (st != request_status::ok)
     {
@@ -81,8 +83,8 @@ int lua_idp_client::push_values(lua_State* L, int, request_status st, std::strin
         lua_pushstring(L, "the answer could not be read; is the runtime an idp?");
         return 2;
     }
-    sol::object users = doc.as<sol::table>()["users"];
-    users.push(L);
+    sol::object list = doc.as<sol::table>()[tag == int(verb::find_groups) ? "groups" : "users"];
+    list.push(L);
     return 1;
 }
 

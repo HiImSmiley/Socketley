@@ -2,7 +2,7 @@
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
 # Integration test: idp people search -- GET /users for a signed-in account (prefix, typo, the account's own name
 # first), the fields a user and an admin see, an account that hid itself, the rate limit, Lua's find_users, and the
-# storage share dialog's suggestions through the idp.
+# storage share dialog's suggestions through the idp; GET /groups for the groups the accounts are in.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -14,6 +14,9 @@
 #   * socketley.idp.find_users not answering its callback
 #   * the share dialog's ?q not asking the idp
 #   * an idp started without --search-builtin answering a people search
+#   * a group not found by a prefix, a user shown how many are in it, or a group only hidden accounts are in
+#   * an admin not shown a group's member count, or a count not following an account's groups changed
+#   * socketley.idp.find_groups not answering its callback
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -33,10 +36,10 @@ daemon_start "$BIN"
 printf 'wiki wikisecret http://127.0.0.1:9/cb\n' > "$T/clients"
 "$BIN" create idp auth --search-builtin -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
 for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PI/jwks)" = 200 ] && break; sleep 0.1; done
-"$BIN" idp-user auth add anna --password annapassword1 --name "Anna Schmidt" --email anna@example.com >/dev/null
-"$BIN" idp-user auth add andrea --password andreapassword1 --name "Andrea Mueller" --email andrea@example.com >/dev/null
+"$BIN" idp-user auth add anna --password annapassword1 --name "Anna Schmidt" --email anna@example.com --groups "developers, ops" >/dev/null
+"$BIN" idp-user auth add andrea --password andreapassword1 --name "Andrea Mueller" --email andrea@example.com --groups developers >/dev/null
 "$BIN" idp-user auth add bob --password bobpassword12 --name "Bob Anderson" --email bob@example.com --groups admins >/dev/null
-"$BIN" idp-user auth add hide --password hidepassword1 --name "Hidden Annie" >/dev/null
+"$BIN" idp-user auth add hide --password hidepassword1 --name "Hidden Annie" --groups secretclub >/dev/null
 "$BIN" idp-user auth set hide people_hidden=1 >/dev/null 2>&1
 cat > "$T/q.py" <<'PY'
 import sys, json, urllib.request, urllib.parse
@@ -62,6 +65,13 @@ def users(tok, q, **kw):
     st, body, _ = req("GET", "/users?" + urllib.parse.urlencode(dict(q=q, **kw)), headers={"Authorization": "Bearer " + tok} if tok else None)
     try: return st, json.loads(body).get("users")
     except Exception: return st, body[:80]
+def groups(tok, q):
+    st, body, _ = req("GET", "/groups?" + urllib.parse.urlencode(dict(q=q)), headers={"Authorization": "Bearer " + tok})
+    try: return st, json.loads(body).get("groups")
+    except Exception: return st, body[:80]
+if len(sys.argv) > 2 and sys.argv[2] == "groups":
+    print("count moved", groups(token("bob", "bobpassword12"), "dev")[1])
+    sys.exit(0)
 if len(sys.argv) > 2:
     st, body, _ = req("GET", "/users?q=an", headers={"Authorization": "Bearer " + token("anna", "annapassword1")})
     print(st, json.loads(body).get("error"))
@@ -75,6 +85,8 @@ print("anna exact first", [u["username"] for u in users(ta, "anna")[1]][:2])
 print("user fields", sorted(users(ta, "bob")[1][0].keys()))
 print("by email as user", [u["username"] for u in users(ta, "example")[1]])
 print("admin sees", sorted((u["username"], u.get("hidden")) for u in users(tb, "an")[1]), sorted(users(tb, "bob")[1][0].keys()))
+print("groups as user", groups(ta, "dev")[1], groups(ta, "secret")[1])
+print("groups as admin", groups(tb, "dev")[1], groups(tb, "secret")[1], sorted(g["name"] for g in groups(tb, "")[1]))
 codes = [users(ta, "x")[0] for _ in range(70)]
 print("rate", codes.count(429) > 0)
 PY
@@ -89,6 +101,10 @@ same "a user sees no email" "$(line 'user fields')" "user fields ['name', 'sub',
 same "and finds no one by an email" "$(line 'by email')" "by email as user []"
 same "an admin sees email, hidden and disabled, and the hidden account" "$(line 'admin sees')" "admin sees [('andrea', False), ('anna', False), ('bob', False), ('hide', True)] ['disabled', 'email', 'hidden', 'name', 'sub', 'username']"
 same "searches are limited" "$(line rate)" "rate True"
+same "a user finds a group by a prefix, not how many are in it, nor a group of hidden accounts" "$(line 'groups as user')" "groups as user [{'name': 'developers'}] []"
+same "an admin finds every group and how many are in it" "$(line 'groups as admin')" "groups as admin [{'name': 'developers', 'members': 2}] [{'name': 'secretclub', 'members': 1}] ['admins', 'developers', 'ops', 'secretclub']"
+"$BIN" idp-user auth set andrea groups=ops >/dev/null 2>&1
+same "a group's count follows an account's groups changed" "$(python3 "$T/q.py" "$PI" groups)" "count moved [{'name': 'developers', 'members': 1}]"
 cat > "$T/s.lua" <<'LUA'
 socketley.idp.find_users("auth", "andr", {limit = 5}, function(users, err)
   local names = {}
@@ -99,6 +115,16 @@ LUA
 "$BIN" create server s -p "$PS" --lua "$T/s.lua" -s >/dev/null 2>&1
 got=""; for _ in $(seq 1 50); do got=$(grep -ho "lua find_users: .*" "$SOCKETLEY_DLOG" | head -1); [ -n "$got" ] && break; sleep 0.1; done
 same "Lua's find_users answers its callback" "$got" "lua find_users: andrea<andrea@example.com> nil"
+cat > "$T/g.lua" <<'LUA'
+socketley.idp.find_groups("auth", "op", function(groups, err)
+  local names = {}
+  for _, g in ipairs(groups or {}) do names[#names + 1] = g.name .. "=" .. tostring(g.members) end
+  socketley.log("lua find_groups: " .. table.concat(names, ",") .. " " .. tostring(err))
+end)
+LUA
+"$BIN" create server sg -p "$((SL_PORT_BASE+1954))" --lua "$T/g.lua" -s >/dev/null 2>&1
+got=""; for _ in $(seq 1 50); do got=$(grep -ho "lua find_groups: .*" "$SOCKETLEY_DLOG" | head -1); [ -n "$got" ] && break; sleep 0.1; done
+same "Lua's find_groups answers its callback" "$got" "lua find_groups: ops=2 nil"
 printf '[root]\nadmin = true\nAKIAPEOPLEROOT000000:peoplerootsecretpeoplerootsecretpeople0\n' > "$T/creds"
 "$BIN" create storage st -p "$PST" --dir "$T/st" --credentials "$T/creds" --idp auth -s >/dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PST/")" != 000 ] && break; sleep 0.1; done
@@ -110,4 +136,4 @@ for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0
 same "an idp without --search-builtin keeps no people search" "$(python3 "$T/q.py" "$PN" plain)" "404 not_found"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 12 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 16 ] || exit 1

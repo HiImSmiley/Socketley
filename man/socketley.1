@@ -18195,7 +18195,14 @@ and every account. The account page's
 hides an account from everyone but admins. An account searches at most 60
 times a minute (429 past it); without a token the answer is 401. The
 accounts are kept in an index of the search library in memory, made at the
-first search and brought up to each change of an account before the next. Every other shard reads shard 0's journal from the same files before it
+first search and brought up to each change of an account before the next.
+.B GET /groups?q=\fItext\fB&limit=\fIn\fR
+finds the groups the accounts are in (each account's
+.B groups
+field) the same way, with the same token, limit and budget; an account finds only a group an account it could find is in, an admin
+every group and its
+.B members
+count. Every other shard reads shard 0's journal from the same files before it
 answers. So a change made with
 .B idp\-user
 or on the account page holds at every shard once it is answered. A change made
@@ -27206,6 +27213,14 @@ same; without, the script waits while the runtime goes on serving.
 Writes one line to the daemon's log at
 .B INFO
 level, prefixed with the name of the runtime that wrote it:
+.BI "socketley.idp.find_groups(" idp ", " text " [, {limit = " n "}] [, " callback ])
+The same for the groups the accounts are in
+.RB ( "GET /groups" ):
+a list of tables with
+.B name
+and
+.BR members .
+.TP
 .BR "[12:04:31] [INFO] [lua my\-server] ..." .
 The line goes through the daemon's logger, so
 .B log_level
