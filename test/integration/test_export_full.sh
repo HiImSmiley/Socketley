@@ -2,7 +2,8 @@
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
 # Integration test: socketley export --full writes a machine's setup and its data into one archive tar reads, and
 # socketley restore puts it back on a machine whose state and data are gone, every runtime coming back with what it
-# held: a storage's object, an idp's account, a mailbox's message, a db's document, a cache's key, a dns zone.
+# held: a storage's object, an idp's account, a mailbox's message, a db's document, a cache's key, a dns zone, a
+# stream's records.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -10,7 +11,9 @@
 #   * compressing on several threads that loses or reorders a piece, which one thread would not
 #   * an archive written through a link someone left at the name beside it
 #   * the setup's secrets readable in the export's scratch, or left there by one cut short
-#   * a runtime's data left out: its buckets, its accounts, its mailboxes, its documents, its keys
+#   * a runtime's data left out: its buckets, its accounts, its mailboxes, its documents, its keys, a stream's log
+#   * a stream's segments taken while it let one go or compacted (its checkpoint --hold not asked), or any
+#     acknowledged record missing after the restore
 #   * a restore over a running daemon, over runtimes already there, or of a file that is no such archive
 #   * a crafted manifest that writes a system file, a home's hidden one, or a setuid bit
 #   * a file restored through a link at its scratch name, one the archive planted or one already there
@@ -33,7 +36,7 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 
 daemon_isolate export_full
 T="$SOCKETLEY_TMPD"
-P=$((SL_PORT_BASE+1960)); IM=$((P+1)); PI=$((P+2)); PS=$((P+3)); PD=$((P+4)); PC=$((P+5)); NS=$((P+6))
+P=$((SL_PORT_BASE+1960)); IM=$((P+1)); PI=$((P+2)); PS=$((P+3)); PD=$((P+4)); PC=$((P+5)); NS=$((P+6)); PE=$((P+7))
 trap daemon_stop EXIT
 
 echo "=== Integration: export --full and restore ==="
@@ -46,6 +49,7 @@ printf 'backend dbbackendsecret0123456789\n' > "$T/keys"; chmod 600 "$T/keys"
 "$BIN" create db docs -p "$PD" --keys "$T/keys" -s >/dev/null 2>&1
 "$BIN" create cache kv -p "$PC" --persistent "$T/kv.rdb" --persistent-interval 1s -s >/dev/null 2>&1
 "$BIN" create dns ns -p "$NS" --bind 127.0.0.1 --zone example.test --publish 127.0.0.1 --proxy none -s >/dev/null 2>&1
+"$BIN" create stream ev -p "$PE" --shards 1 --anonymous --dir "$T/ev" -s >/dev/null 2>&1
 for p in "$PI/jwks" "$PS/" "$PD/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
@@ -53,6 +57,19 @@ done
 "$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "the IMAP port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$PC" >/dev/null 2>&1
+ready_tcp 127.0.0.1 "$PE" || bad "the stream's port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" ev topic create kept --partitions 1 >/dev/null 2>&1
+# Fifty records, each acknowledged by all (acks=-1): what the restore has to bring back.
+python3 - "$PE" "$HERE" <<'PY' || bad "the stream takes fifty records" ""
+import sys
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(port)
+for i in range(50):
+    _, e, base = k.produce(c, "kept", 0, k.batch([(b"k%d" % i, b"record %02d kept across machines" % i, [])]), acks=-1)
+    if e or base != i:
+        sys.exit(1)
+PY
 
 python3 - "$P" "$PS" "$PD" "$PC" <<'PY'
 import http.client, json, smtplib, socket, sys, time, urllib.request
@@ -158,7 +175,7 @@ daemon_stop_keep() { kill "$SOCKETLEY_DPID" 2>/dev/null; for _ in $(seq 1 100); 
 daemon_stop_keep
 out=$("$BIN" restore "$T/fast.tar.gz" 2>&1); rc=$?
 [ "$rc" -eq 1 ] && case "$out" in *"--force"*) true ;; *) false ;; esac && ok "restore over runtimes already there asks for --force" || bad "restore without --force" "rc $rc: $out"
-rm -rf "$st_dir" "$T/data" "$T/kv.rdb"*
+rm -rf "$st_dir" "$T/data" "$T/kv.rdb"* "$T/ev"
 # An archive whose manifest names one place and whose entries write another is refused before it writes there.
 python3 - "$T/evil.tar.gz" "$T" <<'PY'
 import io, json, sys, tarfile
@@ -235,9 +252,9 @@ out=$("$BIN" restore "$T/fast.tar.gz" 2>&1); rc=$?
 case "$out" in "restored "*" files, "*"start the daemon"*) [ "$rc" -eq 0 ] && ok "restore puts it all back" || bad "restore" "rc $rc: $out" ;; *) bad "restore" "rc $rc: $out" ;; esac
 
 daemon_start "$BIN"
-for _ in $(seq 1 100); do [ "$("$BIN" ls 2>/dev/null | grep -c ' Up ')" -ge 6 ] && break; sleep 0.2; done
+for _ in $(seq 1 100); do [ "$("$BIN" ls 2>/dev/null | grep -c ' Up ')" -ge 7 ] && break; sleep 0.2; done
 up=$("$BIN" ls 2>/dev/null | grep -c ' Up ')
-[ "$up" -ge 6 ] && ok "every runtime comes back running" || bad "the runtimes after a restore" "$("$BIN" ls 2>&1)"
+[ "$up" -ge 7 ] && ok "every runtime comes back running" || bad "the runtimes after a restore" "$("$BIN" ls 2>&1)"
 for p in "$PS/" "$PD/"; do for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done; done
 ready_tcp 127.0.0.1 "$IM" >/dev/null 2>&1; ready_tcp 127.0.0.1 "$PC" >/dev/null 2>&1
 [ "$(curl -s "http://127.0.0.1:$PS/files/hello.txt")" = "kept across machines" ] && ok "the storage's object is back" \
@@ -256,6 +273,28 @@ PY
 )
 case "$got" in *cache-ok*) ok "the cache's key is back" ;; *) bad "the cache's key" "$got" ;; esac
 case "$got" in *imap-ok*) ok "the account signs in and its message is in its mailbox" ;; *) bad "the account and mailbox" "$got" ;; esac
+ready_tcp 127.0.0.1 "$PE" >/dev/null 2>&1
+got=$(timeout 60 python3 - "$PE" "$HERE" <<'PY'
+import sys, time
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+vals, at, deadline = [], 0, time.time() + 30
+while at < 50 and time.time() < deadline:
+    try:
+        _e, part = k.fetch(k.Conn(port), "kept", 0, at, max_bytes=1 << 20)
+    except Exception:
+        time.sleep(0.3)
+        continue
+    recs = [r for b in k.read_batches(part[4]) for r in b[2] if r[0] >= at]
+    if not recs:
+        time.sleep(0.3)
+        continue
+    vals += [r[2] for r in recs]
+    at = recs[-1][0] + 1
+print("ok" if vals == [b"record %02d kept across machines" % i for i in range(50)] else "bad %d" % len(vals))
+PY
+)
+[ "$got" = ok ] && ok "the stream's fifty records are back, each in its place" || bad "the stream's records" "$got"
 if ! command -v dig >/dev/null 2>&1; then echo "  SKIP: dig is not installed"
 elif [ "$(dig +short +time=2 +tries=1 -p "$NS" @127.0.0.1 example.test SOA 2>/dev/null | wc -l)" -ge 1 ]; then ok "the dns zone is served again"
 else bad "the dns zone" "no SOA"; fi
