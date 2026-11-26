@@ -18,6 +18,8 @@
 #   * a JMAP header condition across a fold missed, text/body/subject/from conditions answered otherwise
 #   * a message expunged or added after the index was filled answered from what it was
 #   * the shard that does not write the index never reading it, or reading it before its writer's newest segment
+#   * a folded Subject searched as written, its CRLF between two words: SUBJECT, HEADER and TEXT miss it (Dovecot
+#     finds it), with the index off and from the index's kept fields
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -146,6 +148,16 @@ def jmap_all(acct):
         r = call([["Email/query", {"accountId": acct, "filter": f, "sort": [{"property": "subject"}]}, "q"]])[0]
         out.append(r[1].get("ids") if r[0] == "Email/query" else r)
     return out
+def folded(M, how):
+    # Message 4's Subject is folded between "Project" and "Phoenix": SUBJECT, HEADER and TEXT read it unfolded
+    # (RFC 5322 2.2.3), as Dovecot does.
+    M.select("Other")
+    got = [ask(M, q) for q in (["SUBJECT", "Project Phoenix"], ["HEADER", "Subject", "Project Phoenix kickoff"],
+                               ["TEXT", "Project Phoenix"])]
+    M.select("INBOX")
+    ok = all(re.sub(r"^OK (UID)?", "", g).strip() for g in got)
+    print(("ok a folded Subject is searched unfolded, %s" % how) if ok else
+          ("bad folded Subject, %s: %s" % (how, got)))
 def battery(M, acct):
     return {"imap": [ask(M, q) for q in QUERIES] + [seam(M)], "jmap": jmap_all(acct)}
 c = http.client.HTTPConnection("127.0.0.1", jm, timeout=20)
@@ -161,6 +173,7 @@ if phase == "a":
     M.select("Other")
     a["Other"] = battery(M, acct)
     json.dump(a, open(out, "w"))
+    folded(M, "the index off")
     found = sum(1 for f in a.values() for x in f["imap"] if re.sub(r"^OK (UID)?", "", x).strip())
     print("ok IMAP answers hold messages (%d of %d)" % (found, sum(len(f["imap"]) for f in a.values()))
           if found * 3 > sum(len(f["imap"]) for f in a.values()) else
@@ -198,6 +211,9 @@ for k in range(4):
                         diff += "%s %s: %s, index %s; " % (folder, f, x, y)
             time.sleep(0.4)
     M.logout()
+M = conn()
+folded(M, "from the index")
+M.logout()
 judged = stat("imap_search_judged")
 print("ok every IMAP and JMAP answer is the same from the index as from the messages read" if same else
       "bad same answers: " + diff)

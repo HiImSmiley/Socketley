@@ -282,6 +282,28 @@ int fuzzy_score(const std::vector<std::string>& texts, std::string_view query)
     return static_cast<int>(std::max<int64_t>(1, 100 - 25 * static_cast<int64_t>(typos)));
 }
 
+namespace
+{
+
+// A field body as a search reads it: its folds undone (RFC 5322 2.2.3, a CRLF before white space taken out, the white
+// space kept), as Dovecot and Cyrus read SUBJECT, FROM, HEADER... -- "Project Phoenix" in a Subject folded between
+// the two words.  The value as it is where it has no fold.
+std::string_view unfolded(std::string_view v, std::string& keep)
+{
+    if (v.find("\r\n") == std::string_view::npos)
+        return v;
+    keep.clear();
+    keep.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i] == '\r' && i + 1 < v.size() && v[i + 1] == '\n')
+            ++i;
+        else
+            keep += v[i];
+    return keep;
+}
+
+}   // namespace
+
 void header_texts(std::string_view head, std::string_view name, std::vector<std::string>& out)
 {
     for (const auto& [n, v] : split_headers(head))
@@ -291,7 +313,9 @@ void header_texts(std::string_view head, std::string_view name, std::vector<std:
             nn.remove_suffix(1);
         if (!name.empty() && !socketley::ascii::iequals(nn, name))
             continue;
-        out.push_back(v.find("=?") != std::string_view::npos ? mime::decode_words(v) : std::string(v));
+        std::string keep;
+        const std::string_view u = unfolded(v, keep);
+        out.push_back(u.find("=?") != std::string_view::npos ? mime::decode_words(u) : std::string(u));
     }
 }
 
@@ -310,7 +334,9 @@ bool header_has(std::string_view head, std::string_view name, std::string_view n
             nn.remove_suffix(1);
         if (!name.empty() && !socketley::ascii::iequals(nn, name))
             continue;
-        if (contains_ci(v, needle) || (v.find("=?") != std::string_view::npos && contains_ci(mime::decode_words(v), needle)))
+        std::string keep;
+        const std::string_view u = unfolded(v, keep);
+        if (contains_ci(u, needle) || (u.find("=?") != std::string_view::npos && contains_ci(mime::decode_words(u), needle)))
             return true;
     }
     return false;
@@ -483,7 +509,10 @@ kept_fields kept_of(std::string_view msg, const mime::part* root)
     }
     for (const auto& [n, v] : split_headers(head))
         if (v.find("=?") != std::string_view::npos)
-            k.decoded_headers.append(mime::decode_words(v)).append("\n");
+        {
+            std::string keep;
+            k.decoded_headers.append(mime::decode_words(unfolded(v, keep))).append("\n");
+        }
     if (root)
     {
         bool any = false;
@@ -637,9 +666,11 @@ json::jvalue kept_document(uint64_t hash, std::string_view msg)
         for (size_t i = 0; i < std::size(named); ++i)
             if (socketley::ascii::iequals(nn, named[i]))
             {
-                values[i].append(v).append("\n");
-                if (v.find("=?") != std::string_view::npos)
-                    values[i].append(mime::decode_words(v)).append("\n");
+                std::string keep;
+                const std::string_view u = unfolded(v, keep);
+                values[i].append(u).append("\n");
+                if (u.find("=?") != std::string_view::npos)
+                    values[i].append(mime::decode_words(u)).append("\n");
             }
     }
     for (size_t i = 0; i < std::size(named); ++i)
