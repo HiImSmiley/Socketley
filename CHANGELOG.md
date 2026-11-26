@@ -419,6 +419,10 @@ Three more come with the fleet:
   was made only when the file changed. The log says once, not at every look, that a bucket without
   versions keeps nothing.
 
+- A share's `quota =` counts what a drive changes in its folder at once: a file removed gives its room back,
+  and an open that overwrites a file (SMB's OVERWRITE_IF, a truncating open) counts the file it replaces,
+  where it was counted as a new one and a smaller save took room instead of freeing it.
+
 - A resolver keeps a name server's parent-side address (the glue that reached it) beside the child's
   own answer for the name, which may name an address that no longer answers; takes an answer that
   carries the name in another type only as the name's NODATA; and counts an AA answer that is an

@@ -275,14 +275,20 @@ public:
     // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
     // Whether the key had a file when this staging began, for the audit.
     void set_existed(bool e) { m_existed = e; }
+    // The size of the object an open to overwrite replaces, which it never reads.
+    void set_replaced(uint64_t n) { m_replaced_size = n; }
     void set_share(const fs::who& w, const fs::share& s)
     {
         m_who = w;
         m_share = std::make_unique<fs::share>(s);
     }
 
-    // The size of what the key held before this file's next commit: its last commit's, or the object below it.
-    uint64_t prior_size() const { return m_committed_once ? m_committed_meta.size : m_under_meta.size; }
+    // The size of what the key held before this file's next commit: its last commit's, the object below it, or the one
+    // an open to overwrite replaces.
+    uint64_t prior_size() const
+    {
+        return m_committed_once ? m_committed_meta.size : m_under_meta.mtime_ms ? m_under_meta.size : m_replaced_size;
+    }
 
     // The largest the file may grow: the store's bound, or the share's max_file below it.
     uint64_t largest() const
@@ -2655,6 +2661,7 @@ private:
     std::unique_ptr<fs::share> m_share;
     bool         m_committed_once{false};
     bool         m_existed{false};
+    uint64_t     m_replaced_size{0};
     // The version this staging's first commit made of a file it created, empty: removed by the next commit.
     std::string  m_empty_made;
     // A modify time its client set while it was open (ns since 1970, negative before), and whether one was.
@@ -5677,17 +5684,23 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
                     made();
             });
         };
-        // Whether the key had a file, which the audit tells a create from a write by; asked only where it audits.
-        if (!s.audit)
+        // Whether the key had a file, which the audit tells a create from a write by, and, for a share's quota, how
+        // large the one an overwrite replaces is; asked only where either is wanted.
+        const bool replaces = s.quota_bytes && !keep;
+        if (!s.audit && !replaces)
         {
             go();
             return;
         }
-        m_run.m_store.stat_object(s.bucket, key, [alive, stg, go](st r, const object_meta& m)
+        m_run.m_store.stat_object(s.bucket, key, [alive, stg, go, audit = s.audit, replaces](st r, const object_meta& m)
         {
             if (alive.expired() || !*alive.lock())
                 return;
-            stg->set_existed(r == st::ok && !is_delete_marker(m));
+            const bool there = r == st::ok && !is_delete_marker(m);
+            if (audit)
+                stg->set_existed(there);
+            if (replaces && there)
+                stg->set_replaced(m.size);
             go();
         });
     });
@@ -5732,12 +5745,15 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
         cb(fs::fs_err::access);
         return;
     }
-    const auto gone = [this, w, s, key, cb]()
+    const auto drop = [this, w, s, key, cb](uint64_t size)
     {
-        m_run.m_store.remove_version(s.bucket, key, {}, [this, w, s, key, cb](remove_result rr)
+        m_run.m_store.remove_version(s.bucket, key, {}, [this, w, s, key, cb, size](remove_result rr)
         {
             if (rr.status == st::ok && rr.existed)
                 m_run.notify_delete(s.bucket, key);
+            // A share's quota has the room back at once, not when its folder is next counted.
+            if (rr.status == st::ok && rr.existed && size)
+                m_run.share_used_add(s, -static_cast<int64_t>(size));
             const fs::fs_err e = rr.status == st::ok ? fs::fs_err::ok : err_of(rr.status);
             if (s.audit)
             {
@@ -5751,6 +5767,15 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
             }
             cb(e);
         });
+    };
+    const auto gone = [this, s, key, drop]()
+    {
+        if (!s.quota_bytes)
+        {
+            drop(0);
+            return;
+        }
+        m_run.m_store.stat_object(s.bucket, key, [drop](st r, const object_meta& m) { drop(r == st::ok ? m.size : 0); });
     };
     if (key.empty() || key.back() != '/')
     {
