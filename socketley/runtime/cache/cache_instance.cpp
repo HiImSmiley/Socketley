@@ -8598,6 +8598,8 @@ bool cache_instance::send_value_now(client_connection* conn, std::string_view va
     // Every reply so far is out, which is what a batch's latency measures.
     if (rb.empty())
         m_lat_batch.observe(std::exchange(conn->batch_ns, 0), socketley::turn_clock::now_ns());
+    // What is left in the buffer is the unsent rest, a reply's bytes from anywhere inside it.
+    m_rb_sent = true;
     return true;
 }
 
@@ -9481,8 +9483,13 @@ void cache_instance::process_resp_command(client_connection* conn,
     m_r3_active = true;
     m_r3_shape  = three ? resp3_shape_of(h, args, argc) : nullptr;
     const bool direct = !m_collect && conn->batches.empty();
-    const size_t mark = conn->response_buf.size();
+    size_t mark = conn->response_buf.size();
+    m_rb_sent = false;
     process_resp_command_routed(conn, args, argc);
+    // A value sent from the store left the buffer holding its unsent rest: no reply begins at `mark` any more, and a
+    // bulk is the same in both protocols and no refusal.
+    if (SOCKETLEY_UNLIKELY(m_rb_sent))
+        mark = conn->response_buf.size();
     if (three && direct && !m_collect && conn->batches.empty() && conn->response_buf.size() > mark &&
         h != fnv1a("hello") &&
         !(m_r3_shape == nullptr && resp3::unchanged(std::string_view(conn->response_buf).substr(mark))))

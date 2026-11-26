@@ -985,6 +985,8 @@ private:
     std::unique_ptr<shard_batch> m_collect;
     // While a HELLO 3 connection's command runs: that its reply is RESP3, and the shape it takes (resp3.h).
     bool                m_r3_active{false};
+    // send_value_now() wrote this command's reply past the buffer, so nothing in the buffer is a reply to convert.
+    bool                m_rb_sent{false};
     const resp3::shape* m_r3_shape{nullptr};
 
     // ─── CLIENT TRACKING (cache_tracking.cpp) ───
