@@ -37,6 +37,12 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- A resolver's one-shot mDNS answer leaves out a record whose data is not its type's, where it was passed on raw with
+  compression pointers that meant the sender's packet; a zone transfer with such a record fails and the copy held stays.
+- A long command line on the control socket is searched for its end once: a 15 MiB line (an `import` of one-line
+  JSON) cost the daemon six times what its bytes cost in short lines, every 4 KiB read searching the whole of it again.
+- A managed (`add`) runtime's child that a killed daemon left behind is ended when the next daemon starts the runtime
+  again, where two ran side by side.
 - A search runtime's `tasks.log` is rewritten as it grows and the bodies finished tasks keep are bounded (64 MiB):
   it was never rewritten in normal running, so the log and the worker's memory kept every document ever sent, and
   a deleted document's text stayed on disk. The oldest finished tasks are forgotten past 100,000, as Meilisearch
@@ -177,6 +183,22 @@ file holding one keeps the lines read before it, as any refused file does.
   nothing, and a link holds one netmap. A node answers a peer's call-me-maybe once a second with eight pings at most.
 - **A mesh coordination believes `X-Forwarded-For` from its own user's processes alone**, as DoH does: any local user
   could have refusals counted against an address of his choosing. A refused stranger's hostname is logged as a label.
+
+- **A dns runtime's UPDATE key without `admin` reaches challenges alone, and the admin's records are never lost**: a
+  record of type ANY under an `_acme-challenge` name passed as a challenge and was written into the admin's records
+  (`records-update-<runtime>`), and once that file passed 4 MiB the next UPDATE wrote it anew from nothing. A record
+  no update adds or deletes is answered FORMERR (RFC 2136 3.4.1.2), an UPDATE that would take the file past 4 MiB is
+  REFUSED, and a file that cannot be read whole is left as it is (SERVFAIL).
+- **An unsigned UPDATE costs a dns runtime no file and no line of its own**: every UPDATE packet, from any address
+  over UDP, had the `--keys` file read and a line written to the log. The keys are kept and read again when the file
+  changed; the unsigned UPDATEs of an address are one line a minute.
+- **`attach --pid` signals the process that attached, never a later one of its number**: the daemon kept the number
+  alone, also across its restarts, and `stop`, `remove` and its own exit sent SIGTERM to whoever had been given the
+  number since. It holds the process now (a pidfd, and its start time in the state file). An attached runtime whose
+  process is gone is shown stopped; one attached by an earlier version comes back stopped after the upgrade's
+  restart and attaches again.
+- **`/metrics` is read without a session from 127.0.0.1 and ::1 only** when dashboard credentials are set: all of
+  127/8 was taken, and a tunnel hands its visitors to a service of this machine from 127.0.0.2.
 
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
