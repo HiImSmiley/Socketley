@@ -503,13 +503,18 @@ void search_run::take_replicated()
         }
         if (e.name == "reset")
         {
-            // A copy follows: every index this one holds goes first.
+            // A copy follows: every index this one holds goes first.  The names taken before the first deletion is
+            // enqueued, which can run it at once and take its index out of the map being walked.
             ++m_replica_resets;
+            std::vector<std::string> held;
+            held.reserve(m_indexes.size());
             for (const auto& [uid, ix] : m_indexes)
+                held.push_back(uid);
+            for (std::string& uid : held)
             {
                 task t;
                 t.type = "indexDeletion";
-                t.index_uid = uid;
+                t.index_uid = std::move(uid);
                 t.details = "{\"deletedDocuments\":null}";
                 enqueue(std::move(t));
             }
