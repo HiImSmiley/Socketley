@@ -65,7 +65,7 @@ const char* target_kind_name(target_kind k)
     return "?";
 }
 
-bool valid_runtime_name(std::string_view n)
+bool valid_target_runtime(std::string_view n)
 {
     if (n.empty() || n.size() > 128)
         return false;
@@ -142,7 +142,7 @@ bool parse_runtime_target(std::string_view url, const target_rules& rules, runti
     if (runtime.empty())
         return refuse(form(std::string(scheme == "mqtt" ? "an " : "a ") + std::string(scheme) +
                            " target begins with the name of a runtime"));
-    if (!valid_runtime_name(runtime))
+    if (!valid_target_runtime(runtime))
         return refuse("`" + std::string(runtime) + "` is not a runtime name");
     out.runtime = std::string(runtime);
     if (scheme == "cache" && (takes(target_kind::cache_stream) || takes(target_kind::cache_channel)))

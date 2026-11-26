@@ -53,8 +53,8 @@ struct target_rules
 // The target `url` names, false with `why` when it is none of the kinds `rules` takes or not well formed.
 bool parse_runtime_target(std::string_view url, const target_rules& rules, runtime_target& out, std::string& why);
 
-// A name a runtime can have.
-bool valid_runtime_name(std::string_view n);
+// A runtime name as a target URL may write it, its `#` included.
+bool valid_target_runtime(std::string_view n);
 
 // Whether a template's placeholders are ones this field takes: %1-%9 within `plus`, %t only where '/' may go, a
 // time only in a storage prefix.
