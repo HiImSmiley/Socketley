@@ -2,6 +2,7 @@
 #include "stream_run.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -18,6 +19,7 @@
 #include "stream_instance.h"
 #include "stream_cluster.h"
 #include "stream_replica.h"
+#include "stream_share.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
@@ -49,35 +51,36 @@ struct api_range
 constexpr api_range served[] = {
     {0, 3, 13},   // Produce (v12: KIP-890 part 2, the leader adds the partition to the transaction; v13 topic ids)
     {1, 4, 18},   // Fetch (v13 topic ids, v15 the replica's state, v16 the leader's endpoint; 17-18 a follower's fields)
-    {2, 1, 9},    // ListOffsets (v8 earliest-local, v9 latest-tiered: KIP-405, KIP-1005)
-    {3, 0, 12},   // Metadata
+    {2, 1, 11},   // ListOffsets (v8 earliest-local, v9 latest-tiered, v10 a remote answer's timeout, v11 earliest
+                  // pending upload: KIP-405, KIP-1005, KIP-1075, KIP-1023)
+    {3, 0, 13},   // Metadata (v13's top-level error is REBOOTSTRAP_REQUIRED, which nothing here calls for)
     {8, 2, 10},   // OffsetCommit: v9 is the one a KIP-848 member commits with, v10 names topics by id
     {9, 1, 10},   // OffsetFetch: v8 asks for several groups, v9 names the KIP-848 member asking, v10 topic ids
-    {10, 0, 4},   // FindCoordinator
+    {10, 0, 6},   // FindCoordinator (v4 batched keys, v5 TRANSACTION_ABORTABLE, v6 share-partitions)
     {11, 0, 9},   // JoinGroup
     {12, 0, 4},   // Heartbeat
     {13, 0, 5},   // LeaveGroup
     {14, 0, 5},   // SyncGroup
-    {15, 0, 5},   // DescribeGroups
+    {15, 0, 6},   // DescribeGroups (v6: a group that does not exist answered GROUP_ID_NOT_FOUND)
     {16, 0, 5},   // ListGroups
     {17, 0, 1},   // SaslHandshake: after v0 the tokens follow bare, after v1 in SaslAuthenticate
-    {18, 0, 4},   // ApiVersions
+    {18, 0, 5},   // ApiVersions (v5: a client's cluster and node checked, REBOOTSTRAP_REQUIRED when another)
     {19, 2, 7},   // CreateTopics
     {20, 1, 6},   // DeleteTopics
     {21, 0, 2},   // DeleteRecords
-    {22, 0, 4},   // InitProducerId
+    {22, 0, 5},   // InitProducerId (v5 may answer TRANSACTION_ABORTABLE, which nothing here gives)
     {23, 2, 4},   // OffsetForLeaderEpoch
     {29, 1, 3},   // DescribeAcls
     {30, 1, 3},   // CreateAcls
     {31, 1, 3},   // DeleteAcls
     {32, 1, 4},   // DescribeConfigs
     {33, 0, 2},   // AlterConfigs
-    {35, 1, 4},   // DescribeLogDirs
+    {35, 1, 5},   // DescribeLogDirs (v4 sizes, v5 IsCordoned: no directory here is cordoned)
     {36, 0, 2},   // SaslAuthenticate
     {37, 0, 3},   // CreatePartitions
     {43, 0, 2},   // ElectLeaders
-    {42, 0, 2},   // DeleteGroups
-    {24, 0, 3},   // AddPartitionsToTxn (v4 and after are the brokers' own)
+    {42, 0, 3},   // DeleteGroups (v3: each group's error with a message)
+    {24, 0, 5},   // AddPartitionsToTxn (v4 and after a broker's: several transactions, verify_only; v5 TRANSACTION_ABORTABLE)
     {25, 0, 4},   // AddOffsetsToTxn
     {26, 0, 5},   // EndTxn (v5: every end raises the epoch)
     {27, 1, 2},   // WriteTxnMarkers (kafka-transactions.sh abort)
@@ -101,7 +104,7 @@ constexpr api_range served[] = {
     {47, 0, 0},   // OffsetDelete
     {55, 0, 2},   // DescribeQuorum
     {57, 0, 2},   // UpdateFeatures
-    {60, 0, 1},   // DescribeCluster
+    {60, 0, 2},   // DescribeCluster (v1 endpoint types, v2 fenced brokers when asked)
     {48, 0, 1},   // DescribeClientQuotas
     {49, 0, 1},   // AlterClientQuotas
     {50, 0, 0},   // DescribeUserScramCredentials
@@ -782,6 +785,11 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
         c->software_name = std::string(q.client_software_name.substr(0, 128));
         c->software_version = std::string(q.client_software_version.substr(0, 128));
     }
+    // KIP-1242 (v5): a client naming the cluster and the node it believes it reached is told to bootstrap again when
+    // this is another one, as after an address now another cluster's.
+    if (v >= 5 && !resp.error_code &&
+        ((!q.cluster_id_null && q.cluster_id != m_cluster_id) || (q.node_id >= 0 && q.node_id != broker_id(m_shard))))
+        resp.error_code = err::rebootstrap_required;
     for (const auto& s : served)
         resp.api_keys.push_back({s.key, s.min, s.max});
     // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these), at the levels
@@ -2467,6 +2475,16 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
                 pr.offset = log.start();
             else if (pq.timestamp == -5 && v >= 9)
                 pr.offset = m_tier ? m_tier->remote_last(tm->name, pq.partition_index) : -1;
+            // KIP-1023's earliest pending upload: the first offset not yet in the bucket, of a tiered topic only.
+            else if (pq.timestamp == -6 && v >= 11)
+            {
+                if (!m_tier || !tiered(*tm))
+                    pr.offset = -1;
+                else if (const int64_t last = m_tier->remote_last(tm->name, pq.partition_index); last >= 0)
+                    pr.offset = std::max(last + 1, log.start());
+                else
+                    pr.offset = log.start();
+            }
             else if (pq.timestamp == -3)
             {
                 const auto [ts, off] = log.max_timestamp();
@@ -2544,16 +2562,54 @@ bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, in
     const auto one = [&](std::string_view key, int16_t& e, int32_t& node, std::string_view& h, int32_t& port,
                          std::string_view& msg, bool& msg_null) {
         msg_null = true;
-        if (q.key_type != 0 && q.key_type != 1)
+        if (q.key_type != 0 && q.key_type != 1 && (q.key_type != 2 || v < 6))
         {
             e = err::invalid_request;
-            msg = "a coordinator of groups (0) or transactions (1)";
+            msg = v >= 6 ? "a coordinator of groups (0), transactions (1) or share-partitions (2)"
+                         : "a coordinator of groups (0) or transactions (1)";
             msg_null = false;
             node = -1;
             port = -1;
             return;
         }
-        const char* topic = q.key_type == 1 ? "__transaction_state" : "__consumer_offsets";
+        // A share-partition's state (KIP-932, v6): its key "group:topicId:partition", the topic by its id, placed on
+        // __share_group_state by the state's own key, as the share-partition's leader writes it.
+        std::string share_state;
+        if (q.key_type == 2)
+        {
+            const size_t c2 = key.rfind(':');
+            const size_t c1 = c2 == std::string_view::npos || c2 == 0 ? std::string_view::npos : key.rfind(':', c2 - 1);
+            int32_t p = -1;
+            const std::string_view pt = c2 == std::string_view::npos ? std::string_view() : key.substr(c2 + 1);
+            const bool p_ok = !pt.empty() && std::from_chars(pt.data(), pt.data() + pt.size(), p).ec == std::errc() &&
+                              p >= 0;
+            const topic_meta* tm = nullptr;
+            if (c1 != std::string_view::npos && p_ok)
+                for (const auto& [n, t] : m_topics.all())
+                    if (topic_store::id_base64(t.id) == key.substr(c1 + 1, c2 - c1 - 1))
+                        tm = &t;
+            if (!tm || c1 == 0)
+            {
+                e = err::invalid_request;
+                msg = "a share-partition's key is group:topicId:partition, of a topic that exists";
+                msg_null = false;
+                node = -1;
+                port = -1;
+                return;
+            }
+            share_state = share::state_key(key.substr(0, c1), tm->name, p);
+            key = share_state;
+            if (!m_topics.find("__share_group_state"))
+            {
+                e = err::coordinator_not_available;
+                node = -1;
+                port = -1;
+                return;
+            }
+        }
+        const char* topic = q.key_type == 2   ? "__share_group_state"
+                            : q.key_type == 1 ? "__transaction_state"
+                                              : "__consumer_offsets";
         if (q.key_type == 1)
         {
             if (!may(*c, acl_op::describe, acl_resource::transactional_id, key))
@@ -2573,8 +2629,9 @@ bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, in
                 return;
             }
         }
-        // In a cluster, or for a transaction: the broker leading the key's partition of the internal topic.
-        if (m_clustered || q.key_type == 1)
+        // In a cluster, or for a transaction or a share-partition: the broker leading the key's partition of the
+        // internal topic.
+        if (m_clustered || q.key_type == 1 || q.key_type == 2)
         {
             const int32_t b = coordinator_broker(topic, key);
             if (!m_clustered)
@@ -3053,6 +3110,13 @@ bool stream_run::describe_groups(const std::shared_ptr<kconn>& c, int16_t v, int
         if (!g)
         {
             d.group_state = "Dead";
+            // From v6 a group that does not exist is said so (KIP-1043), where before it was a Dead group of none.
+            if (v >= 6)
+            {
+                d.error_code = err::group_id_not_found;
+                d.error_message = "the group does not exist";
+                d.error_message_null = false;
+            }
             continue;
         }
         if (g->kind == group_kind::consumer)
@@ -3453,6 +3517,22 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
         for (const auto& [t, p] : had)
             tombstones.emplace_back(offset_key(id, t, p), std::string());
     }
+    // From v3 each group's error says why (KIP-1043's ErrorMessage), in words that outlive the answer.
+    if (v >= 3)
+        for (auto& d : resp->results)
+        {
+            const char* why = d.error_code == err::not_coordinator              ? "this broker does not coordinate the group"
+                              : d.error_code == err::group_authorization_failed ? "not allowed to delete the group"
+                              : d.error_code == err::group_id_not_found         ? "the group does not exist"
+                              : d.error_code == err::non_empty_group            ? "the group still has members"
+                              : d.error_code != err::none                       ? "the group could not be deleted"
+                                                                                : nullptr;
+            if (why)
+            {
+                d.error_message = why;
+                d.error_message_null = false;
+            }
+        }
     if (tombstones.empty())
     {
         respond(c, 42, v, corr, *resp);
@@ -4422,12 +4502,17 @@ bool stream_run::describe_cluster(const std::shared_ptr<kconn>& c, int16_t v, in
     std::deque<std::string> keep_hosts;
     for (const auto& be : cluster_brokers(c.get()))
     {
+        // A fenced broker is left out, as Kafka's is, unless v2 asks for those too (KIP-1073), then marked.
+        const bool fenced = m_fenced.contains(static_cast<uint32_t>(node_of_broker(be.id)));
+        if (fenced && !(v >= 2 && q.include_fenced_brokers))
+            continue;
         auto& b = resp.brokers.emplace_back();
         b.broker_id = be.id;
         b.host = keep_hosts.emplace_back(be.host.empty() ? host : be.host);
         b.port = be.port;
         b.rack = keep_hosts.emplace_back(be.rack);
         b.rack_null = be.rack.empty();
+        b.is_fenced = fenced;
     }
     respond(c, 60, v, corr, resp);
     return true;

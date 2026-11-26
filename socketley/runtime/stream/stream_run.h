@@ -1108,6 +1108,13 @@ private:
     std::map<int64_t, std::vector<txn_offset>> m_txn_offsets;
     void apply_offset_batch(const char* p, const seglog::batch_view& b, std::string& opened);
     bool add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // One transaction of an AddPartitionsToTxn: checked, then its partitions added, or with verify_only (v4, a
+    // broker's) only looked up in it; `done` given each topic's results, in the order asked.
+    using txn_topic_results = std::vector<socketley::kafka::AddPartitionsToTxnResponse::AddPartitionsToTxnTopicResult>;
+    void add_partitions_one(const std::shared_ptr<kconn>& c, int16_t v, const std::string& id, int64_t pid, int16_t epoch,
+                            bool verify_only, const std::vector<std::pair<std::string, std::vector<int32_t>>>& topics,
+                            const std::shared_ptr<std::deque<std::string>>& keep,
+                            std::function<void(txn_topic_results)> done);
     bool add_offsets_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool end_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);

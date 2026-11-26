@@ -1773,11 +1773,14 @@ int64_t log::offset_for_time(int64_t ts)
 std::pair<int64_t, int64_t> log::max_timestamp() const
 {
     int64_t best = -1, off = -1;
+    // A segment's highest timestamp and its batch's last offset are kept as it is written; a sealed one read back has
+    // them from its time index. The active segment of a small log has no time-index entry yet, and asked only by
+    // the index it answered -1 (ListOffsets' max timestamp, KIP-734).
     for (const auto& s : m_segs)
-        if (s.max_ts > best && s.ix.has_time())
+        if (s.max_ts > best && (s.max_ts_last >= 0 || s.ix.has_time()))
         {
             best = s.max_ts;
-            off = s.base + s.ix.last_time().second;
+            off = s.max_ts_last >= 0 ? s.max_ts_last : s.base + s.ix.last_time().second;
         }
     return {best, off};
 }

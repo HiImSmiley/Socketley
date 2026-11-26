@@ -87,4 +87,5 @@ inline constexpr int16_t unreleased_instance_id = 111;
 inline constexpr int16_t unsupported_assignor = 112;
 inline constexpr int16_t stale_member_epoch = 113;
 inline constexpr int16_t invalid_regular_expression = 128;
+inline constexpr int16_t rebootstrap_required = 129;
 }   // namespace socketley::kafka::err

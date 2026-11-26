@@ -22620,7 +22620,11 @@ CreatePartitions, DeleteRecords, DescribeConfigs, AlterConfigs,
 IncrementalAlterConfigs, DescribeClientQuotas, AlterClientQuotas,
 DescribeCluster, DescribeLogDirs, DescribeProducers
 and DescribeTopicPartitions, each from Kafka's lowest version to the highest
-whose fields it fills in, which ApiVersions tells a client. Every topic setting
+whose fields it fills in, which ApiVersions tells a client: Kafka 4.4's newest,
+topics named by their id where a version names them so (Produce 13, Fetch 13
+and on, OffsetCommit and OffsetFetch 10, TxnOffsetCommit 6), and a partition
+whose leader moved answered with that leader and its address (KIP-951), so a
+client goes there without asking Metadata first. Every topic setting
 of Kafka is taken and described;
 .BR retention.ms ,
 .BR retention.bytes ,

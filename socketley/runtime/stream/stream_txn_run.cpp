@@ -601,47 +601,145 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
     k::AddPartitionsToTxnRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
-    const std::string id(q.v3_and_below_transactional_id);
     auto resp = std::make_shared<k::AddPartitionsToTxnResponse>();
     auto keep = std::make_shared<std::deque<std::string>>();
+    struct ask
+    {
+        std::string id;
+        int64_t pid;
+        int16_t epoch;
+        bool verify_only;
+        std::vector<std::pair<std::string, std::vector<int32_t>>> topics;
+    };
+    std::vector<ask> asks;
+    const auto topics_of = [](const auto& list) {
+        std::vector<std::pair<std::string, std::vector<int32_t>>> out;
+        for (const auto& t : list)
+            out.emplace_back(std::string(t.name), t.partitions);
+        return out;
+    };
+    if (v < 4)
+        asks.push_back({std::string(q.v3_and_below_transactional_id), q.v3_and_below_producer_id,
+                        q.v3_and_below_producer_epoch, false, topics_of(q.v3_and_below_topics)});
+    else
+    {
+        // From v4 the request is a broker's, several transactions at once (KIP-890), which acts for the cluster.
+        if (!administers(*c, acl_op::cluster_action, acl_resource::cluster, "kafka-cluster"))
+        {
+            resp->error_code = err::cluster_authorization_failed;
+            respond(c, 24, v, corr, *resp);
+            return true;
+        }
+        for (const auto& t : q.transactions)
+            asks.push_back({std::string(t.transactional_id), t.producer_id, t.producer_epoch, t.verify_only,
+                            topics_of(t.topics)});
+    }
+    // Each transaction's results in the order asked, answered once the last is in: here when all were at once.
+    struct gather
+    {
+        std::vector<txn_topic_results> results;
+        size_t pending{0};
+        bool later{false};
+    };
+    auto g = std::make_shared<gather>();
+    g->results.resize(asks.size());
+    g->pending = asks.size();
+    std::weak_ptr<kconn> weak = c;
+    const auto answer = [this, weak, v, corr, resp, keep, g](const std::vector<std::string>& names) {
+        if (v < 4)
+            resp->results_by_topic_v3_and_below = std::move(g->results[0]);
+        else
+            for (size_t i = 0; i < g->results.size(); ++i)
+            {
+                auto& tr = resp->results_by_transaction.emplace_back();
+                tr.transactional_id = keep->emplace_back(names[i]);
+                tr.topic_results = std::move(g->results[i]);
+            }
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        respond(cc, 24, v, corr, *resp);
+        if (g->later)
+            finish(cc);
+    };
+    std::vector<std::string> names;
+    for (const auto& a : asks)
+        names.push_back(a.id);
+    for (size_t i = 0; i < asks.size(); ++i)
+        add_partitions_one(c, v, asks[i].id, asks[i].pid, asks[i].epoch, asks[i].verify_only, asks[i].topics, keep,
+                           [g, i, answer, names](txn_topic_results r) {
+                               g->results[i] = std::move(r);
+                               if (--g->pending == 0 && g->later)
+                                   answer(names);
+                           });
+    if (g->pending == 0)
+    {
+        answer(names);
+        return true;
+    }
+    g->later = true;
+    return false;
+}
+
+void stream_run::add_partitions_one(const std::shared_ptr<kconn>& c, int16_t v, const std::string& id, int64_t pid,
+                                    int16_t epoch, bool verify_only,
+                                    const std::vector<std::pair<std::string, std::vector<int32_t>>>& topics,
+                                    const std::shared_ptr<std::deque<std::string>>& keep,
+                                    std::function<void(txn_topic_results)> done)
+{
     // Every partition answered with one error, or each its own.
     const auto all = [&](int16_t e) {
-        for (const auto& t : q.v3_and_below_topics)
+        txn_topic_results out;
+        for (const auto& [name, parts] : topics)
         {
-            auto& tr = resp->results_by_topic_v3_and_below.emplace_back();
-            tr.name = keep->emplace_back(t.name);
-            for (const int32_t p : t.partitions)
+            auto& tr = out.emplace_back();
+            tr.name = keep->emplace_back(name);
+            for (const int32_t p : parts)
                 tr.results_by_partition.push_back({p, e});
         }
+        return out;
     };
     int16_t e = err::none;
-    if (!may(*c, acl_op::write, acl_resource::transactional_id, id))
+    auto it = m_txns.find(id);
+    // A broker's (v4) acts for the cluster, checked for the whole request; a client's for its transactional id.
+    if (v < 4 && !may(*c, acl_op::write, acl_resource::transactional_id, id))
         e = err::transactional_id_authorization_failed;
     else if (!coordinates_txn(id))
         e = err::not_coordinator;
-    else if (auto it = m_txns.find(id); it == m_txns.end())
+    else if (it == m_txns.end())
         e = err::invalid_producer_id_mapping;
-    else if (const int16_t pe = txn::check_producer(it->second, q.v3_and_below_producer_id, q.v3_and_below_producer_epoch))
+    else if (const int16_t pe = txn::check_producer(it->second, pid, epoch))
         e = pe;
     else if (it->second.state == txn::status::prepare_commit || it->second.state == txn::status::prepare_abort)
         e = err::concurrent_transactions;
     if (e)
+        return done(all(e));
+    // verify_only: whether each partition is in the transaction already, nothing added (the leader's check before it
+    // takes a transactional batch).
+    if (verify_only)
     {
-        all(e);
-        respond(c, 24, v, corr, *resp);
-        return true;
+        txn_topic_results out;
+        for (const auto& [name, parts] : topics)
+        {
+            auto& tr = out.emplace_back();
+            tr.name = keep->emplace_back(name);
+            for (const int32_t p : parts)
+                tr.results_by_partition.push_back(
+                    {p, it->second.partitions.contains({name, p}) ? err::none : err::invalid_txn_state});
+        }
+        return done(std::move(out));
     }
     // Each partition known and writable by the client, else none is added (OPERATION_NOT_ATTEMPTED for the rest).
     std::vector<txn::topic_part> wanted;
     bool refused = false;
-    for (const auto& t : q.v3_and_below_topics)
+    for (const auto& [name, parts] : topics)
     {
-        const topic_meta* tm = m_topics.find(t.name);
-        for (const int32_t p : t.partitions)
+        const topic_meta* tm = m_topics.find(name);
+        for (const int32_t p : parts)
         {
             if (!tm || tm->internal || p < 0 || static_cast<size_t>(p) >= tm->owners.size())
                 refused = true;
-            else if (!may(*c, acl_op::write, acl_resource::topic, tm->name))
+            else if (v < 4 && !may(*c, acl_op::write, acl_resource::topic, tm->name))
                 refused = true;
             else
                 wanted.emplace_back(tm->name, p);
@@ -649,48 +747,42 @@ bool stream_run::add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t 
     }
     if (refused)
     {
-        for (const auto& t : q.v3_and_below_topics)
+        txn_topic_results out;
+        for (const auto& [name, parts] : topics)
         {
-            const topic_meta* tm = m_topics.find(t.name);
-            auto& tr = resp->results_by_topic_v3_and_below.emplace_back();
-            tr.name = keep->emplace_back(t.name);
-            for (const int32_t p : t.partitions)
+            const topic_meta* tm = m_topics.find(name);
+            auto& tr = out.emplace_back();
+            tr.name = keep->emplace_back(name);
+            for (const int32_t p : parts)
             {
                 int16_t pe = static_cast<int16_t>(55);   // OPERATION_NOT_ATTEMPTED
                 if (!tm || tm->internal || p < 0 || static_cast<size_t>(p) >= tm->owners.size())
                     pe = err::unknown_topic_or_partition;
-                else if (!may(*c, acl_op::write, acl_resource::topic, tm->name))
+                else if (v < 4 && !may(*c, acl_op::write, acl_resource::topic, tm->name))
                     pe = err::topic_authorization_failed;
                 tr.results_by_partition.push_back({p, pe});
             }
         }
-        respond(c, 24, v, corr, *resp);
-        return true;
+        return done(std::move(out));
     }
-    std::weak_ptr<kconn> weak = c;
-    add_to_txn(id, q.v3_and_below_producer_id, q.v3_and_below_producer_epoch, std::move(wanted), {}, false,
-               [this, alive = m_alive, weak, v, corr, resp, keep](int16_t, const std::map<txn::topic_part, int16_t>& out) {
+    add_to_txn(id, pid, epoch, std::move(wanted), {}, false,
+               [alive = m_alive, keep, done](int16_t, const std::map<txn::topic_part, int16_t>& outcome) {
                    if (!*alive)
                        return;
-                   auto cc = weak.lock();
-                   if (!cc || cc->dead)
-                       return;
-                   for (const auto& [tp, e] : out)
+                   txn_topic_results out;
+                   for (const auto& [tp, e] : outcome)
                    {
-                       auto& list = resp->results_by_topic_v3_and_below;
-                       auto at = std::find_if(list.begin(), list.end(), [&](const auto& tr) { return tr.name == tp.first; });
-                       if (at == list.end())
+                       auto at = std::find_if(out.begin(), out.end(), [&](const auto& tr) { return tr.name == tp.first; });
+                       if (at == out.end())
                        {
-                           list.emplace_back();
-                           at = list.end() - 1;
+                           out.emplace_back();
+                           at = out.end() - 1;
                            at->name = keep->emplace_back(tp.first);
                        }
                        at->results_by_partition.push_back({tp.second, e});
                    }
-                   respond(cc, 24, v, corr, *resp);
-                   finish(cc);
+                   done(std::move(out));
                });
-    return false;
 }
 
 void stream_run::add_to_txn(const std::string& id, int64_t pid, int16_t epoch, std::vector<txn::topic_part> parts,
