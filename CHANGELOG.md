@@ -118,6 +118,10 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A file renamed over a storage drive in a bucket that keeps versions takes its past along: its
+  Previous Versions and @GMT paths reach the versions from before the rename, read and restored from
+  under the old name, and the old name is not shown in `#recycle` or the WebDAV trash. The old name's
+  delete marker names the new key, the new name's version the old one.
 - A user of a storage's `--idp` runtime signs in to `/~dav/` and the Nextcloud clients with a drive
   password of it (Basic, and Login Flow v2's form), as SMB, NFS, SFTP and FTP took one already; the
   idp checks it and its answer stands five minutes.
@@ -1728,6 +1732,9 @@ Three more come with the fleet:
   whose stream or group goes away is told `NOGROUP No such key ... in XREADGROUP
   with GROUP option`, where it was told `UNBLOCKED` or another `NOGROUP` text.
 
+- A storage writes an object's body of 1 MiB or more, and a multipart part, past the page cache
+  (RWF_DONTCACHE, Linux 6.14, where the filesystem takes it), so uploads no longer push out of it
+  what is read. A smaller body stays cached.
 - storage_rpc's `changes_since` answers from each shard's ring of its last 65,536 changes with a token, removals
   included (metadata `removed=1`), and `ExpiredToken` where they are no longer all kept; it takes the token in
   `start_after` and no longer a time.
