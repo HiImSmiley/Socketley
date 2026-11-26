@@ -1009,8 +1009,7 @@ void connection::take(std::string frame, size_t off)
 bool connection::check_off_loop(const std::shared_ptr<arrival>& a)
 {
     work& w = *a->w;
-    // A channel's frames are checked here, with the channel's key.
-    if (!m_check_offload || w.frame.size() < offload_min || w.channel)
+    if (!m_check_offload || w.frame.size() < offload_min)
         return false;
     uint64_t sid = 0;
     auto job = std::make_shared<crypt_job>();
@@ -1044,7 +1043,8 @@ bool connection::check_off_loop(const std::shared_ptr<arrival>& a)
             const auto s = m_sessions.find(h.session_id);
             if (s == m_sessions.end() || !s->second.valid || s->second.guest || s->second.keys.signing.empty())
                 continue;
-            w.sig_key[i] = s->second.keys.signing;
+            // A channel's frames with the channel's own key (MS-SMB2 3.3.5.2.4), as next() checks them.
+            w.sig_key[i] = signing_key(w.channel, h.session_id);
             any = true;
         }
         if (!any)
