@@ -654,6 +654,12 @@ On the packaged daemon, whose socket is shared with the
 group, doing so would lend out the daemon user's privileges.
 A daemon running as root has no such restriction, since root can signal any
 process anyway.
+.IP
+The daemon holds the process and not its number. Once the process has ended
+the runtime is shown stopped and nothing is signalled. After the daemon
+restarts, the runtime keeps its process only while that same process still
+runs: a later process that was given the number is never signalled, and the
+runtime comes back stopped.
 .RE
 .TP
 .BI "add " "path " "[\-\-name " "name" "] [\-s]"
@@ -16652,8 +16658,8 @@ a line (with
 taken and not used), the secret 16 characters at least and its bytes the HMAC
 key, so a primary is given
 .BI base64( secret )
-as the key's secret. Read at each transfer and each update, so an edit is in
-force at the next.
+as the key's secret. Read at each transfer, and for updates when the file has
+changed, which is looked at once a second: an edit is in force within a second.
 .IP
 An UPDATE (RFC 2136) signed with one of them (HMAC\-SHA256 or HMAC\-SHA512,
 within 300 s) changes the zone: a key without
@@ -16670,7 +16676,12 @@ writes one, any other record into
 .IR records\-update\- name
 beside it, both read within a second and signed with the zone. An unsigned
 update, one with prerequisites, and one outside the runtime's zones are
-refused; each is a line in the log, counted as
+refused. So is a record no update adds or deletes (FORMERR, RFC 2136 3.4.1.2:
+a meta type such as ANY or AXFR as a record, a deletion with a TTL, a set
+deleted with data), and an update that would take
+.IR records\-update\- name
+past 4 MiB. A signed update is a line in the log; the unsigned ones of an
+address are a line a minute, with how many came since. All are counted as
 .BR updates .
 .RS
 .PP
