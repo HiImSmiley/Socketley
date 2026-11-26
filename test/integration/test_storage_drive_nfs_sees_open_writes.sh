@@ -10,6 +10,10 @@
 #     reads the file cut at its old length, or keeps the bytes it cached
 #   * a read that does not see the writer's bytes while its staging is open
 #   * the size or bytes after the writer's close not the ones it wrote
+# KNOWN RED (2026-11-27, share_P76 P2 NFS, share-h1): the NFS stat shows the size a SMB client is writing, but the
+# kernel's read gives the bytes it cached before, also after the writer's close ("short" against "grown over SMB, not
+# yet closed"). Red on team/share 1161dd3ae and on its rebase onto dev alike, the first time the test ran with root:
+# most likely a read delegation the SMB write does not recall, or a change attribute that does not count on.
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
