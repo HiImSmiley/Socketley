@@ -144,7 +144,8 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 }   // namespace
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_raw(loop, this), m_udp(loop, *this)
+    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_netfilter(loop, this),
+      m_raw(loop, this), m_udp(loop, *this)
 {
 }
 
@@ -220,8 +221,10 @@ bool node_run::start(std::string& why)
     else
         m_self = welcome{};
 
-    if (!m_route.open(NETLINK_ROUTE, why) || !m_generic.open(NETLINK_GENERIC, why))
+    if (!m_route.open(NETLINK_ROUTE, why) || !m_generic.open(NETLINK_GENERIC, why) ||
+        !m_netfilter.open(NETLINK_NETFILTER, why))
         return false;
+    m_table_name = "socketley_mesh_" + std::string(m_owner.get_name());
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_to, why))
         return false;
@@ -272,6 +275,13 @@ void node_run::stop()
         m_udp.retire(std::move(s.io));
     m_shims.clear();
     m_raw.close();
+    // The filter table goes with the node; the channel closes once the kernel has answered.
+    if (m_netfilter.is_open())
+    {
+        size_t ack = 0;
+        std::vector<netlink::message> parts = nft::delete_table(m_table_name, ack);
+        m_netfilter.ask_batch(std::move(parts), ack, [this](int, const std::string&) { m_netfilter.close(); });
+    }
     // What this node made in the kernel goes with it: the interface, and with it its addresses and routes; the rules
     // are taken away one by one.
     if (m_ifindex && m_route.is_open())
@@ -293,7 +303,7 @@ void node_run::stop()
 
 bool node_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained();
+    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_netfilter.drained();
 }
 
 void node_run::on_loop_turn()
@@ -314,7 +324,7 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
-    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe))
+    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
@@ -798,11 +808,65 @@ void node_run::pass_step()
             m_pending_sets.clear();
             return;
         }
+        case 9:
+        {
+            // The policy's inbound rules, held in nftables; a change only, and the table removed once none is in force.
+            const bool want = m_have_map && m_map.filtered;
+            std::vector<nft::allow> wanted = want ? filter_wanted() : std::vector<nft::allow>{};
+            const auto same = [](const std::vector<nft::allow>& a, const std::vector<nft::allow>& b) {
+                return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const nft::allow& x, const nft::allow& y) {
+                           return x.proto == y.proto && x.lo == y.lo && x.hi == y.hi && x.src.family == y.src.family &&
+                                  x.src.bits == y.src.bits && std::memcmp(x.src.addr, y.src.addr, 16) == 0;
+                       });
+            };
+            if (!m_filter_unknown && want == m_filter_set && (!want || same(wanted, m_filter_now)))
+                return next(0, {});
+            size_t ack = 0;
+            std::vector<netlink::message> parts = want ? nft::replace_table(m_table_name, m_ifname, wanted, ack)
+                                                       : nft::delete_table(m_table_name, ack);
+            m_netfilter.ask_batch(std::move(parts), ack,
+                                  [this, next, want, wanted = std::move(wanted)](int err, const std::string& text) mutable {
+                                      if (err < 0)
+                                      {
+                                          ++m_c.filter_errors;
+                                          const std::string said = std::strerror(-err) + (text.empty() ? std::string() : " (" + text + ")");
+                                          if (said != m_filter_error)
+                                              LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the policy could not be held in " +
+                                                         "nftables, so " + m_ifname + " lets in what WireGuard lets in: " + said).c_str());
+                                          m_filter_error = said;
+                                          m_filter_unknown = true;
+                                          return next(0, {});
+                                      }
+                                      m_filter_error.clear();
+                                      m_filter_unknown = false;
+                                      m_filter_set = want;
+                                      m_filter_now = std::move(wanted);
+                                      ++m_c.filter_changes;
+                                      next(0, {});
+                                  });
+            return;
+        }
         default:
             m_last_read = 0;
             pass_done(true, {});
             return;
     }
+}
+
+std::vector<nft::allow> node_run::filter_wanted() const
+{
+    std::vector<nft::allow> out;
+    for (const inbound_rule& r : m_map.inbound)
+    {
+        // A rule that names no protocol is TCP, UDP and SCTP on its ports, and a ping from any source a rule lets in.
+        if (r.proto == 0)
+            for (const uint8_t p : {uint8_t{6}, uint8_t{17}, uint8_t{132}})
+                out.push_back({r.src, p, r.lo, r.hi});
+        else
+            out.push_back({r.src, r.proto, r.lo, r.hi});
+        out.push_back({r.src, static_cast<uint8_t>(r.src.family == AF_INET ? 1 : 58), 0, 65535});
+    }
+    return out;
 }
 
 void node_run::read_device()
@@ -957,7 +1021,10 @@ std::string node_run::stats() const
            "\npeers_direct:" + std::to_string(direct) + "\npeers_relayed:" + std::to_string(relayed) +
            "\nnetmaps:" + std::to_string(m_c.netmaps) + "\nnetlink_errors:" + std::to_string(m_c.netlink_errors) +
            "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
-           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nlinked:" + (m_link ? "1" : "0") +
+           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) +
+           "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
+           "\nfilter_rules:" + std::to_string(m_filter_now.size()) + "\nfilter_changes:" + std::to_string(m_c.filter_changes) +
+           "\nfilter_errors:" + std::to_string(m_c.filter_errors) + "\nlinked:" + (m_link ? "1" : "0") +
            "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
            "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
            "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\n";

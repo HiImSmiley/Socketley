@@ -92,12 +92,24 @@ struct peer_info
     noise::key disco{};
 };
 
+// What a node lets in from the mesh: from `src`, on protocol `proto` (0 for every one), to ports lo..hi.
+struct inbound_rule
+{
+    ip_block src;
+    uint8_t proto{0};
+    uint16_t lo{0};
+    uint16_t hi{65535};
+};
+
 struct netmap
 {
     // Changes with every netmap the coordination sends, so a node tells a new one from a repeat.
     uint64_t serial{0};
     std::string domain;
     std::vector<peer_info> peers;
+    // Whether a policy is in force, and then what this node lets in; without one it lets in every peer.
+    bool filtered{false};
+    std::vector<inbound_rule> inbound;
 };
 
 struct report

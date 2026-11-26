@@ -282,6 +282,7 @@ struct runtime_config
     uint32_t mesh_mtu = 1280;
     std::string mesh_tags;
     std::string mesh_hub;
+    std::string mesh_acl;
 
     // Db
     std::string db_schema;

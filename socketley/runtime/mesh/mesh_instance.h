@@ -76,6 +76,9 @@ public:
     // host:port where this node takes static members' packets (--hub), empty when it is no hub.
     void set_hub(std::string_view h) { m_hub = std::string(h); }
     std::string_view get_hub() const { return m_hub; }
+    // The policy file a coordination reads its access rules from (--acl), read again when it changes.
+    void set_acl(std::string_view p) { m_acl = std::string(p); }
+    std::string_view get_acl() const { return m_acl; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -104,6 +107,7 @@ private:
     uint32_t m_mtu{socketley::mesh::default_mtu};
     std::string m_tags;
     std::string m_hub;
+    std::string m_acl;
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

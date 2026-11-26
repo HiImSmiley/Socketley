@@ -17,6 +17,8 @@
 #include "../../shared/net/peer_uid.h"
 #include "../../shared/net/wg_config.h"
 #include "../../shared/persist/paths.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/ascii.h"
@@ -202,6 +204,7 @@ bool control_run::start(std::string& why)
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a new network, " + block_text(m_reg.prefix4) + " and " +
                   block_text(m_reg.prefix6)).c_str());
     }
+    load_policy();
     if (!m_owner.get_idp().empty())
     {
         m_idp = std::make_unique<socketley::idp::session_verifier>();
@@ -269,6 +272,7 @@ void control_run::tick()
 {
     if (m_stopped)
         return;
+    load_policy();
     const int64_t now = wall::now_sec();
     std::vector<std::shared_ptr<http::server_conn>> conns;
     m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
@@ -345,7 +349,9 @@ std::string control_run::stats() const
            std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
            "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
-           "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) + "\n";
+           "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
+           "\npolicy:" + (m_policy.in_force() ? "in-force" : "none") +
+           (m_policy_error.empty() ? std::string() : "\npolicy_error:" + m_policy_error) + "\n";
 }
 
 bool control_run::save(std::string& why)
@@ -555,6 +561,12 @@ void control_run::join(const std::shared_ptr<http::server_conn>& c, std::string_
     j.id = "j" + random_hex(6);
     j.hash = crypto::enrollment::hash_secret(secret);
     j.user = user_of(who.username.empty() ? who.sub : who.username);
+    if (!m_policy.may_join(j.user, this->who()))
+    {
+        ++m_c.refused;
+        answer(c, 403, "text/plain", "the policy's socketley:join does not let " + j.user + " join\n");
+        return;
+    }
     j.expires = wall::now_sec() + one_time_s;
     if (secret.empty() || j.hash.empty())
     {
@@ -649,6 +661,29 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         return w;
     }
     const uint64_t life = m_owner.get_key_expiry();
+    // The tags a joining node asks for beside its key's, each one its user may give (tagOwners).
+    if (!n && !h.tags.empty())
+    {
+        if (!tags_ok(h.tags))
+        {
+            refusal = "the tags are not tag:<name>, a comma between each";
+            return w;
+        }
+        std::string_view list = h.tags;
+        while (!list.empty())
+        {
+            const std::string_view t = trim_blanks(take_item(list));
+            if (t.empty())
+                continue;
+            if (!m_policy.may_own(t, user, who()))
+            {
+                refusal = "the policy's tagOwners do not let \"" + user + "\" give a node " + std::string(t);
+                return w;
+            }
+            if (("," + tags + ",").find("," + std::string(t) + ",") == std::string::npos)
+                tags += (tags.empty() ? "" : ",") + std::string(t);
+        }
+    }
     if (!n)
     {
         node_record r;
@@ -869,11 +904,34 @@ netmap control_run::netmap_for(const node_record& self) const
     const int64_t now = wall::now_sec();
     netmap m;
     m.serial = m_serial;
+    // Under a policy a node sees only the peers it may reach or that may reach it, and is told what it lets in.
+    const std::vector<device> all = m_policy.in_force() ? devices() : std::vector<device>{};
+    const identities ids = who();
+    const auto as_device = [&](uint32_t id) {
+        const auto it = std::find_if(all.begin(), all.end(), [&](const device& d) { return d.id == id; });
+        return it == all.end() ? device{} : *it;
+    };
+    const device me = as_device(self.id);
+    const auto visible = [&](uint32_t id) {
+        if (!m_policy.in_force())
+            return true;
+        const device other = as_device(id);
+        return m_policy.reaches(me, other, all, ids) || m_policy.reaches(other, me, all, ids);
+    };
+    if (m_policy.in_force())
+    {
+        m.filtered = true;
+        for (const allowance& a : m_policy.inbound(me, all, ids))
+            m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi});
+    }
     m.domain = m_owner.get_domains().empty() ? std::string(m_owner.get_name()) + ".internal"
                                              : first_of(m_owner.get_domains());
     for (const node_record& n : m_reg.nodes)
     {
-        if (n.id == self.id || !node_live(n, now))
+        // A hub stays the way to its members, whom another node may reach though it reaches no port of the hub.
+        const bool hub_of_reached = std::any_of(m_reg.members.begin(), m_reg.members.end(),
+                                                [&](const member_record& mem) { return mem.hub == n.id && visible(mem.id); });
+        if (n.id == self.id || !node_live(n, now) || (!visible(n.id) && !hub_of_reached))
             continue;
         peer_info p;
         p.id = n.id;
@@ -894,9 +952,9 @@ netmap control_run::netmap_for(const node_record& self) const
             p.disco = it->second;
         if (const auto it = m_links.find(n.id); it != m_links.end())
             p.online = !it->second.expired();
-        // A hub is the way to its members for every other node.
+        // A hub is the way to its members for every other node that may reach them.
         for (const member_record& mem : m_reg.members)
-            if (mem.hub == n.id)
+            if (mem.hub == n.id && visible(mem.id))
             {
                 p.routes.push_back(mem.v4);
                 p.routes.push_back(mem.v6);
@@ -942,7 +1000,9 @@ void control_run::send_netmaps()
             continue;
         }
         l.netmap_owed = false;
-        const std::string body = node_live(*n, now) ? encode(netmap_for(*n)) : encode(netmap{m_serial, {}, {}});
+        netmap none;
+        none.serial = m_serial;
+        const std::string body = encode(node_live(*n, now) ? netmap_for(*n) : none);
         l.send(kind::netmap, body);
         ++m_c.netmaps;
         m_c.netmap_bytes += body.size();
@@ -1074,6 +1134,8 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         return verb_key(a, ok);
     if (v == "member")
         return verb_member(a, ok);
+    if (v == "policy")
+        return verb_policy(a, ok);
     if ((v == "approve" || v == "expire" || v == "forget") && a.size() == 2)
     {
         node_record* n = m_reg.node_by_name(a[1]);
@@ -1393,6 +1455,146 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
     }
     return refuse("member takes add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] "
                   "[--keepalive <seconds>] [--tags <tags>] [--user <name>], find <text>, list, or remove <name>");
+}
+
+// ─── the access rules ───────────────────────────────────────────────────────
+
+std::string control_run::policy_path() const
+{
+    return m_owner.get_acl().empty() ? m_dir + "/policy.hujson" : std::string(m_owner.get_acl());
+}
+
+std::vector<device> control_run::devices() const
+{
+    std::vector<device> all;
+    const auto tag_list = [](std::string_view tags) {
+        std::vector<std::string> out;
+        std::string_view list = tags;
+        while (!list.empty())
+            if (const std::string_view t = trim_blanks(take_item(list)); !t.empty())
+                out.emplace_back(t);
+        return out;
+    };
+    for (const node_record& n : m_reg.nodes)
+        all.push_back({n.id, n.name, n.user, tag_list(n.tags), n.v4, n.v6});
+    for (const member_record& m : m_reg.members)
+        all.push_back({m.id, m.name, m.user, tag_list(m.tags), m.v4, m.v6});
+    return all;
+}
+
+identities control_run::who() const
+{
+    // The idp's groups come with its standing (mesh_P85 P1 idp); until then a user is in the groups the file names.
+    return identities{};
+}
+
+bool control_run::take_policy(std::string_view text, std::string& why)
+{
+    policy p;
+    if (!p.parse(text, why))
+        return false;
+    if (!p.run_tests(devices(), who(), why))
+        return false;
+    m_policy = std::move(p);
+    m_netmap_due = true;
+    return true;
+}
+
+void control_run::load_policy()
+{
+    const std::string path = policy_path();
+    const file_stamp now = file_stamp::of(path);
+    if (path == m_policy_from && now == m_policy_stamp)
+        return;
+    const bool moved = path != m_policy_from;
+    m_policy_from = path;
+    m_policy_stamp = now;
+    if (!now.exists())
+    {
+        // A file named by --acl that is gone keeps the rules it gave; policy.hujson removed by `policy clear` is none.
+        if (m_owner.get_acl().empty() && m_policy.in_force())
+        {
+            m_policy = policy{};
+            m_netmap_due = true;
+        }
+        else if (!m_owner.get_acl().empty() && moved)
+            m_policy_error = path + " is not there";
+        return;
+    }
+    std::string text, why;
+    if (!read_file(path, text, {}, &why) || !take_policy(text, why))
+    {
+        const std::string said = path + ": " + why;
+        if (said != m_policy_error)
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the policy " + said +
+                      (m_policy.in_force() ? "; the rules before it stay in force" : "")).c_str());
+        m_policy_error = said;
+        return;
+    }
+    m_policy_error.clear();
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the policy " + path + " is in force").c_str());
+}
+
+std::string control_run::verb_policy(std::vector<std::string_view>& a, bool& ok)
+{
+    const auto refuse = [&](std::string why) {
+        ok = false;
+        return why + "\n";
+    };
+    // policy set <file> | check <file> | test <src> <dst>:<port> [proto] | show | clear
+    if (a.size() == 3 && (a[1] == "set" || a[1] == "check"))
+    {
+        if (!a[2].starts_with('/'))
+            return refuse("policy " + std::string(a[1]) + " takes the policy file's absolute path");
+        std::string text, why;
+        if (!read_file(std::string(a[2]), text, {}, &why))
+            return refuse("the policy file could not be read: " + why);
+        if (a[1] == "check")
+        {
+            policy p;
+            if (!p.parse(text, why) || !p.run_tests(devices(), who(), why))
+                return refuse(why);
+            return "the policy reads and its tests pass\n";
+        }
+        if (!m_owner.get_acl().empty())
+            return refuse("this coordination reads its rules from --acl " + std::string(m_owner.get_acl()) +
+                          "; change that file, or edit the runtime without --acl");
+        if (!take_policy(text, why))
+            return refuse(why);
+        if (!replace_file(m_dir + "/policy.hujson", text, durability::data_and_dir, &why, 0600))
+            return refuse("the policy is in force but could not be kept: " + why);
+        m_policy_from = m_dir + "/policy.hujson";
+        m_policy_stamp = file_stamp::of(m_policy_from);
+        m_policy_error.clear();
+        return "the policy is in force\n";
+    }
+    if (a.size() >= 4 && a[1] == "test")
+    {
+        uint8_t proto = 6;
+        if (a.size() == 5 && !proto_of(a[4], proto))
+            return refuse("not a protocol: " + std::string(a[4]));
+        return m_policy.explain(a[2], a[3], proto, devices(), who()) + "\n";
+    }
+    if (a.size() == 2 && a[1] == "show")
+    {
+        std::string text;
+        if (!m_policy.in_force())
+            return "no policy is in force: every device reaches every other\n";
+        read_file(m_policy_from, text, {.missing_ok = true}, nullptr);
+        return text.empty() || text.back() == '\n' ? text : text + "\n";
+    }
+    if (a.size() == 2 && a[1] == "clear")
+    {
+        if (!m_owner.get_acl().empty())
+            return refuse("this coordination reads its rules from --acl " + std::string(m_owner.get_acl()));
+        if (::unlink((m_dir + "/policy.hujson").c_str()) != 0 && errno != ENOENT)
+            return refuse(std::string("policy.hujson could not be removed: ") + std::strerror(errno));
+        m_policy = policy{};
+        m_policy_error.clear();
+        m_netmap_due = true;
+        return "no policy is in force: every device reaches every other\n";
+    }
+    return refuse("usage: policy set <file> | check <file> | test <source> <destination>:<port> [proto] | show | clear");
 }
 
 }   // namespace socketley::mesh

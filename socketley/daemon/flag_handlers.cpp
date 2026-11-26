@@ -2574,6 +2574,15 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--hub"):
             return text("--hub", "the host:port static members reach this node at",
                         [&](std::string_view v) { ms->set_hub(v); });
+        // Who may reach which device, a Tailscale policy file read again when it changes.
+        case fnv1a("--acl"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--acl requires the absolute path of a policy file (HuJSON, Tailscale's format)\n";
+                return 1;
+            }
+            ms->set_acl(pa.args[++i]);
+            return 0;
         default:
             return -1;
     }

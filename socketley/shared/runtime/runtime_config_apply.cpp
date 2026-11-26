@@ -412,6 +412,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_tags(cfg.mesh_tags);
     if (asked("hub", !cfg.mesh_hub.empty()))
         ms.set_hub(cfg.mesh_hub);
+    if (asked("acl", !cfg.mesh_acl.empty()))
+        ms.set_acl(cfg.mesh_acl);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)

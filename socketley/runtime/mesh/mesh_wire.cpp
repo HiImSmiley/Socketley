@@ -185,7 +185,8 @@ enum welcome_field : uint16_t
 {
     w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network
 };
-enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer };
+enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound };
+enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi };
 enum peer_field : uint16_t
 {
     p_id = 1, p_name, p_key, p_v4, p_v6, p_endpoint, p_route, p_hub, p_user, p_tags, p_member, p_online, p_keepalive,
@@ -330,6 +331,18 @@ std::string encode(const netmap& m)
             x.key(p_disco, p.disco);
         w.bytes(n_peer, inner);
     }
+    if (m.filtered)
+        w.u8(n_filtered, 1);
+    for (const inbound_rule& a : m.inbound)
+    {
+        std::string inner;
+        writer x(inner);
+        x.block(i_src, a.src);
+        x.u8(i_proto, a.proto);
+        x.u16(i_lo, a.lo);
+        x.u16(i_hi, a.hi);
+        w.bytes(n_inbound, inner);
+    }
     return o;
 }
 
@@ -398,6 +411,39 @@ bool decode(std::string_view b, netmap& out)
             if (x.bad() || !key || p.id == 0)
                 return false;
             out.peers.push_back(std::move(p));
+        }
+        else if (f == n_filtered)
+        {
+            uint8_t flag = 0;
+            if (!take_u8(v, flag))
+                return false;
+            out.filtered = flag != 0;
+        }
+        else if (f == n_inbound)
+        {
+            inbound_rule a;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            bool src = false;
+            while (x.next(g, u))
+            {
+                bool ok = true;
+                switch (g)
+                {
+                    case i_src: ok = src = take_block(u, a.src); break;
+                    case i_proto: ok = take_u8(u, a.proto); break;
+                    case i_lo: ok = take_u16(u, a.lo); break;
+                    case i_hi: ok = take_u16(u, a.hi); break;
+                    default: break;
+                }
+                if (!ok)
+                    return false;
+            }
+            // A rule is a source and a range that is one; a node keeps at most what a netmap of its size holds.
+            if (x.bad() || !src || a.lo > a.hi || out.inbound.size() >= 65536)
+                return false;
+            out.inbound.push_back(a);
         }
     }
     return !r.bad();

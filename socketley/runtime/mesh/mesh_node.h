@@ -17,6 +17,7 @@
 #include "mesh_run.h"
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_handshake.h"
+#include "../../shared/net/nft.h"
 #include "../../shared/net/nl_channel.h"
 #include "../../shared/net/raw_udp.h"
 #include "../../shared/net/reconnect_policy.h"
@@ -124,6 +125,16 @@ private:
 
     netlink::nl_channel m_route;
     netlink::nl_channel m_generic;
+    // nf_tables, where the policy's inbound rules are held: the table's name, what it holds now, and whether it is
+    // there; a filter the kernel refused is said once and tried again with the next change.
+    netlink::nl_channel m_netfilter;
+    std::string m_table_name;
+    std::vector<nft::allow> m_filter_now;
+    bool m_filter_set{false};
+    bool m_filter_unknown{true};
+    std::string m_filter_error;
+    // The netmap's inbound rules as the table holds them: every protocol spelled out, ICMP from every source.
+    std::vector<nft::allow> filter_wanted() const;
     uint16_t m_wg_family{0};
     int m_ifindex{0};
     welcome m_self;
@@ -172,7 +183,7 @@ private:
 
     struct counters
     {
-        uint64_t netmaps{0}, netlink_errors{0}, passes{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
+        uint64_t netmaps{0}, netlink_errors{0}, passes{0}, filter_changes{0}, filter_errors{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
             disco_pongs{0}, directs_found{0}, directs_lost{0};
     } m_c;
 };

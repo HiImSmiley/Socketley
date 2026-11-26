@@ -289,6 +289,7 @@ constexpr row rows[] = {
     {"--interface", "N", "text", "Interface", "The node's WireGuard interface; sl-<name> unless given.", "Mesh", {}, "sl-home"},
     {"--mtu", "N", "int", "MTU", "The interface's MTU; 1280, which every path carries, unless given.", "Mesh", {}, "1280"},
     {"--tags", "N", "list", "Tags", "The tags a node asks for, tag:<name> each.", "Mesh", {}, "tag:server"},
+    {"--acl", "N", "path", "Access rules", "Who may reach which device on which port: a policy file in Tailscale's format (HuJSON), read again when it changes; without one every device reaches every other.", "Mesh", {}, "/etc/socketley/mesh.hujson"},
     {"--hub", "N", "text", "Hub", "The host:port static members reach this node at, which makes it their hub.", "Mesh", {}, "vps.example.com:41641"},
 
     // ── web ─────────────────────────────────────────────────────────────────

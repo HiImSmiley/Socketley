@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "mesh_link.h"
+#include "mesh_policy.h"
 #include "mesh_registry.h"
 #include "mesh_run.h"
 #include "../../shared/crypto/noise_primitives.h"
@@ -16,6 +17,7 @@
 #include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
+#include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/said_once.h"
 
 namespace socketley::idp
@@ -98,6 +100,15 @@ private:
 
     std::string verb(std::vector<std::string_view>& args, bool& ok);
     std::string verb_nodes() const;
+    std::string verb_policy(std::vector<std::string_view>& args, bool& ok);
+    // The access rules: from --acl, else policy.hujson in the state directory, read again when the file changes; one
+    // that does not read or whose tests fail leaves the rules before it, and is said once.
+    void load_policy();
+    bool take_policy(std::string_view text, std::string& why);
+    std::string policy_path() const;
+    // Every node and member as the rules see it, and what the idp says of its users.
+    std::vector<device> devices() const;
+    identities who() const;
     std::string verb_key(std::vector<std::string_view>& args, bool& ok);
     std::string verb_member(std::vector<std::string_view>& args, bool& ok);
     std::string member_config(const member_record& m, std::string_view private_key, bool& ok) const;
@@ -111,6 +122,10 @@ private:
 
     std::string m_dir;
     std::string m_registry_path;
+    policy m_policy;
+    std::string m_policy_from;
+    file_stamp m_policy_stamp;
+    std::string m_policy_error;
     registry m_reg;
     noise::keypair m_key;
     std::unique_ptr<control_front> m_front;

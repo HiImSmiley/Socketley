@@ -58,8 +58,8 @@ std::string mesh_instance::config_refusal() const
         return {};
     }
     if (!get_domains().empty() || !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() ||
-        m_device_approval || m_key_expiry != socketley::mesh::default_key_expiry_s)
-        return "mesh: --domain, --idp, --idp-audience, --prefixes, --device-approval and --key-expiry are a "
+        m_device_approval || m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty())
+        return "mesh: --domain, --idp, --idp-audience, --prefixes, --device-approval, --key-expiry and --acl are a "
                "coordination's; this is a node (--mode control for one)\n";
     if (!get_bind_address().empty())
         return "mesh: a node takes no --bind; its WireGuard port is on every address of the machine\n";

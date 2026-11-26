@@ -1062,6 +1062,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_mtu = ms->get_mtu();
             cfg.mesh_tags = std::string(ms->get_tags());
             cfg.mesh_hub = std::string(ms->get_hub());
+            cfg.mesh_acl = std::string(ms->get_acl());
             break;
         }
         case runtime_stream:
@@ -1796,6 +1797,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("tags", cfg.mesh_tags);
             if (!cfg.mesh_hub.empty())
                 append_str_field("hub", cfg.mesh_hub);
+            if (!cfg.mesh_acl.empty())
+                append_str_field("acl", cfg.mesh_acl);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -2386,6 +2389,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_mtu = json_get_uint32(d, "mtu", 1280);
             cfg.mesh_tags = json_get_string(d, "tags");
             cfg.mesh_hub = json_get_string(d, "hub");
+            cfg.mesh_acl = json_get_string(d, "acl");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");
