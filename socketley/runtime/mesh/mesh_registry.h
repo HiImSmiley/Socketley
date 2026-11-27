@@ -20,6 +20,7 @@
 
 #include "../../shared/crypto/noise_primitives.h"
 #include "../../shared/net/ip_block.h"
+#include "../../shared/persist/durable_journal.h"
 
 namespace socketley::mesh
 {
@@ -123,6 +124,34 @@ public:
 
     bool load(const std::string& path, bool& existed, std::string& why);
     bool save(const std::string& path, std::string& why) const;
+};
+
+// The registry on the disk: its text as the snapshot (`registry`, the file a build before this one kept whole), and
+// beside it a journal (`registry.journal`, shared/persist/durable_journal) of the lines each change took away and
+// added, synced before the change is answered. A record sets a line or takes it away, so a journal replayed over a
+// snapshot that holds its records already leaves the same registry. Past `compact_after` records the journal is folded
+// into the snapshot.
+class registry_store
+{
+public:
+    static constexpr uint64_t compact_after = 512;
+
+    // The registry of `dir`, its journal replayed and opened for the next change; `existed` false, and nothing
+    // opened, where there is none yet. False with `why` for files that do not read.
+    bool open(const std::string& dir, registry& out, bool& existed, std::string& why);
+    // A registry just made, written whole as the first snapshot, its journal begun.
+    bool create(const std::string& dir, const registry& r, std::string& why);
+    // What changed in `r` since the last save, in the journal and on the disk before this returns.
+    bool save(const registry& r, std::string& why);
+    uint64_t journal_records() const { return m_journal.records(); }
+
+private:
+    bool begin(const std::string& dir, uint64_t records, std::string& why);
+    std::string text() const;
+
+    durable_journal m_journal;
+    // The registry's lines as last saved, the version line apart, sorted.
+    std::vector<std::string> m_lines;
 };
 
 // Text forms shared with the CLI's answers.

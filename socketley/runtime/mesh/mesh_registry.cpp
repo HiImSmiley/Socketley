@@ -1,5 +1,7 @@
 #include "mesh_registry.h"
 
+#include <iterator>
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -486,6 +488,142 @@ bool registry::load(const std::string& path, bool& existed, std::string& why)
 bool registry::save(const std::string& path, std::string& why) const
 {
     return replace_file(path, render(), durability::data_and_dir, &why, 0600);
+}
+
+// ─── on the disk ─────────────────────────────────────────────────────────────
+
+namespace
+{
+
+constexpr std::string_view journal_owner = "socketley-mesh-registry";
+
+// A registry's lines but its first, sorted, each once.
+std::vector<std::string> lines_of(std::string_view text)
+{
+    std::vector<std::string> out;
+    bool first = true;
+    while (!text.empty())
+    {
+        const size_t nl = text.find('\n');
+        const std::string_view line = text.substr(0, nl);
+        text.remove_prefix(nl == std::string_view::npos ? text.size() : nl + 1);
+        if (!first && !line.empty())
+            out.emplace_back(line);
+        first = false;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+}   // namespace
+
+std::string registry_store::text() const
+{
+    std::string o(version_line);
+    o += '\n';
+    for (const std::string& l : m_lines)
+        o += l + "\n";
+    return o;
+}
+
+bool registry_store::begin(const std::string& dir, uint64_t records, std::string& why)
+{
+    durable_journal::snapshot_source src;
+    src.whole = [this] { return text(); };
+    m_journal.configure(dir, "registry.journal", "registry", std::string(journal_owner), compact_after, std::move(src));
+    return m_journal.open(records, why);
+}
+
+bool registry_store::open(const std::string& dir, registry& out, bool& existed, std::string& why)
+{
+    const std::string path = dir + "/registry", jpath = dir + "/registry.journal";
+    struct stat st{};
+    existed = ::lstat(path.c_str(), &st) == 0;
+    if (!existed)
+        return true;
+    std::string snapshot;
+    if (!read_file(path, snapshot, {.max_bytes = 64u << 20}, &why))
+        return false;
+    // The version is judged before a journal is laid over it.
+    registry probe_only;
+    if (!probe_only.parse(snapshot, why))
+    {
+        why = path + ": " + why;
+        return false;
+    }
+    m_lines = lines_of(snapshot);
+    std::string owner;
+    const auto probe = mutation_journal::probe(jpath, owner);
+    if (probe == mutation_journal::probe_result::not_a_journal || probe == mutation_journal::probe_result::unreadable ||
+        (probe == mutation_journal::probe_result::has_records && owner != journal_owner))
+    {
+        why = jpath + " is not this registry's journal";
+        return false;
+    }
+    uint64_t records = 0;
+    if (probe == mutation_journal::probe_result::has_records)
+    {
+        mutation_journal::replay_stats stats;
+        mutation_journal::replay(jpath, [&](std::string_view rec) {
+            ++records;
+            if (rec.size() < 2)
+                return;
+            const std::string line(rec.substr(1));
+            const auto at = std::lower_bound(m_lines.begin(), m_lines.end(), line);
+            const bool have = at != m_lines.end() && *at == line;
+            if (rec[0] == '+' && !have)
+                m_lines.insert(at, line);
+            else if (rec[0] == '-' && have)
+                m_lines.erase(at);
+        }, stats);
+    }
+    if (!out.parse(text(), why))
+    {
+        why = jpath + " over " + path + ": " + why;
+        return false;
+    }
+    // The lines are kept sorted as text; the nodes and members are listed in the order they joined.
+    std::sort(out.nodes.begin(), out.nodes.end(), [](const node_record& a, const node_record& b) { return a.id < b.id; });
+    std::sort(out.members.begin(), out.members.end(),
+              [](const member_record& a, const member_record& b) { return a.id < b.id; });
+    return begin(dir, records, why);
+}
+
+bool registry_store::create(const std::string& dir, const registry& r, std::string& why)
+{
+    const std::string whole = r.render();
+    if (!replace_file(dir + "/registry", whole, durability::data_and_dir, &why, 0600))
+        return false;
+    // A journal of a registry that was here before is not this one's.
+    ::unlink((dir + "/registry.journal").c_str());
+    m_lines = lines_of(whole);
+    return begin(dir, 0, why);
+}
+
+bool registry_store::save(const registry& r, std::string& why)
+{
+    std::vector<std::string> now = lines_of(r.render());
+    std::vector<std::string> gone, come, records;
+    std::set_difference(m_lines.begin(), m_lines.end(), now.begin(), now.end(), std::back_inserter(gone));
+    std::set_difference(now.begin(), now.end(), m_lines.begin(), m_lines.end(), std::back_inserter(come));
+    if (gone.empty() && come.empty())
+        return true;
+    for (const std::string& l : gone)
+        records.push_back("-" + l);
+    for (const std::string& l : come)
+        records.push_back("+" + l);
+    // With no ring given, the journal syncs each commit in itself: on the disk when this returns.
+    if (!m_journal.commit_many(records, [&] { m_lines = std::move(now); }, why))
+        return false;
+    if (m_journal.broken())
+    {
+        why = "the disk refused the change";
+        return false;
+    }
+    std::string no;
+    if (m_journal.records() >= compact_after && !m_journal.compact(no)) {}
+    return true;
 }
 
 }   // namespace socketley::mesh

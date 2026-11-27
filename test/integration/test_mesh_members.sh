@@ -137,7 +137,53 @@ REG=$(find "$T" -path '*mesh/home/registry' 2>/dev/null | head -1)
 PRIV=$(sed -n 's/^PrivateKey = //p' "$T/phone/wgm.conf")
 PUB=$(printf '%s' "$PRIV" | wg pubkey)
 check "the coordination keeps the member's public key and no private one" \
-    '[ -n "$REG" ] && grep -q "^member .* phone .* $PUB " "$REG" && ! grep -qF "$PRIV" "$REG"' "registry: $REG"
+    '[ -n "$REG" ] && cat "$REG" "$REG.journal" | grep -a -q "member .* phone .* $PUB " && ! cat "$REG" "$REG.journal" | grep -a -qF "$PRIV"' "registry: $REG"
+
+# ─── a policy: the hub holds for the member what the member cannot hold itself ───
+serve() {   # serve <address> <port>...: in the namespace of the command before it
+    python3 -c '
+import socket, sys, threading
+def serve(addr, port):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((addr, port)); s.listen(64)
+    while True:
+        c, _ = s.accept(); c.sendall(b"hi"); c.close()
+for p in sys.argv[2:]:
+    threading.Thread(target=serve, args=(sys.argv[1], int(p)), daemon=True).start()
+threading.Event().wait()' "$@"; }
+inm bash -c "$(declare -f serve); serve $AM 8080 8081" &
+SV="$!"
+serve "$AH" 9090 9091 &
+SV="$SV $!"
+inc bash -c "$(declare -f serve); serve $AC 7070 7071" &
+SV="$SV $!"
+sleep 0.5
+tcp() { local secs=$1 host=$2 port=$3; shift 3
+    for _ in $(seq 1 "$secs"); do "$@" timeout 2 python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 1.5); assert s.recv(2)==b'hi'" "$host" "$port" 2>/dev/null && return 0; sleep 0.5; done
+    return 1; }
+check "with no policy the node behind the hub reaches both of the member's ports" 'tcp 20 "$AM" 8080 inc && tcp 4 "$AM" 8081 inc' ""
+cat > "$T/members.hujson" <<POLICY
+{
+  "acls": [
+    {"action": "accept", "src": ["$AC"], "dst": ["$AM:8080"], "proto": "tcp"},
+    {"action": "accept", "src": ["$AM"], "dst": ["$AH:9090", "$AC:7070"], "proto": "tcp"},
+  ],
+}
+POLICY
+out=$("$BIN" home policy set "$T/members.hujson" 2>&1)
+check "a policy naming the member is set" '[ "$out" = "the policy is in force" ]' "$out"
+for _ in $(seq 1 100); do [ "$("$BIN" stats h 2>/dev/null | sed -n 's/^filter://p')" = policy ] && break; sleep 0.1; done
+check "the hub holds a pair of sets for its member" 'nft list table inet socketley_mesh_h | grep -q "set m0_4" && nft list table inet socketley_mesh_h | grep -q "ip daddr $AM .*@m0_4 accept"' \
+    "$(nft list table inet socketley_mesh_h 2>&1)"
+check "a node reaches the member's port the policy names, through the hub" 'tcp 20 "$AM" 8080 inc' "$(nft list table inet socketley_mesh_h 2>&1 | tail -20)"
+check "and not the member's other port, which the member could not have refused" '! tcp 2 "$AM" 8081 inc' ""
+check "the member reaches the hub's port the policy names" 'tcp 10 "$AH" 9090 inm' ""
+check "and not the hub's other port" '! tcp 2 "$AH" 9091 inm' ""
+check "the member reaches the other node's port through the hub" 'tcp 10 "$AC" 7070 inm' "$(ccli stats c 2>&1 | grep filter)"
+check "and not that node's other port, which that node refuses" '! tcp 2 "$AC" 7071 inm' ""
+"$BIN" home policy clear >/dev/null 2>&1
+for _ in $(seq 1 100); do [ "$("$BIN" stats h 2>/dev/null | sed -n 's/^filter://p')" = open ] && break; sleep 0.1; done
+check "with the policy cleared the member's other port is reached again" 'tcp 20 "$AM" 8081 inc' ""
+kill $SV 2>/dev/null
 
 # ─── a member whose app made its own key ───
 OWN=$(wg genkey | wg pubkey)

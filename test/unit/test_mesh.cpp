@@ -469,3 +469,151 @@ TEST_CASE("whois: a reader looks an address up, an IPv4 peer of an IPv6 socket t
     else
         ::setenv("HOME", home_before.c_str(), 1);
 }
+
+// ─── the registry on the disk: a snapshot and a journal of the lines each change took and added ───
+
+namespace
+{
+
+registry small_registry()
+{
+    registry r;
+    r.prefix4 = block("100.71.0.0/16");
+    r.prefix6 = block("fd7a:115c:a1e0:ab12::/64");
+    r.next_id = 1;
+    return r;
+}
+
+void add_node(registry& r, const char* name)
+{
+    node_record n;
+    REQUIRE(r.allocate(n.v4, n.v6, 1000));
+    n.id = r.next_id++;
+    n.name = name;
+    n.machine = key_n(static_cast<uint8_t>(n.id));
+    n.node = key_n(static_cast<uint8_t>(100 + n.id));
+    r.nodes.push_back(n);
+}
+
+std::string temp_dir()
+{
+    char dir[] = "/tmp/socketley-registry-XXXXXX";
+    REQUIRE(::mkdtemp(dir) != nullptr);
+    return dir;
+}
+
+}   // namespace
+
+TEST_CASE("registry store: each change is a few journal records, and a start replays them over the snapshot")
+{
+    const std::string dir = temp_dir();
+    std::string why;
+    {
+        registry r = small_registry();
+        registry_store s;
+        REQUIRE_MESSAGE(s.create(dir, r, why), why);
+        const auto snapshot_size = std::filesystem::file_size(dir + "/registry");
+        add_node(r, "a");
+        REQUIRE_MESSAGE(s.save(r, why), why);
+        // The network line (its next id) goes and comes, and the node's line comes.
+        CHECK(s.journal_records() == 3);
+        add_node(r, "b");
+        REQUIRE(s.save(r, why));
+        r.node_by_name("a")->name = "ay";
+        REQUIRE(s.save(r, why));
+        CHECK(s.journal_records() == 8);
+        // Nothing changed is nothing written, and the snapshot was not rewritten by any of it.
+        REQUIRE(s.save(r, why));
+        CHECK(s.journal_records() == 8);
+        CHECK(std::filesystem::file_size(dir + "/registry") == snapshot_size);
+    }
+    registry back;
+    registry_store s;
+    bool existed = false;
+    REQUIRE_MESSAGE(s.open(dir, back, existed, why), why);
+    CHECK(existed);
+    REQUIRE(back.nodes.size() == 2);
+    CHECK(back.node_by_name("ay") != nullptr);
+    CHECK(back.node_by_name("a") == nullptr);
+    CHECK(back.node_by_name("b") != nullptr);
+    CHECK(back.next_id == 3);
+    CHECK(s.journal_records() == 8);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("registry store: a torn last record is the change that was never answered, and the ones before it stay")
+{
+    const std::string dir = temp_dir();
+    std::string why;
+    {
+        registry r = small_registry();
+        registry_store s;
+        REQUIRE(s.create(dir, r, why));
+        add_node(r, "a");
+        REQUIRE(s.save(r, why));
+        add_node(r, "b");
+        REQUIRE(s.save(r, why));
+    }
+    // The last bytes of the journal lost, as a crash in the middle of a write leaves it.
+    const std::string j = dir + "/registry.journal";
+    std::filesystem::resize_file(j, std::filesystem::file_size(j) - 5);
+    registry back;
+    registry_store s;
+    bool existed = false;
+    REQUIRE_MESSAGE(s.open(dir, back, existed, why), why);
+    // b's line was the last record; the network line's change before it was whole, and a registry still reads.
+    CHECK(back.node_by_name("a") != nullptr);
+    CHECK(back.node_by_name("b") == nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("registry store: past its bound the journal is folded into the snapshot, and records a snapshot holds change nothing")
+{
+    const std::string dir = temp_dir();
+    std::string why;
+    registry r = small_registry();
+    {
+        registry_store s;
+        REQUIRE(s.create(dir, r, why));
+        add_node(r, "a");
+        REQUIRE(s.save(r, why));
+        for (int i = 0; i < 300 && s.journal_records() != 0; ++i)
+        {
+            r.node_by_name("a")->expires = 2000 + i;
+            REQUIRE(s.save(r, why));
+        }
+        // Two records a change: the fold came at 512.
+        CHECK(s.journal_records() == 0);
+        r.node_by_name("a")->expires = 9999;
+        REQUIRE(s.save(r, why));
+        add_node(r, "b");
+        REQUIRE(s.save(r, why));
+        CHECK(s.journal_records() == 5);
+    }
+    {
+        registry back;
+        registry_store s;
+        bool existed = false;
+        REQUIRE_MESSAGE(s.open(dir, back, existed, why), why);
+        REQUIRE(back.nodes.size() == 2);
+        CHECK(back.node_by_name("a")->expires == 9999);
+    }
+    // A crash between the snapshot and the fresh journal: the snapshot holds what the journal still beside it says.
+    REQUIRE(socketley::replace_file(dir + "/registry", r.render(), socketley::durability::none, nullptr));
+    registry back;
+    registry_store s;
+    bool existed = false;
+    REQUIRE_MESSAGE(s.open(dir, back, existed, why), why);
+    REQUIRE(back.nodes.size() == 2);
+    CHECK(back.node_by_name("a")->expires == 9999);
+    CHECK(back.next_id == 3);
+    CHECK(back.render() == r.render());
+
+    // A file at the journal's name that is none is a refusal, not a registry begun again from the snapshot.
+    REQUIRE(socketley::replace_file(dir + "/registry.journal", "not a journal at all", socketley::durability::none, nullptr));
+    registry_store other;
+    registry none;
+    CHECK_FALSE(other.open(dir, none, existed, why));
+    CHECK(why.find("is not this registry's journal") != std::string::npos);
+    std::filesystem::remove_all(dir);
+}

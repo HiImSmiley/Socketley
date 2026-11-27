@@ -132,6 +132,9 @@ private:
     file_stamp m_policy_stamp;
     std::string m_policy_error;
     registry m_reg;
+    registry_store m_store;
+    socketley::appending_file m_audit;
+    uint64_t m_audit_events{0};
     noise::keypair m_key;
     std::unique_ptr<control_front> m_front;
     std::unique_ptr<socketley::idp::session_verifier> m_idp;

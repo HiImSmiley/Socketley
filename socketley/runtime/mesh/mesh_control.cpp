@@ -198,15 +198,17 @@ bool control_run::start(std::string& why)
     }
     m_registry_path = m_dir + "/registry";
     bool existed = false;
-    if (!m_reg.load(m_registry_path, existed, why))
+    if (!m_store.open(m_dir, m_reg, existed, why))
         return false;
     if (!existed)
     {
-        if (!m_reg.create(m_owner.get_prefixes(), why) || !m_reg.save(m_registry_path, why))
+        if (!m_reg.create(m_owner.get_prefixes(), why) || !m_store.create(m_dir, m_reg, why))
             return false;
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a new network, " + block_text(m_reg.prefix4) + " and " +
                   block_text(m_reg.prefix6)).c_str());
     }
+    m_audit.set_label("the audit log");
+    m_audit.set_path(m_dir + "/audit.log");
     load_policy();
     if (!m_owner.get_idp().empty())
     {
@@ -488,7 +490,7 @@ std::string control_run::stats() const
 
 bool control_run::save(std::string& why)
 {
-    if (m_reg.save(m_registry_path, why))
+    if (m_store.save(m_reg, why))
         return true;
     LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the registry could not be written: " + why).c_str());
     return false;
