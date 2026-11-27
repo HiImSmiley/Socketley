@@ -53,6 +53,8 @@ public:
     bool connecting() const { return !m_srv.empty() && !m_upgraded; }
     bool is_upgraded() const { return m_upgraded; }
     bool idle() const { return m_srv.empty(); }
+    // The connection, for what it has not written and its socket's round trip; null while there is none.
+    std::shared_ptr<http::server_conn> transport() const { return conn(); }
     // The address the connection reached; false while there is none.
     bool far_address(sockaddr_storage& out) const;
     void close();

@@ -11,7 +11,6 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <openssl/ssl.h>
 #include <netinet/in.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -156,20 +155,6 @@ std::string forwarded_head(std::string_view head, bool drop_authorization)
 struct front_conn : http::server_conn
 {
     std::shared_ptr<link> l;
-};
-
-struct upstream_conn : http::server_conn
-{
-    std::shared_ptr<link> l;
-    SSL* ssl{nullptr};
-    bool handshaken{false};
-    std::string head;
-    int64_t dialled_at{wall::now_sec()};
-    ~upstream_conn() override
-    {
-        if (ssl)
-            SSL_free(ssl);
-    }
 };
 
 }   // namespace
@@ -503,7 +488,7 @@ void tunnel_run::stop()
     if (m_dial)
         m_dial->srv.stop();
     if (m_up)
-        m_up->srv.stop();
+        m_up->dial.stop();
     if (m_local)
         m_local->srv.stop();
     for (auto& [name, u] : m_udp)
@@ -543,7 +528,7 @@ void tunnel_run::on_cqe(struct io_uring_cqe* cqe)
     if (m_udp_ports.on_cqe(req, cqe->res, m_stopped))
         return;
     if ((m_front && m_front->srv.on_cqe(req, cqe)) || (m_dial && m_dial->srv.on_cqe(req, cqe)) ||
-        (m_up && m_up->srv.on_cqe(req, cqe)) || (m_local && m_local->srv.on_cqe(req, cqe)))
+        (m_up && m_up->dial.on_cqe(req, cqe)) || (m_local && m_local->srv.on_cqe(req, cqe)))
         return;
     for (auto& [name, h] : m_listeners)
         if (h->srv.on_cqe(req, cqe))
@@ -571,11 +556,13 @@ void tunnel_run::tick()
     const int64_t now = wall::now_sec();
     // The links gathered first, since a ping or a close below changes the connections they are found among.
     std::vector<std::shared_ptr<link>> links;
-    http::conn_server& transports = m_edge ? m_front->srv : m_up->srv;
-    transports.for_each([&](const std::shared_ptr<http::server_conn>& c) {
-        if (auto& l = m_edge ? static_cast<front_conn&>(*c).l : static_cast<upstream_conn&>(*c).l)
-            links.push_back(l);
-    });
+    if (m_edge)
+        m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
+            if (auto& l = static_cast<front_conn&>(*c).l)
+                links.push_back(l);
+        });
+    else if (m_edge_link)
+        links.push_back(m_edge_link);
     // Every link pinged while it is quiet, and one that answers nothing for long given up.
     for (const auto& l : links)
     {
@@ -592,8 +579,10 @@ void tunnel_run::tick()
             LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": the link " +
                       (m_edge ? "of \"" + l->who + "\"" : "to " + m_host) + " was silent for " +
                       std::to_string(mux::silent_limit_s) + " s and is closed").c_str());
-            if (auto t = l->transport.lock())
-                transports.close_conn(t);
+            if (!m_edge)
+                m_up->dial.close();
+            else if (auto t = l->transport.lock())
+                m_front->srv.close_conn(t);
             continue;
         }
         if (now - l->last_ping >= mux::ping_every_s)
@@ -620,18 +609,13 @@ void tunnel_run::tick()
     else
     {
         // A dial whose upgrade never came would hold the agent off the edge for good, since a new dial waits for none.
-        std::vector<std::shared_ptr<http::server_conn>> unanswered;
-        m_up->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
-            if (const auto& u = static_cast<const upstream_conn&>(*c); !u.l && now - u.dialled_at > answer_limit)
-                unanswered.push_back(c);
-        });
-        for (const auto& c : unanswered)
+        if (m_up->dial.connecting() && now - m_dialled_at > answer_limit)
         {
             LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": " + m_host + " did not answer within " +
                       std::to_string(answer_limit) + " s; dialling again").c_str());
-            m_up->srv.close_conn(c);
+            m_up->dial.close();
         }
-        if (m_up->srv.empty() && now >= m_next_dial)
+        if (m_up->dial.idle() && now >= m_next_dial)
             dial_edge();
     }
     // The legs keep their streams open, so no sweep closes them; what a burst left in a quiet one is given back.
@@ -642,7 +626,7 @@ void tunnel_run::tick()
     if (m_local)
         m_local->srv.trim(now);
     if (m_up)
-        m_up->srv.trim(now);
+        m_up->dial.trim(now);
     tend_udp(now);
     arm_tick();
 }
@@ -693,24 +677,8 @@ void tunnel_run::flush_link(link& l)
         m_front->srv.flush(t);
         return;
     }
-    auto& u = static_cast<upstream_conn&>(*t);
-    if (u.ssl)
-    {
-        size_t at = 0;
-        while (at < l.out.size())
-        {
-            const int n = tls_context::ssl_write(u.ssl, l.out.data() + at,
-                                                 static_cast<int>(std::min<size_t>(l.out.size() - at, 1 << 16)));
-            if (n <= 0)
-                break;
-            at += static_cast<size_t>(n);
-        }
-        l.out.erase(0, at);
-        tls_context::take_out(u.ssl, u.out);
-    }
-    else
-        hand_over(u.out);
-    m_up->srv.flush(t);
+    m_up->dial.send(l.out);
+    l.out.clear();
 }
 
 void tunnel_run::end_link(link& l, std::string_view why)
@@ -762,8 +730,7 @@ std::string tunnel_run::stats() const
         m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
             links += static_cast<front_conn&>(*c).l ? 1 : 0;
         });
-    if (m_up)
-        links += m_up->srv.empty() ? 0 : 1;
+    links += m_edge_link ? 1 : 0;
     // The agents expected linked and those that are, so an alert can say one is gone.
     const size_t joined = static_cast<size_t>(std::count_if(m_agents.begin(), m_agents.end(),
                                                             [](const agent& a) { return a.joined; }));
@@ -990,13 +957,7 @@ void tunnel_run::tend_udp(int64_t now)
 
 link* tunnel_run::edge_link()
 {
-    link* out = nullptr;
-    if (m_up)
-        m_up->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
-            if (auto& l = static_cast<upstream_conn&>(*c).l; l && !out)
-                out = l.get();
-        });
-    return out;
+    return m_edge_link.get();
 }
 
 size_t tunnel_run::flow_count() const
@@ -1703,144 +1664,52 @@ void tunnel_run::gate(leg_hooks& h, const std::shared_ptr<leg>& g)
 
 // ─── The agent ──────────────────────────────────────────────────────────────
 
-upstream_hooks::upstream_hooks(tunnel_run& r) : run(r), srv(r.m_loop, &r, r.m_owner, *this, 4) {}
+upstream_hooks::upstream_hooks(tunnel_run& r) : run(r), dial(r.m_loop, &r, r.m_owner, *this) {}
 
-std::shared_ptr<http::server_conn> upstream_hooks::make_conn()
+void upstream_hooks::upgraded(std::string_view head, std::string_view rest)
 {
-    return std::make_shared<upstream_conn>();
+    run.edge_upgraded(head, rest);
 }
 
-void upstream_hooks::connected(const std::shared_ptr<http::server_conn>& c, int res)
+void upstream_hooks::data(std::string_view bytes)
 {
-    if (res < 0)
-    {
-        LOG_INFO(("tunnel " + std::string(run.m_owner.get_name()) + ": " + run.m_host + " could not be reached: " +
-                  std::strerror(-res)).c_str());
-        return;
-    }
-    auto& u = static_cast<upstream_conn&>(*c);
-    const std::string request = "GET /.tunnel HTTP/1.1\r\nHost: " + run.m_path_host + "\r\nUpgrade: " +
-                                std::string(upgrade_token) + "\r\nConnection: Upgrade\r\nAuthorization: " +
-                                (run.m_joining ? "Tunnel-Join " : "Tunnel ") + run.m_credential + "\r\n\r\n";
-    if (run.m_scheme == "https")
-    {
-        u.ssl = run.m_tls.create_ssl_client(run.m_host);
-        if (!u.ssl)
-        {
-            srv.close_conn(c);
-            return;
-        }
-        tls_context::do_handshake(u.ssl);
-        u.head = request;   // held until the handshake is done
-        tls_context::take_out(u.ssl, u.out);
-        return;
-    }
-    u.out += request;
+    if (run.m_edge_link)
+        run.from_edge(bytes);
 }
 
-void upstream_hooks::serve(const std::shared_ptr<http::server_conn>& c)
+void upstream_hooks::refused(std::string_view status_line, std::string_view body)
 {
-    auto& u = static_cast<upstream_conn&>(*c);
-    std::string plain;
-    if (!u.ssl)
-    {
-        plain = c->in.take();
-        run.from_edge(c, std::move(plain));
-        return;
-    }
-    if (tls_context::bio_write_in(u.ssl, c->in.data(), static_cast<int>(c->in.size())) < 0)
-    {
-        c->in.clear();
-        srv.close_conn(c);
-        return;
-    }
-    c->in.clear();
-    if (!u.handshaken)
-    {
-        const int h = tls_context::do_handshake(u.ssl);
-        if (h < 0)
-        {
-            LOG_INFO(("tunnel " + std::string(run.m_owner.get_name()) + ": the TLS handshake with " + run.m_host +
-                      " failed").c_str());
-            srv.close_conn(c);
-            return;
-        }
-        if (h == 1)
-        {
-            u.handshaken = true;
-            const std::string request = std::move(u.head);
-            u.head.clear();
-            if (tls_context::ssl_write(u.ssl, request.data(), static_cast<int>(request.size())) <= 0)
-            {
-                srv.close_conn(c);
-                return;
-            }
-        }
-    }
-    char buf[16384];
-    bool closed = false;
-    while (u.handshaken)
-    {
-        const int n = tls_context::ssl_read(u.ssl, buf, sizeof buf);
-        if (n > 0)
-            plain.append(buf, static_cast<size_t>(n));
-        else
-        {
-            closed = n < 0;
-            break;
-        }
-    }
-    tls_context::take_out(u.ssl, u.out);
-    if (!plain.empty())
-        run.from_edge(c, std::move(plain));
-    if (closed && !c->dead)
-        srv.close_conn(c);
+    LOG_WARN(("tunnel " + std::string(run.m_owner.get_name()) + ": the edge refused: " + std::string(status_line) + " " +
+              std::string(body.substr(0, 200))).c_str());
 }
 
-bool upstream_hooks::written(const std::shared_ptr<http::server_conn>& c)
+void upstream_hooks::gone(std::string_view why)
 {
-    if (const auto& l = static_cast<upstream_conn&>(*c).l; l && !l->parked.empty())
-        run.link_drained(*l);
-    return false;
-}
-
-void upstream_hooks::closing(const std::shared_ptr<http::server_conn>& c)
-{
-    auto& u = static_cast<upstream_conn&>(*c);
-    if (u.l)
+    if (why != "refused")
+        LOG_INFO(("tunnel " + std::string(run.m_owner.get_name()) + ": " + std::string(why)).c_str());
+    if (run.m_edge_link)
     {
-        std::shared_ptr<link> l = std::move(u.l);
+        std::shared_ptr<link> l = std::move(run.m_edge_link);
         run.drop_link(*l);
     }
     run.edge_gone();
 }
 
+void upstream_hooks::drained()
+{
+    if (run.m_edge_link && !run.m_edge_link->parked.empty())
+        run.link_drained(*run.m_edge_link);
+}
+
 bool tunnel_run::start_agent(std::string& why)
 {
-    const std::string_view to = m_owner.get_to();
-    m_scheme = to.starts_with("https://") ? "https" : "http";
-    std::string_view rest = to.substr(m_scheme.size() + 3);
-    rest = rest.substr(0, rest.find('/'));
-    m_path_host = std::string(rest);
-    const size_t colon = rest.rfind(':');
-    uint32_t port = m_scheme == "https" ? 443 : 80;
-    if (colon != std::string_view::npos && rest.find(']') == std::string_view::npos)
+    m_up = std::make_unique<upstream_hooks>(*this);
+    if (!m_up->dial.target(m_owner.get_to(), why))
     {
-        const std::string_view p = rest.substr(colon + 1);
-        if (std::from_chars(p.data(), p.data() + p.size(), port).ec != std::errc{} || port == 0 || port > 65535)
-        {
-            why = "--to has no port that is one: " + std::string(to);
-            return false;
-        }
-        rest = rest.substr(0, colon);
-    }
-    m_host = std::string(rest);
-    m_port = static_cast<uint16_t>(port);
-    if (m_scheme == "https" && !m_tls.init_client())
-    {
-        why = "no TLS client could be made";
+        why = "--to: " + why;
         return false;
     }
+    m_host = m_up->dial.host();
     std::string_view list = m_owner.get_offers();
     while (!list.empty())
     {
@@ -1866,7 +1735,6 @@ bool tunnel_run::start_agent(std::string& why)
         why = "neither a key from an earlier join nor --join";
         return false;
     }
-    m_up = std::make_unique<upstream_hooks>(*this);
     m_local = std::make_unique<leg_hooks>(*this, std::string(), service{});
     dial_edge();
     return true;
@@ -1874,92 +1742,55 @@ bool tunnel_run::start_agent(std::string& why)
 
 void tunnel_run::dial_edge()
 {
-    if (m_stopped || !m_up->srv.empty())
+    if (m_stopped || !m_up->dial.idle())
         return;
-    std::vector<async_resolver::address> addrs;
-    endpoint ep;
-    if (!literal_endpoint(m_host == "localhost" ? std::string("127.0.0.1") : m_host, m_port, ep))
-    {
-        // Asked again at the next tick until the resolver has an answer.
-        const auto st = m_resolver.lookup(m_host, AF_UNSPEC, addrs);
-        if (st == async_resolver::state::pending)
-            return;
-        if (st == async_resolver::state::failed || addrs.empty())
-        {
-            LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": " + m_host + " does not resolve").c_str());
-            edge_gone();
-            return;
-        }
-        ep = addrs.front();
-        async_resolver::set_port(ep, m_port);
-    }
-    std::string why;
-    if (!m_up->srv.dial(ep.addr, ep.len, why))
-    {
-        LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": " + m_host + ": " + why).c_str());
-        edge_gone();
-    }
+    m_dialled_at = wall::now_sec();
+    // While the name resolves nothing is begun, and the next tick asks again.
+    m_up->dial.dial("GET /.tunnel HTTP/1.1\r\nUpgrade: " + std::string(upgrade_token) +
+                    "\r\nConnection: Upgrade\r\nAuthorization: " + (m_joining ? "Tunnel-Join " : "Tunnel ") +
+                    m_credential + "\r\n");
 }
 
-void tunnel_run::from_edge(const std::shared_ptr<http::server_conn>& c, std::string plain)
+void tunnel_run::edge_upgraded(std::string_view head, std::string_view rest)
 {
-    auto& u = static_cast<upstream_conn&>(*c);
-    if (!u.l)
+    // A join's answer carries the key every later connection uses.
+    if (m_joining)
     {
-        u.head += plain;
-        const size_t end = u.head.find("\r\n\r\n");
-        if (end == std::string::npos)
+        const std::string_view key = header_of(head, "tunnel-key");
+        std::string name, secret;
+        if (!split_credential(key, name, secret))
         {
-            if (u.head.size() > max_head)
-                m_up->srv.close_conn(c);
+            m_up->dial.close();
             return;
         }
-        const std::string head = u.head.substr(0, end + 2);
-        std::string rest = u.head.substr(end + 4);
-        u.head.clear();
-        if (!head.starts_with("HTTP/1.1 101"))
-        {
-            const std::string line = head.substr(0, head.find("\r\n"));
-            LOG_WARN(("tunnel " + std::string(m_owner.get_name()) + ": the edge refused: " + line + " " +
-                      rest.substr(0, 200)).c_str());
-            m_up->srv.close_conn(c);
-            return;
-        }
-        // A join's answer carries the key every later connection uses.
-        if (m_joining)
-        {
-            const std::string_view key = header_of(head, "tunnel-key");
-            std::string name, secret;
-            if (!split_credential(key, name, secret))
-            {
-                m_up->srv.close_conn(c);
-                return;
-            }
-            const std::string path = agent_key_path(m_owner.get_name());
-            std::error_code ec;
-            std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-            if (!socketley::replace_file(path, std::string(key) + "\n", socketley::durability::data, nullptr, 0600))
-                LOG_ERROR(("tunnel " + std::string(m_owner.get_name()) + ": the key could not be kept in " + path +
-                           "; the next connection cannot join again").c_str());
-            m_credential = std::string(key);
-            m_joining = false;
-            LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": joined " + m_host).c_str());
-        }
-        u.l = std::make_shared<link>(*this, link::kind::edge, m_host, c);
-        ++m_c.links;
-        m_backoff.reset();
-        std::string names;
-        for (const auto& [name, addr] : m_offers)
-            names += (names.empty() ? "" : ",") + name;
-        u.l->s.hello({{"agent", std::string(m_owner.get_name())}, {"offers", names}}, u.l->out);
-        plain = std::move(rest);
+        const std::string path = agent_key_path(m_owner.get_name());
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        if (!socketley::replace_file(path, std::string(key) + "\n", socketley::durability::data, nullptr, 0600))
+            LOG_ERROR(("tunnel " + std::string(m_owner.get_name()) + ": the key could not be kept in " + path +
+                       "; the next connection cannot join again").c_str());
+        m_credential = std::string(key);
+        m_joining = false;
+        LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": joined " + m_host).c_str());
     }
-    std::shared_ptr<link> l = u.l;
+    m_edge_link = std::make_shared<link>(*this, link::kind::edge, m_host, m_up->dial.transport());
+    ++m_c.links;
+    m_backoff.reset();
+    std::string names;
+    for (const auto& [name, addr] : m_offers)
+        names += (names.empty() ? "" : ",") + name;
+    m_edge_link->s.hello({{"agent", std::string(m_owner.get_name())}, {"offers", names}}, m_edge_link->out);
+    from_edge(rest);
+}
+
+void tunnel_run::from_edge(std::string_view plain)
+{
+    std::shared_ptr<link> l = m_edge_link;
     l->last_heard = wall::now_sec();
     if (!plain.empty() && !l->s.feed(plain, l->out))
     {
         LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": the edge broke the protocol: " + l->s.error()).c_str());
-        m_up->srv.close_conn(c);
+        m_up->dial.close();
         return;
     }
     flush_link(*l);

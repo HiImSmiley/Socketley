@@ -18,12 +18,11 @@
 #include "tunnel_registry.h"
 #include "../../shared/net/udp_port.h"
 #include "../../shared/net/reconnect_policy.h"
-#include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
-#include "../../shared/net/async_resolver.h"
+#include "../../shared/net/upgrade_dial.h"
 #include "tunnel_upgrade.h"
 #include "../../shared/net/link_mux.h"
 #include "../../shared/util/said_once.h"
@@ -184,20 +183,19 @@ public:
     void closing(const std::shared_ptr<http::server_conn>& c) override;
 };
 
-// The agent's connection to the edge.
-class upstream_hooks : public http::conn_hooks
+// The agent's connection to the edge, an upgrade_dial's.
+class upstream_hooks : public net::upgrade_dial::events
 {
 public:
     explicit upstream_hooks(tunnel_run& run);
     tunnel_run& run;
-    http::conn_server srv;
+    net::upgrade_dial dial;
 
-    std::shared_ptr<http::server_conn> make_conn() override;
-    void serve(const std::shared_ptr<http::server_conn>& c) override;
-    bool written(const std::shared_ptr<http::server_conn>& c) override;
-    bool keeps_open(const http::server_conn&) const override { return true; }
-    void closing(const std::shared_ptr<http::server_conn>& c) override;
-    void connected(const std::shared_ptr<http::server_conn>& c, int res) override;
+    void upgraded(std::string_view head, std::string_view rest) override;
+    void data(std::string_view bytes) override;
+    void refused(std::string_view status_line, std::string_view body) override;
+    void gone(std::string_view why) override;
+    void drained() override;
 };
 
 class tunnel_run : public io_handler
@@ -291,7 +289,9 @@ private:
     bool start_agent(std::string& why);
     void dial_edge();
     // What the edge said in plaintext, its 101 first and then the link's frames.
-    void from_edge(const std::shared_ptr<http::server_conn>& c, std::string plain);
+    // The edge's 101: a join's key kept, the link made and its hello sent; then the bytes after it.
+    void edge_upgraded(std::string_view head, std::string_view rest);
+    void from_edge(std::string_view plain);
     void edge_gone();
 
     tunnel_instance& m_owner;
@@ -386,10 +386,10 @@ private:
     std::unique_ptr<upstream_hooks> m_up;
     std::unique_ptr<leg_hooks> m_local;
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_offers;
-    std::string m_scheme, m_host, m_path_host;
-    uint16_t m_port{0};
-    tls_context m_tls;
-    socketley::async_resolver m_resolver;
+    // The edge's host, as --to names it, and the link to it once upgraded.
+    std::string m_host;
+    std::shared_ptr<link> m_edge_link;
+    int64_t m_dialled_at{0};
     std::string m_credential;
     bool m_joining{false};
     int64_t m_next_dial{0};
