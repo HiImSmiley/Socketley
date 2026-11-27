@@ -58,12 +58,11 @@ ftp_put "$T/f.txt" by-ftp.txt
 line() { "$BIN" whonotify audit 500 --json 2>/dev/null | grep "\"key\":\"$1\"" | grep '"action":"create"' | head -1; }
 for _ in $(seq 1 50); do [ -n "$(line by-ftp.txt)" ] && [ -n "$(line by-smb.txt)" ] && break; sleep 0.1; done
 field() { sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" <<<"$(line "$1")"; }
-check "a file made over SMB is audited with its user" "$(field by-smb.txt user)" "$KA"
+# A person is named by the user's id on every protocol, whichever key or name signed in.
+check "a file made over SMB is audited with its user" "$(field by-smb.txt user)" ann
 check "its protocol" "$(field by-smb.txt protocol)" smb
 check "and the address it came from" "$(field by-smb.txt address | grep -c '^127\.0\.0\.1')" 1
-# Over FTP the user is named by its id in the credentials file (ann), over SMB by the access key it signed in with:
-# one person under two names in one audit, reported 2026-11-27 (BUILT.md); here only that FTP names someone.
-check "a file made over FTP is audited with a user" "$([ -n "$(field by-ftp.txt user)" ] && echo named)" named
+check "a file made over FTP is audited with the same user" "$(field by-ftp.txt user)" ann
 check "its protocol" "$(field by-ftp.txt protocol)" ftp
 check "and the address it came from" "$(field by-ftp.txt address | grep -c '^127\.0\.0\.1')" 1
 
