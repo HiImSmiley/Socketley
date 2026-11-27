@@ -5777,12 +5777,9 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
     const size_t head = room + read_head_size;
     w->compress = room && m_compress_send.algorithm && ((q.flags & read_request_compressed) || m_wan);
     // A buffer of a sent answer's when one is kept (spare_buffers, H8): no fault-and-zero of a fresh MiB per READ.
-    // Room for what the file has past the offset, not for what was asked: a client reads a file of 4 KiB with its
-    // read size of 4 or 8 MiB.
-    const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(q.length, size - q.offset));
     auto buf = std::make_shared<std::string>();
-    socketley::spare::take(*buf, head + want);
-    buf->resize_and_overwrite(head + want, [](char*, size_t n) { return n; });
+    socketley::spare::take(*buf, head + q.length);
+    buf->resize_and_overwrite(head + q.length, [](char*, size_t n) { return n; });
     char* dst = buf->data() + head;
     auto alive = m_alive;
     const auto give = [this, alive, q, r, buf, room, head](fs::fs_err e, uint32_t got)
@@ -5807,7 +5804,7 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
         buf->resize(head + got);
         r(status::success, answer_body(std::move(*buf), room));
     };
-    if (!read_open(*o, q.offset, want, dst, give))
+    if (!read_open(*o, q.offset, q.length, dst, give))
         r(status::file_closed, {});
 }
 
