@@ -35036,6 +35036,33 @@ The SOCKETLEY_CONFIG environment variable can name another path.
 .I ~/.config/socketley/types/*.toml
 The manifests of registered types, read at daemon startup; see
 .BR "REGISTERED TYPES" .
+.TP
+.I <dir>/.fs/
+A storage's network drives' own state, beside its buckets, mode
+.BR 0700 :
+.I handles.<shard>
+(the durable and persistent opens a restart keeps),
+.I fh.key
+(the key its NFS file handles are sealed with,
+.BR 0600 ;
+removed, every client's handles are stale),
+.I tree_moves/
+(a folder's rename a crash cut short, ended at the next start),
+.I snapshots
+(the share snapshots),
+.I audit.<shard>
+(the drives' audit ring) and
+.I nc\-login/
+(Nextcloud sign-ins under way).
+.TP
+.I <dir>/.ssh/
+The SFTP host keys
+.I host_ed25519
+and
+.IR host_rsa ,
+made at the first start with
+.BR \-\-sftp ;
+the same on every shard and kept over restarts.
 .SS THE IPC SOCKET
 Every
 .B socketley
@@ -36976,6 +37003,35 @@ front-end proxy
 network path. A socketley
 .B proxy
 can play that part.
+.SS Network drives
+A storage's drives (SMB, NFS, SFTP, FTP, WebDAV) are its buckets seen as files, and some of what a file system
+does has no form in an object store yet.
+.PP
+.B "A folder is not renamed in a bucket that keeps versions."
+Over SMB the rename is answered STATUS_NOT_SUPPORTED and over NFS NFS4ERR_NOTSUPP,
+because it would copy every key below the folder into a new version. A file's rename there is made, as a copy.
+.PP
+.B "A file keeps no DACL of its own."
+A Security Descriptor is computed from the share's rights; one a client sets, or gives at a CREATE, is taken only
+when it says what those rights already do, and refused (STATUS_ACCESS_DENIED) otherwise.
+.PP
+.B "A write over S3 or WebDAV can wait for a drive's client."
+A PUT over a file a client caches the writes of (a SMB lease with W) or holds an NFS delegation of waits for that
+cache to be given up, at most 35 seconds, as Windows waits for a break; a client that never answers holds it that long.
+.PP
+.B "SMB over QUIC signs as over TCP."
+TRANSPORT_CAPABILITIES is not answered, so a client signs on a QUIC connection as it would on TCP, whatever QUIC
+already protects.
+.PP
+.B "Persistent handles live on one node."
+A continuously available share keeps its handles through a worker's restart on the node that holds them
+.RI ( <dir>/.fs/handles.<shard> );
+another node of a cluster does not take them over.
+.PP
+.B "What is not yet tried with the real client."
+Windows' SMB Multichannel over two interfaces, IAKerb without a way to the KDC, SMB over QUIC from Windows 11, the
+Finder and Time Machine have run against smbtorture, Samba's and the kernel's clients only.
+
 .SH EXIT STATUS
 .TP
 .B 0

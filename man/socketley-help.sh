@@ -579,6 +579,14 @@ cli_commands() {
     echo -e "  ${CYAN}socketley idp-ssh auth revoke alice${NC}"
     echo ""
 
+    echo -e "${BOLD}idp-user <idp> drive-password <user> add <label> | revoke <label> | list${NC}"
+    echo "  A password for one device of a person's at the network drives of every"
+    echo "  storage with --idp (SMB, SFTP, WebDAV), printed once (24 characters); revoked,"
+    echo "  that device's open sessions end within the minute. Signing out everywhere,"
+    echo "  a new password and disabling the account end them all."
+    echo -e "  ${CYAN}socketley idp-user auth drive-password alice add laptop${NC}"
+    echo ""
+
     echo -e "${BOLD}<db> backup <file>${NC}"
     echo "  A db runtime's documents written into one file while it serves."
     echo -e "  ${CYAN}socketley data backup /var/backups/data.dbbackup${NC}"
