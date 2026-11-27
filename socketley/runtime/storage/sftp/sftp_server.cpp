@@ -1267,8 +1267,23 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
         return;
     }
     auto alive = m_alive;
+    // A folder has no object its times or mode are kept in: they are taken and not kept, as the share's own are
+    // (rclone sets a folder's modify time after it copied into it, and fails the copy on a refusal).
+    const auto refused = [this, alive, q, t](fs::fs_err e)
+    {
+        if (e != fs::fs_err::not_found)
+        {
+            status_of(q, e);
+            return;
+        }
+        m_store.stat(m_who, t.share, t.key, [this, alive, q](fs::node n)
+        {
+            if (*alive)
+                status_of(q, n.err == fs::fs_err::ok && n.directory ? fs::fs_err::ok : fs::fs_err::not_found);
+        });
+    };
     // Last the mode and owners, kept in the fs part (`chmod`, `chown`, `rsync -a`).
-    const auto finish = [this, alive, q, t, a]()
+    const auto finish = [this, alive, q, t, a, refused]()
     {
         if (!a.has_perms && !a.has_ids)
         {
@@ -1276,13 +1291,17 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
             return;
         }
         m_store.set_posix(m_who, t.share, t.key, a.has_perms, a.perms, a.has_ids, a.uid, a.gid,
-                          [this, alive, q](fs::fs_err e)
+                          [this, alive, q, refused](fs::fs_err e)
         {
-            if (*alive)
-                status_of(q, e == fs::fs_err::not_supported ? fs::fs_err::ok : e);
+            if (!*alive)
+                return;
+            if (e == fs::fs_err::ok || e == fs::fs_err::not_supported)
+                status(q, fx_ok);
+            else
+                refused(e);
         });
     };
-    const auto times = [this, alive, q, t, a, finish]()
+    const auto times = [this, alive, q, t, a, finish, refused]()
     {
         if (!a.has_times || (!a.atime && !a.mtime))
         {
@@ -1291,7 +1310,7 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
         }
         // The access time kept, and the modify time as the file's from now on (scp -p, rsync -t over sshfs, sftp's put
         // -p, WinSCP): the object's x-amz-meta-mtime, which every protocol and S3 show.
-        const auto written = [this, alive, q, t, a, finish]()
+        const auto written = [this, alive, q, t, a, finish, refused]()
         {
             if (!a.mtime)
             {
@@ -1299,12 +1318,12 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
                 return;
             }
             m_store.set_written(m_who, t.share, t.key, fs::filetime_of_seconds(a.mtime), 0,
-                                [this, alive, q, finish](fs::fs_err e)
+                                [this, alive, q, finish, refused](fs::fs_err e)
             {
                 if (!*alive)
                     return;
                 if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
-                    status_of(q, e);
+                    refused(e);
                 else
                     finish();
             });
@@ -1320,12 +1339,12 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
             fs::time_set both;
             both.with(fs::time_accessed, fs::filetime_of_seconds(a.atime))
                 .with(fs::time_written, fs::filetime_of_seconds(a.mtime));
-            m_store.set_times(m_who, t.share, t.key, both, [this, alive, q, finish](fs::fs_err e)
+            m_store.set_times(m_who, t.share, t.key, both, [this, alive, q, finish, refused](fs::fs_err e)
             {
                 if (!*alive)
                     return;
                 if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
-                    status_of(q, e);
+                    refused(e);
                 else
                     finish();
             });
@@ -1333,12 +1352,12 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
         }
         fs::time_set at;
         at.with(fs::time_accessed, fs::filetime_of_seconds(a.atime));
-        m_store.set_basics(m_who, t.share, t.key, at, false, 0, [this, alive, q, written](fs::fs_err e)
+        m_store.set_basics(m_who, t.share, t.key, at, false, 0, [this, alive, q, written, refused](fs::fs_err e)
         {
             if (!*alive)
                 return;
             if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
-                status_of(q, e);
+                refused(e);
             else
                 written();
         });

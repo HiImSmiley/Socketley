@@ -35,14 +35,16 @@ for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" !=
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 export RCLONE_CONFIG_SKL_TYPE=sftp RCLONE_CONFIG_SKL_HOST=127.0.0.1 RCLONE_CONFIG_SKL_PORT="$PF" \
        RCLONE_CONFIG_SKL_USER=ann RCLONE_CONFIG_SKL_KEY_FILE="$T/key" RCLONE_CONFIG_SKL_SHELL_TYPE=none \
-       RCLONE_CONFIG_SKL_DISABLE_HASHCHECK=true RCLONE_CONFIG=/dev/null
+       RCLONE_CONFIG_SKL_DISABLE_HASHCHECK=true RCLONE_CONFIG_SKL_KNOWN_HOSTS_FILE=none RCLONE_CONFIG=/dev/null
 rc() { rclone --contimeout 10s --timeout 30s "$@" 2>&1; }
 for _ in $(seq 1 30); do rc lsd skl:/ | grep -q fotos && break; sleep 0.3; done
 
 mkdir -p "$T/src/a/b"
 for i in $(seq 1 60); do head -c $((RANDOM * 4 + 1)) /dev/urandom > "$T/src/f$i.bin"; done
 for i in $(seq 1 20); do echo "deep $i" > "$T/src/a/b/d$i.txt"; done
-rc copy --transfers 16 "$T/src" skl:/fotos/set >/dev/null
+rc copy --transfers 16 "$T/src" skl:/fotos/set > "$T/copy.out"; crc=$?
+# rclone 1.76 sets each folder's modify time after it copied into it, and fails the copy when that is refused.
+check "rclone copy ends without an error" "$crc $(grep -c ERROR "$T/copy.out")" "0 0"
 check "rclone check finds the tree it copied whole" "$(rc check --size-only "$T/src" skl:/fotos/set | grep -c '0 differences found')" 1
 check "and lsf lists its 80 files" "$(rc lsf -R --files-only skl:/fotos/set | wc -l)" 80
 check "a file is the bucket's object" "$(s3 "$ANN" "$U/fotos/set/a/b/d7.txt")" "deep 7"
