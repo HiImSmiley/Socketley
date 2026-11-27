@@ -29,7 +29,7 @@ daemon_isolate meshhello
 P=$((SL_PORT_BASE + 1661)); PG=$((SL_PORT_BASE + 1662))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
-"$BIN" create mesh hc --mode control -p "$P" -s >/dev/null 2>&1 || { echo "  FAIL: control"; exit 1; }
+"$BIN" create mesh hc --mode control -p "$P" --prefixes 100.86.0.0/16,fd7a:115c:a1e0:86::/64 -s >/dev/null 2>&1 || { echo "  FAIL: control"; exit 1; }
 for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$P/.mesh/info" && break; sleep 0.1; done
 K=$("$BIN" hc key create --reusable 2>&1)
 run() { (cd "$HERE" && python3 -c "
@@ -71,7 +71,7 @@ print(a, b, c)" "$P" "$K")
 check "a node key another node holds is refused" "101 403 101" "$twice"
 
 # Reports: a node waiting for approval changes nothing, and an admitted one at most once a second.
-"$BIN" create mesh gc --mode control -p "$PG" --device-approval -s >/dev/null 2>&1
+"$BIN" create mesh gc --mode control -p "$PG" --device-approval --prefixes 100.87.0.0/16,fd7a:115c:a1e0:87::/64 -s >/dev/null 2>&1
 for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$PG/.mesh/info" && break; sleep 0.1; done
 G=$("$BIN" gc key create --reusable 2>&1)
 GP=$("$BIN" gc key create --reusable --preapproved 2>&1)

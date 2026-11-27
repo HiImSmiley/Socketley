@@ -83,7 +83,7 @@ PY
 }
 running() { for _ in $(seq 1 100); do "$BIN" "$1" peers 2>/dev/null | head -1 | grep -q " $2 " && return 0; sleep 0.1; done; return 1; }
 
-"$BIN" create mesh home --mode control -p "$PC" --idp auth -s >/dev/null 2>&1
+"$BIN" create mesh home --mode control -p "$PC" --idp auth --prefixes 100.84.0.0/16,fd7a:115c:a1e0:84::/64 -s >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn "sport = :$PC" | grep -q LISTEN && break; sleep 0.1; done
 info=$(curl -s "http://127.0.0.1:$PC/.mesh/info")
 check "/.mesh/info names the network, its key and its idp" \
@@ -131,7 +131,7 @@ seen() { for _ in $(seq 1 100); do "$BIN" "$1" peers 2>/dev/null | grep -q "$2" 
 seen one server; r=$?; check "each node is given the other" '[ $r -eq 0 ]' "$("$BIN" one peers 2>&1)"
 
 # ─── a coordination that waits for an admin ───
-"$BIN" create mesh gated --mode control -p "$PA" --device-approval -s >/dev/null 2>&1
+"$BIN" create mesh gated --mode control -p "$PA" --device-approval --prefixes 100.85.0.0/16,fd7a:115c:a1e0:85::/64 -s >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn "sport = :$PA" | grep -q LISTEN && break; sleep 0.1; done
 out=$("$BIN" mesh join "http://127.0.0.1:$PA" --name three 2>&1); rc=$?
 check "mesh join to a coordination with no idp says to use --key" '[ "$rc" -eq 1 ] && [[ "$out" == *"--key"* ]]' "rc $rc: $out"
