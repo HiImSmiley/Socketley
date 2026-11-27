@@ -804,10 +804,10 @@ TEST_CASE("the shards' questions and answers come back as they were sent")
 TEST_CASE("an account's standing is read back as it was written, and a file cut short is not read at all")
 {
     std::string doc(standing_format);
-    append_standing(doc, "id-a", standing{0, true, false, false, {}, {}});
-    append_standing(doc, "id-b", standing{1700000000123, false, true, true, {}, {}});
+    append_standing(doc, "id-a", standing{0, true, false, false, {}, {}, {}});
+    append_standing(doc, "id-b", standing{1700000000123, false, true, true, {}, {}, {}});
     append_standing(doc, "id-c", standing{});
-    append_standing(doc, "id-d", standing{7, false, false, false, {"0a1b", "ffee"}, {}});
+    append_standing(doc, "id-d", standing{7, false, false, false, {"0a1b", "ffee"}, {}, {}});
     standing_table t;
     REQUIRE(parse_standing(doc, t));
     REQUIRE(t.size() == 4);
