@@ -67,6 +67,13 @@ file holding one keeps the lines read before it, as any refused file does.
   than its length and shifted every later reply, and a rest beginning with `-` left the read untracked.
 - `SRANDMEMBER key <count>` with a count past 2^64 / 3 answers the whole set, where it answered "value is out of
   range".
+- A change an idp or a search runtime refused because its journal could not be written (a full disk) stays refused:
+  its records stayed behind in the journal's buffer, were written with the next change that could be, and were there
+  after a restart -- an account refused was made, a deletion refused had happened.
+- The events and replications a storage owes survive a disk that was full for a while: a write of the outbox that
+  failed or came short left a gap in its file, and nothing written after it was read by the next start.
+- A Raft node's recovery looks for a whole record behind a torn one in the time the tail's size takes: it summed a
+  record's worth of bytes at every byte, hours for a torn entry of 64 MiB.
 - `sdk/socketley-config --cflags` tells sol2 not to look for a `<lua.hpp>`, as the engine's own build does: on a
   system with another Lua's headers (Arch's 5.5 in /usr/include) a program built against the SDK failed in sol2's
   headers ("unsupported Lua version").
@@ -288,6 +295,14 @@ file holding one keeps the lines read before it, as any refused file does.
   restart and attaches again.
 - **`/metrics` is read without a session from 127.0.0.1 and ::1 only** when dashboard credentials are set: all of
   127/8 was taken, and a tunnel hands its visitors to a service of this machine from 127.0.0.2.
+
+- **`socketley restore` as root fills no directory of root's**: the places a restore writes are named by the
+  archive's own manifest, held only to a list of system paths, so an archive from elsewhere wrote as root into
+  `/var/lib/cloud/scripts/per-boot`, a service's programs under `/opt` and the like. For a daemon that runs as
+  another user, a restore run as root now writes outside the state and configuration directories only where the
+  directory is the daemon's user's or the restore made it; a root not there yet is made in a top-level data directory
+  or on a file system of its own. What it leaves is named, as before. A data directory that is root's while the
+  daemon is not must be given to the daemon's user before a restore fills it.
 
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
