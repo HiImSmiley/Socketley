@@ -2019,7 +2019,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         bool typesense_key = false;
         std::string ts_key;
         std::string coding, dechunked, accepted;
-        const int got = socketley::http::take_request(*c, max_head, m_owner.get_max_packet(), v, refusal,
+        int got = socketley::http::take_request(*c, max_head, m_owner.get_max_packet(), v, refusal,
                                                       [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "authorization", 13))
                 r.authorization.assign(value);
@@ -2057,6 +2057,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         }, &dechunked);
         if (got == 0)
             break;
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (got > 0 && !m_owner.admit_request(c->peer))
+        {
+            got = -1;
+            refusal = 429;
+        }
         static_cast<search_conn&>(*c).coding = got > 0 ? socketley::http::answer_coding(accepted) : std::string_view();
         if (got < 0)
         {
@@ -2068,6 +2074,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                                     "The provided payload reached the size limit. The maximum accepted payload size is " +
                                         std::to_string(m_owner.get_max_packet() / 1000000) + " MB.")
                                .json();
+            else if (refusal == 429)
+                bad.body = api_fail("too_many_search_requests", "Too many requests.").json();
             answer(c, bad, {});
             break;
         }

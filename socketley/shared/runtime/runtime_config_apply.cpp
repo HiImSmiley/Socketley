@@ -784,11 +784,12 @@ void apply_common_config(runtime_instance& rt, const runtime_config& cfg)
 
 void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
 {
-    if (cfg.max_connections > 0)     rt.set_max_connections(cfg.max_connections);
+    // Unconditional, as the document is whole: an edit to 0 lifts the bound, where the guarded form kept the old one.
+    rt.set_max_connections(cfg.max_connections);
     rt.set_max_per_network(cfg.max_per_network);
-    if (cfg.rate_limit > 0.0)        rt.set_rate_limit(cfg.rate_limit);
-    if (cfg.global_rate_limit > 0.0) rt.set_global_rate_limit(cfg.global_rate_limit);
-    if (cfg.idle_timeout > 0)        rt.set_idle_timeout(cfg.idle_timeout);
+    rt.set_rate_limit(cfg.rate_limit);
+    rt.set_global_rate_limit(cfg.global_rate_limit);
+    rt.set_idle_timeout(cfg.idle_timeout);
     if (cfg.write_buffer > 0)        rt.set_write_buffer(cfg.write_buffer);
     if (cfg.read_buffer > 0)         rt.set_read_buffer(cfg.read_buffer);
 

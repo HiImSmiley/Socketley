@@ -932,7 +932,7 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         // A page or a script reads every field and a body of its own size; a file needs neither.
         const bool pages = m_pages || m_php;
         bool expects = false;
-        const int r = socketley::http::take_request(*c, max_head, pages ? page_max_body : max_body, v, refusal,
+        int r = socketley::http::take_request(*c, max_head, pages ? page_max_body : max_body, v, refusal,
                                                     [&f, &expects, pages](std::string_view line, std::string_view value) {
             if (pages)
             {
@@ -963,6 +963,12 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
                 c->out.append("HTTP/1.1 100 Continue\r\n\r\n");
             }
             break;
+        }
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (r > 0 && !m_owner.admit_request(c->peer))
+        {
+            r = -1;
+            refusal = 429;
         }
         c->continued = false;
         if (r < 0)

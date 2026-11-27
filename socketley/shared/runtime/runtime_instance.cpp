@@ -1379,6 +1379,25 @@ bool runtime_instance::admit_connection(int fd)
     return true;
 }
 
+bool runtime_instance::admit_request(const sockaddr_storage& peer)
+{
+    if (m_rate_limit > 0.0)
+    {
+        socketley::overload::limits l = m_overload.configured();
+        // The global bound is check_global_rate_limit's, so the gate holds only the one per client.
+        if (l.rate != m_rate_limit || l.global_rate != 0)
+        {
+            l.rate        = m_rate_limit;
+            l.global_rate = 0;
+            m_overload.configure(l);
+        }
+        socketley::overload::reason why{};
+        if (!m_overload.admit_request(socketley::client_key::of(peer), socketley::rate_clock_ms(), why))
+            return false;
+    }
+    return check_global_rate_limit();
+}
+
 void runtime_instance::connection_closed(int fd)
 {
     if (m_conn_networks.empty())

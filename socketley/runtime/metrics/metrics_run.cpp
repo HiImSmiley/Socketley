@@ -576,14 +576,21 @@ void metrics_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
     {
         request rq;
         int refusal = 400;
-        const int r = take_request(c, rq, refusal);
+        int r = take_request(c, rq, refusal);
         if (r == 0)
             break;
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (r > 0 && !m_owner.admit_request(c->peer))
+        {
+            r = -1;
+            refusal = 429;
+        }
         if (r < 0)
         {
             c->keep_alive = false;
             respond(*c, refusal, "application/json",
-                    R"({"status":"error","errorType":"bad_data","error":"the request could not be read"})");
+                    refusal == 429 ? R"({"status":"error","errorType":"unavailable","error":"rate limited"})"
+                                   : R"({"status":"error","errorType":"bad_data","error":"the request could not be read"})");
             break;
         }
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);

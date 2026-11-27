@@ -175,6 +175,9 @@ public:
     // admitted connection is given back by connection_closed().
     bool admit_connection(int fd);
     void connection_closed(int fd);
+    // Whether a whole request from `peer` is served: --rate-limit's requests a second for its client address and
+    // --global-rate-limit's for all of them, each refusal counted by its reason.  An HTTP runtime asks once a head.
+    bool admit_request(const sockaddr_storage& peer);
     // A request this runtime refused under its own limit, counted with the others.
     void shed(socketley::overload::reason r) { m_overload.count(r); }
     const socketley::overload::gate& overload() const { return m_overload; }

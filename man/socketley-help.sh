@@ -1338,6 +1338,8 @@ flags_options() {
     echo "│                  │ (cpu.max); needs a delegated cgroup:    │"
     echo "│                  │ Delegate=yes, or systemd-run --scope    │"
     echo "│ --rate-limit <n> │ Messages/sec per connection (token bkt) │"
+    echo "│                  │ (HTTP runtimes: requests/sec per client │"
+    echo "│                  │ address, answered 429)                  │"
     echo "│ --read-buffer    │ Bytes taken FROM one connection before  │"
     echo "│   <size>         │ refusal (default 1M). Largest single    │"
     echo "│                  │ value is half of it                     │"

@@ -1071,13 +1071,20 @@ void db_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         request rq;
         int refusal = 400;
         c->began_ns = socketley::turn_clock::now_ns();
-        const int r = take_request(c, rq, refusal);
+        int r = take_request(c, rq, refusal);
         if (r == 0)
             break;
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (r > 0 && !m_owner.admit_request(c->peer))
+        {
+            r = -1;
+            refusal = 429;
+        }
         if (r < 0)
         {
             c->keep_alive = false;
-            respond(c, refusal, error_body("bad_request", "the request could not be read"));
+            respond(c, refusal, refusal == 429 ? error_body("rate_limited", "rate limited")
+                                               : error_body("bad_request", "the request could not be read"));
             break;
         }
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);

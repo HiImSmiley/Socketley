@@ -46,8 +46,8 @@ constexpr row rows[] = {
 
     // ── limits ──────────────────────────────────────────────────────────────
     {"--max-connections", "SPKTIBMEXWLHN", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
-    {"--rate-limit", "SPKD", "int", "Rate limit", "Messages a second per connection; a resolver's questions a second per client.", "Limits", {}, "100"},
-    {"--global-rate-limit", "SPK", "int", "Global rate limit", "Messages a second over all connections.", "Limits", {}, "10000"},
+    {"--rate-limit", "SPKDWIBRXH", "int", "Rate limit", "Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429.", "Limits", {}, "100"},
+    {"--global-rate-limit", "SPKWIBRXH", "int", "Global rate limit", "Messages a second over all connections; an HTTP runtime's requests.", "Limits", {}, "10000"},
     {"--memory", "SCPKTDIBMEURXWLHN", "size", "Memory limit", "The most memory its processes may hold, held by its cgroup; max for none.", "Limits", {}, "256M"},
     {"--cpu", "SCPKTDIBMEURXWLHN", "text", "CPU limit", "The cores its processes may use, held by its cgroup, as 0.5; max for none.", "Limits", {}, "0.5"},
     {"--congestion", "SPKTIBMEURXWLHN", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},

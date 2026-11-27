@@ -459,7 +459,7 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         caller who;
         std::string cors;
         // A request refused by its head is answered before its body is taken, so no one fills memory without a key.
-        const int r = socketley::http::take_request(
+        int r = socketley::http::take_request(
             *c, max_head, max_body, v, refusal,
             [&](std::string_view line, std::string_view value) {
                 if (header_name_equals(line, "mcp-protocol-version", 20))
@@ -478,6 +478,12 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             [&] { return admits(c, v.method, v.path, f, who, cors); });
         if (r == 0)
             break;
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (r > 0 && !m_owner.admit_request(c->peer))
+        {
+            r = -1;
+            refusal = 429;
+        }
         if (r < 0)
         {
             c->keep_alive = false;

@@ -4229,6 +4229,20 @@ its client waiting for a response that never comes: a hang rather than a
 refusal. The bucket starts full, so a connection may spend a whole second's
 allowance at once and then wait for it to refill. 0 means no limit (default).
 .IP
+An HTTP runtime (web, idp, db, metrics, mcp, search) counts requests, and per
+client address rather than per connection, since a client opens another
+connection as easily as it sends another request: each whole request past the
+rate is answered
+.B 429 Too Many Requests
+and its connection closed. Its refusals are
+.B shed_rate
+in
+.B stats
+and
+.B socketley_runtime_shed_total{reason="rate"}
+in
+.BR /metrics .
+.IP
 A
 .B client
 does not accept this flag, nor
@@ -4262,7 +4276,9 @@ token.
 .BI "\-\-global\-rate\-limit " "n"
 Limits total messages per second across all connections, using a shared token
 bucket. A server drops excess messages silently; a cache answers them with an
-error. 0 means no limit (default).
+error; an HTTP runtime answers a request past it 429
+.RB ( shed_global_rate ).
+0 means no limit (default).
 .IP
 With
 .BR \-\-shards ,

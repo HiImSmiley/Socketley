@@ -748,6 +748,10 @@ Three more come with the fleet:
   written before the 250, and a mail runtime that starts delivers what the store
   holds that it does not; with it a mail runtime is a cluster runtime the fleet
   moves (`mail_spool_adopted`, `mail_spool_dropped` in `stats`).
+- `--rate-limit` and `--global-rate-limit` on the HTTP runtimes (web, idp, db,
+  metrics, mcp, search): requests a second per client address and over all of
+  them, through the overload gate, a request past either answered 429
+  (`shed_rate`, `shed_global_rate`).
 - One overload gate in every runtime: `--max-connections <all>,<per network>`
   bounds a client's /24 or /56, a runtime under memory pressure (PSI) takes no new
   connection, and every refusal is counted by its reason (`shed_<reason>` in `stats`,

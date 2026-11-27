@@ -626,13 +626,19 @@ void idp_run::serve(const std::shared_ptr<conn>& c)
     {
         request rq;
         int refusal = 400;
-        const int r = take_request(*c, rq, refusal);
+        int r = take_request(*c, rq, refusal);
         if (r == 0)
             break;
+        // --rate-limit and --global-rate-limit, asked of each whole request and answered 429.
+        if (r > 0 && !m_owner.admit_request(c->peer))
+        {
+            r = -1;
+            refusal = 429;
+        }
         if (r < 0)
         {
             c->keep_alive = false;
-            respond(c, refusal, "text/plain", "the request could not be read\n");
+            respond(c, refusal, "text/plain", refusal == 429 ? "rate limited\n" : "the request could not be read\n");
             break;
         }
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
