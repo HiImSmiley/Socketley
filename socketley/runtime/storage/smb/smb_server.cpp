@@ -968,8 +968,8 @@ void connection::persist(const open& o)
 
 void connection::track_locks(open& o, const std::vector<fs::range_req>& ranges, bool unlock)
 {
-    if (!o.persistent)
-        return;
+    // Every open knows the ranges it holds (a durable one with locks and no write caching is not kept); a
+    // persistent one's are written down too.
     for (const fs::range_req& r : ranges)
         if (!unlock)
             o.held.push_back(r);
@@ -977,7 +977,8 @@ void connection::track_locks(open& o, const std::vector<fs::range_req>& ranges, 
                                               { return h.off == r.off && h.len == r.len; });
                  it != o.held.end())
             o.held.erase(it);
-    persist(o);
+    if (o.persistent)
+        persist(o);
 }
 
 void connection::finish_binding()
@@ -1873,7 +1874,10 @@ void connection::park_or_let_go(open& o, uint64_t now)
     // One that holds byte-range locks under a lease without write caching is not kept: its client cannot have
     // them back as they were (smbtorture smb2.durable-open.lock-noW-lease).
     const bool locked_no_w = o.leased && !(o.cached & fs::cache_write) && !o.held.empty();
-    if (o.durable && !o.delete_on_close && !locked_no_w && sh && m_cfg.durable &&
+    // One to be deleted at its close is kept as any other (its client may come back for it); let go of, by its
+    // time or a break, the file goes (smbtorture smb2.durable-open.delete_on_close1/2). A persistent one's line
+    // holds no such mark, so it is let go of here.
+    if (o.durable && !(o.delete_on_close && o.persistent) && !locked_no_w && sh && m_cfg.durable &&
         m_cfg.durable->parked.size() < durable_table::max_parked)
     {
         durable_table::entry e;
@@ -2890,9 +2894,10 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     }
     session& s = m_sessions.at(sid);
     const auto it = m_cfg.durable ? m_cfg.durable->parked.find(persistent) : decltype(m_cfg.durable->parked)::iterator{};
-    // MS-SMB2 3.3.5.9.7/12: only the same user takes it back, and a v2 open only with its CreateGuid.
+    // MS-SMB2 3.3.5.9.7/12: only the same user takes it back, and a v2 open only with its CreateGuid (a v1 open has
+    // none: a v2 reconnect takes it with a CreateGuid of zeros alone).
     if (!m_cfg.durable || it == m_cfg.durable->parked.end() || it->second.user != s.who.user ||
-        (v2 && it->second.create_guid != guid))
+        (v2 && guid != (it->second.create_guid.empty() ? std::string(16, '\0') : it->second.create_guid)))
     {
         r(status::object_name_not_found, {});
         return true;
