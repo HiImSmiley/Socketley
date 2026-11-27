@@ -58,6 +58,12 @@ A test hook that makes a stream drop every second answer to a produce to a topic
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_STREAM_LEAVE_SLOW_MS`
+
+A test hook that makes the controller node of a stream cluster wait this many milliseconds, once it is stopped, before it proposes its own fence and stop, as a slow disk or a busy core would make it wait. A test can then show what the other nodes do while a stopping controller is late. 0 to 60000; default 0, no wait.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS`
 
 A test hook for Kafka's producer.id.expiration.ms: a producer that wrote nothing for this many milliseconds is forgotten, and its next batch is refused with UNKNOWN_PRODUCER_ID unless it starts over. The check runs as often, at most every ten minutes. Default 86400000 (a day), as Kafka's.

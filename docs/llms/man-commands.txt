@@ -368,7 +368,7 @@ socketley idp-ssh auth revoke alice
 
 Manage the agents a tunnel edge accepts. **invite** prints a one-time invitation for an agent to offer the named services. An HTTP service is served at *name***.***domain***.** A TCP or UDP service is served on its port, on every address of the machine, or only on one address when given as *name***:***address***:***port***.** A TCP and a UDP service may share a port number. An agent that is invited again gets a new invitation.
 
-A UDP service carries each visitor's datagrams to the agent as a separate flow, and carries the answers back. It forgets a flow that has been silent for a minute. It drops a datagram rather than queue it while the agent is away or the agent's link is full. An HTTP service with **=***auth* asks each visitor to pass *auth*, as a proxy's **--auth** does.
+A UDP service carries each visitor's datagrams to the agent as a separate flow, and carries the answers back. It forgets a flow that has been silent for a minute. A service holds 1024 flows at once; one more takes the place of the flow that has been silent longest, a flow the service never answered before one it did. It drops a datagram rather than queue it while the agent is away or the agent's link is full. An HTTP service with **=***auth* asks each visitor to pass *auth*, as a proxy's **--auth** does.
 
 **set** changes what an agent offers and keeps its key. **shares** lists the ports people currently share at the edge: who may visit each, whose it is, and until when. **revoke** cuts the agent off.
 
