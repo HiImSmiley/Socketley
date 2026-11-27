@@ -277,7 +277,8 @@ constexpr row rows[] = {
     {"--group-delay", "L", "duration", "Group delay", "How long a new consumer group waits for more members before its first assignment; 3s unless given.", "Stream", {}, "0s"},
 
     // ── mesh ────────────────────────────────────────────────────────────────
-    {"--mode", "N", "choice", "Role", "The coordination nodes join and keep a link to, or a node: a Linux machine in the network.", "Mesh", "control,node"},
+    {"--mode", "N", "choice", "Role", "The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes.", "Mesh", "control,node,relay"},
+    {"--region", "N", "text", "Region", "Where a relay stands, a name nodes and people tell relays apart by.", "Mesh", {}, "fra"},
     {"--idp", "N", "text", "Identity provider", "The idp runtime whose signed-in people join their machines with `socketley mesh join`.", "Mesh", {}, "auth"},
     {"--idp-audience", "N", "list", "Token clients", "The idp's clients whose access tokens a join takes; socketley unless given.", "Mesh", {}, "socketley"},
     {"--prefixes", "N", "list", "Ranges", "The network's ranges: one of 100.64.0.0/10 and one unique local IPv6; a random /16 and /64 unless given.", "Mesh", {}, "100.71.0.0/16, fd7a:115c:a1e0:ab12::/64"},
@@ -289,6 +290,8 @@ constexpr row rows[] = {
     {"--interface", "N", "text", "Interface", "The node's WireGuard interface; sl-<name> unless given.", "Mesh", {}, "sl-home"},
     {"--advertise-routes", "N", "list", "Routes offered", "The prefixes behind this node it carries for the network, once an admin approves them.", "Mesh", {}, "192.168.10.0/24"},
     {"--accept-routes", "N", "switch", "Take routes", "The node takes the routes other nodes offer.", "Mesh"},
+    {"--advertise-exit-node", "N", "switch", "Exit node", "The node carries to the internet what those who choose it send, once an admin approves it.", "Mesh"},
+    {"--exit-node", "N", "text", "Through exit node", "The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile.", "Mesh", {}, "home"},
     {"--no-snat", "N", "switch", "No SNAT", "A router leaves its packets' sources as they are, for two sites that route to each other.", "Mesh"},
     {"--notify-targets", "N", "path", "Event targets", "Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused.", "Mesh", {}, "/etc/socketley/mesh-targets"},
     {"--no-dns", "N", "switch", "No DNS", "The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same.", "Mesh"},
@@ -591,6 +594,9 @@ constexpr state_key_row state_keys[] = {
     {"--advertise-routes", "advertise_routes"},
     {"--accept-routes", "accept_routes"},
     {"--no-snat", "no_snat"},
+    {"--advertise-exit-node", "advertise_exit_node"},
+    {"--exit-node", "exit_node"},
+    {"--region", "region"},
     {"--tags", "tags"},
     {"--hub", "hub"},
     {"--no-reply", "no_reply"},

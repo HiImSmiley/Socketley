@@ -1069,6 +1069,9 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_advertise_routes = std::string(ms->get_advertise_routes());
             cfg.mesh_accept_routes = ms->get_accept_routes();
             cfg.mesh_no_snat = ms->get_no_snat();
+            cfg.mesh_advertise_exit_node = ms->get_advertise_exit_node();
+            cfg.mesh_exit_node = std::string(ms->get_exit_node());
+            cfg.mesh_region = std::string(ms->get_region());
             break;
         }
         case runtime_stream:
@@ -1780,7 +1783,7 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("idp_audience", cfg.idp_audience);
             break;
         case runtime_mesh:
-            append_str_field("mode", cfg.mesh_mode ? "node" : "control");
+            append_str_field("mode", cfg.mesh_mode == 2 ? "relay" : cfg.mesh_mode ? "node" : "control");
             if (!cfg.mesh_to.empty())
                 append_str_field("to", cfg.mesh_to);
             if (!cfg.mesh_join.empty())
@@ -1817,6 +1820,12 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("accept_routes", true);
             if (cfg.mesh_no_snat)
                 append_bool_field("no_snat", true);
+            if (cfg.mesh_advertise_exit_node)
+                append_bool_field("advertise_exit_node", true);
+            if (!cfg.mesh_exit_node.empty())
+                append_str_field("exit_node", cfg.mesh_exit_node);
+            if (!cfg.mesh_region.empty())
+                append_str_field("region", cfg.mesh_region);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -2394,7 +2403,10 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.idp_audience = json_get_string(d, "idp_audience");
             break;
         case runtime_mesh:
-            cfg.mesh_mode = json_get_word(d, "mode", {"control", "node"}) == "node" ? 1 : 0;
+            {
+                const auto mode = json_get_word(d, "mode", {"control", "node", "relay"});
+                cfg.mesh_mode = mode == "relay" ? 2 : mode == "node" ? 1 : 0;
+            }
             cfg.mesh_to = json_get_string(d, "to");
             cfg.mesh_join = json_get_string(d, "join");
             cfg.idp = json_get_string(d, "idp");
@@ -2414,6 +2426,9 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_advertise_routes = json_get_string(d, "advertise_routes");
             cfg.mesh_accept_routes = json_get_bool(d, "accept_routes");
             cfg.mesh_no_snat = json_get_bool(d, "no_snat");
+            cfg.mesh_advertise_exit_node = json_get_bool(d, "advertise_exit_node");
+            cfg.mesh_exit_node = json_get_string(d, "exit_node");
+            cfg.mesh_region = json_get_string(d, "region");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

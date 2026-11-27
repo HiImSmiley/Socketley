@@ -2505,12 +2505,14 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
     {
         // The coordination nodes join, or a node: a Linux machine in the network.
         case fnv1a("--mode"):
-            if (next != "control" && next != "node")
+            if (next != "control" && next != "node" && next != "relay")
             {
-                flag_out() << "--mode requires control or node\n";
+                flag_out() << "--mode requires control, node or relay\n";
                 return 1;
             }
-            ms->set_mode(next == "control" ? mesh_instance::mode::control : mesh_instance::mode::node);
+            ms->set_mode(next == "control" ? mesh_instance::mode::control
+                         : next == "relay" ? mesh_instance::mode::relay
+                                           : mesh_instance::mode::node);
             ++i;
             return 0;
         case fnv1a("--to"):
@@ -2570,6 +2572,14 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--no-snat"):
             ms->set_no_snat(true);
             return 0;
+        case fnv1a("--region"):
+            return text("--region", "where the relay stands, such as fra", [&](std::string_view v) { ms->set_region(v); });
+        case fnv1a("--advertise-exit-node"):
+            ms->set_advertise_exit_node(true);
+            return 0;
+        case fnv1a("--exit-node"):
+            return text("--exit-node", "the name of the node everything is sent through, or none",
+                        [&](std::string_view v) { ms->set_exit_node(v == "none" ? std::string_view{} : v); });
         case fnv1a("--stun"):
         {
             uint32_t port = 0;

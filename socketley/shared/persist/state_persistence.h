@@ -289,6 +289,9 @@ struct runtime_config
     std::string mesh_advertise_routes;
     bool mesh_accept_routes = false;
     bool mesh_no_snat = false;
+    bool mesh_advertise_exit_node = false;
+    std::string mesh_exit_node;
+    std::string mesh_region;
 
     // Db
     std::string db_schema;

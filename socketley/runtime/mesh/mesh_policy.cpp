@@ -570,6 +570,20 @@ bool policy::may_own(std::string_view tag, std::string_view user, const identiti
 
 bool policy::auto_approves(const ip_block& route, std::string_view user, std::string_view tags, const identities& ids) const
 {
+    const auto named = [&](const json::jvalue& who) {
+        for (const json::jvalue& a : who.items)
+            if (a.k == json::jvalue::kind::string &&
+                (a.s.starts_with("tag:") ? ("," + std::string(tags) + ",").find("," + a.s + ",") != std::string::npos
+                                         : (tags.empty() && user_in(a.s, user, ids))))
+                return true;
+        return false;
+    };
+    // Everything is an exit node's offer, which "exitNode" names the approved of.
+    if (route.bits == 0)
+    {
+        const json::jvalue* who = m_in_force ? json::member(m_auto_approvers, "exitNode") : nullptr;
+        return who && who->k == json::jvalue::kind::array && named(*who);
+    }
     const json::jvalue* routes = m_in_force ? json::member(m_auto_approvers, "routes") : nullptr;
     if (!routes || routes->k != json::jvalue::kind::object)
         return false;
@@ -583,14 +597,8 @@ bool policy::auto_approves(const ip_block& route, std::string_view user, std::st
             inside = !((p.addr[i / 8] ^ route.addr[i / 8]) & (0x80 >> (i % 8)));
         if (!inside)
             continue;
-        for (const json::jvalue& a : who.items)
-        {
-            if (a.k != json::jvalue::kind::string)
-                continue;
-            if (a.s.starts_with("tag:") ? ("," + std::string(tags) + ",").find("," + a.s + ",") != std::string::npos
-                                        : (tags.empty() && user_in(a.s, user, ids)))
-                return true;
-        }
+        if (named(who))
+            return true;
     }
     return false;
 }

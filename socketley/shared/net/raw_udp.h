@@ -35,6 +35,9 @@ public:
     // Heard and sent as `port` over IPv4 and, where the machine has it, IPv6; false with `why` when neither opens,
     // CAP_NET_RAW's absence among the reasons.
     bool open(uint16_t port, std::string_view magic, std::string& why);
+    // The mark what is sent carries (SO_MARK), for routing rules that tell it from the machine's other packets; set
+    // before open.
+    void set_mark(uint32_t mark) { m_mark = mark; }
     bool is_open() const { return (m_v4.fd >= 0 || m_v6.fd >= 0) && !m_closing; }
     bool has_v6() const { return m_v6.fd >= 0 && !m_closing; }
     // `payload` from `port` to `to`, IPv4 or IPv6; false when the socket refused it or there is none of its family.
@@ -60,6 +63,7 @@ private:
         bool pending{false};
     };
     bool open_side(side& s, std::string_view magic, std::string& why);
+    uint32_t m_mark{0};
     void arm(side& s);
     void close_side(side& s);
 

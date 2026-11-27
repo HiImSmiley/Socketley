@@ -2,6 +2,7 @@
 
 #include "mesh_control.h"
 #include "mesh_node.h"
+#include "mesh_relay.h"
 #include "mesh_registry.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/wg_config.h"
@@ -40,15 +41,42 @@ bool tags_ok(std::string_view tags)
 
 std::string mesh_instance::config_refusal() const
 {
+    if (m_mode != mode::relay && !m_region.empty())
+        return "mesh: --region is a relay's (--mode relay)\n";
+    if (m_mode == mode::relay)
+    {
+        if (!get_port())
+            return "mesh: a relay needs -p, the port nodes reach it on\n";
+        if (get_domains().empty() && get_bind_address().empty())
+            return "mesh: a relay needs --domain, its name at the entrance, or --bind, the address nodes reach it at\n";
+        if (!m_to.starts_with("https://") && !m_to.starts_with("http://"))
+            return "mesh: a relay needs --to, the coordination's address\n";
+        std::string control;
+        if (m_join.empty() &&
+            !(socketley::read_file(socketley::mesh::state_dir(get_name()) + "/control", control, {.missing_ok = true},
+                                   nullptr) &&
+              !control.empty()))
+            return "mesh: a relay that has not joined needs --join, a key `socketley <mesh> key create` printed\n";
+        if (!m_interface.empty() || !m_tags.empty() || !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns ||
+            !m_advertise_routes.empty() || m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() ||
+            !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() || m_device_approval ||
+            m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty() || m_stun >= 0 || !m_notify_targets.empty())
+            return "mesh: a relay takes --to, --join, --region, --hostname, -p and --domain or --bind; the other flags "
+                   "are a coordination's or a node's\n";
+        if (!m_region.empty() && socketley::mesh::label_of(m_region) != m_region)
+            return "mesh: --region is lower-case letters, digits and -, such as fra\n";
+        return {};
+    }
     if (m_mode == mode::control)
     {
         if (!get_port())
             return "mesh: a coordination needs -p, the port nodes reach it on behind the entrance\n";
         if (!m_to.empty() || !m_join.empty() || !m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
             !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
-            m_accept_routes || m_no_snat)
+            m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty())
             return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
-                   "--accept-routes and --no-snat are a node's; this is a coordination (--mode node for one)\n";
+                   "--accept-routes, --no-snat, --advertise-exit-node and --exit-node are a node's; this is a "
+                   "coordination (--mode node for one)\n";
         if (!m_prefixes.empty())
         {
             socketley::mesh::registry r;
@@ -95,6 +123,14 @@ std::string mesh_instance::config_refusal() const
     }
     if (m_no_snat && m_advertise_routes.empty())
         return "mesh: --no-snat is a router's, which --advertise-routes makes this node\n";
+    if (m_no_snat && m_advertise_exit_node)
+        return "mesh: --no-snat and --advertise-exit-node do not go together; an exit node gives what it carries its "
+               "own address, or no answer finds the way back\n";
+    if (m_advertise_exit_node && !m_exit_node.empty())
+        return "mesh: --advertise-exit-node and --exit-node do not go together; a node that carries everything sends "
+               "its own through no other\n";
+    if (!m_exit_node.empty() && socketley::mesh::label_of(m_exit_node) != m_exit_node)
+        return "mesh: --exit-node takes a node's name in the network, as socketley <mesh> peers lists it\n";
     if (!m_hub.empty() && !socketley::wg::is_endpoint(m_hub))
         return "mesh: --hub takes the host:port static members reach this node at\n";
     return {};
@@ -110,6 +146,8 @@ bool mesh_instance::setup(event_loop& loop)
     std::unique_ptr<socketley::mesh::mesh_run> run;
     if (m_mode == mode::control)
         run = std::make_unique<socketley::mesh::control_run>(*this, loop);
+    else if (m_mode == mode::relay)
+        run = std::make_unique<socketley::mesh::relay_run>(*this, loop);
     else
         run = std::make_unique<socketley::mesh::node_run>(*this, loop);
     return m_runs.setup("mesh", get_name(), std::move(run));
@@ -142,7 +180,7 @@ std::string mesh_instance::stats_lines() const
 
 void mesh_instance::listen_addresses(std::vector<std::string>& out) const
 {
-    if (m_mode == mode::control && get_port())
+    if (m_mode != mode::node && get_port())
         out.push_back("tcp:" + std::to_string(get_port()));
     else if (m_mode == mode::node)
         out.push_back("udp:" + std::to_string(effective_port()));

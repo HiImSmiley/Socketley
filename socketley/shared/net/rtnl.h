@@ -76,5 +76,9 @@ bool parse_route(const netlink::header& h, route_info& out);
 // A rule sending what goes to `to` to `table` at `priority`; refused with EEXIST when that rule is there.
 netlink::message add_rule(uint32_t table, uint32_t priority, const ip_block& to);
 netlink::message del_rule(uint32_t table, uint32_t priority, const ip_block& to);
+// A rule sending every packet of `family` that does not carry `mark` to `table`: what an interface that takes
+// everything needs, its own encrypted packets, which carry the mark, going the way they went before.
+netlink::message add_unmarked_rule(uint32_t table, uint32_t priority, uint32_t mark, uint8_t family);
+netlink::message del_unmarked_rule(uint32_t table, uint32_t priority, uint32_t mark, uint8_t family);
 
 }   // namespace socketley::rtnl

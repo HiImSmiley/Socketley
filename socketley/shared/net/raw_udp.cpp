@@ -72,9 +72,10 @@ bool raw_udp::open_side(side& s, std::string_view magic, std::string& why)
     // UDP over IPv6 must carry a checksum, which the kernel writes at byte 6 of what is sent.
     const int at = 6;
     if (::setsockopt(s.fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) < 0 ||
+        (m_mark && ::setsockopt(s.fd, SOL_SOCKET, SO_MARK, &m_mark, sizeof m_mark) < 0) ||
         (s.v6 && ::setsockopt(s.fd, IPPROTO_IPV6, IPV6_CHECKSUM, &at, sizeof at) < 0))
     {
-        why = std::string("the raw socket's filter was refused: ") + std::strerror(errno);
+        why = std::string("the raw socket's filter or mark was refused: ") + std::strerror(errno);
         ::close(s.fd);
         s.fd = -1;
         return false;

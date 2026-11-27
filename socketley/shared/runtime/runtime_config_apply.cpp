@@ -387,7 +387,9 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         return by_presence ? cfg.has(key) : nondefault;
     };
     if (asked("mode", cfg.mesh_mode != 0))
-        ms.set_mode(cfg.mesh_mode ? mesh_instance::mode::node : mesh_instance::mode::control);
+        ms.set_mode(cfg.mesh_mode == 2 ? mesh_instance::mode::relay
+                    : cfg.mesh_mode ? mesh_instance::mode::node
+                                    : mesh_instance::mode::control);
     if (asked("to", !cfg.mesh_to.empty()))
         ms.set_to(cfg.mesh_to);
     if (asked("join", !cfg.mesh_join.empty()))
@@ -426,6 +428,12 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_accept_routes(cfg.mesh_accept_routes);
     if (asked("no_snat", cfg.mesh_no_snat))
         ms.set_no_snat(cfg.mesh_no_snat);
+    if (asked("advertise_exit_node", cfg.mesh_advertise_exit_node))
+        ms.set_advertise_exit_node(cfg.mesh_advertise_exit_node);
+    if (asked("exit_node", !cfg.mesh_exit_node.empty()))
+        ms.set_exit_node(cfg.mesh_exit_node);
+    if (asked("region", !cfg.mesh_region.empty()))
+        ms.set_region(cfg.mesh_region);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)
@@ -882,6 +890,9 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         // A node says a new name or new tags to its coordination with its next link, which it makes at once.
         ms.set_hostname(cfg.mesh_hostname);
         ms.set_tags(cfg.mesh_tags);
+        // The node everything leaves through, chosen or let go while the node runs.
+        if (!cfg.mesh_advertise_exit_node)
+            ms.set_exit_node(cfg.mesh_exit_node);
     }
 
     // A storage quota is read at each put, so it moves under a serving runtime.

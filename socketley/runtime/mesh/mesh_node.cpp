@@ -1,5 +1,6 @@
 #include "mesh_node.h"
 #include "mesh_instance.h"
+#include "mesh_join.h"
 #include "mesh_lua.h"
 #include "mesh_registry.h"
 
@@ -56,39 +57,6 @@ int64_t mono_us()
 // How often the device is read for its peers' handshakes and bytes, and the machine's addresses for its endpoints.
 constexpr int64_t read_every_s = 2;
 constexpr int64_t report_every_s = 30;
-
-EVP_PKEY* make_x25519()
-{
-    return EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519");
-}
-
-bool load_pair(const std::string& path, std::string_view what, noise::keypair& out, std::string& why)
-{
-    EVP_PKEY* k = key_file::load_or_make(path, what, make_x25519, why);
-    size_t n = out.priv.size(), m = out.pub.size();
-    const bool ok = k && EVP_PKEY_get_raw_private_key(k, out.priv.data(), &n) == 1 && n == out.priv.size() &&
-                    EVP_PKEY_get_raw_public_key(k, out.pub.data(), &m) == 1 && m == out.pub.size();
-    EVP_PKEY_free(k);
-    if (!ok && why.empty())
-        why = std::string(what) + " in " + path + " is not an X25519 key";
-    return ok;
-}
-
-std::string_view header_of(std::string_view head, std::string_view name)
-{
-    size_t at = head.find("\r\n");
-    while (at != std::string_view::npos && at + 2 < head.size())
-    {
-        const size_t start = at + 2;
-        const size_t end = head.find("\r\n", start);
-        const std::string_view line = head.substr(start, end == std::string_view::npos ? end : end - start);
-        const size_t colon = line.find(':');
-        if (colon == name.size() && ascii::iequals(line.substr(0, colon), name))
-            return trim_blanks(line.substr(colon + 1));
-        at = end;
-    }
-    return {};
-}
 
 // An FNV-1a of the runtime's name, for the routing table and rule priority it owns.
 uint32_t name_hash(std::string_view s)
@@ -165,10 +133,7 @@ node_run::~node_run()
 
 bool node_run::save_control(std::string& why)
 {
-    return replace_file(m_dir + "/control",
-                        "to " + m_to + "\nkey " + key_text(m_control) + "\n" + (m_spent.empty() ? "" : "spent " + m_spent + "\n") +
-                            "name " + m_said_name + "\ntags " + m_said_tags + "\n",
-                        durability::data_and_dir, &why, 0600);
+    return save_pin(m_dir, m_pin, why);
 }
 
 bool node_run::start(std::string& why)
@@ -197,57 +162,8 @@ bool node_run::start(std::string& why)
     m_priority = 5300 + (h % 100);
 
     // A node that joined before dials the coordination it pinned then; one that has not, the one its credential names.
-    std::string text;
-    if (read_file(m_dir + "/control", text, {.missing_ok = true}, nullptr) && !text.empty())
-    {
-        std::string_view rest = text;
-        while (!rest.empty())
-        {
-            const size_t nl = rest.find('\n');
-            const std::string_view line = rest.substr(0, nl);
-            rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
-            if (line.starts_with("to "))
-                m_to = std::string(line.substr(3));
-            else if (line.starts_with("key ") && !key_of_text(line.substr(4), m_control))
-            {
-                why = m_dir + "/control holds no key that is one";
-                return false;
-            }
-            else if (line.starts_with("spent "))
-                m_spent = std::string(line.substr(6));
-            else if (line.starts_with("name "))
-                m_said_name = std::string(line.substr(5));
-            else if (line.starts_with("tags "))
-                m_said_tags = std::string(line.substr(5));
-        }
-    }
-    const std::string_view cred = m_owner.get_join();
-    const std::string_view cred_id = cred.substr(0, cred.find('.'));
-    // A control file from before it named the spent credential was written by the join with the --join there is now.
-    if (!m_to.empty() && m_spent.empty())
-        m_spent = std::string(cred_id);
-    // A node that joined takes a --join again only if it is another credential than the one it spent: a sign-in again.
-    if (m_to.empty() || (!cred.empty() && cred_id != m_spent))
-    {
-        const size_t last = cred.rfind('.');
-        std::string raw;
-        if (last == std::string_view::npos || !base64url::decode(cred.substr(last + 1), raw) || raw.size() != 32)
-        {
-            why = "--join is not a credential a mesh coordination gave: <id>.<secret>.<key>";
-            return false;
-        }
-        noise::key named{};
-        std::memcpy(named.data(), raw.data(), raw.size());
-        if (!m_to.empty() && named != m_control)
-        {
-            why = "--join names another coordination than the one this node joined; a node joins one network";
-            return false;
-        }
-        if (m_to.empty())
-            m_to = std::string(m_owner.get_to());
-        m_control = named;
-        m_credential = std::string(cred);
-    }
+    if (!load_pin(m_dir, m_owner.get_join(), m_owner.get_to(), m_pin, why))
+        return false;
 
     // The network as it was when this node last heard of it, so a worker that comes back adopts the interface with the
     // same peers before the coordination answers, and a node starts without it.
@@ -274,14 +190,22 @@ bool node_run::start(std::string& why)
         };
     m_table_name = "socketley_mesh_" + std::string(m_owner.get_name());
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
-    if (!m_dial->target(m_to, why))
+    if (!m_dial->target(m_pin.to, why))
         return false;
     // What it offers to route, read once: an edit of it takes a restart.
     std::string bad;
     if (!m_owner.get_advertise_routes().empty())
         ip_block::parse_list(m_owner.get_advertise_routes(), m_advertised, bad);
+    // An exit node offers everything, which the coordination knows as its two widest prefixes.
+    if (m_owner.get_advertise_exit_node())
+        for (const char* all : {"0.0.0.0/0", "::/0"})
+            if (ip_block b; ip_block::parse(all, b))
+                m_advertised.push_back(b);
     if (!m_owner.get_hub().empty() || !m_advertised.empty())
         set_forwarding();
+    // What this node itself sends to peers' addresses carries the table's number as its mark, as its WireGuard
+    // packets do, so a rule for everything else leaves them their way.
+    m_raw.set_mark(m_table);
     // A disco key of this start only, so one stolen from an earlier run steers no path.
     if (!noise::generate(m_disco))
     {
@@ -365,6 +289,8 @@ void node_run::stop()
                 m_route.ask(rtnl::del_rule(m_table, m_priority, p), nullptr, nullptr);
         for (const ip_block& r : m_routes_now)
             m_route.ask(rtnl::del_rule(m_table, m_priority, r), nullptr, nullptr);
+        if (m_exit_on)
+            exit_rules(false);
         m_route.ask(rtnl::del_link(m_ifindex), nullptr, [this](int, const std::string&) {
             m_deleting = false;
             m_route.close();
@@ -470,6 +396,12 @@ void node_run::tick()
     if (m_link && m_state == state::running &&
         (m_owner.get_hostname() != m_asked_name || m_owner.get_tags() != m_asked_tags) && m_dial)
         m_dial->close();
+    // An edit's --exit-node, taken with the next pass.
+    if (m_exit_seen != m_owner.get_exit_node() && !m_passing)
+    {
+        m_exit_seen = std::string(m_owner.get_exit_node());
+        reconcile();
+    }
     // An edit's --mtu, set on the interface that is there.
     if (m_ifindex && m_mtu_set && m_mtu_set != m_owner.get_mtu() && !m_passing)
         reconcile();
@@ -527,9 +459,9 @@ void node_run::dial()
 {
     if (m_stopped || !m_dial || !m_dial->idle())
         return;
-    m_hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_machine, m_control, upgrade_token));
+    m_hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_machine, m_pin.control, upgrade_token));
     hello h;
-    h.credential = m_credential;
+    h.credential = m_pin.credential;
     h.node_key = m_node.pub;
     std::string host(m_owner.get_hostname());
     if (host.empty())
@@ -547,9 +479,9 @@ void node_run::dial()
     // A name or tags an edit set since the coordination last took this node's: asked for anew.
     m_asked_name = std::string(m_owner.get_hostname());
     m_asked_tags = std::string(m_owner.get_tags());
-    if (!m_asked_name.empty() && m_asked_name != m_said_name)
+    if (!m_asked_name.empty() && m_asked_name != m_pin.name)
         h.sets |= 1;
-    if (m_asked_tags != m_said_tags)
+    if (m_asked_tags != m_pin.tags)
         h.sets |= 2;
     h.routes = m_advertised;
     h.wg_port = m_port;
@@ -583,7 +515,7 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
     m_link = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), *this);
     m_link->last_heard = wall::now_sec();
     m_backoff.reset();
-    const bool first = !m_credential.empty();
+    const bool first = !m_pin.credential.empty();
     m_self = w;
     if (w.st == status::pending)
     {
@@ -610,10 +542,10 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
         ::unlink((m_dir + "/whois").c_str());
     }
     // What the coordination has taken of this node's name and tags, so only an edit of them is asked for again.
-    if (w.st != status::refused && (m_said_name != m_asked_name || m_said_tags != m_asked_tags))
+    if (w.st != status::refused && (m_pin.name != m_asked_name || m_pin.tags != m_asked_tags))
     {
-        m_said_name = m_asked_name;
-        m_said_tags = m_asked_tags;
+        m_pin.name = m_asked_name;
+        m_pin.tags = m_asked_tags;
         std::string kept;
         if (!first && !save_control(kept)) {}
     }
@@ -621,9 +553,9 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
     if (first)
     {
         std::string why;
-        m_spent = m_credential.substr(0, m_credential.find('.'));
+        m_pin.spent = m_pin.credential.substr(0, m_pin.credential.find('.'));
         if (save_control(why))
-            m_credential.clear();
+            m_pin.credential.clear();
         else
             LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the coordination could not be kept: " + why).c_str());
     }
@@ -814,11 +746,73 @@ sockaddr_storage node_run::endpoint_for(const peer_info& p)
     return none;
 }
 
+const peer_info* node_run::exit_peer() const
+{
+    const std::string_view want = m_owner.get_exit_node();
+    if (want.empty() || !m_have_map)
+        return nullptr;
+    for (const peer_info& p : m_map.peers)
+        if (p.exit && !p.member && p.name == want)
+            return &p;
+    return nullptr;
+}
+
+std::string node_run::exit_text() const
+{
+    if (m_owner.get_advertise_exit_node())
+        return "offered";
+    const std::string want(m_owner.get_exit_node());
+    if (want.empty())
+        return "-";
+    return want + (m_exit_on ? "" : exit_peer() ? " (not yet set)" : " (not approved as one, or not of this network)");
+}
+
+void node_run::exit_rules(bool on)
+{
+    ip_block all4, all6, v4 = m_self.v4, v6 = m_self.v6;
+    ip_block::parse("0.0.0.0/0", all4);
+    ip_block::parse("::/0", all6);
+    v4.bits = 32;
+    v6.bits = 128;
+    // After the rules for the network's own prefixes, so the way to the coordination, which stays the machine's own,
+    // is looked at first.
+    const uint32_t after = m_priority + 100;
+    if (!on)
+    {
+        for (const uint8_t family : {AF_INET, AF_INET6})
+            m_route.ask(rtnl::del_unmarked_rule(m_table, after, m_table, family), nullptr, nullptr);
+        m_route.ask(rtnl::del_route(m_table, all4, m_ifindex), nullptr, nullptr);
+        m_route.ask(rtnl::del_route(m_table, all6, m_ifindex), nullptr, nullptr);
+        if (m_exit_coord.family)
+            m_route.ask(rtnl::del_rule(RT_TABLE_MAIN, m_priority, m_exit_coord), nullptr, nullptr);
+        return;
+    }
+    if (m_exit_coord.family)
+        m_route.ask(rtnl::add_rule(RT_TABLE_MAIN, m_priority, m_exit_coord), nullptr, nullptr);
+    m_route.ask(rtnl::add_route(m_table, all4, m_ifindex, v4), nullptr, nullptr);
+    m_route.ask(rtnl::add_route(m_table, all6, m_ifindex, v6), nullptr, nullptr);
+    for (const uint8_t family : {AF_INET, AF_INET6})
+        m_route.ask(rtnl::add_unmarked_rule(m_table, after, m_table, family), nullptr, nullptr);
+    // A strict reverse-path filter drops the exit node's encrypted packets, whose answers would leave by the interface.
+    char rp = 0;
+    const int fd = m_rp_warned ? -1 : ::open("/proc/sys/net/ipv4/conf/all/rp_filter", O_RDONLY | O_CLOEXEC);
+    const bool strict = fd >= 0 && ::read(fd, &rp, 1) == 1 && rp == '1';
+    if (fd >= 0)
+        ::close(fd);
+    if (strict)
+    {
+        m_rp_warned = true;
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": net.ipv4.conf.all.rp_filter is 1 (strict), which drops what "
+                  "the exit node sends back; sysctl -w net.ipv4.conf.all.rp_filter=2 lets it in").c_str());
+    }
+}
+
 wg::wanted node_run::wanted_device()
 {
     wg::wanted w;
     w.priv = m_node.priv;
     w.port = m_port;
+    w.fwmark = m_table;
     // With no netmap yet, the peers the kernel holds stay as they are: they are the network's until it says otherwise.
     if (!m_have_map)
     {
@@ -843,6 +837,11 @@ wg::wanted node_run::wanted_device()
         if (p.v6.family)
             x.allowed.push_back(p.v6);
         x.allowed.insert(x.allowed.end(), p.routes.begin(), p.routes.end());
+        // Everything that is no other peer's is the exit node's.
+        if (&p == exit_peer())
+            for (const char* all : {"0.0.0.0/0", "::/0"})
+                if (ip_block b; ip_block::parse(all, b))
+                    x.allowed.push_back(b);
         x.endpoint = endpoint_for(p);
         x.keepalive = p.keepalive;
         w.peers.push_back(std::move(x));
@@ -1022,6 +1021,35 @@ void node_run::pass_step()
                 m_route.ask(rtnl::add_rule(m_table, m_priority, r), nullptr, nullptr);
             }
             m_routes_now = m_routes_wanted;
+            // Everything through the exit node, but the link to the coordination, which is how this node learns
+            // where the exit node is.
+            {
+                ip_block coord = m_exit_coord;
+                sockaddr_storage far{};
+                if (m_dial && m_dial->far_address(far))
+                {
+                    coord = ip_block{};
+                    coord.family = far.ss_family;
+                    coord.bits = far.ss_family == AF_INET ? 32 : 128;
+                    if (far.ss_family == AF_INET)
+                        std::memcpy(coord.addr, &reinterpret_cast<const sockaddr_in&>(far).sin_addr, 4);
+                    else
+                        std::memcpy(coord.addr, &reinterpret_cast<const sockaddr_in6&>(far).sin6_addr, 16);
+                }
+                const bool want = exit_peer() != nullptr && coord.family != 0;
+                if (want != m_exit_on || (want && block_text(coord) != block_text(m_exit_coord)))
+                {
+                    if (m_exit_on)
+                        exit_rules(false);
+                    m_exit_coord = want ? coord : ip_block{};
+                    if (want)
+                        exit_rules(true);
+                    m_exit_on = want;
+                    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": " +
+                              (want ? "everything goes through the exit node " + std::string(m_owner.get_exit_node())
+                                    : std::string("nothing goes through an exit node any more"))).c_str());
+                }
+            }
             m_route.ask(rtnl::add_rule(m_table, m_priority, m_self.prefix6), nullptr, next);
             return;
         }
@@ -1055,7 +1083,9 @@ void node_run::pass_step()
         case 9:
         {
             // A router gives what it carries into its LAN its own address there, unless told the LAN routes back.
-            if (!m_advertised.empty() && !m_owner.get_no_snat() && !m_nat_set)
+            const bool member_exit = std::any_of(m_map.peers.begin(), m_map.peers.end(),
+                                                 [](const peer_info& p) { return p.member && p.exit; });
+            if (((!m_advertised.empty() && !m_owner.get_no_snat()) || member_exit) && !m_nat_set)
             {
                 m_nat_set = true;
                 size_t nat_ack = 0;
@@ -1165,7 +1195,7 @@ std::string node_run::range_taken_by() const
         // A second node of this same network, by the coordination's key both pin, shares its range by right.
         std::string control;
         if (read_file((e.path() / "control").string(), control, {.missing_ok = true}, nullptr) &&
-            control.find("key " + key_text(m_control) + "\n") != std::string::npos)
+            control.find("key " + key_text(m_pin.control) + "\n") != std::string::npos)
             continue;
         for (const ip_block& r : t.ranges)
             if (overlap(r, m_self.prefix4) || overlap(r, m_self.prefix6))
@@ -1617,7 +1647,8 @@ std::string node_run::stats() const
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
            "\ndns_tcp:" + std::to_string(m_dns.c.tcp) +
-           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" + std::to_string(m_advertised.size()) +
+           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" +
+           std::to_string(m_advertised.size() - (m_owner.get_advertise_exit_node() ? 2 : 0)) + "\nexit_node:" + exit_text() +
            "\nroutes_taken:" + std::to_string(m_routes_now.size()) + "\n" + peer_lines();
 }
 
@@ -1652,7 +1683,7 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
         std::string local;
         for (const std::string& e : m_local)
             local += (local.empty() ? "" : ", ") + e;
-        out = "coordination: " + m_to + (m_link ? ", linked" : ", not linked") + "\n" +
+        out = "coordination: " + m_pin.to + (m_link ? ", linked" : ", not linked") + "\n" +
               "udp: " + (!m_disco_ok ? std::string("no raw socket, so no direct ways are looked for (CAP_NET_RAW)")
                          : !m_self.stun ? std::string("the coordination answers no STUN (--stun 0), so only what peers see is known")
                          : m_c.stun_answered ? std::string("yes, STUN answered")

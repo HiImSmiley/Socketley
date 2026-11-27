@@ -179,18 +179,23 @@ bool take_str(std::string_view v, std::string& out, size_t max = 255)
 
 enum hello_field : uint16_t
 {
-    h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route, h_sets
+    h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route, h_sets,
+    h_relay, h_region, h_url
 };
 enum welcome_field : uint16_t
 {
     w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun
 };
-enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound };
+enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound, n_relay };
+enum relay_field : uint16_t { y_id = 1, y_name, y_region, y_url, y_key };
+enum members_field : uint16_t { m_member = 1 };
+enum member_field : uint16_t { mm_id = 1, mm_machine };
+enum home_field : uint16_t { o_relay = 1 };
 enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi, i_member };
 enum peer_field : uint16_t
 {
     p_id = 1, p_name, p_key, p_v4, p_v6, p_endpoint, p_route, p_hub, p_user, p_tags, p_member, p_online, p_keepalive,
-    p_disco
+    p_disco, p_exit, p_home
 };
 
 bool zero(const noise::key& k)
@@ -222,6 +227,10 @@ std::string encode(const hello& h)
         w.block(h_route, r);
     if (h.sets)
         w.u8(h_sets, h.sets);
+    if (h.relay)
+        w.u8(h_relay, 1);
+    w.str(h_region, h.region);
+    w.str(h_url, h.url);
     return o;
 }
 
@@ -247,6 +256,15 @@ bool decode(std::string_view b, hello& out)
             case h_wg_port: ok = take_u16(v, out.wg_port); break;
             case h_disco_key: ok = take_key(v, out.disco_key); break;
             case h_sets: ok = take_u8(v, out.sets); break;
+            case h_relay:
+            {
+                uint8_t flag = 0;
+                ok = take_u8(v, flag);
+                out.relay = flag != 0;
+                break;
+            }
+            case h_region: ok = take_str(v, out.region, 64); break;
+            case h_url: ok = take_str(v, out.url, 512); break;
             case h_route:
             {
                 ip_block r;
@@ -344,7 +362,22 @@ std::string encode(const netmap& m)
             x.u16(p_keepalive, p.keepalive);
         if (!zero(p.disco))
             x.key(p_disco, p.disco);
+        if (p.exit)
+            x.u8(p_exit, 1);
+        if (p.home)
+            x.u32(p_home, p.home);
         w.bytes(n_peer, inner);
+    }
+    for (const relay_info& y : m.relays)
+    {
+        std::string inner;
+        writer x(inner);
+        x.u32(y_id, y.id);
+        x.str(y_name, y.name);
+        x.str(y_region, y.region);
+        x.str(y_url, y.url);
+        x.key(y_key, y.key);
+        w.bytes(n_relay, inner);
     }
     if (m.filtered)
         w.u8(n_filtered, 1);
@@ -420,6 +453,8 @@ bool decode(std::string_view b, netmap& out)
                     case p_online: ok = take_u8(u, flag); p.online = flag != 0; break;
                     case p_keepalive: ok = take_u16(u, p.keepalive); break;
                     case p_disco: ok = take_key(u, p.disco); break;
+                    case p_exit: ok = take_u8(u, flag); p.exit = flag != 0; break;
+                    case p_home: ok = take_u32(u, p.home); break;
                     default: break;
                 }
                 if (!ok)
@@ -428,6 +463,32 @@ bool decode(std::string_view b, netmap& out)
             if (x.bad() || !key || p.id == 0)
                 return false;
             out.peers.push_back(std::move(p));
+        }
+        else if (f == n_relay)
+        {
+            relay_info y;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            bool key = false;
+            while (x.next(g, u))
+            {
+                bool ok = true;
+                switch (g)
+                {
+                    case y_id: ok = take_u32(u, y.id); break;
+                    case y_name: ok = take_str(u, y.name); break;
+                    case y_region: ok = take_str(u, y.region, 64); break;
+                    case y_url: ok = take_str(u, y.url, 512); break;
+                    case y_key: ok = key = take_key(u, y.key); break;
+                    default: break;
+                }
+                if (!ok)
+                    return false;
+            }
+            if (x.bad() || !key || y.id == 0 || out.relays.size() >= 256)
+                return false;
+            out.relays.push_back(std::move(y));
         }
         else if (f == n_filtered)
         {
@@ -490,6 +551,66 @@ bool decode(std::string_view b, report& out)
                 return false;
             out.endpoints.push_back(std::move(e));
         }
+    return !r.bad();
+}
+
+std::string encode(const std::vector<relay_member>& members)
+{
+    std::string o;
+    writer w(o);
+    for (const relay_member& m : members)
+    {
+        std::string inner;
+        writer x(inner);
+        x.u32(mm_id, m.id);
+        x.key(mm_machine, m.machine);
+        w.bytes(m_member, inner);
+    }
+    return o;
+}
+
+bool decode(std::string_view b, std::vector<relay_member>& out)
+{
+    out.clear();
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        if (f != m_member)
+            continue;
+        relay_member m;
+        reader x(v);
+        uint16_t g = 0;
+        std::string_view u;
+        bool key = false;
+        while (x.next(g, u))
+            if ((g == mm_id && !take_u32(u, m.id)) || (g == mm_machine && !(key = take_key(u, m.machine))))
+                return false;
+        if (x.bad() || !key || m.id == 0)
+            return false;
+        out.push_back(m);
+    }
+    return !r.bad();
+}
+
+std::string encode_home(uint32_t relay)
+{
+    std::string o;
+    writer w(o);
+    w.u32(o_relay, relay);
+    return o;
+}
+
+bool decode_home(std::string_view b, uint32_t& relay)
+{
+    relay = 0;
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+        if (f == o_relay && !take_u32(v, relay))
+            return false;
     return !r.bad();
 }
 

@@ -11,7 +11,7 @@
 #   * a flag lost when the daemon starts again
 #   * --test making the runtime it only checks
 #   * an ephemeral key's node kept for ever, forgotten while it runs, or its address held back from the next run
-#   * an edit of --key-expiry, --device-approval, --acl, --mtu, --no-dns, --hostname or --tags needing a restart, or one of another flag
+#   * an edit of --key-expiry, --device-approval, --acl, --mtu, --no-dns, --hostname, --tags or --exit-node needing a restart, or one of another flag
 #     taken by a running runtime that would not act on it
 set -u
 
@@ -68,7 +68,7 @@ refused() {   # refused <what> <words of the answer> <create arguments...>
 }
 C=(--mode control -p "$PX")
 N=(--mode node --to "http://127.0.0.1:$PC" --join k.s.k)
-refused "--mode that is neither" "--mode requires control or node" --mode relaying
+refused "--mode that is none of the three" "--mode requires control, node or relay" --mode relaying
 refused "a coordination without -p" "a coordination needs -p" --mode control
 refused "--stun that is no port" "--stun requires the UDP port" "${C[@]}" --stun 70000
 refused "--key-expiry that is no duration" "--key-expiry requires how long" "${C[@]}" --key-expiry soon
@@ -95,6 +95,10 @@ out=$("$BIN" create mesh dry --mode control -p "$PX" --key-expiry soon --test 2>
 check "--test of a flag that does not read says so" '[ "$rc" -ne 0 ] && [[ "$out" == *"--key-expiry requires"* ]]' "rc $rc: $out"
 
 # ─── kept over the daemon's restart ───
+refused "a node's --exit-node at a coordination" "are a node's; this is a coordination" "${C[@]}" --exit-node home
+refused "--advertise-exit-node with --exit-node" "do not go together" "${N[@]}" --advertise-exit-node --exit-node home
+refused "--advertise-exit-node with --no-snat" "do not go together" "${N[@]}" --advertise-routes 10.9.0.0/24 --no-snat --advertise-exit-node
+refused "--exit-node that is no name" "takes a node's name" "${N[@]}" --exit-node Not_A_Name
 printf '{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}\n' > "$T/rules.hujson"
 "$BIN" create mesh home --mode control -p "$PC" --stun "$PS" --key-expiry 30d --device-approval \
     --prefixes 100.71.0.0/16,fd7a:115c:a1e0:ab12::/64 --acl "$T/rules.hujson" --domain mesh.example.com -s >/dev/null 2>&1
@@ -167,6 +171,14 @@ check "--tags is taken too: a tag the rules give nobody is refused by the coordi
 "$BIN" edit n --tags tag:lab >/dev/null 2>&1
 running n; r=$?
 check "and the tags it had let it back in" '[ $r -eq 0 ]' "$("$BIN" n peers 2>&1 | head -1)"
+out=$("$BIN" edit n --exit-node somebody 2>&1); rc=$?
+said=""
+for _ in $(seq 1 50); do said=$("$BIN" stats n | sed -n 's/^exit_node://p'); [[ "$said" == somebody* ]] && break; sleep 0.1; done
+check "--exit-node is taken too: the node says whom it would send everything through, and that nobody approved it" \
+    '[ "$rc" -eq 0 ] && [[ "$said" == "somebody (not approved as one"* ]] && [ "$(shown n exit_node)" = "exit_node=somebody" ]' "rc $rc: $out; $said; $(shown n exit_node)"
+out=$("$BIN" edit n --exit-node none 2>&1); rc=$?
+for _ in $(seq 1 50); do said=$("$BIN" stats n | sed -n 's/^exit_node://p'); [ "$said" = "-" ] && break; sleep 0.1; done
+check "and none lets it go" '[ "$rc" -eq 0 ] && [ "$said" = "-" ]' "rc $rc: $out; $said"
 out=$("$BIN" edit n --interface sl-other 2>&1); rc=$?
 check "--interface is not: the edit says a restart takes it" '[ "$rc" -ne 0 ] && [[ "$out" == *"changes a mesh runtime when it starts"* ]]' "rc $rc: $out"
 # A node that told resolved, given --no-dns: what it told is taken back.

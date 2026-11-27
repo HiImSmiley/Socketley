@@ -17,6 +17,7 @@
 #include "mesh_link.h"
 #include "mesh_run.h"
 #include "mesh_wire.h"
+#include "mesh_join.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/loop/child_process.h"
 #include "../../shared/net/mesh_whois.h"
@@ -86,6 +87,11 @@ private:
     void pass_step();
     void pass_done(bool ok, const std::string& why);
     wg::wanted wanted_device();
+    // The peer --exit-node names, where the coordination says it is approved as one; null otherwise.
+    const peer_info* exit_peer() const;
+    // The rules and routes that send everything through the interface, set or taken away.
+    void exit_rules(bool on);
+    std::string exit_text() const;
     void read_device();
     void report_endpoints();
     // The path to a peer: its hub's or its own address directly, or a shim through the relay.
@@ -114,14 +120,10 @@ private:
     uint32_t m_priority{0};
     noise::keypair m_machine;
     noise::keypair m_node;
-    // The coordination: where, and the key it must prove it holds.
-    std::string m_to;
-    noise::key m_control{};
-    std::string m_credential;
-    // The id of the credential spent on joining, so a --join with another one (`mesh login`) is a sign-in again.
-    std::string m_spent;
-    // The name and tags the coordination last took from this node, and those its last hello asked with.
-    std::string m_said_name, m_said_tags, m_asked_name, m_asked_tags;
+    // The coordination it joined, and the name and tags it last took from this node.
+    pin m_pin;
+    // The name and tags this node's last hello asked with.
+    std::string m_asked_name, m_asked_tags;
 
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;
@@ -146,6 +148,12 @@ private:
     bool m_nat_set{false};
     // The prefixes other nodes route that this node takes: as the netmap says, and as its table holds.
     std::vector<ip_block> m_routes_wanted, m_routes_now;
+    // Everything sent through an exit node: whether the rules for it are in the kernel, the coordination's address
+    // they leave out, and the --exit-node they were last looked at for.
+    bool m_exit_on{false};
+    ip_block m_exit_coord;
+    std::string m_exit_seen;
+    bool m_rp_warned{false};
     size_t m_filter_rules{0};
     bool m_filter_set{false};
     bool m_filter_unknown{true};

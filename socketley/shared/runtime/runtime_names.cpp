@@ -138,7 +138,7 @@ bool speaks_http(const runtime_instance& rt)
         case runtime_tunnel:
             return static_cast<const tunnel_instance&>(rt).get_mode() == tunnel_instance::mode::edge;
         case runtime_mesh:
-            return static_cast<const mesh_instance&>(rt).get_mode() == mesh_instance::mode::control;
+            return static_cast<const mesh_instance&>(rt).get_mode() != mesh_instance::mode::node;
         case runtime_client:
         case runtime_cache:
         case runtime_sync:

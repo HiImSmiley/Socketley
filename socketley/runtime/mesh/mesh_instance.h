@@ -37,6 +37,8 @@ public:
     {
         control,
         node,
+        // A relay of its own: it joins a coordination and carries packets between its nodes.
+        relay,
     };
 
     explicit mesh_instance(std::string_view name);
@@ -92,6 +94,15 @@ public:
     bool get_accept_routes() const { return m_accept_routes; }
     void set_no_snat(bool on) { m_no_snat = on; }
     bool get_no_snat() const { return m_no_snat; }
+    // A node that carries the network's traffic to the internet for those who choose it (--advertise-exit-node), and
+    // the node this one sends everything through (--exit-node), by its name.
+    // Where a relay stands (--region), a name nodes and people tell relays apart by.
+    void set_region(std::string_view r) { m_region = std::string(r); }
+    std::string_view get_region() const { return m_region; }
+    void set_advertise_exit_node(bool on) { m_advertise_exit_node = on; }
+    bool get_advertise_exit_node() const { return m_advertise_exit_node; }
+    void set_exit_node(std::string_view n) { m_exit_node = std::string(n); }
+    std::string_view get_exit_node() const { return m_exit_node; }
     // A node that leaves the system's DNS as it is (--no-dns): its stub answers on its mesh addresses all the same.
     void set_no_dns(bool on) { m_no_dns = on; }
     bool get_no_dns() const { return m_no_dns; }
@@ -133,6 +144,9 @@ private:
     std::string m_advertise_routes;
     bool m_accept_routes{false};
     bool m_no_snat{false};
+    bool m_advertise_exit_node{false};
+    std::string m_exit_node;
+    std::string m_region;
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

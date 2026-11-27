@@ -1,0 +1,530 @@
+#include "mesh_relay.h"
+#include "mesh_instance.h"
+#include "mesh_registry.h"
+
+#include <cstring>
+
+#include "../../shared/persist/private_dir.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/text_list.h"
+#include "../../shared/util/version.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::mesh
+{
+
+namespace
+{
+
+constexpr size_t max_head = 16 * 1024;
+
+struct relay_conn : http::server_conn
+{
+    std::shared_ptr<link> l;
+};
+
+std::string key_bytes(const noise::key& k)
+{
+    return std::string(reinterpret_cast<const char*>(k.data()), k.size());
+}
+
+}   // namespace
+
+relay_front::relay_front(relay_run& r)
+    : run(r), srv(r.m_loop, &r, r.m_owner, *this, r.m_owner.get_max_connections() ? r.m_owner.get_max_connections() : 4096)
+{
+}
+
+std::shared_ptr<http::server_conn> relay_front::make_conn()
+{
+    return std::make_shared<relay_conn>();
+}
+
+void relay_front::serve(const std::shared_ptr<http::server_conn>& c)
+{
+    if (static_cast<relay_conn&>(*c).l)
+        run.link_bytes(c);
+    else
+        run.request(c);
+}
+
+bool relay_front::keeps_open(const http::server_conn& c) const
+{
+    return static_cast<const relay_conn&>(c).l != nullptr;
+}
+
+void relay_front::closing(const std::shared_ptr<http::server_conn>& c)
+{
+    auto& f = static_cast<relay_conn&>(*c);
+    if (f.l)
+    {
+        std::shared_ptr<link> l = std::move(f.l);
+        run.link_gone(*l);
+    }
+}
+
+relay_run::relay_run(mesh_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop) {}
+
+relay_run::~relay_run()
+{
+    m_loop.deregister_owner(this);
+}
+
+std::string relay_run::url() const
+{
+    if (!m_owner.get_domains().empty())
+    {
+        std::string_view all = m_owner.get_domains();
+        return "https://" + std::string(trim_blanks(all.substr(0, all.find(','))));
+    }
+    return "http://" + std::string(m_owner.get_bind_address()) + ":" + std::to_string(m_owner.get_port());
+}
+
+bool relay_run::start(std::string& why)
+{
+    m_loop.register_owner(this);
+    m_dir = state_dir(m_owner.get_name());
+    if (!private_dir(m_dir, false))
+    {
+        why = m_dir + " is not a directory of this user's alone";
+        return false;
+    }
+    if (!load_pair(m_dir + "/machine.key", "the relay's machine key", m_machine, why) ||
+        !load_pin(m_dir, m_owner.get_join(), m_owner.get_to(), m_pin, why))
+        return false;
+    // The nodes as the coordination last named them, so a relay that starts while it is away still carries for them.
+    std::string saved;
+    std::vector<relay_member> members;
+    if (read_file(m_dir + "/members", saved, {.missing_ok = true}, nullptr) && decode(saved, members))
+        for (const relay_member& m : members)
+            m_members[key_bytes(m.machine)] = m.id;
+    m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
+    if (!m_dial->target(m_pin.to, why))
+        return false;
+    m_front = std::make_unique<relay_front>(*this);
+    // Behind the entrance where a --domain names it, which ends TLS before it; on --bind where none does.
+    if (!m_front->srv.listen_tcp(m_owner.get_bind_address(), m_owner.get_port(), false, /*loopback=*/true, why))
+        return false;
+    m_front->srv.start_accepting();
+    dial();
+    arm_tick();
+    return true;
+}
+
+void relay_run::stop()
+{
+    if (m_stopped)
+        return;
+    m_stopped = true;
+    if (m_dial)
+        m_dial->stop();
+    if (m_front)
+        m_front->srv.stop();
+}
+
+bool relay_run::drained() const
+{
+    return m_loop.owner_drained(this);
+}
+
+void relay_run::on_loop_turn()
+{
+    if (m_dial)
+        m_dial->on_loop_turn();
+    if (m_front)
+        m_front->srv.on_loop_turn();
+    flush_up();
+}
+
+void relay_run::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (!req)
+        return;
+    if (req == &m_tick_req)
+    {
+        m_tick_armed = false;
+        tick();
+        return;
+    }
+    if (m_dial && m_dial->on_cqe(req, cqe))
+        return;
+    if (m_front)
+        m_front->srv.on_cqe(req, cqe);
+}
+
+void relay_run::arm_tick()
+{
+    if (m_tick_armed || m_stopped)
+        return;
+    m_tick_req = io_request{};
+    m_tick_req.owner = this;
+    m_tick_req.type = op_timeout;
+    m_tick_ts = {1, 0};
+    m_tick_armed = m_loop.submit_timeout(&m_tick_ts, &m_tick_req);
+}
+
+void relay_run::tick()
+{
+    if (m_stopped)
+        return;
+    const int64_t now = wall::now_sec();
+    if (m_up)
+    {
+        if (now - m_up->last_heard > silent_limit_s)
+            m_dial->close();
+        else if (now - m_up->last_ping >= ping_every_s)
+        {
+            m_up->last_ping = now;
+            m_up->ping();
+            flush_up();
+        }
+    }
+    else if (m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
+        dial();
+    m_dial->trim(now);
+    std::vector<std::shared_ptr<http::server_conn>> conns;
+    m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
+        if (static_cast<relay_conn&>(*c).l)
+            conns.push_back(c);
+    });
+    for (const auto& c : conns)
+    {
+        link& l = *static_cast<relay_conn&>(*c).l;
+        if (now - l.last_heard > silent_limit_s)
+        {
+            m_front->srv.close_conn(c);
+            continue;
+        }
+        if (now - l.last_ping >= ping_every_s)
+        {
+            l.last_ping = now;
+            l.ping();
+            flush(c);
+        }
+    }
+    m_front->srv.sweep(now, 30);
+    m_front->srv.trim(now);
+    arm_tick();
+}
+
+// ─── the link to the coordination ───────────────────────────────────────────
+
+void relay_run::dial()
+{
+    if (m_stopped || !m_dial->idle())
+        return;
+    m_hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_machine, m_pin.control, upgrade_token));
+    hello h;
+    h.credential = m_pin.credential;
+    // A relay has no WireGuard key; the field every hello carries holds the key it is known by.
+    h.node_key = m_machine.pub;
+    h.hostname = std::string(m_owner.get_hostname().empty() ? m_owner.get_name() : m_owner.get_hostname());
+    h.relay = true;
+    h.region = std::string(m_owner.get_region());
+    h.url = url();
+    std::string msg1;
+    if (!m_hs->write_message(encode(h), msg1))
+    {
+        m_why = "the handshake could not be written";
+        return;
+    }
+    m_dial->dial("GET /.mesh HTTP/1.1\r\nUpgrade: " + std::string(upgrade_token) +
+                 "\r\nConnection: Upgrade\r\nUser-Agent: socketley/" + std::string(SOCKETLEY_VERSION) +
+                 "\r\nMesh-Handshake: " + base64::encode(msg1) + "\r\n");
+}
+
+void relay_run::upgraded(std::string_view head, std::string_view rest)
+{
+    std::string msg2, payload;
+    welcome w;
+    noise::cipher_state send, recv;
+    if (!m_hs || !base64::decode(header_of(head, "mesh-handshake"), msg2) || !m_hs->read_message(msg2, payload) ||
+        !decode(payload, w) || !m_hs->split(send, recv))
+    {
+        m_why = "the coordination's answer is not the one its key makes";
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": " + m_why).c_str());
+        m_dial->close();
+        return;
+    }
+    m_hs.reset();
+    m_up = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), *this);
+    m_up->last_heard = wall::now_sec();
+    m_backoff.reset();
+    m_self = w;
+    m_joined = true;
+    m_why.clear();
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a relay of " + w.network + " as " + w.name).c_str());
+    // The credential is spent; from here the machine key is what the coordination knows this relay by.
+    if (!m_pin.credential.empty())
+    {
+        std::string why;
+        m_pin.spent = m_pin.credential.substr(0, m_pin.credential.find('.'));
+        if (save_pin(m_dir, m_pin, why))
+            m_pin.credential.clear();
+        else
+            LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the coordination could not be kept: " + why).c_str());
+    }
+    if (!rest.empty())
+        data(rest);
+    flush_up();
+}
+
+void relay_run::data(std::string_view bytes)
+{
+    if (!m_up)
+        return;
+    m_up->last_heard = wall::now_sec();
+    if (!m_up->feed(bytes))
+    {
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the coordination broke the protocol: " + m_up->error()).c_str());
+        m_dial->close();
+        return;
+    }
+    flush_up();
+}
+
+void relay_run::refused(std::string_view status_line, std::string_view body)
+{
+    const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
+    const std::string why = std::string(status_line) + (text.empty() ? "" : ": " + text);
+    if (why != m_why)
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the coordination refused this relay: " + why).c_str());
+    m_why = why;
+    m_joined = false;
+}
+
+void relay_run::gone(std::string_view why)
+{
+    const bool was = m_up != nullptr;
+    m_up.reset();
+    m_hs.reset();
+    if (m_stopped)
+        return;
+    if (was)
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the link to the coordination ended: " + std::string(why) +
+                  "; the nodes it named are carried for as before").c_str());
+    if (m_why.empty() || was)
+        m_why = std::string(why);
+    m_next_dial_ms = wall::now_ms() + m_backoff.next();
+}
+
+void relay_run::goaway(link& l, std::string_view why)
+{
+    if (&l == m_up.get())
+        m_why = std::string(why);
+}
+
+void relay_run::flush_up()
+{
+    if (!m_up || !m_dial || !m_dial->is_upgraded() || !m_up->has_output())
+        return;
+    std::string out;
+    if (!m_up->take(out))
+    {
+        m_dial->close();
+        return;
+    }
+    m_dial->send(out);
+}
+
+void relay_run::message(link& l, kind k, std::string& body)
+{
+    // Only the coordination names the members; a node's link carries packets and nothing else.
+    if (&l != m_up.get() || k != kind::members)
+        return;
+    std::vector<relay_member> members;
+    if (!decode(body, members))
+    {
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a list of members that cannot be read").c_str());
+        return;
+    }
+    if (!replace_file(m_dir + "/members", body, durability::none, nullptr, 0600)) {}
+    take_members(std::move(members));
+}
+
+void relay_run::take_members(std::vector<relay_member> members)
+{
+    std::unordered_map<std::string, uint32_t> next;
+    for (const relay_member& m : members)
+        next[key_bytes(m.machine)] = m.id;
+    m_members = std::move(next);
+    // A node the coordination no longer names is carried for no longer.
+    std::vector<std::shared_ptr<http::server_conn>> out;
+    for (const auto& [id, weak] : m_links)
+        if (std::none_of(members.begin(), members.end(), [&](const relay_member& m) { return m.id == id; }))
+            if (const auto c = weak.lock())
+                out.push_back(c);
+    for (const auto& c : out)
+        m_front->srv.close_conn(c);
+}
+
+// ─── the nodes' links ───────────────────────────────────────────────────────
+
+void relay_run::request(const std::shared_ptr<http::server_conn>& c)
+{
+    const size_t end = c->in.find("\r\n\r\n");
+    if (end == std::string::npos)
+    {
+        if (c->in.size() > max_head)
+            http_answer(*c, 400, "text/plain", "the request head is too long\n");
+        return;
+    }
+    const std::string head(c->in.view(0, end + 2));
+    c->in.consume(end + 4);
+    const std::string_view line = std::string_view(head).substr(0, head.find("\r\n"));
+    if (line.starts_with("GET /.mesh/relay "))
+    {
+        upgrade(c, head);
+        return;
+    }
+    http_answer(*c, 404, "text/plain", "this is a socketley mesh relay: nodes of its network link at /.mesh/relay\n");
+}
+
+void relay_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::string_view head)
+{
+    if (header_of(head, "upgrade") != upgrade_token)
+    {
+        http_answer(*c, 426, "text/plain", "a node upgrades to " + std::string(upgrade_token) + "\n");
+        return;
+    }
+    std::string msg1;
+    if (!base64::decode(header_of(head, "mesh-handshake"), msg1))
+    {
+        http_answer(*c, 400, "text/plain", "no Noise handshake in Mesh-Handshake\n");
+        return;
+    }
+    noise::ik_handshake hs = noise::ik_handshake::responder(m_machine, upgrade_token);
+    std::string payload;
+    hello h;
+    if (!hs.read_message(msg1, payload) || !decode(payload, h) || h.version != protocol_version)
+    {
+        ++m_c.handshakes_failed;
+        http_answer(*c, 401, "text/plain", "the handshake is not one this relay takes\n");
+        return;
+    }
+    const auto member = m_members.find(key_bytes(hs.remote_static()));
+    if (member == m_members.end())
+    {
+        ++m_c.refused;
+        http_answer(*c, 403, "text/plain", "this machine is no node of the relay's network\n");
+        return;
+    }
+    welcome w;
+    w.st = status::registered;
+    w.id = member->second;
+    w.network = m_self.network;
+    std::string msg2;
+    noise::cipher_state send, recv;
+    if (!hs.write_message(encode(w), msg2) || !hs.split(send, recv))
+    {
+        http_answer(*c, 500, "text/plain", "the handshake could not be answered\n");
+        return;
+    }
+    ++m_c.links;
+    auto& f = static_cast<relay_conn&>(*c);
+    c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " + std::string(upgrade_token) +
+              "\r\nConnection: Upgrade\r\nMesh-Handshake: " + base64::encode(msg2) + "\r\n\r\n";
+    f.l = std::make_shared<link>(false, noise::transport(std::move(send), std::move(recv)), *this);
+    f.l->node_id = w.id;
+    f.l->last_heard = wall::now_sec();
+    // A second link of the same node takes over; the first is closed.
+    if (const auto old = m_links[w.id].lock(); old && old != c)
+        m_front->srv.close_conn(old);
+    m_links[w.id] = c;
+    if (!c->in.empty())
+        link_bytes(c);
+}
+
+void relay_run::link_bytes(const std::shared_ptr<http::server_conn>& c)
+{
+    std::shared_ptr<link> l = static_cast<relay_conn&>(*c).l;
+    l->last_heard = wall::now_sec();
+    if (!l->feed(c->in))
+    {
+        c->in.clear();
+        m_front->srv.close_conn(c);
+        return;
+    }
+    c->in.clear();
+    flush(c);
+}
+
+void relay_run::flush(const std::shared_ptr<http::server_conn>& c)
+{
+    auto& l = static_cast<relay_conn&>(*c).l;
+    if (!l || c->dead || !l->has_output())
+        return;
+    if (!l->take(c->out))
+    {
+        m_front->srv.close_conn(c);
+        return;
+    }
+    m_front->srv.flush(c);
+}
+
+void relay_run::link_gone(link& l)
+{
+    const auto it = m_links.find(l.node_id);
+    if (it == m_links.end())
+        return;
+    const auto c = it->second.lock();
+    if (!c || static_cast<relay_conn&>(*c).l.get() == &l || static_cast<relay_conn&>(*c).l == nullptr)
+        m_links.erase(it);
+}
+
+void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
+{
+    if (&l == m_up.get())
+        return;
+    const auto it = m_links.find(flow);
+    const auto c = it == m_links.end() ? nullptr : it->second.lock();
+    auto* to = c ? static_cast<relay_conn&>(*c).l.get() : nullptr;
+    if (!to)
+    {
+        // A node that does not listen here: its home is another relay, or it went.
+        ++m_c.unknown;
+        return;
+    }
+    if (!to->send_datagram(l.node_id, bytes, c->unsent()))
+    {
+        ++m_c.dropped;
+        return;
+    }
+    ++m_c.packets;
+    m_c.bytes += bytes.size();
+    if (to != &l)
+        flush(c);
+}
+
+// ─── what it says ───────────────────────────────────────────────────────────
+
+size_t relay_run::conn_count() const
+{
+    return m_front ? m_front->srv.size() : 0;
+}
+
+std::string relay_run::stats() const
+{
+    return "mesh_mode:relay\nstate:" + std::string(m_up ? "linked" : m_joined ? "connecting" : m_why.empty() ? "joining" : "refused") +
+           (m_why.empty() ? std::string() : "\nwhy:" + m_why) + "\nnetwork:" + m_self.network + "\nname:" + m_self.name +
+           "\nregion:" + std::string(m_owner.get_region()) + "\nurl:" + url() + "\nmembers:" + std::to_string(m_members.size()) +
+           "\nrelay_clients:" + std::to_string(m_links.size()) + "\nrelay_links:" + std::to_string(m_c.links) +
+           "\nrelay_refused:" + std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
+           "\nrelay_packets:" + std::to_string(m_c.packets) + "\nrelay_bytes:" + std::to_string(m_c.bytes) +
+           "\nrelay_dropped:" + std::to_string(m_c.dropped) + "\nrelay_unknown:" + std::to_string(m_c.unknown) + "\n";
+}
+
+void relay_run::call(uint64_t ticket, std::string_view)
+{
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().complete_deferred(ticket, request_status::ok,
+                                          "1\na relay takes no verbs: socketley stats shows what it carries, and its "
+                                          "coordination lists it under `relays`\n");
+}
+
+}   // namespace socketley::mesh

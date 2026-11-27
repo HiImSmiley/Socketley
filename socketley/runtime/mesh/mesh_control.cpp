@@ -1,5 +1,6 @@
 #include "mesh_control.h"
 #include "mesh_instance.h"
+#include "mesh_join.h"
 #include "mesh_lua.h"
 
 #include <algorithm>
@@ -75,22 +76,6 @@ struct front_conn : http::server_conn
     // What another local user's attempts are counted under, "uid <n>", so they bar him and not 127.0.0.1.
     std::string local_user;
 };
-
-std::string_view header_of(std::string_view head, std::string_view name)
-{
-    size_t at = head.find("\r\n");
-    while (at != std::string_view::npos && at + 2 < head.size())
-    {
-        const size_t start = at + 2;
-        const size_t end = head.find("\r\n", start);
-        const std::string_view line = head.substr(start, end == std::string_view::npos ? end : end - start);
-        const size_t colon = line.find(':');
-        if (colon == name.size() && ascii::iequals(line.substr(0, colon), name))
-            return trim_blanks(line.substr(colon + 1));
-        at = end;
-    }
-    return {};
-}
 
 EVP_PKEY* make_x25519()
 {
@@ -644,21 +629,7 @@ bool control_run::split_ours(std::string_view cred, std::string& id, std::string
 void control_run::answer(const std::shared_ptr<http::server_conn>& c, int status, std::string_view type,
                          std::string_view body, std::string_view headers)
 {
-    const char* reason = status == 200   ? " OK"
-                         : status == 401 ? " Unauthorized"
-                         : status == 403 ? " Forbidden"
-                         : status == 404 ? " Not Found"
-                         : status == 409 ? " Conflict"
-                         : status == 426 ? " Upgrade Required"
-                         : status == 429 ? " Too Many Requests"
-                         : status == 503 ? " Service Unavailable"
-                         : status == 500 ? " Internal Server Error"
-                                         : " Bad Request";
-    c->out += "HTTP/1.1 " + std::to_string(status) + reason + "\r\nContent-Type: " + std::string(type) +
-              "\r\nCache-Control: no-store\r\n" + std::string(headers) + "Content-Length: " + std::to_string(body.size()) +
-              "\r\nConnection: close\r\n\r\n" + std::string(body);
-    c->keep_alive = false;
-    c->in.clear();
+    http_answer(*c, status, type, body, headers);
 }
 
 std::string control_run::client_of(http::server_conn& c, std::string_view head) const
@@ -1056,7 +1027,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     n->node = h.node_key;
     n->hub = h.hub;
     // What it offers to route now: a prefix it no longer offers goes, a new one waits for an admin unless its key was
-    // made preapproved. One that lies in the network's own range, or is everything, is no route.
+    // made preapproved.
     std::erase_if(m_reg.routes, [&](const route_record& r) {
         return r.node == n->id && std::none_of(h.routes.begin(), h.routes.end(), [&](const ip_block& x) {
                    return block_text(x) == block_text(r.prefix);
@@ -1067,7 +1038,8 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         const bool known = std::any_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& x) {
             return x.node == n->id && block_text(x.prefix) == block_text(r);
         });
-        if (known || r.bits == 0 || overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))
+        // Everything is an exit node's offer; any other prefix that lies in the network's own range is no route.
+        if (known || (r.bits != 0 && (overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))))
             continue;
         const bool by_policy = m_policy.auto_approves(r, n->user, n->tags, who());
         m_reg.routes.push_back({n->id, r, preapproved || by_policy});
@@ -1327,6 +1299,10 @@ netmap control_run::netmap_for(const node_record& self) const
             p.disco = it->second;
         if (const auto it = m_links.find(n.id); it != m_links.end())
             p.online = !it->second.expired();
+        // An exit node is every node approved as one: each node chooses its own, so none is the one router of it.
+        p.exit = std::any_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& r) {
+            return r.node == n.id && r.approved && r.prefix.bits == 0;
+        });
         // The prefixes this node is the router of now, one router a prefix.
         for (const auto& [prefix, router] : m_route_primary)
             if (router == n.id)
@@ -1358,6 +1334,7 @@ netmap control_run::netmap_for(const node_record& self) const
         p.member = true;
         p.keepalive = mem.keepalive;
         p.routes = mem.routes;
+        p.exit = mem.exit;
         m.peers.push_back(std::move(p));
     }
     return m;
@@ -1374,7 +1351,7 @@ void control_run::choose_routers()
     };
     std::unordered_map<std::string, std::vector<uint32_t>> offered;
     for (const route_record& r : m_reg.routes)
-        if (const node_record* n = m_reg.node_by_id(r.node); r.approved && n && node_live(*n, now))
+        if (const node_record* n = m_reg.node_by_id(r.node); r.approved && r.prefix.bits != 0 && n && node_live(*n, now))
             offered[block_text(r.prefix)].push_back(r.node);
     std::unordered_map<std::string, uint32_t> next;
     for (auto& [prefix, ids] : offered)
@@ -1792,7 +1769,9 @@ std::string control_run::verb_routes(std::vector<std::string_view>& a, bool& ok)
             const auto p = m_route_primary.find(block_text(r.prefix));
             out += (n ? n->name : std::to_string(r.node)) + "\t" + block_text(r.prefix) + "\t" +
                    (r.approved ? "approved" : "pending") + "\t" +
-                   (!r.approved ? "-" : p != m_route_primary.end() && p->second == r.node ? "yes" : "standby") + "\n";
+                   (!r.approved ? "-"
+                    : r.prefix.bits == 0 ? "exit"
+                    : p != m_route_primary.end() && p->second == r.node ? "yes" : "standby") + "\n";
         }
         return out;
     }
@@ -1974,6 +1953,14 @@ std::string control_run::member_config(const member_record& m, std::string_view 
     wg::config_peer p;
     p.public_key = key_text(hub->node);
     p.allowed = {m_reg.prefix4, m_reg.prefix6};
+    if (m.exit)
+    {
+        // Everything through the hub: the two prefixes that hold every address.
+        p.allowed.clear();
+        for (const char* all : {"0.0.0.0/0", "::/0"})
+            if (ip_block b; ip_block::parse(all, b))
+                p.allowed.push_back(b);
+    }
     p.endpoint = hub->hub;
     p.keepalive = m.keepalive;
     c.peers.push_back(p);
@@ -2021,6 +2008,12 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
                 m.tags = std::string(a[++i]);
             else if (f == "--user" && !next.empty())
                 m.user = user_of(a[++i]);
+            else if (f == "--exit-node" && !next.empty() && (hub_name.empty() || hub_name == next))
+            {
+                // Everything the member sends goes through this hub, which gives it its own address on the way out.
+                hub_name = a[++i];
+                m.exit = true;
+            }
             else if (f == "--routes" && !next.empty())
             {
                 // The prefixes behind a member that is a router: none of the network's own range, and not everything.
@@ -2034,7 +2027,8 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
             }
             else
                 return refuse("member add takes --hub <node>, --public-key <key>, --format conf|qr, --link, "
-                              "--keepalive <seconds>, --tags <tags>, --user <name> and --routes <prefixes>: " + std::string(f));
+                              "--keepalive <seconds>, --tags <tags>, --user <name>, --routes <prefixes> and "
+                              "--exit-node <its hub>: " + std::string(f));
         }
         const node_record* hub = nullptr;
         for (const node_record& n : m_reg.nodes)

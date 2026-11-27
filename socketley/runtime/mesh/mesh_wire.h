@@ -7,6 +7,8 @@
 //   welcome  the payload of the coordination's answer: registered, pending or refused, and the node's addresses
 //   netmap   a stream message from the coordination: every peer the node may reach, whole each time
 //   report   a stream message from a node: its endpoints as it sees them
+//   members  a stream message from the coordination to a relay: the nodes it may carry for, whole each time
+//   home     a stream message from a node: the relay it listens at
 //
 // A stream message is a u32 length, a u8 kind and the TLV body; a field is a u16 number, a u32 length and the bytes,
 // all big-endian.  Numbers are fixed width, nested fields hold TLV of their own.
@@ -31,6 +33,8 @@ enum class kind : uint8_t
 {
     netmap = 1,
     report = 2,
+    members = 3,
+    home = 4,
 };
 
 enum class status : uint8_t
@@ -59,6 +63,10 @@ struct hello
     // What its operator set anew since it was last taken: its name (1), its tags (2). A node the coordination knows
     // keeps the name and tags it has, whatever its hello says, but for these.
     uint8_t sets{0};
+    // A relay's hello, not a node's: the region it stands in and the address nodes reach it at.
+    bool relay{false};
+    std::string region;
+    std::string url;
 };
 
 struct welcome
@@ -97,6 +105,28 @@ struct peer_info
     uint16_t keepalive{0};
     // Its disco key; zero while it has none.
     noise::key disco{};
+    // A node approved to carry everything to the internet; of a hub's static member, that it sends everything through
+    // its hub.
+    bool exit{false};
+    // The relay it listens at, by its id; 0 for the coordination's own.
+    uint32_t home{0};
+};
+
+// A relay of the network: where nodes reach it, and the key it must prove it holds.
+struct relay_info
+{
+    uint32_t id{0};
+    std::string name;
+    std::string region;
+    std::string url;
+    noise::key key{};
+};
+
+// A node a relay carries for: its id, which is the flow its packets are sent under, and its machine key.
+struct relay_member
+{
+    uint32_t id{0};
+    noise::key machine{};
 };
 
 // What a node lets in from the mesh: from `src`, on protocol `proto` (0 for every one), to ports lo..hi.
@@ -119,6 +149,8 @@ struct netmap
     // Whether a policy is in force, and then what this node lets in; without one it lets in every peer.
     bool filtered{false};
     std::vector<inbound_rule> inbound;
+    // The relays that are linked to the coordination now.
+    std::vector<relay_info> relays;
 };
 
 struct report
@@ -131,12 +163,17 @@ std::string encode(const welcome& w);
 // Without the stream framing; frame() adds it.
 std::string encode(const netmap& m);
 std::string encode(const report& r);
+std::string encode(const std::vector<relay_member>& m);
+// A node's home relay, by its id.
+std::string encode_home(uint32_t relay);
 
 // Each false for bytes that are not one, a field of the wrong length included; unknown fields are skipped.
 bool decode(std::string_view b, hello& out);
 bool decode(std::string_view b, welcome& out);
 bool decode(std::string_view b, netmap& out);
 bool decode(std::string_view b, report& out);
+bool decode(std::string_view b, std::vector<relay_member>& out);
+bool decode_home(std::string_view b, uint32_t& relay);
 
 // A stream message: the length, the kind and the body.
 std::string frame(kind k, std::string_view body);

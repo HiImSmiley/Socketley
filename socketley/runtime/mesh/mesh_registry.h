@@ -59,6 +59,8 @@ struct member_record
     std::string tags;
     // The prefixes behind it, a router with a WireGuard app (a FRITZ!Box, an OpenWrt): its hub carries them to it.
     std::vector<ip_block> routes;
+    // Everything it sends goes through its hub (member add --exit-node).
+    bool exit{false};
 };
 
 struct preauth_key

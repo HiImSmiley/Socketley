@@ -370,7 +370,7 @@ std::string registry::render() const
     for (const member_record& m : members)
         o += "member " + std::to_string(m.id) + " " + m.name + " " + field(m.user) + " " + key_text(m.pub) + " " +
              block_text(m.v4, false) + " " + block_text(m.v6, false) + " " + std::to_string(m.hub) + " " +
-             std::to_string(m.keepalive) + " " + std::to_string(m.created) + " " + field(m.tags) + routes_word(m.routes) + "\n";
+             std::to_string(m.keepalive) + " " + std::to_string(m.created) + " " + field(m.tags) + routes_word(m.routes) + (m.exit ? " exit" : "") + "\n";
     for (const preauth_key& k : keys)
         o += "key " + k.id + " " + k.hash + " " + (k.reusable ? "1" : "0") + " " + std::to_string(k.expires) + " " +
              field(k.tags) + " " + field(k.user) + " " + (k.used ? "1" : "0") + " " + (k.preapproved ? "1" : "0") +
@@ -412,7 +412,7 @@ bool registry::parse(std::string_view text, std::string& why)
         }
         if (line.empty())
             continue;
-        const std::vector<std::string_view> w = words(line);
+        std::vector<std::string_view> w = words(line);
         if (w.empty())
             continue;
         if (w[0] == "network" && w.size() == 4)
@@ -442,9 +442,15 @@ bool registry::parse(std::string_view text, std::string& why)
             }
             nodes.push_back(std::move(n));
         }
-        else if (w[0] == "member" && (w.size() == 11 || w.size() == 12))
+        else if (w[0] == "member" && w.size() >= 11 && w.size() <= 13)
         {
             member_record m;
+            // The last word of a member that sends everything through its hub.
+            m.exit = w.back() == "exit" && w.size() > 11;
+            if (m.exit)
+                w.pop_back();
+            if (w.size() == 13)
+                return fail("a member line that cannot be read");
             if (!num(w[1], m.id) || !key_of_text(w[4], m.pub) || !addr_of(w[5], AF_INET, m.v4) ||
                 !addr_of(w[6], AF_INET6, m.v6) || !num(w[7], m.hub) || !num(w[8], m.keepalive) || !num(w[9], m.created))
                 return fail("a member line that cannot be read");
