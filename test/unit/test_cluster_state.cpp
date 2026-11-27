@@ -1386,3 +1386,19 @@ TEST_CASE("a mail is bound to its node, unless its spool is shared through its s
     CHECK(cl::class_of("mail", {"-p", "25", "--storage", "st", "--spool-shared"}) == cl::placement_class::data_cluster);
     CHECK(cl::refusal(declare("post", 1, "mail", {"-p", "25", "--storage", "st", "--spool-shared"})).empty());
 }
+
+TEST_CASE("a scale outside the range a runtime scales itself in is refused, and never applied")
+{
+    cl::state s;
+    cl::command c = declare("web", 1);
+    c.sp.replicas_min = 1;
+    c.sp.replicas_max = 3;
+    REQUIRE(s.apply(c));
+    CHECK(cl::conflict(s, resize("web", 4)).find("between 1 and 3") != std::string::npos);
+    CHECK(cl::conflict(s, resize("web", 2)).empty());
+    // A command already in a log: the state stays one its own snapshot reads back.
+    CHECK_FALSE(s.apply(resize("web", 4)));
+    cl::state back;
+    REQUIRE(cl::decode(cl::encode(s), back));
+    CHECK(back == s);
+}

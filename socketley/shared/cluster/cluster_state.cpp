@@ -582,6 +582,9 @@ bool state::apply(const command& c)
         auto it = specs.find(c.name);
         if (it == specs.end() || it->second.replicas == c.sp.replicas)
             return false;
+        // Outside a range it scales itself in is a count its own snapshot would refuse, so it is not taken.
+        if (it->second.replicas_max && (c.sp.replicas < it->second.replicas_min || c.sp.replicas > it->second.replicas_max))
+            return false;
         it->second.replicas = c.sp.replicas;
         return true;
     }
@@ -781,6 +784,10 @@ std::string conflict(const state& s, const command& c)
             return "cluster runtime not found: " + c.name;
         if (c.op == op::scale && s.specs.at(c.name).replicas == c.sp.replicas)
             return c.name + " already has " + std::to_string(c.sp.replicas) + " replicas";
+        if (const spec& sp = s.specs.at(c.name);
+            c.op == op::scale && sp.replicas_max && (c.sp.replicas < sp.replicas_min || c.sp.replicas > sp.replicas_max))
+            return c.name + " scales itself between " + std::to_string(sp.replicas_min) + " and " +
+                   std::to_string(sp.replicas_max) + " replicas; give a count in that range, or create it again with another";
         return {};
     case op::assign:
     case op::unassign:
