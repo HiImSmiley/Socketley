@@ -292,6 +292,19 @@ file holding one keeps the lines read before it, as any refused file does.
   had one opened to each (over 500 at once in a test); at most 256 are open at once now. The validator's table of
   zones whose trust it found, the one table of the resolver without a bound, holds at most 16,384 (`trust_zones`
   in `stats`).
+- **A validating resolver no longer takes a parent zone's record of a delegation as proof that a name of the
+  child does not exist** (RFC 6840 4.1): the signed NSEC or NSEC3 a parent keeps at a cut (NS, no SOA) covers every
+  name below the cut in the order names sort in, and whoever could put an answer in front of the resolver had it
+  answer NXDOMAIN or "no such record", marked as validated, for any name of a signed child zone, by replaying the
+  parent's own record. Such a record now proves the absence of the cut's DS and nothing else, and neither it nor a
+  DNAME's record says anything of the names below.
+- A resolver passes over a datagram on a question's port that is no answer under the question's ID and goes on
+  waiting for the server (`upstream_strays` in `stats`); the first datagram ended the attempt, so two forgeries
+  that guessed the port made a name SERVFAIL. An answer whose question comes back in other letter case over UDP is
+  asked again over TCP before the server is taken for one that folds case: over UDP it was believed, the case
+  check switched off for that server by the forger it is there to stop.
+- The QUIC connections a resolver keeps to authorities with `--dot-probe` are bounded at 256, as its TCP and TLS
+  ones are (`upstream_doq_links` in `stats`).
 - **What a cache's `FT.*` indexes hold counts against `--maxmemory`**: an index is the search engine's memory beside
   the store and no limit saw it, so `FT.CREATE` let a client have the worker hold several times its limit (20,000
   small hashes: 8 MB of the limit, 20 MB more in their index). It is in `used_memory` now, a cache at its limit

@@ -17372,8 +17372,18 @@ what is kept.
 .PP
 What a resolver holds for the names its clients ask is bounded: the trust of
 at most 16384 zones is remembered, the oldest found again when asked, and at
-most 256 TCP and TLS connections to upstream servers are open at once, the one
-longest unasked closed for a new one.
+most 256 TCP and TLS connections and 256 QUIC connections to upstream servers
+are open at once, the one longest unasked closed for a new one.
+.PP
+An upstream answer is this question's only under its ID, its name letter for
+letter in the case it was sent in, and its cookie. A datagram that is none is
+passed over
+.RB ( upstream_strays )
+and the server's answer waited for. A name that comes back in other case over
+UDP is asked again over TCP before the server is taken for one that does not
+keep case; a server with no TCP is taken for one when that question fails.
+A parent zone's NSEC or NSEC3 record of a delegation proves that the delegation
+has no DS and nothing about the names below it (RFC 6840 4.1).
 .SS Filters
 A resolver blocks what its lists name:
 .B \-\-blocklist
@@ -18014,6 +18024,8 @@ and
 .BR resolver_servfail ,
 .BR upstream_queries ,
 .BR upstream_failed ,
+.B upstream_strays
+(datagrams on a question's port that were no answer under its ID, passed over),
 .BR upstream_timeouts ,
 .BR upstream_tcp ,
 .BR upstream_mismatched ,
