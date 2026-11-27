@@ -50,6 +50,12 @@ if [ $HAVE_NODE -eq 0 ] && [ $HAVE_GO -eq 0 ]; then
     exit 0
 fi
 
+# Read before the home moves: Go would fill a module cache under the test's own home again on every run, from the
+# network, and leave it read-only where no cleanup can delete it.
+GO_MODCACHE=""; GO_BUILDCACHE=""
+if [ $HAVE_GO -eq 1 ]; then
+    GO_MODCACHE=$(go env GOMODCACHE 2>/dev/null); GO_BUILDCACHE=$(go env GOCACHE 2>/dev/null)
+fi
 daemon_isolate resp3cli
 RP=$((SL_PORT_BASE + 1660))
 P=$((SL_PORT_BASE + 1662))
@@ -198,7 +204,7 @@ func main() {
 	}
 }
 GOEOF
-    ( cd "$SOCKETLEY_TMPD/rue" && go build -o rue . ) > "$SOCKETLEY_TMPD/rue/build.log" 2>&1 ||
+    ( cd "$SOCKETLEY_TMPD/rue" && GOMODCACHE="$GO_MODCACHE" GOCACHE="$GO_BUILDCACHE" GOFLAGS=-mod=mod go build -o rue . ) > "$SOCKETLEY_TMPD/rue/build.log" 2>&1 ||
         cat "$SOCKETLEY_TMPD/rue/build.log"
     if [ -x "$SOCKETLEY_TMPD/rue/rue" ]; then
         a=$(timeout 60 "$SOCKETLEY_TMPD/rue/rue" "$RP" 2>&1)
