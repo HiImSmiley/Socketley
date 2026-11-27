@@ -199,24 +199,21 @@ void storage_run::state_sync()
 {
     std::weak_ptr<bool> alive = m_store.alive_token();
     m_state_syncing = true;
-    // Shard 0 that started knows no lock, so none its siblings were told of before holds any more. It says so at its
-    // first tick, when clients may have opens and leases of it already, which their siblings were told of and the
-    // wipe took away: a write landing on a sibling, or an S3 PUT on the key's owner, broke none of those leases
-    // (test_storage_drive_multiproto_live, 7 of 10 red in the first second after a start). What the table holds is
-    // told again after the wipe, which every sibling applied first.
+    // Shard 0 that started knows no lock, so none its siblings were told of by the one before holds any more. It says
+    // so at its first tick, when clients may hold opens and leases of it already, which its siblings were told of:
+    // the wipe names this start, and a sibling forgets only the entries of another (a wipe of all took those leases
+    // away, and a write landing on a sibling or an S3 PUT on the key's owner broke none of them --
+    // test_storage_drive_multiproto_live, 7 of 10 red in the first second after a start).
     if (m_store.shard() == 0)
     {
-        m_node.fs_each(std::string(1, 'W'), [](uint32_t, bool, std::string_view) {}, [this, alive]()
+        bytes::writer w;
+        w.u64(m_table_epoch);
+        m_node.fs_each("W" + w.take(), [](uint32_t, bool, std::string_view) {}, [this, alive]()
         {
             if (alive.expired() || !*alive.lock())
                 return;
-            state_told(m_handles.locked_keys(), [this, alive]()
-            {
-                if (alive.expired() || !*alive.lock())
-                    return;
-                m_state_syncing = false;
-                m_state_synced  = true;
-            });
+            m_state_syncing = false;
+            m_state_synced  = true;
         });
         return;
     }
@@ -233,9 +230,11 @@ void storage_run::state_page(std::string after)
             return;
         bytes::reader r(answer.empty() ? answer : answer.substr(1));
         uint32_t n = 0;
+        uint64_t epoch = 0;
         bool more = false;
         std::string last;
-        bool whole = ok && !answer.empty() && answer[0] == static_cast<char>(fs::fs_err::ok) && r.u32(n);
+        bool whole = ok && !answer.empty() && answer[0] == static_cast<char>(fs::fs_err::ok) && r.u64(epoch) &&
+                     r.u32(n);
         for (uint32_t i = 0; whole && i < n; ++i)
         {
             std::string_view one;
@@ -247,7 +246,7 @@ void storage_run::state_page(std::string after)
                 break;
             last = key;
             if (!m_state_told_since.contains(key))
-                state_apply(key, std::move(held), std::move(leases));
+                state_apply(key, std::move(held), std::move(leases), epoch);
         }
         whole = whole && r.flag(more) && (!more || !last.empty());
         // The next page, or done; a page that did not come whole leaves the shard unsynced, to ask again.
@@ -350,24 +349,34 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             std::string key;
             std::vector<fs::range_lock> held;
             std::vector<fs::lease_entry> leases;
-            if (!fs::decode_state(body.substr(1), key, held, leases))
+            bytes::reader r(body.substr(1));
+            uint64_t epoch = 0;
+            if (!r.u64(epoch) || !fs::decode_state(r.rest(), key, held, leases))
             {
                 reply(false, {});
                 return;
             }
             if (m_state_syncing)
                 m_state_told_since.insert(key);
-            state_apply(key, std::move(held), std::move(leases));
+            state_apply(key, std::move(held), std::move(leases), epoch);
             reply(true, {});
             return;
         }
         case 'W':
         {
+            bytes::reader r(body.substr(1));
+            uint64_t epoch = 0;
+            if (!r.u64(epoch))
+            {
+                reply(false, {});
+                return;
+            }
             std::vector<std::string> keys;
             for (const auto& [k, v] : m_key_state)
-                keys.push_back(k);
+                if (v.epoch != epoch)
+                    keys.push_back(k);
             for (const std::string& k : keys)
-                state_apply(k, {}, {});
+                state_apply(k, {}, {}, 0);
             reply(true, {});
             return;
         }
@@ -979,6 +988,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 total += one.size() + 4;
                 enc.push_back(std::move(one));
             }
+            w.u64(m_table_epoch);
             w.u32(static_cast<uint32_t>(enc.size()));
             for (const std::string& e : enc)
                 w.bytes(e);
@@ -1093,15 +1103,18 @@ void storage_run::state_told(const std::vector<std::string>& keys, std::function
         return;
     }
     for (const std::string& k : keys)
-        state_apply(k, m_handles.ranges_of(k), m_handles.leases_of(k));
+        state_apply(k, m_handles.ranges_of(k), m_handles.leases_of(k), m_table_epoch);
     if (m_store.shards() <= 1)
     {
         then();
         return;
     }
     auto left = std::make_shared<size_t>(keys.size());
+    bytes::writer ew;
+    ew.u64(m_table_epoch);
+    const std::string told = "P" + ew.take();
     for (const std::string& k : keys)
-        m_node.fs_each("P" + fs::encode_state(k, m_handles.ranges_of(k), m_handles.leases_of(k)),
+        m_node.fs_each(told + fs::encode_state(k, m_handles.ranges_of(k), m_handles.leases_of(k)),
                        [](uint32_t, bool, std::string_view) {},
                        [left, then]()
                        {
@@ -1111,12 +1124,12 @@ void storage_run::state_told(const std::vector<std::string>& keys, std::function
 }
 
 void storage_run::state_apply(const std::string& key, std::vector<fs::range_lock> held,
-                              std::vector<fs::lease_entry> leases)
+                              std::vector<fs::lease_entry> leases, uint64_t epoch)
 {
     if (held.empty() && leases.empty())
         m_key_state.erase(key);
     else
-        m_key_state[key] = {std::move(held), std::move(leases)};
+        m_key_state[key] = {std::move(held), std::move(leases), epoch};
     // The waiting locks are woken on the next turn, never inside the change: a handle let go mid-close tells one.
     if (m_state_wake_due)
         return;

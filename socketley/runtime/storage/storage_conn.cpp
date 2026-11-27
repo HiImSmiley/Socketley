@@ -204,6 +204,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
         m_lc_day_ms = *v * 1000;
     m_tier.set_day_ms(m_lc_day_ms);
     m_rid_seq = random_u64();
+    m_table_epoch = random_u64() | 1;
     m_store.set_hash_pool(&m_hash);
     m_store.set_blocking_pool([this]() { return blocking_pool(); });
     if (!m_hash.attach(m_io))

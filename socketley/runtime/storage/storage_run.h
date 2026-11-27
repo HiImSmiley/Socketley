@@ -1316,7 +1316,8 @@ public:
     // Shard 0 tells every shard the locks and leases of `keys` as they now are, itself first, and then calls `then`.
     void state_told(const std::vector<std::string>& keys, std::function<void()> then);
     // A key's locks and leases as this shard knows them, each waiting lock and open woken to try again.
-    void state_apply(const std::string& key, std::vector<fs::range_lock> held, std::vector<fs::lease_entry> leases);
+    void state_apply(const std::string& key, std::vector<fs::range_lock> held, std::vector<fs::lease_entry> leases,
+                     uint64_t epoch);
     bool ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const;
     // Whether a write to `key` through lease `mine` has another client's cache to break, as this shard knows them.
     bool leases_stale_on_write(const std::string& key, std::string_view mine) const;
@@ -2185,7 +2186,12 @@ private:
     {
         std::vector<fs::range_lock>  ranges;
         std::vector<fs::lease_entry> leases;
+        // The start of shard 0 that told it (m_table_epoch there): a shard 0 that started again forgets the entries of
+        // the one before ('W'), and only those.
+        uint64_t                     epoch{0};
     };
+    // This shard's start, as shard 0 tells its siblings of its table's entries.
+    uint64_t m_table_epoch{0};
     std::unordered_map<std::string, key_state> m_key_state;
     // Where a break of an open's lease is told: its handle's sink, by the open's id, while the handle lives.
     std::unordered_map<uint64_t, std::weak_ptr<std::function<void(const fs::lease_break&)>>> m_break_sinks;
