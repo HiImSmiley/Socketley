@@ -9619,7 +9619,22 @@ FT._LIST, FT.DROPINDEX [DD], FT.ALTER SCHEMA ADD, FT.SYNUPDATE, FT.SYNDUMP,
 FT.DICTADD, FT.DICTDEL, FT.DICTDUMP, FT.EXPLAIN. Each index is the search
 runtime's engine in memory, scored by BM25, taken up with each write of its
 hashes before it answers; its definition is kept beside the dump and the index
-made again from the hashes after a start. A SCHEMA field named
+made again from the hashes after a start.
+A large index is built behind the answers, as Redis builds one: FT.CREATE
+answers at once, FT.INFO says
+.B indexing
+1 with
+.B percent_indexed
+until every hash is in it, and a search meanwhile answers from what is indexed
+so far. So it is after FLUSHALL, FT.ALTER and FT.SYNUPDATE, which have the index
+read again whole, and for more than a few writes at once; a few writes are in
+the index before the next FT.* command answers. No other client waits for a
+build.
+What the indexes hold is counted in used_memory and against
+.BR \-\-maxmemory :
+a cache at its limit refuses FT.CREATE, FT.ALTER, FT.SYNUPDATE and FT.DICTADD
+as it refuses a write, and evicts by its policy.
+A SCHEMA field named
 \fB$.\fIf\fB.\fIa\fB.\fIb\fR (best with AS) reads the JSON document the hash field
 \fIf\fR holds at indexing and indexes what the path reaches, as a hash field is
 indexed; an array it ends at gives each item (each a tag, for TAG). A value that
@@ -17306,6 +17321,11 @@ in
 counts the questions answered so, and
 .B denial_records
 what is kept.
+.PP
+What a resolver holds for the names its clients ask is bounded: the trust of
+at most 16384 zones is remembered, the oldest found again when asked, and at
+most 256 TCP and TLS connections to upstream servers are open at once, the one
+longest unasked closed for a new one.
 .SS Filters
 A resolver blocks what its lists name:
 .B \-\-blocklist
@@ -17960,6 +17980,8 @@ and
 .B referral_ds
 (a child's DS taken from the referral that gave it),
 .BR trust_fetches ,
+.B trust_zones
+(the zones whose trust is remembered, at most 16384),
 .BR synthesized ,
 .BR denial_records ,
 .BR jobs_busy ,

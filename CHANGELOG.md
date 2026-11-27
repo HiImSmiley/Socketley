@@ -50,6 +50,18 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
+- **A cache's `FT.*` index is built behind the answers**: the first `FT.*` command on an index read, indexed and
+  merged every hash before it answered, on the loop, and so did the next one after `FLUSHALL`, `FT.ALTER` or
+  `FT.SYNUPDATE`: 150,000 small hashes held every client of the cache for 1.7 s. A command now works at its index
+  for two milliseconds, which builds a small index whole; the rest is read in the loop's ticks and built and merged
+  on a thread of the index's own, `FT.INFO` saying `indexing 1` with `percent_indexed` meanwhile and a search
+  answering from what is indexed so far (a second client's PING: 99th percentile from 1.7 s to a few milliseconds).
+  Searches and writes of indexed hashes at the same time no longer have each search index and merge on the loop:
+  about 25 times the searches and the writes a second on an index of 100,000.
+- `FT.DICTADD` and `FT.DICTDEL` put one record at the end of the definitions file, where each wrote every index and
+  dictionary again; a record cut short by a crash costs that record, where it hid the whole file.
+- `FT.SEARCH ... SORTBY` the name a KNN gives its distance sorts by nearness (DESC the other way); it fell back to
+  the order the hashes were indexed in.
 
 - A runtime's commands (`mqtt-sessions`, a stream's, a mail's or an idp's verbs, `db-query`) are taken again after
   one of them ran into its bound: the worker's slot stayed taken, and every later one was answered "busy with
@@ -201,6 +213,15 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+- **A resolver's connections to upstream servers are bounded**: one TCP or TLS connection an address, kept ten
+  seconds or more, had no count, so zones that name hundreds of addresses and answer every UDP question truncated
+  had one opened to each (over 500 at once in a test); at most 256 are open at once now. The validator's table of
+  zones whose trust it found, the one table of the resolver without a bound, holds at most 16,384 (`trust_zones`
+  in `stats`).
+- **What a cache's `FT.*` indexes hold counts against `--maxmemory`**: an index is the search engine's memory beside
+  the store and no limit saw it, so `FT.CREATE` let a client have the worker hold several times its limit (20,000
+  small hashes: 8 MB of the limit, 20 MB more in their index). It is in `used_memory` now, a cache at its limit
+  refuses `FT.CREATE`, `FT.ALTER`, `FT.SYNUPDATE` and `FT.DICTADD` as it refuses a write, and evicts by its policy.
 
 - **A cache's `FT.*` reads every count whole and nests a query no deeper than 128**: a negative or oversized count
   (`FT.CREATE x PREFIX -1 ...`, `STOPWORDS -2`, `FT.SEARCH i * RETURN -2`, `PARAMS`, `GROUPBY`, `REDUCE`, `SORTBY`)
