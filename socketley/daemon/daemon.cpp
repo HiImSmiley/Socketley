@@ -934,10 +934,10 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
             own = socketley::cgroup::own_path(std::string_view(buf, n));
         }
         auto& cgroups = socketley::cgroup::host();
+        // Without one nothing is said here: a daemon whose runtimes set no --memory or --cpu has nothing refused, and
+        // one that sets them is refused at its create, with this reason (limits_refusal).
         if (cgroups.open("/sys/fs/cgroup", own, ::getpid()))
             LOG_INFO(("cgroups: each runtime runs in a cgroup of its own under " + cgroups.path()).c_str());
-        else
-            LOG_INFO(("cgroups: --memory and --cpu are refused, since " + cgroups.refusal()).c_str());
     }
 
     if (!loop.init())

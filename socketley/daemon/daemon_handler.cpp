@@ -1960,6 +1960,7 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     // --memory beside --maxmemory and the daemon's delegation, which either may complete.
     if (const std::string msg = instance->limits_refusal(); !msg.empty())
     {
+        LOG_INFO(("runtime " + std::string(name) + ": " + msg.substr(0, msg.find('\n'))).c_str());
         std::cout << msg;
         m_manager.remove(name);
         return 1;
