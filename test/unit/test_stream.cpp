@@ -752,6 +752,23 @@ TEST_CASE("the throttle is the rate's excess over the bound times the windows it
     CHECK(m.size() == 0);
 }
 
+TEST_CASE("a new client id past the meter's bound shares one bucket with the others, still metered")
+{
+    st::quota_meter m;
+    // As many client ids as the meter keeps, each a bucket of its own, within the bound.
+    int64_t within = 0;
+    for (size_t i = 0; i < st::quota_meter::max_buckets; ++i)
+        within += m.record("client-" + std::to_string(i), 1, 1000, 10'000);
+    CHECK(within == 0);
+    REQUIRE(m.size() == st::quota_meter::max_buckets);
+    // A thousand more add one bucket between them, not a thousand, and their bytes together are over the bound.
+    int64_t asked = 0;
+    for (int i = 0; i < 1000; ++i)
+        asked = m.record("more-" + std::to_string(i), 10, 1000, 10'000);
+    CHECK(m.size() == st::quota_meter::max_buckets + 1);
+    CHECK(asked > 0);
+}
+
 // ─── topics and offsets ─────────────────────────────────────────────────────
 
 TEST_CASE("a committed offset is written as Kafka's __consumer_offsets records and read back")
