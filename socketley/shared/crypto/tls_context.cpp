@@ -10,6 +10,7 @@
 #include <openssl/bio.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
+#include <openssl/sha.h>
 #include <arpa/inet.h>
 #else
 #define SOCKETLEY_HAS_TLS 0
@@ -72,6 +73,11 @@ struct out_bio
     size_t      ramp_left = 0;
     bool        ramps = false;
     std::chrono::steady_clock::time_point last_write{};
+    // What of the bytes waiting here no ssl_write asked for, at most: records the peer made this side write.
+    size_t      unasked = 0;
+    bool        asking = false;
+    // Called wherever bytes leave: no more of them can be unasked than are left.
+    void left_now() { unasked = std::min(unasked, buf.size() - off); }
 #if SOCKETLEY_KTLS
     // A socket lent for kernel TLS, and the stream counted in bytes ever written and ever taken, so marks outlive take_out.
     int      fd = -1;
@@ -129,6 +135,8 @@ int out_write(BIO* b, const char* data, size_t len, size_t* written)
     }
     o->written += len;
 #endif
+    if (!o->asking)
+        o->unasked += len;
     o->buf.append(data, len);
     *written = len;
     return 1;
@@ -156,6 +164,7 @@ int out_read(BIO* b, char* data, size_t len, size_t* read)
         o->buf.clear();
         o->off = 0;
     }
+    o->left_now();
     return 1;
 }
 
@@ -869,6 +878,18 @@ bool tls_context::init_server(std::string_view cert_path, std::string_view key_p
         }
         SSL_CTX_set_verify(m_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
     }
+    // A session is resumed only by a context of the same certificate and the same client CA: without a name of its
+    // own a context that asks for client certificates answers every returning client with an internal error.
+    {
+        unsigned char sid[SHA256_DIGEST_LENGTH];
+        std::string named("socketley tls sessions");
+        named += '\0';
+        named += cert_path;
+        named += '\0';
+        named += client_ca;
+        SHA256(reinterpret_cast<const unsigned char*>(named.data()), named.size(), sid);
+        SSL_CTX_set_session_id_context(m_ctx, sid, SSL_MAX_SID_CTX_LENGTH);
+    }
 
     cert_keeper::watch(this, cert_path, key_path);
     return true;
@@ -1202,7 +1223,16 @@ int tls_context::ssl_read(SSL* ssl, char* buf, int len)
 
     int err = SSL_get_error(ssl, ret);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+    {
+        // A peer that asks for key updates and takes none of the answers is ended at 64 KiB of them, asked once a
+        // feed, where its records have all been read.
+        if (const out_bio* o = out_of(ssl); o && o->unasked > max_unasked_out)
+        {
+            LOG_WARN("tls: the peer had this side write 64 KiB of records it does not take -- dropping connection");
+            return -1;
+        }
         return 0;
+    }
 
     if (err == SSL_ERROR_ZERO_RETURN)
     {
@@ -1261,7 +1291,16 @@ int tls_context::ssl_write(SSL* ssl, const char* buf, int len)
         return 0;
 
     out_bio* o = out_of(ssl);
-    if (!o || !o->ramps)
+    if (!o)
+        return write_once(ssl, buf, len);
+    // What this call writes was asked for, whichever way it returns.
+    struct asking_scope
+    {
+        out_bio* o;
+        explicit asking_scope(out_bio* b) : o(b) { o->asking = true; }
+        ~asking_scope() { o->asking = false; }
+    } scope{o};
+    if (!o->ramps)
         return write_once(ssl, buf, len);
     const auto now = socketley::coarse_now();
     if (o->ramp_left == 0 && now - o->last_write >= ramp_idle)
@@ -1317,6 +1356,7 @@ int tls_context::bio_read_out(SSL* ssl, char* buf, int len)
                     o->buf.clear();
                     o->off = 0;
                 }
+                o->left_now();
                 return static_cast<int>(n);
             }
             if (o->off == o->buf.size())
@@ -1665,6 +1705,7 @@ size_t tls_context::take_out(SSL* ssl, std::string& out, size_t max)
         // The whole of it, by the string itself; the BIO keeps the empty one it was given.
         out.swap(o->buf);
         o->buf.clear();
+        o->unasked = 0;
         return n;
     }
     out.append(o->buf, o->off, n);
@@ -1674,6 +1715,7 @@ size_t tls_context::take_out(SSL* ssl, std::string& out, size_t max)
         o->buf.clear();
         o->off = 0;
     }
+    o->left_now();
     return n;
 #else
     (void)ssl;
@@ -1816,6 +1858,7 @@ tls_context::kernel_step_result tls_context::kernel_step(SSL* ssl)
             o->buf.clear();
             o->off = 0;
         }
+        o->left_now();
         return kernel_step_result::progressed;
     }
     return kernel_step_result::idle;

@@ -234,6 +234,8 @@ public:
     // OpenSSL bounds a memory BIO nowhere, so without this a peer that never
     // completes a handshake is an unmetered allocator.
     static constexpr long max_bio_buffered = 512 * 1024;
+    // Records the peer made this side write (key updates, alerts) that may wait unsent before the connection ends.
+    static constexpr size_t max_unasked_out = 64 * 1024;
 
 private:
     // Not public: an SSL built here has no expected peer name attached, which
