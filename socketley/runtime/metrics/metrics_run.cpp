@@ -94,6 +94,7 @@ metrics_run::metrics_run(metrics_instance& owner, event_loop& loop)
 
 metrics_run::~metrics_run()
 {
+    end_sliced();
     m_scrape.stop();
     m_archive.stop();
     m_resolver.stop();
@@ -203,6 +204,7 @@ void metrics_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    end_sliced();
     m_scrape.stop();
     m_archive.stop();
     m_http.stop();
@@ -777,7 +779,16 @@ void metrics_run::handle(const std::shared_ptr<socketley::http::server_conn>& c,
                 R"({"status":"error","errorType":"bad_data","error":"a parameter's escape is no escape"})");
         return;
     }
+    m_asking = &c;
+    m_asking_call = false;
     api(rq.path, p, out, false);
+    m_asking = nullptr;
+    // A query that goes on a slice at a time answers when it is done, and nothing more is read off the connection.
+    if (out.deferred)
+    {
+        c->waiting = true;
+        return;
+    }
     if (out.status >= 400)
         ++m_c.refused;
     respond(*c, out.status, out.type, out.body);
@@ -802,7 +813,15 @@ void metrics_run::call(uint64_t ticket, std::string_view payload)
     if (!p.add_form(payload.substr(b + 1)))
         out = {400, "a parameter could not be read\n"};
     else
+    {
+        m_asking = nullptr;
+        m_asking_ticket = ticket;
+        m_asking_call = true;
         api(payload.substr(a + 1, b - a - 1), p, out, text);
+        m_asking_call = false;
+        if (out.deferred)
+            return;
+    }
     mgr->requests().complete_deferred(ticket, request_status::ok, std::to_string(out.status) + "\n" + out.body);
 }
 

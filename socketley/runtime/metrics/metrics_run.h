@@ -54,6 +54,8 @@ struct api_reply
     int status{200};
     std::string body;
     std::string_view type{"application/json"};
+    // The answer comes on a later turn, from a query that goes on a slice at a time.
+    bool deferred{false};
 };
 
 class metrics_run : public io_handler, public socketley::http::conn_hooks
@@ -126,6 +128,24 @@ private:
 
     // The API's parts, in metrics_api.cpp.
     void api_query(const api_params& p, api_reply& out, bool text, bool range);
+    // What a query came to, as the API says it.
+    void answer_query(bool ok, const query_result& r, const query_error& err, const query_stats& st, bool text,
+                      api_reply& out);
+    // A query that outran its slice on the loop: it goes on on a thread of its own, which runs only while the loop
+    // waits for it and gives the loop back every slice, so the store is read by one of the two at any moment.
+    struct sliced_query;
+    void begin_sliced(std::shared_ptr<sliced_query> job, api_reply& out);
+    // One slice of the query whose turn it is, and its answer once it has one.
+    void pump_sliced();
+    void arm_sliced();
+    void end_sliced();
+    std::deque<std::shared_ptr<sliced_query>> m_sliced;
+    bool m_sliced_armed{false};
+    // Who asks the request being answered: its connection, for as long as handle() answers it, or the ticket of a
+    // command's.
+    const std::shared_ptr<socketley::http::server_conn>* m_asking{nullptr};
+    uint64_t m_asking_ticket{0};
+    bool m_asking_call{false};
     void api_series(const api_params& p, api_reply& out, bool text);
     void api_labels(const api_params& p, api_reply& out, std::string_view name);
     void api_metadata(const api_params& p, api_reply& out);

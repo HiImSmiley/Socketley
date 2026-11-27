@@ -72,6 +72,9 @@ private:
     void     release(uint64_t n);
     uint64_t held(const value& v) const { return v.vec.size() * m_n; }
     void     tick(uint64_t work);
+    // The slice asked whether the query goes on, from its eighth tick.
+    void     pause();
+    uint32_t m_ticks{0};
     void     select(const expr_node& sel, int64_t mint, int64_t maxt, std::vector<uint32_t>& ids, bool any_order);
     void     emit_row(value& out, uint32_t id, bool drop);
     void     emit_row(value& out, label_set labels, bool drop);

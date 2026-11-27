@@ -729,6 +729,15 @@ void evaluator::tick(uint64_t work)
 {
     if (!m_meter.tick(work))
         throw eval_fail{"timeout", "query timed out in expression evaluation"};
+    // A query of a few series is done before its slice is worth asking about.
+    if (m_lim.slice && ++m_ticks >= 8) [[unlikely]]
+        pause();
+}
+
+void evaluator::pause()
+{
+    if (const char* ended = m_lim.slice->pause_point())
+        throw eval_fail{ended, "the query was ended before it was answered"};
 }
 
 void evaluator::select(const expr_node& sel, int64_t mint, int64_t maxt, std::vector<uint32_t>& ids, bool any_order)
@@ -1225,8 +1234,9 @@ value evaluator::range_call(const expr_node& e)
         ++m_stats.raw_selectors;
     // A range over many series reads them on every core the runtime has: decoding is most of what a dashboard's query
     // costs, the loop waits on the query anyway, and nothing is appended meanwhile.
+    // Not a query that gives the loop back between its series: its helpers would hold the loop for all of them.
     if (!s && !per_step && f != fn::absent_over_time && f != fn::quantile_over_time && ids.size() >= parallel_min &&
-        m_src.concurrent_samples())
+        m_src.concurrent_samples() && !m_lim.slice)
         if (const unsigned threads = query_threads(); threads > 1)
         {
             std::vector<double> mat(ids.size() * m_n, hole());

@@ -13,6 +13,13 @@
 namespace socketley::metrics
 {
 
+// Asked at every turn of a query's loops, where it holds nothing of the store's: null to go on, or why the query ends.
+struct query_slice
+{
+    virtual ~query_slice() = default;
+    virtual const char* pause_point() = 0;
+};
+
 struct query_limits
 {
     // Samples and result points held at once, as Prometheus's --query.max-samples.
@@ -25,6 +32,8 @@ struct query_limits
     // Off reads raw samples only, which the tests use as the reference for the tiers: a tier answers as raw does but
     // that it holds no NaN, so a NaN sample and a staleness marker take no part in what it answers.
     bool     use_tiers{true};
+    // A query evaluated a slice at a time, or one tried on the loop for one slice; none for a rule's.
+    query_slice* slice{nullptr};
 };
 
 struct query_error

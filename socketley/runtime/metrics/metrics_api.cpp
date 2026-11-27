@@ -3,7 +3,14 @@
 #include "metrics_run.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <iterator>
+#include <mutex>
+#include <thread>
+
+#include <time.h>
 #include <charconv>
 #include <cmath>
 
@@ -12,6 +19,7 @@
 #include "metrics_time.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/runtime/metric_catalog.h"
+#include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/runtime/metric_text.h"
 #include "../../shared/util/version.h"
 #include "../../shared/util/wall_clock.h"
@@ -288,6 +296,199 @@ void metrics_run::api(std::string_view path, const api_params& p, api_reply& out
     fail(out, text, 404, "not_found", "no such API: " + std::string(path));
 }
 
+namespace
+{
+
+// What a query has of the loop at a time: its first slice in line, each later one while the loop waits for it.
+constexpr auto slice_time = std::chrono::milliseconds(2);
+// The sliced queries in flight; one more is told to come again.
+constexpr size_t max_sliced = 16;
+
+// A query tried on the loop: past its slice it ends as "slice", to be begun again on a thread.
+struct first_slice final : query_slice
+{
+    // The coarse clock, which costs a quarter of the other and is a tick or two late at most.
+    int64_t until_ns{0};
+    static int64_t coarse_ns()
+    {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+        return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    }
+    const char* pause_point() override
+    {
+        if (until_ns == 0)
+            until_ns = coarse_ns() + std::chrono::duration_cast<std::chrono::nanoseconds>(slice_time).count();
+        return coarse_ns() > until_ns ? "slice" : nullptr;
+    }
+};
+
+}   // namespace
+
+struct metrics_run::sliced_query final : query_slice
+{
+    std::string q;
+    bool range{false}, text{false}, by_call{false};
+    int64_t t{0}, start{0}, end{0}, step{0};
+    std::weak_ptr<socketley::http::server_conn> conn;
+    uint64_t ticket{0};
+    query_engine eng;
+    query_result r;
+    query_error err;
+    bool ok{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    // Whose turn it is, the query's thread's or the loop's, and whether the query has its answer.
+    bool query_turn{false}, done{false};
+    std::atomic<bool> cancel{false};
+    std::chrono::steady_clock::time_point slice_end;
+    std::thread th;
+
+    sliced_query(series_source& src, const query_limits& lim) : eng(src, lim) { eng.limits().slice = this; }
+
+    const char* pause_point() override
+    {
+        if (cancel.load(std::memory_order_relaxed))
+            return "canceled";
+        if (std::chrono::steady_clock::now() < slice_end)
+            return nullptr;
+        std::unique_lock lk(mu);
+        query_turn = false;
+        cv.notify_all();
+        cv.wait(lk, [this] { return query_turn; });
+        slice_end = std::chrono::steady_clock::now() + slice_time;
+        return cancel.load(std::memory_order_relaxed) ? "canceled" : nullptr;
+    }
+
+    void run()
+    {
+        {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [this] { return query_turn; });
+        }
+        slice_end = std::chrono::steady_clock::now() + slice_time;
+        if (!cancel.load(std::memory_order_relaxed))
+            ok = range ? eng.eval_range(q, start, end, step, r, err) : eng.eval_instant(q, t, r, err);
+        std::lock_guard lk(mu);
+        done = true;
+        query_turn = false;
+        cv.notify_all();
+    }
+
+    // The loop's side: the query runs until its slice is over or it is done, and the loop waits for that.
+    void slice()
+    {
+        std::unique_lock lk(mu);
+        if (done)
+            return;
+        query_turn = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return !query_turn; });
+    }
+};
+
+void metrics_run::begin_sliced(std::shared_ptr<sliced_query> job, api_reply& out)
+{
+    if (m_sliced.size() >= max_sliced || m_stopped)
+        return fail(out, job->text, 503, "unavailable", "too many queries are being evaluated; ask again");
+    try
+    {
+        job->th = std::thread([j = job.get()] { j->run(); });
+    }
+    catch (const std::system_error&)
+    {
+        return fail(out, job->text, 503, "unavailable", "no thread for the query; ask again");
+    }
+    if (m_asking)
+        job->conn = *m_asking;
+    job->ticket = m_asking_ticket;
+    job->by_call = m_asking_call;
+    m_sliced.push_back(std::move(job));
+    out.deferred = true;
+    arm_sliced();
+}
+
+void metrics_run::arm_sliced()
+{
+    if (m_sliced_armed || m_sliced.empty() || m_stopped)
+        return;
+    // A short wait, not none: what the ring has for the other clients is taken between two slices.
+    m_sliced_armed = m_io.after(std::chrono::microseconds(100), [this](int64_t) {
+        m_sliced_armed = false;
+        if (!m_stopped)
+            pump_sliced();
+    });
+}
+
+void metrics_run::pump_sliced()
+{
+    if (m_sliced.empty())
+        return;
+    const std::shared_ptr<sliced_query> job = std::move(m_sliced.front());
+    m_sliced.pop_front();
+    // A client that left has no answer to wait for.
+    const auto c = job->conn.lock();
+    if (!job->by_call && (!c || c->dead))
+        job->cancel.store(true, std::memory_order_relaxed);
+    job->slice();
+    if (!job->done)
+    {
+        m_sliced.push_back(job);
+        return arm_sliced();
+    }
+    job->th.join();
+    api_reply out;
+    answer_query(job->ok, job->r, job->err, job->eng.last_stats(), job->text, out);
+    m_store.forget_labels();
+    if (job->by_call)
+    {
+        if (auto* mgr = m_owner.get_runtime_manager())
+            mgr->requests().complete_deferred(job->ticket, request_status::ok, std::to_string(out.status) + "\n" + out.body);
+    }
+    else if (c && !c->dead)
+    {
+        if (out.status >= 400)
+            ++m_c.refused;
+        respond(*c, out.status, out.type, out.body);
+        c->waiting = false;
+        m_http.resume(c);
+    }
+    arm_sliced();
+}
+
+void metrics_run::end_sliced()
+{
+    // Each is told to end and given the loop until it has: its thread is joined before the store goes.
+    for (const auto& job : m_sliced)
+    {
+        job->cancel.store(true, std::memory_order_relaxed);
+        while (!job->done)
+            job->slice();
+        job->th.join();
+    }
+    m_sliced.clear();
+}
+
+void metrics_run::answer_query(bool ok, const query_result& r, const query_error& err, const query_stats& st, bool text,
+                               api_reply& out)
+{
+    // A read over much of the store left its pages mapped in this process, a dashboard's 36 MB of 100,000 series.
+    if (st.raw_samples + st.tier_points >= (1u << 20))
+        m_store.let_go_pages();
+    if (!ok)
+        return fail(out, text, status_of(err.type), err.type.empty() ? "execution" : err.type, err.message);
+    if (text)
+    {
+        out.status = 200;
+        out.type = "text/plain; charset=utf-8";
+        result_text(r, out.body);
+        return;
+    }
+    std::string d;
+    render_json(r, d);
+    success(out, d);
+}
+
 void metrics_run::api_query(const api_params& p, api_reply& out, bool text, bool range)
 {
     std::string_view q;
@@ -298,9 +499,18 @@ void metrics_run::api_query(const api_params& p, api_reply& out, bool text, bool
     query_error err;
     bool ok = false;
     std::string_view v;
+    // Tried on the loop for one slice, which is all most queries take; one that outruns it is begun again on a thread
+    // of its own and answered on a later turn.
+    first_slice first;
+    m_engine.limits().slice = &first;
+    struct unset
+    {
+        query_engine& e;
+        ~unset() { e.limits().slice = nullptr; }
+    } inline_only{m_engine};
+    int64_t t = wall::now_ms(), start = 0, end = 0, step = 0;
     if (!range)
     {
-        int64_t t = wall::now_ms();
         if (p.get("time", v) && !v.empty() && !parse_api_time(v, t))
             return fail(out, text, 400, "bad_data", "invalid parameter \"time\": cannot parse \"" + std::string(v) +
                                                         "\" to a valid timestamp");
@@ -308,7 +518,6 @@ void metrics_run::api_query(const api_params& p, api_reply& out, bool text, bool
     }
     else
     {
-        int64_t start = 0, end = 0, step = 0;
         for (const auto& [name, at] : {std::pair{"start", &start}, {"end", &end}})
             if (!p.get(name, v) || !parse_api_time(v, *at))
                 return fail(out, text, 400, "bad_data", "invalid parameter \"" + std::string(name) +
@@ -328,21 +537,21 @@ void metrics_run::api_query(const api_params& p, api_reply& out, bool text, bool
                                                     "Try decreasing the query resolution (?step=XX)");
         ok = m_engine.eval_range(q, start, end, step, r, err);
     }
-    // A read over much of the store left its pages mapped in this process, a dashboard's 36 MB of 100,000 series.
-    if (const query_stats& st = m_engine.last_stats(); st.raw_samples + st.tier_points >= (1u << 20))
-        m_store.let_go_pages();
-    if (!ok)
-        return fail(out, text, status_of(err.type), err.type.empty() ? "execution" : err.type, err.message);
-    if (text)
+    if (!ok && err.type == "slice")
     {
-        out.status = 200;
-        out.type = "text/plain; charset=utf-8";
-        result_text(r, out.body);
-        return;
+        query_limits lim = m_engine.limits();
+        lim.slice = nullptr;
+        auto job = std::make_shared<sliced_query>(m_store, lim);
+        job->q.assign(q);
+        job->range = range;
+        job->text = text;
+        job->t = t;
+        job->start = start;
+        job->end = end;
+        job->step = step;
+        return begin_sliced(std::move(job), out);
     }
-    std::string d;
-    render_json(r, d);
-    success(out, d);
+    answer_query(ok, r, err, m_engine.last_stats(), text, out);
 }
 
 namespace
