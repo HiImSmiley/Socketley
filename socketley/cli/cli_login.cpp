@@ -1,5 +1,6 @@
 // `socketley login` and `socketley logout`: a person signed in at an idp runtime by the device grant (RFC 8628),
 // and the tokens it gives kept for the commands that act as that person.
+#include "../shared/net/peer_address.h"
 #include "cli.h"
 
 #include <chrono>
@@ -129,6 +130,16 @@ std::string form_value(std::string_view v)
 bool discover(https_client::client& h, const std::string& issuer, std::string& token_url, std::string& device_url,
               std::string& err)
 {
+    // The sign-in, the tokens and the refresh token go to these addresses: over http:// only on this machine.
+    const auto plain = [&](std::string_view url) {
+        if (!socketley::plain_http_elsewhere(url))
+            return false;
+        err = std::string(url) + " is plain http on another machine, and no sign-in or token is sent that way: an "
+              "identity provider is reached over https://, over http:// only on this machine";
+        return true;
+    };
+    if (plain(issuer))
+        return false;
     int status = 0;
     jvalue d;
     if (!ask(h, issuer + "/.well-known/openid-configuration", {}, status, d, err))
@@ -140,6 +151,8 @@ bool discover(https_client::client& h, const std::string& issuer, std::string& t
     }
     token_url.assign(string_of(d, "token_endpoint"));
     device_url.assign(string_of(d, "device_authorization_endpoint"));
+    if (plain(token_url) || plain(device_url))
+        return false;
     return !token_url.empty();
 }
 

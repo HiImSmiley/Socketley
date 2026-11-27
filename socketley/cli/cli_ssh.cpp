@@ -1,5 +1,6 @@
 // `socketley ssh-cert`, a signed-in person's SSH key certified by their idp, and `socketley idp-ssh`, the idp's SSH
 // authority asked by its own machine for its public key and for host certificates.
+#include "../shared/net/peer_address.h"
 #include "cli.h"
 
 #include <cstdlib>
@@ -112,6 +113,13 @@ int cli_ssh_cert(int argc, char** argv)
     if (line.empty())
     {
         std::cout << "no public key in " << key << "\n";
+        return 1;
+    }
+    // The access token goes with the request: over http:// only to this machine.
+    if (socketley::plain_http_elsewhere(issuer_of(given)))
+    {
+        std::cout << issuer_of(given) << " is plain http on another machine, and no token is sent that way: an "
+                  << "identity provider is reached over https://, over http:// only on this machine\n";
         return 1;
     }
     std::string token, err;

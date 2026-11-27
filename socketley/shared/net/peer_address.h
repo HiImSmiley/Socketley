@@ -218,4 +218,13 @@ inline bool authority_is_this_machine(std::string_view authority)
     return ::inet_pton(AF_INET6, h.c_str(), &v6) == 1 && IN6_IS_ADDR_LOOPBACK(&v6);
 }
 
+// Whether `url` is plain http to another machine, which no sign-in, token or key is sent over.
+inline bool plain_http_elsewhere(std::string_view url)
+{
+    if (!url.starts_with("http://"))
+        return false;
+    const std::string_view rest = url.substr(7);
+    return !authority_is_this_machine(rest.substr(0, rest.find_first_of("/?#")));
+}
+
 } // namespace socketley
