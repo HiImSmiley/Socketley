@@ -337,8 +337,20 @@ struct fetch_session
     std::vector<entry> parts;
     // The session's partitions as a request's topics, viewing `parts`' names: built again after each change.
     std::vector<socketley::kafka::FetchRequest::FetchTopic> view;
-    void rebuild();
+    // Where each partition stands in `parts`, so a request of n partitions costs n lookups, not n times the session.
+    struct name_hash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view v) const noexcept { return std::hash<std::string_view>{}(v); }
+    };
+    std::unordered_map<std::string, std::unordered_map<int32_t, uint32_t>, name_hash, std::equal_to<>> at;
+    entry* find(std::string_view topic, int32_t partition);
+    void add(entry e);
+    // `view` and `at` made again from `parts`, sorted by topic first when partitions came or went.
+    void rebuild(bool reshaped = true);
 };
+// The partitions one session holds at most, which is what one request may name (the decoder's bound on elements).
+inline constexpr size_t max_session_partitions = size_t{1} << 18;
 
 struct fetch_wait
 {
@@ -380,6 +392,8 @@ struct fetch_gather
 // The file bytes of one answer past which a TLS client's send key goes to the kernel: a start, to be measured as
 // 17e4948e5 measured each runtime's (loopback, one core, SOCKETLEY_KERNEL_TLS=0/1 interleaved).
 inline constexpr uint64_t kernel_tls_min = 64u << 10;
+// The producers one partition remembers at most: Produce takes any producer id, so their number is the client's choice.
+inline constexpr size_t max_producers_per_partition = size_t{1} << 15;
 // Kafka's producer.id.expiration.ms: a producer silent this long is forgotten.
 inline constexpr int64_t producer_id_expiration_ms = 86400000;
 // Kafka's offsets.retention.minutes (7 days): the committed offsets of a group without members kept this long.
@@ -640,6 +654,8 @@ private:
     // Idempotence: NONE, with `is_dup` and the batch it repeats when it is a retry; else why it is refused.
     int16_t check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup);
     void note_producer(partition& p, const seglog::batch_view& b, int64_t base, int64_t last);
+    // A partition at max_producers_per_partition forgets the producers silent longest, as their expiry would later.
+    void trim_producers(partition& p);
     // The topics file written after a change of settings, the logs given them, and the siblings told.
     void topics_saved();
 

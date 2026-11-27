@@ -962,6 +962,8 @@ void stream_run::note_producer(partition& p, const seglog::batch_view& b, int64_
 {
     if (b.producer_id < 0)
         return;
+    if (p.producers.size() >= max_producers_per_partition && !p.producers.contains(b.producer_id))
+        trim_producers(p);
     producer_entry& e = p.producers[b.producer_id];
     if (b.producer_epoch != e.epoch)
     {
@@ -982,6 +984,20 @@ void stream_run::note_producer(partition& p, const seglog::batch_view& b, int64_
     if (e.recent.size() > 5)
         e.recent.pop_front();
     e.last_ts = b.max_ts;
+}
+
+void stream_run::trim_producers(partition& p)
+{
+    // The quarter silent longest, none with a transaction open: one pass for many ids, so a flood of them pays for it.
+    std::vector<std::pair<int64_t, int64_t>> by_age;
+    by_age.reserve(p.producers.size());
+    for (const auto& [pid, e] : p.producers)
+        if (e.txn_first < 0 && !p.txns.contains(pid))
+            by_age.emplace_back(e.last_ts, pid);
+    const size_t drop = std::min(by_age.size(), p.producers.size() / 4);
+    std::nth_element(by_age.begin(), by_age.begin() + static_cast<std::ptrdiff_t>(drop), by_age.end());
+    for (size_t i = 0; i < drop; ++i)
+        p.producers.erase(by_age[i].second);
 }
 
 bool stream_run::add_implicitly(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, std::string_view body,
@@ -1302,8 +1318,10 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 const int64_t now_wall = create_time ? wall::now_ms() : 0;
                 const int64_t ts_low = create_time ? now_wall - std::min(now_wall, ts_before) : 0;
                 const int64_t ts_high = create_time && ts_after < INT64_MAX - now_wall ? now_wall + ts_after : INT64_MAX;
+                int64_t newest_ts = INT64_MIN;
                 const bool whole = seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) {
                     keyless |= rec.key_null;
+                    newest_ts = std::max(newest_ts, rec.timestamp);
                     if (create_time && bad_ts_index < 0 && rec.timestamp >= 0 && (rec.timestamp < ts_low || rec.timestamp > ts_high))
                         bad_ts_index = delta;
                     in_order &= rec.offset - b.base_offset == delta++;
@@ -1349,6 +1367,14 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                                        "message.timestamp.after.max.ms of now";
                     pr.record_errors.push_back({static_cast<int32_t>(bad_ts_index), {}, true});
                     break;
+                }
+                // The header's newest timestamp is its records' own, written so where a client said another, as
+                // Kafka's validator does: retention, the time index and a producer's expiry all go by it.
+                if (b.max_ts != newest_ts && !log_append_time(*tm))
+                {
+                    char* head = const_cast<char*>(data + at);
+                    seglog::store_be64(head + 35, newest_ts);
+                    seglog::reseal(head, b.size());
                 }
                 batches.emplace_back(at, b.size());
                 at += b.size();
@@ -1751,17 +1777,44 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
     return total;
 }
 
-void fetch_session::rebuild()
+fetch_session::entry* fetch_session::find(std::string_view topic, int32_t partition)
 {
-    view.clear();
-    for (const auto& e : parts)
+    const auto t = at.find(topic);
+    if (t == at.end())
+        return nullptr;
+    const auto p = t->second.find(partition);
+    return p == t->second.end() ? nullptr : &parts[p->second];
+}
+
+void fetch_session::add(entry e)
+{
+    at[e.topic][e.partition] = static_cast<uint32_t>(parts.size());
+    parts.push_back(std::move(e));
+}
+
+void fetch_session::rebuild(bool reshaped)
+{
+    // The places change only when partitions came or went: a fetch that names none anew keeps the table as it is.
+    if (reshaped)
     {
+        std::stable_sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.topic < b.topic; });
+        at.clear();
+    }
+    view.clear();
+    std::unordered_map<int32_t, uint32_t>* of_topic = nullptr;
+    for (uint32_t i = 0; i < parts.size(); ++i)
+    {
+        const auto& e = parts[i];
         if (view.empty() || view.back().topic != e.topic)
         {
             auto& t = view.emplace_back();
             t.topic = e.topic;
             t.topic_id = e.topic_id;
+            if (reshaped)
+                of_topic = &at[e.topic];
         }
+        if (reshaped)
+            (*of_topic)[e.partition] = i;
         auto& fp = view.back().partitions.emplace_back();
         fp.partition = e.partition;
         fp.fetch_offset = e.fetch_offset;
@@ -1778,16 +1831,36 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
     const int64_t now = wall::now_ms_coarse();
     // A session unused for two minutes is let go (min.incremental.fetch.session.eviction.ms).
     std::erase_if(m_sessions, [&](const auto& kv) { return now - kv.second->last_used_ms > 120000; });
-    // The partitions a request names, as the session keeps them: the name and the id both, whichever it gave.
-    const auto entry_of = [&](const k::FetchRequest::FetchTopic& t, const k::FetchRequest::FetchPartition& fp,
-                              fetch_session::entry& e) {
-        const topic_meta* tm = v >= 13 ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
-        e.topic = tm ? tm->name : std::string(t.topic);
-        e.topic_id = tm ? tm->id : t.topic_id;
-        e.partition = fp.partition;
-        e.max_bytes = fp.partition_max_bytes;
-        e.fetch_offset = fp.fetch_offset;
-        e.current_leader_epoch = fp.current_leader_epoch;
+    // The partitions a request names taken into a session, each once, by the name and the id both, whichever it
+    // gave; false when the session would hold more than it may.
+    const auto take = [&](fetch_session& s, bool& reshaped) {
+        for (const auto& t : q.topics)
+        {
+            const topic_meta* tm = v >= 13 ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
+            const std::string_view name = tm ? std::string_view(tm->name) : t.topic;
+            for (const auto& fp : t.partitions)
+            {
+                if (fetch_session::entry* known = s.find(name, fp.partition))
+                {
+                    known->fetch_offset = fp.fetch_offset;
+                    known->max_bytes = fp.partition_max_bytes;
+                    known->current_leader_epoch = fp.current_leader_epoch;
+                    continue;
+                }
+                if (s.parts.size() >= max_session_partitions)
+                    return false;
+                fetch_session::entry e;
+                e.topic = std::string(name);
+                e.topic_id = tm ? tm->id : t.topic_id;
+                e.partition = fp.partition;
+                e.max_bytes = fp.partition_max_bytes;
+                e.fetch_offset = fp.fetch_offset;
+                e.current_leader_epoch = fp.current_leader_epoch;
+                s.add(std::move(e));
+                reshaped = true;
+            }
+        }
+        return true;
     };
     bool make = false;
     if (sid == 0)
@@ -1824,11 +1897,9 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
             socketley::random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof r);
             s->id = static_cast<int32_t>(r & 0x7fffffffu);
         } while (s->id == 0 || m_sessions.contains(s->id));
-        for (const auto& t : q.topics)
-            for (const auto& fp : t.partitions)
-                entry_of(t, fp, s->parts.emplace_back());
-        std::stable_sort(s->parts.begin(), s->parts.end(),
-                         [](const auto& a, const auto& b) { return a.topic < b.topic; });
+        bool reshaped = false;
+        if (!take(*s, reshaped))
+            return err::invalid_request;
         s->last_used_ms = now;
         s->last_use = ++m_session_uses;
         s->rebuild();
@@ -1845,34 +1916,40 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
     if (s.epoch != ep)
         return err::invalid_fetch_session_epoch;
     // What the request names is added or brought up to date; what it forgets is let go.
-    for (const auto& t : q.topics)
-        for (const auto& fp : t.partitions)
-        {
-            fetch_session::entry e;
-            entry_of(t, fp, e);
-            auto at = std::find_if(s.parts.begin(), s.parts.end(), [&](const auto& x) {
-                return x.topic == e.topic && x.partition == e.partition;
-            });
-            if (at == s.parts.end())
-                s.parts.push_back(std::move(e));
-            else
-            {
-                at->fetch_offset = e.fetch_offset;
-                at->max_bytes = e.max_bytes;
-                at->current_leader_epoch = e.current_leader_epoch;
-            }
-        }
+    bool reshaped = false;
+    if (!take(s, reshaped))
+    {
+        m_sessions.erase(it);
+        return err::invalid_request;
+    }
+    std::vector<bool> gone;
     for (const auto& f : q.forgotten_topics_data)
     {
         const topic_meta* tm = v >= 13 ? m_topics.find(f.topic_id) : m_topics.find(f.topic);
-        const std::string name = tm ? tm->name : std::string(f.topic);
+        const std::string_view name = tm ? std::string_view(tm->name) : f.topic;
         for (const int32_t p : f.partitions)
-            std::erase_if(s.parts, [&](const auto& x) { return x.topic == name && x.partition == p; });
+            if (const fetch_session::entry* e = s.find(name, p))
+            {
+                gone.resize(s.parts.size());
+                gone[static_cast<size_t>(e - s.parts.data())] = true;
+            }
     }
-    std::stable_sort(s.parts.begin(), s.parts.end(), [](const auto& a, const auto& b) { return a.topic < b.topic; });
+    if (!gone.empty())
+    {
+        size_t kept = 0;
+        for (size_t i = 0; i < s.parts.size(); ++i)
+            if (i >= gone.size() || !gone[i])
+            {
+                if (kept != i)
+                    s.parts[kept] = std::move(s.parts[i]);
+                ++kept;
+            }
+        s.parts.resize(kept);
+        reshaped = true;
+    }
     s.last_used_ms = now;
     s.last_use = ++m_session_uses;
-    s.rebuild();
+    s.rebuild(reshaped);
     q.topics = s.view;
     q.forgotten_topics_data.clear();
     w.session = it->second;
@@ -1984,14 +2061,15 @@ void stream_run::close_fetch_answer(fetch_wait& w, k::FetchResponse& resp)
         if (name.empty())
             if (const topic_meta* tm = m_topics.find(tr.topic_id))
                 name = tm->name;
+        const auto of_topic = s.at.find(name);
         std::erase_if(tr.partitions, [&](const k::FetchResponse::PartitionData& pd) {
-            auto at = std::find_if(s.parts.begin(), s.parts.end(), [&](const auto& x) {
-                return x.topic == name && x.partition == pd.partition_index;
-            });
-            const bool changed = at == s.parts.end() || pd.error_code != 0 || pd.records.len > 0 ||
-                                 !pd.records.mem.empty() || at->hw != pd.high_watermark ||
-                                 at->start != pd.log_start_offset;
-            if (at != s.parts.end())
+            fetch_session::entry* at = nullptr;
+            if (of_topic != s.at.end())
+                if (const auto i = of_topic->second.find(pd.partition_index); i != of_topic->second.end())
+                    at = &s.parts[i->second];
+            const bool changed = !at || pd.error_code != 0 || pd.records.len > 0 || !pd.records.mem.empty() ||
+                                 at->hw != pd.high_watermark || at->start != pd.log_start_offset;
+            if (at)
             {
                 at->hw = pd.high_watermark;
                 at->start = pd.log_start_offset;

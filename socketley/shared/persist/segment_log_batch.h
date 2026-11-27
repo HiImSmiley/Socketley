@@ -262,8 +262,9 @@ bool for_each_record(const char* batch, const batch_view& b, F&& fn, std::string
         }
         if (!one.ok() || one.pos() != end)
             return false;
-        rec.timestamp = b.base_ts + ts_delta;
-        rec.offset = b.base_offset + off_delta;
+        // Added unsigned: both terms are a client's, and their sum past INT64_MAX wraps rather than being undefined.
+        rec.timestamp = static_cast<int64_t>(static_cast<uint64_t>(b.base_ts) + static_cast<uint64_t>(ts_delta));
+        rec.offset = static_cast<int64_t>(static_cast<uint64_t>(b.base_offset) + static_cast<uint64_t>(off_delta));
         fn(static_cast<const record_view&>(rec));
         r.seek(end);
     }
