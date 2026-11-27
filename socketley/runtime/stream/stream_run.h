@@ -1564,6 +1564,8 @@ private:
         uint64_t zero_copy_bytes{0}, copied_bytes{0}, duplicates{0}, offset_commits{0}, fetch_waits{0};
         uint64_t txn_implicit_adds{0};
         uint64_t storage_errors{0}, torn_bytes{0}, auth_failed{0};
+        // Questions a DeleteRecords asked Streams groups' coordinators, whether a member purges its repartition topic.
+        uint64_t streams_purge_asks{0};
         // Produce requests taken behind one waiting for its sync, to share it.
         uint64_t produce_pipelined{0};
         // Under --no-cluster: client requests that needed another shard, and the record bytes that went across or

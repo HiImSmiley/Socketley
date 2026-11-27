@@ -5403,6 +5403,7 @@ std::string stream_run::stats() const
         st::put(out, "replicas_out_of_sync", behind);
         st::put(out, "cluster_ready", behind == 0 ? 1 : 0);
     }
+    st::put(out, "streams_purge_asks", m_c.streams_purge_asks);
     st::put(out, "throttled", m_c.throttled);
     st::put(out, "throttle_ms", m_c.throttle_ms);
     st::put(out, "copied_bytes", m_c.copied_bytes);

@@ -4058,13 +4058,17 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
         respond(c, 21, v, corr, *resp);
         return true;
     }
-    // Each group the topic could be of: <application.id>-<name>-repartition, the application id up to any '-'.
+    // Each group the topic could be of: <application.id>-<name>-repartition, the application id up to any '-'. At most
+    // 1024 questions a request, however many partitions (the same one named again) and dashes it brings: a partition
+    // past them is refused as it was before, an admin's to purge.
+    constexpr size_t max_questions = 1024;
     std::vector<std::pair<size_t, std::string>> questions;
-    for (size_t i = 0; i < asks->size(); ++i)
+    for (size_t i = 0; i < asks->size() && questions.size() < max_questions; ++i)
     {
         const std::string& topic = (*asks)[i].topic;
         const size_t end = topic.size() - std::string_view("-repartition").size();
-        for (size_t dash = topic.find('-'); dash != std::string::npos && dash < end; dash = topic.find('-', dash + 1))
+        for (size_t dash = topic.find('-'); dash != std::string::npos && dash < end && questions.size() < max_questions;
+             dash = topic.find('-', dash + 1))
             if (dash > 0)
                 questions.emplace_back(i, topic.substr(0, dash));
     }
@@ -4116,6 +4120,7 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
             if (--*pending == 0)
                 settle();
         };
+        ++m_c.streams_purge_asks;
         if (broker < 0)
             said(false, {});
         else
