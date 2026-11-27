@@ -63,5 +63,5 @@ smb2.compound.interim2.timeout	open (share-lead, 2026-11-24): waited 120 s, no a
 smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
 smb2.notify.security	open (share-lead, 2026-11-24): notify.c:2864: status was NT_STATUS_CANCELLED, expected NT_STATUS_OK: smb2_notify_recv failed
-smb2.notify.tree	open (share-lead, 2026-11-24): (notify.c:1996) Incorrect status NT_STATUS_OBJECT_NAME_INVALID - should be NT_STATUS_OK
+smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it
 smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
