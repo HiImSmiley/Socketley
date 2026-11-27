@@ -108,6 +108,10 @@ verdict validate_rrset(const rrset_view& set, const std::vector<std::string>& si
 verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& keys, const std::vector<std::string>& sigs,
                          const std::vector<std::string>& ds, uint32_t now, validation_budget& budget);
 
+// A name a type bitmap says is a delegation (NS without SOA) or a DNAME, below which its zone's records prove nothing
+// (RFC 6840 4.1).
+bool cut_or_dname(std::string_view bitmap);
+
 // NSEC: whether the span from `owner` to `next` covers `name` (all wire form), the last span wrapping to the apex.
 bool nsec_covers(std::string_view owner, std::string_view next, std::string_view name);
 

@@ -915,3 +915,74 @@ TEST_CASE("validator, RFC 8080: the Ed25519 and Ed448 examples -- DS and key mat
         CHECK(v.state == security::bogus);
     }
 }
+
+namespace
+{
+// An NSEC3 record's data, no salt and no iterations, for a span or a name of its own.
+std::string nsec3_rdata(std::string_view next_hash, const std::vector<uint16_t>& types)
+{
+    std::string rd("\x01\x00\x00\x00\x00", 5);
+    rd += static_cast<char>(next_hash.size());
+    rd += next_hash;
+    return rd + type_bitmap(types);
+}
+
+// The hash one below and one above, so a span of the two covers it alone.
+std::string beside(std::string h, int by)
+{
+    for (size_t i = h.size(); i-- > 0;)
+    {
+        h[i] = static_cast<char>(static_cast<uint8_t>(h[i]) + by);
+        if (static_cast<uint8_t>(h[i]) != (by > 0 ? 0x00 : 0xFF))
+            break;
+    }
+    return h;
+}
+}   // namespace
+
+TEST_CASE("validator, RFC 6840 4.1: a parent's record of a cut denies the cut's DS and no name of the child")
+{
+    // example.'s own NSEC of its delegation child.example.: NS, no SOA. A forger replays it for the child's names.
+    const std::string child = name_wire("child.example."), www = name_wire("www.child.example.");
+    const std::string cut_rd = name_wire("d.example.") + type_bitmap({type::NS, type::RRSIG, type::NSEC});
+    const std::vector<proof_record> parent{proof_record{type::NSEC, child, cut_rd}};
+    CHECK_FALSE(nsec_deny(www, type::A, false, false, parent));
+    CHECK_FALSE(nsec_deny(www, type::A, false, true, parent));
+    CHECK_FALSE(nsec_deny(www, type::A, true, true, parent));
+    CHECK_FALSE(nsec_deny(child, type::A, false, true, parent));
+    CHECK_FALSE(nsec_deny(child, type::MX, false, true, parent));
+    // Its DS is the parent's to deny.
+    CHECK(nsec_deny(child, type::DS, false, true, parent));
+    // The child's own apex record, with its SOA, denies what the child lacks.
+    const std::string apex_rd = name_wire("z.child.example.") + type_bitmap({type::NS, type::SOA, type::RRSIG, type::NSEC});
+    const std::vector<proof_record> own{proof_record{type::NSEC, child, apex_rd}};
+    CHECK(nsec_deny(child, type::MX, false, true, own));
+    // But not the absence of its own DS, which the parent holds.
+    CHECK_FALSE(nsec_deny(child, type::DS, false, true, own));
+    CHECK(nsec_deny(www, type::A, false, false, own));
+    // A DNAME's record says nothing of the names below it either.
+    const std::string dname_rd = name_wire("d.example.") + type_bitmap({type::DNAME, type::RRSIG, type::NSEC});
+    CHECK_FALSE(nsec_deny(www, type::A, false, false, {proof_record{type::NSEC, child, dname_rd}}));
+
+    // The same through NSEC3: the cut's record as closest encloser, spans over the next closer name and the wildcard.
+    validation_budget b;
+    const std::string h_child = nsec3_hash(child, {}, 0), h_www = nsec3_hash(www, {}, 0),
+                      h_wild = nsec3_hash(std::string("\x01*", 2) + child, {}, 0);
+    const std::string over_www = nsec3_rdata(beside(h_www, 1), {type::A}),
+                      over_wild = nsec3_rdata(beside(h_wild, 1), {type::A});
+    const auto proof = [&](const std::string& encloser_rd) {
+        return std::vector<nsec3_record>{nsec3_record{h_child, encloser_rd},
+                                         nsec3_record{beside(h_www, -1), over_www},
+                                         nsec3_record{beside(h_wild, -1), over_wild}};
+    };
+    const std::string n3_cut = nsec3_rdata(beside(h_child, 1), {type::NS, type::RRSIG});
+    const std::string n3_apex = nsec3_rdata(beside(h_child, 1), {type::NS, type::SOA, type::RRSIG});
+    const std::string n3_dname = nsec3_rdata(beside(h_child, 1), {type::DNAME, type::RRSIG});
+    CHECK_FALSE(nsec3_deny(www, type::A, false, false, -1, proof(n3_cut), b).proven);
+    CHECK_FALSE(nsec3_deny(www, type::A, false, false, -1, proof(n3_dname), b).proven);
+    CHECK(nsec3_deny(www, type::A, false, false, -1, proof(n3_apex), b).proven);
+    CHECK_FALSE(nsec3_deny(child, type::A, false, true, -1, proof(n3_cut), b).proven);
+    CHECK(nsec3_deny(child, type::DS, false, true, -1, proof(n3_cut), b).proven);
+    CHECK(nsec3_deny(child, type::MX, false, true, -1, proof(n3_apex), b).proven);
+    CHECK_FALSE(nsec3_deny(child, type::DS, false, true, -1, proof(n3_apex), b).proven);
+}

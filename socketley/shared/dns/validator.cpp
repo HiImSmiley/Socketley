@@ -413,6 +413,11 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
     return v;
 }
 
+bool cut_or_dname(std::string_view bitmap)
+{
+    return (bitmap_has(bitmap, type::NS) && !bitmap_has(bitmap, type::SOA)) || bitmap_has(bitmap, type::DNAME);
+}
+
 bool nsec_covers(std::string_view owner, std::string_view next, std::string_view name)
 {
     if (canonical_less(owner, next))
@@ -560,9 +565,16 @@ nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bo
         return nullptr;
     };
     const int labels = label_count(name);
+    // A parent's record of a cut (NS without SOA) speaks for the cut's DS alone, and neither it nor a DNAME's for any
+    // name below (RFC 6840 4.1, RFC 5155 8.3).
+    // And a DS's absence is the parent's to say: the child's own apex record (SOA) is no proof of it.
+    const auto speaks = [&](std::string_view bm) {
+        return qtype == type::DS ? !bitmap_has(bm, type::SOA) || name.size() <= 1
+                                 : !bitmap_has(bm, type::NS) || bitmap_has(bm, type::SOA);
+    };
     if (!positive && nodata)
         if (const nsec3_fields* f = matches(name))
-            d.proven = !bitmap_has(f->bitmap, qtype) && !bitmap_has(f->bitmap, type::CNAME);
+            d.proven = !bitmap_has(f->bitmap, qtype) && !bitmap_has(f->bitmap, type::CNAME) && speaks(f->bitmap);
     // A wildcard's expansion: the closest encloser is what the RRSIG's labels say, and only the next closer name below
     // it need be covered (RFC 5155 7.2.6, 8.8); no record of the encloser comes with it.
     if (!d.proven && positive && wildcard_labels >= 0 && wildcard_labels < labels)
@@ -576,8 +588,11 @@ nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bo
         for (int l = labels - 1; l >= 0 && !d.proven && !d.spent; --l)
         {
             const std::string_view encloser = last_labels(name, l);
-            if (!matches(encloser))
+            const nsec3_fields* ce = matches(encloser);
+            if (!ce)
                 continue;
+            if (cut_or_dname(ce->bitmap))
+                break;
             const nsec3_fields* nc = covers(last_labels(name, l + 1));
             if (!nc)
                 break;
@@ -610,14 +625,22 @@ bool nsec_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata
         return true;
     };
     const auto lacks = [&](std::string_view bm) { return !bitmap_has(bm, qtype) && !bitmap_has(bm, type::CNAME); };
+    // A parent's record of a cut (NS without SOA) speaks for the cut's DS alone, and neither it nor a DNAME's for any
+    // name below it (RFC 6840 4.1): the child's names are the child's to deny.
+    const auto silent_below = [&](std::string_view owner, std::string_view bm, std::string_view of) {
+        return owner != of && is_subdomain(of, owner) && cut_or_dname(bm);
+    };
     std::string_view covering_owner, covering_next, next, bm;
     for (const proof_record& r : records)
     {
         if (!split(r.rdata, next, bm))
             continue;
-        if (!positive && nodata && r.owner == name && lacks(bm))
+        // And a DS's absence is the parent's to say: the child's own apex record (SOA) is no proof of it.
+        if (!positive && nodata && r.owner == name && lacks(bm) &&
+            (qtype == type::DS ? !bitmap_has(bm, type::SOA) || name.size() <= 1
+                               : !bitmap_has(bm, type::NS) || bitmap_has(bm, type::SOA)))
             return true;
-        if (nsec_covers(r.owner, next, name))
+        if (nsec_covers(r.owner, next, name) && !silent_below(r.owner, bm, name))
         {
             covering_owner = r.owner;
             covering_next = next;
@@ -642,7 +665,8 @@ bool nsec_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata
         if (!split(r.rdata, next, bm))
             continue;
         // NXDOMAIN: no wildcard there to answer it; NODATA: the wildcard there, without the type (RFC 4035 3.1.3.4).
-        if (nsec_covers(r.owner, next, wild) || (nodata && r.owner == wild && lacks(bm)))
+        if ((nsec_covers(r.owner, next, wild) && !silent_below(r.owner, bm, wild)) ||
+            (nodata && r.owner == wild && lacks(bm)))
             return true;
     }
     return false;

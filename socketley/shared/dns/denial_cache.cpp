@@ -25,13 +25,6 @@ bool split_nsec(std::string_view rd, std::string_view& next, std::string_view& b
     return true;
 }
 
-// A name a type bitmap says is a delegation (NS without SOA) or a DNAME, below which this zone's records prove
-// nothing.
-bool cut_or_dname(std::string_view bitmap)
-{
-    return (bitmap_has(bitmap, type::NS) && !bitmap_has(bitmap, type::SOA)) || bitmap_has(bitmap, type::DNAME);
-}
-
 }   // namespace
 
 void denial_cache::clear()
