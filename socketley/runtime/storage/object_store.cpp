@@ -60,6 +60,9 @@ constexpr size_t compact_chunk = 256 * 1024;
 constexpr uint64_t journal_sync_bytes = 1u << 20;
 // From this size a commit over an object swaps its body in (commit_staged), where ext4 would write it out first.
 constexpr uint64_t swap_from_bytes = 1u << 20;
+// The copies the blocking thread may have waiting or running (its lane's cap, hash_pool::try_submit): one more is
+// pumped on the ring.
+constexpr size_t blocking_copies_max = 4;
 
 // The name of object directory `n`: the first two hex digits of a key's hash.
 std::string hex_byte(uint8_t n)
@@ -4110,7 +4113,9 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                         auto k = std::make_shared<by_kernel>();
                         const int src = cs->src_fd, dst = cs->dst_fd;
                         const uint64_t src_off = cs->src_off, dst_off = cs->hdr_len, n = cs->meta.size;
-                        pool->submit(0, [k, src, dst, src_off, dst_off, n]()
+                        // Behind as many copies as the blocking thread has waiting already, a copy is pumped on the
+                        // ring instead: it never waits a queue's length for the kernel to copy it (H6's cap).
+                        const bool taken = pool->try_submit(0, blocking_copies_max, [k, src, dst, src_off, dst_off, n]()
                         {
                             struct file_clone_range r{};
                             r.src_fd      = src;
@@ -4156,6 +4161,11 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                             cs->copied = k->done;
                             (*pump)();
                         });
+                        if (!taken)
+                        {
+                            ++m_totals.copies_pumped;
+                            (*pump)();
+                        }
                     };
                     const bool qh = m_io->pwrite(cs->dst_fd, header->data(),
                                                  static_cast<uint32_t>(header->size()), 0,

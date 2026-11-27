@@ -2237,6 +2237,7 @@ private:
     std::unordered_map<std::string, drive_version> m_drive_versions;
     std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;
 
+public:
     // ── Folders being renamed (8.2.3: atomic to the file protocols) ─────────
     // A folder's rename moves its keys one by one; a listing of either folder or of the one they are in, or a stat
     // of a name under them, waits until it is over, so a READDIR or QUERY_DIRECTORY sees each name once -- under the
@@ -2274,6 +2275,8 @@ private:
     // Every shard told of a rename, or of its end: `ready` once all are.
     void tree_rename_tell(const std::string& bucket, const std::string& from, const std::string& to, bool begun,
                           std::function<void()> ready);
+
+private:
     std::vector<std::weak_ptr<std::function<void()>>> m_state_watchers;
     bool        m_state_wake_due{false};
     bool        m_state_synced{false};
