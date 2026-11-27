@@ -2,6 +2,9 @@
 #include "doctest.h"
 
 #include "runtime/mesh/mesh_registry.h"
+#include "runtime/mesh/mesh_tailscale.h"
+#include "shared/crypto/noise_handshake.h"
+#include "shared/json/json_doc.h"
 #include "runtime/mesh/mesh_wire.h"
 #include "shared/net/mesh_whois.h"
 #include "shared/persist/replaced_file.h"
@@ -825,4 +828,255 @@ TEST_CASE("a zstd frame of raw blocks is what a zstd decoder gives back as the b
         CHECK(back == bytes);
         unlink(name);
     }
+}
+
+namespace
+{
+
+noise::keypair pair_of(uint8_t seed)
+{
+    noise::keypair k;
+    for (size_t i = 0; i < k.priv.size(); ++i)
+        k.priv[i] = static_cast<uint8_t>(seed + i);
+    REQUIRE(noise::public_of(k.priv, k.pub));
+    return k;
+}
+
+// A client's first handshake message, as its header carries it.
+std::string initiation(noise::ik_handshake& hs, uint16_t version)
+{
+    std::string msg;
+    REQUIRE(hs.write_message({}, msg));
+    REQUIRE(msg.size() == 96);
+    std::string out;
+    out.push_back(static_cast<char>(version >> 8));
+    out.push_back(static_cast<char>(version & 0xff));
+    out.push_back(1);
+    out.push_back(0);
+    out.push_back(96);
+    return out + msg;
+}
+
+}   // namespace
+
+TEST_CASE("a Tailscale client's handshake is taken, and the records after it open at the far side")
+{
+    const noise::keypair control = pair_of(1), machine = pair_of(77);
+    noise::ik_handshake client = noise::ik_handshake::initiator(machine, control.pub, "Tailscale Control Protocol v113");
+    const std::string init = initiation(client, 113);
+    ts::accepted a;
+    REQUIRE(ts::accept(control, init, a));
+    CHECK(a.version == 113);
+    CHECK(a.machine == machine.pub);
+    REQUIRE(a.answer.size() == 51);
+    CHECK(a.answer.substr(0, 3) == std::string("\x02\x00\x30", 3));
+    std::string none;
+    REQUIRE(client.read_message(std::string_view(a.answer).substr(3), none));
+    noise::cipher_state send, recv;
+    REQUIRE(client.split(send, recv));
+    send.counter_big_endian();
+    recv.counter_big_endian();
+    ts::records far(std::move(send), std::move(recv)), near(std::move(a.send), std::move(a.recv));
+    // More than one frame holds, each way, and cut anywhere.
+    std::string big(10000, 'x'), wire, plain;
+    for (size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<char>(i * 7);
+    REQUIRE(near.seal(big, wire));
+    CHECK(wire.size() == big.size() + 3 * (3 + 16));
+    CHECK(static_cast<uint8_t>(wire[0]) == 4);
+    CHECK((static_cast<uint8_t>(wire[1]) << 8 | static_cast<uint8_t>(wire[2])) == 4093);
+    REQUIRE(far.open(std::string_view(wire).substr(0, 5000), plain));
+    REQUIRE(far.open(std::string_view(wire).substr(5000), plain));
+    CHECK(plain == big);
+    wire.clear();
+    plain.clear();
+    REQUIRE(far.seal("hello", wire));
+    REQUIRE(near.open(wire, plain));
+    CHECK(plain == "hello");
+    // A record changed in one bit ends the connection.
+    wire.clear();
+    REQUIRE(far.seal("again", wire));
+    wire[5] ^= 1;
+    CHECK_FALSE(near.open(wire, plain));
+    CHECK_FALSE(near.open({}, plain));
+}
+
+TEST_CASE("a handshake for another version's prologue, another key or of the wrong shape is none")
+{
+    const noise::keypair control = pair_of(1), other = pair_of(9), machine = pair_of(77);
+    ts::accepted a;
+    {
+        // The version in the header is part of what is proven: one written over is another handshake.
+        noise::ik_handshake client = noise::ik_handshake::initiator(machine, control.pub, "Tailscale Control Protocol v113");
+        std::string init = initiation(client, 113);
+        init[1] = 114;
+        CHECK_FALSE(ts::accept(control, init, a));
+    }
+    {
+        noise::ik_handshake client = noise::ik_handshake::initiator(machine, other.pub, "Tailscale Control Protocol v113");
+        CHECK_FALSE(ts::accept(control, initiation(client, 113), a));
+    }
+    noise::ik_handshake client = noise::ik_handshake::initiator(machine, control.pub, "Tailscale Control Protocol v113");
+    const std::string init = initiation(client, 113);
+    CHECK_FALSE(ts::accept(control, init.substr(0, 100), a));
+    CHECK_FALSE(ts::accept(control, init + "x", a));
+    std::string typed = init;
+    typed[2] = 2;
+    CHECK_FALSE(ts::accept(control, typed, a));
+    CHECK_FALSE(ts::accept(control, {}, a));
+}
+
+TEST_CASE("the counter of a Tailscale record is big-endian in its nonce")
+{
+    uint8_t key[noise::key_bytes] = {1, 2, 3};
+    noise::cipher_state big, little, big_far, little_far;
+    REQUIRE(big.set_key(key));
+    REQUIRE(little.set_key(key));
+    REQUIRE(big_far.set_key(key));
+    REQUIRE(little_far.set_key(key));
+    big.counter_big_endian();
+    big_far.counter_big_endian();
+    std::string a0, a1, b0, b1, out;
+    REQUIRE(big.encrypt({}, "one", a0));
+    REQUIRE(big.encrypt({}, "two", a1));
+    REQUIRE(little.encrypt({}, "one", b0));
+    REQUIRE(little.encrypt({}, "two", b1));
+    // Counter 0 is the same bytes either way; counter 1 is not.
+    CHECK(a0 == b0);
+    CHECK(a1 != b1);
+    REQUIRE(big_far.decrypt({}, a0, out));
+    REQUIRE(big_far.decrypt({}, a1, out));
+    CHECK(out == "onetwo");
+    REQUIRE(little_far.decrypt({}, a0, out));
+    CHECK_FALSE(little_far.decrypt({}, a1, out));
+}
+
+TEST_CASE("Tailscale's key texts, and what a client registers and asks its map with")
+{
+    noise::key k{};
+    for (size_t i = 0; i < k.size(); ++i)
+        k[i] = static_cast<uint8_t>(0xa0 + i);
+    const std::string text = ts::key_text("nodekey:", k);
+    CHECK(text == "nodekey:a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+    noise::key back{};
+    CHECK(ts::key_of(text, "nodekey:", back));
+    CHECK(back == k);
+    CHECK_FALSE(ts::key_of(text, "mkey:", back));
+    CHECK_FALSE(ts::key_of(text.substr(0, text.size() - 1), "nodekey:", back));
+    CHECK_FALSE(ts::key_of("nodekey:" + std::string(64, 'g'), "nodekey:", back));
+    CHECK(ts::key_answer(k).find("\"publicKey\":\"mkey:a0a1") != std::string::npos);
+
+    ts::register_request r;
+    REQUIRE(ts::parse("{\"Version\":113,\"NodeKey\":\"" + text + "\",\"OldNodeKey\":\"nodekey:" + std::string(64, '0') +
+                      "\",\"Auth\":{\"AuthKey\":\"kab.cd.ef\"},\"Expiry\":\"0001-01-01T00:00:00Z\",\"Followup\":\"\","
+                      "\"Hostinfo\":{\"Hostname\":\"box\",\"OS\":\"linux\",\"RequestTags\":[\"tag:server\"],"
+                      "\"RoutableIPs\":[\"10.1.0.0/24\",\"nonsense\"],\"NetInfo\":{\"DERPLatency\":{\"1-v4\":0.02}}}}", r));
+    CHECK(r.version == 113);
+    CHECK(r.node_key == k);
+    CHECK(r.auth_key == "kab.cd.ef");
+    CHECK(r.hostname == "box");
+    CHECK(r.os == "linux");
+    CHECK(r.tags == std::vector<std::string>{"tag:server"});
+    REQUIRE(r.routes.size() == 1);
+    CHECK(block_text(r.routes[0]) == "10.1.0.0/24");
+    CHECK_FALSE(r.logout);
+    // A logout is a registration whose expiry is long past.
+    REQUIRE(ts::parse("{\"NodeKey\":\"" + text + "\",\"Expiry\":\"1970-01-01T00:00:01Z\"}", r));
+    CHECK(r.logout);
+    CHECK_FALSE(ts::parse("{\"NodeKey\":\"nodekey:short\"}", r));
+    CHECK_FALSE(ts::parse("[1]", r));
+    CHECK_FALSE(ts::parse("{\"NodeKey\":", r));
+
+    ts::map_request m;
+    REQUIRE(ts::parse("{\"Version\":113,\"Compress\":\"zstd\",\"KeepAlive\":true,\"NodeKey\":\"" + text +
+                      "\",\"DiscoKey\":\"" + ts::key_text("discokey:", k) + "\",\"Stream\":true,\"Endpoints\":"
+                      "[\"203.0.113.21:41641\",\"[fd00::1]:41641\"],\"Hostinfo\":{\"Hostname\":\"box\"}}", m));
+    CHECK(m.stream);
+    CHECK(m.zstd);
+    CHECK(m.disco_key == k);
+    CHECK(m.endpoints.size() == 2);
+    CHECK(m.has_hostinfo);
+    REQUIRE(ts::parse("{\"NodeKey\":\"" + text + "\",\"Stream\":false,\"OmitPeers\":true}", m));
+    CHECK_FALSE(m.stream);
+    CHECK(m.omit_peers);
+    CHECK_FALSE(m.zstd);
+}
+
+TEST_CASE("a map for a Tailscale client is JSON with the node, its peers, the rules and the people")
+{
+    ts::map_answer a;
+    a.domain = "home";
+    a.self.id = 3;
+    a.self.name = "box";
+    a.self.user = "ann";
+    a.self.key[0] = 1;
+    a.self.machine[0] = 2;
+    REQUIRE(ip_block::parse("100.80.0.3", a.self.v4));
+    REQUIRE(ip_block::parse("fd7a:115c:a1e0:1::3", a.self.v6));
+    a.self.expires = 1900000000;
+    a.self.online = true;
+    ts::map_node p;
+    p.id = 4;
+    p.name = "srv";
+    p.tags = {"tag:server"};
+    REQUIRE(ip_block::parse("100.80.0.4", p.v4));
+    p.routes.resize(1);
+    REQUIRE(ip_block::parse("10.1.0.0/24", p.routes[0]));
+    p.endpoints = {"203.0.113.9:41641"};
+    p.exit = true;
+    a.peers.push_back(p);
+    a.filtered = true;
+    inbound_rule in;
+    REQUIRE(ip_block::parse("100.80.0.4/32", in.src));
+    in.proto = 6;
+    in.lo = in.hi = 22;
+    a.inbound.push_back(in);
+    inbound_rule members = in;
+    members.member = 9;
+    a.inbound.push_back(members);
+    const std::string text = ts::encode(a);
+    json::jvalue d;
+    REQUIRE(json::json_reader(text, {.max_depth = 12}).document(d));
+    const json::jvalue* node = json::member(d, "Node");
+    REQUIRE(node);
+    CHECK(json::string_of(*node, "Name") == "box.home.");
+    CHECK(json::string_of(*node, "Key") == "nodekey:01" + std::string(62, '0'));
+    CHECK(json::string_of(*node, "Machine") == "mkey:02" + std::string(62, '0'));
+    CHECK(json::string_of(*node, "KeyExpiry") == "2030-03-17T17:46:40Z");
+    CHECK(text.find("\"Addresses\":[\"100.80.0.3/32\",\"fd7a:115c:a1e0:1::3/128\"]") != std::string::npos);
+    const json::jvalue* peers = json::member(d, "Peers");
+    REQUIRE(peers);
+    REQUIRE(peers->items.size() == 1);
+    CHECK(json::string_of(peers->items[0], "Name") == "srv.home.");
+    // A peer's routes and, where it is an exit, everything are what goes to it.
+    CHECK(text.find("\"AllowedIPs\":[\"100.80.0.4/32\",\"10.1.0.0/24\",\"0.0.0.0/0\",\"::/0\"]") != std::string::npos);
+    CHECK(text.find("\"Endpoints\":[\"203.0.113.9:41641\"]") != std::string::npos);
+    CHECK(text.find("\"Tags\":[\"tag:server\"]") != std::string::npos);
+    // The rule for the node is there; the one for a hub's member is none of a client's.
+    CHECK(text.find("\"PacketFilter\":[{\"SrcIPs\":[\"100.80.0.4/32\"],\"DstPorts\":[{\"IP\":\"*\",\"Ports\":{\"First\":22,"
+                    "\"Last\":22}}],\"IPProto\":[6]}]") != std::string::npos);
+    // A person and the tagged machines' stand-in, each once, under the number its nodes carry.
+    const json::jvalue* users = json::member(d, "UserProfiles");
+    REQUIRE(users);
+    REQUIRE(users->items.size() == 2);
+    CHECK(json::string_of(users->items[0], "LoginName") == "ann");
+    CHECK(json::string_of(users->items[1], "LoginName") == "tagged-devices");
+    const json::jvalue* uid = json::member(*node, "User");
+    const json::jvalue* pid = json::member(users->items[0], "ID");
+    REQUIRE(uid);
+    REQUIRE(pid);
+    CHECK(uid->s == pid->s);
+    CHECK(uid->s != "0");
+    // No rules in force: everything is let in.
+    a.filtered = false;
+    CHECK(ts::encode(a).find("\"PacketFilter\":[{\"SrcIPs\":[\"*\"]") != std::string::npos);
+
+    // A message of the stream: its length little-endian, then the JSON, in a zstd frame where the client asked.
+    std::string plain, framed;
+    ts::frame_map(plain, "{}", false);
+    CHECK(plain == std::string("\x02\x00\x00\x00{}", 6));
+    ts::frame_map(framed, "{}", true);
+    REQUIRE(framed.size() == 4 + 13 + 3 + 2);
+    CHECK(static_cast<uint8_t>(framed[0]) == 18);
+    CHECK(framed.substr(4, 4) == std::string("\x28\xb5\x2f\xfd", 4));
 }

@@ -24,10 +24,13 @@ public:
     bool encrypt(std::string_view ad, std::string_view plain, std::string& out);
     bool decrypt(std::string_view ad, std::string_view sealed, std::string& out);
     uint64_t nonce() const { return m_n; }
+    // The counter written big-endian into the nonce, as Tailscale's control protocol has it, not Noise's little-endian.
+    void counter_big_endian() { m_big = true; }
 
 private:
     aead m_k;
     uint64_t m_n{0};
+    bool m_big{false};
 };
 
 // Both directions of a link once its handshake is done, and the records on its byte stream.

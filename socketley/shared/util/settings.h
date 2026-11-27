@@ -148,6 +148,8 @@ inline constexpr setting table[] = {
      "the key a mesh node or relay created with no --join joins with"},
     {"SOCKETLEY_MESH_FLOW_S", kind::number, audience::test, 1, 3600, "60",
      "seconds of a mesh node's flows that one flow log line sums"},
+    {"SOCKETLEY_MESH_DERP_PLAIN", kind::flag, audience::test, 0, 0, "off",
+     "a Tailscale client's map names relays reached without TLS too, for a client told TS_DEBUG_USE_DERP_HTTP"},
     {"SOCKETLEY_MESH_DERP_OPEN", kind::flag, audience::test, 0, 0, "off",
      "a mesh relay's DERP front takes a client of any key, for a probe or a measurement"},
     {"SOCKETLEY_FFMPEG", kind::text, audience::tuning, 0, 0, "the first ffmpeg on PATH",

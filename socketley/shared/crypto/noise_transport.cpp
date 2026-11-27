@@ -18,7 +18,7 @@ bool cipher_state::encrypt(std::string_view ad, std::string_view plain, std::str
         out.append(plain);
         return true;
     }
-    if (m_n >= max_nonce || !m_k.seal(m_n, ad, plain, out))
+    if (m_n >= max_nonce || !m_k.seal(m_big ? __builtin_bswap64(m_n) : m_n, ad, plain, out))
         return false;
     ++m_n;
     return true;
@@ -31,7 +31,7 @@ bool cipher_state::decrypt(std::string_view ad, std::string_view sealed, std::st
         out.append(sealed);
         return true;
     }
-    if (m_n >= max_nonce || !m_k.open(m_n, ad, sealed, out))
+    if (m_n >= max_nonce || !m_k.open(m_big ? __builtin_bswap64(m_n) : m_n, ad, sealed, out))
         return false;
     ++m_n;
     return true;

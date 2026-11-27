@@ -2,6 +2,7 @@
 #include "mesh_instance.h"
 #include "mesh_join.h"
 #include "mesh_lua.h"
+#include "mesh_control_conn.h"
 
 #include <algorithm>
 #include <charconv>
@@ -71,19 +72,6 @@ constexpr size_t max_head = 16 * 1024;
 // A join token and a member's one-time link hold this long.
 constexpr int64_t one_time_s = 600;
 
-struct front_conn : http::server_conn
-{
-    std::shared_ptr<link> l;
-    // A relay's link, not a node's, and the UDP sessions it was last told, by their hash.
-    bool relay{false};
-    bool sessions_sent{false};
-    uint64_t sessions_hash{0};
-    // Whether the far end is the entrance or another process of this user, root or the daemon's account, whose
-    // X-Forwarded-For is believed: -1 until its first request, then learnt once for the connection.
-    int8_t forwards{-1};
-    // What another local user's attempts are counted under, "uid <n>", so they bar him and not 127.0.0.1.
-    std::string local_user;
-};
 
 EVP_PKEY* make_x25519()
 {
@@ -155,7 +143,9 @@ std::shared_ptr<http::server_conn> control_front::make_conn()
 
 void control_front::serve(const std::shared_ptr<http::server_conn>& c)
 {
-    if (static_cast<front_conn&>(*c).l)
+    if (static_cast<front_conn&>(*c).ts)
+        run.ts_bytes(c);
+    else if (static_cast<front_conn&>(*c).l)
         run.link_bytes(c);
     else
         run.request(c);
@@ -163,7 +153,7 @@ void control_front::serve(const std::shared_ptr<http::server_conn>& c)
 
 bool control_front::keeps_open(const http::server_conn& c) const
 {
-    return static_cast<const front_conn&>(c).l != nullptr;
+    return static_cast<const front_conn&>(c).l != nullptr || static_cast<const front_conn&>(c).ts != nullptr;
 }
 
 bool control_front::written(const std::shared_ptr<http::server_conn>&)
@@ -174,6 +164,8 @@ bool control_front::written(const std::shared_ptr<http::server_conn>&)
 void control_front::closing(const std::shared_ptr<http::server_conn>& c)
 {
     auto& f = static_cast<front_conn&>(*c);
+    if (f.ts)
+        run.ts_offline(c);
     if (f.l)
     {
         std::shared_ptr<link> l = std::move(f.l);
@@ -518,14 +510,17 @@ void control_run::drop_links()
         return;
     std::vector<std::shared_ptr<http::server_conn>> conns;
     m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
-        if (const auto& l = static_cast<front_conn&>(*c).l; l && !l->replica_id)
+        const auto& f = static_cast<front_conn&>(*c);
+        if ((f.l && !f.l->replica_id) || f.ts)
             conns.push_back(c);
     });
     for (const auto& c : conns)
     {
-        link& l = *static_cast<front_conn&>(*c).l;
-        l.goaway("another coordination leads the network now");
-        flush(l);
+        if (const auto& l = static_cast<front_conn&>(*c).l)
+        {
+            l->goaway("another coordination leads the network now");
+            flush(*l);
+        }
         m_front->srv.close_conn(c);
     }
 }
@@ -1007,10 +1002,15 @@ void control_run::tick()
     load_policy();
     const int64_t now = wall::now_sec();
     std::vector<std::shared_ptr<http::server_conn>> conns;
+    std::vector<std::shared_ptr<http::server_conn>> clients;
     m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
         if (static_cast<front_conn&>(*c).l)
             conns.push_back(c);
+        else if (static_cast<front_conn&>(*c).ts)
+            clients.push_back(c);
     });
+    for (const auto& c : clients)
+        ts_tick(c, now);
     for (const auto& c : conns)
     {
         link& l = *static_cast<front_conn&>(*c).l;
@@ -1185,6 +1185,7 @@ std::string control_run::stats() const
            "\nmap_unchanged:" + std::to_string(m_c.netmaps_unchanged) +
            "\nregistrations:" + std::to_string(m_c.registrations) + "\nregistrations_refused:" +
            std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
+           "\ntailscale_clients:" + std::to_string(m_c.ts_clients) +
            "\nrelays:" + std::to_string(m_relay_links.size()) + "\nudp_sessions:" + std::to_string(m_sessions.size()) + "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
            "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
@@ -1345,6 +1346,20 @@ void control_run::request(const std::shared_ptr<http::server_conn>& c)
         json::quote_into(body, m_idp ? m_idp->issuer() : std::string());
         body += ",\"version\":" + std::to_string(protocol_version) + "}\n";
         answer(c, 200, "application/json", body);
+        return;
+    }
+    // An unchanged Tailscale client: the key it makes its handshake to, and the handshake.
+    if (line.starts_with("GET /key?") || line.starts_with("GET /key "))
+    {
+        answer(c, 200, "application/json", ts::key_answer(m_key.pub));
+        return;
+    }
+    if (line.starts_with("POST /ts2021 ") || line.starts_with("POST /ts2021?"))
+    {
+        if (!serving())
+            follow(c);
+        else
+            ts_upgrade(c, head);
         return;
     }
     if (line.starts_with("POST /.mesh/join "))
@@ -2656,6 +2671,11 @@ void control_run::send_netmaps()
     {
         const auto c = weak.lock();
         node_record* n = m_reg.node_by_id(id);
+        if (c && n && static_cast<front_conn&>(*c).ts)
+        {
+            ts_send_map(c, *n);
+            continue;
+        }
         if (!c || !n || !static_cast<front_conn&>(*c).l)
             continue;
         link& l = *static_cast<front_conn&>(*c).l;

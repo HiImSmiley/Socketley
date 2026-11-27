@@ -166,12 +166,29 @@ private:
     void dial_join();
     std::string verb_replicas(std::vector<std::string_view>& args, bool& ok);
 
+    // An unchanged Tailscale client (mesh_control_ts.cpp): its handshake at POST /ts2021, the records and the HTTP/2
+    // after it, its registration and its map.
+    void ts_upgrade(const std::shared_ptr<http::server_conn>& c, std::string_view head);
+    void ts_bytes(const std::shared_ptr<http::server_conn>& c);
+    void ts_schedule(const std::shared_ptr<http::server_conn>& c);
+    void ts_forget(const std::shared_ptr<http::server_conn>& c, uint32_t sid);
+    void ts_offline(const std::shared_ptr<http::server_conn>& c);
+    void ts_answer(const std::shared_ptr<http::server_conn>& c, uint32_t sid, int status, std::string_view type,
+                   std::string_view body, bool end);
+    void ts_request(const std::shared_ptr<http::server_conn>& c, uint32_t sid);
+    void ts_register(const std::shared_ptr<http::server_conn>& c, uint32_t sid, std::string_view body);
+    void ts_map(const std::shared_ptr<http::server_conn>& c, uint32_t sid, std::string_view body);
+    void ts_send_map(const std::shared_ptr<http::server_conn>& c, const node_record& n);
+    void ts_tick(const std::shared_ptr<http::server_conn>& c, int64_t now);
+
     std::unique_ptr<replica_set> m_replicas;
     uint32_t m_replica_id{0};
     // The replicas a coordination that joined was told of, dialled until the log names them.
     std::vector<replica_record> m_told;
     // The link each other replica dialled to this one, by its number.
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_replica_links;
+    // The relay each Tailscale client said is its home, by node.
+    std::unordered_map<uint32_t, uint32_t> m_ts_home;
     // The registry's lines and the policy as the replicas' log holds them, and whether the log has said either.
     std::vector<std::string> m_committed;
     std::string m_committed_policy;
@@ -305,6 +322,7 @@ private:
 
     struct counters
     {
+        uint64_t ts_clients{0};
         uint64_t registrations{0}, refused{0}, handshakes_failed{0}, netmaps{0}, netmap_bytes{0}, relay_packets{0},
             relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0}, netmaps_unchanged{0};
     } m_c;

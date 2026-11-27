@@ -6698,7 +6698,9 @@ project "test_mesh"
             "socketley/shared/util/base64.cpp", "socketley/shared/net/mesh_whois.cpp", "socketley/shared/persist/paths.cpp",
             "socketley/shared/persist/durable_journal.cpp", "socketley/shared/util/crc.cpp",
             "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
-            "socketley/shared/util/zstd_frame.cpp" }
+            "socketley/shared/util/zstd_frame.cpp", "socketley/runtime/mesh/mesh_tailscale.cpp",
+            "socketley/shared/crypto/noise_primitives.cpp", "socketley/shared/crypto/noise_handshake.cpp",
+            "socketley/shared/crypto/noise_transport.cpp" }
     links { "crypto", "dl", "uring:static" }
 
     filter "configurations:Debug"
