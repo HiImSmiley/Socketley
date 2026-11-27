@@ -3601,3 +3601,66 @@ TEST_CASE("CREATE options Windows does not have over SMB 2 are NOT_SUPPORTED: a 
     REQUIRE(c.create("gen.dat", disp_open_if, 0x800, id) == status::success);
     REQUIRE(c.close(id) == status::success);
 }
+
+
+TEST_CASE("a file a handle writes has its last write's time on that handle, and its CLOSE answers that time "
+          "(smbtorture smb2.timestamps.delayed-1write)")
+{
+    client c;
+    signed_in(c, "files");
+    c.store.now_ms = 1000000;
+    file_id f;
+    REQUIRE(c.create("stamped.bin", disp_create, 0, f) == status::success);
+    c.store.now_ms = 1005000;
+    REQUIRE(c.write(f, 0, "s") == status::success);
+    std::string info;
+    REQUIRE(c.query_info(f, info_file, fi_basic, info) == status::success);
+    REQUIRE(info.size() >= 24);
+    // Before, the handle answered the time it was opened with until the file was committed.
+    CHECK(g64(info, 16) == ::socketley::fs::filetime_of_ms(1005000));
+    c.store.now_ms = 1007000;
+    std::string b;
+    p16(b, 24);
+    p16(b, 1);   // SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB
+    p32(b, 0);
+    b += client::id_bytes(f);
+    header h;
+    const std::string body = c.send(cmd::close, b, h);
+    REQUIRE(h.status == status::success);
+    REQUIRE(body.size() >= 32);
+    CHECK(g64(body, 24) == ::socketley::fs::filetime_of_ms(1005000));
+}
+
+TEST_CASE("a READ's answer inside a compound is padded to eight bytes before the answer after it (smbtorture "
+          "smb2.compound.compound-padding)")
+{
+    client c;
+    signed_in(c, "files");
+    std::string rd;
+    p16(rd, 49);
+    rd += '\0';
+    rd += '\0';
+    p32(rd, 3);
+    p64(rd, 0);
+    rd += std::string(16, '\xFF');
+    p32(rd, 1);
+    p32(rd, 0);
+    p32(rd, 0);
+    p16(rd, 0);
+    p16(rd, 0);
+    rd += '\0';
+    // CREATE and two related READs of three bytes, as the case sends them.
+    const std::vector<part> parts{{cmd::create, create_body("readme.txt", disp_open)}, {cmd::read, rd, true},
+                                  {cmd::read, rd, true}};
+    REQUIRE(compound_statuses(c, parts) == std::vector<uint32_t>{status::success, status::success, status::success});
+    // One frame of three answers; the first READ's is its header, 16 bytes of head and 3 of data, padded to 88.
+    REQUIRE(c.sent.size() == 1);
+    std::string_view rest = std::string_view(c.sent[0]).substr(4);
+    header h;
+    REQUIRE(parse_header(rest, h));
+    REQUIRE(h.next != 0);
+    rest.remove_prefix(h.next);
+    REQUIRE(parse_header(rest, h));
+    CHECK(h.command == static_cast<uint16_t>(cmd::read));
+    CHECK(h.next == 88);
+}
