@@ -110,6 +110,18 @@ Runs Raft in cleartext. It is refused together with the certificate flags. Witho
 
 How long the leader waits for a node's lease request before it declares the node down and moves its replicas. Takes seconds, or a value with an **s** or **ms** suffix (**4**, **4s**, **3500ms**). Default: four times the shortest election timeout, which is 4 s at the default tick. Values below three times the shortest election timeout (3 s at the default tick) are refused, because a leader change would then look like a node loss. Every member of one cluster should use the same value; see **Cluster runtimes** for what depends on it.
 
+#### `--raft-capacity memory,cores`
+
+What this node gives the fleet's placement, such as **6G,3.5**, when it is not the whole machine. Default: the machine's memory less a tenth (at least 256M) and its online cores less a half, never more than the memory and CPU the daemon's own cgroup may use.
+
+#### `--raft-zone zone`
+
+The zone this node is in (a rack, a site, a provider), which **--spread zone** spreads a cluster runtime's replicas over. Letters, digits, **-**, **_** and **.**.
+
+#### `--raft-gate duration`
+
+How long a node that a rolling update reached must run every replica placed on it ready, without one restarting, before the update goes on to the next node (see **Rolling updates**). The same spelling as **--raft-down-after**. Default 60 s.
+
 A daemon whose state directory already holds Raft state ignores **--raft-init** and **--raft-join**, and comes back as the member it was. A daemon with no state and neither flag refuses to start. A daemon that cannot bind the port or read its state exits 2, rather than serve without the cluster it was asked for.
 
 **On disk:** *state-dir*/raft/ holds **node-id** (a random 64-bit id, generated once), **wal-***seq***.log** (CRC32C-checked records: hard state, entries, truncations) and **snap-***index***-***term* files, all with mode 0600. Every write is followed by an fsync linked behind it in io_uring. Nothing a node says to a peer leaves before that fsync reports. Recovery cuts off a torn tail at the first bad record. The log is compacted every 1000 applied entries.
@@ -128,18 +140,54 @@ socketley cluster remove api
 socketley cluster placement
 ```
 
-**cluster create** takes *type*, *name* and the flags that **create** takes, plus **--replicas** (default 1). The type is a server, a proxy, a client or a cache (see **Cluster caches**). The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
+**cluster create** takes *type*, *name* and the flags that **create** takes, plus **--replicas** *n*|*all* (default 1) and **--on** *node***,***node***...** (any node). Every type may be a cluster runtime; how its data comes along when a replica starts elsewhere decides where it may run:
+
+#### `stateless`
+
+server, proxy, client, web, mcp, tunnel, a resolver for this machine: started anywhere.
+
+#### `data cluster`
+
+cache (see **Cluster caches**), storage with **--nodes**, db, stream, search, metrics, an authoritative dns: a new replica joins its own data cluster.
+
+#### `bound`
+
+a resolver for the LAN (**--recursion lan**, **--mdns**), mail without **--spool-shared**, mesh, idp, sync, a storage without **--nodes**: tied to the machine it runs on and never moved, so it is refused without **--replicas all** (one on every node that may take it) or **--on**.
+
+**--on vps1,vps2** keeps the runtime to the nodes named, as their **{node}** label. **--replicas 2..4** starts it with two and lets the leader add one, up to four, while every replica has run at its **--memory** or **--cpu** for 30 s (its node reports it **too tight**), and take one back once none has for five minutes, never below two. **--spread zone** places its replicas in as many of the nodes' **--raft-zone** as there are before two share one; **--near** *runtime* places them on nodes that run a replica of that runtime, where one fits. The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Any **{node.addr}** is replaced by the host this node advertises to its peers (**--raft-advertise** or **--raft-listen**), so **-p 8080 --bind {node.addr}** binds each replica to its own node's address. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
 
 A command may be given to any node; a follower hands it to the leader. Success is silent. When the command returns, it has taken effect on the node that took it. If it has not within five seconds, the CLI says so and exits 2. Exit 1 is a refusal: a duplicate, an unknown name, a replica count outside 1 to 64, a runtime of that name already on this node, or bad flags. Exit 2 means the cluster has no leader that can take the command. On a daemon that is not in Raft mode, every verb says so and exits 1.
 
 **cluster scale** changes the replica count. When the count shrinks, it takes a replica from the most loaded node. A cluster runtime has no edit: remove it and declare it again.
 
-**Placement.** The leader alone decides placement, and writes each assignment to the log, so every node agrees on it. The replicas of one runtime go to distinct nodes. Each replica goes to the node that holds the fewest replicas, and to the lowest node id on a tie. When a node is declared down, its replicas are moved to live nodes. A node that comes back, or a new node that joins, is not given work back. Nothing is rebalanced, so a running replica is never moved for tidiness. If more replicas are asked for than there are live nodes, the cluster runs what fits, and **cluster placement** says how many replicas are unplaced. **cluster placement** prints:
+**Placement.** The leader alone decides placement, and writes each assignment to the log, so every node agrees on it. The replicas of one runtime go to distinct nodes. Each node says in the log, once it is a member and whenever it changes, its version and what it gives the fleet: its memory less a tenth (at least 256M) and its cores less a half, never more than the cgroup it was delegated, or what **--raft-capacity** says. A replica is planned with its demand: its **--memory** and **--cpu**, or, without them, 64M and a quarter core (256M and half a core for a storage, db, stream, search or mail runtime; a cache's or a resolver's **--maxmemory** on top). A demand is planned, never enforced; a limit is enforced only by **--memory** and **--cpu**. Each replica goes to a node it fits on that is then the least full in its scarcer resource (memory or CPU, as a share of what the node gives), and to the lowest node id on a tie. A node that has not said what it gives is given nothing while other nodes have. What fits nowhere is placed nowhere, and **cluster placement** names it with how far it is from fitting:
 
-- the runtimes with their replicas, where each is placed and how many are unplaced;
+```
+big  server  1  0  8G/0.5  -  (needs 8G and 0.5 cores; the freest node, b, has 3584M and 0.75 cores left)
+```
+
+When a node is declared down, its replicas are moved to live nodes where they fit. A node that comes back, or a new node that joins, is not given work back. Nothing is rebalanced, so a running replica is never moved for tidiness. A node without a delegated cgroup runs its replicas without their **--memory** and **--cpu**, and says so once in its log; they are still planned with them. **cluster placement** prints:
+
+- the runtimes with their replicas, their demand, where each is placed, what could not be placed and why, and a replica that its node reports **too tight** because it runs at its **--memory** or **--cpu** (throttled half the time, reclaimed at its high mark, or under pressure);
 - each cache's primary and the copies it has (see **Cluster caches**);
-- the nodes with the number of replicas each holds and, on the leader, whether the leader counts each one up and when it last heard from it;
+- the nodes as **cluster nodes** prints them (below);
 - this node's replicas with what each is doing: running, waiting for a lease, failed with the reason, or blocked by a local runtime of the same name.
+
+**Nodes.** **socketley cluster nodes** prints every member: its version, the memory and CPU planned on it over what it gives, what its replicas' cgroups use, how many replicas it holds and its state. On the leader the state says whether the node is counted up and when it last asked for a lease.
+
+```
+NODE  VERSION  MEMORY     CPU       USED       REPLICAS  STATE
+a     0.2.2    576M/1G    1.75/4    210M 0.31  2         up (leader)
+b     0.2.2    512M/4G    0.25/1    -          1         up, last lease request 120 ms ago, DRAINING: 1 replica left
+```
+
+**Draining.** **socketley cluster drain** *node* empties a node for maintenance. It takes no new replica, and each of its replicas is first started on another node, over the runtime's replica count while it moves. The old replica goes only once every replica that stays is ready. A cache's primary goes only once another ready replica has been made the primary. A replica moved away serves on for a second and a half, so that the proxies that route to it have dropped it first; a client of a runtime with two replicas sees no failed request. What has no other place to go (its **--on** names only this node, or no other node fits it) stays, and **cluster placement** says why. **--force** stops it instead. **--wait** returns once the node holds nothing, saying what is left each time that changes; without it the command returns at once. **socketley cluster undrain** *node* lets it take replicas again; nothing is moved back. Both exit 1 for a node the cluster does not know, and **undrain** for one that is not drained.
+
+**Rebalancing.** **socketley cluster rebalance** evens the fleet out once, at the operator's word: it takes the fullest node in its scarcer resource and moves one of its replicas to the least full node it fits on that is then no fuller than the node it left, again until the fullest and the emptiest node are within a tenth of the mean, at most sixteen moves; a stream's **nodes balance** stops at the same mark. Each move is a drain's: the replica is placed again elsewhere and goes once the new one is ready. A replica of a bound type, one with **--on** or **--replicas all**, and a cache's primary are not moved. It prints a line per move (**moving w1 off a**), and says when nothing would gain.
+
+**Rolling updates.** **socketley cluster update --binary** *file* updates the fleet node by node to the socketley binary at *file*, which every node must have at that same path. The node that takes the command reads the file's version and SHA-256 into the log; the nodes then go in turn, followers in id order and the leader of the start last. Each is drained; once it is empty it checks the file against the log's SHA-256, hands over leadership if it has it, stops as the daemon stops, and starts again as the new binary with the same flags, through the descriptor it checked. Once it reports the new version it is undrained, and the update goes on to the next node after **--raft-gate** in which every replica placed on it was ready. A node whose file differs, that does not come back within five minutes, or whose replicas do not become ready, halts the update with the reason. **--deb** *file* and **--to** *version* install a package through **socketley update**, which only a daemon running as root may run; another halts with that reason. **--status** prints where the update stands, each node with its version; **--resume** takes a halted update on from the step it halted at; **--rollback** installs what the fleet ran before the last update, the same way.
+
+**Ready.** Each node says in the log which of its replicas are ready: a stateless one once its worker listens, a cache once it is the primary or a follower that holds the current primary's copy, a db replica once it follows its primary's stream, a storage once what it owes the other nodes is under a thousand changes, a stream of a cluster once every replica its node holds is in its partition's in-sync set, a search of a cluster once it knows a leader and has applied every committed task (a search replica once it follows its primary). A metrics runtime has no copy to catch up with and is ready once it listens. A proxy's **@***name* for a cluster runtime reaches every ready replica of it (a cache's primary alone), wherever it runs, and follows a move.
 
 **On each node,** a reconciliation runs at the end of every Raft tick. It compares what the log says the node owns with what the node runs. It creates a replica with **create -s** and stops, starts and removes it with **stop**, **start** and **remove**. This is the same code the CLI uses, and nothing else spawns a replica. The reconciliation never waits for a worker to come up, and runs at most four commands per tick. So a replica whose startup hangs, or fifty replicas arriving at once, cannot stall the Raft loop; a failure shows as the replica's state on a later tick. A replica that fails to start is tried again every three seconds. Its reason is logged once and shown by **cluster placement**. A local runtime with the same name is never touched. A replica is marked **[cluster]** after its state in **ls** and **ps**, **"cluster":true** in **--json**, and **cluster:replica** in **stats**. A replica has no state file, so a node that restarts does not bring back replicas that have moved away. **stop**, **start**, **remove** and **edit** refuse a replica by name, since the next tick would undo them.
 

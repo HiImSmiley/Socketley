@@ -19,6 +19,24 @@ socketley daemons
 
 - More in the manual: **Raft mode (experimental, opt-in)** (man-cluster-mode.txt): Experimental.
 
+## The fleet
+
+A Raft cluster places its runtimes by what they need. Each node says what it gives; a replica goes where its `--memory` and `--cpu` fit and that is then least full, and what fits nowhere is named. A node is drained for maintenance, and the whole fleet is updated node by node, each one gated on its replicas being ready again.
+
+```
+# three machines, each a node
+socketley daemon --raft-listen 10.0.0.1:7400 --raft-init --raft-cert n.pem --raft-key n.key --raft-ca ca.pem
+# a service with two replicas, each held to its limits by its cgroup
+socketley cluster create server api -p 8080 --bind {node.addr} --http /srv/www --memory 256M --cpu 0.5 --replicas 2
+socketley cluster nodes
+socketley cluster drain node-b --wait
+socketley cluster undrain node-b
+socketley cluster update --binary /opt/socketley-0.2.2
+socketley cluster update --status
+```
+
+- More in the manual: **Limits** (man-common-flags.txt): Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into daemon/ of the cgroup it starts in, gives memory , cpu , pids (and cpuset where there is one)
+
 - More in the manual: **Cluster Introspection API** (man-lua-configuration.txt): When the daemon runs in cluster mode ( --cluster ), the socketley.cluster table provides read-only introspection into the full cluster topology.
 
 - More in the manual: **Cluster Event Callbacks** (man-lua-configuration.txt): These optional callbacks fire when the cluster topology changes.

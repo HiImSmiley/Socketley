@@ -37,6 +37,7 @@ Each runtime is saved as a JSON file in the daemon's state directory. When the d
 - **A port can be kept local.** `--bind 127.0.0.1` binds it to one address; `--listen unix:/path` uses a unix socket instead of a port.
 - **One address, one runtime.** Two runtimes on the same port and address are refused, so a typo cannot silently split traffic.
 
+- More in the manual: **Limits** (man-common-flags.txt): Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into daemon/ of the cgroup it starts in, gives memory , cpu , pids (and cpuset where there is one)
 - More in the manual: **The node beside the port** (man-common-flags.txt): A server or an unsharded cache that listens on a TCP port also listens on an AF_UNIX node.
 - More in the manual: **Between runtimes on one machine** (man-common-flags.txt): Requests from one runtime to another include socketley.send , self.route , and a server's --cache name .
 - More in the manual: **Which port a runtime is on** (man-common-flags.txt): ls , ps , stats and the metrics endpoint report the port a runtime binds , which is not always the port it was configured with.

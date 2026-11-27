@@ -82,9 +82,9 @@ Prints messages with a timestamp: [HH:MM:SS] message
 
 Prints messages with both timestamp and prefix: [HH:MM:SS] [name] message. Both spellings are accepted and mean the same thing.
 
-### `--max-connections n`
+### `--max-connections n[,per-network]`
 
-Limits the number of concurrent connections. New connections beyond the limit are closed immediately. 0 means no limit (default). Alias: **--max-conn**.
+Limits the number of concurrent connections. New connections beyond the limit are closed immediately. 0 means no limit (default). Alias: **--max-conn**. The second number bounds what one client network may hold of them: an IPv4 /24 or an IPv6 /56, what one subscriber is handed (**--max-connections 10000,200**). Every runtime that accepts connections counts it the same way, at the one place it accepts them (see **Limits**).
 
 With **--shards**, the limit is the runtime's, not each shard's. A shard counts its siblings' connections as they published them on their last turn, so connections accepted on two shards in the same instant can pass the limit by a few.
 
@@ -199,6 +199,14 @@ Enables graceful shutdown. On stop, the runtime closes its listener but flushes 
 
 A client refuses this flag, because it has no listener and no inbound connections. What a client owes its peer when it stops is a separate question.
 
+### `--memory size`
+
+The most memory the runtime's processes may hold, held by its cgroup: **memory.max** is the size. At it the kernel reclaims what it can, and kills the runtime's process when that is not enough; the process is started again. **memory.high** is left at **max**, because without swap a runaway held there stalls instead of reaching the kill. Takes a size with K, M or G, at least 16M; **max** lifts it. It needs a cgroup delegated to the daemon (see **Limits**), and is refused with the reason without one. A cache's or a resolver's **--maxmemory** must be below it, since the data alone would reach the limit. **edit** writes a new value into the running runtime's cgroup at once. In a fleet it is also the replica's demand (see **CLUSTER MODE**).
+
+### `--cpu cores`
+
+The CPU time the runtime's processes may use, in cores, such as **0.5** or **2**: **cpu.max** is that share of every 100 ms. At least **0.01**; **max** lifts it. Unlike **--cpus**, which says where the runtime's I/O runs, this says how much it may run. Refused without a delegated cgroup, written at once by **edit**, and a replica's demand in a fleet, as **--memory**.
+
 ### `--cpus set`
 
 The CPUs this runtime's I/O may run on. Accepts **max**, a range such as **0-3**, or a list such as **0,1,2,3**, whose elements may themselves be ranges (**0-1,3**). Default **max**, which applies no pinning at all. It is not a mask of the CPUs that are online now, so a CPU that comes online later is still available to the loop.
@@ -305,6 +313,14 @@ socketley create server app --listen unix:/run/app.sock --http /srv/www -s
 socketley create proxy  gw  -p 8080 --backend app -s
 socketley create cache  kv  --listen unix:/run/kv.sock -s   # redis-cli -s works
 ```
+
+## Limits
+
+Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into **daemon/** of the cgroup it starts in, gives **memory**, **cpu**, **pids** (and **cpuset** where there is one) to its children, and forks each worker straight into **rt-***name***/** (*rt-*name*/shard-*i*/* for a sharded runtime) with **clone3**(2)'s **CLONE_INTO_CGROUP**, so no worker ever runs outside it. The package's unit has **Delegate=memory cpu cpuset pids**; a daemon started by hand gets the same in a transient scope of the user's systemd with **Delegate=yes** (see **systemd-run**(1)). A daemon in a cgroup that is not delegated to it, or that holds other processes than the daemon, says why in one line when it starts (**cgroups: --memory and --cpu are refused, since ...**), and refuses **--memory** and **--cpu** with that reason. Without either flag the cgroup is still there, for the figures below; every cgroup has **pids.max** 4096, so a runtime cannot take the machine's processes. A **--cpus** asked for is also the cgroup's **cpuset.cpus**.
+
+A worker the kernel kills at its **--memory** is started again, as a crash is; one killed there three times in five minutes is left **failed**, with the reason in the log, since its limit is too low. **stats** shows **memory_limit**, **cpu_limit**, and what the kernel charged the cgroup: **cgroup_memory**, **cgroup_cpu_seconds**, **cgroup_cpu_throttled_seconds**, **cgroup_memory_high_events**, **cgroup_oom_kills** and **cgroup_pids**, with **memory_pressure** and **cpu_pressure** the share of the last ten seconds some of its work waited (PSI; **unknown** on a kernel without it).
+
+**Under load** every runtime refuses what it cannot take at the one place it accepts a connection, cheaply and saying nothing about the limit: the connection is closed before anything is read from it. A request over a rate is refused as its runtime's protocol refuses one (a server's and a cache's **error: rate limited**, a resolver's REFUSED), and counted the same way. It refuses a connection over **--max-connections**, over its client network's share of it, and while the memory pressure on its own cgroup is above a tenth (PSI some over ten seconds), which keeps the connections it has before the OOM killer comes; a request over **--rate-limit** or **--global-rate-limit**. Each refusal is counted by its reason, as **shed_***reason* in **stats** and **socketley_runtime_shed_total{reason}** in **/metrics**: **connections**, **network**, **rate**, **global_rate**, **queue**, **pressure**. Every port is listened on with a backlog of 4096, under the kernel's **net.core.somaxconn**. The runtimes listen on the machine's own ports: nothing translates an address in front of them, so a SYN flood on one port fills no connection-tracking table that every other port would then wait on.
 
 ## The node beside the port
 

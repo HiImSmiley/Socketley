@@ -66,6 +66,8 @@ Every flag a storage runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |

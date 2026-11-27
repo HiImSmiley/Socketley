@@ -40,6 +40,8 @@ Every flag of every runtime type, with the types that take it.
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh. |
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. Types: server, proxy, cache, dns. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. Types: server, proxy, cache. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. Types: server, proxy, cache, storage, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage. |
@@ -535,6 +537,7 @@ Every flag of every runtime type, with the types that take it.
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. Types: mail. |
 | `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. Types: mail, storage, idp. |
 | `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. Types: mail, storage, idp. |
+| `--spool-shared` |  | Shared spool: Keep every queued message in the --storage runtime too, so the node that runs this mail next delivers it. Types: mail. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. Types: mail. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. Types: mail. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. Types: mail. |

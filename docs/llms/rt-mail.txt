@@ -63,6 +63,8 @@ Every flag a mail runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -80,6 +82,7 @@ Every flag a mail runtime takes, by group.
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. |
 | `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
 | `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
+| `--spool-shared` |  | Shared spool: Keep every queued message in the --storage runtime too, so the node that runs this mail next delivers it. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. |

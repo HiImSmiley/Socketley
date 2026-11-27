@@ -333,6 +333,7 @@ Each runtime is saved as a JSON file in the daemon's state directory. When the d
 - **A port can be kept local.** `--bind 127.0.0.1` binds it to one address; `--listen unix:/path` uses a unix socket instead of a port.
 - **One address, one runtime.** Two runtimes on the same port and address are refused, so a typo cannot silently split traffic.
 
+- More in the manual: **Limits** (man-common-flags.txt): Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into daemon/ of the cgroup it starts in, gives memory , cpu , pids (and cpuset where there is one)
 - More in the manual: **The node beside the port** (man-common-flags.txt): A server or an unsharded cache that listens on a TCP port also listens on an AF_UNIX node.
 - More in the manual: **Between runtimes on one machine** (man-common-flags.txt): Requests from one runtime to another include socketley.send , self.route , and a server's --cache name .
 - More in the manual: **Which port a runtime is on** (man-common-flags.txt): ls , ps , stats and the metrics endpoint report the port a runtime binds , which is not always the port it was configured with.
@@ -1143,6 +1144,24 @@ socketley daemons
 
 - More in the manual: **Raft mode (experimental, opt-in)** (man-cluster-mode.txt): Experimental.
 
+## The fleet
+
+A Raft cluster places its runtimes by what they need. Each node says what it gives; a replica goes where its `--memory` and `--cpu` fit and that is then least full, and what fits nowhere is named. A node is drained for maintenance, and the whole fleet is updated node by node, each one gated on its replicas being ready again.
+
+```
+# three machines, each a node
+socketley daemon --raft-listen 10.0.0.1:7400 --raft-init --raft-cert n.pem --raft-key n.key --raft-ca ca.pem
+# a service with two replicas, each held to its limits by its cgroup
+socketley cluster create server api -p 8080 --bind {node.addr} --http /srv/www --memory 256M --cpu 0.5 --replicas 2
+socketley cluster nodes
+socketley cluster drain node-b --wait
+socketley cluster undrain node-b
+socketley cluster update --binary /opt/socketley-0.2.2
+socketley cluster update --status
+```
+
+- More in the manual: **Limits** (man-common-flags.txt): Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into daemon/ of the cgroup it starts in, gives memory , cpu , pids (and cpuset where there is one)
+
 - More in the manual: **Cluster Introspection API** (man-lua-configuration.txt): When the daemon runs in cluster mode ( --cluster ), the socketley.cluster table provides read-only introspection into the full cluster topology.
 
 - More in the manual: **Cluster Event Callbacks** (man-lua-configuration.txt): These optional callbacks fire when the cluster topology changes.
@@ -1553,7 +1572,11 @@ Send a message to a running server or client runtime. For a server, the message 
 
 #### `mail send --to address [--cc|--bcc address] [--from address] [--reply-to address] [--subject text] [--text text] [--html file] [--attach file[:type]] [--inline image] [--header 'Name: value'] [--raw]`
 
-Write a message and queue it on a mail runtime, which answers with the message's queue id. The text comes from **--text** or stdin. An HTML part from a file can go beside the text, and attachments are sent in base64. **--to**, **--cc**, **--bcc**, **--header**, **--attach** and **--inline** can be given as often as needed. For any other flag, the last value given is used. A name or address may take the form **Name <a@b>**. Without **--from**, a runtime with **--no-reply** sends from no-reply@ at its first domain. **--raw** queues stdin as the whole message, with its own headers. A message larger than 4 MiB is passed to the runtime as a file in its outbox under the state directory, so a message up to **--max-size** is sent whole. A message to a server or a client that begins with - must be given after --. A **:type** after an attachment is used as the attachment's type only if it has the form type/subtype and no file exists under the name that includes it. **--inline** sends an image inside the message. The HTML shows the image as **cid:***name***,** where *name* is the image's file name, so a reader sees it without fetching anything. See **MAIL FLAGS**.
+Write a message and queue it on a mail runtime, which answers with the message's queue id. The text comes from **--text** or stdin. An HTML part from a file can go beside the text, and attachments are sent in base64. **--to**, **--cc**, **--bcc**, **--header**, **--attach** and **--inline** can be given as often as needed. For any other flag, the last value given is used. A name or address may take the form **Name <a@b>**. Without **--from**, a runtime with **--no-reply** sends from no-reply@ at its first domain.
+
+#### `--spool-shared`
+
+keeps every queued message in the **--storage** runtime too (see **Shared spool**), so the node that runs the mail runtime next delivers it. **--raw** queues stdin as the whole message, with its own headers. A message larger than 4 MiB is passed to the runtime as a file in its outbox under the state directory, so a message up to **--max-size** is sent whole. A message to a server or a client that begins with - must be given after --. A **:type** after an attachment is used as the attachment's type only if it has the form type/subtype and no file exists under the name that includes it. **--inline** sends an image inside the message. The HTML shows the image as **cid:***name***,** where *name* is the image's file name, so a reader sees it without fetching anything. See **MAIL FLAGS**.
 
 ```
 socketley send m --to ops@example.com --subject "Backup done" --text ok
@@ -2963,6 +2986,8 @@ Every flag a cache runtime takes, by group.
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
@@ -3136,6 +3161,8 @@ Every flag a client runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
 | `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
 | `--reconnect` | int | Reconnect: Reconnect with backoff when the connection drops: the most attempts, 0 for no limit. |
@@ -3305,6 +3332,8 @@ Every flag a db runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Database**
@@ -3446,6 +3475,8 @@ Every flag a dns runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 
 **Output**
@@ -3579,6 +3610,8 @@ Every flag a idp runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Identity**
@@ -3687,6 +3720,8 @@ Every flag a mail runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -3704,6 +3739,7 @@ Every flag a mail runtime takes, by group.
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. |
 | `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. |
 | `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. |
+| `--spool-shared` |  | Shared spool: Keep every queued message in the --storage runtime too, so the node that runs this mail next delivers it. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. |
@@ -3880,6 +3916,8 @@ Every flag a mcp runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -3972,6 +4010,8 @@ Every flag a metrics runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -4108,6 +4148,8 @@ Every flag a mqtt runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
 
@@ -4240,6 +4282,8 @@ Every flag a proxy runtime takes, by group.
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
@@ -4400,6 +4444,8 @@ Every flag a search runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -4556,6 +4602,8 @@ Every flag a server runtime takes, by group.
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
@@ -4729,6 +4777,8 @@ Every flag a storage runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
@@ -4893,6 +4943,8 @@ Every flag a stream runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 
@@ -5103,6 +5155,8 @@ Every flag a tunnel runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -5209,6 +5263,8 @@ Every flag a web runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
 
 **Output**
@@ -5314,6 +5370,8 @@ Every flag of every runtime type, with the types that take it.
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh. |
 | `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. Types: server, proxy, cache, dns. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. Types: server, proxy, cache. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. Types: server, proxy, cache, storage, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage. |
@@ -5809,6 +5867,7 @@ Every flag of every runtime type, with the types that take it.
 | `--hostname` | text | Host name: The name it greets with and its MX records name; mail.<first domain> unless given. Types: mail. |
 | `--search-builtin` |  | Built-in search index: Keep a search index of its own data in its process, which searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search; idp the accounts, for its people search. Off unless given; it wins over --search. Types: mail, storage, idp. |
 | `--search` | text | Search runtime: The search runtime this runtime's changes go to, whose --schema line (source=mail://, storage://, idp://) decides how they are indexed. Rests while --search-builtin is given. Types: mail, storage, idp. |
+| `--spool-shared` |  | Shared spool: Keep every queued message in the --storage runtime too, so the node that runs this mail next delivers it. Types: mail. |
 | `--no-reply` |  | No-reply sender: Send as no-reply@<domain> where no sender is said, and take no mail to that address. Types: mail. |
 | `--idp` | text | Identity provider: The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands. Types: mail. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes; a token of any other is refused. Types: mail. |
@@ -6529,9 +6588,9 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Name](man-name.txt)
 - [Synopsis](man-synopsis.txt)
 - [Description](man-description.txt)
-- [Commands](man-commands.txt) (81 entries)
+- [Commands](man-commands.txt) (82 entries)
 - [Daemon flags](man-daemon-flags.txt) (2 entries)
-- [Common flags](man-common-flags.txt) (26 entries)
+- [Common flags](man-common-flags.txt) (28 entries)
 - [Server flags](man-server-flags.txt) (18 entries)
 - [Client flags](man-client-flags.txt) (5 entries)
 - [Proxy flags](man-proxy-flags.txt) (11 entries)
@@ -6846,7 +6905,11 @@ Send a message to a running server or client runtime. For a server, the message 
 
 ### `mail send --to address [--cc|--bcc address] [--from address] [--reply-to address] [--subject text] [--text text] [--html file] [--attach file[:type]] [--inline image] [--header 'Name: value'] [--raw]`
 
-Write a message and queue it on a mail runtime, which answers with the message's queue id. The text comes from **--text** or stdin. An HTML part from a file can go beside the text, and attachments are sent in base64. **--to**, **--cc**, **--bcc**, **--header**, **--attach** and **--inline** can be given as often as needed. For any other flag, the last value given is used. A name or address may take the form **Name <a@b>**. Without **--from**, a runtime with **--no-reply** sends from no-reply@ at its first domain. **--raw** queues stdin as the whole message, with its own headers. A message larger than 4 MiB is passed to the runtime as a file in its outbox under the state directory, so a message up to **--max-size** is sent whole. A message to a server or a client that begins with - must be given after --. A **:type** after an attachment is used as the attachment's type only if it has the form type/subtype and no file exists under the name that includes it. **--inline** sends an image inside the message. The HTML shows the image as **cid:***name***,** where *name* is the image's file name, so a reader sees it without fetching anything. See **MAIL FLAGS**.
+Write a message and queue it on a mail runtime, which answers with the message's queue id. The text comes from **--text** or stdin. An HTML part from a file can go beside the text, and attachments are sent in base64. **--to**, **--cc**, **--bcc**, **--header**, **--attach** and **--inline** can be given as often as needed. For any other flag, the last value given is used. A name or address may take the form **Name <a@b>**. Without **--from**, a runtime with **--no-reply** sends from no-reply@ at its first domain.
+
+### `--spool-shared`
+
+keeps every queued message in the **--storage** runtime too (see **Shared spool**), so the node that runs the mail runtime next delivers it. **--raw** queues stdin as the whole message, with its own headers. A message larger than 4 MiB is passed to the runtime as a file in its outbox under the state directory, so a message up to **--max-size** is sent whole. A message to a server or a client that begins with - must be given after --. A **:type** after an attachment is used as the attachment's type only if it has the form type/subtype and no file exists under the name that includes it. **--inline** sends an image inside the message. The HTML shows the image as **cid:***name***,** where *name* is the image's file name, so a reader sees it without fetching anything. See **MAIL FLAGS**.
 
 ```
 socketley send m --to ops@example.com --subject "Backup done" --text ok
@@ -7850,9 +7913,9 @@ Prints messages with a timestamp: [HH:MM:SS] message
 
 Prints messages with both timestamp and prefix: [HH:MM:SS] [name] message. Both spellings are accepted and mean the same thing.
 
-### `--max-connections n`
+### `--max-connections n[,per-network]`
 
-Limits the number of concurrent connections. New connections beyond the limit are closed immediately. 0 means no limit (default). Alias: **--max-conn**.
+Limits the number of concurrent connections. New connections beyond the limit are closed immediately. 0 means no limit (default). Alias: **--max-conn**. The second number bounds what one client network may hold of them: an IPv4 /24 or an IPv6 /56, what one subscriber is handed (**--max-connections 10000,200**). Every runtime that accepts connections counts it the same way, at the one place it accepts them (see **Limits**).
 
 With **--shards**, the limit is the runtime's, not each shard's. A shard counts its siblings' connections as they published them on their last turn, so connections accepted on two shards in the same instant can pass the limit by a few.
 
@@ -7967,6 +8030,14 @@ Enables graceful shutdown. On stop, the runtime closes its listener but flushes 
 
 A client refuses this flag, because it has no listener and no inbound connections. What a client owes its peer when it stops is a separate question.
 
+### `--memory size`
+
+The most memory the runtime's processes may hold, held by its cgroup: **memory.max** is the size. At it the kernel reclaims what it can, and kills the runtime's process when that is not enough; the process is started again. **memory.high** is left at **max**, because without swap a runaway held there stalls instead of reaching the kill. Takes a size with K, M or G, at least 16M; **max** lifts it. It needs a cgroup delegated to the daemon (see **Limits**), and is refused with the reason without one. A cache's or a resolver's **--maxmemory** must be below it, since the data alone would reach the limit. **edit** writes a new value into the running runtime's cgroup at once. In a fleet it is also the replica's demand (see **CLUSTER MODE**).
+
+### `--cpu cores`
+
+The CPU time the runtime's processes may use, in cores, such as **0.5** or **2**: **cpu.max** is that share of every 100 ms. At least **0.01**; **max** lifts it. Unlike **--cpus**, which says where the runtime's I/O runs, this says how much it may run. Refused without a delegated cgroup, written at once by **edit**, and a replica's demand in a fleet, as **--memory**.
+
 ### `--cpus set`
 
 The CPUs this runtime's I/O may run on. Accepts **max**, a range such as **0-3**, or a list such as **0,1,2,3**, whose elements may themselves be ranges (**0-1,3**). Default **max**, which applies no pinning at all. It is not a mask of the CPUs that are online now, so a CPU that comes online later is still available to the loop.
@@ -8073,6 +8144,14 @@ socketley create server app --listen unix:/run/app.sock --http /srv/www -s
 socketley create proxy  gw  -p 8080 --backend app -s
 socketley create cache  kv  --listen unix:/run/kv.sock -s   # redis-cli -s works
 ```
+
+## Limits
+
+Each runtime runs in a cgroup of its own, where the daemon was delegated one: the daemon moves itself into **daemon/** of the cgroup it starts in, gives **memory**, **cpu**, **pids** (and **cpuset** where there is one) to its children, and forks each worker straight into **rt-***name***/** (*rt-*name*/shard-*i*/* for a sharded runtime) with **clone3**(2)'s **CLONE_INTO_CGROUP**, so no worker ever runs outside it. The package's unit has **Delegate=memory cpu cpuset pids**; a daemon started by hand gets the same in a transient scope of the user's systemd with **Delegate=yes** (see **systemd-run**(1)). A daemon in a cgroup that is not delegated to it, or that holds other processes than the daemon, says why in one line when it starts (**cgroups: --memory and --cpu are refused, since ...**), and refuses **--memory** and **--cpu** with that reason. Without either flag the cgroup is still there, for the figures below; every cgroup has **pids.max** 4096, so a runtime cannot take the machine's processes. A **--cpus** asked for is also the cgroup's **cpuset.cpus**.
+
+A worker the kernel kills at its **--memory** is started again, as a crash is; one killed there three times in five minutes is left **failed**, with the reason in the log, since its limit is too low. **stats** shows **memory_limit**, **cpu_limit**, and what the kernel charged the cgroup: **cgroup_memory**, **cgroup_cpu_seconds**, **cgroup_cpu_throttled_seconds**, **cgroup_memory_high_events**, **cgroup_oom_kills** and **cgroup_pids**, with **memory_pressure** and **cpu_pressure** the share of the last ten seconds some of its work waited (PSI; **unknown** on a kernel without it).
+
+**Under load** every runtime refuses what it cannot take at the one place it accepts a connection, cheaply and saying nothing about the limit: the connection is closed before anything is read from it. A request over a rate is refused as its runtime's protocol refuses one (a server's and a cache's **error: rate limited**, a resolver's REFUSED), and counted the same way. It refuses a connection over **--max-connections**, over its client network's share of it, and while the memory pressure on its own cgroup is above a tenth (PSI some over ten seconds), which keeps the connections it has before the OOM killer comes; a request over **--rate-limit** or **--global-rate-limit**. Each refusal is counted by its reason, as **shed_***reason* in **stats** and **socketley_runtime_shed_total{reason}** in **/metrics**: **connections**, **network**, **rate**, **global_rate**, **queue**, **pressure**. Every port is listened on with a backlog of 4096, under the kernel's **net.core.somaxconn**. The runtimes listen on the machine's own ports: nothing translates an address in front of them, so a SYN flood on one port fills no connection-tracking table that every other port would then wait on.
 
 ## The node beside the port
 
@@ -12887,6 +12966,8 @@ It also publishes:
 
 A record that the zone file has at the same name wins. With **--relay**, the SPF record ends in ~all, since mail leaves from the smarthost's addresses. Without a dns runtime, **socketley mail** *m* **dns** prints the lines for a zone kept elsewhere.
 
+**Shared spool.** With **--spool-shared** (and **--storage**), every message the spool takes is also an object of the bucket *<mailbox\***bucket>***-spool* in the storage runtime, its envelope ahead of the message, written before its sender is told 250: a store that cannot keep it has the message refused 451. A message whose delivery is over is deleted there. A mail runtime that starts looks the bucket through and delivers every message it does not hold, so a cluster runtime that the fleet starts on another node delivers what the first node had taken, when the storage is a cluster of its own (**--nodes**). A message the node held whose object is gone was delivered by another node, and is dropped. What became of each recipient stays with the node that tried it: a message taken over is tried for all its recipients, so one delivered just before its node was lost may arrive twice, as SMTP allows, and is never lost. A message over 256 MiB is not taken over. **stats** counts **mail_spool_copies**, **mail_spool_copy_failures**, **mail_spool_adopted** and **mail_spool_dropped**; **cluster_ready** is 1 once the look through the bucket is done.
+
 **No-reply.** With **--no-reply**, a message that **socketley send** or a script writes without a sender goes out from **no-reply@***domain*. Mail to that address is refused, but a bounce is taken and read. Such a message goes out with one recipient per transaction, from **no-reply+***tag***@***domain*. The tag holds the day and a keyed hash of the recipient's address and that day, which only this runtime can make. A bounce that comes back within seven days under an address's tag suppresses that address. No shard mails a suppressed address again until **socketley mail** *m* **forgive** *address* releases it, or until ninety days pass.
 
 A bounce with no tag, with an older tag, or with another address's tag is read but has no effect. So neither a stranger nor another recipient can stop mail to an address. The runtime trusts its own bounce of such a message, so it learns that an address is dead from the first attempt. A recipient whose Status is 4.x.x, or 5.2.2 (mailbox full), is not a dead address and is not suppressed.
@@ -15931,6 +16012,8 @@ Otherwise, signing in takes the access key and secret of an admin in the credent
 
 The session is a cookie sealed with a key that the daemon generates at start. The cookie is **skl_dash** (HttpOnly, SameSite=Strict). Behind HTTPS (an entrance's X-Forwarded-Proto: https) it is **__Host-skl_dash** instead, Secure and for this host alone, and only that name is read there. A page on another name under the same domain can set a **skl_dash** of its own that a browser sends first, but no **__Host-** cookie of this host. Two sessions of different users sent together let neither in. It is valid for twelve hours. The daemon ends a session when the user signs out, when the user's key is removed from the file, or when that key is given another secret. Each command also carries the page's own header, which a request from another site cannot carry. The command goes over the daemon's control socket, as a CLI command does, and is logged with who sent it. The page sends only **create**, **edit**, **import**, **start**, **stop**, **remove**, **reload**, **reload-lua**, **show**, **stats**, **ls** and **ps**, and never a word that contains a space.
 
+On a node of a Raft fleet (see **CLUSTER MODE**), the **Fleet** view shows the whole fleet as this node has applied its log: each node with its version, its state, the memory and CPU planned on it over what it gives (as a bar) and what its replicas use; each cluster runtime with its demand and where its replicas are, ready or starting, its cache primary and what could not be placed; and the latest events: placements, moves, drains, promotions and elections. A signed-in user drains and undrains a node and scales a runtime from there, over the control socket as **cluster drain**, **cluster undrain** and **cluster scale** would. **GET /api/fleet** answers the same as JSON.
+
 When credentials are configured, every route except the page and the sign-in needs a session. **/metrics** needs a session too, except for a scraper on this machine that connects without a proxy in between. Without credentials, the page shows the figures but changes nothing. The log and a zone's text always need a session, whatever is configured.
 
 The dashboard's history and alerts come from a **metrics** runtime (see **METRICS FLAGS**). The daemon creates one named **metrics** the first time it starts with the dashboard on and a way to sign in to it (**daemon.dashboard_credentials** or **daemon.dashboard_idp**), or with any of **daemon.alert_webhook**, **daemon.alert_mail** and **daemon.events** set. The metrics runtime listens on 127.0.0.1:9090, or on the next free port above it. The daemon creates it only once, so a metrics runtime that was removed stays removed. With no metrics runtime running, the page shows the current figures and no history. With several, the page reads the one named **metrics**, or else any running one that collects this daemon's series.
@@ -16608,6 +16691,18 @@ Runs Raft in cleartext. It is refused together with the certificate flags. Witho
 
 How long the leader waits for a node's lease request before it declares the node down and moves its replicas. Takes seconds, or a value with an **s** or **ms** suffix (**4**, **4s**, **3500ms**). Default: four times the shortest election timeout, which is 4 s at the default tick. Values below three times the shortest election timeout (3 s at the default tick) are refused, because a leader change would then look like a node loss. Every member of one cluster should use the same value; see **Cluster runtimes** for what depends on it.
 
+#### `--raft-capacity memory,cores`
+
+What this node gives the fleet's placement, such as **6G,3.5**, when it is not the whole machine. Default: the machine's memory less a tenth (at least 256M) and its online cores less a half, never more than the memory and CPU the daemon's own cgroup may use.
+
+#### `--raft-zone zone`
+
+The zone this node is in (a rack, a site, a provider), which **--spread zone** spreads a cluster runtime's replicas over. Letters, digits, **-**, **_** and **.**.
+
+#### `--raft-gate duration`
+
+How long a node that a rolling update reached must run every replica placed on it ready, without one restarting, before the update goes on to the next node (see **Rolling updates**). The same spelling as **--raft-down-after**. Default 60 s.
+
 A daemon whose state directory already holds Raft state ignores **--raft-init** and **--raft-join**, and comes back as the member it was. A daemon with no state and neither flag refuses to start. A daemon that cannot bind the port or read its state exits 2, rather than serve without the cluster it was asked for.
 
 **On disk:** *state-dir*/raft/ holds **node-id** (a random 64-bit id, generated once), **wal-***seq***.log** (CRC32C-checked records: hard state, entries, truncations) and **snap-***index***-***term* files, all with mode 0600. Every write is followed by an fsync linked behind it in io_uring. Nothing a node says to a peer leaves before that fsync reports. Recovery cuts off a torn tail at the first bad record. The log is compacted every 1000 applied entries.
@@ -16626,18 +16721,54 @@ socketley cluster remove api
 socketley cluster placement
 ```
 
-**cluster create** takes *type*, *name* and the flags that **create** takes, plus **--replicas** (default 1). The type is a server, a proxy, a client or a cache (see **Cluster caches**). The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
+**cluster create** takes *type*, *name* and the flags that **create** takes, plus **--replicas** *n*|*all* (default 1) and **--on** *node***,***node***...** (any node). Every type may be a cluster runtime; how its data comes along when a replica starts elsewhere decides where it may run:
+
+#### `stateless`
+
+server, proxy, client, web, mcp, tunnel, a resolver for this machine: started anywhere.
+
+#### `data cluster`
+
+cache (see **Cluster caches**), storage with **--nodes**, db, stream, search, metrics, an authoritative dns: a new replica joins its own data cluster.
+
+#### `bound`
+
+a resolver for the LAN (**--recursion lan**, **--mdns**), mail without **--spool-shared**, mesh, idp, sync, a storage without **--nodes**: tied to the machine it runs on and never moved, so it is refused without **--replicas all** (one on every node that may take it) or **--on**.
+
+**--on vps1,vps2** keeps the runtime to the nodes named, as their **{node}** label. **--replicas 2..4** starts it with two and lets the leader add one, up to four, while every replica has run at its **--memory** or **--cpu** for 30 s (its node reports it **too tight**), and take one back once none has for five minutes, never below two. **--spread zone** places its replicas in as many of the nodes' **--raft-zone** as there are before two share one; **--near** *runtime* places them on nodes that run a replica of that runtime, where one fits. The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Any **{node.addr}** is replaced by the host this node advertises to its peers (**--raft-advertise** or **--raft-listen**), so **-p 8080 --bind {node.addr}** binds each replica to its own node's address. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
 
 A command may be given to any node; a follower hands it to the leader. Success is silent. When the command returns, it has taken effect on the node that took it. If it has not within five seconds, the CLI says so and exits 2. Exit 1 is a refusal: a duplicate, an unknown name, a replica count outside 1 to 64, a runtime of that name already on this node, or bad flags. Exit 2 means the cluster has no leader that can take the command. On a daemon that is not in Raft mode, every verb says so and exits 1.
 
 **cluster scale** changes the replica count. When the count shrinks, it takes a replica from the most loaded node. A cluster runtime has no edit: remove it and declare it again.
 
-**Placement.** The leader alone decides placement, and writes each assignment to the log, so every node agrees on it. The replicas of one runtime go to distinct nodes. Each replica goes to the node that holds the fewest replicas, and to the lowest node id on a tie. When a node is declared down, its replicas are moved to live nodes. A node that comes back, or a new node that joins, is not given work back. Nothing is rebalanced, so a running replica is never moved for tidiness. If more replicas are asked for than there are live nodes, the cluster runs what fits, and **cluster placement** says how many replicas are unplaced. **cluster placement** prints:
+**Placement.** The leader alone decides placement, and writes each assignment to the log, so every node agrees on it. The replicas of one runtime go to distinct nodes. Each node says in the log, once it is a member and whenever it changes, its version and what it gives the fleet: its memory less a tenth (at least 256M) and its cores less a half, never more than the cgroup it was delegated, or what **--raft-capacity** says. A replica is planned with its demand: its **--memory** and **--cpu**, or, without them, 64M and a quarter core (256M and half a core for a storage, db, stream, search or mail runtime; a cache's or a resolver's **--maxmemory** on top). A demand is planned, never enforced; a limit is enforced only by **--memory** and **--cpu**. Each replica goes to a node it fits on that is then the least full in its scarcer resource (memory or CPU, as a share of what the node gives), and to the lowest node id on a tie. A node that has not said what it gives is given nothing while other nodes have. What fits nowhere is placed nowhere, and **cluster placement** names it with how far it is from fitting:
 
-- the runtimes with their replicas, where each is placed and how many are unplaced;
+```
+big  server  1  0  8G/0.5  -  (needs 8G and 0.5 cores; the freest node, b, has 3584M and 0.75 cores left)
+```
+
+When a node is declared down, its replicas are moved to live nodes where they fit. A node that comes back, or a new node that joins, is not given work back. Nothing is rebalanced, so a running replica is never moved for tidiness. A node without a delegated cgroup runs its replicas without their **--memory** and **--cpu**, and says so once in its log; they are still planned with them. **cluster placement** prints:
+
+- the runtimes with their replicas, their demand, where each is placed, what could not be placed and why, and a replica that its node reports **too tight** because it runs at its **--memory** or **--cpu** (throttled half the time, reclaimed at its high mark, or under pressure);
 - each cache's primary and the copies it has (see **Cluster caches**);
-- the nodes with the number of replicas each holds and, on the leader, whether the leader counts each one up and when it last heard from it;
+- the nodes as **cluster nodes** prints them (below);
 - this node's replicas with what each is doing: running, waiting for a lease, failed with the reason, or blocked by a local runtime of the same name.
+
+**Nodes.** **socketley cluster nodes** prints every member: its version, the memory and CPU planned on it over what it gives, what its replicas' cgroups use, how many replicas it holds and its state. On the leader the state says whether the node is counted up and when it last asked for a lease.
+
+```
+NODE  VERSION  MEMORY     CPU       USED       REPLICAS  STATE
+a     0.2.2    576M/1G    1.75/4    210M 0.31  2         up (leader)
+b     0.2.2    512M/4G    0.25/1    -          1         up, last lease request 120 ms ago, DRAINING: 1 replica left
+```
+
+**Draining.** **socketley cluster drain** *node* empties a node for maintenance. It takes no new replica, and each of its replicas is first started on another node, over the runtime's replica count while it moves. The old replica goes only once every replica that stays is ready. A cache's primary goes only once another ready replica has been made the primary. A replica moved away serves on for a second and a half, so that the proxies that route to it have dropped it first; a client of a runtime with two replicas sees no failed request. What has no other place to go (its **--on** names only this node, or no other node fits it) stays, and **cluster placement** says why. **--force** stops it instead. **--wait** returns once the node holds nothing, saying what is left each time that changes; without it the command returns at once. **socketley cluster undrain** *node* lets it take replicas again; nothing is moved back. Both exit 1 for a node the cluster does not know, and **undrain** for one that is not drained.
+
+**Rebalancing.** **socketley cluster rebalance** evens the fleet out once, at the operator's word: it takes the fullest node in its scarcer resource and moves one of its replicas to the least full node it fits on that is then no fuller than the node it left, again until the fullest and the emptiest node are within a tenth of the mean, at most sixteen moves; a stream's **nodes balance** stops at the same mark. Each move is a drain's: the replica is placed again elsewhere and goes once the new one is ready. A replica of a bound type, one with **--on** or **--replicas all**, and a cache's primary are not moved. It prints a line per move (**moving w1 off a**), and says when nothing would gain.
+
+**Rolling updates.** **socketley cluster update --binary** *file* updates the fleet node by node to the socketley binary at *file*, which every node must have at that same path. The node that takes the command reads the file's version and SHA-256 into the log; the nodes then go in turn, followers in id order and the leader of the start last. Each is drained; once it is empty it checks the file against the log's SHA-256, hands over leadership if it has it, stops as the daemon stops, and starts again as the new binary with the same flags, through the descriptor it checked. Once it reports the new version it is undrained, and the update goes on to the next node after **--raft-gate** in which every replica placed on it was ready. A node whose file differs, that does not come back within five minutes, or whose replicas do not become ready, halts the update with the reason. **--deb** *file* and **--to** *version* install a package through **socketley update**, which only a daemon running as root may run; another halts with that reason. **--status** prints where the update stands, each node with its version; **--resume** takes a halted update on from the step it halted at; **--rollback** installs what the fleet ran before the last update, the same way.
+
+**Ready.** Each node says in the log which of its replicas are ready: a stateless one once its worker listens, a cache once it is the primary or a follower that holds the current primary's copy, a db replica once it follows its primary's stream, a storage once what it owes the other nodes is under a thousand changes, a stream of a cluster once every replica its node holds is in its partition's in-sync set, a search of a cluster once it knows a leader and has applied every committed task (a search replica once it follows its primary). A metrics runtime has no copy to catch up with and is ready once it listens. A proxy's **@***name* for a cluster runtime reaches every ready replica of it (a cache's primary alone), wherever it runs, and follows a move.
 
 **On each node,** a reconciliation runs at the end of every Raft tick. It compares what the log says the node owns with what the node runs. It creates a replica with **create -s** and stops, starts and removes it with **stop**, **start** and **remove**. This is the same code the CLI uses, and nothing else spawns a replica. The reconciliation never waits for a worker to come up, and runs at most four commands per tick. So a replica whose startup hangs, or fifty replicas arriving at once, cannot stall the Raft loop; a failure shows as the replica's state on a later tick. A replica that fails to start is tried again every three seconds. Its reason is logged once and shown by **cluster placement**. A local runtime with the same name is never touched. A replica is marked **[cluster]** after its state in **ls** and **ps**, **"cluster":true** in **--json**, and **cluster:replica** in **stats**. A replica has no state file, so a node that restarts does not bring back replicas that have moved away. **stop**, **start**, **remove** and **edit** refuse a replica by name, since the next tick would undo them.
 
@@ -17716,6 +17847,8 @@ The file takes precedence. A variable in the daemon's own environment counts onl
 **socketley settings** shows the values that were taken.
 
 When **metrics_port** is set, the daemon starts an HTTP endpoint. It serves a live web dashboard at **GET /**, Prometheus exposition format metrics at **GET /metrics**, and JSON API endpoints at **/api/overview**, **/api/runtimes**, and **/api/runtime/<name>** (see **DASHBOARD**). The metrics include runtimes total/running, connections total/active, messages total, bytes in/out, and per-runtime breakdowns. Among the per-runtime metrics are **socketley_runtime_cpu_seconds_total**, **socketley_runtime_resident_memory_bytes** (resident memory, with a shared page counted once per shard) and **socketley_runtime_memory_bytes** (what the runtime costs the machine, with a shared page counted by the share it holds). The daemon's own metrics are **socketley_daemon_cpu_seconds_total** and **socketley_daemon_memory_bytes**.
+
+Where the daemon gives its runtimes cgroups (see **Limits**), each runtime also has **socketley_runtime_cgroup_memory_bytes** (what the kernel charges its cgroup, page cache included), **socketley_runtime_memory_limit_bytes** and **socketley_runtime_cpu_limit_cores** (its **--memory** and **--cpu**), **socketley_runtime_cpu_usage_seconds_total**, **socketley_runtime_cpu_throttled_seconds_total**, **socketley_runtime_memory_high_events_total**, **socketley_runtime_oom_kills_total** and, on a kernel with PSI, **socketley_runtime_pressure_some_ratio{resource="memory"|"cpu"}**. **socketley_runtime_shed_total{reason}** counts what a runtime refused under load.
 
 Each running runtime also exports the figures of its own **stats**. Each figure becomes a metric in a family named after the runtime's type, with the label **name**. The families are:
 
