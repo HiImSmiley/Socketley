@@ -1399,6 +1399,8 @@ public:
     // ZIPs being unpacked now, each holding up to its directory's 64 MiB, so only a few at once.
     size_t m_unzips{0};
     static constexpr size_t max_unzips = 4;
+    // The bytes the jobs under way unpack to, which the next one's must fit the disk beside.
+    uint64_t m_unzip_pledged{0};
     void unzip_start(const std::shared_ptr<conn>& c, std::string bucket, std::string key, std::string dst_prefix);
     // The interface's sign-in (/~ui/session) and the films a user has part watched (/~ui/progress).
     void ui_session(const std::shared_ptr<conn>& c);

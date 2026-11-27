@@ -2,6 +2,8 @@
 // in it read from its place, opened when it is deflated, checked against its CRC-32 and size, and written as an object
 // of its own, a few at a time. Nothing crosses the client's line but the request and the answer, and the job goes on
 // to its end when the page that asked for it is closed.
+#include <sys/statvfs.h>
+
 #include "storage_run.h"
 #include "../../shared/http/mime.h"
 
@@ -177,6 +179,8 @@ struct storage_run::unzip_job : std::enable_shared_from_this<unzip_job>
     std::vector<entry>  entries;
     size_t              at{0}, inflight{0};
     uint64_t            files{0}, folders{0}, bytes{0};
+    // What its directory says it unpacks to, counted in storage_run::m_unzip_pledged while it runs.
+    uint64_t            pledged{0};
     size_t              skipped{0}, failed{0};
     std::vector<std::string> skipped_names, failed_names;
     bool                launching{false}, again{false}, answered{false};
@@ -247,7 +251,11 @@ struct storage_run::unzip_job : std::enable_shared_from_this<unzip_job>
         keep.reset();
     }
 
-    ~unzip_job() { --run->m_unzips; }
+    ~unzip_job()
+    {
+        --run->m_unzips;
+        run->m_unzip_pledged -= pledged;
+    }
 
     void answer()
     {
@@ -816,6 +824,29 @@ void storage_run::unzip_start(const std::shared_ptr<conn>& c, std::string bucket
                     for (size_t k = 0, f = 0; k < j->entries.size(); ++k)
                         if (!j->entries[k].dir)
                             j->entries[k].limit = spans[f++].limit;
+                    // What it unpacks to, as its directory says and each file is then held to, has room on the disk
+                    // beside what this shard's other jobs are unpacking: the job goes on when its client is gone, and a
+                    // deflated gigabyte of nothing is a terabyte.
+                    struct statvfs disk{};
+                    uint64_t room = 0, unpacked = 0;
+                    if (::statvfs(m_store.options().dir.c_str(), &disk) == 0)
+                        room = static_cast<uint64_t>(disk.f_bavail) * disk.f_frsize;
+                    room = room > m_unzip_pledged ? room - m_unzip_pledged : 0;
+                    bool fits = true;
+                    for (const auto& en : j->entries)
+                    {
+                        fits = en.usize <= room - unpacked;
+                        if (!fits)
+                            break;
+                        unpacked += en.usize;
+                    }
+                    if (!fits)
+                    {
+                        j->refuse(507, "The archive unpacks to more than the storage has room for.\n");
+                        return;
+                    }
+                    j->pledged = unpacked;
+                    m_unzip_pledged += unpacked;
                     j->launch();
                 });
             };

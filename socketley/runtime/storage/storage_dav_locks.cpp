@@ -1733,11 +1733,15 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
                 answer(200, e);
                 return;
             }
+            // Made only where no file is there: a PUT that finished since the name was looked up keeps its bytes, and
+            // the lock is then of that file (200), not of a new one.
             s3_error err;
+            put_condition absent;
+            absent.if_none_match = "*";
             auto put = put_whole(bucket, root, object_meta{}, std::string{}, [answer, e](st ps, const put_result*)
             {
-                answer(ps == st::ok ? 201 : 500, e);
-            }, err);
+                answer(ps == st::ok ? 201 : ps == st::precondition_failed ? 200 : 500, e);
+            }, err, absent);
             if (!put)
                 answer(500, e);
         });

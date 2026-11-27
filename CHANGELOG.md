@@ -718,6 +718,17 @@ Three more come with the fleet:
   judged before the first is renamed, what a later failure leaves renamed is
   renamed back, and the folder is read a page at a time, where every key of it
   was held in memory first.
+- **A WebDAV `LOCK` of a free name no longer empties a file put at the same
+  moment**: the empty file it makes there was put without asking that none be
+  there, after a stat, a listing and the lock's round of the shards, so a `PUT`
+  answered 201 meanwhile was left with 0 bytes (327 of 359 in a test of both at
+  once). It is put only where no file is, and the `LOCK` is then answered 200.
+- **`POST ?unzip` asks whether the archive fits**: each file was held to the
+  size the archive's directory gives it and their sum to nothing, so a deflated
+  gigabyte of nothing unpacked to a terabyte, by a job that goes on when its
+  client is gone. An archive that unpacks to more than the storage's disk has
+  free, beside the archives being unpacked, is answered 507 before a file of it
+  is written.
 
 ### Security
 - **A Sieve script's answers and notices go from the user's own address**: `vacation :from` and `notify :from` took
