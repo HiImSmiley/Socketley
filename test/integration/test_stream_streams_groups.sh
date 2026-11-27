@@ -93,6 +93,21 @@ counts | grep -qP '^kafka\t4$' && ok || bad "the other instance takes every task
 out=$("$KAFKA_HOME/bin/kafka-streams-groups.sh" --bootstrap-server "$B" --list 2>&1)
 grep -qw wc <<<"$out" && ok || bad "kafka-streams-groups.sh lists the group" "$out"
 
+# Its repartition topic purged as Kafka Streams purges it (repartition.purge.interval.ms, 30 s), on a stream without
+# --acl: a partition's first offset moves past 0, and no purge is refused.
+start_of() {
+    timeout 20 python3 - "$P" "$HERE" <<'PY'
+import sys; sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(int(sys.argv[1]))
+print(max(k.list_offsets(c, "wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-repartition", p, -2)[1] for p in range(4)))
+PY
+}
+for _ in $(seq 1 50); do [ "$(start_of 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null && break; sleep 1; done
+[ "$(start_of 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null && ok || bad "the repartition topic is purged up to the group's commit" "first offsets: $(start_of 2>&1)"
+! grep -q 'TOPIC_AUTHORIZATION_FAILED' "$T/two.log" && ok \
+    || bad "no purge of the group's repartition topic is refused" "$(grep -m2 TOPIC_AUTHORIZATION_FAILED "$T/two.log" | cut -c1-200)"
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
