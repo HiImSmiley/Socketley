@@ -182,3 +182,31 @@ TEST_CASE("who may join and who may give a node a tag")
     REQUIRE(p.parse("{}", why));
     CHECK(p.may_join("bob", ids()));
 }
+
+TEST_CASE("autoApprovers.routes: a route inside a named prefix is in use at once for a node that is one of its approvers")
+{
+    const auto route = [](const char* t) {
+        ip_block b;
+        REQUIRE(ip_block::parse(t, b));
+        return b;
+    };
+    policy p;
+    std::string why;
+    // No policy approves nothing by itself: an admin does.
+    CHECK_FALSE(p.auto_approves(route("192.168.10.0/24"), "alice", "", ids()));
+    REQUIRE(p.parse(R"({
+        "groups": {"group:family": ["alice@"]},
+        "autoApprovers": {"routes": {"192.168.0.0/16": ["tag:router", "group:family"], "10.0.0.0/8": ["tag:dc"]}},
+    })", why));
+    CHECK(p.auto_approves(route("192.168.10.0/24"), "", "tag:router", ids()));
+    CHECK(p.auto_approves(route("192.168.10.0/24"), "", "tag:other,tag:router", ids()));
+    CHECK(p.auto_approves(route("192.168.10.0/24"), "alice", "", ids()));
+    // A person named is not her tagged servers, and another person is nobody here.
+    CHECK_FALSE(p.auto_approves(route("192.168.10.0/24"), "alice", "tag:other", ids()));
+    CHECK_FALSE(p.auto_approves(route("192.168.10.0/24"), "bob", "", ids()));
+    // A wider prefix than the one named, another range, another family.
+    CHECK_FALSE(p.auto_approves(route("192.0.0.0/8"), "", "tag:router", ids()));
+    CHECK_FALSE(p.auto_approves(route("10.1.0.0/16"), "", "tag:router", ids()));
+    CHECK(p.auto_approves(route("10.1.0.0/16"), "", "tag:dc", ids()));
+    CHECK_FALSE(p.auto_approves(route("fd00::/64"), "", "tag:router", ids()));
+}

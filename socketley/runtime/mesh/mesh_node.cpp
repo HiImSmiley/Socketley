@@ -688,7 +688,7 @@ void node_run::message(link&, kind k, std::string& body)
         return true;
     };
     for (peer_info& p : m.peers)
-        std::erase_if(p.routes, [&](const ip_block& r) { return !inside(r) && !m_owner.get_accept_routes(); });
+        std::erase_if(p.routes, [&](const ip_block& r) { return !inside(r) && !p.member && !m_owner.get_accept_routes(); });
     m_routes_wanted.clear();
     for (const peer_info& p : m.peers)
         for (const ip_block& r : p.routes)
@@ -1049,14 +1049,23 @@ void node_run::pass_step()
                 key += "|" + block_text(f.v4) + " " + block_text(f.v6) + ":";
                 add(f.allowed);
             }
+            for (const peer_info& p : m_map.peers)
+                if (p.member)
+                    for (const ip_block& r : p.routes)
+                        key += "~" + block_text(r);
             if (!m_filter_unknown && want == m_filter_set && (!want || key == m_filter_key))
                 return next(0, {});
             size_t ack = 0;
+            // What this node carries beyond the network: its own prefixes, and those behind its members.
+            std::vector<ip_block> routed = m_advertised;
+            for (const peer_info& p : m_map.peers)
+                if (p.member)
+                    routed.insert(routed.end(), p.routes.begin(), p.routes.end());
             ip_block self4 = m_self.v4, self6 = m_self.v6;
             self4.bits = 32;
             self6.bits = 128;
             std::vector<netlink::message> parts =
-                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6, m_advertised)
+                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6, routed)
                      : nft::delete_table(m_table_name, ack);
             size_t rules = wanted.size();
             for (const nft::forwarded& f : members)

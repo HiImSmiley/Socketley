@@ -6,6 +6,7 @@
 # What each check would catch:
 #   * a policy a static member cannot hold itself not held by its hub: a port of the member no rule names reached
 #     through the hub, or the member's own packets to another node dropped at the hub
+#   * a member's prefixes not carried by its hub, or a default route or the network's own range taken as one
 #   * a rotated member's old key still let in at its hub, or its new configuration not working
 #   * a configuration wg-quick does not take: `wg-quick up` on what `member add` printed, and `wg setconf` on what
 #     `wg-quick strip` makes of it
@@ -206,6 +207,18 @@ out=$("$BIN" home member set phone --hub hub 2>&1); rc=$?
 check "member set --hub names the peer the app is to hold" '[ "$rc" -eq 0 ] && grep -qx "Endpoint = 10.9.0.1:41641" <<<"$out" && grep -q "^PublicKey = " <<<"$out"' "rc $rc: $out"
 out=$("$BIN" home member set phone --hub cee 2>&1); rc=$?
 check "a node that is no hub is refused as one" '[ "$rc" -ne 0 ] && [[ "$out" == *"no node named cee is a hub"* ]]' "rc $rc: $out"
+
+# ─── a member that is a router: the prefixes behind it ───
+out=$("$BIN" home member add fritz --routes 192.168.178.0/24 --public-key "$(wg genkey | wg pubkey)" 2>&1); rc=$?
+check "a member is added with the prefix behind it" '[ "$rc" -eq 0 ] && grep -q "^\[Peer\]" <<<"$out"' "rc $rc: $out"
+held=""
+for _ in $(seq 1 50); do wg show sl-h allowed-ips | grep -q "192.168.178.0/24" && held=1 && break; sleep 0.1; done
+check "its hub holds the prefix for it, as allowed addresses and as a route of its table" \
+    '[ -n "$held" ] && ip route show table all | grep -q "192.168.178.0/24 dev sl-h"' "$(wg show sl-h allowed-ips 2>&1); $(ip route show table all | grep 178)"
+out=$("$BIN" home member add bad --routes 0.0.0.0/0 2>&1); rc=$?
+check "a member's routes take no default route" '[ "$rc" -ne 0 ] && [[ "$out" == *"no default route"* ]]' "rc $rc: $out"
+out=$("$BIN" home member add bad --routes "${AH%.*.*}.0.0/16" 2>&1); rc=$?
+check "nor the network's own range" '[ "$rc" -ne 0 ] && [[ "$out" == *"none of the network"* ]]' "rc $rc: $out"
 
 # ─── a member whose app made its own key ───
 OWN=$(wg genkey | wg pubkey)

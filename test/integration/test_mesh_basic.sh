@@ -120,6 +120,7 @@ AB=$(bcli b peers | head -1 | awk '{print $6}')
 check "each node has an address of the network's range" '[[ "$AA" == ${P4%.*.*}.* && "$AB" == ${P4%.*.*}.* && "$AA" != "$AB" ]]' "a=$AA b=$AB range=$P4"
 check "node a's interface holds its address" 'ip -4 addr show dev sl-a | grep -q "inet $AA/32"' "$(ip addr show dev sl-a 2>&1)"
 check "node a's table routes the range over its interface" 'ip route show table all | grep -q "${P4} dev sl-a"' "$(ip route show table all | grep sl-a)"
+for _ in $(seq 1 50); do ip rule | grep -q "to ${P4} lookup" && break; sleep 0.1; done
 check "a rule sends the range to that table" 'ip rule | grep -q "to ${P4} lookup"' "$(ip rule)"
 
 # A ping through within `secs` seconds: after an interface is made again, WireGuard on the other side holds a session

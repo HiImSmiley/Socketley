@@ -568,4 +568,31 @@ bool policy::may_own(std::string_view tag, std::string_view user, const identiti
            std::any_of(it->second.begin(), it->second.end(), [&](const std::string& s) { return user_in(s, user, ids); });
 }
 
+bool policy::auto_approves(const ip_block& route, std::string_view user, std::string_view tags, const identities& ids) const
+{
+    const json::jvalue* routes = m_in_force ? json::member(m_auto_approvers, "routes") : nullptr;
+    if (!routes || routes->k != json::jvalue::kind::object)
+        return false;
+    for (const auto& [prefix, who] : routes->members)
+    {
+        ip_block p;
+        if (!ip_block::parse(prefix, p) || p.family != route.family || route.bits < p.bits || who.k != json::jvalue::kind::array)
+            continue;
+        bool inside = true;
+        for (int i = 0; i < p.bits && inside; ++i)
+            inside = !((p.addr[i / 8] ^ route.addr[i / 8]) & (0x80 >> (i % 8)));
+        if (!inside)
+            continue;
+        for (const json::jvalue& a : who.items)
+        {
+            if (a.k != json::jvalue::kind::string)
+                continue;
+            if (a.s.starts_with("tag:") ? ("," + std::string(tags) + ",").find("," + a.s + ",") != std::string::npos
+                                        : (tags.empty() && user_in(a.s, user, ids)))
+                return true;
+        }
+    }
+    return false;
+}
+
 }   // namespace socketley::mesh

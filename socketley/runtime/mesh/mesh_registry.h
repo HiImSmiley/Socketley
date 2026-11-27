@@ -57,6 +57,8 @@ struct member_record
     uint16_t keepalive{0};
     int64_t created{0};
     std::string tags;
+    // The prefixes behind it, a router with a WireGuard app (a FRITZ!Box, an OpenWrt): its hub carries them to it.
+    std::vector<ip_block> routes;
 };
 
 struct preauth_key

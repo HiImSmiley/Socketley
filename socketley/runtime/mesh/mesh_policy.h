@@ -82,6 +82,9 @@ public:
     // Whether `user` may join (socketley:join), and give a node `tag` (tagOwners); both always without a file.
     bool may_join(std::string_view user, const identities& ids) const;
     bool may_own(std::string_view tag, std::string_view user, const identities& ids) const;
+    // Whether autoApprovers.routes lets a node of `user` with `tags` have `route` in use without an admin: a prefix
+    // named there that holds the route, one of whose approvers the node is (a tag it has, or its user).
+    bool auto_approves(const ip_block& route, std::string_view user, std::string_view tags, const identities& ids) const;
 
 private:
     struct target

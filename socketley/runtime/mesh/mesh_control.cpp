@@ -994,8 +994,10 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         });
         if (known || r.bits == 0 || overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))
             continue;
-        m_reg.routes.push_back({n->id, r, preapproved});
-        audit(preapproved ? "route.approve" : "route.offer", {{"node", n->name}, {"route", block_text(r)}, {"by", n->name}});
+        const bool by_policy = m_policy.auto_approves(r, n->user, n->tags, who());
+        m_reg.routes.push_back({n->id, r, preapproved || by_policy});
+        audit(preapproved || by_policy ? "route.approve" : "route.offer",
+              {{"node", n->name}, {"route", block_text(r)}, {"by", by_policy ? "policy" : n->name}});
     }
     std::string why;
     if (!save(why))
@@ -1262,6 +1264,7 @@ netmap control_run::netmap_for(const node_record& self) const
             {
                 p.routes.push_back(mem.v4);
                 p.routes.push_back(mem.v6);
+                p.routes.insert(p.routes.end(), mem.routes.begin(), mem.routes.end());
             }
         m.peers.push_back(std::move(p));
     }
@@ -1279,6 +1282,7 @@ netmap control_run::netmap_for(const node_record& self) const
         p.tags = mem.tags;
         p.member = true;
         p.keepalive = mem.keepalive;
+        p.routes = mem.routes;
         m.peers.push_back(std::move(p));
     }
     return m;
@@ -1926,9 +1930,20 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
                 m.tags = std::string(a[++i]);
             else if (f == "--user" && !next.empty())
                 m.user = user_of(a[++i]);
+            else if (f == "--routes" && !next.empty())
+            {
+                // The prefixes behind a member that is a router: none of the network's own range, and not everything.
+                std::string bad;
+                if (!ip_block::parse_list(next, m.routes, bad) || m.routes.empty() || m.routes.size() > 16)
+                    return refuse("--routes takes prefixes such as 192.168.178.0/24, a comma between each: " + bad);
+                for (const ip_block& r : m.routes)
+                    if (r.bits == 0 || overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))
+                        return refuse("--routes takes no default route and none of the network's own range: " + block_text(r));
+                ++i;
+            }
             else
                 return refuse("member add takes --hub <node>, --public-key <key>, --format conf|qr, --link, "
-                              "--keepalive <seconds>, --tags <tags> and --user <name>: " + std::string(f));
+                              "--keepalive <seconds>, --tags <tags>, --user <name> and --routes <prefixes>: " + std::string(f));
         }
         const node_record* hub = nullptr;
         for (const node_record& n : m_reg.nodes)
@@ -2062,7 +2077,7 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         return {};
     }
     return refuse("member takes add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] "
-                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>], find <text>, list, rotate <name>, set <name> "
+                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>] [--routes <prefixes>], find <text>, list, rotate <name>, set <name> "
                   "--hub <node>, or remove <name>");
 }
 

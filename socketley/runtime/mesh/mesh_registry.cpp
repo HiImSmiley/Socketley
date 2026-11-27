@@ -344,6 +344,20 @@ void registry::prune(int64_t now)
     std::erase_if(keys, [&](const preauth_key& k) { return (k.used && !k.reusable) || (k.expires && k.expires <= now); });
 }
 
+namespace
+{
+
+// A member's routes as one more word of its line, a comma between each; nothing for none.
+std::string routes_word(const std::vector<ip_block>& routes)
+{
+    std::string o;
+    for (const ip_block& r : routes)
+        o += (o.empty() ? " " : ",") + block_text(r);
+    return o;
+}
+
+}   // namespace
+
 std::string registry::render() const
 {
     std::string o(version_line);
@@ -356,7 +370,7 @@ std::string registry::render() const
     for (const member_record& m : members)
         o += "member " + std::to_string(m.id) + " " + m.name + " " + field(m.user) + " " + key_text(m.pub) + " " +
              block_text(m.v4, false) + " " + block_text(m.v6, false) + " " + std::to_string(m.hub) + " " +
-             std::to_string(m.keepalive) + " " + std::to_string(m.created) + " " + field(m.tags) + "\n";
+             std::to_string(m.keepalive) + " " + std::to_string(m.created) + " " + field(m.tags) + routes_word(m.routes) + "\n";
     for (const preauth_key& k : keys)
         o += "key " + k.id + " " + k.hash + " " + (k.reusable ? "1" : "0") + " " + std::to_string(k.expires) + " " +
              field(k.tags) + " " + field(k.user) + " " + (k.used ? "1" : "0") + " " + (k.preapproved ? "1" : "0") +
@@ -428,7 +442,7 @@ bool registry::parse(std::string_view text, std::string& why)
             }
             nodes.push_back(std::move(n));
         }
-        else if (w[0] == "member" && w.size() == 11)
+        else if (w[0] == "member" && (w.size() == 11 || w.size() == 12))
         {
             member_record m;
             if (!num(w[1], m.id) || !key_of_text(w[4], m.pub) || !addr_of(w[5], AF_INET, m.v4) ||
@@ -437,6 +451,9 @@ bool registry::parse(std::string_view text, std::string& why)
             m.name = std::string(w[2]);
             m.user = std::string(unfield(w[3]));
             m.tags = std::string(unfield(w[10]));
+            std::string bad;
+            if (w.size() == 12 && !ip_block::parse_list(w[11], m.routes, bad))
+                return fail("a member line that cannot be read");
             members.push_back(std::move(m));
         }
         else if (w[0] == "key" && (w.size() == 9 || (w.size() == 10 && w[9] == "1")))
