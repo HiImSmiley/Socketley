@@ -3,6 +3,7 @@
 #include "mesh_registry.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <cstring>
 
 #include <linux/netfilter.h>
@@ -16,6 +17,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/logging.h"
@@ -98,12 +100,16 @@ relay_run::~relay_run()
 
 std::string relay_run::url() const
 {
-    if (!m_owner.get_domains().empty())
-    {
-        std::string_view all = m_owner.get_domains();
-        return "https://" + std::string(trim_blanks(all.substr(0, all.find(','))));
-    }
-    return "http://" + std::string(m_owner.get_bind_address()) + ":" + std::to_string(m_owner.get_port());
+    // Its own TLS on its port, under its first --domain where it has one.
+    const std::string port = ":" + std::to_string(m_owner.get_port());
+    std::string_view all = m_owner.get_domains();
+    const std::string domain(trim_blanks(all.substr(0, all.find(','))));
+    if (m_owner.get_tls())
+        return "https://" + (domain.empty() ? std::string(m_owner.get_bind_address()) : domain) +
+               (m_owner.get_port() == 443 ? std::string() : port);
+    if (!domain.empty())
+        return "https://" + domain;
+    return "http://" + std::string(m_owner.get_bind_address()) + port;
 }
 
 bool relay_run::start(std::string& why)
@@ -115,30 +121,212 @@ bool relay_run::start(std::string& why)
         why = m_dir + " is not a directory of this user's alone";
         return false;
     }
-    if (!load_pair(m_dir + "/machine.key", "the relay's machine key", m_machine, why) ||
-        !load_pin(m_dir, m_owner.joins_with(), m_owner.joins_to(), m_pin, why))
+    // A sibling waits for the key shard 0 makes, so the shards never make two.
+    if (first_shard() || std::filesystem::exists(m_dir + "/machine.key"))
+    {
+        if (!load_pair(m_dir + "/machine.key", "the relay's machine key", m_machine, why))
+            return false;
+        m_have_key = true;
+    }
+    if (first_shard() && !load_pin(m_dir, m_owner.joins_with(), m_owner.joins_to(), m_pin, why))
         return false;
     // The nodes as the coordination last named them, so a relay that starts while it is away still carries for them.
     std::string saved;
     std::vector<relay_member> members;
     if (read_file(m_dir + "/members", saved, {.missing_ok = true}, nullptr) && decode(saved, members))
         take_members(std::move(members));
-    if (!mesh_instance::udp_range(m_owner.get_udp_relay(), m_udp_first, m_udp_last))
+    if (!first_shard() || !mesh_instance::udp_range(m_owner.get_udp_relay(), m_udp_first, m_udp_last))
         m_udp_first = m_udp_last = 0;
     m_derp_open = settings::flag("SOCKETLEY_MESH_DERP_OPEN", false);
     if (m_udp_first && settings::flag("SOCKETLEY_MESH_UDP_KERNEL", true))
         kernel_start();
-    m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
-    if (!m_dial->target(m_pin.to, why))
-        return false;
+    if (first_shard())
+    {
+        m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
+        if (!m_dial->target(m_pin.to, why))
+            return false;
+    }
     m_front = std::make_unique<relay_front>(*this);
-    // Behind the entrance where a --domain names it, which ends TLS before it; on --bind where none does.
-    if (!m_front->srv.listen_tcp(m_owner.get_bind_address(), m_owner.get_port(), false, /*loopback=*/true, why))
+    if (m_owner.get_tls())
+    {
+        if (!m_tls.init_server(m_owner.get_cert_path(), m_owner.get_key_path(), m_owner.get_ca_path()))
+        {
+            why = "--cert " + std::string(m_owner.get_cert_path()) + " and --key " + std::string(m_owner.get_key_path()) +
+                  " do not make a certificate to present";
+            return false;
+        }
+        m_front->srv.use_tls(&m_tls);
+        m_front->srv.use_kernel_tls(64u << 10);
+    }
+    if (m_have_key && !open_front(why))
         return false;
-    m_front->srv.start_accepting();
-    dial();
+    if (m_dial)
+        dial();
     arm_tick();
     return true;
+}
+
+bool relay_run::sharded() const
+{
+    return m_owner.get_shards() > 1;
+}
+
+bool relay_run::first_shard() const
+{
+    return m_owner.get_shard_index() == 0;
+}
+
+bool relay_run::open_front(std::string& why)
+{
+    // Behind the entrance where a --domain names it, which ends TLS before it; on --bind where none does; with its own
+    // --tls it is the entrance, on every address unless --bind names one.
+    if (!m_front->srv.listen_tcp(m_owner.get_bind_address(), m_owner.get_port(), sharded(), /*loopback=*/!m_owner.get_tls(),
+                                 why))
+        return false;
+    m_front->srv.start_accepting();
+    return true;
+}
+
+void relay_run::follow_shard_zero()
+{
+    if (!m_have_key)
+    {
+        std::string why;
+        if (!std::filesystem::exists(m_dir + "/machine.key"))
+            return;
+        if (!load_pair(m_dir + "/machine.key", "the relay's machine key", m_machine, why) || !open_front(why))
+        {
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": shard " + std::to_string(m_owner.get_shard_index()) +
+                      " does not listen: " + why).c_str());
+            m_stopped = true;
+            return;
+        }
+        m_have_key = true;
+    }
+    // The members as shard 0 last wrote them.
+    std::error_code ec;
+    const auto at = std::filesystem::last_write_time(m_dir + "/members", ec);
+    const int64_t stamp = ec ? 0 : static_cast<int64_t>(at.time_since_epoch().count());
+    if (stamp == m_members_stamp)
+        return;
+    m_members_stamp = stamp;
+    std::string saved;
+    std::vector<relay_member> members;
+    if (read_file(m_dir + "/members", saved, {.missing_ok = true}, nullptr) && decode(saved, members))
+        take_members(std::move(members));
+}
+
+void relay_run::announce()
+{
+    m_announce_due = false;
+    m_announced = wall::now_sec();
+    std::string out = "H";
+    bytes::append32(out, m_owner.get_shard_index());
+    bytes::append32(out, static_cast<uint32_t>(m_links.size()));
+    for (const auto& [id, weak] : m_links)
+        bytes::append32(out, id);
+    bytes::append32(out, static_cast<uint32_t>(m_derp.size()));
+    for (const auto& [key, weak] : m_derp)
+        out += key;
+    if (!m_owner.note_shard(UINT32_MAX, out))
+        m_announce_due = true;
+}
+
+bool relay_run::to_sibling(uint32_t to_id, const std::string& to_key, uint32_t from_id, const noise::key& from_key,
+                           std::string_view payload)
+{
+    uint32_t shard = UINT32_MAX;
+    if (const auto it = m_sibling_links.find(to_id); to_id && it != m_sibling_links.end())
+        shard = it->second;
+    else if (const auto d = m_sibling_derp.find(to_key); to_key.size() == 32 && d != m_sibling_derp.end())
+        shard = d->second;
+    if (shard == UINT32_MAX)
+        return false;
+    std::string out = "P";
+    bytes::append32(out, to_id);
+    out += to_key.size() == 32 ? to_key : std::string(32, '\0');
+    bytes::append32(out, from_id);
+    out += key_bytes(from_key);
+    out += payload;
+    if (m_owner.note_shard(shard, out))
+        ++m_shard_c.out;
+    else
+        ++m_shard_c.lost;
+    return true;
+}
+
+void relay_run::shard_note(std::string_view payload)
+{
+    if (payload.empty())
+        return;
+    // What follows the kind: numbers of four bytes as byte_codec writes them, keys of 32.
+    struct
+    {
+        std::string_view s;
+        bool u32(uint32_t& v)
+        {
+            if (s.size() < 4)
+                return false;
+            v = bytes::load32(s.data());
+            s.remove_prefix(4);
+            return true;
+        }
+        bool take(size_t n, std::string_view& v)
+        {
+            if (s.size() < n)
+                return false;
+            v = s.substr(0, n);
+            s.remove_prefix(n);
+            return true;
+        }
+    } r{payload.substr(1)};
+    if (payload[0] == 'H')
+    {
+        uint32_t shard = 0, links = 0, derps = 0;
+        if (!r.u32(shard) || shard == m_owner.get_shard_index() || !r.u32(links))
+            return;
+        std::erase_if(m_sibling_links, [&](const auto& e) { return e.second == shard; });
+        std::erase_if(m_sibling_derp, [&](const auto& e) { return e.second == shard; });
+        for (uint32_t i = 0, id = 0; i < links && r.u32(id); ++i)
+            m_sibling_links[id] = shard;
+        std::string_view key;
+        if (r.u32(derps))
+            for (uint32_t i = 0; i < derps && r.take(32, key); ++i)
+                m_sibling_derp[std::string(key)] = shard;
+        return;
+    }
+    uint32_t to_id = 0, from_id = 0;
+    std::string_view to_key, from_key;
+    if (payload[0] != 'P' || !r.u32(to_id) || !r.take(32, to_key) || !r.u32(from_id) || !r.take(32, from_key))
+        return;
+    const std::string_view packet = r.s;
+    ++m_shard_c.in;
+    if (to_id && from_id)
+        if (const auto it = m_links.find(to_id); it != m_links.end())
+            if (const auto c = it->second.lock(); c && static_cast<relay_conn&>(*c).l)
+            {
+                if (static_cast<relay_conn&>(*c).l->send_datagram(from_id, packet, c->unsent()))
+                {
+                    ++m_c.packets;
+                    m_c.bytes += packet.size();
+                    flush(c);
+                }
+                else
+                    ++m_c.dropped;
+                return;
+            }
+    if (const auto d = m_derp.find(std::string(to_key)); d != m_derp.end())
+        if (const auto dc = d->second.lock(); dc && !dc->dead)
+        {
+            noise::key from{};
+            std::memcpy(from.data(), from_key.data(), from.size());
+            static_cast<relay_conn&>(*dc).derp->deliver(from, packet, dc->out);
+            m_front->srv.flush(dc);
+            ++m_c.derp_packets;
+            m_c.bytes += packet.size();
+            return;
+        }
+    ++m_c.unknown;
 }
 
 void relay_run::stop()
@@ -306,6 +494,8 @@ void relay_run::on_loop_turn()
 {
     if (m_dial)
         m_dial->on_loop_turn();
+    if (m_announce_due)
+        announce();
     if (m_front)
         m_front->srv.on_loop_turn();
     flush_up();
@@ -359,9 +549,14 @@ void relay_run::tick()
             flush_up();
         }
     }
-    else if (m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
+    else if (m_dial && m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
         dial();
-    m_dial->trim(now);
+    if (m_dial)
+        m_dial->trim(now);
+    if (!first_shard())
+        follow_shard_zero();
+    if (sharded() && (m_announce_due || now - m_announced >= 5))
+        announce();
     m_udp.tick(now);
     kernel_tick();
     std::vector<std::shared_ptr<http::server_conn>> conns;
@@ -656,6 +851,8 @@ void relay_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::string
     auto& f = static_cast<relay_conn&>(*c);
     c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " + std::string(upgrade_token) +
               "\r\nConnection: Upgrade\r\nMesh-Handshake: " + base64::encode(msg2) + "\r\n\r\n";
+    // A link carries packets for as long as the node stays: its send key goes to the kernel at once.
+    m_front->srv.want_kernel_tls(*c);
     f.l = std::make_shared<link>(false, noise::transport(std::move(send), std::move(recv)), *this);
     f.l->node_id = w.id;
     f.l->last_heard = wall::now_sec();
@@ -663,6 +860,7 @@ void relay_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::string
     if (const auto old = m_links[w.id].lock(); old && old != c)
         m_front->srv.close_conn(old);
     m_links[w.id] = c;
+    m_announce_due = sharded();
     if (!c->in.empty())
         link_bytes(c);
 }
@@ -701,7 +899,10 @@ void relay_run::link_gone(link& l)
         return;
     const auto c = it->second.lock();
     if (!c || static_cast<relay_conn&>(*c).l.get() == &l || static_cast<relay_conn&>(*c).l == nullptr)
+    {
         m_links.erase(it);
+        m_announce_due = sharded();
+    }
 }
 
 // ─── DERP ───────────────────────────────────────────────────────────────────
@@ -719,6 +920,7 @@ void relay_run::derp_upgrade(const std::shared_ptr<http::server_conn>& c, std::s
         c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nDerp-Version: " +
                   std::to_string(derp::protocol_version) + "\r\nDerp-Public-Key: " +
                   hex_encode(m_machine.pub.data(), m_machine.pub.size()) + "\r\n\r\n";
+    m_front->srv.want_kernel_tls(*c);
     f.derp = std::make_unique<derp::server_session>(m_machine, *this);
     f.derp_sent = wall::now_sec();
     f.derp->begin(c->out);
@@ -754,6 +956,7 @@ bool relay_run::derp_admit(derp::server_session& s)
         m_front->srv.close_conn(old);
     m_derp[key] = m_derp_now;
     ++m_c.derp_clients;
+    m_announce_due = sharded();
     return true;
 }
 
@@ -767,7 +970,10 @@ void relay_run::derp_gone(http::server_conn& c)
         return;
     const auto held = it->second.lock();
     if (!held || held.get() == &c)
+    {
         m_derp.erase(it);
+        m_announce_due = sharded();
+    }
 }
 
 void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes)
@@ -800,6 +1006,9 @@ void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::
                     ++m_c.dropped;
                 return;
             }
+    if (sharded() && to_sibling(dest != m_by_node.end() ? dest->second : 0, key,
+                                from != m_by_node.end() ? from->second : 0, s.client(), bytes))
+        return;
     ++m_c.unknown;
     if (m_derp_now)
         s.peer_gone(to, derp::gone_not_here, m_derp_now->out);
@@ -826,6 +1035,10 @@ void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
                     m_c.bytes += bytes.size();
                     return;
                 }
+        // A node a sibling shard holds, sent there.
+        if (sharded() && to_sibling(flow, node != m_node_of.end() ? key_bytes(node->second) : std::string(), l.node_id,
+                                    sender != m_node_of.end() ? sender->second : noise::key{}, bytes))
+            return;
         // A node that does not listen here: its home is another relay, or it went.
         ++m_c.unknown;
         return;
@@ -850,7 +1063,13 @@ size_t relay_run::conn_count() const
 
 std::string relay_run::stats() const
 {
-    return "mesh_mode:relay\nstate:" + std::string(m_up ? "linked" : m_joined ? "connecting" : m_why.empty() ? "joining" : "refused") +
+    return "mesh_mode:relay\nstate:" +
+           std::string(!first_shard() ? (m_have_key ? "shard" : "waiting for shard 0") : m_up ? "linked" : m_joined ? "connecting"
+                       : m_why.empty() ? "joining" : "refused") +
+           (sharded() ? "\nshard_out:" + std::to_string(m_shard_c.out) + "\nshard_in:" + std::to_string(m_shard_c.in) +
+                            "\nshard_lost:" + std::to_string(m_shard_c.lost) +
+                            "\nsibling_clients:" + std::to_string(m_sibling_links.size() + m_sibling_derp.size())
+                      : std::string()) +
            (m_why.empty() ? std::string() : "\nwhy:" + m_why) + "\nnetwork:" + m_self.network + "\nname:" + m_self.name +
            "\nregion:" + std::string(m_owner.get_region()) + "\nurl:" + url() + "\nmembers:" + std::to_string(m_members.size()) +
            "\nrelay_clients:" + std::to_string(m_links.size()) + "\nrelay_links:" + std::to_string(m_c.links) +

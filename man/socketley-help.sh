@@ -1970,6 +1970,8 @@ flags_options() {
     echo "│ --dns <runtime>        │ The daemon's resolver, for members  │"
     echo "│ --udp-relay <a-b>      │ A relay's UDP ports, two a pair     │"
     echo "│ --region <name>        │ Where a relay stands                │"
+    echo "│ --shards <N>           │ A relay's processes on one port     │"
+    echo "│ --tls                  │ A relay's own TLS (--cert, --key)   │"
     echo "└────────────────────────┴─────────────────────────────────────┘"
     echo ""
 

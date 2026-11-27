@@ -23,6 +23,8 @@ public:
     virtual std::string stats() const = 0;
     // A verb the daemon passes on, answered with complete_deferred(ticket, ...): `0\n<text>` done, `1\n<why>` refused.
     virtual void call(uint64_t ticket, std::string_view verb_and_args) = 0;
+    // A sibling shard's message, which only a relay sends.
+    virtual void shard_note(std::string_view) {}
 };
 
 // <state>/mesh/<name>/, made this user's alone.

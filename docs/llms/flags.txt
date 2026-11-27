@@ -18,7 +18,7 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage. |
-| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh. |
 
@@ -26,9 +26,9 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
-| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
+| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
 | `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream. |
 | `--acme` | list | ACME names: Names to get a Let's Encrypt certificate for, renewed by itself. Types: server, proxy, cache, storage. |
 | `--acme-email` | text | ACME e-mail: The address the CA writes to about the certificate. Types: server, proxy, cache, storage. |

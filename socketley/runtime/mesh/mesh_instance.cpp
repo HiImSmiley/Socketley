@@ -80,6 +80,12 @@ std::string mesh_instance::config_refusal() const
         return "mesh: --region is a relay's (--mode relay)\n";
     if (m_mode != mode::relay && !m_udp_relay.empty())
         return "mesh: --udp-relay is a relay's (--mode relay)\n";
+    if (m_mode != mode::relay && get_shards() > 1)
+        return "mesh: --shards is a relay's (--mode relay): a coordination's registry has one writer and its links must "
+               "reach the process that changes it, and a node's interface has one owner\n";
+    if (m_mode != mode::relay && get_tls())
+        return "mesh: --tls is a relay's (--mode relay); a coordination stands behind an entrance that ends TLS (a proxy "
+               "with --tls, its --domain naming it)\n";
     if (m_mode != mode::control && !m_forward.empty())
         return "mesh: --forward is a coordination's, which tells its nodes where names go (--mode control)\n";
     if (!m_forward.empty())
@@ -112,8 +118,10 @@ std::string mesh_instance::config_refusal() const
             m_exit_node_lan || m_flow_logs || !m_anycast.empty() ||
             !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() || m_device_approval ||
             m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty() || m_stun >= 0 || !m_notify_targets.empty())
-            return "mesh: a relay takes --to, --join, --region, --hostname, -p and --domain or --bind; the other flags "
-                   "are a coordination's or a node's\n";
+            return "mesh: a relay takes --to, --join, --region, --hostname, -p, --domain or --bind, --udp-relay, --shards and "
+                   "--tls with --cert and --key; the other flags are a coordination's or a node's\n";
+        if (get_tls() && (get_cert_path().empty() || get_key_path().empty()))
+            return "mesh: a relay's --tls needs --cert and --key, the certificate it presents under its --domain\n";
         if (!m_region.empty() && socketley::mesh::label_of(m_region) != m_region)
             return "mesh: --region is lower-case letters, digits and -, such as fra\n";
         return {};
@@ -276,6 +284,12 @@ uint16_t mesh_instance::effective_port() const
     if (m_mode == mode::node)
         return get_port() ? get_port() : socketley::mesh::default_wg_port;
     return get_port();
+}
+
+void mesh_instance::on_shard_note(std::string_view payload)
+{
+    if (auto* run = m_runs.get())
+        run->shard_note(payload);
 }
 
 bool mesh_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)

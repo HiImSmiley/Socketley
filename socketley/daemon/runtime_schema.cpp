@@ -32,14 +32,14 @@ constexpr row rows[] = {
     // ── network ─────────────────────────────────────────────────────────────
     {"--bind", "SPKTDIBMEURXWLHN", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
     {"--listen", "SPKT", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
-    {"--shards", "SPKTDIBMEXWL", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
+    {"--shards", "SPKTDIBMEXWLN", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
     {"--domain", "SPKTIBEURXWLDHN", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
     {"--cpus", "SCPKTDIBMERXWLHN", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
-    {"--tls", "SCPKTMEDL", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
-    {"--cert", "SCPKTMEDL", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
-    {"--key", "SCPKTMEDL", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
+    {"--tls", "SCPKTMEDLN", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
+    {"--cert", "SCPKTMEDLN", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
+    {"--key", "SCPKTMEDLN", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
     {"--ca", "SCPKTML", "path", "CA", "On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against.", "TLS", {}, "/etc/ssl/ca.pem"},
     {"--acme", "SPKT", "list", "ACME names", "Names to get a Let's Encrypt certificate for, renewed by itself.", "TLS", {}, "example.com, www.example.com"},
     {"--acme-email", "SPKT", "text", "ACME e-mail", "The address the CA writes to about the certificate.", "TLS", {}, "ops@example.com"},

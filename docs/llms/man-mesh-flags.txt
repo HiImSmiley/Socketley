@@ -145,11 +145,19 @@ The coordination: a **dns** runtime of its daemon whose **--recursion** takes **
 
 ### `--udp-relay first-last`
 
-A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other.
+A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other. Once both have bound their addresses over IPv4, the kernel carries the session where it can (see **SOCKETLEY_MESH_UDP_KERNEL**); **udp_kernel** in its stats counts the sessions it carries.
 
 ### `--region name`
 
 A relay: where it stands, which nodes and people tell relays apart by.
+
+### `--shards N`
+
+A relay: N processes on its port, each with its share of the nodes' links and DERP clients; shard 0 joins the coordination and carries the UDP sessions, the others follow the members it is told, and a packet for a node another shard holds goes there over the shards' mesh. **shard_out** and **shard_in** in its stats count those packets. A coordination or a node refuses it.
+
+### `--tls`
+
+A relay: TLS on its own port, with **--cert** and **--key**, instead of an entrance in front of it; nodes reach it as **https://***domain***:***port* (its first **--domain**, or its **--bind**). Once a node's link or a DERP client is upgraded, the send key goes to the kernel (see **SOCKETLEY_KERNEL_TLS**). A coordination or a node refuses it: the coordination stands behind a proxy that ends TLS.
 
 **Rules.** A rule names sources and destinations by user, group (of the file or of the idp), tag, host, address or range, autogroup:member, autogroup:self, autogroup:admin, autogroup:tagged and autogroup:internet, with ports and protocols. A node sees only the peers it may reach or that may reach it. A router lets through to its ranges, by source and port, what the rules give addresses within them.
 

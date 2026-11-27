@@ -26312,6 +26312,34 @@ in its stats counts the sessions it carries.
 .TP
 .BI \-\-region " name"
 A relay: where it stands, which nodes and people tell relays apart by.
+.TP
+.BI \-\-shards " N"
+A relay: N processes on its port, each with its share of the nodes' links and
+DERP clients; shard 0 joins the coordination and carries the UDP sessions, the
+others follow the members it is told, and a packet for a node another shard
+holds goes there over the shards' mesh.
+.B shard_out
+and
+.B shard_in
+in its stats count those packets.
+A coordination or a node refuses it.
+.TP
+.B \-\-tls
+A relay: TLS on its own port, with
+.B \-\-cert
+and
+.BR \-\-key ,
+instead of an entrance in front of it; nodes reach it as
+.BI https:// domain : port
+(its first
+.BR \-\-domain ,
+or its
+.BR \-\-bind ).
+Once a node's link or a DERP client is upgraded, the send key goes to the
+kernel (see
+.BR SOCKETLEY_KERNEL_TLS ).
+A coordination or a node refuses it: the coordination stands behind a proxy
+that ends TLS.
 .PP
 .B Rules.
 A rule names sources and destinations by user, group (of the file or of the

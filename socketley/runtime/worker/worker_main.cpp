@@ -1160,6 +1160,13 @@ private:
                     return false;
                 });
             }
+            m_rt->set_shard_note_sink([this](uint32_t shard, std::string_view payload) {
+                bool sent = false;
+                for (auto& link : m_mesh_links)
+                    if ((shard == UINT32_MAX || link->peer() == shard) && link->alive())
+                        sent = link->send_note(worker_proto::frame_type::shard_note, payload) || sent;
+                return sent;
+            });
             m_notes_direct = m_mesh_links.size() + 1 == cfg.shards;
             if (!m_mesh_links.empty())
                 LOG_INFO(("shard mesh: " + std::to_string(m_mesh_links.size())
@@ -1567,7 +1574,12 @@ private:
     static void worker_mesh_note(void* ctx, worker_proto::frame_type type, std::string_view payload)
     {
         auto* self = static_cast<worker*>(ctx);
-        if (type == worker_proto::frame_type::deliver)
+        if (type == worker_proto::frame_type::shard_note)
+        {
+            if (self->m_rt && self->m_rt->get_state() == runtime_running)
+                self->m_rt->on_shard_note(payload);
+        }
+        else if (type == worker_proto::frame_type::deliver)
             self->deliver_local(payload);
         else
             self->on_deliver_ref(std::string(payload));

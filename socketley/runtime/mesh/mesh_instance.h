@@ -145,6 +145,7 @@ public:
     bool runs_drained() override;
     size_t get_connection_count() const override;
     std::string stats_lines() const override;
+    void on_shard_note(std::string_view payload) override;
     void listen_addresses(std::vector<std::string>& out) const override;
     uint16_t effective_port() const override;
     bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;

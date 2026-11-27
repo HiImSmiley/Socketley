@@ -107,6 +107,9 @@ enum class frame_type : uint16_t
     // daemon -> worker: the rows of the runtime map that changed since the map the worker holds; see
     // with_generation, then encode_runtime_map_delta.
     runtime_map_delta = 37,
+
+    // shard <-> shard, on a mesh link only: a runtime's own message to a sibling, which only that runtime reads.
+    shard_note = 38,
 };
 
 // reload_err carries the diagnostic verbatim and is sent only when the reload

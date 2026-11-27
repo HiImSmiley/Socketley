@@ -2342,6 +2342,12 @@ How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT, a
 
 Inherited by worker processes, which have no command line of their own.
 
+#### `SOCKETLEY_MESH_UDP_KERNEL`
+
+Whether a mesh relay hands a UDP session whose two nodes are bound over IPv4 to the kernel, as nftables NAT rules of its own table, so no packet of it passes the process. It does so only where it may change the kernel's tables, the machine forwards IPv4 and no other table's forwarding chain drops by default; it says in the log when it does not. Default: on; 0 carries every packet in the process.
+
+Inherited by worker processes, which have no command line of their own.
+
 #### `SOCKETLEY_MESH_EPHEMERAL_S`
 
 A test aid: how many seconds a node an ephemeral key let in may be unlinked before its coordination forgets it. Default: 1800.
@@ -4071,8 +4077,17 @@ Every flag a mesh runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**TLS**
+
+| flag | value | what it does |
+|---|---|---|
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
+| `--key` | path | Key: The PEM key of the certificate. |
 
 **Limits**
 
@@ -5537,7 +5552,7 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage. |
-| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh. |
 
@@ -5545,9 +5560,9 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
-| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream. |
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
+| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
 | `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream. |
 | `--acme` | list | ACME names: Names to get a Let's Encrypt certificate for, renewed by itself. Types: server, proxy, cache, storage. |
 | `--acme-email` | text | ACME e-mail: The address the CA writes to about the certificate. Types: server, proxy, cache, storage. |
@@ -6818,7 +6833,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Web flags](man-web-flags.txt) (6 entries)
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
-- [Mesh flags](man-mesh-flags.txt) (53 entries)
+- [Mesh flags](man-mesh-flags.txt) (55 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -6828,7 +6843,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (140 entries)
+- [Environment](man-environment.txt) (141 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -14637,11 +14652,19 @@ The coordination: a **dns** runtime of its daemon whose **--recursion** takes **
 
 ### `--udp-relay first-last`
 
-A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other.
+A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other. Once both have bound their addresses over IPv4, the kernel carries the session where it can (see **SOCKETLEY_MESH_UDP_KERNEL**); **udp_kernel** in its stats counts the sessions it carries.
 
 ### `--region name`
 
 A relay: where it stands, which nodes and people tell relays apart by.
+
+### `--shards N`
+
+A relay: N processes on its port, each with its share of the nodes' links and DERP clients; shard 0 joins the coordination and carries the UDP sessions, the others follow the members it is told, and a packet for a node another shard holds goes there over the shards' mesh. **shard_out** and **shard_in** in its stats count those packets. A coordination or a node refuses it.
+
+### `--tls`
+
+A relay: TLS on its own port, with **--cert** and **--key**, instead of an entrance in front of it; nodes reach it as **https://***domain***:***port* (its first **--domain**, or its **--bind**). Once a node's link or a DERP client is upgraded, the send key goes to the kernel (see **SOCKETLEY_KERNEL_TLS**). A coordination or a node refuses it: the coordination stands behind a proxy that ends TLS.
 
 **Rules.** A rule names sources and destinations by user, group (of the file or of the idp), tag, host, address or range, autogroup:member, autogroup:self, autogroup:admin, autogroup:tagged and autogroup:internet, with ports and protocols. A node sees only the peers it may reach or that may reach it. A router lets through to its ranges, by source and port, what the rules give addresses within them.
 
@@ -17461,6 +17484,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_MESH_PROBE_TTL`
 
 How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT, and short of the peer's, which would otherwise hold a flow that sends the peer's probe from another port. Default: 3, past a home router and a carrier's NAT behind it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_UDP_KERNEL`
+
+Whether a mesh relay hands a UDP session whose two nodes are bound over IPv4 to the kernel, as nftables NAT rules of its own table, so no packet of it passes the process. It does so only where it may change the kernel's tables, the machine forwards IPv4 and no other table's forwarding chain drops by default; it says in the log when it does not. Default: on; 0 carries every packet in the process.
 
 Inherited by worker processes, which have no command line of their own.
 

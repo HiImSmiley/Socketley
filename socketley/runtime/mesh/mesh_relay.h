@@ -21,6 +21,7 @@
 #include "mesh_udp_relay.h"
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_handshake.h"
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/net/derp_server.h"
 #include "../../shared/net/nft.h"
@@ -76,6 +77,7 @@ public:
 
     bool derp_admit(derp::server_session& s) override;
     void derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes) override;
+    void shard_note(std::string_view payload) override;
 
 private:
     friend class relay_front;
@@ -97,6 +99,29 @@ private:
     void take_members(std::vector<relay_member> members);
     // The address nodes reach this relay at, from --domain or --bind and the port.
     std::string url() const;
+
+    // --shards: every shard listens on the port; shard 0 alone joins the coordination, carries the UDP sessions and
+    // writes the members, which its siblings follow from the file, and the machine key, which they wait for. A packet
+    // for a node or DERP client a sibling holds goes there over the shard mesh.
+    bool sharded() const;
+    bool first_shard() const;
+    bool open_front(std::string& why);
+    void follow_shard_zero();
+    // This shard's links and DERP clients told to its siblings, on a change and every five seconds.
+    void announce();
+    // A packet for a node or DERP client a sibling holds sent there; false where no sibling does.
+    bool to_sibling(uint32_t to_id, const std::string& to_key, uint32_t from_id, const noise::key& from_key,
+                    std::string_view bytes);
+    bool m_have_key{false};
+    bool m_announce_due{false};
+    int64_t m_announced{0};
+    int64_t m_members_stamp{-1};
+    std::unordered_map<uint32_t, uint32_t> m_sibling_links;
+    std::unordered_map<std::string, uint32_t> m_sibling_derp;
+    struct
+    {
+        uint64_t out{0}, in{0}, lost{0};
+    } m_shard_c;
 
     mesh_instance& m_owner;
     event_loop& m_loop;
@@ -135,6 +160,8 @@ private:
     std::string m_why;
     welcome m_self;
 
+    // --tls: the relay ends TLS on its own port, the send key in the kernel once a link or a DERP client is upgraded.
+    tls_context m_tls;
     std::unique_ptr<relay_front> m_front;
     // Machine key -> node id, and each linked node's connection.
     std::unordered_map<std::string, uint32_t> m_members;

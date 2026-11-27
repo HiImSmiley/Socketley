@@ -758,7 +758,8 @@ private:
                 ::close(fd);
             return;
         }
-        if (type == worker_proto::frame_type::deliver || type == worker_proto::frame_type::deliver_ref)
+        if (type == worker_proto::frame_type::deliver || type == worker_proto::frame_type::deliver_ref ||
+            type == worker_proto::frame_type::shard_note)
         {
             if (m_noter)
                 m_noter(m_ctx, type, payload);
