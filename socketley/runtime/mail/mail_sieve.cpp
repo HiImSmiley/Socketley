@@ -2679,12 +2679,20 @@ struct runner
     {
         switch (mt.t)
         {
-            case mtype::is: return compare3(value, key, mt.c) == 0;
+            // A comparison reads both to the first byte they differ in, so it is charged as :contains is: a step each
+            // let a script hold 64 KiB against 64 KiB a million times, 64 GB for a budget of 512 MB.
+            case mtype::is:
+                if (!step(line, std::min(value.size(), key.size()) / bytes_per_step))
+                    return false;
+                return compare3(value, key, mt.c) == 0;
             case mtype::contains:
                 if (!step(line, (value.size() + key.size()) / bytes_per_step))
                     return false;
                 return contains(value, key, mt.c);
-            case mtype::value: return relate(compare3(value, key, mt.c), mt.r);
+            case mtype::value:
+                if (!step(line, std::min(value.size(), key.size()) / bytes_per_step))
+                    return false;
+                return relate(compare3(value, key, mt.c), mt.r);
             case mtype::count: return false;
             case mtype::regex:
             {
@@ -3138,6 +3146,16 @@ struct runner
             collect(root, want, parts, t.line);
             if (!ok())
                 return false;
+            // Kept for the tests that name the same types again, a few lists and a few mebibytes of them: every list a
+            // script named was kept to the run's end, as much as its steps let it decode, half a gibibyte a run.
+            size_t bytes = 0;
+            for (const auto& c : contents)
+                for (const auto& p : c.second)
+                    bytes += p.size();
+            for (const auto& p : parts)
+                bytes += p.size();
+            if (contents.size() >= 8 || bytes > (16u << 20))
+                contents.clear();
             contents.emplace_back(std::move(named_types), std::move(parts));
             values.assign(contents.back().second.begin(), contents.back().second.end());
         }
