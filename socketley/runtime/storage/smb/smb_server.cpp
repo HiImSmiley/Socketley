@@ -1392,10 +1392,14 @@ std::string connection::framed_joined(work& wk)
     for (size_t i = 0; i < w->answers.size(); ++i)
     {
         std::string& m = w->answers[i];
-        if (i + 1 < w->answers.size())
-        {
+        // The last answer of a compound is padded to eight bytes as the ones before it are, as Windows sends it
+        // (smbtorture smb2.compound.compound-padding: two READs of 3 bytes are 24 bytes of body each); an answer
+        // alone in its frame is not.
+        if (w->answers.size() > 1)
             while (m.size() % 8)
                 m += '\0';
+        if (i + 1 < w->answers.size())
+        {
             const uint32_t next = static_cast<uint32_t>(m.size());
             for (int k = 0; k < 4; ++k)
                 m[20 + static_cast<size_t>(k)] = static_cast<char>((next >> (8 * k)) & 0xff);

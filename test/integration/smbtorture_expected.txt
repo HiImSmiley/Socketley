@@ -55,7 +55,6 @@ smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with 
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.timestamps.modern_write_time_update-2	the change time moved on its own by an allocation-size change (step 4) is not kept: it follows the write time unless a client set one
 smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): a Samba quirk, Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
-smb2.compound.compound-padding	open (share-lead, 2026-11-24): (compound.c:1356) Incorrect value req[1]->in.body_size=19 - should be 24
 smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
 smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
