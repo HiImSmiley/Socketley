@@ -78,6 +78,9 @@ public:
     // host:port where this node takes static members' packets (--hub), empty when it is no hub.
     void set_hub(std::string_view h) { m_hub = std::string(h); }
     std::string_view get_hub() const { return m_hub; }
+    // Who a coordination tells of what happens in its network (--notify-targets): a file of webhooks and runtimes.
+    void set_notify_targets(std::string_view p) { m_notify_targets = std::string(p); }
+    std::string_view get_notify_targets() const { return m_notify_targets; }
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
     std::string_view get_acl() const { return m_acl; }
@@ -124,6 +127,7 @@ private:
     std::string m_tags;
     std::string m_hub;
     std::string m_acl;
+    std::string m_notify_targets;
     int32_t m_stun{-1};
     bool m_no_dns{false};
     std::string m_advertise_routes;

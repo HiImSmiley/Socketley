@@ -448,6 +448,15 @@ void node_run::tick()
         disco_tick();
     if (!m_looking && m_netfilter.is_open() && now - m_last_firewall_look >= 60)
         look_for_firewalls();
+    // A pass whose step the kernel never answered would hold the interface as it is for good: said, and begun again.
+    if (m_passing && now - m_pass_began > 10)
+    {
+        ++m_c.netlink_errors;
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the kernel answered nothing to step " +
+                  std::to_string(m_step) + " of setting the interface up in 10 s; begun again").c_str());
+        m_passing = false;
+        reconcile();
+    }
     m_dns.tick(wall::now_ms());
     tend_dns();
     // An edit's --mtu, set on the interface that is there.
@@ -837,6 +846,8 @@ void node_run::reconcile()
     m_passing = true;
     m_pass_again = false;
     m_step = 0;
+    ++m_pass_gen;
+    m_pass_began = wall::now_sec();
     ++m_c.passes;
     pass_step();
 }
@@ -860,7 +871,10 @@ void node_run::pass_step()
         m_passing = false;
         return;
     }
-    const auto next = [this](int err, const std::string& text) {
+    const auto next = [this, gen = m_pass_gen](int err, const std::string& text) {
+        // An answer to a pass that was given up for one begun again is nobody's.
+        if (gen != m_pass_gen)
+            return;
         if (err < 0 && err != -EEXIST)
         {
             if (err == -ENODEV)

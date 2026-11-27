@@ -7,6 +7,7 @@
 #   * the whois file stale: a node that joins, is renamed, tagged or removed not in it within seconds, or left in it
 #   * a file other users read: not 0600
 #   * socketley.mesh answering text a script must parse: nodes and peers not rows by column, whois not a table
+#   * what happens in the network not told to --notify-targets: a device that waits, rules refused
 #   * any runtime's script changing a network it names: approve or member_add taken from a server's script
 #   * the coordination's hooks not asked or not told: on_mesh_register's true, false and pending, on_mesh_node,
 #     on_mesh_policy, a node's on_mesh_peer; its own script's tag not reaching the registry
@@ -45,9 +46,22 @@ ip link del sl-probe
 
 daemon_isolate meshwhois
 T=$SOCKETLEY_TMPD
-PC=$((SL_PORT_BASE + 1975)); PL=$((SL_PORT_BASE + 1976))
+PC=$((SL_PORT_BASE + 1975)); PL=$((SL_PORT_BASE + 1976)); PW=$((SL_PORT_BASE + 1977))
 unset SOCKETLEY_CONFIG
-trap 'daemon_stop' EXIT
+# A webhook that writes down each event it is sent.
+python3 - "$PW" "$T/events.log" <<'PY' &
+import sys, http.server
+port, log = int(sys.argv[1]), sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0)); b = self.rfile.read(n)
+        open(log, 'ab').write(b + b"\n"); self.send_response(204); self.end_headers()
+http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+PY
+SINK=$!
+printf 'hook http://127.0.0.1:%s/\n' "$PW" > "$T/targets"
+trap 'kill $SINK 2>/dev/null; daemon_stop' EXIT
 daemon_start "$BIN"
 
 cat > "$T/hooks.lua" <<'LUA'
@@ -65,7 +79,7 @@ end
 function on_mesh_policy(ok, err) socketley.log("HOOK policy " .. tostring(ok) .. " " .. tostring(err)) end
 LUA
 printf 'function on_mesh_peer(name, event) socketley.log("HOOK peer " .. name .. " " .. event) end\n' > "$T/peer.lua"
-"$BIN" create mesh home --mode control -p "$PC" --stun 0 --device-approval --prefixes 100.72.0.0/16,fd7a:115c:a1e0:77::/64 --lua "$T/hooks.lua" -s >/dev/null 2>&1
+"$BIN" create mesh home --mode control -p "$PC" --stun 0 --device-approval --prefixes 100.72.0.0/16,fd7a:115c:a1e0:77::/64 --lua "$T/hooks.lua" --notify-targets "$T/targets" -s >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn "sport = :$PC" | grep -q LISTEN && break; sleep 0.1; done
 K=$("$BIN" home key create --reusable --preapproved 2>&1)
 KP=$("$BIN" home key create --reusable 2>&1)
@@ -196,6 +210,10 @@ printf '{"acls": [{"action": "accept" "src": ["*"]}]}\n' > "$T/broken.hujson"
 said "HOOK policy true"; r1=$?
 said "HOOK policy false line 1"; r2=$?
 check "on_mesh_policy is told of rules taken and of rules refused, with why" '[ $r1 -eq 0 ] && [ $r2 -eq 0 ]' "$(grep 'HOOK policy' "$SOCKETLEY_DLOG")"
+told() { for _ in $(seq 1 100); do grep -q "$1" "$T/events.log" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+told '"event":"node.pending","network":"home".*"node":"waits"'; r1=$?
+told '"event":"policy.refused","network":"home".*"why":"line 1'; r2=$?
+check "--notify-targets is told of a device that waits for approval and of rules refused" '[ $r1 -eq 0 ] && [ $r2 -eq 0 ]' "$(cat "$T/events.log" 2>&1)"
 "$BIN" home policy clear >/dev/null 2>&1
 said "HOOK peer bee up\|HOOK peer b up"; r=$?
 check "a node's on_mesh_peer is told of a peer that came" '[ $r -eq 0 ]' "$(grep 'HOOK peer' "$SOCKETLEY_DLOG" | tail -5)"

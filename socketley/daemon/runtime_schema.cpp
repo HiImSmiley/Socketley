@@ -290,6 +290,7 @@ constexpr row rows[] = {
     {"--advertise-routes", "N", "list", "Routes offered", "The prefixes behind this node it carries for the network, once an admin approves them.", "Mesh", {}, "192.168.10.0/24"},
     {"--accept-routes", "N", "switch", "Take routes", "The node takes the routes other nodes offer.", "Mesh"},
     {"--no-snat", "N", "switch", "No SNAT", "A router leaves its packets' sources as they are, for two sites that route to each other.", "Mesh"},
+    {"--notify-targets", "N", "path", "Event targets", "Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused.", "Mesh", {}, "/etc/socketley/mesh-targets"},
     {"--no-dns", "N", "switch", "No DNS", "The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same.", "Mesh"},
     {"--stun", "N", "int", "STUN port", "The UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none.", "Mesh", {}, "3478"},
     {"--mtu", "N", "int", "MTU", "The interface's MTU; 1280, which every path carries, unless given.", "Mesh", {}, "1280"},

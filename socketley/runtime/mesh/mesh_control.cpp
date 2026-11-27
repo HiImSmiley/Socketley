@@ -190,7 +190,10 @@ void control_front::closing(const std::shared_ptr<http::server_conn>& c)
 
 // ─── the run ────────────────────────────────────────────────────────────────
 
-control_run::control_run(mesh_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop), m_udp(loop, *this) {}
+control_run::control_run(mesh_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_io(loop, this), m_udp(loop, *this)
+{
+}
 
 control_run::~control_run()
 {
@@ -228,6 +231,19 @@ bool control_run::start(std::string& why)
     }
     if (const auto v = settings::number<uint32_t>("SOCKETLEY_MESH_EPHEMERAL_S"))
         ephemeral_s = *v;
+    if (const std::string path(m_owner.get_notify_targets()); !path.empty())
+    {
+        std::vector<socketley::notify_target> targets;
+        if (!socketley::load_notify_targets(path, targets, why))
+            return false;
+        for (const auto& t : targets)
+            m_notify_names.push_back(t.name);
+        m_notify = std::make_unique<socketley::notifier>(m_loop, m_io, this, "mesh " + std::string(m_owner.get_name()));
+        m_notify->set_targets(std::move(targets));
+        m_notify->set_runtimes(m_owner.get_runtime_manager(), std::string(m_owner.get_name()));
+        if (!m_notify->open(m_dir, ".notify", 0, [](std::string_view) { return true; }, why))
+            return false;
+    }
     m_audit.set_label("the audit log");
     m_audit.set_path(m_dir + "/audit.log");
     load_policy();
@@ -378,6 +394,8 @@ void control_run::stop()
     for (auto& p : m_stun)
         m_udp.retire(std::move(p));
     m_stun.clear();
+    if (m_notify)
+        m_notify->stop();
 }
 
 bool control_run::drained() const
@@ -406,6 +424,16 @@ void control_run::on_cqe(struct io_uring_cqe* cqe)
     }
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
+    if (m_notify && m_notify->owns(req))
+    {
+        m_notify->on_timer();
+        return;
+    }
+    if (file_io::owns_type(req->type))
+    {
+        m_io.on_cqe(cqe);
+        return;
+    }
     if (m_front)
         m_front->srv.on_cqe(req, cqe);
 }
@@ -513,10 +541,25 @@ void control_run::tick()
         if (!gone.empty() && save(why))
             m_netmap_due = true;
     }
+    // A key that ends within a week is said once, so its person signs in again before the node drops out.
+    if (m_notify && now - m_last_expiry_look >= 60)
+    {
+        m_last_expiry_look = now;
+        for (const node_record& n : m_reg.nodes)
+            if (n.expires > now && n.expires - now <= 7 * 86400 && m_warned_expiry[n.id] != n.expires)
+            {
+                m_warned_expiry[n.id] = n.expires;
+                notify("key.expiring", {{"node", n.name}, {"user", n.user}, {"in_seconds", std::to_string(n.expires - now)}});
+            }
+    }
     // A router gone for fifteen seconds gives its prefixes to the next that offers them.
     for (auto it = m_gone_at.begin(); it != m_gone_at.end();)
         if (now - it->second >= 15)
         {
+            for (const auto& [prefix, router] : m_route_primary)
+                if (router == it->first)
+                    if (const node_record* r = m_reg.node_by_id(router))
+                        notify("router.gone", {{"node", r->name}, {"route", prefix}});
             m_netmap_due = true;
             it = m_gone_at.erase(it);
         }
@@ -566,7 +609,7 @@ std::string control_run::stats() const
            "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
            "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
-           "\naudit_events:" + std::to_string(m_audit_events) +
+           "\naudit_events:" + std::to_string(m_audit_events) + "\nevents:" + std::to_string(m_events) +
            "\npolicy:" + (m_policy.in_force() ? "in-force" : "none") +
            "\nstun:" + (m_stun_port ? std::to_string(m_stun_port) : std::string("off")) +
            "\nstun_answers:" + std::to_string(m_stun_answers) + "\nstun_limited:" + std::to_string(m_stun_limited) +
@@ -958,6 +1001,8 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
             m_reg.ephemeral.push_back(n->id);
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + n->name + "\" of \"" + n->user + "\" joined as " +
                   block_text(n->v4, false) + (n->approved ? "" : ", waiting to be approved")).c_str());
+        if (!n->approved)
+            notify("node.pending", {{"node", n->name}, {"user", n->user}, {"address", block_text(n->v4, false)}});
         audit(n->approved ? "node.join" : "node.join.pending",
               {{"node", n->name}, {"address", block_text(n->v4, false)}, {"by", n->user}, {"tags", n->tags}});
     }
@@ -1614,6 +1659,22 @@ void control_run::audit(std::string_view event,
     ++m_audit_events;
 }
 
+void control_run::notify(std::string_view event,
+                         std::initializer_list<std::pair<std::string_view, std::string_view>> fields)
+{
+    if (!m_notify)
+        return;
+    std::string j = "{\"event\":" + json::quote(event) + ",\"network\":" + json::quote(m_owner.get_name()) +
+                    ",\"at\":" + std::to_string(wall::now_sec());
+    for (const auto& [k, v] : fields)
+        if (!v.empty())
+            j += "," + json::quote(k) + ":" + json::quote(v);
+    j += "}";
+    for (const std::string& n : m_notify_names)
+        m_notify->add(n, j);
+    ++m_events;
+}
+
 std::string control_run::verb_audit(std::vector<std::string_view>& a, bool& ok)
 {
     // audit [--since <duration>]: the last thousand lines at most, as they were written.
@@ -2167,7 +2228,10 @@ void control_run::load_policy()
             LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the policy " + said +
                       (m_policy.in_force() ? "; the rules before it stay in force" : "")).c_str());
         if (said != m_policy_error)
+        {
             hook_policy(m_owner, false, said);
+            notify("policy.refused", {{"why", said}});
+        }
         m_policy_error = said;
         return;
     }
@@ -2203,6 +2267,7 @@ std::string control_run::verb_policy(std::vector<std::string_view>& a, bool& ok)
         if (!take_policy(text, why))
         {
             hook_policy(m_owner, false, why);
+            notify("policy.refused", {{"why", why}});
             return refuse(why);
         }
         hook_policy(m_owner, true, {});

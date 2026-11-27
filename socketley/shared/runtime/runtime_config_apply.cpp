@@ -418,6 +418,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_stun(cfg.mesh_stun);
     if (asked("no_dns", cfg.mesh_no_dns))
         ms.set_no_dns(cfg.mesh_no_dns);
+    if (asked("notify_targets", !cfg.mesh_notify_targets.empty()))
+        ms.set_notify_targets(cfg.mesh_notify_targets);
     if (asked("advertise_routes", !cfg.mesh_advertise_routes.empty()))
         ms.set_advertise_routes(cfg.mesh_advertise_routes);
     if (asked("accept_routes", cfg.mesh_accept_routes))

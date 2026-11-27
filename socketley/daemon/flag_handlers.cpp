@@ -2559,6 +2559,8 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--no-dns"):
             ms->set_no_dns(true);
             return 0;
+        case fnv1a("--notify-targets"):
+            return take_notify_targets(pa, i, [&](std::string_view v) { ms->set_notify_targets(v); });
         case fnv1a("--advertise-routes"):
             return text("--advertise-routes", "the prefixes behind this node, such as 192.168.10.0/24",
                         [&](std::string_view v) { ms->set_advertise_routes(v); });

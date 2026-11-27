@@ -14,6 +14,8 @@
 #include "mesh_run.h"
 #include "../../shared/crypto/noise_primitives.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/http/notifier.h"
+#include "../../shared/loop/file_io.h"
 #include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
@@ -111,6 +113,8 @@ private:
     // One line of the audit log, audit.log in the state directory, appended only: when, what, and the fields that say
     // of whom, as JSON; an admin's verb is by "admin", a person's or a node's own doing by its name.
     void audit(std::string_view event, std::initializer_list<std::pair<std::string_view, std::string_view>> fields);
+    // An event for --notify-targets, {"event":..., "network":..., "at":..., fields}, to every target named.
+    void notify(std::string_view event, std::initializer_list<std::pair<std::string_view, std::string_view>> fields);
     std::string verb_audit(std::vector<std::string_view>& args, bool& ok);
     std::string verb_nodes() const;
     // One node as the coordination holds it, with the endpoints it last reported.
@@ -144,6 +148,12 @@ private:
     registry m_reg;
     registry_store m_store;
     socketley::appending_file m_audit;
+    socketley::file_io m_io;
+    std::unique_ptr<socketley::notifier> m_notify;
+    std::vector<std::string> m_notify_names;
+    // The nodes told that their key ends within a week, so each is told once a key.
+    std::unordered_map<uint32_t, int64_t> m_warned_expiry;
+    uint64_t m_events{0};
     uint64_t m_audit_events{0};
     noise::keypair m_key;
     std::unique_ptr<control_front> m_front;
@@ -180,6 +190,7 @@ private:
     bool m_netmap_due{false};
     int64_t m_last_holds{0};
     int64_t m_last_ephemeral{0};
+    int64_t m_last_expiry_look{0};
     // When each ephemeral node was last linked, and how long one may be gone.
     std::unordered_map<uint32_t, int64_t> m_seen;
     int64_t ephemeral_s{30 * 60};

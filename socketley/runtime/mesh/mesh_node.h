@@ -178,6 +178,9 @@ private:
     bool m_have_map{false};
     // A pass over the kernel runs, and another is wanted after it.
     bool m_passing{false};
+    // Which pass is under way, and when it began, for one the kernel never answers.
+    uint64_t m_pass_gen{0};
+    int64_t m_pass_began{0};
     bool m_pass_again{false};
     int m_step{0};
     std::vector<netlink::message> m_pending_sets;
