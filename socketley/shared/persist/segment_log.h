@@ -216,6 +216,15 @@ struct compaction
         int64_t base{0};
         int fd{-1};
         uint64_t size{0};
+        // The base of the segment after it, which its offsets stay below.
+        int64_t next{0};
+    };
+    // A producer's aborted transaction, its first offset to its marker's.
+    struct aborted_range
+    {
+        int64_t producer_id{0};
+        int64_t first{0};
+        int64_t last{0};
     };
     struct output
     {
@@ -234,6 +243,10 @@ struct compaction
     int64_t tombstone_horizon_ms{0};
     uint32_t index_interval{4096};
     uint64_t key_budget{128u << 20};
+    // An owner with transactions sets both: records from `stable_end` on belong to transactions still open, so they
+    // are no key's newest yet and their segments are left alone, and a record of `aborted` never is and is let go.
+    int64_t stable_end{INT64_MAX};
+    std::vector<aborted_range> aborted;
     // The cleaner's reads and writes kept to this a second (0: as fast as they go), as log.cleaner.io.max.bytes.per.second.
     uint64_t io_bytes_per_sec{0};
     void throttle(uint64_t bytes);

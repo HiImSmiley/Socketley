@@ -2960,6 +2960,10 @@ void stream_run::compact_next(int64_t now_ms)
     std::shared_ptr<seglog::compaction> plan = p->log->plan_compaction(now_ms, horizon, lag);
     if (!plan)
         return;
+    // What transactions say of the records: none of an open one counts, none of an aborted one stays.
+    plan->stable_end = stable_end(*p);
+    for (const auto& a : p->aborted)
+        plan->aborted.push_back({a.producer_id, a.first, a.last});
     m_compacting = true;
     const std::string topic = p->topic;
     const int32_t index = p->index;

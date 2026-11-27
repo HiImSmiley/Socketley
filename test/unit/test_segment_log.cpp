@@ -374,6 +374,50 @@ TEST_CASE("a compaction keeps the newest record of each key at its own offset")
     CHECK(l->end() == 30);
 }
 
+TEST_CASE("a compaction counts no record of an aborted or an open transaction as a key's newest")
+{
+    tmpdir d;
+    harness h;
+    sl::options o;
+    o.segment_bytes = 250;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", o, rec, why);
+    REQUIRE(l);
+    const auto put = [&](const std::string& key, const std::string& value, int64_t pid) {
+        sl::batch_builder b(1700000000000);
+        b.add(1700000000000, key, false, value, false);
+        sl::log::appended out;
+        REQUIRE(l->append_copy(pid >= 0 ? b.finish(sl::attr::transactional, pid, 0, 0) : b.finish(), 0, out));
+        h.settle(*l);
+        return out.base;
+    };
+    put("a", "a-committed", -1);
+    put("b", "b-committed", -1);
+    const int64_t aborted_at = put("a", "a-aborted", 7);
+    for (int i = 0; i < 12; ++i)
+        put("fill", "f" + std::to_string(i), -1);
+    const int64_t open_at = put("b", "b-open", 8);
+    for (int i = 12; i < 24; ++i)
+        put("fill", "f" + std::to_string(i), -1);
+    auto plan = l->plan_compaction(1700000000000 + 3600000, 86400000, 0);
+    REQUIRE(plan);
+    plan->aborted.push_back({7, aborted_at, aborted_at});
+    plan->stable_end = open_at;
+    plan->run();
+    REQUIRE(plan->ok);
+    CHECK(l->apply_compaction(*plan, 1700000000000));
+    const auto vals = read_values(*l, 0);
+    const auto has = [&](const char* v) { return std::find(vals.begin(), vals.end(), v) != vals.end(); };
+    CHECK(has("a-committed"));
+    CHECK(has("b-committed"));
+    CHECK_FALSE(has("a-aborted"));
+    // The open transaction's record and all after it are as they were written.
+    CHECK(has("b-open"));
+    CHECK(has("f12"));
+    CHECK_FALSE(has("f3"));
+}
+
 namespace
 {
 

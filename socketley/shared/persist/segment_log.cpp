@@ -1818,13 +1818,13 @@ std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_
         const segment& s = m_segs[i];
         if (s.base >= m_durable_seg || (min_lag_ms > 0 && s.max_ts > now_ms - min_lag_ms))
             break;
-        c->sealed.push_back({s.base, ::dup(s.fd), s.size});
+        c->sealed.push_back({s.base, ::dup(s.fd), s.size, m_segs[i + 1].base});
         c->bytes_before += s.size;
     }
     if (c->sealed.empty())
         return nullptr;
     const size_t last = segment_of(m_durable > 0 ? m_durable - 1 : 0);
-    c->active = {m_segs[last].base, ::dup(m_segs[last].fd), readable(last)};
+    c->active = {m_segs[last].base, ::dup(m_segs[last].fd), readable(last), INT64_MAX};
     for (const auto& s : c->sealed)
         if (s.fd < 0)
             return nullptr;
@@ -1867,6 +1867,18 @@ void compaction::run()
     uint64_t key_bytes = 0;
     bool over = false;
     std::string opened;
+    // The aborted transactions by producer, so a record is looked up among its own producer's few.
+    std::unordered_map<int64_t, std::vector<std::pair<int64_t, int64_t>>> aborted_of;
+    for (const auto& a : aborted)
+        aborted_of[a.producer_id].emplace_back(a.first, a.last);
+    const auto was_aborted = [&](const batch_view& b, int64_t offset) {
+        if (!b.transactional() || aborted_of.empty())
+            return false;
+        const auto it = aborted_of.find(b.producer_id);
+        return it != aborted_of.end() && std::any_of(it->second.begin(), it->second.end(), [&](const auto& r) {
+                   return offset >= r.first && offset <= r.second;
+               });
+    };
     const auto note = [&](const char* p, const batch_view& b) {
         // A batch that does not open gives no key to the table and is kept whole below.
         std::string_view records;
@@ -1874,7 +1886,8 @@ void compaction::run()
         if (b.control() || !open_records(p, b, opened, records, bad))
             return;
         for_each_record(p, b, [&](const record_view& r) {
-            if (r.key_null)
+            // A record of a transaction that is open or was aborted is no key's newest (Kafka's cleaner likewise).
+            if (r.key_null || r.offset >= stable_end || was_aborted(b, r.offset))
                 return;
             auto [it, fresh] = newest.try_emplace(socketley::nh_hash128(r.key), r.offset);
             if (fresh)
@@ -1900,6 +1913,17 @@ void compaction::run()
         why = "more keys than the compaction's memory holds";
         return;
     }
+    // Cleaned up to the first segment an open transaction reaches into, as Kafka stops at the first unstable offset.
+    size_t clean = 0;
+    while (clean < sealed.size() && sealed[clean].next <= stable_end)
+        ++clean;
+    for (size_t i = clean; i < sealed.size(); ++i)
+    {
+        if (sealed[i].fd >= 0)
+            ::close(sealed[i].fd);
+        bytes_before -= sealed[i].size;
+    }
+    sealed.resize(clean);
     for (const auto& s : sealed)
     {
         output o;
@@ -1941,7 +1965,7 @@ void compaction::run()
                 const size_t end = rr.pos() + static_cast<size_t>(len);
                 const bool newest_of_key = r.key_null || newest[socketley::nh_hash128(r.key)] == r.offset;
                 const bool live_tombstone = !r.value_null || b.max_ts >= tombstone_horizon_ms;
-                if (newest_of_key && live_tombstone)
+                if (newest_of_key && live_tombstone && !was_aborted(b, r.offset))
                 {
                     records.append(batch_records.data() + at, end - at);
                     ++kept;
