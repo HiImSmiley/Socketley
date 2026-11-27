@@ -16955,7 +16955,9 @@ CLIENT_RESPONSE, the protobuf of dnstap.info in Frame Streams), to a file or
 to the unix socket a collector listens on (golang\-dnstap's
 .BR "dnstap \-u" ,
 the bidirectional handshake), reconnected every two seconds while it is not
-there; what the collector does not take in time is dropped, never waited for.
+there; what the collector does not take in time is dropped, never waited for:
+at most 32 MiB of frames are kept for it, and a write it does not take within
+two seconds closes the socket.
 A group logged with
 .B log=none
 is not tapped. Counted as
@@ -16994,6 +16996,9 @@ with an IP TTL of 255 from a private or link\-local address, and nothing is
 carried from one interface to another. IPv4 alone. Counted as
 .B mdns_answers
 (unicast clients answered from the link),
+.B mdns_busy
+(answered SERVFAIL, since a resolver asks the link for at most 16 names at once
+and one name once for all who ask it),
 .B mdns_questions
 and
 .B mdns_announcements
@@ -17352,7 +17357,9 @@ with anything else, or with NSEC3 of more than 50 iterations, counts as
 unsigned. An answer that validates carries AD to a client that sets AD or DO;
 one that does not is answered SERVFAIL with the Extended DNS Error that says
 why (6 to 12). A client with DO is given the RRSIG, NSEC and NSEC3 records too.
-At most 16 signatures are checked for one question.
+At most 16 signatures are checked for one question, the first eight of a set
+are looked at, and a zone's DS digests count against the 1500 hashes a question
+may cost.
 .PP
 The NSEC and NSEC3 records a secure zone's answers proved with, its SOA, and a
 wildcard's records an answer was expanded from are kept, and a later question
@@ -17723,6 +17730,8 @@ to an address dropped and the name given the block answer, so a list taken
 over on its server cannot send a bank's name to an address of its own. Counted
 per list as untrusted rewrites by
 .BR lists .
+A rule that still names an address without it is not taken, and neither is a
+line of more than 4096 bytes in any list.
 .TP
 .BI "device " "name id" " \fR[\fPgroup=" g \fR]
 A client that names

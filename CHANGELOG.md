@@ -305,6 +305,23 @@ file holding one keeps the lines read before it, as any refused file does.
   check switched off for that server by the forger it is there to stop.
 - The QUIC connections a resolver keeps to authorities with `--dot-probe` are bounded at 256, as its TCP and TLS
   ones are (`upstream_doq_links` in `stats`).
+- **A resolver with `--mdns` asks the link for at most 16 `.local` names at once, and one name once for all who ask
+  it**: each client question started a thread of its own that waits up to a second, with no count, so a client that
+  asked a few thousand `.local` names a second had the worker hold a thread for each until none could be started.
+  The questions past the bound are answered SERVFAIL at once (`mdns_busy` in `stats`).
+- **A blocklist the policy does not trust redirects nothing, however its `$dnsrewrite` is written**: the address of
+  one `$dnsrewrite` was dropped and the rule kept, but a second one behind it stayed
+  (`$dnsrewrite=192.0.2.1,dnsrewrite=192.0.2.1`), so a list fetched from someone else's URL could answer any name
+  with an address of its choosing. A line of more than 4,096 bytes is no rule: one of more than 65,535 was cut where
+  its text is stored, read back as no rule, and the image of every list was refused with it, so nothing was blocked.
+  An RPZ feed's owner with a line end, a dot or a rule's signs inside a label is not taken, where it was written
+  into the list as lines of its own.
+- A validating resolver charges each DS digest of a zone's key set to the question's budget of 1,500 hashes and
+  looks at the first eight signatures of a set: a zone could name hundreds of DS records and keys that share one
+  key tag (a digest for every pair), or hundreds of signatures (the set's canonical form for each), and hold the
+  resolver's loop for seconds with one answer.
+- `--dnstap` keeps at most 32 MiB of frames for a receiver that stops reading, where 16,384 frames of up to 128 KiB
+  each were kept, and a write to it gives up after two seconds, where it held the runtime's stop for good.
 - **What a cache's `FT.*` indexes hold counts against `--maxmemory`**: an index is the search engine's memory beside
   the store and no limit saw it, so `FT.CREATE` let a client have the worker hold several times its limit (20,000
   small hashes: 8 MB of the limit, 20 MB more in their index). It is in `used_memory` now, a cache at its limit
