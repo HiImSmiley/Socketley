@@ -337,6 +337,12 @@ run '{"args":["edit","mrelay","--relay=smtps://relayuser:dashrelaysecret@smtp.ex
 sleep 0.5
 expect "the dashboard's log of a relay keeps its host and user and no password" \
     "$(grep 'dashboard: ' "$SOCKETLEY_DLOG" | grep -c dashrelaysecret) $(grep -c 'ran create mail mrelay --relay smtps://relayuser:\*\*\*@smtp.example.net:465' "$SOCKETLEY_DLOG") $(grep -c 'ran edit mrelay --relay=smtps://relayuser:\*\*\*@smtp.example.net:465' "$SOCKETLEY_DLOG")" "0 1 1"
+# An agent's invitation, a node's key and a stream account's password are secrets as well (audit full-4d 3).
+run "{\"args\":[\"create\",\"tunnel\",\"tj\",\"--mode\",\"agent\",\"--to\",\"https://127.0.0.1:1\",\"--join\",\"tj.dashjoinsecretinvitation\",\"--offer\",\"web=127.0.0.1:1\"]}" >/dev/null
+run '{"args":["stream","nosuchstream","user","set","bob","dashstreamaccountpw"]}' >/dev/null
+run '{"args":["stream","nosuchstream","user","add","bob","dashstreamaccountpw"]}' >/dev/null
+expect "an invitation after --join and a stream account's password are not in the log" \
+    "$(grep -c 'dashjoinsecretinvitation\|dashstreamaccountpw' "$SOCKETLEY_DLOG") $(grep -c 'ran create tunnel tj .*--join \*\*\*' "$SOCKETLEY_DLOG") $(grep -c 'ran stream nosuchstream user [a-z]* bob \*\*\*' "$SOCKETLEY_DLOG")" "0 1 2"
 run '{"args":["remove","mrelay"]}' >/dev/null
 # ─── the log ────────────────────────────────────────────────────────────────
 run "{\"args\":[\"create\",\"storage\",\"loud\",\"-p\",\"$((P+2))\",\"--dir\",\"$T/loud\",\"--anonymous\",\"-s\"]}" >/dev/null

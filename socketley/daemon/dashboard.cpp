@@ -864,8 +864,11 @@ void server::run(int fd, const request& r)
         // one, and an import's whole document, which may hold any of them.
         std::string said;
         const auto secret_flag = [](std::string_view f) {
-            return f == "--master-pw" || f == "--secret-key" || f == "--password";
+            return f == "--master-pw" || f == "--secret-key" || f == "--password" || f == "--join";
         };
+        // `stream <name> user set|add <account> <password>`: the account's password is its last word.
+        const bool account = args->items[0].s == "stream" && args->items.size() == 6 && args->items[2].s == "user" &&
+                             (args->items[3].s == "set" || args->items[3].s == "add");
         bool hide_next = false, relay_next = false;
         for (size_t i = 0; i < args->items.size(); ++i)
         {
@@ -880,7 +883,7 @@ void server::run(int fd, const request& r)
             // A mail relay's URL keeps its host and user readable, as show gives it, and loses its password.
             else if (eq != std::string::npos && flag == "--relay")
                 said += w.substr(0, eq + 1) + mail_redacted_relay(std::string_view(w).substr(eq + 1));
-            else if (hide_next)
+            else if (hide_next || (account && i == 5))
                 said += "***";
             else
                 said += relay_next ? mail_redacted_relay(w) : w;
