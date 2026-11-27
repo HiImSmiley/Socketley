@@ -101,6 +101,7 @@ def serve(c, n):
             c.sendall(b"this is not FastCGI at all\r\n"); c.close(); return
         out = b""
         if mode == "stderr": out += rec(7, b"PHP Warning: told the log\n")
+        if mode == "errflood": out += rec(7, b"PHP Warning: the first of many\n") + rec(7, b"E" * 60000) * 1600
         if mode == "404": head = b"Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\n"; body = b"nope"
         elif mode == "redirect": head = b"Location: https://example.test/there\r\n\r\n"; body = b""
         elif mode == "big": head = b"Content-Type: application/octet-stream\r\n\r\n"; body = bytes(range(256)) * 800
@@ -192,6 +193,15 @@ HWM=$(awk '/^VmHWM/ {print int($2 / 1024)}' /proc/"$WPID"/status 2>/dev/null)
 # A sanitizer's quarantine and shadow keep what was freed, so resident memory says nothing here of what was held at once.
 if ! build_sanitized; then
     if [ -n "$HWM" ] && [ "$HWM" -lt 64 ]; then ok; else bad "and the runtime never held it whole" "peak ${HWM:-?} MiB resident"; fi
+fi
+# A script that writes to STDERR without end, a warning in a loop, has its answer and the start of what it wrote there.
+expect "a script that writes 96 MiB to STDERR is answered" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Mode: errflood' "$U/hello.php")" 200
+for _ in $(seq 1 20); do grep -q 'the first of many' "$SOCKETLEY_DLOG" && break; sleep 0.1; done
+has "and the log has where it began" "$(tail -c 20000 "$SOCKETLEY_DLOG")" 'PHP Warning: the first of many'
+HWM=$(awk '/^VmHWM/ {print int($2 / 1024)}' /proc/"$WPID"/status 2>/dev/null)
+if ! build_sanitized; then
+    if [ -n "$HWM" ] && [ "$HWM" -lt 64 ]; then ok; else bad "and the runtime never held what it wrote there" "peak ${HWM:-?} MiB resident"; fi
 fi
 curl -s -o "$T/slow.out" --limit-rate 3M -H 'X-Mode: mib8' "$U/hello.php"
 expect "a client that reads slowly gets all of it, the server read as it takes it" \

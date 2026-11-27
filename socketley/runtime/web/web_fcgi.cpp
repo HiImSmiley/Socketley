@@ -63,6 +63,8 @@ struct call final : fcgi_stream, std::enable_shared_from_this<call>
     std::string raw;
     std::string answer;
     std::string err;
+    // What of a script's STDERR goes to the log.
+    static constexpr size_t stderr_kept = 4096;
     std::unique_ptr<char[]> buf{new char[read_chunk]};
     std::weak_ptr<bool> alive;
     fcgi_sink sink;
@@ -200,7 +202,9 @@ struct call final : fcgi_stream, std::enable_shared_from_this<call>
                     }
                     break;
                 case fcgi::record_type::stderr_data:
-                    err.append(r.content);
+                    // Kept as far as the log line shows it: a script may write there without end.
+                    if (err.size() < stderr_kept)
+                        err.append(r.content.substr(0, stderr_kept - err.size()));
                     break;
                 case fcgi::record_type::end_request:
                     ended = true;
@@ -221,7 +225,7 @@ struct call final : fcgi_stream, std::enable_shared_from_this<call>
             return;
         while (!err.empty() && (err.back() == '\n' || err.back() == '\r'))
             err.pop_back();
-        LOG_WARN(("web: the FastCGI server said: " + err.substr(0, 4096)).c_str());
+        LOG_WARN(("web: the FastCGI server said: " + err).c_str());
         err.clear();
     }
 
