@@ -945,10 +945,13 @@ file holding one keeps the lines read before it, as any refused file does.
   figures, published at most every 250 ms, so a count read right after a client's request was the one of before.
   The daemon asks the workers when the command is given and waits a tenth of a second at most; a worker that does not
   answer in time is read from the copy, with `figures_age_ms` saying how old it is.
-- **A journal damaged in its middle refuses the start**: a cache, an idp, a search index or a stream whose journal
-  holds a record that does not read *with whole records after it* no longer starts on what came before it and cuts
-  the rest away; the log names the file, the byte and the `truncate -s` that goes on without what follows. A tail
-  with nothing whole after it, the write a crash tore, is cut as before.
+- **A journal damaged in its middle refuses the start, one a power cut holed is cut**: the journal of a cache, an
+  idp, a search index or a stream may hold a record that does not read *with whole records after it*. With a whole
+  block of zeros between them it is what a power cut leaves that kept a later write and lost an earlier one: the
+  journal is cut there as a torn end is, and the log names the file, the byte and the number of records behind the
+  hole that went with it. With anything else between them the file is damaged: the runtime no longer starts on what
+  came before and cuts the rest away, and the log names the file, the byte and the `truncate -s` that goes on
+  without what follows. A tail with nothing whole after it is cut as before.
 - A raft WAL and a stream's segment once it is in the tier's bucket let go of the page cache: written with
   RWF_DONTCACHE where the filesystem takes it (Linux 6.14), else dropped once synced or uploaded. Data read only at
   a recovery, or from the bucket, no longer pushes out what is read. The tier writes the pieces it reads into its
