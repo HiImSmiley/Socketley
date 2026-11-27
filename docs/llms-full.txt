@@ -6597,7 +6597,7 @@ From the manual page socketley(1).
  **socketley** **stats** *name*|*pattern*... 
  **socketley** **reload** *name*|*pattern*... 
  **socketley** **reload-lua** *name*|*pattern*... 
- **socketley** **show** *name*|*pattern*... 
+ **socketley** **show** *name*|*pattern*... [**--secrets**] 
  **socketley** **edit** *name* [*flags*] 
  **socketley** **edit** *name* [**-r**|**--reload**] 
  **socketley** **restart** *name*|*pattern*... [*flags*] 
@@ -12494,7 +12494,7 @@ The most the documents may hold. A write past it is refused with 507.
 
 ### `--cache size`
 
-The memory that holds the documents last read. Default: 64M. The rest are read from the disk. With **--shards**, it is the runtime's: each shard caches its share, the size divided by the shard count, and at least 1 MiB. **stats** shows each shard's share as **cache_limit**, and how often a document was found there and not as **cache_hits** and **cache_misses**.
+The memory that holds the documents last read. Default: 64M. The rest are read from the disk. With **--shards**, it is the runtime's: each shard caches its share, the size divided by the shard count, and at least 1 MiB. **stats** shows each shard's share as **cache_limit**, and how often a document was found there and not as **cache_hits** and **cache_misses**, and as **cache_loop_reads** how many reads of a file the thread that answers requests made itself, each of which held every request for as long as the disk took.
 
 ### `--replicate url`
 
@@ -12739,7 +12739,7 @@ A **mail** runtime is a mail server. It accepts mail for its domains and mail th
 
 The mail runtime works with the other runtimes. A dns runtime publishes the records of its domains, an idp runtime provides its users, and a storage runtime holds its mailboxes. Other runtimes, the CLI and the daemon's alerts send mail through it.
 
-Change its settings with **import**; add --restart to apply all of them at once. A running runtime applies new connection, rate and idle limits immediately, and the other settings at its next start. It reads the **--users** and **--aliases** files again whenever they change. Renaming the runtime with **import** moves its spool, its keys and its mailbox state along with it. A rename is refused while the runtime is running. **show** prints a **--relay** password as ***. Importing that printed output keeps the existing password unchanged.
+Change its settings with **import**; add --restart to apply all of them at once. A running runtime applies new connection, rate and idle limits immediately, and the other settings at its next start. It reads the **--users** and **--aliases** files again whenever they change. Renaming the runtime with **import** moves its spool, its keys and its mailbox state along with it. A rename is refused while the runtime is running. **show** prints a **--relay** password as ***. Importing that printed output keeps the existing password unchanged. **show --secrets** prints the password as it is, and **socketley export** writes it so into the runtime's file, which only its owner reads, as it writes every other secret: the setup it wrote makes the same runtime on another machine.
 
 ```
 socketley create mail m -p 25 --dns ns --no-reply -s
@@ -16586,7 +16586,7 @@ The address that peers dial, when it differs from the listening address. Require
 
 #### `--raft-name name`
 
-This node's name in the membership, which its certificate must also carry. The certificate carries it as a DNS subjectAltName or common name. Default: the advertised address. A name belongs to one node. The leader refuses a node that joins under the name of a member. It also refuses a name that reads the same as a member's once **{node}** has made it safe for a command line (see **Cluster runtimes**). The refused node stops, with the reason in its log and in **cluster raft-status**. Two nodes with the same name would give every cluster runtime the same socket path or file.
+This node's name in the membership, which its certificate must also carry. The certificate carries it as a DNS subjectAltName or common name. Default: the advertised address. A name holds no control character: a daemon given one does not start, and a member takes no peer whose name or address holds one. A name belongs to one node. The leader refuses a node that joins under the name of a member. It also refuses a name that reads the same as a member's once **{node}** has made it safe for a command line (see **Cluster runtimes**). The refused node stops, with the reason in its log and in **cluster raft-status**. Two nodes with the same name would give every cluster runtime the same socket path or file.
 
 #### `--raft-init`
 

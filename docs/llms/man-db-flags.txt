@@ -87,7 +87,7 @@ The most the documents may hold. A write past it is refused with 507.
 
 ### `--cache size`
 
-The memory that holds the documents last read. Default: 64M. The rest are read from the disk. With **--shards**, it is the runtime's: each shard caches its share, the size divided by the shard count, and at least 1 MiB. **stats** shows each shard's share as **cache_limit**, and how often a document was found there and not as **cache_hits** and **cache_misses**.
+The memory that holds the documents last read. Default: 64M. The rest are read from the disk. With **--shards**, it is the runtime's: each shard caches its share, the size divided by the shard count, and at least 1 MiB. **stats** shows each shard's share as **cache_limit**, and how often a document was found there and not as **cache_hits** and **cache_misses**, and as **cache_loop_reads** how many reads of a file the thread that answers requests made itself, each of which held every request for as long as the disk took.
 
 ### `--replicate url`
 

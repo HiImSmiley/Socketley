@@ -6,7 +6,7 @@ A **mail** runtime is a mail server. It accepts mail for its domains and mail th
 
 The mail runtime works with the other runtimes. A dns runtime publishes the records of its domains, an idp runtime provides its users, and a storage runtime holds its mailboxes. Other runtimes, the CLI and the daemon's alerts send mail through it.
 
-Change its settings with **import**; add --restart to apply all of them at once. A running runtime applies new connection, rate and idle limits immediately, and the other settings at its next start. It reads the **--users** and **--aliases** files again whenever they change. Renaming the runtime with **import** moves its spool, its keys and its mailbox state along with it. A rename is refused while the runtime is running. **show** prints a **--relay** password as ***. Importing that printed output keeps the existing password unchanged.
+Change its settings with **import**; add --restart to apply all of them at once. A running runtime applies new connection, rate and idle limits immediately, and the other settings at its next start. It reads the **--users** and **--aliases** files again whenever they change. Renaming the runtime with **import** moves its spool, its keys and its mailbox state along with it. A rename is refused while the runtime is running. **show** prints a **--relay** password as ***. Importing that printed output keeps the existing password unchanged. **show --secrets** prints the password as it is, and **socketley export** writes it so into the runtime's file, which only its owner reads, as it writes every other secret: the setup it wrote makes the same runtime on another machine.
 
 ```
 socketley create mail m -p 25 --dns ns --no-reply -s

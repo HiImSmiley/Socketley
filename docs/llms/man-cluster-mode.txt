@@ -88,7 +88,7 @@ The address that peers dial, when it differs from the listening address. Require
 
 #### `--raft-name name`
 
-This node's name in the membership, which its certificate must also carry. The certificate carries it as a DNS subjectAltName or common name. Default: the advertised address. A name belongs to one node. The leader refuses a node that joins under the name of a member. It also refuses a name that reads the same as a member's once **{node}** has made it safe for a command line (see **Cluster runtimes**). The refused node stops, with the reason in its log and in **cluster raft-status**. Two nodes with the same name would give every cluster runtime the same socket path or file.
+This node's name in the membership, which its certificate must also carry. The certificate carries it as a DNS subjectAltName or common name. Default: the advertised address. A name holds no control character: a daemon given one does not start, and a member takes no peer whose name or address holds one. A name belongs to one node. The leader refuses a node that joins under the name of a member. It also refuses a name that reads the same as a member's once **{node}** has made it safe for a command line (see **Cluster runtimes**). The refused node stops, with the reason in its log and in **cluster raft-status**. Two nodes with the same name would give every cluster runtime the same socket path or file.
 
 #### `--raft-init`
 
