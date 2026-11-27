@@ -5348,6 +5348,14 @@ void connection::do_change_notify(const std::shared_ptr<work>& w, const header& 
         r(status::access_denied, {});
         return;
     }
+    // A CHANGE_NOTIFY that would wait with related requests behind it in its compound is INTERNAL_ERROR, as Windows
+    // answers it (MS-SMB2 <159>, <162>; smbtorture smb2.compound.interim2): only a compound's last request waits on
+    // a folder, the ones behind it never waiting for a change that may not come.
+    if (w->at + 1 < w->parts.size() && !(o->watch_ready && (!o->notify_events.empty() || o->notify_over)))
+    {
+        r(status::internal_error, {});
+        return;
+    }
     // What a folder's open hears of, and how deep, is what its first request asked: filter and WATCH_TREE stay until
     // the open closes, whatever a later request says (MS-SMB2 3.3.5.19 with MS-FSA 2.1.5.11: the open's notify state
     // is made once; smbtorture smb2.notify.rec asks a tree first and one level after, and hears the tree's nine).

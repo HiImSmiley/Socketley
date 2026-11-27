@@ -3664,3 +3664,22 @@ TEST_CASE("a READ's answer inside a compound is padded to eight bytes before the
     CHECK(h.command == static_cast<uint16_t>(cmd::read));
     CHECK(h.next == 88);
 }
+
+TEST_CASE("a CHANGE_NOTIFY with related requests behind it in its compound is INTERNAL_ERROR, and they go on "
+          "(smbtorture smb2.compound.interim2)")
+{
+    client c;
+    signed_in(c, "files");
+    std::string nt;
+    p16(nt, 32);
+    p16(nt, 1);          // WATCH_TREE
+    p32(nt, 0x1000);
+    nt += std::string(16, '\xFF');
+    p32(nt, 0x3);        // FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME
+    p32(nt, 0);
+    using st = std::vector<uint32_t>;
+    // Before, the NOTIFY waited and the CLOSE behind it with it, for a change nobody made.
+    CHECK(compound_statuses(c, {{cmd::create, create_body("docs", disp_open)}, {cmd::change_notify, nt, true},
+                                {cmd::close, close_related_body(), true}}) ==
+          st{status::success, status::internal_error, status::success});
+}

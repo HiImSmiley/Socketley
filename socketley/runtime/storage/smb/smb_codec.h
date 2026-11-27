@@ -69,6 +69,7 @@ inline constexpr uint32_t no_eas_on_file          = 0xC0000052;
 inline constexpr uint32_t ea_too_large            = 0xC0000050;
 inline constexpr uint32_t logon_failure           = 0xC000006D;
 inline constexpr uint32_t range_not_locked        = 0xC000007E;
+inline constexpr uint32_t internal_error          = 0xC00000E5;
 inline constexpr uint32_t disk_full               = 0xC000007F;
 inline constexpr uint32_t insufficient_resources  = 0xC000009A;
 inline constexpr uint32_t media_write_protected   = 0xC00000A2;
