@@ -21,6 +21,8 @@ namespace
 
 // The file is written again empty once nothing in it is owed and it has grown past this.
 constexpr uint64_t rotate_bytes = 1u << 20;
+// The most that waits to be written again after a write failed; past it the records are held in memory alone.
+constexpr uint64_t requeue_bytes = 64u << 20;
 
 }   // namespace
 
@@ -311,8 +313,23 @@ void outbox::kick()
     }
     const uint64_t at = m_off;
     m_off += buf->size();
-    if (!m_io.pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), at, std::move(sync_then)))
-        written(-EIO, upto, false);
+    // A write the disk took none or a part of leaves the file ending in half a record, with everything written after
+    // it unreadable at the next start: its bytes go back to the front of what waits and are written there again.
+    auto whole_then = [this, alive, buf, at, sync_then = std::move(sync_then)](int64_t res) mutable
+    {
+        if (!*alive)
+            return;
+        if (res < 0 || static_cast<uint64_t>(res) != buf->size())
+        {
+            m_off = at;
+            if (buf->size() + m_buf.size() <= requeue_bytes)
+                m_buf.insert(0, *buf);
+            res = res < 0 ? res : -ENOSPC;
+        }
+        sync_then(res);
+    };
+    if (!m_io.pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), at, whole_then))
+        whole_then(-EIO);
 }
 
 void outbox::written(int64_t res, uint64_t upto, bool synced)
@@ -343,7 +360,9 @@ void outbox::written(int64_t res, uint64_t upto, bool synced)
     });
     for (auto& cb : ready)
         cb();
-    kick();
+    // What a failed write put back is written with the next record, not at once over and over while the disk is full.
+    if (res >= 0)
+        kick();
     maybe_rotate();
 }
 
