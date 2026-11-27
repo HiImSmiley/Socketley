@@ -323,6 +323,23 @@ struct first_slice final : query_slice
     }
 };
 
+// What a query came to, as the API says it; it reads the result alone, so any thread that owns that may write it.
+void answer_written(bool ok, const query_result& r, const query_error& err, bool text, api_reply& out)
+{
+    if (!ok)
+        return fail(out, text, status_of(err.type), err.type.empty() ? "execution" : err.type, err.message);
+    out.status = 200;
+    if (text)
+    {
+        out.type = "text/plain; charset=utf-8";
+        result_text(r, out.body);
+        return;
+    }
+    out.body = "{\"status\":\"success\",\"data\":";
+    render_json(r, out.body);
+    out.body += '}';
+}
+
 }   // namespace
 
 struct metrics_run::sliced_query final : query_slice
@@ -338,13 +355,23 @@ struct metrics_run::sliced_query final : query_slice
     bool ok{false};
     std::mutex mu;
     std::condition_variable cv;
-    // Whose turn it is, the query's thread's or the loop's, and whether the query has its answer.
-    bool query_turn{false}, done{false};
+    // Whose turn it is, the query's thread's or the loop's; whether the query is evaluated and its answer being
+    // written, which needs no turn; and whether it is written.
+    bool query_turn{false}, writing{false}, done{false};
+    // The answer as the API says it, written on the query's thread.
+    api_reply out;
     std::atomic<bool> cancel{false};
     std::chrono::steady_clock::time_point slice_end;
     std::thread th;
 
     sliced_query(series_source& src, const query_limits& lim) : eng(src, lim) { eng.limits().slice = this; }
+
+    // The loop waits for the whole slice, so the store is as still for a range's helpers as for the query's thread.
+    bool shares() const override { return true; }
+    bool over() const override
+    {
+        return cancel.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= slice_end;
+    }
 
     const char* pause_point() override
     {
@@ -369,21 +396,45 @@ struct metrics_run::sliced_query final : query_slice
         slice_end = std::chrono::steady_clock::now() + slice_time;
         if (!cancel.load(std::memory_order_relaxed))
             ok = range ? eng.eval_range(q, start, end, step, r, err) : eng.eval_instant(q, t, r, err);
+        // What it came to is the query's own by now and asks nothing of the store, so a long answer is written out
+        // beside the loop rather than on it: 100,000 series of an hour are 800 MB of JSON and took the loop 1.8 s.
+        // A short one is written within the turn, which costs the loop less than asking again for it would.
+        size_t points = 0;
+        for (const auto& one : r.series)
+            points += one.points.size();
+        const bool beside = ok && points > 65536;
+        if (!beside)
+            answer_written(ok, r, err, text, out);
+        {
+            std::lock_guard lk(mu);
+            writing = beside;
+            done = !beside;
+            query_turn = false;
+            cv.notify_all();
+        }
+        if (!beside)
+            return;
+        answer_written(ok, r, err, text, out);
         std::lock_guard lk(mu);
         done = true;
-        query_turn = false;
         cv.notify_all();
     }
 
-    // The loop's side: the query runs until its slice is over or it is done, and the loop waits for that.
-    void slice()
+    // The loop's side: the query runs until its slice is over or it is evaluated, and the loop waits for that; while
+    // its answer is written the loop waits only where `to_end` says so.  Where the query is after it.
+    enum class at : uint8_t { evaluating, writing, done };
+    at slice(bool to_end = false)
     {
         std::unique_lock lk(mu);
-        if (done)
-            return;
-        query_turn = true;
-        cv.notify_all();
-        cv.wait(lk, [this] { return !query_turn; });
+        if (!done && !writing)
+        {
+            query_turn = true;
+            cv.notify_all();
+            cv.wait(lk, [this] { return !query_turn; });
+        }
+        if (to_end)
+            cv.wait(lk, [this] { return done; });
+        return done ? at::done : writing ? at::writing : at::evaluating;
     }
 };
 
@@ -408,12 +459,12 @@ void metrics_run::begin_sliced(std::shared_ptr<sliced_query> job, api_reply& out
     arm_sliced();
 }
 
-void metrics_run::arm_sliced()
+void metrics_run::arm_sliced(std::chrono::microseconds wait)
 {
     if (m_sliced_armed || m_sliced.empty() || m_stopped)
         return;
     // A short wait, not none: what the ring has for the other clients is taken between two slices.
-    m_sliced_armed = m_io.after(std::chrono::microseconds(100), [this](int64_t) {
+    m_sliced_armed = m_io.after(wait, [this](int64_t) {
         m_sliced_armed = false;
         if (!m_stopped)
             pump_sliced();
@@ -430,15 +481,16 @@ void metrics_run::pump_sliced()
     const auto c = job->conn.lock();
     if (!job->by_call && (!c || c->dead))
         job->cancel.store(true, std::memory_order_relaxed);
-    job->slice();
-    if (!job->done)
+    if (const auto at = job->slice(); at != sliced_query::at::done)
     {
+        // One whose answer is being written wants nothing of the loop but to be asked again.
+        const bool idle = at == sliced_query::at::writing && m_sliced.empty();
         m_sliced.push_back(job);
-        return arm_sliced();
+        return arm_sliced(idle ? std::chrono::microseconds(1000) : std::chrono::microseconds(100));
     }
     job->th.join();
-    api_reply out;
-    answer_query(job->ok, job->r, job->err, job->eng.last_stats(), job->text, out);
+    api_reply& out = job->out;
+    pages_read(job->eng.last_stats());
     m_store.forget_labels();
     if (job->by_call)
     {
@@ -462,31 +514,24 @@ void metrics_run::end_sliced()
     for (const auto& job : m_sliced)
     {
         job->cancel.store(true, std::memory_order_relaxed);
-        while (!job->done)
-            job->slice();
+        while (job->slice(true) != sliced_query::at::done) {}
         job->th.join();
     }
     m_sliced.clear();
 }
 
-void metrics_run::answer_query(bool ok, const query_result& r, const query_error& err, const query_stats& st, bool text,
-                               api_reply& out)
+void metrics_run::pages_read(const query_stats& st)
 {
     // A read over much of the store left its pages mapped in this process, a dashboard's 36 MB of 100,000 series.
     if (st.raw_samples + st.tier_points >= (1u << 20))
         m_store.let_go_pages();
-    if (!ok)
-        return fail(out, text, status_of(err.type), err.type.empty() ? "execution" : err.type, err.message);
-    if (text)
-    {
-        out.status = 200;
-        out.type = "text/plain; charset=utf-8";
-        result_text(r, out.body);
-        return;
-    }
-    std::string d;
-    render_json(r, d);
-    success(out, d);
+}
+
+void metrics_run::answer_query(bool ok, const query_result& r, const query_error& err, const query_stats& st, bool text,
+                               api_reply& out)
+{
+    pages_read(st);
+    answer_written(ok, r, err, text, out);
 }
 
 void metrics_run::api_query(const api_params& p, api_reply& out, bool text, bool range)

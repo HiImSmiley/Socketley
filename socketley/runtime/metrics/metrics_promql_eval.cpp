@@ -1,5 +1,8 @@
 #include <sched.h>
+#include <atomic>
+#include <condition_variable>
 #include <exception>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -13,6 +16,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <unordered_map>
 #include "../../shared/util/transparent_string.h"
@@ -1234,49 +1238,117 @@ value evaluator::range_call(const expr_node& e)
         ++m_stats.raw_selectors;
     // A range over many series reads them on every core the runtime has: decoding is most of what a dashboard's query
     // costs, the loop waits on the query anyway, and nothing is appended meanwhile.
-    // Not a query that gives the loop back between its series: its helpers would hold the loop for all of them.
+    // A query that gives the loop back does so with its helpers at rest: each stops at the series it is on when the
+    // slice is over, so the store is read only while the loop waits; one tried on the loop for a slice starts none.
     if (!s && !per_step && f != fn::absent_over_time && f != fn::quantile_over_time && ids.size() >= parallel_min &&
-        m_src.concurrent_samples() && !m_lim.slice)
+        m_src.concurrent_samples())
         if (const unsigned threads = query_threads(); threads > 1)
         {
-            std::vector<double> mat(ids.size() * m_n, hole());
-            charge(mat.size());
+            // Tried on the loop it would read them there alone for its slice and begin again: it begins again now.
+            if (m_lim.slice && !m_lim.slice->shares())
+                throw eval_fail{"slice", "the query was ended before it was answered"};
+            // Each row is filled by the thread that reads it, so the pages are first touched on every core and not
+            // by the query's thread alone while the loop waits.
+            const size_t cells = ids.size() * m_n;
+            const std::unique_ptr<double[]> mat(new double[cells]);
+            charge(cells);
             std::vector<uint64_t> reads(threads), works(threads);
             std::vector<std::exception_ptr> failed(threads);
-            const auto part = [&](unsigned w) {
+            const query_slice* const slice = m_lim.slice;
+            // A series at a time to whichever thread is free, so a slice ends within one series' row.
+            std::atomic<size_t> next{0};
+            const auto part = [&](unsigned w, std::vector<sample>& smp, std::vector<double>& rs) {
                 try
                 {
-                    std::vector<sample> smp;
-                    std::vector<double> rs;
-                    const size_t a = ids.size() * w / threads, b = ids.size() * (w + 1) / threads;
-                    for (size_t i = a; i < b; ++i)
-                        raw_row(f, ids[i], t0, t1, range, arg, smp, rs, mat.data() + i * m_n, reads[w], works[w]);
+                    while (!(slice && slice->over()))
+                    {
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= ids.size())
+                            break;
+                        double* const cell = mat.get() + i * m_n;
+                        std::fill_n(cell, m_n, hole());
+                        raw_row(f, ids[i], t0, t1, range, arg, smp, rs, cell, reads[w], works[w]);
+                    }
                 }
                 catch (...)
                 {
                     failed[w] = std::current_exception();
+                    next.store(ids.size(), std::memory_order_relaxed);
                 }
             };
-            std::vector<std::thread> helpers;
-            helpers.reserve(threads - 1);
+            // The helpers read one round with the query's thread and rest until the next, which is the next slice.
+            struct crew
+            {
+                std::mutex mu;
+                std::condition_variable cv;
+                uint64_t round{0};
+                size_t busy{0};
+                bool quit{false};
+                std::vector<std::thread> helpers;
+                ~crew()
+                {
+                    {
+                        std::lock_guard lk(mu);
+                        quit = true;
+                    }
+                    cv.notify_all();
+                    for (auto& h : helpers)
+                        h.join();
+                }
+            } cr;
+            const auto helper = [&](unsigned w) {
+                std::vector<sample> smp;
+                std::vector<double> rs;
+                for (uint64_t seen = 0;;)
+                {
+                    {
+                        std::unique_lock lk(cr.mu);
+                        cr.cv.wait(lk, [&] { return cr.quit || cr.round != seen; });
+                        if (cr.quit)
+                            return;
+                        seen = cr.round;
+                    }
+                    part(w, smp, rs);
+                    {
+                        std::lock_guard lk(cr.mu);
+                        --cr.busy;
+                    }
+                    cr.cv.notify_all();
+                }
+            };
+            cr.helpers.reserve(threads - 1);
             for (unsigned w = 1; w < threads; ++w)
             {
-                // A thread that cannot be had leaves its part to this one, as the started ones must be joined.
+                // A thread that cannot be had leaves its series to the others.
                 try
                 {
-                    helpers.emplace_back(part, w);
+                    cr.helpers.emplace_back(helper, w);
                 }
                 catch (const std::system_error&)
                 {
-                    part(w);
+                    break;
                 }
             }
-            part(0);
-            for (auto& h : helpers)
-                h.join();
-            for (const auto& e : failed)
-                if (e)
-                    std::rethrow_exception(e);
+            for (;;)
+            {
+                {
+                    std::lock_guard lk(cr.mu);
+                    ++cr.round;
+                    cr.busy = cr.helpers.size();
+                }
+                cr.cv.notify_all();
+                part(0, m_sc.samples, m_sc.resets);
+                {
+                    std::unique_lock lk(cr.mu);
+                    cr.cv.wait(lk, [&] { return cr.busy == 0; });
+                }
+                for (const auto& e : failed)
+                    if (e)
+                        std::rethrow_exception(e);
+                if (next.load(std::memory_order_relaxed) >= ids.size())
+                    break;
+                pause();
+            }
             uint64_t work = 0;
             for (unsigned w = 0; w < threads; ++w)
             {
@@ -1285,8 +1357,13 @@ value evaluator::range_call(const expr_node& e)
             }
             tick(work + ids.size() * m_n);
             for (size_t i = 0; i < ids.size(); ++i)
-                put(ids[i], mat.data() + i * m_n);
-            release(mat.size());
+            {
+                put(ids[i], mat.get() + i * m_n);
+                // The rows are folded or kept on the query's thread alone, which gives the loop back between them too.
+                if (slice && (i & 63) == 63)
+                    pause();
+            }
+            release(cells);
             ids.clear();
         }
     for (uint32_t id : ids)

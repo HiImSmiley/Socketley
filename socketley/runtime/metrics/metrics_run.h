@@ -5,6 +5,7 @@
 // Every sample carries the time its tick was due, not the time it was read, so a series' samples lie exactly an
 // interval apart and compress to a bit or two each.
 #include <cstdint>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -131,13 +132,15 @@ private:
     // What a query came to, as the API says it.
     void answer_query(bool ok, const query_result& r, const query_error& err, const query_stats& st, bool text,
                       api_reply& out);
+    // The pages a query's read left mapped let go, where it read much of the store.
+    void pages_read(const query_stats& st);
     // A query that outran its slice on the loop: it goes on on a thread of its own, which runs only while the loop
     // waits for it and gives the loop back every slice, so the store is read by one of the two at any moment.
     struct sliced_query;
     void begin_sliced(std::shared_ptr<sliced_query> job, api_reply& out);
     // One slice of the query whose turn it is, and its answer once it has one.
     void pump_sliced();
-    void arm_sliced();
+    void arm_sliced(std::chrono::microseconds wait = std::chrono::microseconds(100));
     void end_sliced();
     std::deque<std::shared_ptr<sliced_query>> m_sliced;
     bool m_sliced_armed{false};

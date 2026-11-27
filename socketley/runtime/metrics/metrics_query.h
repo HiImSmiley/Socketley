@@ -18,6 +18,10 @@ struct query_slice
 {
     virtual ~query_slice() = default;
     virtual const char* pause_point() = 0;
+    // Whether a range's series may be read on threads beside the query's own while its slice lasts.
+    virtual bool shares() const { return false; }
+    // Whether the slice's time is over, which those threads ask after each series and stop at.
+    virtual bool over() const { return false; }
 };
 
 struct query_limits
