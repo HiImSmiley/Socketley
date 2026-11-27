@@ -90,6 +90,15 @@ Three more come with the fleet:
 
 ### Fixed
 
+- `stop` answers once the runtime's workers have exited (three seconds at most, inside the CLI's five), where it
+  answered while they were still closing their files: a stream's last seal could cut what was written into its log
+  after the stop, and a copy of a runtime's data taken right after `stop` raced its last writes;
+- a stream answers OffsetFetch with `UNSTABLE_OFFSET_COMMIT` for a partition whose offsets a transaction still holds,
+  where the client asks for stable offsets (librdkafka's `read_committed`); it gave the offsets of before the
+  transaction, and a consumer-transform-producer started there read its input again;
+- the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
+  that runtime's name, not at every start of a daemon without a delegated cgroup.
+
 - `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
   `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
   old one until it started again.
@@ -1215,6 +1224,12 @@ Three more come with the fleet:
   backpressure per stream); SMB over QUIC runs on it.
 
 ### Changed
+
+- without `--acl`, a Kafka Streams group may delete what it has committed past of its own repartition topics
+  (DeleteRecords, as Kafka Streams does every `repartition.purge.interval.ms`), where only an admin account could and
+  those topics grew without end: asked by a login a member of the group has, from its address, of a topic named
+  `<application.id>-<name>-repartition` that the group's topology lists. Anything else, its changelog topics
+  included, stays an admin account's.
 
 - **`stats` and `ps --json` say what a client changed a moment ago**: they asked the daemon's copy of a worker's
   figures, published at most every 250 ms, so a count read right after a client's request was the one of before.

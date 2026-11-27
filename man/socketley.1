@@ -23388,6 +23388,15 @@ line ending in
 or an admin of the
 .BR \-\-idp .
 Where a client connects from makes it no admin.
+One DeleteRecords is not:
+a Kafka Streams group's own purge of its repartition topics up to its commit.
+It is taken where every one of these holds, at the group's coordinator: the
+client is signed in as a member of the group now is, from that member's
+address; the topic is named
+.IR <application.id> \- <name> \-repartition
+and is a repartition topic of the topology the group registered; and the
+records deleted are ones the group has committed past.
+Anything else, a changelog topic included, stays an admin account's.
 .PP
 AlterUserScramCredentials gives users of SCRAM-SHA-256 and -512 beside the
 .B \-\-users
