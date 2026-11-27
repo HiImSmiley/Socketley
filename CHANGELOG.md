@@ -89,6 +89,13 @@ Three more come with the fleet:
   what the node's replicas use, which an older leader refuses.
 
 ### Fixed
+
+- `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
+  `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
+  old one until it started again.
+- `socketley cluster scale` outside the range of a `--replicas <n>..<max>` runtime is
+  refused: it was taken, and the cluster's own snapshot then refused the count, so a
+  node started again from it read nothing (found by `fuzz_cluster_ops`).
 - **A client that signs in with a certificate is answered when it comes back**: a listener that asks for client
   certificates (a server's, a cache's, an mqtt broker's or a stream's `--ca`, a proxy's `--client-ca`) answered every
   client that returned with the session of its last connection with a fatal `internal_error` alert, over TLS 1.2 and
