@@ -94,6 +94,12 @@ std::function<void()>& spawn_hook()
     return hook;
 }
 
+std::function<void(proxy_supervisor*)>& death_hook()
+{
+    static std::function<void(proxy_supervisor*)> hook;
+    return hook;
+}
+
 std::string self_exe()
 {
     char buf[4096];
@@ -1290,10 +1296,6 @@ bool proxy_supervisor::await_direct(uint64_t ticket,
 
         sweep_deadlines();
 
-        // A child that died owes nothing, and waiting out the deadline for a
-        // corpse is the difference between a refusal and a hang.
-        if (check_liveness())
-            continue;
         // An answer not waited for any longer frees the one slot: left taken, every later command for this child was
         // told it is busy, for as long as the child lived.
         const auto give_up = [this] {
@@ -1301,6 +1303,9 @@ bool proxy_supervisor::await_direct(uint64_t ticket,
             m_direct_done   = false;
             return false;
         };
+        // A child that died owes nothing, and neither does its replacement, which was never asked.
+        if (check_liveness())
+            return give_up();
         if (m_control_fd < 0)
             return give_up();
 
@@ -1781,6 +1786,11 @@ void proxy_supervisor::set_spawn_hook(std::function<void()> hook)
     spawn_hook() = std::move(hook);
 }
 
+void proxy_supervisor::set_death_hook(std::function<void(proxy_supervisor*)> hook)
+{
+    death_hook() = std::move(hook);
+}
+
 std::string proxy_supervisor::who() const
 {
     std::string w = "runtime '";
@@ -1816,6 +1826,8 @@ bool proxy_supervisor::check_liveness()
     close_control();
     m_in.clear();
     m_part.clear();
+    if (death_hook())
+        death_hook()(this);
 
     // Every request handed to the dead child went with it, its answer included, so each is answered now and not
     // at the parked deadline thirty seconds on; a sibling shard waiting on them also waits to switch to its link.

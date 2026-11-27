@@ -392,6 +392,9 @@ public:
     // for want of children starts again before the child runs a line of Lua.
     static void set_spawn_hook(std::function<void()> hook);
 
+    // Who to tell that a child was reaped, by a tick or by a wait, before its replacement is forked.
+    static void set_death_hook(std::function<void(proxy_supervisor*)> hook);
+
     // Called on every turn of a wait for one child's direct answer (await_direct), with that child's supervisor:
     // the daemon drains every other one there, since a crossing the waited-for child makes to another runtime is
     // relayed by the daemon until their peer link exists, and its answer comes on the other's socket.

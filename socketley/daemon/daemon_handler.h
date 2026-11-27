@@ -676,6 +676,8 @@ private:
 
         std::string op;
         std::string name;
+        // The runtime whose worker asks.
+        std::string asker;
         std::string config;
     };
 
@@ -708,7 +710,15 @@ private:
     // back, so a worker waiting on the answer does not sit until its own
     // deadline.
     void queue_map_request(uint64_t ticket, int reply_fd, std::string op,
-                           std::string name, std::string config);
+                           std::string name, std::string config, std::string asker);
+
+    // A worker was reaped: its runtime's routes are forgotten on the loop's next turn, whoever reaped it.
+    void note_worker_death(proxy_supervisor* dead);
+    void serve_route_deaths();
+    bool route_death_pending(std::string_view name) const;
+    std::vector<std::string> m_route_deaths;
+    io_request               m_death_defer_req{};
+    bool                     m_death_defer_armed{false};
 
     // ── route_relay::sink ──────────────────────────────────────────────────
     //

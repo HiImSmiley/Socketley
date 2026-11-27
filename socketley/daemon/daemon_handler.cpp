@@ -810,6 +810,7 @@ bool daemon_handler::setup()
 
     // A fork restarts the sweep that stopped for want of children, before the child has run a line of Lua.
     proxy_supervisor::set_spawn_hook([this] { start_deadline_timer(); });
+    proxy_supervisor::set_death_hook([this](proxy_supervisor* dead) { note_worker_death(dead); });
     // While one worker is waited for, the others are drained, once at a time (a wait inside that drain does not
     // drain again): what the waited-for worker asks of another runtime is relayed here until their link exists.
     proxy_supervisor::set_wait_hook([this](proxy_supervisor* waiting) {
@@ -934,6 +935,7 @@ void daemon_handler::teardown()
     }
     // The deadline sweep the same way and for the same reasons, with the hook that would re-arm it gone first.
     proxy_supervisor::set_spawn_hook(nullptr);
+    proxy_supervisor::set_death_hook(nullptr);
     proxy_supervisor::set_wait_hook(nullptr);
     if (m_deadline_pending && !m_torn_down)
         if (!m_loop.submit_timeout_remove(&m_deadline_req)) {}
@@ -1044,6 +1046,12 @@ void daemon_handler::on_cqe(struct io_uring_cqe* cqe)
                 m_series_defer_armed = false;
                 if (!m_torn_down)
                     serve_series_pulls();
+            }
+            else if (req == &m_death_defer_req)
+            {
+                m_death_defer_armed = false;
+                if (!m_torn_down)
+                    serve_route_deaths();
             }
             break;
         case op_timeout:
@@ -9627,8 +9635,41 @@ bool daemon_handler::open(std::string_view target, const conn_ref& ref,
     return true;
 }
 
+void daemon_handler::note_worker_death(proxy_supervisor* dead)
+{
+    const runtime_instance* p = dead ? dead->placeholder() : nullptr;
+    if (m_torn_down || !p)
+        return;
+    if (!route_death_pending(p->get_name()))
+        m_route_deaths.emplace_back(p->get_name());
+    // Not here: forget() runs on_disconnect, and this is inside the wait or the tick that reaped the child.
+    if (m_death_defer_armed)
+        return;
+    m_death_defer_req   = {this, nullptr, -1, 0, op_nop};
+    m_death_defer_armed = m_loop.submit_nop(&m_death_defer_req);
+}
+
+void daemon_handler::serve_route_deaths()
+{
+    std::vector<std::string> batch;
+    batch.swap(m_route_deaths);
+    for (const auto& n : batch)
+        route_relay::forget(&m_manager, n);
+}
+
+bool daemon_handler::route_death_pending(std::string_view name) const
+{
+    return std::find(m_route_deaths.begin(), m_route_deaths.end(), name) != m_route_deaths.end();
+}
+
 bool daemon_handler::admit(std::string_view target, std::string& err)
 {
+    // A route opened before a dead worker's routes are forgotten would be forgotten with them, on one side alone.
+    if (route_death_pending(target))
+    {
+        err = "\"" + std::string(target) + "\" is not running";
+        return false;
+    }
     // Reached only when the target is not in this process, so the daemon
     // decides from the map -- and the three refusals are worded exactly as the
     // in-process path words them, because a script must not be able to tell
@@ -9753,7 +9794,7 @@ void daemon_handler::serve_series_pulls()
 
 void daemon_handler::queue_map_request(uint64_t ticket, int reply_fd,
                                        std::string op, std::string name,
-                                       std::string config)
+                                       std::string config, std::string asker)
 {
     // A daemon on its way down will not come back round, so a parked request
     // would be answered by nothing and the worker would wait out its whole
@@ -9766,7 +9807,7 @@ void daemon_handler::queue_map_request(uint64_t ticket, int reply_fd,
         return;
     }
 
-    m_map_queue.push_back({ticket, reply_fd, std::move(op), std::move(name),
+    m_map_queue.push_back({ticket, reply_fd, std::move(op), std::move(name), std::move(asker),
                            std::move(config)});
 
     // Inside a wait for a worker, served here rather than deferred, because
@@ -9815,7 +9856,11 @@ void daemon_handler::serve_map_requests()
     {
         std::string err;
         bool parked = false;
-        const bool ok = serve_map_request(q.op, q.name, q.config, err, parked);
+        // The asker's own death not yet forgotten: the route it asks for would be released at its target with the old ones.
+        const bool stale = q.op == "route" && route_death_pending(q.asker);
+        if (stale)
+            err = "\"" + q.asker + "\" is not running";
+        const bool ok = !stale && serve_map_request(q.op, q.name, q.config, err, parked);
         if (parked)
         {
             m_deferred_starts.push_back({{q.name}, [this, ticket = q.ticket, reply_fd = q.reply_fd,
@@ -10668,11 +10713,11 @@ void daemon_handler::reconcile_proxy_workers()
 
         // The four map calls, recorded here and served a turn later, with
         // `this` outliving every supervisor it is installed on.
-        sup->set_map_handler([this](uint64_t ticket, int reply_fd,
-                                    std::string op, std::string n,
-                                    std::string cfg)
+        sup->set_map_handler([this, name](uint64_t ticket, int reply_fd,
+                                          std::string op, std::string n,
+                                          std::string cfg)
                              { queue_map_request(ticket, reply_fd, std::move(op),
-                                                 std::move(n), std::move(cfg)); });
+                                                 std::move(n), std::move(cfg), name); });
 
         // Only shard 0 is the request sink, because a cross-runtime request
         // expects one answer and any shard can serve one -- a request is
@@ -11253,9 +11298,6 @@ void daemon_handler::check_managed_health()
     // The children first -- liveness, then whatever they have reported -- both
     // before the managed-runtime sweep, which can return early.
     bool routes_moved = false;
-    // Names whose child was found dead on this tick; see the fan-out below the
-    // loop for why they are collected rather than acted on in place.
-    std::vector<std::string> died;
 
     for (auto& [worker_name, shards] : m_proxy_workers)
     for (auto& sup : shards)
@@ -11293,15 +11335,12 @@ void daemon_handler::check_managed_health()
                 if (auto* inst = m_manager.get(worker_name))
                     m_persistence->save_runtime(inst);
 
-            // And every route in or out of it, because a restarted worker
-            // comes back with an empty connection table -- collected rather
-            // than fanned out here, since forget() runs on_disconnect and a
-            // script may remove a runtime from the map this loop walks.
-            died.push_back(worker_name);
         }
     }
-    for (const auto& n : died)
-        route_relay::forget(&m_manager, n);
+    // And every route in or out of a runtime whose child died, on this tick or in a wait since the last, because a
+    // restarted worker comes back with an empty connection table -- noted by the death hook rather than fanned out
+    // in the loop, since forget() runs on_disconnect and a script may remove a runtime from the map it walks.
+    serve_route_deaths();
 
     poll_proxy_workers();
     reconcile_proxy_workers();
