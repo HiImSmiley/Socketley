@@ -130,6 +130,8 @@ private:
     bool m_running{false};
     bool m_in_data{false};
     bool m_inited{false};
+    // The channel ended by the session (a length that cannot be one): nothing the client sends after is a request.
+    bool m_ended{false};
     std::map<uint32_t, handle_state> m_handles;
     uint32_t m_next_handle{1};
 };

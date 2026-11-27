@@ -134,6 +134,11 @@ session::~session()
 
 void session::data(std::string_view bytes)
 {
+    // A channel the session ended takes nothing more: what a client sends after its bad length would be read from
+    // the middle of a packet, and requests made of the bytes there carried out (fuzz_sftp: two SYMLINKs no client
+    // sent made two files).
+    if (m_ended)
+        return;
     m_in.append(bytes);
     size_t at = 0;
     while (m_in.size() - at >= 4)
@@ -141,8 +146,9 @@ void session::data(std::string_view bytes)
         const uint32_t len = bytes::load_be32(m_in.data() + at);
         if (len < 5 || len > max_packet + 1024)
         {
-            // Nothing after a length that cannot be one is a packet: the channel ends.
+            // Nothing after a length that cannot be one is a packet: the channel ends, for this data and all after.
             m_in.clear();
+            m_ended = true;
             m_out.exit(1);
             return;
         }

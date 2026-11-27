@@ -405,3 +405,48 @@ TEST_CASE("a client that asks for more than it reads is answered only so far")
     CHECK(bytes == static_cast<size_t>(reads) * chunk);
     CHECK(a.out->pending() == 0);
 }
+
+TEST_CASE("an SFTP channel that a bad length ended takes no request the client sends after it")
+{
+    rig a;
+    a.store.objects["big"] = std::string(4u << 20, 'x');
+    // A window of one MiB the client never opens again, and READs whose answers are more: the end waits behind what
+    // the client has not read, and the channel's EOF with it, so the connection layer still hands the session data.
+    a.signed_in_sftp(1u << 20);
+    wire_writer o;
+    o.u32(20);
+    o.string("/files/big");
+    o.u32(1);
+    o.u32(0);
+    a.fx(3, o.out());
+    uint8_t type = 0;
+    std::string rest;
+    REQUIRE(a.answer(type, rest));
+    REQUIRE(type == 102);
+    wire_reader hr(rest);
+    hr.u32();
+    const std::string handle(hr.string());
+    for (uint32_t i = 0; i < 8; ++i)
+    {
+        wire_writer r;
+        r.u32(100 + i);
+        r.string(handle);
+        r.u64(uint64_t{i} * storage::sftp::session::max_io);
+        r.u32(storage::sftp::session::max_io);
+        a.fx(5, r.out());
+    }
+    // A length of zero, which no packet has: the session ends the channel.
+    wire_writer bad;
+    bad.byte(msg_channel_data);
+    bad.u32(0);
+    bad.string(std::string_view("\0\0\0\0", 4));
+    a.send(bad.out());
+    // A whole MKDIR after it, as a client that goes on sending would: not made.
+    wire_writer w;
+    w.u32(7);
+    w.string("/files/after");
+    w.u32(0);
+    a.fx(14, w.out());
+    CHECK(a.store.objects.count("after/") == 0);
+    CHECK(a.store.objects.size() == 1);
+}
