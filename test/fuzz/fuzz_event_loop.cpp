@@ -385,6 +385,8 @@ enum arm_kind : uint8_t
     A_READ_FIXED, A_WRITE_FIXED, A_MSHOT_FIXED, A_PROVIDED_FIXED,
     A_SPLICE, A_FILE_READ, A_CONNECT, A_POLL,
     A_READ_FIXED_BUF, A_WRITE_FIXED_BUF,
+    // file_io's space given to a file (IORING_OP_FALLOCATE), last so the kinds before keep their numbers.
+    A_FALLOCATE,
     A_KIND_COUNT
 };
 
@@ -1045,6 +1047,10 @@ bool do_arm(world& w, int ri, uint8_t kind, uint8_t a, uint8_t b, bool in_handle
         case A_FILE_READ:
             ty = op_file_read; t1 = raw_t(fd);
             ok = w.loop->submit_file_read(fd, w.iobuf, 64, 0, &r.req);
+            break;
+        case A_FALLOCATE:
+            ty = op_file_fallocate; t1 = raw_t(fd);
+            ok = w.loop->submit_fallocate(fd, 0, 0, 64, &r.req);
             break;
         case A_CONNECT:
             w.addr = {}; w.addr.sin_family = AF_INET;
