@@ -10,6 +10,7 @@
 #   * an aborted record shown to read_committed, a committed one hidden, or one shown before its marker
 #   * a zombie producer's write taken after it was fenced
 #   * offsets committed in an aborted transaction applied
+#   * a transaction's offsets not yet marked given to read_committed as none (UNSTABLE_OFFSET_COMMIT not said)
 #   * ListOffsets latest past an open transaction for read_committed (the LSO not held)
 #   * a transaction coordinator that forgets a prepared transaction across a restart (hanging transactions)
 set -uo pipefail
@@ -154,6 +155,16 @@ t.begin_transaction()
 for m in msgs:
     t.produce("out", b"T" + m.value(), partition=m.partition())
 t.send_offsets_to_transaction(cons.position(cons.assignment()), cons.consumer_group_metadata())
+# Held for the open transaction, the offsets are unstable to a read_committed client (librdkafka asks RequireStable):
+# it is told so and asks again until its time is up, where an answer of no offset would have it start from the
+# beginning (before, -1001 came back at once; after the EndTxn's answer, until the marker was written, as well).
+peek = ck.Consumer({"bootstrap.servers": B, "group.id": g, "isolation.level": "read_committed"})
+try:
+    seen = [(tp.partition, tp.offset) for tp in peek.committed(cons.assignment(), 3)]
+except ck.KafkaException as ex:
+    seen = ex.args[0].name()
+peek.close()
+check("an open transaction's offsets are unstable to a read_committed client, not none", seen == "_TIMED_OUT", seen)
 t.commit_transaction(30)
 committed = cons.committed(cons.assignment(), 10)
 check("a committed transaction's offsets are the group's", sum(max(tp.offset, 0) for tp in committed) == 6, [(tp.partition, tp.offset) for tp in committed])
