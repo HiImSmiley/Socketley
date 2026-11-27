@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Sixteen refusals are new, and a setup that relied on what they refuse needs a change:
+Twenty-seven refusals are new, and a setup that relied on what they refuse needs a change:
 
 - a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
   `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
@@ -32,9 +32,6 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - a search key held to index patterns is held to them on `/render-template`, `POST /indexes/<uid>/fields` and
   `GET /tasks/events` too, and `documents/edit` by a key that is not the master key edits only the documents its
   `_acl` tokens open and leaves every `_acl` as it was;
-Six refusals are new, and a setup that relied on what they refuse needs a change:
-Thirteen refusals are new, and a setup that relied on what they refuse needs a change:
-
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
 - the web interface, `?zip`, a drive's folder COPY and the media pages refuse an
@@ -66,7 +63,6 @@ Thirteen refusals are new, and a setup that relied on what they refuse needs a c
   `--clients` alone (`403` for a token made for a resource server or for an
   application known only by its metadata address), and one account holds at most
   64 authorization codes that were not exchanged yet (`temporarily_unavailable`);
-  sent the bytes;
 - a storage's FTP port (`--ftp`, `--ftps`) takes a password in the clear only from
   this machine and private networks, shows such a session only the shares whose
   `from` names it and the guest shares, takes PORT and EPRT only to the client's own
@@ -80,28 +76,28 @@ Thirteen refusals are new, and a setup that relied on what they refuse needs a c
   (without a share file: every bucket, from private networks only), and writes only
   where `write = *`; an SMB Security Descriptor set or given at a create is refused
   (STATUS_ACCESS_DENIED) unless it says what the rights already do, and
-  `versions = off` in a share file is refused as not taken yet.
+  `versions = off` in a share file is refused as not taken yet;
 - a storage runtime gives its users and their passwords' hashes (storage_rpc's
   `users`) to the daemon and to idp runtimes alone; another runtime's script that
-  asked for them is answered `AccessDenied`.
+  asked for them is answered `AccessDenied`;
 - over NFS (`--nfs`) a share is offered only to a client whose certificate `--ca`
   verified (as the user `tls_user` maps its name to) or, from the addresses its
   `from` names, as its `squash` user: the uid AUTH_SYS claims is shown, never
   trusted; a share file with `squash` but no `from` is refused, and so is a call
-  of any other flavor than AUTH_SYS or AUTH_NONE (AUTH_TOOWEAK).
+  of any other flavor than AUTH_SYS or AUTH_NONE (AUTH_TOOWEAK);
 - over SFTP (`--sftp`) there is no shell, terminal, X11, agent or port forwarding:
   a shell asked for is told so on stderr and ended; neither `ssh-rsa` over SHA-1
   nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
   failed sign-ins end the connection. `protocols` names smb, nfs, sftp, ftp and
-  webdav.
+  webdav;
 - over SFTP a connection has 120 seconds to sign in, as sshd's LoginGraceTime, and
   is closed after them; before the sign-in a client that sends more than sixteen
-  messages without waiting for an answer is disconnected.
+  messages without waiting for an answer is disconnected;
 - a share file's switches are bare words on their own line: `guest`, `read_only`,
   `persistent`, `hide_dot`, `home`, `mesh_login`, and `no-av`, `no-browseable`,
   `no-recycle_name`, `no-audit` for what is on without them; `= on`, `= off`, `= yes`,
   `= no`, `= true` and `= false` are refused with the line and the word to write,
-  and so is `= off` for `worm`, `recycle` and `bind_user` (leave the line out).
+  and so is `= off` for `worm`, `recycle` and `bind_user` (leave the line out);
 - over SFTP the NIST curves are no longer offered: no `ecdh-sha2-nistp256/384`
   key exchange and no ECDSA P-256 host key (ML-KEM-768 with X25519, X25519, and
   Ed25519 and RSA host keys remain). A client that speaks only the NIST curves is
