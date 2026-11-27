@@ -5567,6 +5567,11 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
             missed();
             return refuse(err::sasl_authentication_failed, "the delegation token expired");
         }
+        if (!token_owner_stands(t->owner))
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, "the delegation token's owner has no account any more");
+        }
         // The token's owner is who the connection acts as, until the token expires.
         const auto [type, owner] = principal_parts(t->owner);
         (void)type;

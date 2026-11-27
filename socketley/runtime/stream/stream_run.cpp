@@ -860,7 +860,8 @@ void stream_run::tick()
             const bool account_changed =
                 kc.authed && kc.account_from && kc.account_from != from_idp && kc.principal.starts_with("User:") &&
                 (kc.account_from == from_token
-                     ? !m_tokens.by_id(kc.token_id) || m_tokens.by_id(kc.token_id)->expiry_ms <= wall_now
+                     ? !m_tokens.by_id(kc.token_id) || m_tokens.by_id(kc.token_id)->expiry_ms <= wall_now ||
+                           !token_owner_stands(m_tokens.by_id(kc.token_id)->owner)
                      : account_print(std::string_view(kc.principal).substr(5), kc.account_from) != kc.account_print);
             if ((!kc.authed && now - kc.opened_ms > 10000) || (kc.session_ends_ms && wall_now > kc.session_ends_ms) ||
                 (!kc.idp_sub.empty() && m_idp && !m_idp->holds(kc.idp_sub, kc.idp_signed_in_ms, kc.idp_sid, admin)) ||
@@ -3052,6 +3053,15 @@ uint64_t stream_run::account_print(std::string_view user, uint8_t from) const
     }
     // Never 0, which says the line is gone.
     return std::hash<std::string>{}(out) | 1;
+}
+
+bool stream_run::token_owner_stands(const std::string& owner) const
+{
+    const auto [type, name] = principal_parts(owner);
+    (void)type;
+    if (account_print(name, from_users) || account_print(name, from_keys) || account_print(name, from_api))
+        return true;
+    return m_idp || m_mtls;
 }
 
 void stream_run::load_keys(bool first)

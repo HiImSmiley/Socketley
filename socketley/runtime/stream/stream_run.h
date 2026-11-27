@@ -1312,6 +1312,10 @@ private:
     void load_users(bool first);
     // Where an account stands, which sign_in keeps and the sweep compares.
     static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4, from_token = 5, from_cert = 6;
+    // Whether a delegation token's owner may still act through it: an owner the stream knows only by an account
+    // (--users, --keys, the SCRAM API) is gone once that account is; one --idp or a client certificate may sign in has
+    // no line here to look at, and its tokens run to their expiry.
+    bool token_owner_stands(const std::string& owner) const;
     // Signed in as `user`; false when the stream's script's on_auth refused it, the connection then not signed in.
     bool sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
     // socketley.audit (P2): who changed what, and who was refused administering, a record each keyed by the principal,
