@@ -152,6 +152,8 @@ inline constexpr setting table[] = {
      "seconds of a mesh node's flows that one flow log line sums"},
     {"SOCKETLEY_MESH_DERP_PLAIN", kind::flag, audience::test, 0, 0, "off",
      "a Tailscale client's map names relays reached without TLS too, for a client told TS_DEBUG_USE_DERP_HTTP"},
+    {"SOCKETLEY_MESH_UDP_KERNEL", kind::flag, audience::tuning, 0, 0, "on",
+     "a mesh relay hands a UDP session whose nodes are bound over IPv4 to the kernel (nftables NAT) where it may"},
     {"SOCKETLEY_MESH_DERP_OPEN", kind::flag, audience::test, 0, 0, "off",
      "a mesh relay's DERP front takes a client of any key, for a probe or a measurement"},
     {"SOCKETLEY_FFMPEG", kind::text, audience::tuning, 0, 0, "the first ffmpeg on PATH",

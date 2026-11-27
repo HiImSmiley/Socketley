@@ -15,6 +15,8 @@
 #   * a bind anyone could send: one that is not sealed by the session's node taken as its address
 #   * the relay gone and the pair with it: no way back to the TCP relay
 #   * --udp-relay taken with a value that is no range, or at a node
+#   * a session both nodes bound over IPv4 not handed to the kernel, or its packets not counted (run once more with
+#     SOCKETLEY_MESH_UDP_KERNEL=0 for the process's way)
 set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -108,6 +110,8 @@ cleanup() {
     daemon_stop
 }
 trap cleanup EXIT
+# The relay's machine forwards IPv4, which the kernel's way of carrying a session needs.
+echo 1 > /proc/sys/net/ipv4/ip_forward
 daemon_start "$BIN"
 in_ "$NA" env HOME="$TA/home" SOCKETLEY_SOCKET="$TA/daemon.sock" "$BIN" daemon >>"$TA/daemon.log" 2>&1 &
 DA=$!
@@ -160,11 +164,21 @@ pinged=""
 for _ in $(seq 1 50); do in_ "$NA" ping -c 1 -W 1 "$AB" >/dev/null 2>&1 && pinged=1 && break; sleep 0.2; done
 u0=$(stat_of r1 udp_packets); t0=$(stat_of r1 relay_packets); c0=$(stat_of home relay_packets)
 in_ "$NA" ping -c 5 -W 2 "$AB" >/dev/null 2>&1; prc=$?
+# The kernel's counters are read once a second.
+for _ in $(seq 1 30); do [ $(($(stat_of r1 udp_packets) - u0)) -ge 10 ] && break; sleep 0.1; done
 u1=$(stat_of r1 udp_packets); t1=$(stat_of r1 relay_packets); c1=$(stat_of home relay_packets)
 # Ten packets of the pings; what a TCP link still carries meanwhile is disco's, which goes on looking for a direct way.
 check "pings between them go over the relay's UDP ports, none of them over a TCP link" \
     '[ -n "$pinged" ] && [ "$prc" -eq 0 ] && [ $((u1 - u0)) -ge 10 ] && [ $((t1 - t0)) -lt 5 ] && [ $((c1 - c0)) -lt 5 ]' \
     "ping rc $prc; udp $u0 -> $u1, relay links $t0 -> $t1, coordination $c0 -> $c1; $(acli a peers 2>&1 | grep -P '^b\t')"
+
+if [ "${SOCKETLEY_MESH_UDP_KERNEL:-1}" = 0 ]; then
+    check "with SOCKETLEY_MESH_UDP_KERNEL=0 the process carries the session" '[ "$(stat_of r1 udp_kernel)" = off ]' "$("$BIN" stats r1 | grep udp_kernel)"
+else
+    check "the kernel carries the session, its counters in the relay's" \
+        '[ "$(stat_of r1 udp_kernel)" = 1 ] && nft list table inet socketley_mesh_r1_udp 2>/dev/null | grep -q "dnat"' \
+        "$("$BIN" stats r1 | grep udp_kernel); $(grep -i 'carries every' "$SOCKETLEY_TMPD/daemon.log" | tail -2)"
+fi
 
 # ─── who a port carries for ───
 f0=$(stat_of r1 udp_foreign); x0=$(stat_of r1 udp_refused); n0=$(stat_of r1 udp_packets)

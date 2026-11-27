@@ -26304,6 +26304,11 @@ tells the members no runtime.
 .BI \-\-udp\-relay " first\-last"
 A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to
 it but find no way to each other.
+Once both have bound their addresses over IPv4, the kernel carries the session
+where it can (see
+.BR SOCKETLEY_MESH_UDP_KERNEL );
+.B udp_kernel
+in its stats counts the sessions it carries.
 .TP
 .BI \-\-region " name"
 A relay: where it stands, which nodes and people tell relays apart by.
@@ -32555,6 +32560,17 @@ How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT,
 and short of the peer's, which would otherwise hold a flow that sends the
 peer's probe from another port.
 Default: 3, past a home router and a carrier's NAT behind it.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_MESH_UDP_KERNEL
+Whether a mesh relay hands a UDP session whose two nodes are bound over IPv4 to
+the kernel, as nftables NAT rules of its own table, so no packet of it passes
+the process.
+It does so only where it may change the kernel's tables, the machine forwards
+IPv4 and no other table's forwarding chain drops by default; it says in the log
+when it does not.
+Default: on; 0 carries every packet in the process.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

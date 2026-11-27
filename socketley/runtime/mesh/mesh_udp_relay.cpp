@@ -59,6 +59,7 @@ bool udp_relay::open_side(session& s, bool a, uint16_t port)
     io->got = [this, sp, a](net::udp_port& u, std::string_view bytes) { packet(*sp, a, u, bytes); };
     m_ports.arm(*io);
     (a ? s.a : s.b).io = std::move(io);
+    (a ? s.a : s.b).port = port;
     return true;
 }
 
@@ -69,6 +70,7 @@ void udp_relay::take(const std::vector<udp_session>& sessions, uint16_t first, u
         {
             end(**it);
             it = m_sessions.erase(it);
+            ++m_generation;
         }
         else
             ++it;
@@ -80,6 +82,8 @@ void udp_relay::take(const std::vector<udp_session>& sessions, uint16_t first, u
             session& s = **held;
             s.expires = n.expires;
             // A node that started again has another disco key, and binds its address anew under it.
+            if (s.a.disco != n.disco_a || s.b.disco != n.disco_b)
+                ++m_generation;
             if (s.a.disco != n.disco_a)
             {
                 s.a.disco = n.disco_a;
@@ -113,6 +117,39 @@ void udp_relay::take(const std::vector<udp_session>& sessions, uint16_t first, u
     }
 }
 
+std::vector<udp_relay::bound_pair> udp_relay::bound_v4() const
+{
+    // An IPv4 address as a dual-stack port hears it, mapped into IPv6, taken as the IPv4 one.
+    const auto v4 = [](const side& x, sockaddr_in& out) {
+        if (!x.len)
+            return false;
+        if (x.peer.ss_family == AF_INET)
+        {
+            out = reinterpret_cast<const sockaddr_in&>(x.peer);
+            return true;
+        }
+        const auto& in6 = reinterpret_cast<const sockaddr_in6&>(x.peer);
+        if (x.peer.ss_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr))
+            return false;
+        out = sockaddr_in{};
+        out.sin_family = AF_INET;
+        out.sin_port = in6.sin6_port;
+        std::memcpy(&out.sin_addr, in6.sin6_addr.s6_addr + 12, 4);
+        return true;
+    };
+    std::vector<bound_pair> out;
+    for (const auto& s : m_sessions)
+    {
+        bound_pair p;
+        p.id = s->id;
+        p.port_a = s->a.port;
+        p.port_b = s->b.port;
+        if (v4(s->a, p.a) && v4(s->b, p.b))
+            out.push_back(p);
+    }
+    return out;
+}
+
 void udp_relay::end(session& s)
 {
     m_ports.retire(std::move(s.a.io));
@@ -124,6 +161,7 @@ void udp_relay::close()
     for (auto& s : m_sessions)
         end(*s);
     m_sessions.clear();
+    ++m_generation;
 }
 
 void udp_relay::tick(int64_t now)
@@ -133,6 +171,7 @@ void udp_relay::tick(int64_t now)
         {
             end(**it);
             it = m_sessions.erase(it);
+            ++m_generation;
         }
         else
             ++it;
@@ -147,6 +186,8 @@ bool udp_relay::admit(session& s, bool from_a, const sockaddr_storage& from, std
         session_id id{};
         if (disco::open_bind(m_key, bytes, me.disco, id) && id == s.id)
         {
+            if (!me.len || !same(from, me.peer))
+                ++m_generation;
             me.peer = from;
             me.len = from.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
             ++c.binds;

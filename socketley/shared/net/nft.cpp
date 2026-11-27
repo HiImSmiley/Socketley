@@ -8,6 +8,7 @@
 #include <tuple>
 
 #include <arpa/inet.h>
+#include <endian.h>
 #include <net/if.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_conntrack_common.h>
@@ -668,6 +669,147 @@ std::vector<message> replace_pins(std::string_view table, uint32_t mark, const s
     ack = out.size() - 1;
     out.push_back(batch(NFNL_MSG_BATCH_END));
     return out;
+}
+
+namespace
+{
+
+// Both ends of a UDP flow over IPv4: source address and port, destination address and port.
+void flow4_match(message& m, const in_addr& src, uint16_t sport, const in_addr& dst, uint16_t dport)
+{
+    udp4_match(m, 12, src, sport, dport);
+    payload(m, NFT_PAYLOAD_NETWORK_HEADER, 16, 4, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, &dst, 4);
+}
+
+// An address into register 1 and a port into register 2, which a nat expression takes as where to.
+void address_port_into(message& m, const in_addr& addr, uint16_t port)
+{
+    expr(m, "immediate", [&] {
+        be32(m, NFTA_IMMEDIATE_DREG, NFT_REG_1);
+        data_value(m, NFTA_IMMEDIATE_DATA, &addr, 4);
+    });
+    const uint16_t be = htons(port);
+    expr(m, "immediate", [&] {
+        be32(m, NFTA_IMMEDIATE_DREG, NFT_REG_2);
+        data_value(m, NFTA_IMMEDIATE_DATA, &be, 2);
+    });
+}
+
+void nat_to(message& m, uint32_t type)
+{
+    expr(m, "nat", [&] {
+        be32(m, NFTA_NAT_TYPE, type);
+        be32(m, NFTA_NAT_FAMILY, NFPROTO_IPV4);
+        be32(m, NFTA_NAT_REG_ADDR_MIN, NFT_REG_1);
+        be32(m, NFTA_NAT_REG_PROTO_MIN, NFT_REG_2);
+        be32(m, NFTA_NAT_FLAGS, NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED);
+    });
+}
+
+}   // namespace
+
+std::vector<message> replace_relays(std::string_view table, const std::vector<relay_flow>& flows, size_t& ack)
+{
+    std::vector<message> out;
+    out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    out.push_back(table_msg(NFT_MSG_DELTABLE, 0, table));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    out.push_back(chain_msg(table, "relay_in", NF_INET_PRE_ROUTING, -100, "nat"));
+    out.push_back(chain_msg(table, "relay_out", NF_INET_POST_ROUTING, 100, "nat"));
+    out.push_back(chain_msg(table, "relay_count", NF_INET_FORWARD, 0, "filter"));
+    for (const relay_flow& f : flows)
+        for (const bool from_a : {true, false})
+        {
+            const sockaddr_in& src = from_a ? f.a : f.b;
+            const sockaddr_in& dst = from_a ? f.b : f.a;
+            const uint16_t in_port = from_a ? f.port_a : f.port_b, out_port = from_a ? f.port_b : f.port_a;
+            const in_addr& in_local = from_a ? f.local_a : f.local_b;
+            const in_addr& out_local = from_a ? f.local_b : f.local_a;
+            {
+                // ip saddr <src> udp sport <src port> ip daddr <relay> udp dport <its port> dnat to <dst>
+                message m = rule_in(table, "relay_in");
+                const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+                flow4_match(m, src.sin_addr, ntohs(src.sin_port), in_local, in_port);
+                address_port_into(m, dst.sin_addr, ntohs(dst.sin_port));
+                nat_to(m, NFT_NAT_DNAT);
+                m.nest_end(exprs);
+                out.push_back(std::move(m));
+            }
+            {
+                // ip saddr <src> udp sport <src port> ip daddr <dst> udp dport <dst port> snat to <relay>:<other port>
+                message m = rule_in(table, "relay_out");
+                const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+                flow4_match(m, src.sin_addr, ntohs(src.sin_port), dst.sin_addr, ntohs(dst.sin_port));
+                address_port_into(m, out_local, out_port);
+                nat_to(m, NFT_NAT_SNAT);
+                m.nest_end(exprs);
+                out.push_back(std::move(m));
+            }
+            {
+                // ip saddr <src> udp sport <src port> counter: the forwarding hook sees every packet, not the first only.
+                message m = rule_in(table, "relay_count");
+                const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+                udp4_match(m, 12, src.sin_addr, ntohs(src.sin_port), 0);
+                expr(m, "counter", [] {});
+                m.nest_end(exprs);
+                out.push_back(std::move(m));
+            }
+        }
+    ack = out.size() - 1;
+    out.push_back(batch(NFNL_MSG_BATCH_END));
+    return out;
+}
+
+message dump_rules(std::string_view table)
+{
+    message m(type_of(NFT_MSG_GETRULE), NLM_F_REQUEST | NLM_F_DUMP);
+    nfgenmsg g{};
+    g.nfgen_family = NFPROTO_INET;
+    g.version = NFNETLINK_V0;
+    m.fixed(g);
+    m.attr_str(NFTA_RULE_TABLE, table);
+    return m;
+}
+
+void add_counters(const netlink::header& h, uint64_t& packets, uint64_t& bytes)
+{
+    if (h.type != type_of(NFT_MSG_NEWRULE) || h.payload.size() < sizeof(nfgenmsg))
+        return;
+    netlink::attributes rule(h.payload.substr(netlink::align(sizeof(nfgenmsg))));
+    netlink::attribute a;
+    while (rule.next(a))
+    {
+        if (a.type != NFTA_RULE_EXPRESSIONS)
+            continue;
+        netlink::attributes list(a.value);
+        netlink::attribute e;
+        while (list.next(e))
+        {
+            netlink::attributes parts(e.value);
+            netlink::attribute p;
+            bool counter = false;
+            while (parts.next(p))
+                if (p.type == NFTA_EXPR_NAME)
+                    counter = p.text() == "counter";
+                else if (p.type == NFTA_EXPR_DATA && counter)
+                {
+                    netlink::attributes data(p.value);
+                    netlink::attribute d;
+                    while (data.next(d))
+                    {
+                        uint64_t v = 0;
+                        if (!d.as(v))
+                            continue;
+                        if (d.type == NFTA_COUNTER_PACKETS)
+                            packets += be64toh(v);
+                        else if (d.type == NFTA_COUNTER_BYTES)
+                            bytes += be64toh(v);
+                    }
+                }
+        }
+    }
 }
 
 std::vector<message> replace_tracking(std::string_view table, std::string_view ifname, size_t& ack)

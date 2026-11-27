@@ -23,6 +23,8 @@
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/net/derp_server.h"
+#include "../../shared/net/nft.h"
+#include "../../shared/net/nl_channel.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "../../shared/net/upgrade_dial.h"
 
@@ -110,6 +112,18 @@ private:
     udp_relay m_udp;
     uint16_t m_udp_first{0};
     uint16_t m_udp_last{0};
+    // The sessions the kernel carries in the process's place (nftables NAT), where the relay may change the kernel's
+    // tables, the kernel forwards IPv4 and no other table drops what it forwards; the rest the process carries.
+    void kernel_start();
+    void kernel_tick();
+    netlink::nl_channel m_netfilter;
+    bool m_kernel{false};
+    bool m_kernel_busy{false};
+    std::string m_kernel_table;
+    uint64_t m_kernel_generation{~uint64_t(0)};
+    std::vector<nft::relay_flow> m_kernel_flows;
+    // Its counters as last read, and what tables replaced since had counted.
+    uint64_t m_kernel_packets{0}, m_kernel_bytes{0}, m_kernel_before_packets{0}, m_kernel_before_bytes{0};
     pin m_pin;
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;

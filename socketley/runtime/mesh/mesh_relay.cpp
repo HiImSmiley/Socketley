@@ -2,8 +2,15 @@
 #include "mesh_instance.h"
 #include "mesh_registry.h"
 
+#include <algorithm>
 #include <cstring>
 
+#include <linux/netfilter.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "../../shared/net/conntrack.h"
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -80,7 +87,7 @@ void relay_front::closing(const std::shared_ptr<http::server_conn>& c)
 }
 
 relay_run::relay_run(mesh_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_udp_ports(loop, *this), m_udp(m_udp_ports, m_machine)
+    : m_owner(owner), m_loop(loop), m_udp_ports(loop, *this), m_udp(m_udp_ports, m_machine), m_netfilter(loop, this)
 {
 }
 
@@ -119,6 +126,8 @@ bool relay_run::start(std::string& why)
     if (!mesh_instance::udp_range(m_owner.get_udp_relay(), m_udp_first, m_udp_last))
         m_udp_first = m_udp_last = 0;
     m_derp_open = settings::flag("SOCKETLEY_MESH_DERP_OPEN", false);
+    if (m_udp_first && settings::flag("SOCKETLEY_MESH_UDP_KERNEL", true))
+        kernel_start();
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_pin.to, why))
         return false;
@@ -142,11 +151,155 @@ void relay_run::stop()
     if (m_front)
         m_front->srv.stop();
     m_udp.close();
+    if (m_netfilter.is_open())
+    {
+        size_t ack = 0;
+        std::vector<netlink::message> parts = nft::delete_table(m_kernel_table, ack);
+        for (const nft::relay_flow& f : m_kernel_flows)
+        {
+            m_netfilter.ask(ct::forget_udp4(f.a.sin_addr, ntohs(f.a.sin_port), f.local_a, f.port_a), nullptr, nullptr);
+            m_netfilter.ask(ct::forget_udp4(f.b.sin_addr, ntohs(f.b.sin_port), f.local_b, f.port_b), nullptr, nullptr);
+        }
+        m_netfilter.ask_batch(std::move(parts), ack, [this](int, const std::string&) { m_netfilter.close(); });
+    }
 }
 
 bool relay_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_udp_ports.drained();
+    return m_loop.owner_drained(this) && m_udp_ports.drained() && m_netfilter.drained();
+}
+
+namespace
+{
+
+// The address of this machine a packet toward `to` leaves from, which is the one a node there reached it at.
+bool local_toward(const sockaddr_in& to, in_addr& out)
+{
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    sockaddr_in self{};
+    socklen_t len = sizeof self;
+    const bool ok = ::connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0 &&
+                    ::getsockname(fd, reinterpret_cast<sockaddr*>(&self), &len) == 0;
+    ::close(fd);
+    out = self.sin_addr;
+    return ok;
+}
+
+bool same_flow(const nft::relay_flow& x, const nft::relay_flow& y)
+{
+    return x.a.sin_addr.s_addr == y.a.sin_addr.s_addr && x.a.sin_port == y.a.sin_port && x.port_a == y.port_a &&
+           x.b.sin_addr.s_addr == y.b.sin_addr.s_addr && x.b.sin_port == y.b.sin_port && x.port_b == y.port_b;
+}
+
+}   // namespace
+
+void relay_run::kernel_start()
+{
+    const std::string name(m_owner.get_name());
+    std::string forwarding, why;
+    if (!read_file("/proc/sys/net/ipv4/ip_forward", forwarding, {.missing_ok = true}, nullptr) || !forwarding.starts_with("1"))
+    {
+        LOG_INFO(("mesh " + name + ": the process carries every UDP session: this machine does not forward IPv4 "
+                  "(net.ipv4.ip_forward), which the kernel's way needs").c_str());
+        return;
+    }
+    if (!m_netfilter.open(NETLINK_NETFILTER, why))
+    {
+        LOG_INFO(("mesh " + name + ": the process carries every UDP session: " + why).c_str());
+        return;
+    }
+    m_kernel_table = "socketley_mesh_" + name + "_udp";
+    auto drops = std::make_shared<std::string>();
+    m_kernel_busy = true;
+    m_netfilter.ask(nft::dump_chains(),
+                    [drops, this](const netlink::header& h) {
+                        nft::chain_info c;
+                        if (nft::parse_chain(h, c) && c.base && c.policy == 0 /* NF_DROP */ && c.hook == NF_INET_FORWARD &&
+                            c.table != m_kernel_table)
+                            *drops += (drops->empty() ? "" : ", ") + c.table + " " + c.name;
+                    },
+                    [drops, name, this](int err, const std::string& text) {
+                        m_kernel_busy = false;
+                        if (err < 0 || !drops->empty())
+                        {
+                            LOG_INFO(("mesh " + name + ": the process carries every UDP session: " +
+                                      (err < 0 ? "the kernel's tables are not to be read: " + std::string(std::strerror(-err)) +
+                                                     (text.empty() ? "" : " (" + text + ")")
+                                               : "what the kernel forwards is dropped by " + *drops)).c_str());
+                            m_netfilter.close();
+                            return;
+                        }
+                        m_kernel = true;
+                    });
+}
+
+void relay_run::kernel_tick()
+{
+    if (!m_kernel || m_kernel_busy || m_stopped)
+        return;
+    if (m_udp.generation() == m_kernel_generation)
+    {
+        // The counters, a second old at most when stats are asked.
+        auto packets = std::make_shared<uint64_t>(0), bytes = std::make_shared<uint64_t>(0);
+        m_kernel_busy = true;
+        m_netfilter.ask(nft::dump_rules(m_kernel_table),
+                        [packets, bytes](const netlink::header& h) { nft::add_counters(h, *packets, *bytes); },
+                        [packets, bytes, this](int err, const std::string&) {
+                            m_kernel_busy = false;
+                            if (err >= 0)
+                            {
+                                m_kernel_packets = *packets;
+                                m_kernel_bytes = *bytes;
+                            }
+                        });
+        return;
+    }
+    const uint64_t generation = m_udp.generation();
+    std::vector<nft::relay_flow> flows;
+    for (const udp_relay::bound_pair& p : m_udp.bound_v4())
+    {
+        nft::relay_flow f;
+        f.a = p.a;
+        f.b = p.b;
+        f.port_a = p.port_a;
+        f.port_b = p.port_b;
+        if (local_toward(p.a, f.local_a) && local_toward(p.b, f.local_b))
+            flows.push_back(f);
+    }
+    size_t ack = 0;
+    std::vector<netlink::message> parts = nft::replace_relays(m_kernel_table, flows, ack);
+    m_kernel_busy = true;
+    m_netfilter.ask_batch(std::move(parts), ack, [flows, generation, this](int err, const std::string& text) {
+        m_kernel_busy = false;
+        if (err < 0)
+        {
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the process carries every UDP session from now: the "
+                      "kernel took no NAT rules: " + std::strerror(-err) + (text.empty() ? "" : " (" + text + ")")).c_str());
+            m_kernel = false;
+            return;
+        }
+        m_kernel_generation = generation;
+        m_kernel_before_packets += m_kernel_packets;
+        m_kernel_before_bytes += m_kernel_bytes;
+        m_kernel_packets = m_kernel_bytes = 0;
+        // What the kernel tracks of a flow from before its rules it delivers to the process still; what it tracks of
+        // one whose rules are gone it still forwards. Both forgotten, the next packet of each meets the rules as they are.
+        const auto forget = [this](const nft::relay_flow& f) {
+            m_netfilter.ask(ct::forget_udp4(f.a.sin_addr, ntohs(f.a.sin_port), f.local_a, f.port_a), nullptr, nullptr);
+            m_netfilter.ask(ct::forget_udp4(f.b.sin_addr, ntohs(f.b.sin_port), f.local_b, f.port_b), nullptr, nullptr);
+            m_netfilter.ask(ct::forget_udp4(f.local_a, f.port_a, f.a.sin_addr, ntohs(f.a.sin_port)), nullptr, nullptr);
+            m_netfilter.ask(ct::forget_udp4(f.local_b, f.port_b, f.b.sin_addr, ntohs(f.b.sin_port)), nullptr, nullptr);
+        };
+        for (const nft::relay_flow& f : flows)
+            if (std::none_of(m_kernel_flows.begin(), m_kernel_flows.end(), [&](const auto& o) { return same_flow(o, f); }))
+                forget(f);
+        for (const nft::relay_flow& o : m_kernel_flows)
+            if (std::none_of(flows.begin(), flows.end(), [&](const auto& f) { return same_flow(o, f); }))
+                forget(o);
+        m_kernel_flows = flows;
+    });
 }
 
 void relay_run::on_loop_turn()
@@ -170,6 +323,8 @@ void relay_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     }
     if (m_udp_ports.on_cqe(req, cqe->res, m_stopped))
+        return;
+    if (m_netfilter.on_cqe(req, cqe))
         return;
     if (m_dial && m_dial->on_cqe(req, cqe))
         return;
@@ -208,6 +363,7 @@ void relay_run::tick()
         dial();
     m_dial->trim(now);
     m_udp.tick(now);
+    kernel_tick();
     std::vector<std::shared_ptr<http::server_conn>> conns;
     m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
         if (static_cast<relay_conn&>(*c).l)
@@ -705,9 +861,11 @@ std::string relay_run::stats() const
            "\nderp_packets:" + std::to_string(m_c.derp_packets) + "\nudp_relay:" +
            (m_udp_first ? std::to_string(m_udp_first) + "-" + std::to_string(m_udp_last) : std::string("off")) +
            "\nudp_sessions:" + std::to_string(m_udp.sessions()) + "\nudp_binds:" + std::to_string(m_udp.c.binds) +
-           "\nudp_packets:" + std::to_string(m_udp.c.packets) + "\nudp_bytes:" + std::to_string(m_udp.c.bytes) +
+           "\nudp_packets:" + std::to_string(m_udp.c.packets + m_kernel_before_packets + m_kernel_packets) +
+           "\nudp_bytes:" + std::to_string(m_udp.c.bytes + m_kernel_before_bytes + m_kernel_bytes) +
            "\nudp_foreign:" + std::to_string(m_udp.c.foreign) + "\nudp_unbound:" + std::to_string(m_udp.c.unbound) +
-           "\nudp_refused:" + std::to_string(m_udp.c.refused + m_udp.c.not_opened) + "\n";
+           "\nudp_refused:" + std::to_string(m_udp.c.refused + m_udp.c.not_opened) +
+           "\nudp_kernel:" + (m_kernel ? std::to_string(m_kernel_flows.size()) : std::string("off")) + "\n";
 }
 
 void relay_run::call(uint64_t ticket, std::string_view)

@@ -81,6 +81,24 @@ struct pin
 // NAT on postrouting, a redirect on prerouting.
 std::vector<netlink::message> replace_pins(std::string_view table, uint32_t mark, const std::vector<pin>& pins, size_t& ack);
 
+// A relay's session carried by the kernel: what `a` sends to the relay's `port_a` leaves from `port_b` to `b`, and the
+// other way, each from the relay's address toward the node it goes to.
+struct relay_flow
+{
+    sockaddr_in a{};
+    uint16_t port_a{0};
+    in_addr local_a{};
+    sockaddr_in b{};
+    uint16_t port_b{0};
+    in_addr local_b{};
+};
+// The transaction that makes `table` hold each flow's two destination NAT rules on prerouting, its two source NAT
+// rules on postrouting, and a counter on the forwarding hook for each direction.
+std::vector<netlink::message> replace_relays(std::string_view table, const std::vector<relay_flow>& flows, size_t& ack);
+// The dump of `table`'s rules, whose counters add_counters adds up.
+netlink::message dump_rules(std::string_view table);
+void add_counters(const netlink::header& h, uint64_t& packets, uint64_t& bytes);
+
 // The transaction that removes `table` where it is, and is no error where it is not.
 std::vector<netlink::message> delete_table(std::string_view table, size_t& ack);
 

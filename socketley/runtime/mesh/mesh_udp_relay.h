@@ -29,6 +29,19 @@ public:
     void tick(int64_t now);
     size_t sessions() const { return m_sessions.size(); }
 
+    // A session both of whose nodes are bound over IPv4, which the kernel can carry in the relay's place.
+    struct bound_pair
+    {
+        session_id id{};
+        sockaddr_in a{};
+        uint16_t port_a{0};
+        sockaddr_in b{};
+        uint16_t port_b{0};
+    };
+    std::vector<bound_pair> bound_v4() const;
+    // Moves whenever what bound_v4 says may have.
+    uint64_t generation() const { return m_generation; }
+
     struct counters
     {
         // Binds taken; packets and bytes carried; packets from an address that is not the port's node, to a port whose
@@ -43,6 +56,7 @@ private:
         noise::key disco{};
         sockaddr_storage peer{};
         socklen_t len{0};
+        uint16_t port{0};
     };
     struct session
     {
@@ -59,6 +73,7 @@ private:
     net::udp_ports& m_ports;
     const noise::keypair& m_key;
     std::vector<std::unique_ptr<session>> m_sessions;
+    uint64_t m_generation{0};
 };
 
 }   // namespace socketley::mesh
