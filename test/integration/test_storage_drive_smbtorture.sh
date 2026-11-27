@@ -42,6 +42,15 @@ trap daemon_stop EXIT
 daemon_start "$BIN"
 drive_start torture
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
+# smb2.twrp's ground, as Samba's test environment lays it: a share whose bucket keeps versions, a file of it that was
+# there at the snapshot named by twrp_snapshot (a time, @GMT-...), and still is. Its own share, so no other suite
+# meets versions.
+s3 "$ANN" -o /dev/null -X PUT "$U/snap"
+s3 "$ANN" -o /dev/null -X PUT --data '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>' "$U/snap?versioning"
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'then' "$U/snap/subdir/hardlink"
+sleep 2
+SNAP=$(date -u +@GMT-%Y.%m.%d-%H.%M.%S)
+sleep 2
 
 # The listed reds: name, then the reason, tab between.
 declare -A listed
@@ -53,8 +62,11 @@ done < "$EXPECTED"
 CASE_SECS="${SMBTORTURE_CASE_SECS:-120}"
 # torture SUITE_OR_CASE OUT SECS: one run of smbtorture against the share as the drive's ann (Samba's defaults).
 torture() {
-    (cd "$T" && timeout "$3" "$TORTURE" //127.0.0.1/fotos -p "$PS" -U "${KA}%${SA}" \
-        --option=torture:sharedelay=1000 --format=subunit "$1" > "$2" 2>> "$T/$1.err" < /dev/null)
+    local share=fotos
+    case "$1" in smb2.twrp*) share=snap ;; esac
+    (cd "$T" && timeout "$3" "$TORTURE" "//127.0.0.1/$share" -p "$PS" -U "${KA}%${SA}" \
+        --option=torture:sharedelay=1000 --option="torture:twrp_snapshot=$SNAP" --format=subunit "$1" > "$2" \
+        2>> "$T/$1.err" < /dev/null)
 }
 new_red=0; now_green=0
 for suite in $SUITES; do
