@@ -118,6 +118,10 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- Windows' mark of a downloaded file (the stream `Zone.Identifier`) is kept in the file's header while
+  it is small, so reading it costs no file of its own; one a browser gave its URLs is a stream as before.
+- `?restore` of `/~dav/` brings back a file deleted more than once with one call: every delete marker
+  in front of its newest version goes, as the drives' `#recycle` restores it.
 - A share that ignores case (the default, `case = insensitive`) has one file of a name in any case
   over SMB, NFS and SFTP: a rename onto another file's name in another case is refused as a
   collision (SMB's OBJECT_NAME_COLLISION), or where the rename replaces (NFS, SMB and SFTP when asked)
