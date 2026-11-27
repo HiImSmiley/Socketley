@@ -295,6 +295,11 @@ for k in range(3):
     time.sleep(4)
     seen |= journals()
 print("inplace_journals_open=%d" % len(seen))
+# The last write's commit comes 3 s after it and then takes what the disk takes: waited for, not given a second.
+for _ in range(100):
+    if s3(U + "/fotos/inplace.bin") == bytes(big):
+        break
+    time.sleep(0.1)
 print("inplace_mid=" + str(s3(U + "/fotos/inplace.bin") == bytes(big)))
 o.close()
 time.sleep(1)

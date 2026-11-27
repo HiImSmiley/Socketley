@@ -239,9 +239,12 @@ struct cluster : shard_transport
         }
     }
 
-    bool until(const std::function<bool()>& done, int budget_ms = 10000)
+    // Until `done`, or `budget_ms` of the clock: the budget was a count of turns, each a millisecond's wait on shard
+    // 0's ring alone, which a busy machine ran through in well under its 10 s while a sync was still on the disk.
+    bool until(const std::function<bool()>& done, int budget_ms = 60000)
     {
-        for (int i = 0; i < budget_ms && !done(); ++i)
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+        while (!done() && std::chrono::steady_clock::now() < end)
         {
             pump();
             for (auto& mb : m)
