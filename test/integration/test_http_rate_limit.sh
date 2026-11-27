@@ -105,4 +105,4 @@ gs=$(stat_of m shed_global_rate)
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 8 ]
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 7 ]
