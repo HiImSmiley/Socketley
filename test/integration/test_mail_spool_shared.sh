@@ -93,8 +93,14 @@ ready_tcp 127.0.0.1 "$PS" || bad "the storage runtime is back" "$(tail -3 "$SOCK
 # ─── another node: an empty spool adopts what the store holds ──────────────
 "$BIN" stop s >/dev/null 2>&1
 SPOOL=$(find "$HOME/.local/share" -type d -path '*/mail/s/spool' 2>/dev/null | head -1)
+# Without the spool's directory there is nothing to take away and put back: the steps below would act on "." instead.
+if [ -z "$SPOOL" ] || [ ! -d "$SPOOL" ]; then
+    bad "the runtime's state directory is found" "no */mail/s/spool under $HOME/.local/share"
+    echo "=== Results: $PASS passed, $FAIL failed ==="
+    exit 1
+fi
 STATE=$(dirname "$SPOOL")
-[ -d "$STATE" ] && ok "the runtime's state directory is found" || bad "the runtime's state directory is found" "$SPOOL"
+ok "the runtime's state directory is found"
 cp -a "$STATE" "$T/old-state"
 rm -rf "$STATE"/spool "$STATE"/spool-shared
 "$BIN" start s >/dev/null 2>&1
