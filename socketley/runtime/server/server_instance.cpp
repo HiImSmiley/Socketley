@@ -8864,7 +8864,6 @@ bool server_instance::upstream_try_connect(upstream_connection* uc)
     uc->connected = true;
     uc->closing = false;
     uc->closed_for_backlog = false;
-    uc->reconnect_attempt = 0;
     uc->partial.clear();
     uc->partial.reserve(4096);
     uc->read_pending = false;
@@ -8925,6 +8924,8 @@ void server_instance::note_upstream_established()
         }
 
         uc->established = true;
+        // Only a target that answered ends the backoff: a dial alone reset it, and a refused port was dialled every second.
+        uc->reconnect_attempt = 0;
         invoke_on_upstream_connect(uc->conn_id);
     }
     m_upstream_awaiting = still_waiting;
@@ -8981,7 +8982,8 @@ void server_instance::upstream_disconnect(upstream_connection* uc)
         uc->fd = -1;
     }
 
-    bool was_connected = uc->connected;
+    // A dial that never reached its target was told to no script as a connection, so its end is told to none.
+    bool was_connected = uc->connected && uc->established;
     uc->connected = false;
     uc->established = false;
     uc->closing = false;
