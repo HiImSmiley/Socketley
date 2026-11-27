@@ -195,11 +195,13 @@ private:
     void observed(const sockaddr_storage& server, const sockaddr_storage& mapped);
     std::vector<nat::observation> m_nat_seen;
     std::string nat_text() const;
+    std::string peer_lines() const;
     // The stub on this node's addresses, and systemd-resolved told of it: the interface's DNS server and domain.
     void tend_dns();
     void resolvectl_next();
     std::string m_dns_on;
     int64_t m_dns_retry{0};
+    uint32_t m_mtu_set{0};
     int64_t m_dns_warned{0};
     int64_t m_resolved_retry{0};
     std::string m_resolved{"waiting"};

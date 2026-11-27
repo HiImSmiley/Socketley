@@ -7463,11 +7463,19 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     result = parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
                     break;
                 case runtime_mesh:
-                    // A mesh runtime reads its own settings when it starts, as a tunnel does.
-                    if (refused_at_start("a mesh runtime", pa.args[i]))
+                {
+                    // A mesh runtime reads its settings when it starts, as a tunnel does, but those its run looks at
+                    // each time it needs them: the rules' file, how long a key holds and whether a device waits for
+                    // an admin at a coordination; the interface's MTU and whether resolved is told at a node.
+                    static constexpr uint32_t live_flags[] = {fnv1a("--acl"), fnv1a("--key-expiry"),
+                                                              fnv1a("--device-approval"), fnv1a("--mtu"),
+                                                              fnv1a("--no-dns")};
+                    if (std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags) &&
+                        refused_at_start("a mesh runtime", pa.args[i]))
                         return 1;
                     result = parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
                     break;
+                }
                 default:
                     // A registered type's fields reach its worker at the next
                     // start, which is when the config frame is built.

@@ -860,6 +860,19 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         dns.set_keys_path(cfg.dns_keys);
     }
 
+    // A mesh runtime's run reads these each time it needs them: a coordination its rules' file, how long a key holds
+    // and whether a device waits for an admin; a node its interface's MTU and whether resolved is told.
+    if (rt.get_type() == runtime_mesh)
+    {
+        auto& ms = static_cast<mesh_instance&>(rt);
+        ms.set_acl(cfg.mesh_acl);
+        ms.set_key_expiry(cfg.mesh_key_expiry);
+        ms.set_device_approval(cfg.mesh_device_approval);
+        if (cfg.mesh_mtu)
+            ms.set_mtu(cfg.mesh_mtu);
+        ms.set_no_dns(cfg.mesh_no_dns);
+    }
+
     // A storage quota is read at each put, so it moves under a serving runtime.
     if (rt.get_type() == runtime_storage)
         static_cast<storage_instance&>(rt).set_max_bytes(cfg.storage_max_bytes);

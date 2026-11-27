@@ -435,6 +435,9 @@ void node_run::tick()
         look_for_firewalls();
     m_dns.tick(wall::now_ms());
     tend_dns();
+    // An edit's --mtu, set on the interface that is there.
+    if (m_ifindex && m_mtu_set && m_mtu_set != m_owner.get_mtu() && !m_passing)
+        reconcile();
     for (auto vp = m_verb_pings.begin(); vp != m_verb_pings.end();)
         if (mono_us() - vp->sent_us > 3'000'000)
         {
@@ -868,7 +871,8 @@ void node_run::pass_step()
                         });
             return;
         case 3:
-            m_route.ask(rtnl::set_link(m_ifindex, true, m_owner.get_mtu()), nullptr, next);
+            m_mtu_set = m_owner.get_mtu();
+            m_route.ask(rtnl::set_link(m_ifindex, true, m_mtu_set), nullptr, next);
             return;
         case 4:
         {
@@ -1144,7 +1148,7 @@ void node_run::tend_dns()
     }
     if (!m_dns.is_open() || m_dns.suffix_text().empty() || m_child)
         return;
-    if (m_owner.get_no_dns())
+    if (m_owner.get_no_dns() && m_resolved_for.empty())
     {
         m_resolved = "left as it is (--no-dns)";
         return;
@@ -1168,15 +1172,20 @@ void node_run::tend_dns()
             return;
         }
     }
-    const std::string key = tool + " " + m_ifname + " " + m_dns_on + " " + block_text(m_self.v6, false) + " " +
-                            m_dns.suffix_text();
+    // --no-dns given to a node that had told resolved: what it was told is taken back.
+    const std::string key = m_owner.get_no_dns() ? "revert " + tool + " " + m_ifname
+                                                 : tool + " " + m_ifname + " " + m_dns_on + " " +
+                                                       block_text(m_self.v6, false) + " " + m_dns.suffix_text();
     if (key == m_resolved_for || key == m_resolvectl_key || wall::now_sec() < m_resolved_retry)
         return;
     // The interface's server and its domain, a routing and search domain, and no default route for other names.
     m_resolvectl_key = key;
-    m_resolvectl_queue = {{tool, "dns", m_ifname, m_dns_on, block_text(m_self.v6, false)},
-                          {tool, "domain", m_ifname, m_dns.suffix_text()},
-                          {tool, "default-route", m_ifname, "false"}};
+    if (m_owner.get_no_dns())
+        m_resolvectl_queue = {{tool, "revert", m_ifname}};
+    else
+        m_resolvectl_queue = {{tool, "dns", m_ifname, m_dns_on, block_text(m_self.v6, false)},
+                              {tool, "domain", m_ifname, m_dns.suffix_text()},
+                              {tool, "default-route", m_ifname, "false"}};
     m_resolved = "being told";
     resolvectl_next();
 }
@@ -1185,8 +1194,9 @@ void node_run::resolvectl_next()
 {
     if (m_resolvectl_queue.empty())
     {
-        m_resolved = "told: " + m_ifname + " answers *." + m_dns.suffix_text();
-        m_resolved_for = m_resolvectl_key;
+        m_resolved = m_resolvectl_key.starts_with("revert ") ? std::string("left as it is (--no-dns)")
+                                                             : "told: " + m_ifname + " answers *." + m_dns.suffix_text();
+        m_resolved_for = m_resolvectl_key.starts_with("revert ") ? std::string() : m_resolvectl_key;
         m_resolvectl_key.clear();
         return;
     }

@@ -813,6 +813,9 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
             const std::string_view t = trim_blanks(take_item(list));
             if (t.empty())
                 continue;
+            // A tag its key carries is the admin's who made the key, and asked for again is no new tag.
+            if (("," + tags + ",").find("," + std::string(t) + ",") != std::string::npos)
+                continue;
             if (!m_policy.may_own(t, user, who()))
             {
                 refusal = "the policy's tagOwners do not let \"" + user + "\" give a node " + std::string(t);
