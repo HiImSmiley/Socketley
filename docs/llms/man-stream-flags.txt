@@ -238,7 +238,7 @@ Under **--tls** without **--cert**, the certificate of that dns runtime's entran
 
 ### `--lua file`
 
-The stream's own script. **on_auth(***principal***,** *mechanism***,** *peer***)** has the last word on a sign-in its credentials allowed: false refuses it. **on_topic(***event***,** *topic***)** is told **created**, **altered** and **deleted**, **on_group(***event***,** *group***)** **rebalance**, **empty**, **migrated** (from one protocol to the other) and **dead**. They run as plain calls: a hook that waits on another runtime is not supported yet. Only the stream's own script, the daemon and a runtime its **--acl** allows make, change and delete its topics through **socketley.stream**; every other call of another runtime is judged as **Runtime:***name* under **--acl**, the name stamped by the daemon's channel, never taken from the request.
+The stream's own script. **on_auth(***principal***,** *mechanism***,** *peer***)** has the last word on a sign-in its credentials allowed: false refuses it. The mechanism is SASL's name, or **SSL** for a client certificate under **--ca**. **on_topic(***event***,** *topic***)** is told **created**, **altered** and **deleted**, **on_group(***event***,** *group***)** **rebalance**, **empty**, **migrated** (from one protocol to the other) and **dead**. They run as plain calls: a hook that waits on another runtime is not supported yet. Only the stream's own script, the daemon and a runtime its **--acl** allows make, change and delete its topics through **socketley.stream**; every other call of another runtime is judged as **Runtime:***name* under **--acl**, the name stamped by the daemon's channel, never taken from the request.
 
 ### `--tls, --cert file, --key file`
 
