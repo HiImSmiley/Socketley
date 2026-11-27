@@ -127,6 +127,11 @@ fs_err windows_path(std::string_view path, std::string& out, std::string& stream
             const uint32_t cp = unicode::decode(name, i);
             if (cp == unicode::invalid || cp == '/')
                 return fs_err::name_invalid;
+            // The characters Windows keeps for patterns and devices are no part of a name as they are (MS-FSCC 2.1.5.2;
+            // a Windows client sends SFM's private-use ones for them, which the line below maps): OBJECT_NAME_INVALID,
+            // as smbtorture smb2.streams.names expects of "stream*:...". A stream's name may hold them.
+            if (cp == '*' || cp == '?' || cp == '<' || cp == '>' || cp == '"' || cp == '|')
+                return fs_err::name_invalid;
             unicode::append(out, unicode::sfm_to_native(cp));
         }
         if (end < path.size())

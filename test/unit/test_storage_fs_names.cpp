@@ -352,3 +352,20 @@ TEST_CASE("a file's default id is the first 64 bits of SHA-256(bucket, 0, key), 
     CHECK(default_file_id("ab", "c") != default_file_id("a", "bc"));
     CHECK(default_file_id("b", "k") == 0x265def662ae38081ull);
 }
+
+TEST_CASE("a Windows path's names hold no pattern or device character as it is; a stream's name may (smbtorture "
+          "smb2.streams.names)")
+{
+    std::string out, stream;
+    for (const char* bad : {"dir\\stream*", "a?b.txt", "a<b", "a>b", "a\"b", "a|b", "dir*\\file.txt"})
+    {
+        CAPTURE(bad);
+        CHECK(windows_path(bad, out, stream) == fs_err::name_invalid);
+    }
+    // Before, "stream*:?Stream*:$DATA" opened a stream of a file named `stream*`.
+    CHECK(windows_path("dir\\stream*:?Stream*:$DATA", out, stream) == fs_err::name_invalid);
+    // A stream's own name holds them, as Windows lets it.
+    REQUIRE(windows_path("dir\\file.txt:?Stream*:$DATA", out, stream) == fs_err::ok);
+    CHECK(out == "dir/file.txt");
+    CHECK(stream == "?Stream*");
+}
