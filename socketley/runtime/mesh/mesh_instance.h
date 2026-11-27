@@ -99,6 +99,10 @@ public:
     // Where a relay stands (--region), a name nodes and people tell relays apart by.
     void set_region(std::string_view r) { m_region = std::string(r); }
     std::string_view get_region() const { return m_region; }
+    // The UDP ports a relay gives sessions on (--udp-relay), <first>-<last>, two of them a session; and the two read.
+    void set_udp_relay(std::string_view r) { m_udp_relay = std::string(r); }
+    std::string_view get_udp_relay() const { return m_udp_relay; }
+    static bool udp_range(std::string_view text, uint16_t& first, uint16_t& last);
     void set_advertise_exit_node(bool on) { m_advertise_exit_node = on; }
     bool get_advertise_exit_node() const { return m_advertise_exit_node; }
     void set_exit_node(std::string_view n) { m_exit_node = std::string(n); }
@@ -147,6 +151,7 @@ private:
     bool m_advertise_exit_node{false};
     std::string m_exit_node;
     std::string m_region;
+    std::string m_udp_relay;
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

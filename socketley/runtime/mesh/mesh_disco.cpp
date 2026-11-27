@@ -179,4 +179,45 @@ bool open_with(const noise::key& shared, std::string_view packet, message& out)
     return crypto::nacl::open(shared, n, packet.substr(header_bytes), plain) && parse(plain, out);
 }
 
+namespace
+{
+
+constexpr std::string_view bind_word = "socketley-udp-bind/1 ";
+
+}   // namespace
+
+bool seal_bind(const noise::keypair& me, const noise::key& relay, const std::array<uint8_t, 8>& session, std::string& out)
+{
+    crypto::nacl::nonce n{};
+    if (!random_bytes(n.data(), n.size()))
+        return false;
+    std::string plain(bind_word);
+    plain.append(reinterpret_cast<const char*>(session.data()), session.size());
+    const size_t at = out.size();
+    out.append(magic);
+    out.append(reinterpret_cast<const char*>(me.pub.data()), me.pub.size());
+    out.append(reinterpret_cast<const char*>(n.data()), n.size());
+    if (!crypto::nacl::box(me.priv, relay, n, plain, out))
+    {
+        out.resize(at);
+        return false;
+    }
+    return true;
+}
+
+bool open_bind(const noise::keypair& relay, std::string_view packet, const noise::key& sender, std::array<uint8_t, 8>& session)
+{
+    noise::key said{};
+    if (!sender_of(packet, said) || said != sender)
+        return false;
+    crypto::nacl::nonce n{};
+    std::memcpy(n.data(), packet.data() + magic.size() + 32, n.size());
+    std::string plain;
+    if (!crypto::nacl::box_open(relay.priv, sender, n, packet.substr(header_bytes), plain) ||
+        plain.size() != bind_word.size() + session.size() || !plain.starts_with(bind_word))
+        return false;
+    std::memcpy(session.data(), plain.data() + bind_word.size(), session.size());
+    return true;
+}
+
 }   // namespace socketley::mesh::disco

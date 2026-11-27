@@ -9,9 +9,13 @@
 //   report   a stream message from a node: its endpoints as it sees them
 //   members  a stream message from the coordination to a relay: the nodes it may carry for, whole each time
 //   home     a stream message from a node: the relay it listens at
+//   ask      a stream message from a node: a peer it finds no direct way to, for which it asks a session of a UDP relay
+//   offer    a stream message from the coordination to a node: the session, which is a port of a relay
+//   sessions a stream message from the coordination to a relay: the UDP sessions it carries, whole each time
 //
 // A stream message is a u32 length, a u8 kind and the TLV body; a field is a u16 number, a u32 length and the bytes,
 // all big-endian.  Numbers are fixed width, nested fields hold TLV of their own.
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -35,6 +39,9 @@ enum class kind : uint8_t
     report = 2,
     members = 3,
     home = 4,
+    relay_ask = 5,
+    relay_session = 6,
+    sessions = 7,
 };
 
 enum class status : uint8_t
@@ -67,6 +74,9 @@ struct hello
     bool relay{false};
     std::string region;
     std::string url;
+    // The UDP ports it gives sessions on (--udp-relay), first and last; 0 for none.
+    uint16_t udp_first{0};
+    uint16_t udp_last{0};
 };
 
 struct welcome
@@ -120,13 +130,41 @@ struct relay_info
     std::string region;
     std::string url;
     noise::key key{};
+    // Whether it gives UDP sessions.
+    bool udp{false};
 };
 
-// A node a relay carries for: its id, which is the flow its packets are sent under, and its machine key.
+using session_id = std::array<uint8_t, 8>;
+
+// A UDP session as its relay is told it: a port for each of two nodes, and the disco key each binds its address with.
+struct udp_session
+{
+    session_id id{};
+    uint16_t port_a{0};
+    uint16_t port_b{0};
+    noise::key disco_a{};
+    noise::key disco_b{};
+    uint64_t expires{0};
+};
+
+// The same as one of its nodes is told it: the peer it is the way to, and the relay's port for this node; port 0 says
+// the session ended.
+struct session_offer
+{
+    uint32_t peer{0};
+    uint32_t relay{0};
+    uint16_t port{0};
+    session_id id{};
+    uint64_t expires{0};
+};
+
+// A node a relay carries for: its id, which is the flow its packets are sent under, its machine key, which it links
+// with, and its WireGuard key, which a DERP client is known by.
 struct relay_member
 {
     uint32_t id{0};
     noise::key machine{};
+    noise::key node{};
 };
 
 // What a node lets in from the mesh: from `src`, on protocol `proto` (0 for every one), to ports lo..hi.
@@ -166,6 +204,10 @@ std::string encode(const report& r);
 std::string encode(const std::vector<relay_member>& m);
 // A node's home relay, by its id.
 std::string encode_home(uint32_t relay);
+std::string encode(const std::vector<udp_session>& s);
+std::string encode(const session_offer& o);
+// The peer a node asks a UDP session for, by its id.
+std::string encode_ask(uint32_t peer);
 
 // Each false for bytes that are not one, a field of the wrong length included; unknown fields are skipped.
 bool decode(std::string_view b, hello& out);
@@ -174,6 +216,9 @@ bool decode(std::string_view b, netmap& out);
 bool decode(std::string_view b, report& out);
 bool decode(std::string_view b, std::vector<relay_member>& out);
 bool decode_home(std::string_view b, uint32_t& relay);
+bool decode(std::string_view b, std::vector<udp_session>& out);
+bool decode(std::string_view b, session_offer& out);
+bool decode_ask(std::string_view b, uint32_t& peer);
 
 // A stream message: the length, the kind and the body.
 std::string frame(kind k, std::string_view body);

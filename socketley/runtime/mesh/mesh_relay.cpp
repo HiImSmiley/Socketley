@@ -9,7 +9,10 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/ascii.h"
+#include "../../shared/util/hex.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/version.h"
 #include "../../shared/util/wall_clock.h"
@@ -22,9 +25,14 @@ namespace
 
 constexpr size_t max_head = 16 * 1024;
 
+// How often a DERP client is sent a frame when nothing else is, as derper does.
+constexpr int64_t derp_keepalive_s = 60;
+
 struct relay_conn : http::server_conn
 {
     std::shared_ptr<link> l;
+    std::unique_ptr<derp::server_session> derp;
+    int64_t derp_sent{0};
 };
 
 std::string key_bytes(const noise::key& k)
@@ -48,13 +56,15 @@ void relay_front::serve(const std::shared_ptr<http::server_conn>& c)
 {
     if (static_cast<relay_conn&>(*c).l)
         run.link_bytes(c);
+    else if (static_cast<relay_conn&>(*c).derp)
+        run.derp_bytes(c);
     else
         run.request(c);
 }
 
 bool relay_front::keeps_open(const http::server_conn& c) const
 {
-    return static_cast<const relay_conn&>(c).l != nullptr;
+    return static_cast<const relay_conn&>(c).l != nullptr || static_cast<const relay_conn&>(c).derp != nullptr;
 }
 
 void relay_front::closing(const std::shared_ptr<http::server_conn>& c)
@@ -65,9 +75,14 @@ void relay_front::closing(const std::shared_ptr<http::server_conn>& c)
         std::shared_ptr<link> l = std::move(f.l);
         run.link_gone(*l);
     }
+    if (f.derp)
+        run.derp_gone(*c);
 }
 
-relay_run::relay_run(mesh_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop) {}
+relay_run::relay_run(mesh_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_udp_ports(loop, *this), m_udp(m_udp_ports, m_machine)
+{
+}
 
 relay_run::~relay_run()
 {
@@ -100,8 +115,10 @@ bool relay_run::start(std::string& why)
     std::string saved;
     std::vector<relay_member> members;
     if (read_file(m_dir + "/members", saved, {.missing_ok = true}, nullptr) && decode(saved, members))
-        for (const relay_member& m : members)
-            m_members[key_bytes(m.machine)] = m.id;
+        take_members(std::move(members));
+    if (!mesh_instance::udp_range(m_owner.get_udp_relay(), m_udp_first, m_udp_last))
+        m_udp_first = m_udp_last = 0;
+    m_derp_open = settings::flag("SOCKETLEY_MESH_DERP_OPEN", false);
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_pin.to, why))
         return false;
@@ -124,11 +141,12 @@ void relay_run::stop()
         m_dial->stop();
     if (m_front)
         m_front->srv.stop();
+    m_udp.close();
 }
 
 bool relay_run::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_loop.owner_drained(this) && m_udp_ports.drained();
 }
 
 void relay_run::on_loop_turn()
@@ -151,6 +169,8 @@ void relay_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
+    if (m_udp_ports.on_cqe(req, cqe->res, m_stopped))
+        return;
     if (m_dial && m_dial->on_cqe(req, cqe))
         return;
     if (m_front)
@@ -187,6 +207,7 @@ void relay_run::tick()
     else if (m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
         dial();
     m_dial->trim(now);
+    m_udp.tick(now);
     std::vector<std::shared_ptr<http::server_conn>> conns;
     m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
         if (static_cast<relay_conn&>(*c).l)
@@ -207,6 +228,14 @@ void relay_run::tick()
             flush(c);
         }
     }
+    for (const auto& [key, weak] : m_derp)
+        if (const auto c = weak.lock())
+            if (auto& f = static_cast<relay_conn&>(*c); f.derp && now - f.derp_sent >= derp_keepalive_s)
+            {
+                f.derp_sent = now;
+                f.derp->keep_alive(c->out);
+                m_front->srv.flush(c);
+            }
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
     arm_tick();
@@ -227,6 +256,8 @@ void relay_run::dial()
     h.relay = true;
     h.region = std::string(m_owner.get_region());
     h.url = url();
+    h.udp_first = m_udp_first;
+    h.udp_last = m_udp_last;
     std::string msg1;
     if (!m_hs->write_message(encode(h), msg1))
     {
@@ -334,8 +365,17 @@ void relay_run::flush_up()
 
 void relay_run::message(link& l, kind k, std::string& body)
 {
-    // Only the coordination names the members; a node's link carries packets and nothing else.
-    if (&l != m_up.get() || k != kind::members)
+    // Only the coordination names the members and the sessions; a node's link carries packets and nothing else.
+    if (&l != m_up.get())
+        return;
+    if (k == kind::sessions)
+    {
+        std::vector<udp_session> sessions;
+        if (decode(body, sessions))
+            m_udp.take(sessions, m_udp_first, m_udp_last);
+        return;
+    }
+    if (k != kind::members)
         return;
     std::vector<relay_member> members;
     if (!decode(body, members))
@@ -350,8 +390,14 @@ void relay_run::message(link& l, kind k, std::string& body)
 void relay_run::take_members(std::vector<relay_member> members)
 {
     std::unordered_map<std::string, uint32_t> next;
+    m_node_of.clear();
+    m_by_node.clear();
     for (const relay_member& m : members)
+    {
         next[key_bytes(m.machine)] = m.id;
+        m_node_of[m.id] = m.node;
+        m_by_node[key_bytes(m.node)] = m.id;
+    }
     m_members = std::move(next);
     // A node the coordination no longer names is carried for no longer.
     std::vector<std::shared_ptr<http::server_conn>> out;
@@ -359,8 +405,14 @@ void relay_run::take_members(std::vector<relay_member> members)
         if (std::none_of(members.begin(), members.end(), [&](const relay_member& m) { return m.id == id; }))
             if (const auto c = weak.lock())
                 out.push_back(c);
-    for (const auto& c : out)
-        m_front->srv.close_conn(c);
+    if (!m_derp_open)
+        for (const auto& [key, weak] : m_derp)
+            if (!m_by_node.contains(key))
+                if (const auto c = weak.lock())
+                    out.push_back(c);
+    if (m_front)
+        for (const auto& c : out)
+            m_front->srv.close_conn(c);
 }
 
 // ─── the nodes' links ───────────────────────────────────────────────────────
@@ -382,6 +434,18 @@ void relay_run::request(const std::shared_ptr<http::server_conn>& c)
         upgrade(c, head);
         return;
     }
+    if (line.starts_with("GET /derp "))
+    {
+        derp_upgrade(c, head);
+        return;
+    }
+    // What a DERP client asks to learn whether the relay is there and how far: an answer with nothing in it.
+    for (const std::string_view path : {"/derp/probe ", "/derp/latency-check "})
+        if (line.starts_with("GET " + std::string(path)) || line.starts_with("HEAD " + std::string(path)))
+        {
+            http_answer(*c, 200, "text/plain", "", "Access-Control-Allow-Origin: *\r\n");
+            return;
+        }
     http_answer(*c, 404, "text/plain", "this is a socketley mesh relay: nodes of its network link at /.mesh/relay\n");
 }
 
@@ -477,6 +541,107 @@ void relay_run::link_gone(link& l)
         m_links.erase(it);
 }
 
+// ─── DERP ───────────────────────────────────────────────────────────────────
+
+void relay_run::derp_upgrade(const std::shared_ptr<http::server_conn>& c, std::string_view head)
+{
+    if (!ascii::iequals(header_of(head, "upgrade"), "derp"))
+    {
+        http_answer(*c, 426, "text/plain", "DERP requires connection upgrade\n");
+        return;
+    }
+    auto& f = static_cast<relay_conn&>(*c);
+    // A client that says it needs no answer to its request gets none, and the server's key at once.
+    if (header_of(head, "derp-fast-start") != "1")
+        c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nDerp-Version: " +
+                  std::to_string(derp::protocol_version) + "\r\nDerp-Public-Key: " +
+                  hex_encode(m_machine.pub.data(), m_machine.pub.size()) + "\r\n\r\n";
+    f.derp = std::make_unique<derp::server_session>(m_machine, *this);
+    f.derp_sent = wall::now_sec();
+    f.derp->begin(c->out);
+    if (!c->in.empty())
+        derp_bytes(c);
+}
+
+void relay_run::derp_bytes(const std::shared_ptr<http::server_conn>& c)
+{
+    auto& f = static_cast<relay_conn&>(*c);
+    m_derp_now = c;
+    const bool ok = f.derp->feed(c->in, c->out);
+    m_derp_now.reset();
+    c->in.clear();
+    if (!ok)
+    {
+        m_front->srv.close_conn(c);
+        return;
+    }
+    m_front->srv.flush(c);
+}
+
+bool relay_run::derp_admit(derp::server_session& s)
+{
+    const std::string key = key_bytes(s.client());
+    if (!m_derp_open && !m_by_node.contains(key))
+    {
+        ++m_c.derp_refused;
+        return false;
+    }
+    // A second connection under the same key takes over, as a second link of a node does.
+    if (const auto old = m_derp[key].lock(); old && old != m_derp_now)
+        m_front->srv.close_conn(old);
+    m_derp[key] = m_derp_now;
+    ++m_c.derp_clients;
+    return true;
+}
+
+void relay_run::derp_gone(http::server_conn& c)
+{
+    auto& f = static_cast<relay_conn&>(c);
+    if (!f.derp || !f.derp->ready())
+        return;
+    const auto it = m_derp.find(key_bytes(f.derp->client()));
+    if (it == m_derp.end())
+        return;
+    const auto held = it->second.lock();
+    if (!held || held.get() == &c)
+        m_derp.erase(it);
+}
+
+void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes)
+{
+    const std::string key = key_bytes(to);
+    // To another DERP client under the sender's key; or to a linked node, under the sender's id as the node knows it.
+    if (const auto it = m_derp.find(key); it != m_derp.end())
+        if (const auto c = it->second.lock(); c && !c->dead)
+        {
+            static_cast<relay_conn&>(*c).derp->deliver(s.client(), bytes, c->out);
+            if (c != m_derp_now)
+                m_front->srv.flush(c);
+            ++m_c.derp_packets;
+            m_c.bytes += bytes.size();
+            return;
+        }
+    const auto dest = m_by_node.find(key);
+    const auto from = m_by_node.find(key_bytes(s.client()));
+    if (dest != m_by_node.end() && from != m_by_node.end())
+        if (const auto it = m_links.find(dest->second); it != m_links.end())
+            if (const auto c = it->second.lock(); c && static_cast<relay_conn&>(*c).l)
+            {
+                if (static_cast<relay_conn&>(*c).l->send_datagram(from->second, bytes, c->unsent()))
+                {
+                    ++m_c.derp_packets;
+                    m_c.bytes += bytes.size();
+                    flush(c);
+                }
+                else
+                    ++m_c.dropped;
+                return;
+            }
+    ++m_c.unknown;
+    if (m_derp_now)
+        s.peer_gone(to, derp::gone_not_here, m_derp_now->out);
+}
+
 void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
 {
     if (&l == m_up.get())
@@ -486,6 +651,18 @@ void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
     auto* to = c ? static_cast<relay_conn&>(*c).l.get() : nullptr;
     if (!to)
     {
+        // A node that is here as a DERP client is given the packet under the sender's WireGuard key.
+        const auto node = m_node_of.find(flow), sender = m_node_of.find(l.node_id);
+        if (node != m_node_of.end() && sender != m_node_of.end())
+            if (const auto d = m_derp.find(key_bytes(node->second)); d != m_derp.end())
+                if (const auto dc = d->second.lock(); dc && !dc->dead)
+                {
+                    static_cast<relay_conn&>(*dc).derp->deliver(sender->second, bytes, dc->out);
+                    m_front->srv.flush(dc);
+                    ++m_c.derp_packets;
+                    m_c.bytes += bytes.size();
+                    return;
+                }
         // A node that does not listen here: its home is another relay, or it went.
         ++m_c.unknown;
         return;
@@ -516,7 +693,14 @@ std::string relay_run::stats() const
            "\nrelay_clients:" + std::to_string(m_links.size()) + "\nrelay_links:" + std::to_string(m_c.links) +
            "\nrelay_refused:" + std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
            "\nrelay_packets:" + std::to_string(m_c.packets) + "\nrelay_bytes:" + std::to_string(m_c.bytes) +
-           "\nrelay_dropped:" + std::to_string(m_c.dropped) + "\nrelay_unknown:" + std::to_string(m_c.unknown) + "\n";
+           "\nrelay_dropped:" + std::to_string(m_c.dropped) + "\nrelay_unknown:" + std::to_string(m_c.unknown) +
+           "\nderp_clients:" + std::to_string(m_derp.size()) + "\nderp_refused:" + std::to_string(m_c.derp_refused) +
+           "\nderp_packets:" + std::to_string(m_c.derp_packets) + "\nudp_relay:" +
+           (m_udp_first ? std::to_string(m_udp_first) + "-" + std::to_string(m_udp_last) : std::string("off")) +
+           "\nudp_sessions:" + std::to_string(m_udp.sessions()) + "\nudp_binds:" + std::to_string(m_udp.c.binds) +
+           "\nudp_packets:" + std::to_string(m_udp.c.packets) + "\nudp_bytes:" + std::to_string(m_udp.c.bytes) +
+           "\nudp_foreign:" + std::to_string(m_udp.c.foreign) + "\nudp_unbound:" + std::to_string(m_udp.c.unbound) +
+           "\nudp_refused:" + std::to_string(m_udp.c.refused + m_udp.c.not_opened) + "\n";
 }
 
 void relay_run::call(uint64_t ticket, std::string_view)

@@ -292,6 +292,7 @@ struct runtime_config
     bool mesh_advertise_exit_node = false;
     std::string mesh_exit_node;
     std::string mesh_region;
+    std::string mesh_udp_relay;
 
     // Db
     std::string db_schema;

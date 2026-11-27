@@ -886,6 +886,7 @@ constexpr field mesh_fields[] = {
     counter("dns_answered", "socketley_mesh_dns_queries_total", "Questions a node's stub answered from the network's names."),
     counter("dns_forwarded", "socketley_mesh_dns_forwarded_total", "Questions a node's stub passed on and had answered."),
     counter("dns_tcp", "socketley_mesh_dns_tcp_total", "Questions a node's stub was asked over TCP."),
+    gauge("portmaps", "socketley_mesh_portmaps", "Mappings of a node's WireGuard port its router holds for it."),
     counter("stun_asked", "socketley_mesh_stun_asked_total", "STUN binding requests a node sent from its WireGuard port."),
     gauge("nodes", "socketley_mesh_nodes", "Nodes a mesh coordination's registry holds."),
     gauge("nodes_online", "socketley_mesh_nodes_online", "Nodes a mesh coordination has a link to now."),

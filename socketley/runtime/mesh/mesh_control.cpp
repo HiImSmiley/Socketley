@@ -70,6 +70,10 @@ constexpr int64_t one_time_s = 600;
 struct front_conn : http::server_conn
 {
     std::shared_ptr<link> l;
+    // A relay's link, not a node's, and the UDP sessions it was last told, by their hash.
+    bool relay{false};
+    bool sessions_sent{false};
+    uint64_t sessions_hash{0};
     // Whether the far end is the entrance or another process of this user, root or the daemon's account, whose
     // X-Forwarded-For is believed: -1 until its first request, then learnt once for the connection.
     int8_t forwards{-1};
@@ -471,6 +475,8 @@ void control_run::tick()
         }
     }
     std::erase_if(m_one_time, [&](const auto& kv) { return kv.second.until <= now; });
+    if (!m_sessions.empty())
+        tend_sessions(now);
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
     // A person's node ends with the sign-in it joined by: signed out everywhere, disabled, reset or removed at the
@@ -591,7 +597,7 @@ std::string control_run::stats() const
            "\nmap_unchanged:" + std::to_string(m_c.netmaps_unchanged) +
            "\nregistrations:" + std::to_string(m_c.registrations) + "\nregistrations_refused:" +
            std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
-           "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
+           "\nrelays:" + std::to_string(m_relay_links.size()) + "\nudp_sessions:" + std::to_string(m_sessions.size()) + "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
            "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
            "\naudit_events:" + std::to_string(m_audit_events) + "\nevents:" + std::to_string(m_events) +
@@ -1095,7 +1101,7 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
         return;
     }
     std::string refusal;
-    const welcome w = admit(h, hs.remote_static(), refusal);
+    const welcome w = h.relay ? admit_relay(h, hs.remote_static(), refusal) : admit(h, hs.remote_static(), refusal);
     if (!refusal.empty())
     {
         ++m_c.refused;
@@ -1118,6 +1124,20 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
     f.l = std::make_shared<link>(false, noise::transport(std::move(send), std::move(recv)), *this);
     f.l->node_id = w.id;
     f.l->last_heard = wall::now_sec();
+    if (h.relay)
+    {
+        // A relay's link carries the list of nodes one way and nothing else.
+        f.relay = true;
+        if (const auto old = m_relay_links[w.id].lock(); old && old != c)
+            m_front->srv.close_conn(old);
+        m_relay_links[w.id] = c;
+        if (h.udp_first && h.udp_last > h.udp_first)
+            m_relay_udp[w.id] = {h.udp_first, h.udp_last};
+        else
+            m_relay_udp.erase(w.id);
+        m_netmap_due = true;
+        return;
+    }
     // A second link of the same node takes over; the first is told and closed.
     if (const auto old = m_links[w.id].lock(); old && old != c)
     {
@@ -1161,11 +1181,22 @@ void control_run::link_bytes(const std::shared_ptr<http::server_conn>& c)
     flush(*l);
 }
 
+bool control_run::relay_linked(uint32_t id) const
+{
+    const auto it = m_relay_links.find(id);
+    const auto c = it == m_relay_links.end() ? nullptr : it->second.lock();
+    return c && !c->dead && static_cast<front_conn&>(*c).l;
+}
+
 void control_run::flush(link& l)
 {
-    const auto it = m_links.find(l.node_id);
-    const auto c = it == m_links.end() ? nullptr : it->second.lock();
+    auto it = m_links.find(l.node_id);
+    if (it == m_links.end() && (it = m_relay_links.find(l.node_id)) == m_relay_links.end())
+        return;
+    const auto c = it->second.lock();
     if (!c || c->dead || static_cast<front_conn&>(*c).l.get() != &l)
+        return;
+    if (!l.has_output())
         return;
     if (!l.take(c->out))
     {
@@ -1177,6 +1208,17 @@ void control_run::flush(link& l)
 
 void control_run::link_gone(link& l)
 {
+    if (const auto it = m_relay_links.find(l.node_id); it != m_relay_links.end())
+    {
+        const auto c = it->second.lock();
+        if (!c || static_cast<front_conn&>(*c).l.get() == &l || static_cast<front_conn&>(*c).l == nullptr)
+        {
+            // Its nodes are told it is gone, and send through the coordination until it is back.
+            m_relay_links.erase(it);
+            m_netmap_due = true;
+        }
+        return;
+    }
     if (const auto it = m_links.find(l.node_id); it != m_links.end())
     {
         const auto c = it->second.lock();
@@ -1193,10 +1235,30 @@ void control_run::link_gone(link& l)
 
 void control_run::message(link& l, kind k, std::string& body)
 {
+    const node_record* from = m_reg.node_by_id(l.node_id);
+    if (k == kind::relay_ask)
+    {
+        uint32_t peer = 0;
+        if (from && decode_ask(body, peer))
+            relay_ask(l, peer);
+        return;
+    }
+    if (k == kind::home)
+    {
+        // The relay a node listens at, which its peers are told; one the coordination does not know is none.
+        uint32_t relay = 0;
+        if (!from || !decode_home(body, relay) || (relay && !m_reg.relay_by_id(relay)))
+            return;
+        if (m_home[l.node_id] != relay)
+        {
+            m_home[l.node_id] = relay;
+            m_netmap_due = true;
+        }
+        return;
+    }
     if (k != kind::report)
         return;
     report r;
-    const node_record* from = m_reg.node_by_id(l.node_id);
     // A node not in the network yet, pending or expired, is no peer of anyone, and its endpoints change nothing.
     if (!from || !node_live(*from, wall::now_sec()) || !decode(body, r))
         return;
@@ -1299,6 +1361,8 @@ netmap control_run::netmap_for(const node_record& self) const
             p.disco = it->second;
         if (const auto it = m_links.find(n.id); it != m_links.end())
             p.online = !it->second.expired();
+        if (const auto it = m_home.find(n.id); it != m_home.end() && relay_linked(it->second))
+            p.home = it->second;
         // An exit node is every node approved as one: each node chooses its own, so none is the one router of it.
         p.exit = std::any_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& r) {
             return r.node == n.id && r.approved && r.prefix.bits == 0;
@@ -1337,7 +1401,264 @@ netmap control_run::netmap_for(const node_record& self) const
         p.exit = mem.exit;
         m.peers.push_back(std::move(p));
     }
+    for (const relay_record& r : m_reg.relays)
+        if (relay_linked(r.id))
+            m.relays.push_back({r.id, r.name, r.region, r.url, r.machine, m_relay_udp.contains(r.id)});
     return m;
+}
+
+void control_run::send_members()
+{
+    const int64_t now = wall::now_sec();
+    std::vector<relay_member> members;
+    for (const node_record& n : m_reg.nodes)
+        if (node_live(n, now))
+            members.push_back({n.id, n.machine, n.node});
+    const std::string body = encode(members);
+    const uint64_t hash = keyed_hash(body);
+    for (const auto& [id, weak] : m_relay_links)
+    {
+        const auto c = weak.lock();
+        if (!c || !static_cast<front_conn&>(*c).l)
+            continue;
+        link& l = *static_cast<front_conn&>(*c).l;
+        if (l.netmap_sent && l.netmap_size == body.size() && l.netmap_hash == hash)
+            continue;
+        l.netmap_sent = true;
+        l.netmap_size = body.size();
+        l.netmap_hash = hash;
+        l.send(kind::members, body);
+        flush(l);
+    }
+}
+
+void control_run::offer(const udp_given& s, bool to_a, bool ended)
+{
+    const auto it = m_links.find(to_a ? s.a : s.b);
+    const auto c = it == m_links.end() ? nullptr : it->second.lock();
+    if (!c || !static_cast<front_conn&>(*c).l)
+        return;
+    session_offer o;
+    o.peer = to_a ? s.b : s.a;
+    o.relay = s.relay;
+    o.port = ended ? 0 : (to_a ? s.port_a : s.port_b);
+    o.id = s.id;
+    o.expires = static_cast<uint64_t>(s.expires);
+    link& l = *static_cast<front_conn&>(*c).l;
+    l.send(kind::relay_session, encode(o));
+    flush(l);
+}
+
+void control_run::relay_ask(link& l, uint32_t peer)
+{
+    const int64_t now = wall::now_sec();
+    const node_record* a = m_reg.node_by_id(l.node_id);
+    const node_record* b = m_reg.node_by_id(peer);
+    // Only between two live nodes that are linked now and, under a policy, may reach one another.
+    if (!a || !b || a == b || !node_live(*a, now) || !node_live(*b, now) || !m_links.contains(peer))
+        return;
+    if (m_policy.in_force())
+    {
+        const std::vector<device> all = devices();
+        const identities ids = who();
+        const auto as = [&](uint32_t id) {
+            const auto it = std::find_if(all.begin(), all.end(), [&](const device& d) { return d.id == id; });
+            return it == all.end() ? device{} : *it;
+        };
+        if (!m_policy.reaches(as(a->id), as(b->id), all, ids) && !m_policy.reaches(as(b->id), as(a->id), all, ids))
+            return;
+    }
+    for (udp_given& s : m_sessions)
+        if ((s.a == a->id && s.b == b->id) || (s.a == b->id && s.b == a->id))
+        {
+            // The pair has one: it holds two hours more, and both are told it again.
+            s.expires = now + 7200;
+            offer(s, true, false);
+            offer(s, false, false);
+            m_netmap_due = true;
+            return;
+        }
+    // The asker's home first, then any relay that gives sessions, each with the first two ports no session has.
+    std::vector<uint32_t> relays;
+    if (const auto h = m_home.find(a->id); h != m_home.end())
+        relays.push_back(h->second);
+    for (const auto& [id, range] : m_relay_udp)
+        relays.push_back(id);
+    for (const uint32_t id : relays)
+    {
+        const auto range = m_relay_udp.find(id);
+        if (range == m_relay_udp.end() || !relay_linked(id))
+            continue;
+        for (uint32_t p = range->second.first; p + 1 <= range->second.second; p += 2)
+        {
+            if (std::any_of(m_sessions.begin(), m_sessions.end(), [&](const udp_given& s) { return s.relay == id && s.port_a == p; }))
+                continue;
+            udp_given s;
+            if (!random_bytes(s.id.data(), s.id.size()))
+                return;
+            s.relay = id;
+            s.a = a->id;
+            s.b = b->id;
+            s.port_a = static_cast<uint16_t>(p);
+            s.port_b = static_cast<uint16_t>(p + 1);
+            s.expires = now + 7200;
+            m_sessions.push_back(s);
+            // The relay first, then the nodes, so a node's first bind finds the session there.
+            tend_sessions(now);
+            offer(s, true, false);
+            offer(s, false, false);
+            audit("relay.session", {{"node", a->name}, {"peer", b->name}, {"by", a->name}});
+            return;
+        }
+    }
+}
+
+void control_run::tend_sessions(int64_t now)
+{
+    for (auto it = m_sessions.begin(); it != m_sessions.end();)
+    {
+        const node_record* a = m_reg.node_by_id(it->a);
+        const node_record* b = m_reg.node_by_id(it->b);
+        if (it->expires > now && relay_linked(it->relay) && m_relay_udp.contains(it->relay) && a && b && node_live(*a, now) &&
+            node_live(*b, now))
+        {
+            ++it;
+            continue;
+        }
+        offer(*it, true, true);
+        offer(*it, false, true);
+        it = m_sessions.erase(it);
+    }
+    for (const auto& [id, weak] : m_relay_links)
+    {
+        const auto c = weak.lock();
+        if (!c || !static_cast<front_conn&>(*c).l || !m_relay_udp.contains(id))
+            continue;
+        std::vector<udp_session> list;
+        for (const udp_given& s : m_sessions)
+            if (s.relay == id)
+            {
+                udp_session u;
+                u.id = s.id;
+                u.port_a = s.port_a;
+                u.port_b = s.port_b;
+                if (const auto d = m_disco.find(s.a); d != m_disco.end())
+                    u.disco_a = d->second;
+                if (const auto d = m_disco.find(s.b); d != m_disco.end())
+                    u.disco_b = d->second;
+                u.expires = static_cast<uint64_t>(s.expires);
+                list.push_back(u);
+            }
+        const std::string body = encode(list);
+        const uint64_t hash = keyed_hash(body);
+        auto& f = static_cast<front_conn&>(*c);
+        if (f.sessions_sent && f.sessions_hash == hash)
+            continue;
+        f.sessions_sent = true;
+        f.sessions_hash = hash;
+        f.l->send(kind::sessions, body);
+        flush(*f.l);
+    }
+}
+
+welcome control_run::admit_relay(const hello& h, const noise::key& machine, std::string& refusal)
+{
+    welcome w;
+    w.network = std::string(m_owner.get_name());
+    const int64_t now = wall::now_sec();
+    if (m_reg.node_by_machine(machine))
+    {
+        refusal = "this machine is a node of the network, not a relay";
+        return w;
+    }
+    if (!(h.url.starts_with("https://") || h.url.starts_with("http://")) || h.url.size() > 255 ||
+        h.url.find_first_of(" \t\r\n") != std::string::npos)
+    {
+        refusal = "the relay names no address nodes could reach it at";
+        return w;
+    }
+    relay_record* r = m_reg.relay_by_machine(machine);
+    if (!r)
+    {
+        // A relay joins with a pre-auth key, as a server does: no person signs it in.
+        std::string id, secret;
+        preauth_key* k = nullptr;
+        if (split_ours(h.credential, id, secret))
+            for (preauth_key& x : m_reg.keys)
+                if (x.id == id && crypto::enrollment::credential_matches(x.hash, secret))
+                    k = &x;
+        if (!k || (k->used && !k->reusable) || (k->expires && k->expires <= now))
+        {
+            refusal = "a relay joins with a pre-auth key of this coordination, and this is none, or it was used, revoked "
+                      "or expired";
+            return w;
+        }
+        k->used = true;
+        m_reg.prune(now);
+        relay_record made;
+        made.id = m_reg.next_id++;
+        made.name = m_reg.free_name(h.hostname.empty() ? std::string("relay") : h.hostname);
+        made.machine = machine;
+        made.created = now;
+        m_reg.relays.push_back(std::move(made));
+        r = &m_reg.relays.back();
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": relay \"" + r->name + "\" joined at " + h.url).c_str());
+        audit("relay.join", {{"relay", r->name}, {"url", h.url}, {"region", label_of(h.region)}});
+    }
+    r->region = h.region.empty() ? std::string() : label_of(h.region);
+    r->url = h.url;
+    std::string why;
+    if (!save(why))
+    {
+        refusal = "the registry could not be written";
+        return w;
+    }
+    w.st = status::registered;
+    w.id = r->id;
+    w.name = r->name;
+    return w;
+}
+
+std::string control_run::verb_relays(std::vector<std::string_view>& a, bool& ok)
+{
+    if (a.size() == 1)
+    {
+        std::string out = "NAME\tREGION\tURL\tSTATE\tNODES\n";
+        for (const relay_record& r : m_reg.relays)
+        {
+            size_t homes = 0;
+            for (const auto& [node, relay] : m_home)
+                homes += relay == r.id && m_links.contains(node);
+            out += r.name + "\t" + (r.region.empty() ? "-" : r.region) + "\t" + r.url + "\t" +
+                   (relay_linked(r.id) ? "linked" : "away") + "\t" + std::to_string(homes) + "\n";
+        }
+        return out;
+    }
+    if (a.size() == 3 && a[1] == "remove")
+    {
+        const auto it = std::find_if(m_reg.relays.begin(), m_reg.relays.end(), [&](const relay_record& r) { return r.name == a[2]; });
+        if (it == m_reg.relays.end())
+        {
+            ok = false;
+            return "no relay named " + std::string(a[2]) + "\n";
+        }
+        const uint32_t id = it->id;
+        m_reg.relays.erase(it);
+        std::string why;
+        if (!save(why))
+        {
+            ok = false;
+            return "the registry could not be written: " + why + "\n";
+        }
+        if (const auto l = m_relay_links.find(id); l != m_relay_links.end())
+            if (const auto c = l->second.lock())
+                m_front->srv.close_conn(c);
+        m_netmap_due = true;
+        audit("relay.remove", {{"relay", a[2]}, {"by", "admin"}});
+        return {};
+    }
+    ok = false;
+    return "relays takes nothing, or remove <relay>\n";
 }
 
 void control_run::choose_routers()
@@ -1418,6 +1739,8 @@ void control_run::send_netmaps()
         m_c.netmap_bytes += body.size();
         flush(l);
     }
+    send_members();
+    tend_sessions(now);
 }
 
 // ─── the daemon's verbs ─────────────────────────────────────────────────────
@@ -1544,6 +1867,8 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         return verb_audit(a, ok);
     if (v == "routes")
         return verb_routes(a, ok);
+    if (v == "relays")
+        return verb_relays(a, ok);
     if (v == "show" && a.size() == 2)
         return verb_show(a[1], ok);
     if (v == "key")

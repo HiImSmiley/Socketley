@@ -4,6 +4,8 @@
 #include "mesh_node.h"
 #include "mesh_relay.h"
 #include "mesh_registry.h"
+
+#include <charconv>
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/wg_config.h"
 #include "../../shared/persist/read_file.h"
@@ -39,10 +41,31 @@ bool tags_ok(std::string_view tags)
 
 }   // namespace
 
+bool mesh_instance::udp_range(std::string_view text, uint16_t& first, uint16_t& last)
+{
+    const size_t dash = text.find('-');
+    uint32_t a = 0, b = 0;
+    if (dash == std::string_view::npos)
+        return false;
+    const std::string_view x = text.substr(0, dash), y = text.substr(dash + 1);
+    if (x.empty() || y.empty() || std::from_chars(x.data(), x.data() + x.size(), a).ptr != x.data() + x.size() ||
+        std::from_chars(y.data(), y.data() + y.size(), b).ptr != y.data() + y.size() || a < 1024 || b > 65535 || b <= a)
+        return false;
+    first = static_cast<uint16_t>(a);
+    last = static_cast<uint16_t>(b);
+    return true;
+}
+
 std::string mesh_instance::config_refusal() const
 {
     if (m_mode != mode::relay && !m_region.empty())
         return "mesh: --region is a relay's (--mode relay)\n";
+    if (m_mode != mode::relay && !m_udp_relay.empty())
+        return "mesh: --udp-relay is a relay's (--mode relay)\n";
+    uint16_t udp_first = 0, udp_last = 0;
+    if (!m_udp_relay.empty() && !udp_range(m_udp_relay, udp_first, udp_last))
+        return "mesh: --udp-relay takes the UDP ports sessions are given on as <first>-<last>, from 1024, two ports a "
+               "session, such as 41700-41899\n";
     if (m_mode == mode::relay)
     {
         if (!get_port())

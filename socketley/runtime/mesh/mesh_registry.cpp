@@ -264,6 +264,9 @@ std::string registry::free_name(std::string_view want, uint32_t except_id) const
         for (const member_record& x : members)
             if (x.id != except_id && x.name == n)
                 return true;
+        for (const relay_record& x : relays)
+            if (x.id != except_id && x.name == n)
+                return true;
         return false;
     };
     if (!taken(base))
@@ -290,6 +293,22 @@ node_record* registry::node_by_machine(const noise::key& machine)
     for (node_record& n : nodes)
         if (n.machine == machine)
             return &n;
+    return nullptr;
+}
+
+relay_record* registry::relay_by_machine(const noise::key& machine)
+{
+    for (relay_record& r : relays)
+        if (r.machine == machine)
+            return &r;
+    return nullptr;
+}
+
+const relay_record* registry::relay_by_id(uint32_t id) const
+{
+    for (const relay_record& r : relays)
+        if (r.id == id)
+            return &r;
     return nullptr;
 }
 
@@ -382,6 +401,9 @@ std::string registry::render() const
         o += "released " + block_text(r.addr, false) + " " + std::to_string(r.until) + "\n";
     for (const uint32_t id : ephemeral)
         o += "ephemeral " + std::to_string(id) + "\n";
+    for (const relay_record& r : relays)
+        o += "relay " + std::to_string(r.id) + " " + r.name + " " + key_text(r.machine) + " " + field(r.region) + " " +
+             field(r.url) + " " + std::to_string(r.created) + "\n";
     for (const route_record& r : routes)
         o += "route " + std::to_string(r.node) + " " + block_text(r.prefix) + " " + (r.approved ? "approved" : "pending") + "\n";
     return o;
@@ -493,6 +515,16 @@ bool registry::parse(std::string_view text, std::string& why)
                     return fail("a join line that cannot be read");
             }
             joins.push_back(std::move(j));
+        }
+        else if (w[0] == "relay" && w.size() == 7)
+        {
+            relay_record r;
+            if (!num(w[1], r.id) || !key_of_text(w[3], r.machine) || !num(w[6], r.created))
+                return fail("a relay line that cannot be read");
+            r.name = std::string(w[2]);
+            r.region = std::string(unfield(w[4]));
+            r.url = std::string(unfield(w[5]));
+            relays.push_back(std::move(r));
         }
         else if (w[0] == "released" && w.size() == 3)
         {

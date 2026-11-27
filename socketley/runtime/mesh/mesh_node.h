@@ -20,10 +20,13 @@
 #include "mesh_join.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/loop/child_process.h"
+#include "../../shared/loop/file_io.h"
+#include "../../shared/loop/hash_pool.h"
 #include "../../shared/net/mesh_whois.h"
 #include "../../shared/net/nat_behavior.h"
 #include "../../shared/net/nft.h"
 #include "../../shared/net/nl_channel.h"
+#include "../../shared/net/portmap.h"
 #include "../../shared/net/raw_udp.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "../../shared/net/udp_port.h"
@@ -41,6 +44,33 @@ struct shim
 {
     std::unique_ptr<net::udp_port> io;
     uint16_t port{0};
+};
+
+class node_run;
+
+// A node's link to a relay of its own: to its home, kept, or to a peer's home, made when a packet is for that peer
+// and let go after a minute of none.
+struct relay_link : net::upgrade_dial::events
+{
+    explicit relay_link(node_run& r) : run(r) {}
+    node_run& run;
+    relay_info info;
+    std::unique_ptr<net::upgrade_dial> dial;
+    std::unique_ptr<noise::ik_handshake> hs;
+    std::unique_ptr<link> l;
+    int64_t dialled_us{0};
+    // How long the link took to stand, which a home is chosen by; -1 until it stood once.
+    int64_t took_us{-1};
+    int64_t used_ms{0};
+    int64_t next_dial_ms{0};
+    // Dials that ended without a link since the last one that stood.
+    uint32_t fails{0};
+    std::string why;
+
+    void upgraded(std::string_view head, std::string_view rest) override;
+    void data(std::string_view bytes) override;
+    void refused(std::string_view status_line, std::string_view body) override;
+    void gone(std::string_view why) override;
 };
 
 class node_run : public mesh_run, public link_events, public net::upgrade_dial::events
@@ -82,6 +112,17 @@ private:
     void tick();
     void dial();
     void flush();
+    // The relays of the netmap: links to them made and let go, the home chosen and said to the coordination.
+    void tend_relays();
+    void relay_dial(relay_link& r);
+    void relay_flush(relay_link& r);
+    relay_link* relay_of(uint32_t id);
+    // A packet for `peer` through its home relay where this node is linked to it, else through the coordination's.
+    bool relay_send(uint32_t peer, std::string_view bytes);
+    std::string home_text() const;
+    // The UDP sessions the coordination gave: binds sent, a relay's address learnt, one that carries nothing let go,
+    // and a session asked for where a peer has no direct way.
+    void tend_udp_ways();
     // The kernel made to match what is wanted now, one pass at a time.
     void reconcile();
     void pass_step();
@@ -128,6 +169,31 @@ private:
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;
     std::unique_ptr<link> m_link;
+    friend struct relay_link;
+    // Never taken away while the node runs: a relay that left the netmap keeps its place, its link closed.
+    std::unordered_map<uint32_t, std::unique_ptr<relay_link>> m_relays;
+    // The relay this node listens at, 0 for the coordination's own; what the coordination was last told; and when
+    // every relay was last tried for how near it is.
+    uint32_t m_home{0};
+    uint32_t m_home_said{~0u};
+    int64_t m_relays_tried{0};
+    // A peer reached through a relay's UDP port: the kernel sends there itself.
+    struct udp_way
+    {
+        uint32_t relay{0};
+        uint16_t port{0};
+        session_id id{};
+        int64_t expires{0};
+        int64_t since_ms{0};
+        int64_t bound_ms{0};
+        sockaddr_storage at{};
+        bool failed{false};
+    };
+    std::unordered_map<uint32_t, udp_way> m_udp_ways;
+    std::unordered_map<uint32_t, int64_t> m_udp_asked;
+    // Relay addresses of sessions that ended, with when: a peer the kernel still sends there is sent back to a relay
+    // link rather than left where it is.
+    std::vector<std::pair<sockaddr_storage, int64_t>> m_udp_stale;
     reconnect_policy m_backoff{1000, 30000, 1000};
     int64_t m_next_dial_ms{0};
     state m_state{state::connecting};
@@ -242,6 +308,8 @@ private:
         uint32_t rtt_us{0};
         int64_t last_ping{0};
         int64_t last_call{0};
+        // Since when a way was looked for and none found, in seconds; 0 while there is one.
+        int64_t tried_since{0};
         // When the peer's last call-me-maybe was answered with pings, so one a second is.
         int64_t last_called_ms{0};
         struct sent
@@ -262,6 +330,11 @@ private:
     std::unordered_map<uint32_t, shim> m_shims;
     net::udp_ports m_udp;
     stub_dns m_dns;
+    // What a UPnP call of the port mapping goes through: HTTP to the router, on the loop.
+    file_io m_io;
+    hash_pool m_resolver{1};
+    // The WireGuard port kept mapped at this machine's router, where it has one that answers PCP or NAT-PMP.
+    portmap::port_mapper m_portmap;
 
     struct counters
     {

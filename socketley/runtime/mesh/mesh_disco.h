@@ -60,4 +60,10 @@ bool open(const noise::keypair& me, std::string_view packet, noise::key& sender,
 bool seal_with(const noise::key& my_pub, const noise::key& shared, const message& m, std::string& out);
 bool open_with(const noise::key& shared, std::string_view packet, message& out);
 
+// A node's bind at a UDP relay: a packet shaped as disco's, from `me` for the relay's key, that names the session it
+// binds this node's address to.  It is no disco message, and a peer that got one would not read it.
+bool seal_bind(const noise::keypair& me, const noise::key& relay, const std::array<uint8_t, 8>& session, std::string& out);
+// The session a bind names, where it is `sender`'s and sealed for `relay`; a packet from another key costs nothing.
+bool open_bind(const noise::keypair& relay, std::string_view packet, const noise::key& sender, std::array<uint8_t, 8>& session);
+
 }   // namespace socketley::mesh::disco

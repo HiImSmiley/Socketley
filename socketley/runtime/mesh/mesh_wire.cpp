@@ -180,16 +180,19 @@ bool take_str(std::string_view v, std::string& out, size_t max = 255)
 enum hello_field : uint16_t
 {
     h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route, h_sets,
-    h_relay, h_region, h_url
+    h_relay, h_region, h_url, h_udp_first, h_udp_last
 };
 enum welcome_field : uint16_t
 {
     w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun
 };
 enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound, n_relay };
-enum relay_field : uint16_t { y_id = 1, y_name, y_region, y_url, y_key };
+enum relay_field : uint16_t { y_id = 1, y_name, y_region, y_url, y_key, y_udp };
+enum sessions_field : uint16_t { s_session = 1 };
+enum session_field : uint16_t { ss_id = 1, ss_port_a, ss_port_b, ss_disco_a, ss_disco_b, ss_expires };
+enum offer_field : uint16_t { f_peer = 1, f_relay, f_port, f_id, f_expires };
 enum members_field : uint16_t { m_member = 1 };
-enum member_field : uint16_t { mm_id = 1, mm_machine };
+enum member_field : uint16_t { mm_id = 1, mm_machine, mm_node };
 enum home_field : uint16_t { o_relay = 1 };
 enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi, i_member };
 enum peer_field : uint16_t
@@ -231,6 +234,11 @@ std::string encode(const hello& h)
         w.u8(h_relay, 1);
     w.str(h_region, h.region);
     w.str(h_url, h.url);
+    if (h.udp_first)
+    {
+        w.u16(h_udp_first, h.udp_first);
+        w.u16(h_udp_last, h.udp_last);
+    }
     return o;
 }
 
@@ -265,6 +273,8 @@ bool decode(std::string_view b, hello& out)
             }
             case h_region: ok = take_str(v, out.region, 64); break;
             case h_url: ok = take_str(v, out.url, 512); break;
+            case h_udp_first: ok = take_u16(v, out.udp_first); break;
+            case h_udp_last: ok = take_u16(v, out.udp_last); break;
             case h_route:
             {
                 ip_block r;
@@ -377,6 +387,8 @@ std::string encode(const netmap& m)
         x.str(y_region, y.region);
         x.str(y_url, y.url);
         x.key(y_key, y.key);
+        if (y.udp)
+            x.u8(y_udp, 1);
         w.bytes(n_relay, inner);
     }
     if (m.filtered)
@@ -481,6 +493,13 @@ bool decode(std::string_view b, netmap& out)
                     case y_region: ok = take_str(u, y.region, 64); break;
                     case y_url: ok = take_str(u, y.url, 512); break;
                     case y_key: ok = key = take_key(u, y.key); break;
+                    case y_udp:
+                    {
+                        uint8_t flag = 0;
+                        ok = take_u8(u, flag);
+                        y.udp = flag != 0;
+                        break;
+                    }
                     default: break;
                 }
                 if (!ok)
@@ -564,6 +583,7 @@ std::string encode(const std::vector<relay_member>& members)
         writer x(inner);
         x.u32(mm_id, m.id);
         x.key(mm_machine, m.machine);
+        x.key(mm_node, m.node);
         w.bytes(m_member, inner);
     }
     return o;
@@ -585,13 +605,135 @@ bool decode(std::string_view b, std::vector<relay_member>& out)
         std::string_view u;
         bool key = false;
         while (x.next(g, u))
-            if ((g == mm_id && !take_u32(u, m.id)) || (g == mm_machine && !(key = take_key(u, m.machine))))
+            if ((g == mm_id && !take_u32(u, m.id)) || (g == mm_machine && !(key = take_key(u, m.machine))) ||
+                (g == mm_node && !take_key(u, m.node)))
                 return false;
         if (x.bad() || !key || m.id == 0)
             return false;
         out.push_back(m);
     }
     return !r.bad();
+}
+
+namespace
+{
+
+bool take_id(std::string_view v, session_id& out)
+{
+    if (v.size() != out.size())
+        return false;
+    std::memcpy(out.data(), v.data(), out.size());
+    return true;
+}
+
+std::string_view id_view(const session_id& id)
+{
+    return {reinterpret_cast<const char*>(id.data()), id.size()};
+}
+
+}   // namespace
+
+std::string encode(const std::vector<udp_session>& sessions)
+{
+    std::string o;
+    writer w(o);
+    for (const udp_session& s : sessions)
+    {
+        std::string inner;
+        writer x(inner);
+        x.bytes(ss_id, id_view(s.id));
+        x.u16(ss_port_a, s.port_a);
+        x.u16(ss_port_b, s.port_b);
+        x.key(ss_disco_a, s.disco_a);
+        x.key(ss_disco_b, s.disco_b);
+        x.u64(ss_expires, s.expires);
+        w.bytes(s_session, inner);
+    }
+    return o;
+}
+
+bool decode(std::string_view b, std::vector<udp_session>& out)
+{
+    out.clear();
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        if (f != s_session)
+            continue;
+        udp_session s;
+        reader x(v);
+        uint16_t g = 0;
+        std::string_view u;
+        bool id = false;
+        while (x.next(g, u))
+        {
+            bool ok = true;
+            switch (g)
+            {
+                case ss_id: ok = id = take_id(u, s.id); break;
+                case ss_port_a: ok = take_u16(u, s.port_a); break;
+                case ss_port_b: ok = take_u16(u, s.port_b); break;
+                case ss_disco_a: ok = take_key(u, s.disco_a); break;
+                case ss_disco_b: ok = take_key(u, s.disco_b); break;
+                case ss_expires: ok = take_u64(u, s.expires); break;
+                default: break;
+            }
+            if (!ok)
+                return false;
+        }
+        if (x.bad() || !id || !s.port_a || !s.port_b || out.size() >= 65536)
+            return false;
+        out.push_back(s);
+    }
+    return !r.bad();
+}
+
+std::string encode(const session_offer& o)
+{
+    std::string out;
+    writer w(out);
+    w.u32(f_peer, o.peer);
+    w.u32(f_relay, o.relay);
+    w.u16(f_port, o.port);
+    w.bytes(f_id, id_view(o.id));
+    w.u64(f_expires, o.expires);
+    return out;
+}
+
+bool decode(std::string_view b, session_offer& out)
+{
+    out = session_offer{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        bool ok = true;
+        switch (f)
+        {
+            case f_peer: ok = take_u32(v, out.peer); break;
+            case f_relay: ok = take_u32(v, out.relay); break;
+            case f_port: ok = take_u16(v, out.port); break;
+            case f_id: ok = take_id(v, out.id); break;
+            case f_expires: ok = take_u64(v, out.expires); break;
+            default: break;
+        }
+        if (!ok)
+            return false;
+    }
+    return !r.bad() && out.peer != 0;
+}
+
+std::string encode_ask(uint32_t peer)
+{
+    return encode_home(peer);
+}
+
+bool decode_ask(std::string_view b, uint32_t& peer)
+{
+    return decode_home(b, peer) && peer != 0;
 }
 
 std::string encode_home(uint32_t relay)

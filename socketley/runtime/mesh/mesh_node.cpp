@@ -122,7 +122,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_netfilter(loop, this),
-      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this)
+      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this), m_io(loop, this), m_portmap(m_udp, &loop, &m_io, &m_resolver)
 {
 }
 
@@ -224,6 +224,13 @@ bool node_run::start(std::string& why)
     else
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no direct ways are looked for, every peer is reached "
                   "through the relay: " + no_disco).c_str());
+    // The router is asked for a way in to the WireGuard port; what it maps is one more endpoint peers are told.
+    std::string no_map;
+    m_portmap.changed = [this] {
+        m_addresses_changed = true;
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": port mapping: " + m_portmap.text()).c_str());
+    };
+    if (m_disco_ok && !m_portmap.start(m_port, no_map)) {}
     reconcile();
     dial();
     arm_tick();
@@ -258,10 +265,13 @@ void node_run::stop()
     m_verb_pings.clear();
     if (m_dial)
         m_dial->stop();
+    for (auto& [id, r] : m_relays)
+        r->dial->stop();
     for (auto& [id, s] : m_shims)
         m_udp.retire(std::move(s.io));
     m_shims.clear();
     m_dns.stop();
+    m_portmap.close();
     m_watch.close();
     m_resolvectl_queue.clear();
     if (m_child)
@@ -307,8 +317,8 @@ bool node_run::drained() const
     for (const auto& c : m_children_done)
         if (!c->done())
             return false;
-    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_netfilter.drained() &&
-           (!m_child || m_child->done()) && m_watch.drained();
+    return m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() &&
+           m_netfilter.drained() && (!m_child || m_child->done()) && m_watch.drained();
 }
 
 void node_run::on_loop_turn()
@@ -316,6 +326,11 @@ void node_run::on_loop_turn()
     if (m_dial)
         m_dial->on_loop_turn();
     flush();
+    for (auto& [id, r] : m_relays)
+    {
+        r->dial->on_loop_turn();
+        relay_flush(*r);
+    }
 }
 
 void node_run::on_cqe(struct io_uring_cqe* cqe)
@@ -336,8 +351,14 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     if (m_dns.on_cqe(req, cqe))
         return;
-    if (m_dial)
-        m_dial->on_cqe(req, cqe);
+    if (m_dial && m_dial->on_cqe(req, cqe))
+        return;
+    for (auto& [id, r] : m_relays)
+        if (r->dial->on_cqe(req, cqe))
+            return;
+    // Last, since a link's own connect is of a type file I/O knows too.
+    if (file_io::owns_type(req->type))
+        m_io.on_cqe(cqe);
 }
 
 void node_run::arm_tick()
@@ -392,6 +413,9 @@ void node_run::tick()
     }
     m_dns.tick(wall::now_ms());
     tend_dns();
+    tend_relays();
+    tend_udp_ways();
+    m_portmap.tick(wall::now_ms());
     // An edit's --hostname or --tags: the node says them to the coordination with a new link.
     if (m_link && m_state == state::running &&
         (m_owner.get_hostname() != m_asked_name || m_owner.get_tags() != m_asked_tags) && m_dial)
@@ -515,6 +539,8 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
     m_link = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), *this);
     m_link->last_heard = wall::now_sec();
     m_backoff.reset();
+    // The coordination is told this node's home again with each link.
+    m_home_said = ~0u;
     const bool first = !m_pin.credential.empty();
     m_self = w;
     if (w.st == status::pending)
@@ -611,8 +637,10 @@ void node_run::gone(std::string_view why)
     m_next_dial_ms = wall::now_ms() + m_backoff.next();
 }
 
-void node_run::goaway(link&, std::string_view why)
+void node_run::goaway(link& l, std::string_view why)
 {
+    if (&l != m_link.get())
+        return;
     if (why == "the node's key expired")
         m_state = state::needs_login;
     m_why = std::string(why);
@@ -631,8 +659,34 @@ void node_run::flush()
     m_dial->send(out);
 }
 
-void node_run::message(link&, kind k, std::string& body)
+void node_run::message(link& l, kind k, std::string& body)
 {
+    // Only the coordination says what the network is; a relay's link carries packets.
+    if (&l != m_link.get())
+        return;
+    if (k == kind::relay_session)
+    {
+        session_offer o;
+        if (!decode(body, o))
+            return;
+        if (const auto had = m_udp_ways.find(o.peer); had != m_udp_ways.end() && had->second.at.ss_family)
+            m_udp_stale.push_back({had->second.at, wall::now_sec()});
+        if (o.port == 0)
+            m_udp_ways.erase(o.peer);
+        else
+        {
+            udp_way w;
+            w.relay = o.relay;
+            w.port = o.port;
+            w.id = o.id;
+            w.expires = static_cast<int64_t>(o.expires);
+            w.since_ms = wall::now_ms();
+            m_udp_ways[o.peer] = w;
+        }
+        tend_udp_ways();
+        reconcile();
+        return;
+    }
     if (k != kind::netmap)
         return;
     netmap m;
@@ -733,13 +787,20 @@ sockaddr_storage node_run::endpoint_for(const peer_info& p)
     {
         return it->second.way;
     }
+    // No way of its own found, but a relay's UDP port given for this peer: the kernel sends there.
+    if (const auto w = m_udp_ways.find(p.id); w != m_udp_ways.end() && !w->second.failed && w->second.at.ss_family)
+        return w->second.at;
+    const auto stale = [&](const sockaddr_storage& e) {
+        return std::any_of(m_udp_stale.begin(), m_udp_stale.end(),
+                           [&](const auto& s) { return endpoint_text(s.first) == endpoint_text(e); });
+    };
     // A peer the kernel found directly -- WireGuard takes the source of the last authentic packet as the endpoint --
     // is left where it is while its handshakes are fresh, rather than sent back to the relay.
     for (const wg::peer_state& k : m_device.peers)
         if (k.pub == p.key && k.endpoint.ss_family &&
             !(k.endpoint.ss_family == AF_INET &&
               reinterpret_cast<const sockaddr_in&>(k.endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK)) &&
-            k.last_handshake_s && wall::now_sec() - k.last_handshake_s < 180)
+            k.last_handshake_s && wall::now_sec() - k.last_handshake_s < 180 && !stale(k.endpoint))
             return none;
     if (shim* s = shim_for(p.id))
         return loopback(s->port);
@@ -1312,6 +1373,10 @@ void node_run::report_endpoints()
                     if (!m_reflexive.empty() &&
                         std::find(r.endpoints.begin(), r.endpoints.end(), m_reflexive) == r.endpoints.end())
                         r.endpoints.insert(r.endpoints.begin(), m_reflexive);
+                    // And what the router maps to it on request, which holds for every peer, whatever the NAT.
+                    if (const std::string& mapped = m_portmap.mapped();
+                        !mapped.empty() && std::find(r.endpoints.begin(), r.endpoints.end(), mapped) == r.endpoints.end())
+                        r.endpoints.insert(r.endpoints.begin(), mapped);
                     if (r.endpoints.size() > 16)
                         r.endpoints.resize(16);
                     if (r.endpoints == m_reported)
@@ -1513,6 +1578,298 @@ void node_run::on_stun(const sockaddr_storage& from, std::string_view packet)
     report_endpoints();
 }
 
+// ─── relays of their own ────────────────────────────────────────────────────
+
+void relay_link::upgraded(std::string_view head, std::string_view rest)
+{
+    std::string msg2, payload;
+    welcome w;
+    noise::cipher_state send, recv;
+    if (!hs || !base64::decode(header_of(head, "mesh-handshake"), msg2) || !hs->read_message(msg2, payload) ||
+        !decode(payload, w) || !hs->split(send, recv))
+    {
+        why = "its answer is not the one its key makes";
+        dial->close();
+        return;
+    }
+    hs.reset();
+    l = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), run);
+    l->last_heard = wall::now_sec();
+    took_us = mono_us() - dialled_us;
+    used_ms = wall::now_ms();
+    fails = 0;
+    why.clear();
+    if (!rest.empty())
+        data(rest);
+}
+
+void relay_link::data(std::string_view bytes)
+{
+    if (!l)
+        return;
+    l->last_heard = wall::now_sec();
+    if (!l->feed(bytes))
+    {
+        dial->close();
+        return;
+    }
+    run.relay_flush(*this);
+}
+
+void relay_link::refused(std::string_view status_line, std::string_view body)
+{
+    const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
+    const std::string said = std::string(status_line) + (text.empty() ? "" : ": " + text);
+    if (said != why)
+        LOG_WARN(("mesh " + std::string(run.m_owner.get_name()) + ": the relay " + info.name + " refused this node: " + said).c_str());
+    why = said;
+    // Asked again in a minute: the coordination tells a relay of a new node within a second or two.
+    next_dial_ms = wall::now_ms() + 60000;
+}
+
+void relay_link::gone(std::string_view said)
+{
+    ++fails;
+    l.reset();
+    hs.reset();
+    if (why.empty())
+        why = std::string(said);
+    next_dial_ms = std::max(next_dial_ms, wall::now_ms() + 5000);
+}
+
+relay_link* node_run::relay_of(uint32_t id)
+{
+    const auto it = m_relays.find(id);
+    return it == m_relays.end() ? nullptr : it->second.get();
+}
+
+void node_run::relay_dial(relay_link& r)
+{
+    if (m_stopped || !r.dial->idle() || wall::now_ms() < r.next_dial_ms)
+        return;
+    r.hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_machine, r.info.key, upgrade_token));
+    hello h;
+    h.node_key = m_node.pub;
+    std::string msg1;
+    if (!r.hs->write_message(encode(h), msg1))
+        return;
+    r.dialled_us = mono_us();
+    r.dial->dial("GET /.mesh/relay HTTP/1.1\r\nUpgrade: " + std::string(upgrade_token) +
+                 "\r\nConnection: Upgrade\r\nUser-Agent: socketley/" + std::string(SOCKETLEY_VERSION) +
+                 "\r\nMesh-Handshake: " + base64::encode(msg1) + "\r\n");
+}
+
+void node_run::relay_flush(relay_link& r)
+{
+    if (!r.l || !r.dial->is_upgraded() || !r.l->has_output())
+        return;
+    std::string out;
+    if (!r.l->take(out))
+    {
+        r.dial->close();
+        return;
+    }
+    r.dial->send(out);
+}
+
+bool node_run::relay_send(uint32_t peer, std::string_view bytes)
+{
+    uint32_t home = 0;
+    for (const peer_info& p : m_map.peers)
+        if (p.id == peer)
+            home = p.home;
+    if (relay_link* r = home ? relay_of(home) : nullptr)
+    {
+        r->used_ms = wall::now_ms();
+        if (r->l && r->dial->is_upgraded())
+        {
+            const bool sent = r->l->send_datagram(peer, bytes, r->dial->backlog());
+            relay_flush(*r);
+            return sent;
+        }
+        // Linked to with this packet, which goes the coordination's way meanwhile.
+        relay_dial(*r);
+    }
+    const bool sent = m_link && m_link->send_datagram(peer, bytes, m_dial ? m_dial->backlog() : 0);
+    flush();
+    return sent;
+}
+
+void node_run::tend_relays()
+{
+    if (m_stopped || m_state != state::running)
+        return;
+    const int64_t now = wall::now_sec(), now_ms = wall::now_ms();
+    // Each relay the netmap names has its place; one it names no longer has its link closed.
+    for (const relay_info& y : m_map.relays)
+    {
+        auto& r = m_relays[y.id];
+        if (!r)
+        {
+            r = std::make_unique<relay_link>(*this);
+            r->dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *r);
+        }
+        if (r->info.url != y.url || r->info.key != y.key)
+        {
+            std::string why;
+            r->dial->close();
+            r->took_us = -1;
+            if (!r->dial->target(y.url, why))
+                r->why = why;
+        }
+        r->info = y;
+    }
+    const auto named = [&](uint32_t id) {
+        return std::any_of(m_map.relays.begin(), m_map.relays.end(), [&](const relay_info& y) { return y.id == id; });
+    };
+    // Every relay is tried once in five minutes for how near it is, and at once while this node has no home.
+    const bool try_all = !m_map.relays.empty() && now - m_relays_tried >= (m_home ? 300 : 5);
+    if (try_all)
+        m_relays_tried = now;
+    relay_link* best = nullptr;
+    for (auto& [id, r] : m_relays)
+    {
+        if (!named(id))
+        {
+            if (!r->dial->idle())
+                r->dial->close();
+            continue;
+        }
+        r->dial->trim(now);
+        if (r->l)
+        {
+            if (now - r->l->last_heard > silent_limit_s)
+            {
+                r->dial->close();
+                continue;
+            }
+            if (now - r->l->last_ping >= ping_every_s)
+            {
+                r->l->last_ping = now;
+                r->l->ping();
+                relay_flush(*r);
+            }
+            // A peer's home nothing was sent through for a minute is let go; this node's own is kept.
+            if (id != m_home && now_ms - r->used_ms > 60000)
+            {
+                r->dial->close();
+                continue;
+            }
+            if (!best || r->took_us < best->took_us)
+                best = r.get();
+        }
+        else if (try_all || id == m_home)
+            relay_dial(*r);
+    }
+    // The nearest relay that stands is the home; another takes its place only when the home is gone or the other
+    // links in well under the time the home took.
+    relay_link* home = m_home ? relay_of(m_home) : nullptr;
+    if (home && (!named(m_home) || (!home->l && home->fails >= 2)))
+        home = nullptr;
+    if (best && (!home || !home->l || (best != home && best->took_us * 10 < home->took_us * 7)))
+        home = best;
+    const uint32_t chosen = home ? home->info.id : 0;
+    if (chosen != m_home)
+    {
+        m_home = chosen;
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": " +
+                  (chosen ? "listens at the relay " + home->info.name : std::string("listens at the coordination's relay"))).c_str());
+    }
+    if (m_link && m_home_said != m_home)
+    {
+        m_home_said = m_home;
+        m_link->send(kind::home, encode_home(m_home));
+        flush();
+    }
+}
+
+void node_run::tend_udp_ways()
+{
+    if (m_stopped || m_state != state::running)
+        return;
+    const int64_t now = wall::now_sec(), now_ms = wall::now_ms();
+    std::erase_if(m_udp_stale, [&](const auto& s) { return now - s.second > 300; });
+    bool changed = false;
+    for (auto it = m_udp_ways.begin(); it != m_udp_ways.end();)
+    {
+        udp_way& w = it->second;
+        if (w.expires <= now)
+        {
+            if (w.at.ss_family)
+                m_udp_stale.push_back({w.at, now});
+            it = m_udp_ways.erase(it);
+            changed = true;
+            continue;
+        }
+        relay_link* r = relay_of(w.relay);
+        // The relay's address as this node reaches it: that of its link to it, made for this if there is none.
+        if (!w.at.ss_family && r)
+        {
+            r->used_ms = now_ms;
+            sockaddr_storage far{};
+            if (r->l && r->dial->far_address(far))
+            {
+                if (far.ss_family == AF_INET)
+                    reinterpret_cast<sockaddr_in&>(far).sin_port = htons(w.port);
+                else
+                    reinterpret_cast<sockaddr_in6&>(far).sin6_port = htons(w.port);
+                w.at = far;
+                w.since_ms = now_ms;
+                changed = true;
+            }
+            else
+                relay_dial(*r);
+        }
+        // A bind every five seconds: it tells the relay where this node is, again after its address changed, and
+        // keeps a NAT's mapping for the port.
+        if (w.at.ss_family && r && m_disco_ok && now_ms - w.bound_ms >= 5000)
+        {
+            std::string bind;
+            if (disco::seal_bind(m_disco, r->info.key, w.id, bind))
+                m_raw.send(w.at, bind);
+            w.bound_ms = now_ms;
+        }
+        // Twenty seconds with no handshake through it: UDP to the relay does not go, and the relay's link carries.
+        if (w.at.ss_family && !w.failed && now_ms - w.since_ms > 20000)
+            for (const peer_info& p : m_map.peers)
+                if (p.id == it->first)
+                    for (const wg::peer_state& k : m_device.peers)
+                        if (k.pub == p.key && k.last_handshake_s * 1000 < w.since_ms)
+                        {
+                            w.failed = true;
+                            m_udp_stale.push_back({w.at, now});
+                            changed = true;
+                        }
+        ++it;
+    }
+    // A peer no way was found to in ten seconds of looking, where a relay gives sessions: asked for by the node with
+    // the lower id, once a minute, so the pair asks once.
+    const bool given = m_disco_ok && std::any_of(m_map.relays.begin(), m_map.relays.end(), [](const relay_info& y) { return y.udp; });
+    if (given && m_link)
+        for (const peer_info& p : m_map.peers)
+        {
+            if (p.member || !p.hub.empty() || !p.online || p.id < m_self.id || m_udp_ways.contains(p.id))
+                continue;
+            const auto ps = m_paths.find(p.id);
+            if (ps == m_paths.end() || ps->second.confirmed || !ps->second.tried_since || now - ps->second.tried_since < 10)
+                continue;
+            int64_t& asked = m_udp_asked[p.id];
+            if (now - asked < 60)
+                continue;
+            asked = now;
+            m_link->send(kind::relay_ask, encode_ask(p.id));
+            flush();
+        }
+    if (changed)
+        reconcile();
+}
+
+std::string node_run::home_text() const
+{
+    const auto it = m_relays.find(m_home);
+    return m_home && it != m_relays.end() ? it->second->info.name : std::string("coordination");
+}
+
 // ─── the relay's shims ──────────────────────────────────────────────────────
 
 shim* node_run::shim_for(uint32_t peer)
@@ -1536,11 +1893,10 @@ shim* node_run::shim_for(uint32_t peer)
         const auto& from = reinterpret_cast<const sockaddr_in&>(u.from);
         if (from.sin_family != AF_INET || from.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || ntohs(from.sin_port) != m_port)
             return;
-        if (m_link && m_link->send_datagram(peer, bytes, m_dial ? m_dial->backlog() : 0))
+        if (relay_send(peer, bytes))
             ++m_c.relay_out;
         else
             ++m_c.relay_dropped;
-        flush();
     };
     shim& s = m_shims[peer];
     s.port = ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port);
@@ -1603,7 +1959,9 @@ std::string node_run::peer_lines() const
     {
         const bool loop = r.k->endpoint.ss_family == AF_INET &&
                           reinterpret_cast<const sockaddr_in&>(r.k->endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK);
-        const int path = !r.k->endpoint.ss_family ? 0 : loop ? 3 : 1;
+        const auto way = m_udp_ways.find(r.p->id);
+        const bool udp = way != m_udp_ways.end() && endpoint_text(way->second.at) == endpoint_text(r.k->endpoint);
+        const int path = !r.k->endpoint.ss_family ? 0 : loop ? 3 : udp ? 2 : 1;
         out += "peer_rx_" + r.p->name + ":" + std::to_string(r.k->rx) + "\npeer_tx_" + r.p->name + ":" +
                std::to_string(r.k->tx) + "\npeer_path_" + r.p->name + ":" + std::to_string(path) + "\n";
         if (r.k->last_handshake_s)
@@ -1633,7 +1991,9 @@ std::string node_run::stats() const
            "\npeers_direct:" + std::to_string(direct) + "\npeers_relayed:" + std::to_string(relayed) +
            "\nnetmaps:" + std::to_string(m_c.netmaps) + "\nnetlink_errors:" + std::to_string(m_c.netlink_errors) +
            "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
-           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) +
+           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nportmap:" + m_portmap.text() + "\nportmaps:" + std::to_string(m_portmap.mapped().empty() ? 0 : 1) +
+           "\nhome_relay:" + home_text() + "\nudp_ways:" + std::to_string(m_udp_ways.size()) + "\nrelays:" +
+           std::to_string(m_map.relays.size()) +
            "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
            "\nfilter_rules:" + std::to_string(m_filter_rules) + "\nfilter_changes:" + std::to_string(m_c.filter_changes) +
            "\nfilter_errors:" + std::to_string(m_c.filter_errors) +
@@ -1691,7 +2051,18 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
               "\nipv6: " + (m_raw.has_v6() ? "yes" : "no") + "\naddresses: " + (local.empty() ? "none" : local) +
               "\nas the internet sees it: " + (m_reflexive.empty() ? std::string("unknown") : m_reflexive) + "\nnat: " +
               nat_text() + "\npeers: " + std::to_string(direct) + " direct, " + std::to_string(relayed) +
-              " through the relay\nfirewall: " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n";
+              " through the relay\nportmap: " + m_portmap.text() + "\nfirewall: " +
+              (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n";
+        // Each relay of its own: how long a link to it took to stand, and which this node listens at.
+        for (const relay_info& y : m_map.relays)
+        {
+            const auto it = m_relays.find(y.id);
+            const relay_link* r = it == m_relays.end() ? nullptr : it->second.get();
+            out += "relay " + y.name + (y.region.empty() ? std::string() : " (" + y.region + ")") + " " + y.url + ": " +
+                   (r && r->took_us >= 0 ? "linked in " + std::to_string(r->took_us / 1000) + " ms" : std::string("not linked")) +
+                   (r && r->took_us < 0 && !r->why.empty() ? ", " + r->why : std::string()) +
+                   (y.id == m_home ? ", this node's home" : "") + "\n";
+        }
     }
     else if (v == "whois")
     {
@@ -1756,11 +2127,13 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                 if (x.pub == p.key)
                     k = &x;
             std::string path = "-";
+            const auto way = m_udp_ways.find(p.id);
             if (k && k->endpoint.ss_family)
                 path = (k->endpoint.ss_family == AF_INET &&
                         reinterpret_cast<const sockaddr_in&>(k->endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK))
                            ? "relay"
-                           : "direct";
+                           : way != m_udp_ways.end() && endpoint_text(way->second.at) == endpoint_text(k->endpoint) ? "udp-relay"
+                                                                                                                   : "direct";
             else if (p.member)
                 path = "member";
             out += p.name + "\t" + block_text(p.v4, false) + "\t" + path + "\t" +
@@ -1867,8 +2240,7 @@ void node_run::send_disco(uint32_t peer, const sockaddr_storage* to, const disco
         return;
     if (to)
         m_raw.send(*to, packet);
-    else if (m_link && m_link->send_datagram(peer, packet, m_dial ? m_dial->backlog() : 0))
-        flush();
+    else if (relay_send(peer, packet)) {}
 }
 
 void node_run::disco_tick()
@@ -1882,6 +2254,10 @@ void node_run::disco_tick()
         if (ps.candidates.empty() || now - ps.last_ping < 5)
             continue;
         ps.last_ping = now;
+        if (ps.confirmed)
+            ps.tried_since = 0;
+        else if (!ps.tried_since)
+            ps.tried_since = now;
         // Three pings in a row unanswered on a way found, and the peer goes back to the relay.
         if (ps.confirmed && ++ps.unanswered > 3)
         {

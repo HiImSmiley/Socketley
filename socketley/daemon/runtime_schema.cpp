@@ -278,6 +278,7 @@ constexpr row rows[] = {
 
     // ── mesh ────────────────────────────────────────────────────────────────
     {"--mode", "N", "choice", "Role", "The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes.", "Mesh", "control,node,relay"},
+    {"--udp-relay", "N", "text", "UDP relay ports", "The UDP ports a relay carries on for two nodes that can both send UDP to it but find no way to each other, two ports a pair.", "Mesh", {}, "41700-41899"},
     {"--region", "N", "text", "Region", "Where a relay stands, a name nodes and people tell relays apart by.", "Mesh", {}, "fra"},
     {"--idp", "N", "text", "Identity provider", "The idp runtime whose signed-in people join their machines with `socketley mesh join`.", "Mesh", {}, "auth"},
     {"--idp-audience", "N", "list", "Token clients", "The idp's clients whose access tokens a join takes; socketley unless given.", "Mesh", {}, "socketley"},
@@ -597,6 +598,7 @@ constexpr state_key_row state_keys[] = {
     {"--advertise-exit-node", "advertise_exit_node"},
     {"--exit-node", "exit_node"},
     {"--region", "region"},
+    {"--udp-relay", "udp_relay"},
     {"--tags", "tags"},
     {"--hub", "hub"},
     {"--no-reply", "no_reply"},

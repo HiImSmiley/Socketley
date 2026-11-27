@@ -1072,6 +1072,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_advertise_exit_node = ms->get_advertise_exit_node();
             cfg.mesh_exit_node = std::string(ms->get_exit_node());
             cfg.mesh_region = std::string(ms->get_region());
+            cfg.mesh_udp_relay = std::string(ms->get_udp_relay());
             break;
         }
         case runtime_stream:
@@ -1826,6 +1827,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("exit_node", cfg.mesh_exit_node);
             if (!cfg.mesh_region.empty())
                 append_str_field("region", cfg.mesh_region);
+            if (!cfg.mesh_udp_relay.empty())
+                append_str_field("udp_relay", cfg.mesh_udp_relay);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -2429,6 +2432,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_advertise_exit_node = json_get_bool(d, "advertise_exit_node");
             cfg.mesh_exit_node = json_get_string(d, "exit_node");
             cfg.mesh_region = json_get_string(d, "region");
+            cfg.mesh_udp_relay = json_get_string(d, "udp_relay");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

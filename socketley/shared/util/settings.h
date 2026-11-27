@@ -142,6 +142,8 @@ inline constexpr setting table[] = {
      "seconds an ephemeral mesh node may be unlinked before its coordination forgets it"},
     {"SOCKETLEY_RESOLVECTL", kind::text, audience::test, 0, 0, "resolvectl, where systemd-resolved runs",
      "the resolvectl a mesh node gives its interface's DNS server and domain to"},
+    {"SOCKETLEY_MESH_DERP_OPEN", kind::flag, audience::test, 0, 0, "off",
+     "a mesh relay's DERP front takes a client of any key, for a probe or a measurement"},
     {"SOCKETLEY_FFMPEG", kind::text, audience::tuning, 0, 0, "the first ffmpeg on PATH",
      "the ffmpeg storage makes thumbnails and streams with"},
     {"SOCKETLEY_MEDIA_HWACCEL", kind::text, audience::tuning, 0, 0, "/dev/dri/renderD128",

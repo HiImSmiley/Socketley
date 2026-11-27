@@ -95,6 +95,17 @@ struct route_record
     bool approved{false};
 };
 
+// A relay of its own that joined the coordination: where nodes reach it and the key it proves.
+struct relay_record
+{
+    uint32_t id{0};
+    std::string name;
+    noise::key machine{};
+    std::string region;
+    std::string url;
+    int64_t created{0};
+};
+
 struct released_address
 {
     ip_block addr;
@@ -115,6 +126,7 @@ public:
     std::vector<preauth_key> keys;
     std::vector<join_token> joins;
     std::vector<released_address> released;
+    std::vector<relay_record> relays;
 
     // A network of its own: a random /16 in 100.64.0.0/10 without Tailscale's 100.100/16 and ChromeOS' 100.115/16,
     // and a random /64 in fd7a:115c:a1e0::/48; or the ranges `prefixes` names.  False with `why`.
@@ -130,6 +142,8 @@ public:
     node_record* node_by_id(uint32_t id);
     node_record* node_by_machine(const noise::key& machine);
     node_record* node_by_name(std::string_view name);
+    relay_record* relay_by_machine(const noise::key& machine);
+    const relay_record* relay_by_id(uint32_t id) const;
     member_record* member_by_name(std::string_view name);
 
     // A node's or member's removal, its addresses held for release_hold_s.

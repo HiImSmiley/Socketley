@@ -617,3 +617,120 @@ TEST_CASE("registry store: past its bound the journal is folded into the snapsho
     CHECK(why.find("is not this registry's journal") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("a relay's hello, the relays and homes of a netmap, the members and a home come back as written")
+{
+    hello h;
+    h.node_key = key_n(3);
+    h.hostname = "r1";
+    h.relay = true;
+    h.region = "fra";
+    h.url = "https://relay.example.com";
+    h.sets = 3;
+    hello h2;
+    REQUIRE(decode(encode(h), h2));
+    CHECK(h2.relay);
+    CHECK(h2.region == "fra");
+    CHECK(h2.url == h.url);
+    CHECK(h2.sets == 3);
+    // A node's hello says none of it.
+    hello plain;
+    plain.node_key = key_n(4);
+    REQUIRE(decode(encode(plain), h2));
+    CHECK_FALSE(h2.relay);
+    CHECK(h2.region.empty());
+
+    netmap m;
+    peer_info p;
+    p.id = 5;
+    p.name = "nas";
+    p.key = key_n(5);
+    p.home = 9;
+    p.exit = true;
+    m.peers.push_back(p);
+    m.relays.push_back({9, "r1", "fra", "https://relay.example.com", key_n(9)});
+    m.relays.push_back({10, "r2", "", "http://10.0.0.2:8443", key_n(10)});
+    netmap m2;
+    REQUIRE(decode(encode(m), m2));
+    REQUIRE(m2.peers.size() == 1);
+    CHECK(m2.peers[0].home == 9);
+    CHECK(m2.peers[0].exit);
+    REQUIRE(m2.relays.size() == 2);
+    CHECK(m2.relays[0].id == 9);
+    CHECK(m2.relays[0].name == "r1");
+    CHECK(m2.relays[0].region == "fra");
+    CHECK(m2.relays[0].url == "https://relay.example.com");
+    CHECK(m2.relays[0].key == key_n(9));
+    CHECK(m2.relays[1].region.empty());
+
+    std::vector<relay_member> members{{1, key_n(1), key_n(2)}, {7, key_n(7), key_n(8)}}, back;
+    REQUIRE(decode(encode(members), back));
+    REQUIRE(back.size() == 2);
+    CHECK(back[1].id == 7);
+    CHECK(back[1].machine == key_n(7));
+    CHECK(back[1].node == key_n(8));
+    // A member without its key, or without its id, is none.
+    std::string cut = encode(std::vector<relay_member>{{0, key_n(1), key_n(2)}});
+    CHECK_FALSE(decode(cut, back));
+
+    uint32_t home = 0;
+    REQUIRE(decode_home(encode_home(9), home));
+    CHECK(home == 9);
+    REQUIRE(decode_home(encode_home(0), home));
+    CHECK(home == 0);
+    CHECK_FALSE(decode_home(std::string_view("\x00\x01\x00\x00\x00\x02xx", 8), home));
+}
+
+TEST_CASE("the registry keeps a relay, and a member that sends everything through its hub, over a write and a read")
+{
+    registry r;
+    std::string why;
+    REQUIRE(r.create("100.71.0.0/16,fd7a:115c:a1e0:ab12::/64", why));
+    relay_record y;
+    y.id = 4;
+    y.name = "r1";
+    y.machine = key_n(4);
+    y.region = "fra";
+    y.url = "https://relay.example.com";
+    y.created = 1700000000;
+    r.relays.push_back(y);
+    relay_record bare = y;
+    bare.id = 5;
+    bare.name = "r2";
+    bare.machine = key_n(5);
+    bare.region.clear();
+    r.relays.push_back(bare);
+    for (const bool routes : {false, true})
+    {
+        member_record m;
+        m.id = routes ? 7 : 6;
+        m.name = routes ? "box" : "phone";
+        m.pub = key_n(static_cast<uint8_t>(m.id));
+        m.v4 = block(routes ? "100.71.0.7" : "100.71.0.6");
+        m.v6 = block(routes ? "fd7a:115c:a1e0:ab12::7" : "fd7a:115c:a1e0:ab12::6");
+        m.hub = 1;
+        m.exit = true;
+        if (routes)
+            m.routes.push_back(block("192.168.178.0/24"));
+        r.members.push_back(m);
+    }
+    registry back;
+    REQUIRE_MESSAGE(back.parse(r.render(), why), why);
+    REQUIRE(back.relays.size() == 2);
+    CHECK(back.relays[0].name == "r1");
+    CHECK(back.relays[0].region == "fra");
+    CHECK(back.relays[0].url == "https://relay.example.com");
+    CHECK(back.relays[0].machine == key_n(4));
+    CHECK(back.relays[1].region.empty());
+    CHECK(back.relay_by_machine(key_n(5)) != nullptr);
+    CHECK(back.relay_by_id(4) != nullptr);
+    CHECK(back.relay_by_id(6) == nullptr);
+    REQUIRE(back.members.size() == 2);
+    CHECK(back.members[0].exit);
+    CHECK(back.members[0].routes.empty());
+    CHECK(back.members[1].exit);
+    REQUIRE(back.members[1].routes.size() == 1);
+    CHECK(back.render() == r.render());
+    // A relay's name is taken for nodes and members too.
+    CHECK(back.free_name("r1") == "r1-2");
+}

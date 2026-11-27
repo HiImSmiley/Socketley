@@ -75,6 +75,17 @@ private:
 
     void arm_tick();
     void tick();
+    // A UDP session given: two nodes, a relay, a port of it for each.
+    struct udp_given
+    {
+        session_id id{};
+        uint32_t relay{0};
+        uint32_t a{0};
+        uint32_t b{0};
+        uint16_t port_a{0};
+        uint16_t port_b{0};
+        int64_t expires{0};
+    };
     // STUN on --stun, one socket on each address of the machine so an answer leaves from the address asked; false
     // with `why` only for a port given that cannot be had.
     bool open_stun(std::string& why);
@@ -96,6 +107,19 @@ private:
     void link_gone(link& l);
     // The registration a node's hello asks for: registered, pending or refused, with the welcome that says it.
     welcome admit(const hello& h, const noise::key& machine, std::string& refusal);
+    // The same for a relay's hello: a pre-auth key lets a new one in, its machine key any time after.
+    welcome admit_relay(const hello& h, const noise::key& machine, std::string& refusal);
+    // The nodes a relay may carry for, as they are now, to every relay that has not been told them.
+    void send_members();
+    // A session for the node of link `l` and `peer`, made or renewed, and both told; nothing where no relay has a
+    // free pair of ports.
+    void relay_ask(link& l, uint32_t peer);
+    // One of a session's nodes told it, or with `ended` that it is over.
+    void offer(const udp_given& s, bool to_a, bool ended);
+    // Sessions that ran out, or whose relay or nodes went, taken away; each relay told what it carries now.
+    void tend_sessions(int64_t now);
+    bool relay_linked(uint32_t id) const;
+    std::string verb_relays(std::vector<std::string_view>& args, bool& ok);
     bool save(std::string& why);
     // Every link sent the netmap it should have now.
     void send_netmaps();
@@ -163,6 +187,12 @@ private:
     // Each node's link by its id, and the endpoints it last reported.
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_links;
     std::unordered_map<uint32_t, std::vector<std::string>> m_endpoints;
+    // Each relay's link by its id, and the relay each node says it listens at.
+    std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_relay_links;
+    std::unordered_map<uint32_t, uint32_t> m_home;
+    // The UDP ports each linked relay gives sessions on, and the sessions given: two nodes, a relay, a port each.
+    std::unordered_map<uint32_t, std::pair<uint16_t, uint16_t>> m_relay_udp;
+    std::vector<udp_given> m_sessions;
     // Each node's disco key, as it said in its last hello; a worker that starts again makes a new one.
     std::unordered_map<uint32_t, noise::key> m_disco;
     // The address each node's link comes from with its WireGuard port, the way to it through a NAT that keeps ports.

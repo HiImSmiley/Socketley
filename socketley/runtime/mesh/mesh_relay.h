@@ -4,6 +4,10 @@
 // link to it. A node proves its machine key in the same Noise IK its link to the coordination begins with; a packet
 // goes under the id of the node it is for and arrives under the id of the node it is from, as at the coordination's
 // own relay. Nothing is decrypted here: what is carried is WireGuard's and disco's, sealed by the nodes.
+//
+// Its second front is DERP, Tailscale's relay protocol (/derp, /derp/probe, /derp/latency-check): a client is known
+// by its WireGuard key, which must be a node's of the network, and a packet between a DERP client and a linked node
+// is carried across by that key.
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -14,9 +18,11 @@
 #include "mesh_join.h"
 #include "mesh_link.h"
 #include "mesh_run.h"
+#include "mesh_udp_relay.h"
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/net/derp_server.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "../../shared/net/upgrade_dial.h"
 
@@ -40,7 +46,7 @@ public:
     void closing(const std::shared_ptr<http::server_conn>& c) override;
 };
 
-class relay_run : public mesh_run, public link_events, public net::upgrade_dial::events
+class relay_run : public mesh_run, public link_events, public net::upgrade_dial::events, public derp::server_events
 {
 public:
     relay_run(mesh_instance& owner, event_loop& loop);
@@ -66,6 +72,9 @@ public:
     void refused(std::string_view status_line, std::string_view body) override;
     void gone(std::string_view why) override;
 
+    bool derp_admit(derp::server_session& s) override;
+    void derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes) override;
+
 private:
     friend class relay_front;
 
@@ -79,6 +88,9 @@ private:
     void link_bytes(const std::shared_ptr<http::server_conn>& c);
     void flush(const std::shared_ptr<http::server_conn>& c);
     void link_gone(link& l);
+    void derp_upgrade(const std::shared_ptr<http::server_conn>& c, std::string_view head);
+    void derp_bytes(const std::shared_ptr<http::server_conn>& c);
+    void derp_gone(http::server_conn& c);
     // The nodes the coordination named, taken: a link of one no longer among them is closed.
     void take_members(std::vector<relay_member> members);
     // The address nodes reach this relay at, from --domain or --bind and the port.
@@ -93,6 +105,11 @@ private:
 
     std::string m_dir;
     noise::keypair m_machine;
+    // The UDP side: the ports of --udp-relay, and the sessions the coordination names on them.
+    net::udp_ports m_udp_ports;
+    udp_relay m_udp;
+    uint16_t m_udp_first{0};
+    uint16_t m_udp_last{0};
     pin m_pin;
     std::unique_ptr<net::upgrade_dial> m_dial;
     std::unique_ptr<noise::ik_handshake> m_hs;
@@ -108,10 +125,20 @@ private:
     // Machine key -> node id, and each linked node's connection.
     std::unordered_map<std::string, uint32_t> m_members;
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_links;
+    // A member's WireGuard key by its id and its id by that key, and each DERP client's connection by its key.
+    std::unordered_map<uint32_t, noise::key> m_node_of;
+    std::unordered_map<std::string, uint32_t> m_by_node;
+    std::unordered_map<std::string, std::weak_ptr<http::server_conn>> m_derp;
+    // The connection whose bytes are being read, which the session's events are of.
+    std::shared_ptr<http::server_conn> m_derp_now;
+    // Any key taken as a DERP client (SOCKETLEY_MESH_DERP_OPEN), for a probe or a measurement; such a client reaches
+    // other DERP clients only.
+    bool m_derp_open{false};
 
     struct counters
     {
         uint64_t links{0}, refused{0}, handshakes_failed{0}, packets{0}, bytes{0}, dropped{0}, unknown{0};
+        uint64_t derp_clients{0}, derp_refused{0}, derp_packets{0};
     } m_c;
 };
 

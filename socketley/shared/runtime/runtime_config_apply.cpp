@@ -434,6 +434,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_exit_node(cfg.mesh_exit_node);
     if (asked("region", !cfg.mesh_region.empty()))
         ms.set_region(cfg.mesh_region);
+    if (asked("udp_relay", !cfg.mesh_udp_relay.empty()))
+        ms.set_udp_relay(cfg.mesh_udp_relay);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)
