@@ -130,9 +130,13 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
     { awk -v h="$(hostname)" '/^[[:space:]]*(#|$)/ { print; next }
           { o = $1; for (i = 2; i <= NF; i++) if ($i != h) o = o " " $i; if (o != $1) print o }' /etc/hosts
       echo "198.19.255.1 $(hostname)"; } > "$dir.hosts"
+    # The file's HOME is one of its own, which hid the Python modules this user installed for the tests (lz4,
+    # zstandard, kafka-python, boto3 under ~/.local): a helper that finds no module sends less or skips, and the
+    # gate lost those rows without a word. Python is told where they are, as found before the namespace is entered.
+    local pybase="${PYTHONUSERBASE:-$(python3 -m site --user-base 2>/dev/null)}"
     # The capabilities the namespace gives are kept for bringing the loopback up and mounting /tmp, and given up
     # before the file runs, so it is the user it would be on the host: a file of mode 000 is refused to it.
-    unshare --user --map-current-user --keep-caps --net --mount --pid --fork --mount-proc --kill-child -- bash -c '
+    PYTHONUSERBASE="$pybase" unshare --user --map-current-user --keep-caps --net --mount --pid --fork --mount-proc --kill-child -- bash -c '
         ip link set lo up || exit 2
         # An address that is not loopback, which a test of what reaches this machine from elsewhere needs, in the
         # benchmarking range no test names: 192.0.2.x is what tests use for an address the host does not have, and
