@@ -5733,6 +5733,14 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             if (const auto live = m_run.live_staging(s.bucket, key); live && !live->settled())
             {
                 n.size = live->size();
+                // And its attributes, which a client set while it was open and its commit writes: a CREATE that comes
+                // after the CLOSE and before the commit landed meets the file it closed (smbtorture smb2.dosmode).
+                if (const decoded_header::fs_fields fs = std::static_pointer_cast<storage_staging>(live)->fs_now();
+                    fs.has_attrs)
+                {
+                    n.has_attrs = true;
+                    n.attrs = fs.attrs;
+                }
                 if (int64_t ns = 0; live->mtime_ns(ns))
                 {
                     n.mtime_ms = ns / 1000000 - (ns % 1000000 < 0 ? 1 : 0);
