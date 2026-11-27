@@ -36,6 +36,10 @@ struct forwarded
     // A Typesense client's X-TYPESENSE-API-KEY, which shard 0 answers it by.
     bool has_typesense_key{false};
     std::string typesense_key;
+    // What the shard that took the request knows of its connection and shard 0 cannot: whether it came from this
+    // machine or the entrance (ES Basic), and the media type an ES client is answered in.
+    bool local{false};
+    std::string accept;
 };
 std::string encode_forward(const forwarded& f);
 bool decode_forward(std::string_view in, forwarded& out);

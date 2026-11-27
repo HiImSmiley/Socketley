@@ -3477,7 +3477,9 @@ void mail_run::search_call(uint64_t ticket, std::string_view asker, std::string_
     if (!rights)
         return refuse(400, "bad_call", "a mail runtime answers cdc or rights");
     // The account's own mailbox, and each folder another user shares with it to read.
-    const std::string who(json::string_of(*rights, "username"));
+    // A name is an account only of the idp that signed it in: one of another idp than this runtime's holds nothing here.
+    const std::string who(json::string_of(*rights, "idp") == m_owner.get_idp() ? json::string_of(*rights, "username")
+                                                                                : std::string_view());
     std::string out = "{\"status\":200,\"body\":{\"tokens\":[";
     if (!who.empty())
     {

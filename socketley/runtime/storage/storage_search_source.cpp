@@ -47,6 +47,9 @@ void storage_run::search_call(uint64_t ticket, std::string_view asker, std::stri
     // The account as this storage's user of that name, as a sign-in through the idp is taken, with its rights here;
     // a connection of its own for each judgement, so none is judged with what the one before left on it.
     auth_verdict v;
+    // A name is an account only of the idp that signed it in: one of another idp than this storage's is nobody here.
+    if (json::string_of(q, "idp") != m_owner.get_idp())
+        return reply(rights ? "{\"status\":200,\"body\":{\"buckets\":[]}}" : "{\"status\":200,\"body\":{\"keys\":[]}}");
     if (m_auth)
     {
         v = m_auth->authorize_identity(json::string_of(q, "username"));

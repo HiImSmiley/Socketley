@@ -468,7 +468,7 @@ search_run::response search_run::es_wait(const request& r, std::vector<uint64_t>
     request counted;
     counted.method = r.method;
     counted.parts = r.parts;
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     for (const uint64_t u : tasks)
         m_task_hooks[u].push_back([this, c, left, make, origin, counted, started](const task&) {
             if (--*left)
@@ -1721,6 +1721,9 @@ search_run::response search_run::route_es(request& r)
     {
         if (m != "GET" && m != "HEAD")
             return fail(405, "method_not_allowed", "Incorrect HTTP method for uri [/] and method [" + m + "]");
+        // The runtime's name and build are told to a key, as /version of the Meilisearch API tells them.
+        if (auto e = auth("version"))
+            return *e;
         std::string version = "8.19.0";
         if (r.accept.find("compatible-with=9") != std::string::npos)
             version = "9.1.0";
@@ -2129,7 +2132,7 @@ search_run::response search_run::route_es(request& r)
         for (api_index* ix : targets)
             if (auto e = auth("search", ix->uid))
                 return *e;
-        const int64_t t0 = now_ns();
+        const int64_t t0 = mono_ns();
         struct es_job
         {
             std::vector<es_target> targets;
@@ -2204,12 +2207,12 @@ search_run::response search_run::route_es(request& r)
                 first_page.has_aggs = res.has_aggs;
                 m_es_scrolls[id] = std::move(st);
                 head = "\"_scroll_id\":" + q(id) + ",";
-                return es_out(rq, 200, es_result_json(first_page, body, params, (now_ns() - t0) / 1'000'000, head));
+                return es_out(rq, 200, es_result_json(first_page, body, params, (mono_ns() - t0) / 1'000'000, head));
             }
             if (const jvalue* pit = es_at(body, "pit"))
                 if (const jvalue* id = es_at(*pit, "id"))
                     head = "\"pit_id\":" + q(text_of(*id)) + ",";
-            return es_out(rq, 200, es_result_json(res, body, params, (now_ns() - t0) / 1'000'000, head));
+            return es_out(rq, 200, es_result_json(res, body, params, (mono_ns() - t0) / 1'000'000, head));
         };
         const auto run = [this, job, params] {
             job->ok = es_search(job->targets, job->body, params, job->res, job->err);
@@ -2259,7 +2262,7 @@ search_run::response search_run::route_es(request& r)
                 return *e;
         if (auto e = auth("documents.add", dest))
             return *e;
-        const int64_t t0 = now_ns();
+        const int64_t t0 = mono_ns();
         es_result res;
         res.keep_all = true;
         jvalue only;
@@ -2287,7 +2290,7 @@ search_run::response search_run::route_es(request& r)
         }
         if (n)
             waits.push_back(es_write(dest, "[" + batch + "]", n, false, w));
-        const std::string done = "{\"took\":" + std::to_string((now_ns() - t0) / 1'000'000) +
+        const std::string done = "{\"took\":" + std::to_string((mono_ns() - t0) / 1'000'000) +
                                  ",\"timed_out\":false,\"total\":" + std::to_string(total) + ",\"updated\":0,\"created\":" +
                                  std::to_string(total) +
                                  ",\"deleted\":0,\"batches\":1,\"version_conflicts\":0,\"noops\":0,\"retries\":"
@@ -2568,7 +2571,7 @@ search_run::response search_run::route_es(request& r)
         for (api_index* ix : targets)
             if (auto e = auth(act, ix->uid))
                 return *e;
-        const int64_t t0 = now_ns();
+        const int64_t t0 = mono_ns();
         es_result res;
         res.keep_all = true;
         jvalue only;
@@ -2599,7 +2602,7 @@ search_run::response search_run::route_es(request& r)
         for (const auto& [ix, ds] : docs)
             waits.push_back(es_write(ix, "[" + ds + "]", res.hits.size(), false, w));
         const bool wait = params.count("refresh") && params.at("refresh") != "false";
-        const std::string done = std::string("{\"took\":") + std::to_string((now_ns() - t0) / 1'000'000) +
+        const std::string done = std::string("{\"took\":") + std::to_string((mono_ns() - t0) / 1'000'000) +
                                  ",\"timed_out\":false,\"total\":" + std::to_string(res.total) +
                                  (action == "_delete_by_query" ? ",\"deleted\":" : ",\"updated\":") +
                                  std::to_string(res.total) +
@@ -2849,7 +2852,7 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
 search_run::response search_run::es_bulk(request& r, who& w, const request& authed, const std::string& default_index,
                                          const std::map<std::string, std::string>& params)
 {
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     if (auto e = authenticate(authed, "documents.add", w))
     {
         es_error err;
@@ -3074,7 +3077,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
                 ",\"_primary_term\":1,\"status\":" + std::to_string(it.status) + "}}";
     }
     const std::string out = "{\"errors\":" + std::string(errors ? "true" : "false") + ",\"took\":" +
-                            std::to_string((now_ns() - t0) / 1'000'000) + ",\"items\":[" + list + "]}";
+                            std::to_string((mono_ns() - t0) / 1'000'000) + ",\"items\":[" + list + "]}";
     const bool wait = params.count("refresh") && params.at("refresh") != "false";
     return wait ? es_wait(r, waits, [this, r, out] { return es_out(r, 200, out); }) : es_out(r, 200, out);
 }
@@ -3082,7 +3085,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
 search_run::response search_run::es_msearch(request& r, who& w, const request& authed, const std::string& names,
                                             const std::map<std::string, std::string>& params)
 {
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     // One search of the request: an answer already (refused, no index), or what to run and what it gave.
     struct msearch_item
     {
@@ -3108,6 +3111,10 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
         rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
         if (head_line.find_first_not_of(" \t\r") == std::string_view::npos)
             continue;
+        if (job->items.size() >= max_multi_searches)
+            return es_fail(r, es_error{400, "illegal_argument_exception",
+                                       "[_msearch] takes at most " + std::to_string(max_multi_searches) +
+                                           " searches a request"});
         const size_t nl2 = rest.find('\n');
         const std::string_view body_line = rest.substr(0, nl2);
         rest = nl2 == std::string_view::npos ? std::string_view() : rest.substr(nl2 + 1);
@@ -3161,9 +3168,9 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
         for (msearch_item& it : job->items)
             if (it.answer.empty())
             {
-                const int64_t t1 = now_ns();
+                const int64_t t1 = mono_ns();
                 it.ok = es_search(it.targets, it.body, params, it.res, it.err);
-                it.took_ms = (now_ns() - t1) / 1'000'000;
+                it.took_ms = (mono_ns() - t1) / 1'000'000;
                 if (it.ok)
                     es_warm(it.res);
             }
@@ -3184,7 +3191,7 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
                 responses += one;
             }
         }
-        return es_out(rq, 200, "{\"took\":" + std::to_string((now_ns() - t0) / 1'000'000) + ",\"responses\":[" + responses + "]}");
+        return es_out(rq, 200, "{\"took\":" + std::to_string((mono_ns() - t0) / 1'000'000) + ",\"responses\":[" + responses + "]}");
     };
     if (job->disk && off_loop(r, "elasticsearch", run, finish))
     {

@@ -191,6 +191,10 @@ private:
     struct search_conn : socketley::http::server_conn
     {
         std::string_view coding;
+        // The address a task stream on it is counted under: the client's, which behind the entrance is not the peer's.
+        std::string stream_from;
+        // A task stream's key's index patterns, where it is held to some: it is told of their tasks and of no other index's.
+        std::optional<std::vector<std::string>> stream_indexes;
     };
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
@@ -342,6 +346,11 @@ private:
     // nothing on disk is answered by its first run, or by a second one with its searches run here.
     response pooled(request& r, std::string_view api, const std::function<response()>& handler);
     static response refused(const api_error& e);
+    // The searches one request may carry (/multi-search, _msearch; Typesense's limit_multi_searches is its own 50).
+    static constexpr size_t max_multi_searches = 100;
+    static constexpr size_t ts_max_multi_searches = 50;
+    // The bytes one page of GET /indexes/<i>/documents or /documents/fetch holds.
+    static constexpr size_t browse_bytes = 64u << 20;
     // A handler that only reads, run first with every read that misses the cache put off: those are read on the query
     // pool and the handler runs again on what is then in memory, up to three rounds (8.3.6: plan, fetch, evaluate).
     // A handler that misses nothing is answered by its first run.
@@ -537,7 +546,10 @@ private:
     uint64_t m_task_event_seq{0};
     std::vector<std::weak_ptr<socketley::http::server_conn>> m_task_streams;
     // Opens a stream on `c` (the request already checked), replaying what came after Last-Event-ID.
-    void open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
+    void open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r, const who& w);
+    // Whether a stream held to `patterns` is told of the task event `json`, as GET /tasks would list its task.
+    static bool stream_takes(const std::optional<std::vector<std::string>>& patterns, const std::string& json,
+                             std::optional<std::string>& index);
     void tell_task_streams(const task& t);
     // An event written to this shard's streams and kept for their resumption, under shard 0's number.
     void take_task_event(uint64_t seq, std::string name, std::string json);
@@ -1094,7 +1106,7 @@ private:
         bool admin{false};
     };
     std::vector<file_key> m_file_keys;
-    int64_t m_keys_mtime{-1}, m_keys_checked{-1};
+    int64_t m_keys_mtime{-1}, m_keys_checked{-1}, m_keys_size{-1};
     socketley::http::key_bar m_wrong_keys;
     socketley::http::cors::origins m_origins;
     std::string m_origins_text;

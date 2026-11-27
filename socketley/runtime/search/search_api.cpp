@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <limits>
 #include <set>
+#include <unordered_set>
 
 #include "search_instance.h"
 #include "search_json.h"
@@ -1308,6 +1309,8 @@ search_run::response search_run::route(request& r)
             return method_not("POST");
         if (auto e = auth("fields.post"))
             return fail(*e);
+        if (auto e = may_index(w, uid, false))
+            return fail(*e);
         api_index* ix = find_index(uid);
         if (!ix)
             return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
@@ -1343,9 +1346,10 @@ search_run::response search_run::route(request& r)
         };
         // The fields any partition's documents use, in the order each first met them.
         std::vector<std::string> every;
+        std::unordered_set<std::string_view> met;
         for (const auto& pv : ix->views())
             for (const auto& n : pv->fields->names())
-                if (std::find(every.begin(), every.end(), n) == every.end())
+                if (met.insert(n).second)
                     every.push_back(n);
         std::vector<std::string> names;
         for (const auto& n : every)
@@ -1785,9 +1789,10 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             std::stable_sort(order.begin(), order.end(), [&](ordinal a, ordinal b) {
                 for (const auto& [m, asc] : keys)
                 {
+                    static const key missing{2, 0, {}};
                     const auto ia = m.find(a), ib = m.find(b);
-                    const key ka = ia == m.end() ? key{2, 0, {}} : ia->second;
-                    const key kb = ib == m.end() ? key{2, 0, {}} : ib->second;
+                    const key& ka = ia == m.end() ? missing : ia->second;
+                    const key& kb = ib == m.end() ? missing : ib->second;
                     if (ka.group != kb.group)
                         return ka.group < kb.group;
                     if (ka.group == 0 && ka.number != kb.number)
@@ -1802,6 +1807,12 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         bool first = true;
         for (size_t i = offset; i < order.size() && i < offset + limit; ++i)
         {
+            // A page ends at browse_bytes whatever `limit` asks, and says the limit it kept: the next offset reads on.
+            if (body.size() > browse_bytes)
+            {
+                limit = i - offset;
+                break;
+            }
             std::string d = with_vectors(retrieved(*v, all.doc(order[i]), fields), retrieve_vectors);
             body += (first ? "" : ",") + d;
             first = false;
@@ -1983,7 +1994,18 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             write_json(context_text, *ctx);
         }
         t.type = "documentEdition";
-        t.body = "edit\n{\"function\":" + jstr(fn->s) + ",\"filter\":" + filter_text + ",\"context\":" + context_text + "}";
+        // An asker without the master key edits what its `_acl` tokens open and no document's `_acl` (8.4.1).
+        std::string held;
+        if (!w.master)
+        {
+            held = ",\"acl\":[";
+            const auto tokens = acl_tokens_of(w);
+            for (size_t i = 0; i < tokens.size(); ++i)
+                held += (i ? "," : "") + jstr(tokens[i]);
+            held += "]";
+        }
+        t.body = "edit\n{\"function\":" + jstr(fn->s) + ",\"filter\":" + filter_text + ",\"context\":" + context_text +
+                 held + "}";
         t.details = "{\"editedDocuments\":null,\"deletedDocuments\":null,\"originalFilter\":" +
                     (f ? jstr(filter_text) : std::string("null")) + ",\"context\":" + context_text +
                     ",\"function\":" + jstr(fn->s) + "}";
@@ -2162,7 +2184,7 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
         req.show_score = true;
         req.show_details = req.show_details;
     }
-    job.t0 = now_ns();
+    job.t0 = mono_ns();
     // searchCutoffMs (Meilisearch's 1500 ms where unset), never past --query-timeout.
     {
         const uint64_t ms = std::min<uint64_t>(s.search_cutoff_ms.value_or(1500), m_owner.get_query_timeout_ms());
@@ -2176,6 +2198,14 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     job.federated = federated;
     job.v = v;
     job.views = ix->views();
+    // An index following a storage: each candidate is checked as its hit would be, so the total and the facets count
+    // only what the storage lets the asker read, from at most the keys one question to the storage carries.
+    if (const schema_line* sl = m_storage_check.on && job.views.size() == 1 ? storage_line(uid) : nullptr;
+        sl && sl->source_kind == "storage")
+    {
+        req.recheck = [this, uid, v](ordinal o) { return storage_keeps(uid, v->doc(o).text); };
+        req.recheck_limit = 1000;
+    }
     return resolve_rules(scripted ? changed : q, uid, job, err);
 }
 
@@ -2213,6 +2243,8 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
     // A hit of an index following a storage is answered only where the storage said its key may be read.
     // The key is read from the stored document where one view holds the index, else from the hit as answered.
     if (m_storage_check.on)
+    {
+        const size_t before = res.hits.size();
         std::erase_if(res.hits, [&](const hit& h) {
             return !storage_keeps(uid, v && job.views.size() <= 1 ? v->doc(h.o).text : std::string_view(h.json));
         });
@@ -2387,7 +2419,7 @@ bool search_run::off_loop(const request& r, std::string_view api, std::function<
     request counted;
     counted.method = r.method;
     counted.parts = r.parts;
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     auto run = std::make_shared<std::function<void()>>(std::move(work));
     m_query_pool->submit(m_query_next++, [run] { (*run)(); },
                          [this, c, counted, origin = r.origin, api = std::string(api), done = std::move(done), t0]() {
@@ -2557,7 +2589,7 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
     }
     search_result res;
     std::string body;
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     // A search of an index with segments on disk runs on the query pool, which reads their pages (8.3.6), as does a
     // large one's; the loop goes on with other clients meanwhile.
     const auto on_disk = [](const api_index& ix) {
@@ -2651,7 +2683,7 @@ search_run::response search_run::search_answer(const jvalue& q, const std::strin
 search_run::response search_run::r_multi_search(request& r, who& w)
 {
     response out;
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     // Meili-Include-Metadata: each query's metadata as a single search shows its own.
     const auto metadata_of = [&](const std::string& uid, const jvalue& q, const std::string& outcomes = {}) {
         api_index* ix = find_index(uid);
@@ -2673,6 +2705,10 @@ search_run::response search_run::r_multi_search(request& r, who& w)
     const jvalue* queries = value_at(body, "queries");
     if (!queries || queries->k != jvalue::kind::array)
         return fail(api_fail("missing_multi_search_queries", "Missing field `queries`"));
+    if (queries->items.size() > max_multi_searches)
+        return fail(api_fail("bad_request", "`queries` holds " + std::to_string(queries->items.size()) +
+                                                " searches; a request takes at most " +
+                                                std::to_string(max_multi_searches) + "."));
     // Queries whose embedder computes vectors get them first, the request answered once they came.
     {
         std::vector<std::pair<std::string, jvalue*>> wanting;
@@ -2724,7 +2760,7 @@ search_run::response search_run::r_multi_search(request& r, who& w)
             const size_t ru = one.rfind(",\"requestUid\":");
             one = one.substr(0, ru) + ",\"requestUid\":" + jstr(request_uid);
             if (const jvalue* pd = value_at(q, "showPerformanceDetails"); pd && pd->k == jvalue::kind::boolean && pd->b)
-                one += ",\"performanceDetails\":{\"search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
+                one += ",\"performanceDetails\":{\"search\":\"" + std::to_string((mono_ns() - t0) / 1000) + "µs\"}";
             if (r.include_metadata)
                 one += ",\"metadata\":" + metadata_of(uid->s, q, res.rule_outcomes);
             results += (i ? "," : "") + std::string("{\"indexUid\":") + jstr(uid->s) + "," + one.substr(1) + "}";
@@ -2950,11 +2986,11 @@ search_run::response search_run::r_multi_search(request& r, who& w)
             facets += "}";
         }
     }
-    out.body = body2 + "],\"processingTimeMs\":" + std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" +
+    out.body = body2 + "],\"processingTimeMs\":" + std::to_string((mono_ns() - t0) / 1000000) + ",\"limit\":" +
                std::to_string(limit) + ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
                std::to_string(total) + facets + ",\"requestUid\":" + jstr(request_uid);
     if (const jvalue* pd = value_at(*federation, "showPerformanceDetails"); pd && pd->k == jvalue::kind::boolean && pd->b)
-        out.body += ",\"performanceDetails\":{\"federated search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
+        out.body += ",\"performanceDetails\":{\"federated search\":\"" + std::to_string((mono_ns() - t0) / 1000) + "µs\"}";
     // A federated search's metadata: one per query, in the queries' order.
     if (r.include_metadata && queries && queries->k == jvalue::kind::array)
     {
@@ -3071,7 +3107,7 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
     search_result res;
     std::string ignored;
     api_error err;
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     if (!one_search(q, w, uid, false, ignored, res, err))
         return fail(err);
     const jvalue* rv = value_at(body, "retrieveVectors");
@@ -3107,10 +3143,10 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
     // showPerformanceDetails: the time the search for neighbours took, as a search shows its own.
     const jvalue* pd = value_at(body, "showPerformanceDetails");
     const std::string perf = pd && ((pd->k == jvalue::kind::boolean && pd->b) || pd->s == "true")
-                                 ? ",\"performanceDetails\":{\"similar\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}"
+                                 ? ",\"performanceDetails\":{\"similar\":\"" + std::to_string((mono_ns() - t0) / 1000) + "µs\"}"
                                  : std::string();
     return ok("{\"hits\":[" + hits + "],\"id\":" + jstr(id->s) + ",\"processingTimeMs\":" +
-              std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
+              std::to_string((mono_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
               ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
               std::to_string(res.total ? res.total - 1 : 0) + perf + "}");
 }
@@ -3157,7 +3193,7 @@ search_run::response search_run::r_facet_search(request& r, who& w, const std::s
     search_result res;
     std::string unused;
     api_error err;
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     if (!one_search(q, w, uid, true, unused, res, err))
         return fail(err);
     const jvalue* fq = value_at(body, "facetQuery");
@@ -3167,7 +3203,7 @@ search_run::response search_run::r_facet_search(request& r, who& w, const std::s
     for (size_t i = 0; i < hits.size(); ++i)
         o += (i ? "," : "") + std::string("{\"value\":") + jstr(hits[i].first) + ",\"count\":" + std::to_string(hits[i].second) + "}";
     o += "],\"facetQuery\":" + (fq && fq->k == jvalue::kind::string ? jstr(fq->s) : std::string("null")) +
-         ",\"processingTimeMs\":" + std::to_string((now_ns() - t0) / 1000000) + "}";
+         ",\"processingTimeMs\":" + std::to_string((mono_ns() - t0) / 1000000) + "}";
     out.body = o;
     return out;
 }

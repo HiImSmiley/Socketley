@@ -166,6 +166,12 @@ int64_t now_ns()
         .count();
 }
 
+int64_t mono_ns()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 std::string rfc3339(int64_t ns)
 {
     const time_t s = static_cast<time_t>(ns / 1000000000);

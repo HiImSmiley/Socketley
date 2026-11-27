@@ -44,10 +44,21 @@ struct parsed_query
     std::vector<qterm> negatives;
 };
 
+// The bytes of a query that are read.
+constexpr size_t query_bytes = 64 * 1024;
+
 parsed_query parse_query(const text_cutter& cut, std::string_view q, bool prefix_search)
 {
     parsed_query out;
     std::vector<piece> pieces;
+    // A query is read to query_bytes, at a character's start: the ten words searched and a thousand pieces lie in them.
+    if (q.size() > query_bytes)
+    {
+        size_t end = query_bytes;
+        while (end > 0 && (static_cast<unsigned char>(q[end]) & 0xc0) == 0x80)
+            --end;
+        q = q.substr(0, end);
+    }
     cut.cut_into(q, pieces);
     if (pieces.size() > 1000)
         pieces.resize(1000);
@@ -5618,23 +5629,48 @@ bool searcher::run(search_result& out, search_error& err)
                     acc = first ? m_words.docs(w, false) : acc & m_words.docs(w, false);
                     first = false;
                 }
-            // A negative phrase takes out the documents that hold it as a phrase.
+            // A negative phrase takes out the documents that hold it as a phrase: each of its words' places read once
+            // a document, however often the phrase says the word, and past the deadline every document left that holds
+            // all its words goes, so a search cut short shows nothing its query took out.
+            std::vector<const std::string*> distinct;
+            std::vector<size_t> word_at(t.words.size(), 0);
+            for (size_t k = 0; k < t.words.size(); ++k)
+            {
+                const auto it = std::find_if(distinct.begin(), distinct.end(),
+                                             [&](const std::string* w) { return *w == t.words[k]; });
+                word_at[k] = static_cast<size_t>(it - distinct.begin());
+                if (it == distinct.end())
+                    distinct.push_back(&t.words[k]);
+            }
             std::vector<ordinal> drop;
-            std::vector<uint32_t> p0, pk;
+            std::vector<std::vector<uint32_t>> at(distinct.size());
+            size_t looked = 0;
+            bool late = false;
             acc.each([&](uint32_t o) {
-                p0.clear();
-                m_words.positions(t.words[0], o, p0);
-                for (const uint32_t start : p0)
+                if (!late && m_r.deadline_ns && (++looked & 15) == 0)
+                    late = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count() > m_r.deadline_ns;
+                if (late)
+                {
+                    drop.push_back(o);
+                    return true;
+                }
+                for (size_t d = 0; d < distinct.size(); ++d)
+                {
+                    at[d].clear();
+                    if (!distinct[d]->empty())
+                    {
+                        m_words.positions(*distinct[d], o, at[d]);
+                        std::sort(at[d].begin(), at[d].end());
+                    }
+                }
+                for (const uint32_t start : at[word_at[0]])
                 {
                     bool all = true;
                     for (size_t k = 1; k < t.words.size() && all; ++k)
-                    {
-                        if (t.words[k].empty())
-                            continue;
-                        pk.clear();
-                        m_words.positions(t.words[k], o, pk);
-                        all = std::find(pk.begin(), pk.end(), start + static_cast<uint32_t>(k)) != pk.end();
-                    }
+                        all = t.words[k].empty() || std::binary_search(at[word_at[k]].begin(), at[word_at[k]].end(),
+                                                                       start + static_cast<uint32_t>(k));
                     if (all)
                     {
                         drop.push_back(o);
@@ -5643,6 +5679,7 @@ bool searcher::run(search_result& out, search_error& err)
                 }
                 return true;
             });
+            m_cut = m_cut || late;
             m_universe -= bitmap::from_sorted(drop);
         }
     }
@@ -5787,7 +5824,8 @@ bool searcher::run(search_result& out, search_error& err)
     // words' hits by the semantic ratio (a similarity in [-1, 1] counted as (s + 1) / 2).
     if (!m_r.vector.empty() && !m_r.embedder.empty())
     {
-        const size_t want = offset + limit;
+        // No further than maxTotalHits, as the words' hits go: it bounds the graph's walk and the answer alike.
+        const size_t want = std::min<size_t>(offset + limit, m_s.max_total_hits);
         // Every document the filters and rights leave, whatever its words.
         const bitmap& pool = m_filtered;
         std::vector<std::pair<double, ordinal>> sem;
@@ -5839,7 +5877,7 @@ bool searcher::run(search_result& out, search_error& err)
         }
         std::stable_sort(all.begin(), all.end(), [](const mixed& a, const mixed& b) { return a.score > b.score; });
         size_t semantic = 0;
-        for (size_t i = offset; i < all.size() && i < offset + limit; ++i)
+        for (size_t i = offset; i < all.size() && i < want; ++i)
         {
             hit h;
             h.o = all[i].o;

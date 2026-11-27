@@ -48,6 +48,8 @@ std::string found(const jvalue& v);   // "a string: `\"x\"`" and the like
 std::string rfc3339(int64_t ns);
 std::string iso_duration(int64_t ns);
 int64_t now_ns();
+// A steady clock's nanoseconds, for how long something took: a step of the wall clock never makes it negative.
+int64_t mono_ns();
 std::string uuid_v4();
 std::string uuid_v7();
 // Whether an index uid is one Meilisearch takes: 1 to 400 of [A-Za-z0-9_-].

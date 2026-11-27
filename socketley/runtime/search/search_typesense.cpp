@@ -811,6 +811,8 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
         const jvalue* searches = ts_at(b, "searches");
         if (!searches || searches->k != jvalue::kind::array)
             return fail(400, "Missing `searches` array.");
+        if (searches->items.size() > ts_max_multi_searches)
+            return fail(400, "Number of multi searches exceeds `limit_multi_searches` parameter.");
         const jvalue* union_flag = ts_at(b, "union");
         const bool as_union = union_flag && union_flag->k == jvalue::kind::boolean && union_flag->b;
         std::string results;
@@ -1344,7 +1346,7 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
         status = 404;
         return q("Collection not found");
     }
-    const int64_t t0 = now_ns();
+    const int64_t t0 = mono_ns();
     const jvalue meta = ts_meta(*ix);
     std::string text = sp.count("q") ? sp["q"] : std::string();
     if (text == "*")
@@ -1622,7 +1624,7 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
             facets += (facets.empty() ? "" : ",") + std::string("{\"field_name\":") + q(field) + ",\"counts\":[" + c +
                       "],\"sampled\":false,\"stats\":" + stats + "}";
         }
-    const uint64_t took = static_cast<uint64_t>((now_ns() - t0) / 1'000'000);
+    const uint64_t took = static_cast<uint64_t>((mono_ns() - t0) / 1'000'000);
     std::string head = "{\"facet_counts\":[" + facets + "],\"out_of\":" + std::to_string(ix->documents()) +
                        ",\"page\":" + std::to_string(page) + ",\"request_params\":{\"collection_name\":" + q(uid) +
                        ",\"per_page\":" + std::to_string(per_page) + ",\"q\":" + q(sp.count("q") ? sp["q"] : "") +

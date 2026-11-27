@@ -65,7 +65,8 @@ bool es_index_name(std::string_view name, std::string& why)
         why = "must not be '.' or '..'";
     else if (name[0] == '_' || name[0] == '-' || name[0] == '+')
         why = "must not start with '_', '-', or '+'";
-    else if (name.find_first_of("\\/*?\"<>| ,#:") != std::string_view::npos)
+    else if (name.find_first_of("\\/*?\"<>| ,#:") != std::string_view::npos ||
+             std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }))
         why = "must not contain the following characters [ , \", *, \\, <, |, ,, >, /, ?]";
     else if (std::any_of(name.begin(), name.end(), [](char c) { return c >= 'A' && c <= 'Z'; }))
         why = "must be lowercase";

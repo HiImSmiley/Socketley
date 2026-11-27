@@ -703,6 +703,8 @@ bool search_run::storage_wait(const request& r, const std::string& uid, bool ver
             return false;
         q += "{\"rights\":{\"username\":";
         json::quote_into(q, m_storage_check.username);
+        q += ",\"idp\":";
+        json::quote_into(q, m_owner.get_idp());
         q += "}}";
     }
     else
@@ -711,10 +713,14 @@ bool search_run::storage_wait(const request& r, const std::string& uid, bool ver
             return false;
         asked = std::move(m_storage_check.unchecked);
         m_storage_check.unchecked.clear();
+        std::sort(asked.begin(), asked.end());
+        asked.erase(std::unique(asked.begin(), asked.end()), asked.end());
         if (asked.size() > 1000)
             asked.resize(1000);
         q += "{\"check\":{\"username\":";
         json::quote_into(q, m_storage_check.username);
+        q += ",\"idp\":";
+        json::quote_into(q, m_owner.get_idp());
         q += ",\"bucket\":";
         json::quote_into(q, l->source_collection);
         q += ",\"keys\":[";
@@ -737,7 +743,7 @@ bool search_run::storage_wait(const request& r, const std::string& uid, bool ver
         return false;
     auto c = m_serving;
     auto again = std::make_shared<request>(r);
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     const std::string storage = l->source_runtime;
     const int round = m_storage_rounds + 1;
     m_storage_asks.emplace(cookie, [this, c, again, started, who, storage, verdicts, round,
@@ -808,7 +814,7 @@ bool search_run::live_wait(const request& r, const std::string& uid)
         return false;
     auto c = m_serving;
     auto again = std::make_shared<request>(r);
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     m_live_waiters[uid].push_back([this, c, again, started] {
         if (c->dead)
         {

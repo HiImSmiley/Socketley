@@ -358,6 +358,8 @@ void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server
     f.include_metadata = r.include_metadata;
     f.has_typesense_key = r.typesense_key.has_value();
     f.typesense_key = r.typesense_key.value_or(std::string());
+    f.local = r.local;
+    f.accept = r.accept;
     const auto give = [this, c, origin = r.origin](const response& out) {
         c->waiting = false;
         if (c->dead)
@@ -374,7 +376,7 @@ void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server
         return;
     }
     c->waiting = true;
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     request counted;
     counted.method = r.method;
     counted.parts = r.parts;
@@ -807,14 +809,32 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
     m_http.on_cqe(req, cqe);
 }
 
-void search_run::open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r)
+bool search_run::stream_takes(const std::optional<std::vector<std::string>>& patterns, const std::string& json,
+                              std::optional<std::string>& index)
+{
+    if (!patterns)
+        return true;
+    // The event's index read once, for however many streams are held to patterns.
+    if (!index)
+    {
+        index.emplace();
+        jvalue t;
+        if (json::json_reader(json, json::json_policy{64, true, false, false}).document(t))
+            if (const jvalue* u = value_at(t, "indexUid"); u && u->k == jvalue::kind::string)
+                *index = u->s;
+    }
+    return index->empty() ||
+           std::any_of(patterns->begin(), patterns->end(), [&](const std::string& p) { return index_pattern_covers(p, *index); });
+}
+
+void search_run::open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r, const who& w)
 {
     // At most sse::max_per_client streams an address, as the db's feeds are bounded.
     size_t mine = 0;
     std::erase_if(m_task_streams, [](const auto& w) { return w.expired(); });
     const std::string who_from = socketley::http::key_bar::client(c->peer, r.forwarded_for);
     for (const auto& w : m_task_streams)
-        if (auto o = w.lock(); o && socketley::http::key_bar::client(o->peer, {}) == who_from)
+        if (auto o = w.lock(); o && static_cast<const search_conn&>(*o).stream_from == who_from)
             ++mine;
     if (mine >= socketley::http::sse::max_per_client)
     {
@@ -839,12 +859,16 @@ void search_run::open_task_stream(const std::shared_ptr<socketley::http::server_
     // A stream resuming from before what is kept (or from another run's numbers) is told to read the tasks again.
     if (resumes && (since > m_task_event_seq || (!m_task_events.empty() && since + 1 < m_task_events.front().seq)))
         socketley::http::sse::event(c->out, std::to_string(m_task_event_seq), "reset", "{}");
-    else if (resumes)
+    auto& held = static_cast<search_conn&>(*c);
+    if (w.key && !w.master)
+        held.stream_indexes = w.key->indexes;
+    if (resumes && !(since > m_task_event_seq || (!m_task_events.empty() && since + 1 < m_task_events.front().seq)))
         for (const task_event& e : m_task_events)
-            if (e.seq > since)
+            if (std::optional<std::string> index; e.seq > since && stream_takes(held.stream_indexes, e.json, index))
                 socketley::http::sse::event(c->out, std::to_string(e.seq), e.name, e.json);
     c->waiting = true;
     c->keep_alive = true;
+    held.stream_from = who_from;
     m_task_streams.push_back(c);
     m_http.flush(c);
 }
@@ -872,6 +896,7 @@ void search_run::take_task_event(uint64_t seq, std::string name, std::string jso
     m_task_events.push_back(e);
     if (m_task_events.size() > 10000)
         m_task_events.pop_front();
+    std::optional<std::string> index;
     std::erase_if(m_task_streams, [&](const auto& w) {
         auto c = w.lock();
         if (!c || c->dead)
@@ -883,6 +908,8 @@ void search_run::take_task_event(uint64_t seq, std::string name, std::string jso
             m_http.flush(c);
             return true;
         }
+        if (!stream_takes(static_cast<const search_conn&>(*c).stream_indexes, e.json, index))
+            return false;
         socketley::http::sse::event(c->out, std::to_string(e.seq), e.name, e.json);
         m_http.flush(c);
         return false;
@@ -1116,7 +1143,9 @@ bool search_run::reload_keys(std::string& why)
         why = "the keys file " + path + " cannot be read";
         return false;
     }
-    if (st.st_mtim.tv_sec == m_keys_mtime)
+    // By nanoseconds and size, so a key taken out in the second the file was last read is gone at the next look.
+    const int64_t stamp = st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    if (stamp == m_keys_mtime && st.st_size == m_keys_size)
         return true;
     std::string text;
     if (!read_whole_file(path, text))
@@ -1157,7 +1186,8 @@ bool search_run::reload_keys(std::string& why)
         keys.push_back({words[0], words[1], words.size() == 3});
     }
     m_file_keys = std::move(keys);
-    m_keys_mtime = st.st_mtim.tv_sec;
+    m_keys_mtime = stamp;
+    m_keys_size = st.st_size;
     return true;
 }
 
@@ -1505,7 +1535,7 @@ bool search_run::admits_head(const std::shared_ptr<socketley::http::server_conn>
                               : api == "elasticsearch" ? es_bearer(r.authorization)
                                                        : r.authorization;
     static_cast<search_conn&>(*c).coding = {};
-    const std::string from = m_owner.get_keys_path().empty() || r.authorization.empty()
+    const std::string from = m_owner.get_keys_path().empty() || (r.authorization.empty() && !typesense_key)
                                  ? std::string()
                                  : socketley::http::key_bar::client(c->peer, r.forwarded_for);
     response no;
@@ -1806,7 +1836,7 @@ void search_run::count_request(const request& r, std::string_view api, int statu
     bump(m_fig.apis, r.trusted ? std::string_view("lua") : api);
     bump(m_fig.codes, std::to_string(status));
     if (const std::string_view o = op; started_ns && (o == "search" || o == "multi" || o == "facet"))
-        m_fig.search_time.observe(static_cast<uint64_t>(started_ns), static_cast<uint64_t>(now_ns()));
+        m_fig.search_time.observe(static_cast<uint64_t>(started_ns), static_cast<uint64_t>(mono_ns()));
 }
 
 std::string_view search_run::api_of(const request& r, bool typesense_key)
@@ -1952,7 +1982,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         // A wrong key is a guess at one of --keys, so a client that guessed too often waits before it shows another.
-        const std::string from = m_owner.get_keys_path().empty() || r.authorization.empty()
+        const std::string from = m_owner.get_keys_path().empty() || (r.authorization.empty() && !typesense_key)
                                      ? std::string()
                                      : socketley::http::key_bar::client(c->peer, r.forwarded_for);
         if (const int64_t left = m_wrong_keys.barred_for(from))
@@ -1969,7 +1999,14 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         // A message of another node of the cluster.
         if (m_cluster && r.method == "POST" && r.parts.size() == 1 && r.parts[0] == "~raft")
         {
-            answer(c, cluster_receive(r), r.origin);
+            const response heard = cluster_receive(r);
+            // A wrong nodes key is a guess at the cluster's root secret, counted as a wrong API key is.
+            if (heard.status == 403)
+            {
+                m_wrong_keys.missed(from);
+                ++m_fig.keys_refused;
+            }
+            answer(c, heard, r.origin);
             continue;
         }
         // A replica's writes are made at its source, a cluster's at its leader.
@@ -2028,7 +2065,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                     forward_to_leader(c, r, from);
                     continue;
                 }
-                const int64_t started = now_ns();
+                const int64_t started = mono_ns();
                 m_serving = c;
                 // A search, and a multi-search, read an index on disk on the query pool.
                 const auto& tp = r.parts;
@@ -2065,13 +2102,14 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             // Elasticsearch's clients on the same port (plan 7.5); with shards, shard 0 answers them.
             if (api == "elasticsearch" && list.find(",elasticsearch,") != std::string::npos)
             {
+                // Decided by the shard that holds the connection, and sent along where shard 0 answers.
+                r.local = socketley::is_entrance_hop(c->peer) && r.forwarded_for.empty();
                 if (m_nshards > 1 && m_shard != 0)
                 {
                     forward_to_leader(c, r, from);
                     continue;
                 }
-                r.local = socketley::is_entrance_hop(c->peer) && r.forwarded_for.empty();
-                const int64_t started = now_ns();
+                const int64_t started = mono_ns();
                 m_serving = c;
                 // A document read (_doc, _source, _mget) reads its blocks on the pool.
                 const auto names = [&](std::string_view x) {
@@ -2124,10 +2162,10 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 answer(c, no, r.origin);
                 continue;
             }
-            open_task_stream(c, r);
+            open_task_stream(c, r, w);
             continue;
         }
-        const int64_t started = now_ns();
+        const int64_t started = mono_ns();
         m_serving = c;
         // A document read, or a page of them, finds out first which blocks it needs and has the pool read them.
         const bool doc_reads = r.parts.size() >= 3 && r.parts[0] == "indexes" && r.parts[2] == "documents" &&
@@ -2213,7 +2251,7 @@ void search_run::call(uint64_t ticket, std::string_view json)
         });
         return;
     }
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     const response out = route(r);
     count_request(r, "lua", out.status, started);
     const json::jvalue* wait = field(req, "wait");

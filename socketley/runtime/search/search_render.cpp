@@ -155,6 +155,10 @@ search_run::response search_run::r_render(request& r, who& w)
     {
         const jvalue* u = value_at(*input, "indexUid");
         const jvalue* id = value_at(*input, "id");
+        // The key's index patterns hold here as on the document routes: the index is named in the body, not the path.
+        if (u && u->k == jvalue::kind::string)
+            if (auto e = may_index(w, u->s, false))
+                return fail(*e);
         api_index* ix = u && u->k == jvalue::kind::string ? find_index(u->s) : nullptr;
         if (!ix)
             return fail(api_fail("invalid_render_input", "Index `" + (u ? u->s : std::string()) + "` not found."));
@@ -163,7 +167,9 @@ search_run::response search_run::r_render(request& r, who& w)
         const auto o = v->find_key(key);
         if (!o || !sees(w, *v, *o))
             return fail(api_fail("render_document_not_found", "Document with ID `" + key + "` not found."));
-        if (!json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(doc))
+        // Cut to displayedAttributes, as a read of the document is: a template shows no field the index hides.
+        if (!json::json_reader(retrieved(*v, v->doc(*o).text, {"*"}), json::json_policy{json::document_depth, true, false, false})
+                 .document(doc))
             return fail(api_fail("render_document_not_found", "Document with ID `" + key + "` not found."));
     }
     else

@@ -12,9 +12,11 @@
 #   * a shard's names not copied, or a copy's end deleting another shard's
 #   * an addition or a deletion in the bucket not reaching the index
 #   * a bucket the account may not list found, or counted in estimatedTotalHits
+#   * an object a Deny keeps from the account counted in estimatedTotalHits or in a facet's distribution
 #   * an object a Deny keeps from the account answered among its hits
 #   * a multi-search with an idp token finding the bucket's files unchecked
 #   * a search runtime --search does not name given the names
+#   * an account of the search runtime's idp taken for the storage's user of the same name, when their idps differ
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -87,18 +89,20 @@ def token(user, pw):
                       {"Content-Type": "application/x-www-form-urlencoded", "Authorization": "Basic " + base64.b64encode(b"wiki:wikisecret").decode()})
     return json.loads(body)["access_token"]
 out = []
-for u, p in (("anna", "annapassword1"), ("bob", "bobpassword12")):
+import os
+for u, p in [x.split(":") for x in os.environ.get("USERS", "anna:annapassword1,bob:bobpassword12").split(",")]:
     h = {"Content-Type": "application/json", "Authorization": "Bearer " + token(u, p)}
     if multi:
         st, body, _ = req(S + "/multi-search", "POST", json.dumps({"queries": [{"indexUid": index, "q": q, "limit": 50}]}).encode(), h)
         try: d = json.loads(body)["results"][0]
         except Exception: out.append("%s %s" % (st, body[:120])); continue
     else:
-        st, body, _ = req(S + "/indexes/%s/search" % index, "POST", json.dumps({"q": q, "limit": 50}).encode(), h)
+        st, body, _ = req(S + "/indexes/%s/search" % index, "POST", json.dumps({"q": q, "limit": 50, "facets": ["type"] if index == "files" else []}).encode(), h)
         try: d = json.loads(body)
         except Exception: out.append("%s %s" % (st, body[:120])); continue
     if "hits" not in d: out.append("%s %s" % (st, body[:120])); continue
-    out.append("%d %d" % (len(d["hits"]), d.get("estimatedTotalHits", -1)) + ("" if multi else " " + ",".join(sorted(x["name"] for x in d["hits"] if x["name"].startswith("plan-s")))))
+    pdfs = d.get("facetDistribution", {}).get("type", {}).get("pdf", 0)
+    out.append("%d %d" % (len(d["hits"]), d.get("estimatedTotalHits", -1)) + ("" if multi else " %d " % pdfs + ",".join(sorted(x["name"] for x in d["hits"] if x["name"].startswith("plan-s")))))
 print(" | ".join(out))
 PY
 seen() { python3 "$T/q.py" "$PI" "$P" "$@"; }
@@ -109,11 +113,11 @@ same "each shard's documents under its own ids" \
 same "with the name, folder and type a file has" \
     "$(api "$P" POST /indexes/files/search --data '{"q":"plan-secret"}' | jq_py 'h=d["hits"][0]; print(h["key"], h["name"], h["folder"], h["type"])')" \
     "plan/plan-secret.pdf plan-secret.pdf plan/ pdf"
-# anna owns lib and finds all 9; bob lists it but a Deny keeps plan-secret.pdf from him: 8 hits, estimated at the 9
-# his bucket rights let in, no more.
-same "an account finds what the storage lets it read, no object a policy denies it, and counts no more than the bucket's rights" \
-    "$(seen files plan)" "9 9 plan-secret.pdf | 8 9 "
-same "a bucket the account may not list is neither found nor counted" "$(seen bobfiles plan)" "0 0  | 1 1 "
+# anna owns lib and finds all 9; bob lists it but a Deny keeps plan-secret.pdf from him: 8 hits, and neither the
+# total nor the facet of its type counts the object he may not read.
+same "an account finds what the storage lets it read, and neither finds nor counts an object a policy denies it" \
+    "$(seen files plan)" "9 9 1 plan-secret.pdf | 8 8 0 "
+same "a bucket the account may not list is neither found nor counted" "$(seen bobfiles plan)" "0 0 0  | 1 1 0 "
 same "a multi-search, which checks no hit, finds none of a storage's files with an idp token" \
     "$(seen files plan multi)" "0 0 | 0 0"
 
@@ -125,5 +129,25 @@ same "an addition and a deletion in the bucket are followed" "$got" "plan-new.tx
 same "a search runtime the storage does not name is given nothing" \
     "$(api "$P2" GET /indexes/files/stats | jq_py 'print(d.get("numberOfDocuments"))')" "0"
 
+# A storage and the search runtime it names signing accounts in through different idps: `anna` of the search's idp is
+# not the storage's anna, whose bucket this is.
+PI2=$((SL_PORT_BASE+1984)); PST2=$((SL_PORT_BASE+1985)); P3=$((SL_PORT_BASE+1986))
+"$BIN" create idp auth2 -p "$PI2" --clients "$T/clients" --issuer "http://127.0.0.1:$PI2" -s >/dev/null 2>&1 \
+    || bad "create the second idp" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PI2/jwks")" = 200 ] && break; sleep 0.1; done
+"$BIN" idp-user auth2 add anna --password otherpassword1 >/dev/null
+"$BIN" create storage st2 -p "$PST2" --dir "$T/st2" --credentials "$T/creds" --idp auth --search s2 -s >/dev/null 2>&1 \
+    || bad "create the second storage" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PST2/")" != 000 ] && break; sleep 0.1; done
+s3 "$A" -X PUT "http://127.0.0.1:$PST2/own" >/dev/null
+s3 "$A" -X PUT -H 'Content-Type: text/plain' --data-binary x "http://127.0.0.1:$PST2/own/plan-own.txt" >/dev/null
+printf 'own shared search=name,key source=storage://st2/own\n' > "$T/schema2"
+"$BIN" create search s2 -p "$P3" --keys "$T/keys" --dir "$T/s2" --schema "$T/schema2" --idp auth2 --idp-audience wiki -s >/dev/null 2>&1 \
+    || bad "create the second search" "$(tail -3 "$SOCKETLEY_DLOG")"
+wait_health "$P3"
+wait_docs "$P3" own 1 150 >/dev/null
+same "an account of another idp than the storage's finds nothing by its namesake's rights" \
+    "$(wait_docs "$P3" own 1) $(USERS=anna:otherpassword1 python3 "$T/q.py" "$PI2" "$P3" own plan)" "1 0 0 0 "
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 8 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 9 ] || exit 1

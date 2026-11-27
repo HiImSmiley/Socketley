@@ -449,7 +449,7 @@ bool search_run::embed_queries(const request& r, std::vector<std::pair<std::stri
     auto left = std::make_shared<size_t>(needs.size());
     auto in_line = std::make_shared<bool>(true);
     auto all_in_line = std::make_shared<bool>(false);
-    const int64_t started = now_ns();
+    const int64_t started = mono_ns();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cutoff_ms);
     for (need& n : needs)
         m_embed->embed(n.c, {n.text}, true, deadline,
