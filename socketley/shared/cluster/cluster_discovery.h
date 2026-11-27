@@ -170,4 +170,8 @@ private:
 
     static constexpr int PUBLISH_INTERVAL_SEC = 2;
     static constexpr int STALE_THRESHOLD_SEC = 10;
+    // The most a node's file is read to, and how long one nobody writes is kept: a live node writes its own every two
+    // seconds, so an hour without a write is a node that is gone, and its file and what its crashes left go.
+    static constexpr size_t CLAIM_MAX_BYTES = size_t{4} << 20;
+    static constexpr int CLAIM_KEEP_SEC = 3600;
 };

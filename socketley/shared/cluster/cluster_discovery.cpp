@@ -77,7 +77,7 @@ bool cluster_discovery::read_claim_file(const std::string& path,
 {
     std::string text;
     socketley::json::jvalue doc;
-    if (!socketley::read_whole_file(path, text) || !socketley::json::json_reader(text).document(doc))
+    if (!socketley::read_file(path, text, {.max_bytes = CLAIM_MAX_BYTES}) || !socketley::json::json_reader(text).document(doc))
         return false;
 
     heartbeat = socketley::json::int_of(doc, "heartbeat");
@@ -330,6 +330,16 @@ void cluster_discovery::scan()
     {
         std::string_view fname(entry->d_name);
 
+        // What a node's crash left half written, "<name>.json.<pid>.<n>.tmp", goes once it is old.
+        if (fname.ends_with(".tmp") && fname.find(".json.") != std::string_view::npos)
+        {
+            const std::string left = m_cluster_dir + "/" + std::string(fname);
+            struct stat ts{};
+            if (::lstat(left.c_str(), &ts) == 0 && S_ISREG(ts.st_mode) && now - ts.st_mtime > CLAIM_KEEP_SEC)
+                ::unlink(left.c_str());
+            continue;
+        }
+
         // Only .json files, which is also what keeps a half-written
         // "<name>.json.<pid>.<n>.tmp" out, so renaming the temporary would mean
         // changing this test with it.
@@ -351,6 +361,14 @@ void cluster_discovery::scan()
         if (stat(full_path.c_str(), &st) != 0)
             continue;
 
+        // A node that wrote nothing for an hour is gone: its file is taken away, and written again if it comes back.
+        if (now - st.st_mtime > CLAIM_KEEP_SEC)
+        {
+            ::unlink(full_path.c_str());
+            seen.erase(daemon_name);
+            continue;
+        }
+
         auto mit = m_mtime_cache.find(daemon_name);
         if (mit != m_mtime_cache.end() && mit->second == st.st_mtime)
         {
@@ -365,9 +383,18 @@ void cluster_discovery::scan()
             continue;
         }
 
-        // Read and parse the file
+        // Read and parse the file, as far as a node's state may go: one larger is no node's, and is said once a change.
         std::string content;
-        if (!socketley::read_whole_file(full_path, content))
+        if (static_cast<uint64_t>(st.st_size) > CLAIM_MAX_BYTES)
+        {
+            LOG_WARN(("cluster: " + full_path + " is larger than a node's state may be (" +
+                      std::to_string(CLAIM_MAX_BYTES >> 20) + " MiB) and is not read").c_str());
+            m_mtime_cache[daemon_name] = st.st_mtime;
+            std::lock_guard lock(m_remote_mutex);
+            m_remote_daemons.erase(daemon_name);
+            continue;
+        }
+        if (!socketley::read_file(full_path, content, {.max_bytes = CLAIM_MAX_BYTES}))
             continue;
 
         remote_daemon rd;
