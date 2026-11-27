@@ -338,7 +338,8 @@ std::shared_ptr<server_conn> conn_server::open_conn(int fd)
     // Nodelay and keepalive came with the socket from its listener (tcp_listener_defaults), or with one handed over
     // from the listener of the process that accepted it.
     c->last = wall::now_sec_coarse();
-    // One address takes its share of a bounded server's connections and no more; this machine's own is the entrance.
+    // One address has its share of a bounded server's connections that have yet to finish a request's head, the
+    // phase a slow client stays in, and a further one is refused; this machine's own address is the entrance.
     const std::string address = m_bounded ? socketley::address_key(c->peer) : std::string();
     const bool counts = !address.empty() && !socketley::address_is_loopback(address);
     if (counts)
@@ -610,11 +611,21 @@ void conn_server::serve(const std::shared_ptr<server_conn>& c)
     m_hooks.serve(c);
     if (m_bounded && !c->dead)
     {
+        // A head taken whole is a client that speaks, which its address is no longer charged for.
+        if (c->address_counted && (c->in.size() != had || c->need != 0))
+            uncount_address(*c);
         front_moved(*c, had);
         count_unfinished(c);
     }
     flush(c);
     after_serve(c);
+}
+
+void conn_server::uncount_address(server_conn& c)
+{
+    c.address_counted = false;
+    if (const auto it = m_per_address.find(socketley::address_key(c.peer)); it != m_per_address.end() && --it->second == 0)
+        m_per_address.erase(it);
 }
 
 void conn_server::front_moved(server_conn& c, size_t had) const
@@ -666,7 +677,7 @@ bool conn_server::overdue(const server_conn& c, int64_t now) const
 size_t conn_server::per_address_cap() const
 {
     const size_t asked = m_rt.get_max_connections();
-    return std::max<size_t>((asked ? asked : m_max_conns) / 16, 16);
+    return std::max<size_t>((asked ? asked : m_max_conns) / 16, 64);
 }
 
 void conn_server::resume(const std::shared_ptr<server_conn>& c)
@@ -944,11 +955,7 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
     m_unfinished -= c->counted;
     c->counted = 0;
     if (c->address_counted)
-    {
-        c->address_counted = false;
-        if (const auto it = m_per_address.find(socketley::address_key(c->peer)); it != m_per_address.end() && --it->second == 0)
-            m_per_address.erase(it);
-    }
+        uncount_address(*c);
     if (c->ssl)
     {
         tls_context::free_ssl(c->ssl);

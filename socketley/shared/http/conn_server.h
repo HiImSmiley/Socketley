@@ -83,7 +83,8 @@ struct server_conn
     bool admitted{false};
     // When the request at the front of `in` began to arrive, 0 with none, for a server that bounds its requests.
     int64_t began{0};
-    // What of `in` the server's sum of unanswered input holds, and whether its address is counted.
+    // What of `in` the server's sum of unanswered input holds, and whether it is counted against its address, which
+    // it is from its accept until its first request's head is whole.
     size_t counted{0};
     bool address_counted{false};
     // 16 KiB a read, growing to 256 KiB for a connection that streams (shared/net/read_buffer.h); its bytes are
@@ -200,8 +201,10 @@ public:
     // plaintext as before; `ctx` outlives the server.
     void use_tls(const tls_context* ctx) { m_tls = ctx; }
     // For a runtime whose connections carry HTTP requests: sweep() closes one whose request is not whole within
-    // http_header_deadline_secs and a second for each http_body_min_rate bytes it has brought, one address holds a
-    // sixteenth of the connections at most, and past `unfinished_max` bytes of unanswered input the slowest goes.
+    // http_header_deadline_secs and a second for each http_body_min_rate bytes it has brought, one address has at
+    // most a sixteenth of the connections waiting to finish their first head (a connection that has, a client behind
+    // a proxy or a NAT kept alive, counts for nothing), and past `unfinished_max` bytes of unanswered input the
+    // slowest goes.
     void bound_requests(size_t unfinished_max = unfinished_default)
     {
         m_bounded = true;
@@ -329,8 +332,11 @@ private:
     void count_unfinished(const std::shared_ptr<server_conn>& c);
     // Whether the request at the front has taken longer to arrive than its bytes allow.
     bool overdue(const server_conn& c, int64_t now) const;
-    // The most connections one address may hold, a sixteenth of the server's and sixteen at least.
+    // The most connections one address may have before their first head is whole: a sixteenth of the server's, and
+    // 64 at least, which a burst of new connections from one proxy stays under.
     size_t per_address_cap() const;
+    // `c` has finished a head, or goes, and is counted against its address no longer.
+    void uncount_address(server_conn& c);
     // A connection that is not kept alive, its last answer sent by a direct send() and closed in this turn, so the FIN
     // leaves before the client's and the TIME-WAIT is this side's; false, and nothing done, unless nothing is in flight.
     bool finish_now(const std::shared_ptr<server_conn>& c);
