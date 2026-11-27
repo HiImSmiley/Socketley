@@ -10,10 +10,7 @@ smb2.create.nulldacl	no DACL per file: what a user may do is the share's rights 
 smb2.create.mkdir-visible	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.quota-fake-file	no $Extend\$Quota fake file: quotas are the share's and the bucket's
 smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
-smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
-smb2.delete-on-close-perms.CREATE	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
-smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.READONLY	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
@@ -54,7 +51,6 @@ smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), w
 smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it
 smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
 smb2.durable-open.delete_on_close1	the disconnected open's delete at its end is not waited for by the open that broke it: the file is found still there
-smb2.durable-open.alloc-size	no allocation size is kept: a file's is its size rounded up to 4 KiB
 smb2.durable-v2-open.nonstat-and-lease	a client's own open without a lease does not hold its lease on the file below write caching
 smb2.dirlease.v2_request	open (share-h2, 2026-11-27): (lease.c:1953): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.seteof	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
