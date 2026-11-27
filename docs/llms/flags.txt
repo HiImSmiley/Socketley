@@ -510,6 +510,7 @@ Every flag of every runtime type, with the types that take it.
 | `--anonymous` |  | Anonymous: Let clients in without credentials, as the access rules allow. Types: mqtt. |
 | `--routes` | path | Topic rules: Where messages go besides their subscribers: a cache, a db, a storage, a server or another broker. Types: mqtt. |
 | `--ws` | int | WebSocket port: A port browsers reach the broker on over WebSocket. Types: mqtt. |
+| `--origins` | list | Web origins: Other web origins whose pages may open a WebSocket to it, each whole as a browser sends it (never null); * for any. Types: mqtt. |
 | `--persistent` | path | Persist to: The file sessions and retained messages are kept in across restarts, an absolute path; --persistent alone keeps it under the state directory. Types: mqtt. |
 | `--persistent-interval` | duration | Write every: How often what changed reaches that file. Types: mqtt. |
 
