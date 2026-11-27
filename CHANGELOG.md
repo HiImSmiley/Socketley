@@ -1114,6 +1114,10 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- **A metrics runtime answers its other clients while a costly query is evaluated**: a query was evaluated on the
+  loop from its first series to its last, so a second client's query and its `remote_write` waited for as long (757 ms
+  beside a query of one second). A query has two milliseconds of the loop and goes on in slices on a thread of its
+  own; beside the same query the others' 99th percentile is 5 ms.
 - **A sync runtime gives up on a storage whose listing never ends**: it took page after page for as long as the
   storage gave a new token and kept every object named until the pull was decided, so a storage that always had one
   more filled the worker. Past four million objects (`SOCKETLEY_SYNC_MAX_LISTED`) the runtime notes it, brings and
@@ -1269,6 +1273,12 @@ what they refuse needs a change:
 
 ### Security
 
+- **A mail folder's name has a length**: a level of 255 bytes and 512 in all. IMAP's `CREATE` and `RENAME` and JMAP's
+  `Mailbox/set` took a name of any length, megabytes as a literal, which is written with every index line of the
+  folder's messages and kept in the worker every account shares; a longer one is refused.
+- **A mail runtime keeps at most 1024 MTA-STS policies** (`SOCKETLEY_MAIL_STS_MAX`): one was kept for every domain
+  mail went to, for as long as the policy asked, and whoever is answered or bounced to chooses the domain. Past the
+  bound the policies that ran out go, then the one soonest to.
 - **A metrics runtime holds a Kafka client's telemetry to a scraped line's bounds**: a series a stream passed on from
   a client's OTLP push was stored with as many labels of any length as the push carried; it now has at most 64
   labels, names of 256 bytes and 64 KiB in all, as a `remote_write` series has, and one past that is counted refused.
