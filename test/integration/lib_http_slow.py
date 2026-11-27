@@ -8,6 +8,8 @@
                                    n connections, each a request with Content-Length <bytes> and all of its body but
                                    the last byte; prints "<count> <answered status or none> <closed or open>" for each
                                    outcome, then keeps the connections for <hold> seconds.
+  kept <port> <n> [from]           n connections one after the other, each a whole GET /-/healthy answered and the
+                                   connection kept; then a second request on each. Prints how many answered both.
   split <port> <bytes> <head lines...>
                                    one POST whose body comes in two halves a moment apart; prints the status.
 The request line of body and split is the first head line.
@@ -125,6 +127,46 @@ def body(port, n, size, hold, lines):
     time.sleep(hold)
 
 
+def kept(port, n, source):
+    ask = b"GET /-/healthy HTTP/1.1\r\nHost: x\r\n\r\n"
+    def answered(s):
+        s.setblocking(True)
+        s.settimeout(3)
+        got = b""
+        try:
+            while b"\r\n\r\n" not in got or len(got) < got.index(b"\r\n\r\n") + 4 + length_of(got):
+                piece = s.recv(65536)
+                if not piece:
+                    return False
+                got += piece
+        except OSError:
+            return False
+        return got.startswith(b"HTTP/1.1 200")
+    def length_of(got):
+        for line in got.split(b"\r\n\r\n")[0].split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                return int(line.split(b":")[1])
+        return 0
+    cs = []
+    for _ in range(n):
+        try:
+            s = dial(port, source)
+            s.sendall(ask)
+            cs.append(s if answered(s) else None)
+        except OSError:
+            cs.append(None)
+    both = 0
+    for s in cs:
+        if s is None:
+            continue
+        try:
+            s.sendall(ask)
+            both += answered(s)
+        except OSError:
+            pass
+    print(both)
+
+
 def split(port, size, lines):
     head = ("\r\n".join(lines) + "\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % size).encode()
     payload = sys.stdin.buffer.read()
@@ -144,6 +186,8 @@ def main():
         idle(port, int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] if len(sys.argv) > 5 else None)
     elif what == "body":
         body(port, int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6:])
+    elif what == "kept":
+        kept(port, int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else None)
     elif what == "split":
         split(port, int(sys.argv[3]), sys.argv[4:])
 
