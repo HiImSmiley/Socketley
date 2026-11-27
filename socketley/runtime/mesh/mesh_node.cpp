@@ -1367,6 +1367,40 @@ size_t node_run::conn_count() const
     return m_link ? 1 : 0;
 }
 
+// A line of figures a peer, by its name: the 256 with the most traffic, so a large network's node stays a bounded scrape.
+std::string node_run::peer_lines() const
+{
+    struct row
+    {
+        const peer_info* p;
+        const wg::peer_state* k;
+    };
+    std::vector<row> rows;
+    for (const peer_info& p : m_map.peers)
+        for (const wg::peer_state& k : m_device.peers)
+            if (k.pub == p.key)
+                rows.push_back({&p, &k});
+    if (rows.size() > 256)
+    {
+        std::partial_sort(rows.begin(), rows.begin() + 256, rows.end(),
+                          [](const row& a, const row& b) { return a.k->rx + a.k->tx > b.k->rx + b.k->tx; });
+        rows.resize(256);
+    }
+    const int64_t now = wall::now_sec();
+    std::string out;
+    for (const row& r : rows)
+    {
+        const bool loop = r.k->endpoint.ss_family == AF_INET &&
+                          reinterpret_cast<const sockaddr_in&>(r.k->endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+        const int path = !r.k->endpoint.ss_family ? 0 : loop ? 3 : 1;
+        out += "peer_rx_" + r.p->name + ":" + std::to_string(r.k->rx) + "\npeer_tx_" + r.p->name + ":" +
+               std::to_string(r.k->tx) + "\npeer_path_" + r.p->name + ":" + std::to_string(path) + "\n";
+        if (r.k->last_handshake_s)
+            out += "peer_handshake_age_" + r.p->name + ":" + std::to_string(std::max<int64_t>(0, now - r.k->last_handshake_s)) + "\n";
+    }
+    return out;
+}
+
 std::string node_run::stats() const
 {
     size_t relayed = 0, direct = 0;
@@ -1401,7 +1435,7 @@ std::string node_run::stats() const
            "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
-           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\n";
+           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\n" + peer_lines();
 }
 
 void node_run::call(uint64_t ticket, std::string_view verb_and_args)

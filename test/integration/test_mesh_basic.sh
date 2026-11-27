@@ -14,6 +14,7 @@
 #   * a hub reached directly: with --hub, the other node's kernel sends to the hub's own address, not a loopback shim
 #   * a credential of another network taken: a node whose credential names another key never links
 #   * a one-time key taken twice: the second node to use it is refused, and says so
+#   * a node's peers not in /metrics by name: no bytes, path or handshake age for the peer pinged
 #   * disco over IPv4 alone: with IPv4 closed to a peer's WireGuard port, no direct way to it over IPv6
 #   * a node that dies taking the network with it: kill -9 of its worker leaves the interface and its peers, and the
 #     worker that comes back takes it over with no peer changed; a ping goes through after
@@ -54,7 +55,7 @@ fi
 ip link del sl-probe
 
 daemon_isolate meshbasic
-PC=$((SL_PORT_BASE + 1960))
+PC=$((SL_PORT_BASE + 1960)); PM=$((SL_PORT_BASE + 1961))
 unset SOCKETLEY_CONFIG
 
 # The second machine: a network namespace held open by a sleeper, a veth pair to it, and a daemon of its own.
@@ -82,6 +83,8 @@ cleanup() {
     daemon_stop
 }
 trap cleanup EXIT
+mkdir -p "$HOME/.config/socketley"
+printf 'config = {\n    metrics_port = %s\n}\n' "$PM" > "$HOME/.config/socketley/config.lua"
 daemon_start "$BIN"
 inb env HOME="$TMPB/home" SOCKETLEY_SOCKET="$TMPB/daemon.sock" "$BIN" daemon >>"$TMPB/daemon.log" 2>&1 &
 DPIDB=$!
@@ -221,6 +224,16 @@ check "with IPv4 closed to b's WireGuard port, a finds the way to b over IPv6" '
 reaches 10 "$AA" "$AB"; r=$?
 check "and a ping goes across it" '[ $r -eq 0 ]' "$(wg show sl-a endpoints 2>&1)"
 inb nft delete table inet v4block
+# What /metrics says of the peer the pings went to: its bytes and how it is reached, by its name.
+M=""
+for _ in $(seq 1 40); do
+    M=$(curl -s -m 5 "http://127.0.0.1:$PM/metrics")
+    grep -q 'socketley_mesh_peer_rx_bytes_total{name="a",peer="b"} [1-9]' <<<"$M" && break
+    sleep 0.5
+done
+check "/metrics gives a peer's bytes and its path by the peer's name" \
+    'grep -q "socketley_mesh_peer_rx_bytes_total{name=\"a\",peer=\"b\"} [1-9]" <<<"$M" && grep -q "socketley_mesh_peer_tx_bytes_total{name=\"a\",peer=\"b\"} [1-9]" <<<"$M" && grep -q "socketley_mesh_peer_path{name=\"a\",peer=\"b\"} 1" <<<"$M" && grep -q "socketley_mesh_peer_handshake_age_seconds{name=\"a\",peer=\"b\"}" <<<"$M"' \
+    "$(grep 'mesh_peer' <<<"$M" | head -8)"
 
 # ─── a hub is reached directly ───
 bcli stop b >/dev/null 2>&1

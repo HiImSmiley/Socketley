@@ -863,7 +863,29 @@ constexpr field stream_fields[] = {
     gauge("tier_cache_bytes", "socketley_stream_tier_cache_bytes", "Bytes of pieces from the tier bucket kept on the disk."),
 };
 
+constexpr family mesh_peer_rx{"socketley_mesh_peer_rx_bytes_total", kind::counter,
+                              "Bytes a node took from a peer, by the peer's name."};
+constexpr family mesh_peer_tx{"socketley_mesh_peer_tx_bytes_total", kind::counter,
+                              "Bytes a node sent a peer, by the peer's name."};
+constexpr family mesh_peer_handshake{"socketley_mesh_peer_handshake_age_seconds", kind::gauge,
+                                     "Seconds since a node's last WireGuard handshake with a peer, by the peer's name."};
+constexpr family mesh_peer_path{"socketley_mesh_peer_path", kind::gauge,
+                                "How a node reaches a peer: 0 not at all, 1 directly, 3 through the relay."};
+
 constexpr field mesh_fields[] = {
+    // A node's peers by name, the 256 with the most traffic, which the node itself holds its figures to.
+    field{"peer_rx_", mesh_peer_rx, "peer", {}, merge::sum, true},
+    field{"peer_tx_", mesh_peer_tx, "peer", {}, merge::sum, true},
+    field{"peer_handshake_age_", mesh_peer_handshake, "peer", {}, merge::sum, true},
+    field{"peer_path_", mesh_peer_path, "peer", {}, merge::sum, true},
+    counter("audit_events", "socketley_mesh_audit_events_total", "Lines a coordination wrote to its audit log."),
+    counter("stun_answers", "socketley_mesh_stun_requests_total", "STUN binding requests a coordination answered."),
+    counter("stun_limited", "socketley_mesh_stun_limited_total", "STUN requests left unanswered, past the rate of their /24 or /48."),
+    counter("map_unchanged", "socketley_mesh_map_unchanged_total", "Netmaps not sent, the node's own being what it was."),
+    gauge("filter_rules", "socketley_mesh_nft_rules", "Rules of the policy a node holds in nftables."),
+    counter("dns_answered", "socketley_mesh_dns_queries_total", "Questions a node's stub answered from the network's names."),
+    counter("dns_forwarded", "socketley_mesh_dns_forwarded_total", "Questions a node's stub passed on and had answered."),
+    counter("stun_asked", "socketley_mesh_stun_asked_total", "STUN binding requests a node sent from its WireGuard port."),
     gauge("nodes", "socketley_mesh_nodes", "Nodes a mesh coordination's registry holds."),
     gauge("nodes_online", "socketley_mesh_nodes_online", "Nodes a mesh coordination has a link to now."),
     gauge("nodes_pending", "socketley_mesh_nodes_pending", "Nodes waiting for an admin's approval."),
