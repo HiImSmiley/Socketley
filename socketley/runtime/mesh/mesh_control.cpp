@@ -1857,6 +1857,7 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
         if (const auto old = m_relay_links[w.id].lock(); old && old != c)
             m_front->srv.close_conn(old);
         m_relay_links[w.id] = c;
+        m_relay_peers_sent.erase(w.id);
         if (h.udp_first && h.udp_last > h.udp_first)
             m_relay_udp[w.id] = {h.udp_first, h.udp_last};
         else
@@ -1941,6 +1942,7 @@ void control_run::link_gone(link& l)
         if (!c || static_cast<front_conn&>(*c).l.get() == &l || static_cast<front_conn&>(*c).l == nullptr)
         {
             // Its nodes are told it is gone, and send through the coordination until it is back.
+            m_relay_peers_sent.erase(l.node_id);
             m_relay_links.erase(it);
             m_netmap_due = true;
         }
@@ -2335,6 +2337,27 @@ void control_run::send_members()
         l.netmap_size = body.size();
         l.netmap_hash = hash;
         l.send(kind::members, body);
+        flush(l);
+    }
+    // Each relay the others of its region, which it links to and forwards packets between (derper's --mesh-with).
+    for (const auto& [id, weak] : m_relay_links)
+    {
+        const auto c = weak.lock();
+        if (!c || !static_cast<front_conn&>(*c).l)
+            continue;
+        const auto self = std::find_if(m_reg.relays.begin(), m_reg.relays.end(), [&](const relay_record& r) { return r.id == id; });
+        netmap peers;
+        if (self != m_reg.relays.end() && !self->region.empty())
+            for (const relay_record& r : m_reg.relays)
+                if (r.id != id && r.region == self->region && relay_linked(r.id))
+                    peers.relays.push_back({r.id, r.name, r.region, r.url, r.machine, false});
+        const std::string text = encode(peers);
+        const uint64_t h = keyed_hash(text);
+        if (const auto it = m_relay_peers_sent.find(id); it != m_relay_peers_sent.end() && it->second == h)
+            continue;
+        m_relay_peers_sent[id] = h;
+        link& l = *static_cast<front_conn&>(*c).l;
+        l.send(kind::relay_peers, text);
         flush(l);
     }
 }

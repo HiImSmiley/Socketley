@@ -297,6 +297,8 @@ private:
     std::unordered_map<uint32_t, std::vector<std::string>> m_endpoints;
     // Each relay's link by its id, and the relay each node says it listens at.
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_relay_links;
+    // What each relay was last told of the other relays of its region, by a hash of the message.
+    std::unordered_map<uint32_t, uint64_t> m_relay_peers_sent;
     std::unordered_map<uint32_t, uint32_t> m_home;
     // The UDP ports each linked relay gives sessions on, and the sessions given: two nodes, a relay, a port each.
     std::unordered_map<uint32_t, std::pair<uint16_t, uint16_t>> m_relay_udp;

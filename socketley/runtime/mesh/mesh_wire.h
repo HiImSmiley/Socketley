@@ -50,6 +50,10 @@ enum class kind : uint8_t
     // A node asks for an HTTPS certificate for its name (no body); the coordination answers with member_cert.
     cert_ask = 10,
     member_cert = 11,
+    // The coordination tells a relay the other relays of its region, as a netmap that holds only its relays.
+    relay_peers = 12,
+    // Between two relays of one region: which nodes and DERP clients each holds, and a packet for one of them.
+    relay_note = 13,
 };
 
 enum class status : uint8_t

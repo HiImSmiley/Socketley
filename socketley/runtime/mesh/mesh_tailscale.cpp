@@ -283,7 +283,8 @@ std::string encode(const map_answer& m)
     std::string o = "{\"KeepAlive\":false,\"Node\":";
     put_node(o, m.self, m.domain, true);
     o += ",\"DERPMap\":{\"Regions\":{";
-    for (size_t i = 0; i < m.relays.size(); ++i)
+    // The relays of one region side by side (the coordination sorts them so): one region, a node each.
+    for (size_t i = 0; i < m.relays.size();)
     {
         const map_relay& r = m.relays[i];
         const std::string id = std::to_string(r.region);
@@ -291,10 +292,18 @@ std::string encode(const map_answer& m)
         json::quote_into(o, r.code);
         o += ",\"RegionName\":";
         json::quote_into(o, r.name);
-        o += ",\"Nodes\":[{\"Name\":\"" + id + "a\",\"RegionID\":" + id + ",\"HostName\":";
-        json::quote_into(o, r.host);
-        // A relay answers no STUN of Tailscale's on its own name; the coordination's is asked.
-        o += ",\"DERPPort\":" + std::to_string(r.port) + ",\"STUNPort\":-1}]}";
+        o += ",\"Nodes\":[";
+        for (size_t k = 0; i < m.relays.size() && m.relays[i].region == r.region && k < 26; ++i, ++k)
+        {
+            o += (k ? ",{\"Name\":\"" : "{\"Name\":\"") + id + static_cast<char>('a' + k) + "\",\"RegionID\":" + id +
+                 ",\"HostName\":";
+            json::quote_into(o, m.relays[i].host);
+            // A relay answers no STUN of Tailscale's on its own name; the coordination's is asked.
+            o += ",\"DERPPort\":" + std::to_string(m.relays[i].port) + ",\"STUNPort\":-1}";
+        }
+        while (i < m.relays.size() && m.relays[i].region == r.region)
+            ++i;
+        o += "]}";
     }
     o += "},\"omitDefaultRegions\":true},\"Peers\":[";
     for (size_t i = 0; i < m.peers.size(); ++i)

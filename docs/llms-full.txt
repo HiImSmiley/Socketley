@@ -14656,7 +14656,7 @@ A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to
 
 ### `--region name`
 
-A relay: where it stands, which nodes and people tell relays apart by.
+A relay: where it stands, which nodes and people tell relays apart by. The relays of one region are one region of a Tailscale client's DERP map, a node each, and link to each other as derper's **--mesh-with** does: the one of the lower number dials, each tells the others which nodes and DERP clients it holds, and a packet for one held by another relay of the region goes there. **region_peers**, **region_linked**, **peer_out** and **peer_in** in its stats count them.
 
 ### `--shards N`
 

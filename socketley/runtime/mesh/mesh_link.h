@@ -59,6 +59,8 @@ public:
     uint32_t node_id{0};
     // The replica this link is of, at a coordination another dialled; 0 for a node's or a relay's.
     uint32_t replica_id{0};
+    // The relay of the same region this link is of, at a relay; 0 for a node's.
+    uint32_t relay_id{0};
     // Stream messages held for the far side's credit, and whether a netmap was skipped while they waited.
     size_t queued() const { return m_pending.size(); }
     bool netmap_owed{false};

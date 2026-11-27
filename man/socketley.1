@@ -26332,6 +26332,18 @@ in its stats counts the sessions it carries.
 .TP
 .BI \-\-region " name"
 A relay: where it stands, which nodes and people tell relays apart by.
+The relays of one region are one region of a Tailscale client's DERP map, a
+node each, and link to each other as derper's
+.B \-\-mesh\-with
+does: the one of the lower number dials, each tells the others which nodes and
+DERP clients it holds, and a packet for one held by another relay of the region
+goes there.
+.BR region_peers ,
+.BR region_linked ,
+.B peer_out
+and
+.B peer_in
+in its stats count them.
 .TP
 .BI \-\-shards " N"
 A relay: N processes on its port, each with its share of the nodes' links and

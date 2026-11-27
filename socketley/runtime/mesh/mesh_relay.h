@@ -112,6 +112,56 @@ private:
     // A packet for a node or DERP client a sibling holds sent there; false where no sibling does.
     bool to_sibling(uint32_t to_id, const std::string& to_key, uint32_t from_id, const noise::key& from_key,
                     std::string_view bytes);
+    // ─── the relays of this one's region (derper's --mesh-with) ───
+    // Each relay of the same --region the coordination names: the one of the lower number dials, its machine key is
+    // what the other knows it by, and the link carries which nodes and DERP clients each holds and the packets for
+    // them. A packet from a peer is delivered here or to a sibling shard, and never sent on to another peer. Shard 0
+    // holds the peers of a sharded relay.
+    struct peer_events : net::upgrade_dial::events
+    {
+        peer_events(relay_run& r, uint32_t i) : run(r), id(i) {}
+        void upgraded(std::string_view head, std::string_view rest) override { run.peer_upgraded(id, head, rest); }
+        void data(std::string_view bytes) override { run.peer_data(id, bytes); }
+        void refused(std::string_view status_line, std::string_view) override { run.peer_gone(id, status_line); }
+        void gone(std::string_view why) override { run.peer_gone(id, why); }
+        relay_run& run;
+        uint32_t id;
+    };
+    struct peer
+    {
+        relay_info info;
+        std::unique_ptr<peer_events> ev;
+        std::unique_ptr<net::upgrade_dial> dial;
+        std::unique_ptr<noise::ik_handshake> hs;
+        // The link this relay dialled, or the connection the peer dialled in on.
+        std::unique_ptr<link> l;
+        std::weak_ptr<http::server_conn> conn;
+        int64_t next_ms{0};
+        reconnect_policy backoff{1000, 30000, 1000};
+    };
+    void take_peers(std::vector<relay_info> peers);
+    void peer_dial(uint32_t id, peer& p);
+    void peer_upgraded(uint32_t id, std::string_view head, std::string_view rest);
+    void peer_data(uint32_t id, std::string_view bytes);
+    void peer_gone(uint32_t id, std::string_view why);
+    void peer_flush(peer& p);
+    bool peer_send(uint32_t id, std::string_view note);
+    void peer_note(uint32_t from, std::string_view payload);
+    bool to_peer(uint32_t to_id, const std::string& to_key, uint32_t from_id, const noise::key& from_key,
+                 std::string_view bytes);
+    // A packet a sibling or a peer sent here, given to the node's link or the DERP client it is for.
+    bool deliver_here(uint32_t to_id, std::string_view to_key, uint32_t from_id, std::string_view from_key,
+                      std::string_view packet);
+    // What this relay holds, its sibling shards' included where `with_siblings`, as an 'H' note.
+    std::string held(bool with_siblings, bool with_peers) const;
+    std::unordered_map<uint32_t, std::unique_ptr<peer>> m_peers;
+    std::unordered_map<std::string, uint32_t> m_peer_keys;
+    std::unordered_map<uint32_t, uint32_t> m_peer_links;
+    std::unordered_map<std::string, uint32_t> m_peer_derp;
+    struct
+    {
+        uint64_t out{0}, in{0}, lost{0};
+    } m_peer_c;
     bool m_have_key{false};
     bool m_announce_due{false};
     int64_t m_announced{0};

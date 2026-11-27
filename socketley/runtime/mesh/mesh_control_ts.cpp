@@ -486,13 +486,23 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
         a.self.home_relay = h->second;
     // A relay behind an entrance that ends TLS is one a Tailscale client can use; its region is its number here.
     const bool plain = settings::flag("SOCKETLEY_MESH_DERP_PLAIN", false);
+    // The relays of one --region are one region of the map, numbered by the first of them, each a node of it: a
+    // client takes any one, and the relays forward between them.
+    const auto region_of = [&](const relay_info& y) {
+        uint32_t first = y.id;
+        if (!y.region.empty())
+            for (const relay_info& o : m.relays)
+                if (o.region == y.region)
+                    first = std::min(first, o.id);
+        return ts::first_region + first;
+    };
     for (const relay_info& y : m.relays)
     {
         const bool tls = y.url.starts_with("https://");
         if (!tls && !(plain && y.url.starts_with("http://")))
             continue;
         ts::map_relay r;
-        r.region = ts::first_region + y.id;
+        r.region = region_of(y);
         r.code = y.region.empty() ? y.name : y.region;
         r.name = y.name;
         std::string_view host = std::string_view(y.url).substr(tls ? 8 : 7);
@@ -507,6 +517,7 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
         r.host = std::string(host);
         a.relays.push_back(std::move(r));
     }
+    std::stable_sort(a.relays.begin(), a.relays.end(), [](const auto& x, const auto& y) { return x.region < y.region; });
     if (const auto e = m_endpoints.find(n.id); e != m_endpoints.end())
         a.self.endpoints = e->second;
     // What it offered to route and an admin or the rules approved: a client routes what its own node is allowed.
