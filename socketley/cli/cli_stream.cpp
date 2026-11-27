@@ -257,8 +257,9 @@ int cli_stream_check(int argc, char** argv)
             if (answered && send_all(sasl, sizeof sasl) && recv_all(sh, sizeof sh) && sh[7] == 8)
             {
                 const uint32_t sl = (uint32_t(sh[0]) << 24) | (uint32_t(sh[1]) << 16) | (uint32_t(sh[2]) << 8) | sh[3];
-                std::string body(sl >= 4 ? sl - 4 : 0, '\0');
-                if (sl >= 10 && sl < (1u << 16) && recv_all(reinterpret_cast<unsigned char*>(body.data()), body.size()))
+                // The length judged before it is room made: a peer that says 4 GiB is given none.
+                std::string body(sl >= 10 && sl < (1u << 16) ? sl - 4 : 0, '\0');
+                if (!body.empty() && recv_all(reinterpret_cast<unsigned char*>(body.data()), body.size()))
                 {
                     // error_code int16, then an array of strings.
                     const auto* b = reinterpret_cast<const unsigned char*>(body.data());

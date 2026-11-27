@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -394,6 +395,10 @@ int cli_update(int argc, char** argv)
     const std::string current = SOCKETLEY_VERSION;
     if (!deb.empty())
     {
+        // A full path, since apt takes a word without a slash for a package's name.
+        if (std::error_code ec; deb.front() != '/')
+            if (const auto full = std::filesystem::absolute(deb, ec); !ec)
+                deb = full.string();
         const std::string v = deb_version(deb);
         if (v.empty())
         {
