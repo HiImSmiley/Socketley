@@ -37,6 +37,14 @@ daemon_start "$BIN"
 "$BIN" create stream ev -p "$P" --anonymous --dir "$T/data" -s >/dev/null 2>&1 || { echo "  FATAL: no stream: $(tail -2 "$SOCKETLEY_DLOG")"; exit 2; }
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 
+# The stream's audit topic is made a second after the first administration it records (its records go out once a
+# second): made first, so the count below is of the client's topics alone, not of the audit's too where the five
+# creates take longer than that second (in a suite namespace, every run).
+"$BIN" ev topic create warm >/dev/null 2>&1
+for _ in $(seq 1 100); do "$BIN" ev topics 2>/dev/null | grep -q '^socketley.audit ' && break; sleep 0.1; done
+base=$("$BIN" stats ev 2>/dev/null | sed -n 's/^topics://p' | head -1)
+want=$(for i in 1 2 3 4 5; do printf '%s ' $((${base:-0} + i)); done); want=${want% }
+
 # One topic made over the Kafka protocol, then the daemon asked at once, five times with no pause between.
 got=$(python3 - "$P" "$HERE" "$BIN" <<'PY' 2>&1
 import json, subprocess, sys
@@ -54,8 +62,8 @@ for i in range(1, 6):
 print(" ".join(stats) + " | " + " ".join(ps))
 PY
 )
-expect "stats after each CreateTopics counts the topic just made" "${got%% |*}" "1 2 3 4 5"
-expect "and so does ps --json" "${got##*| }" "1 2 3 4 5"
+expect "stats after each CreateTopics counts the topic just made" "${got%% |*}" "$want"
+expect "and so does ps --json" "${got##*| }" "$want"
 
 # A worker that does not answer: the copy, with its age, within the second.
 WPID=$("$BIN" stats ev 2>/dev/null | awk -F: '/^pid:/ {print $2}' | head -1)
@@ -63,7 +71,7 @@ kill -STOP "$WPID"
 t0=$(date +%s%N); out=$("$BIN" stats ev 2>&1); t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
 if [ "$ms" -lt 1000 ]; then ok "a stuck worker does not hold stats back ($ms ms)"; else bad "a stuck worker does not hold stats back" "$ms ms"; fi
-expect "the copy's count is given" "$(echo "$out" | sed -n 's/^topics://p' | head -1)" "5"
+expect "the copy's count is given" "$(echo "$out" | sed -n 's/^topics://p' | head -1)" "${want##* }"
 if echo "$out" | grep -q '^figures_age_ms:[0-9]'; then ok "with how old it is"; else bad "with how old it is" "no figures_age_ms in: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"; fi
 kill -CONT "$WPID"; WPID=""
 sleep 0.3

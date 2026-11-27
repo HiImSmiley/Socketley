@@ -62,7 +62,11 @@ for k in txn_implicit_adds bucket_source_topics scrub_segments scrub_bytes scrub
     grep -q "^$k:" <<<"$st" && ok || bad "stats has $k" "$(grep -c '' <<<"$st") lines"
 done
 
-# Each topic made is counted by the stats asked right after it, with nothing waited for between them.
+# Each topic made is counted by the stats asked right after it, with nothing waited for between them. The audit topic,
+# made a second after the first administration it records, is made first, so it is not counted among them where the
+# four creates take longer than that second.
+"$BIN" ev topic create warm >/dev/null 2>&1
+for _ in $(seq 1 100); do "$BIN" ev topics 2>/dev/null | grep -q '^socketley.audit ' && break; sleep 0.1; done
 base=$("$BIN" stats ev 2>&1 | sed -n 's/^topics:\([0-9]*\)$/\1/p')
 seen=""
 for i in 1 2 3 4; do
