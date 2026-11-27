@@ -6,6 +6,7 @@
 #include "rsync_server.h"
 #include "scp.h"
 #include "sftp_server.h"
+#include "../../../shared/util/settings.h"
 #include "../../../shared/util/wall_clock.h"
 
 namespace socketley::storage::sftp
@@ -32,19 +33,28 @@ std::string peer_text(const sockaddr_storage& ss)
     return "local";
 }
 
+// How long a connection may take to sign in, as sshd's LoginGraceTime: a client that never does holds no slot longer.
+int64_t login_grace_sec()
+{
+    static const int64_t v = settings::number<int64_t>("SOCKETLEY_SSH_LOGIN_GRACE").value_or(120);
+    return v;
+}
+
 }   // namespace
 
 // One SSH connection: its transport, its sign-in, and once signed in its channels.
 struct listener::session
 {
     session(const ssh::transport_config& cfg, users& u, const sockaddr_storage& peer, int64_t now_ms)
-        : t(cfg, now_ms), auth(t, u, peer)
+        : t(cfg, now_ms), auth(t, u, peer), born_ms(now_ms)
     {
     }
     ssh::transport t;
     ssh::userauth auth;
     std::unique_ptr<ssh::connection_layer> channels;
     std::string peer;
+    // When it was accepted, which the grace to sign in counts from.
+    int64_t born_ms;
 };
 
 listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, users& u, ssh::transport_config cfg,
@@ -87,6 +97,8 @@ void listener::sweep(int64_t now, int64_t idle_secs)
     for (const auto& c : all)
         if (auto* s = static_cast<conn*>(c.get()); s->ssh && !c->dead)
         {
+            if (!s->ssh->auth.done() && !s->ssh->t.closed() && now_ms - s->ssh->born_ms > login_grace_sec() * 1000)
+                s->ssh->t.disconnect(ssh::disconnect_by_application, "the sign-in took too long");
             s->ssh->t.tick(now_ms);
             pump(c);
         }

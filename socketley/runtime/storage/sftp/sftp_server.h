@@ -35,7 +35,8 @@ public:
 
     void data(std::string_view bytes) override;
     void eof() override;
-    bool busy() const override { return m_queue.size() >= max_queued; }
+    bool busy() const override { return m_queue.size() >= max_queued || m_out.pending() > max_unsent; }
+    void drained() override;
 
     static constexpr uint32_t max_packet = 256u << 10;
     static constexpr uint32_t max_io = max_packet - 1024;
@@ -114,6 +115,9 @@ private:
     void set_size(const target& t, uint32_t hid, uint64_t size, std::function<void(fs::fs_err)> cb);
 
     static constexpr size_t max_queued = 64;
+    // The answers waiting for the client's window, past which no further request is begun: a client that asks and
+    // never reads holds this much and one answer, not every READ it could send.
+    static constexpr size_t max_unsent = 4u << 20;
 
     fs::backing& m_store;
     fs::who m_who;

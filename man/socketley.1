@@ -34330,6 +34330,13 @@ The value is in milliseconds, 100 to 3600000. Default: one minute.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_SSH_LOGIN_GRACE
+A test aid that sets how long a connection to a storage runtime's SFTP port may
+take to sign in before it is closed.
+The value is in seconds, 1 to 3600. Default: 120.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_STORAGE_RECOVERY_THREADS
 Sets how many threads a storage worker uses to read its object headers when it
 starts after an unclean stop.

@@ -23,6 +23,8 @@ constexpr std::string_view kex_x25519_libssh = "curve25519-sha256@libssh.org";
 // client of today has curve25519, and ssh-audit fails them.
 constexpr std::string_view kex_ours = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
 constexpr std::string_view cert_suffix = "-cert-v01@openssh.com";
+// The messages of the layers above kept for a client not signed in yet, each up to max_packet.
+constexpr size_t max_unsigned_waiting = 16;
 constexpr std::string_view strict_c = "kex-strict-c-v00@openssh.com";
 constexpr std::string_view strict_s = "kex-strict-s-v00@openssh.com";
 constexpr std::string_view ext_info_c = "ext-info-c";
@@ -279,6 +281,9 @@ bool transport::packet(std::string payload, uint32_t seq, int64_t now_ms)
         default:
             if (type >= 50)
             {
+                // A client waits for each answer of the sign-in: one that sends on while a check runs is not kept.
+                if (!m_authenticated && !m_auth_held && m_upper.size() >= max_unsigned_waiting)
+                    return fail(disconnect_protocol_error, "too many messages before the sign-in");
                 m_upper.emplace_back(std::move(payload), seq);
                 return true;
             }

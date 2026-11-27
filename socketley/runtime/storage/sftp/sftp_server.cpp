@@ -171,13 +171,23 @@ void session::eof()
 
 void session::next()
 {
-    while (!m_running && !m_queue.empty())
+    while (!m_running && !m_queue.empty() && m_out.pending() <= max_unsent)
     {
         req_ptr q = std::move(m_queue.front());
         m_queue.pop_front();
         m_running = true;
         run(q);
     }
+}
+
+void session::drained()
+{
+    // The client read: the requests held back behind its unread answers begin.
+    if (m_in_data)
+        return;
+    m_in_data = true;
+    next();
+    m_in_data = false;
 }
 
 void session::finished()

@@ -351,6 +351,8 @@ inline constexpr setting table[] = {
      "milliseconds a shard's start sleeps before it opens its store"},
     {"SOCKETLEY_STORAGE_LOG_FLUSH_MS", kind::number, audience::test, 100, 3600000, "60000",
      "milliseconds a server access log's lines are held"},
+    {"SOCKETLEY_SSH_LOGIN_GRACE", kind::number, audience::test, 1, 3600, "120",
+     "seconds an SSH connection may take to sign in"},
     {"SOCKETLEY_INV_PROGRESS_REPORT", kind::flag, audience::test, 0, 0, "off",
      "progress lines from the invariant checker"},
 
