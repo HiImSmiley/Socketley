@@ -211,6 +211,8 @@ private:
     file_io m_io;
     std::unique_ptr<tls_context> m_tls;
     std::unordered_map<std::string, route, string_hash, string_equal> m_routes;
+    // When the routes nothing uses were last let go.
+    int64_t m_routes_swept_ms{0};
     std::unordered_map<uint64_t, std::unique_ptr<out_conn>> m_conns;
     uint64_t m_next_conn{1};
     std::multimap<int64_t, std::string> m_due;

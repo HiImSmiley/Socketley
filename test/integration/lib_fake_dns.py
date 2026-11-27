@@ -2,13 +2,15 @@
 # given), answering A and AAAA for the names given and NXDOMAIN for the rest; name=MX:<pref>:<host>, name=PTR:<host>, name=TXT:<text>
 # and name=TLSA:<usage>:<selector>:<type>:<hex> give a name those records, and name=AD sets the AD bit on its answers,
 # as a validating resolver does for a name DNSSEC signed.  name=SERVFAIL answers SERVFAIL for it, and name=NXFOR:<s>
-# NXDOMAIN for <s> seconds from the first question about it.  <mode> is normal, truncate (every
+# NXDOMAIN for <s> seconds from the first question about it; name=MXLATE:<ms> answers every question for its MX
+# records but the first that late, the others meanwhile as ever.  <mode> is normal, truncate (every
 # address answer cut short), tcponly (every UDP answer cut short and empty, each whole over TCP), silent (none) or
 # servfail.  FAKEDNS_ADDR may be an IPv6 address; TCP on the same port answers as UDP does.  A test points the resolver on the loop at it with SOCKETLEY_RESOLV_CONF
 # and `options port:<port>`, which the system's resolver passes over.
 import socket, struct, sys, threading, time
 port, delay, mode = int(sys.argv[1]), float(sys.argv[2]) / 1000, sys.argv[3]
 first_asked = {}
+mx_asked = {}
 table = {}
 for kv in sys.argv[4:]:
     n, ip = kv.split("=", 1)
@@ -39,6 +41,10 @@ def answer(m, send, udp):
     for v in vals:
         if v.startswith("NXFOR:") and time.time() - first_asked.setdefault(name, time.time()) < float(v[6:]):
             send(struct.pack(">HHHHHH", qid, 0x8183, 1, 0, 0, 0) + q); return
+    for v in vals:
+        if qtype == 15 and v.startswith("MXLATE:"):
+            mx_asked[name] = mx_asked.get(name, 0) + 1
+            if mx_asked[name] > 1: time.sleep(float(v[7:]) / 1000)
     ad = 0x0020 if "AD" in vals else 0
     if qtype in (12, 15, 16, 52):
         rrs = b""; n = 0
@@ -60,7 +66,7 @@ def answer(m, send, udp):
         if name not in table:
             send(struct.pack(">HHHHHH", qid, 0x8183, 1, 0, 0, 0) + q); return
         send(struct.pack(">HHHHHH", qid, 0x8180 | ad, 1, n, 0, 0) + q + rrs); return
-    ips = [ip for ip in vals if not ip.startswith(("MX:", "TXT:", "TLSA:", "PTR:", "NXFOR:")) and ip not in ("AD", "SERVFAIL")
+    ips = [ip for ip in vals if not ip.startswith(("MX:", "TXT:", "TLSA:", "PTR:", "NXFOR:", "MXLATE:")) and ip not in ("AD", "SERVFAIL")
            and (":" in ip) == (qtype == 28)]
     if mode == "servfail":
         send(struct.pack(">HHHHHH", qid, 0x8182, 1, 0, 0, 0) + q); return

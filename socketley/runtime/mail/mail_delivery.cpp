@@ -61,6 +61,13 @@ constexpr int64_t idle_close_ms = 5000;
 // An exchanger's name looked up again after an hour.
 constexpr int64_t lookup_ms = 3600000;
 
+// How long a domain's exchangers count before they are asked again; a test aid shortens the hour.
+int64_t lookup_age_ms()
+{
+    static const int64_t ms = settings::number<int64_t>("SOCKETLEY_MAIL_LOOKUP_MS").value_or(lookup_ms);
+    return ms;
+}
+
 std::string lower(std::string_view s)
 {
     std::string out(s);
@@ -481,6 +488,18 @@ void delivery::tick(int64_t now)
         it = m_held.erase(it);
         if (r != m_routes.end())
             pump(r->second);
+    }
+    // A route nothing waits on, with no connection and no question out, goes once what was looked up for it is two
+    // hours old: one stayed for every domain ever written to, and a stranger chooses the domains an answer goes to.
+    if (now - m_routes_swept_ms > std::min<int64_t>(60000, lookup_age_ms()))
+    {
+        m_routes_swept_ms = now;
+        std::erase_if(m_routes, [&](const auto& kv) {
+            const route& r = kv.second;
+            return r.waiting.empty() && r.active == 0 && !r.looking && r.sts_state != 1 && r.sts_state != 3 &&
+                   now >= r.held_until && now - r.looked_ms > 2 * lookup_age_ms() && !m_held.count(kv.first) &&
+                   !m_starved.count(kv.first) && !m_wait_routes.count(kv.first);
+        });
     }
     std::vector<uint64_t> late, idle;
     for (auto& [id, c] : m_conns)
@@ -917,8 +936,10 @@ bool folder_ok(std::string_view f)
             return false;
         at = slash + 1;
     }
+    // Nor a wildcard of LIST's, which CREATE refuses a name for: the index took no such folder, and the message lay
+    // under a prefix nothing listed.
     for (const char c : f)
-        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f || c == '\\')
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f || c == '\\' || c == '*' || c == '%')
             return false;
     return true;
 }
@@ -1096,6 +1117,31 @@ void delivery::apply(const std::shared_ptr<item>& it, const std::string& user, c
         }
         settle(550, "550 5.7.1 refused by the filter of " + own + ": " + rejected.substr(0, 300));
         return;
+    }
+    // A From the script gave an answer or a notice is the user's word, as one written into a message sent on is: it
+    // stands only where it is an address of theirs, and their own goes out otherwise.  Any that could be read stood
+    // before, and the runtime signed it as its domain's.
+    if ((vac && !vac->from.empty()) || std::any_of(notes.begin(), notes.end(), [](const auto& n) { return !n.from.empty(); }))
+    {
+        const std::vector<std::string> mine = m_run.own_addresses(user, own);
+        const auto theirs = [&mine](const std::string& from) {
+            address a;
+            if (!parse_mailbox(from, a))
+                return false;
+            const std::string t = a.text();
+            return std::any_of(mine.begin(), mine.end(), [&](const std::string& m) { return socketley::ascii::iequals(t, m); });
+        };
+        const auto held = [&](std::string& from, const char* what) {
+            if (from.empty() || theirs(from))
+                return;
+            LOG_WARN(("mail: " + own + "'s filter gives " + what + " a From that is no address of theirs, so it goes "
+                      "from " + own).c_str());
+            from.clear();
+        };
+        if (vac)
+            held(vac->from, "its vacation answer");
+        for (auto& n : notes)
+            held(n.from, "a notice");
     }
     const std::string_view headers = header_block(bytes);
     // Whether this sender was answered is asked of the memory off the loop, which may read and write a file.
@@ -1395,7 +1441,7 @@ void delivery::pump(route& r)
     const int64_t now = wall::now_ms_coarse();
     // A domain found dead is asked again after ten minutes, a live one's exchangers after an hour.
     static const int64_t dead_ms = settings::number<int64_t>("SOCKETLEY_MAIL_DEAD_DOMAIN_MS").value_or(600000);
-    if (!r.looked || now - r.looked_ms > (r.dead.empty() ? lookup_ms : dead_ms))
+    if (!r.looked || now - r.looked_ms > (r.dead.empty() ? lookup_age_ms() : dead_ms))
     {
         // Live exchangers serve while they are asked again; a dead answer does not.
         if (!r.dead.empty())
@@ -1471,19 +1517,21 @@ void delivery::lookup(route& r)
     std::vector<dns_client::record> recs;
     bool nx = false, secure = false;
     const dns_client::state st = dns_client::here().ask_records(r.key, dns::type::MX, recs, nx, &secure);
-    r.mx_secure = st == dns_client::state::ready && secure;
-    r.sts_filtered = false;
     if (st == dns_client::state::pending)
     {
+        // What is known of the domain counts until its answer is in, whether DNSSEC signed its exchangers among it:
+        // taken as unsigned while the question was out, the exchangers known still served, without DANE.
         r.looking = true;
         poll_lookups(&r.key);
         return;
     }
-    const auto take = [this](route& rt, std::vector<dns_client::record> rs, bool no_domain) {
+    const auto take = [this](route& rt, std::vector<dns_client::record> rs, bool no_domain, bool signed_answer) {
         rt.looking = false;
         rt.looked = true;
         rt.looked_ms = wall::now_ms_coarse();
         ++m_lookups;
+        rt.mx_secure = signed_answer;
+        rt.sts_filtered = false;
         rt.hosts.clear();
         rt.dead.clear();
         if (no_domain)
@@ -1516,7 +1564,17 @@ void delivery::lookup(route& r)
     };
     if (st == dns_client::state::ready)
     {
-        take(r, std::move(recs), nx);
+        take(r, std::move(recs), nx, secure);
+        return;
+    }
+    if (r.mx_secure && !r.hosts.empty())
+    {
+        // Exchangers DNSSEC vouched for are not asked of a resolver that vouches for nothing: its answer would take
+        // DANE from the domain for as long as it counted, and whoever stands between can keep the first from coming.
+        // The ones known serve, and are asked again in a minute.
+        r.looking = false;
+        r.looked = true;
+        r.looked_ms = wall::now_ms_coarse() - lookup_age_ms() + 60000;
         return;
     }
     // What the loop's resolver cannot say, the system's resolver asks on a thread.
@@ -1552,7 +1610,7 @@ void delivery::lookup(route& r)
                                              true);
                                 return;
                             }
-                            take(rt, std::move(*out), *no);
+                            take(rt, std::move(*out), *no, false);
                             pump(rt);
                         });
 }
@@ -2249,6 +2307,7 @@ void delivery::stats(std::string& out) const
     put(out, "mail_sieve_redirected", m_sieve_redirected);
     put(out, "mail_sieve_vacations", m_sieve_vacations);
     put(out, "mail_sieve_notified", m_sieve_notified);
+    put(out, "mail_out_routes", m_routes.size());
     put(out, "mail_out_connections", m_conns.size());
     put(out, "mail_out_connects", m_connects);
     put(out, "mail_out_tls", m_tls_sessions);

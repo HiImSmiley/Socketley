@@ -268,6 +268,8 @@ inline constexpr setting table[] = {
      "seconds a server or proxy client with no --idle-timeout, a storage's, or a db's stream, may take nothing of its answer before it is let go"},
     {"SOCKETLEY_MAIL_DEAD_DOMAIN_MS", kind::number, audience::test, 0, no_max, "600000",
      "milliseconds a mail runtime holds a domain found not to exist before it looks it up again"},
+    {"SOCKETLEY_MAIL_LOOKUP_MS", kind::number, audience::test, 0, no_max, "3600000",
+     "milliseconds a mail runtime holds a domain's exchangers before it looks them up again"},
     {"SOCKETLEY_MAIL_PUSH_CA", kind::text, audience::test, 0, 0, "the system's",
      "a CA file the certificates of JMAP push URLs are checked against"},
     {"SOCKETLEY_MAIL_PUSH_CONNECT", kind::text, audience::test, 0, 0, "the URL's host",
