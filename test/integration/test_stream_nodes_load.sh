@@ -168,12 +168,19 @@ out=$("$BIN" na nodes remove c 2>&1)
 grep -q 'no longer one of the cluster' <<<"$out" && ok || bad "the drained c is removed" "$out"
 
 # ── clients never see c again, and the cluster needs no c ───────────────────────────────────────────────────
-seen=$(timeout 30 python3 - "$CA" "$CB" "$CD" "$HERE" <<'PY'
+# Each node applies the removal as the controller's log reaches it, a moment after the answer: asked until none
+# names c, ten seconds at most.
+brokers_seen() { timeout 30 python3 - "$CA" "$CB" "$CD" "$HERE" <<'PY'
 import sys; sys.path.insert(0, sys.argv[4])
 import lib_kafka as k
 print(" ".join(sorted({str(b[0]) for port in sys.argv[1:4] for b in k.metadata(k.Conn(int(port)), ["t"], 1)[0]})))
 PY
-)
+}
+for _ in $(seq 1 50); do
+    seen=$(brokers_seen)
+    [ -n "$seen" ] && ! grep -qw 2000 <<<"$seen" && break
+    sleep 0.2
+done
 ! grep -qw 2000 <<<"$seen" && [ -n "$seen" ] && ok || bad "no node's metadata names c's broker once c is removed" "brokers $seen"
 "$BIN" nc stop >/dev/null 2>&1
 sleep 2
