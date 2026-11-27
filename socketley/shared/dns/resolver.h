@@ -243,6 +243,8 @@ public:
     const counters& counted() const { return m_c; }
     // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).
     size_t denial_records() const { return m_denial.size(); }
+    // The zones whose trust is remembered.
+    size_t trust_zones() const { return m_trust.size(); }
     // The servers whose behaviour is remembered (infra.h).
     size_t infra_servers() const { return m_infra.size(); }
 

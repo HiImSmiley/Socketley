@@ -19,6 +19,8 @@ namespace
 
 constexpr int64_t trust_max_ms = 3600 * 1000;
 constexpr int64_t trust_retry_ms = 60 * 1000;
+// How many zones' trust is remembered at once.
+constexpr size_t max_trust = 16384;
 
 uint16_t covered_of(const std::string& rrsig)
 {
@@ -202,15 +204,27 @@ const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id
                 return &untrusted;
             }
     }
+    // One entry a zone, and behind a forwarder one a name: full, the table lets go what has expired, then all that
+    // nobody waits for, which are found again when asked -- it does not grow with the names clients think of.
+    if (m_trust.size() >= max_trust && !m_trust.contains(zone))
+    {
+        std::erase_if(m_trust, [&](const auto& p) { return !p.second->fetching && now_ms >= p.second->expires_ms; });
+        if (m_trust.size() >= max_trust)
+            std::erase_if(m_trust, [](const auto& p) { return !p.second->fetching; });
+    }
     auto& slot = m_trust[zone];
     if (!slot)
         slot = std::make_unique<trust>();
     trust* t = slot.get();
     if (!t->fetching && t->state != security::indeterminate && now_ms < t->expires_ms)
     {
-        // A name that is no cut is trusted as the zone it lies in.
+        // A name that is no cut is trusted as the zone it lies in; its name copied, as that zone's own entry may
+        // take this one's place in a full table.
         if (!t->signer.empty() && t->signer != zone)
-            return want_trust(t->signer, id, now_ms);
+        {
+            const std::string signer = t->signer;
+            return want_trust(signer, id, now_ms);
+        }
         return t;
     }
     // Insecure without a question asked (RFC 4035 4.3): the root when no anchor of it is of an algorithm and digest
