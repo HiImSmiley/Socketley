@@ -105,6 +105,7 @@ static std::string names_refusal(runtime_manager& manager, const runtime_instanc
 #include <cerrno>
 #include <cstring>
 #include "../shared/loop/blocking_write.h"
+#include "../shared/util/ascii.h"
 #include <charconv>
 #include <cstdio>
 #include <chrono>
@@ -286,6 +287,73 @@ static std::string instance_server_mode_refusal(const runtime_instance* inst)
 }
 
 // Where the first line of what a connection has sent ends, searched from where the last search stopped.
+// The flag whose word holds a control character, which no value has a use for and a line of another program's ends at; --instructions alone may hold line breaks.
+static std::string control_refusal(const parsed_args& pa, size_t first)
+{
+    for (size_t i = first; i < pa.count; ++i)
+    {
+        const bool text = i > first && pa.args[i - 1] == "--instructions";
+        for (const unsigned char c : pa.args[i])
+            if ((c < 0x20 && !(text && c == '\n')) || c == 0x7f)
+            {
+                const bool value = i > first && !pa.args[i].starts_with('-');
+                return socketley::ascii::printable(pa.args[value ? i - 1 : i]) +
+                       ": a flag and its value hold no control character, a line break or an escape among them\n";
+            }
+    }
+    return {};
+}
+
+// The field of an import's document whose text holds a control character, written out or escaped; "instructions" may hold line breaks.
+static std::string control_field(std::string_view doc)
+{
+    std::string key, word;
+    for (size_t i = 0; i < doc.size(); ++i)
+    {
+        if (doc[i] != '"')
+            continue;
+        word.clear();
+        bool control = false, breaks_only = true;
+        for (++i; i < doc.size() && doc[i] != '"'; ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(doc[i]);
+            if (c < 0x20 || c == 0x7f)
+                control = true, breaks_only = breaks_only && c == '\n';
+            if (c != '\\' || i + 1 >= doc.size())
+            {
+                word += doc[i];
+                continue;
+            }
+            const char e = doc[++i];
+            if (e == 'n')
+                control = true;
+            else if (e == 'r' || e == 't' || e == 'b' || e == 'f')
+                control = true, breaks_only = false;
+            else if (e == 'u' && i + 4 < doc.size())
+            {
+                unsigned v = 0;
+                std::from_chars(doc.data() + i + 1, doc.data() + i + 5, v, 16);
+                if (v < 0x20 || v == 0x7f)
+                    control = true, breaks_only = breaks_only && v == '\n';
+                i += 4;
+            }
+            word += e;
+        }
+        size_t after = i + 1;
+        while (after < doc.size() && std::isspace(static_cast<unsigned char>(doc[after])))
+            ++after;
+        if (after < doc.size() && doc[after] == ':')
+        {
+            if (control)
+                return socketley::ascii::printable(word);
+            key = word;
+        }
+        else if (control && !(key == "instructions" && breaks_only))
+            return key;
+    }
+    return {};
+}
+
 static size_t line_end(ipc_connection* conn)
 {
     const size_t pos = conn->partial.find('\n', std::min(conn->scanned, conn->partial.size()));
@@ -1702,6 +1770,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("search-drop"):
         case fnv1a("search-repair"):
         case fnv1a("search-repartition"): return cmd_search_index(conn, pa);
+        case fnv1a("search-task"):   return cmd_search_task(conn, pa);
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
@@ -1735,6 +1804,12 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     }
 
     std::string_view name = pa.args[2];
+
+    if (const std::string why = control_refusal(pa, 3); !why.empty())
+    {
+        std::cout << why;
+        return 1;
+    }
 
     // The reason and not a guess at it, because this reported "runtime already
     // exists" for a name refused for its characters on a daemon holding
@@ -2072,7 +2147,8 @@ int daemon_handler::cmd_plan(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     const std::string name(pa.args[2]);
-    std::string scratch = name + ".plan";
+    // Cut to leave room for its ending, or the longest name a runtime may have made a scratch name no runtime may have.
+    std::string scratch = name.substr(0, std::min<size_t>(name.size(), 120)) + ".plan";
     while (m_manager.get(scratch))
         scratch += '_';
     parsed_args p = pa;
@@ -4002,10 +4078,10 @@ int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa
         payload += ",\"body\":";
         socketley::json::quote_into(payload, "{\"partitions\":" + std::string(pa.args[3]) + "}");
     }
-    payload += ",\"wait\":true}";
+    // Started and not waited for: a wait here holds the daemon's one thread, and every other command, for as long as the task runs.
+    payload += "}";
     std::string reply;
-    // A repartition reads and writes the whole index, so it is waited for longer.
-    if (!ask_worker(conn, name, payload, reply, std::chrono::milliseconds(repartition ? 3600000 : 60000)))
+    if (!ask_worker(conn, name, payload, reply))
         return 2;
     socketley::json::jvalue v;
     const socketley::json::jvalue* answer = nullptr;
@@ -4022,7 +4098,14 @@ int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa
         conn->write_buf = (message ? message->s : socketley::json::written(*answer)) + "\n";
         return 1;
     }
-    // The task done: silent when it succeeded, its error when it failed.
+    // Its task's number, which `search-task` is asked after until the task is done.
+    if (const socketley::json::jvalue* uid = socketley::json::member(*answer, "taskUid");
+        status->s == "202" && uid && uid->k == socketley::json::jvalue::kind::number)
+    {
+        conn->write_buf = "task " + uid->s + "\n";
+        return 0;
+    }
+    // A task already done: silent when it succeeded, its error when it failed.
     const socketley::json::jvalue* st = socketley::json::member(*answer, "status");
     if (st && st->s == "failed")
     {
@@ -4031,6 +4114,51 @@ int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa
         conn->write_buf = (m ? m->s : std::string("the task failed")) + "\n";
         return 1;
     }
+    return 0;
+}
+
+// `search-task <search> <uid>`: "running" while the task a drop, a repair or a repartition began is not done, "done" once it is, its error where it failed.
+int daemon_handler::cmd_search_task(ipc_connection* conn, const parsed_args& pa)
+{
+    if (pa.count != 3 || pa.args[2].empty() || pa.args[2].find_first_not_of("0123456789") != std::string_view::npos)
+    {
+        conn->write_buf = "usage: search-task <search> <task>\n";
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    if (!running_of(conn, name, runtime_search))
+        return 1;
+    std::string payload(socketley::search::call_marker);
+    payload += "{\"method\":\"GET\",\"path\":";
+    socketley::json::quote_into(payload, "/tasks/" + std::string(pa.args[2]));
+    payload += "}";
+    std::string reply;
+    if (!ask_worker(conn, name, payload, reply))
+        return 2;
+    socketley::json::jvalue v;
+    const socketley::json::jvalue* answer = nullptr;
+    const socketley::json::jvalue* status = nullptr;
+    if (!socketley::json::json_reader(reply).document(v) || !(status = socketley::json::member(v, "status")) ||
+        !(answer = socketley::json::member(v, "body")))
+    {
+        conn->write_buf = "the search runtime's answer could not be read\n";
+        return 2;
+    }
+    const socketley::json::jvalue* st = socketley::json::member(*answer, "status");
+    if (status->s != "200" || !st)
+    {
+        const socketley::json::jvalue* message = socketley::json::member(*answer, "message");
+        conn->write_buf = (message ? message->s : socketley::json::written(*answer)) + "\n";
+        return 1;
+    }
+    if (st->s == "failed")
+    {
+        const socketley::json::jvalue* err = socketley::json::member(*answer, "error");
+        const socketley::json::jvalue* m = err ? socketley::json::member(*err, "message") : nullptr;
+        conn->write_buf = (m ? m->s : std::string("the task failed")) + "\n";
+        return 1;
+    }
+    conn->write_buf = st->s == "enqueued" || st->s == "processing" ? "running\n" : "done\n";
     return 0;
 }
 
@@ -4313,6 +4441,10 @@ int daemon_handler::cmd_mesh(ipc_connection* conn, const parsed_args& pa)
     return ok ? 0 : 1;
 }
 
+// What one `stream` command reads or copies before it answers with where it stopped, since the daemon's one thread serves nothing else meanwhile; the CLI asks again from there.
+static constexpr uint64_t stream_round_records = 2000;
+static constexpr size_t   stream_round_bytes   = size_t{4} << 20;
+
 int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
 {
     namespace sm = socketley::stream;
@@ -4344,6 +4476,15 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
     };
     // The flag after `i`, or empty when there is none.
     const auto value_of = [&](size_t& i) { return i + 1 < pa.count ? std::string(pa.args[++i]) : std::string(); };
+    // --resume <partition>:<position>, where the command before this one stopped.
+    const auto resumed = [](const std::string& v, uint32_t& part, std::string& pos) {
+        const size_t colon = v.find(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 == v.size() ||
+            std::from_chars(v.data(), v.data() + colon, part).ptr != v.data() + colon)
+            return false;
+        pos = v.substr(colon + 1);
+        return true;
+    };
     std::string reply;
     if (verb == "topics" && pa.count == 3)
     {
@@ -4788,18 +4929,21 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         if (!topic.ends_with(".dlq"))
             topic += ".dlq";
         const bool replay = pa.args[4] == "replay";
-        std::string to;
+        std::string to, resume_pos, stopped_at;
+        uint32_t first = 0;
         for (size_t i = 5; i < pa.count; ++i)
             if (pa.args[i] == "--to")
                 to = value_of(i);
+            else if (pa.args[i] == "--resume" && resumed(value_of(i), first, resume_pos))
+                continue;
             else
             {
                 conn->write_buf = "dlq <topic> list | replay [--to <topic>]\n";
                 return 1;
             }
         std::string out;
-        uint64_t sent = 0;
-        for (uint32_t p = 0;; ++p)
+        uint64_t sent = 0, read = 0;
+        for (uint32_t p = first; stopped_at.empty(); ++p)
         {
             auto where = start(sm::verb::where);
             where.bytes(topic);
@@ -4815,9 +4959,15 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     break;
                 return told(reply);
             }
-            std::string from = "earliest";
+            std::string from = p == first && !resume_pos.empty() ? resume_pos : "earliest";
             for (;;)
             {
+                // A round's worth read: the rest is the next command's, from here.
+                if (read >= stream_round_records || out.size() >= stream_round_bytes)
+                {
+                    stopped_at = std::to_string(p) + ":" + from;
+                    break;
+                }
                 auto w = start(sm::verb::consume);
                 w.bytes(topic);
                 w.u32(part);
@@ -4835,6 +4985,7 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 uint64_t next = 0;
                 if (!r.u32(n) || !r.u64(next))
                     return told("error: the records did not arrive whole");
+                read += n;
                 for (uint32_t k = 0; k < n; ++k)
                 {
                     uint64_t off = 0, ts = 0;
@@ -4878,6 +5029,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             }
         }
         conn->write_buf = replay ? "sent again: " + std::to_string(sent) + "\n" : out;
+        // The line the CLI takes off and asks again with, never printed.
+        if (!stopped_at.empty())
+            conn->write_buf += "\x1e" + stopped_at + "\n";
         return 0;
     }
     // DeleteRecords from the CLI: the partition's log starts at the offset.
@@ -5215,7 +5369,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
     if (verb == "replay" && pa.count >= 6)
     {
         const std::string topic(pa.args[3]);
-        std::string from = "earliest", into;
+        std::string from = "earliest", into, resume_pos, stopped_at;
+        uint32_t first = 0;
         int64_t to_offset = -1, to_time = -1;
         const int64_t now_ms = socketley::wall::now_ms();
         for (size_t i = 4; i < pa.count; ++i)
@@ -5226,6 +5381,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             uint64_t secs = 0;
             if (f == "--into" && !v.empty())
                 into = v;
+            else if (f == "--resume" && resumed(v, first, resume_pos))
+                continue;
             else if ((f == "--from" || f == "--to") && !v.empty())
             {
                 std::string pos;
@@ -5258,8 +5415,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             conn->write_buf = "replay needs --into, another topic\n";
             return 1;
         }
-        uint64_t copied = 0;
-        for (uint32_t p = 0;; ++p)
+        uint64_t copied = 0, read = 0;
+        for (uint32_t p = first; stopped_at.empty(); ++p)
         {
             auto where = start(sm::verb::where);
             where.bytes(topic);
@@ -5275,10 +5432,16 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     break;
                 return told(reply);
             }
-            std::string pos = from;
+            std::string pos = p == first && !resume_pos.empty() ? resume_pos : from;
             bool more = true;
             while (more)
             {
+                // A round's worth copied: the rest is the next command's, from here.
+                if (read >= stream_round_records)
+                {
+                    stopped_at = std::to_string(p) + ":" + pos;
+                    break;
+                }
                 auto w = start(sm::verb::consume);
                 w.bytes(topic);
                 w.u32(part);
@@ -5298,6 +5461,7 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     return told("error: the records did not arrive whole");
                 if (n == 0)
                     break;
+                read += n;
                 for (uint32_t k = 0; k < n && more; ++k)
                 {
                     uint64_t off = 0, ts = 0;
@@ -5329,6 +5493,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             }
         }
         conn->write_buf = "copied " + std::to_string(copied) + " records into " + into + "\n";
+        // The line the CLI takes off and asks again with, never printed.
+        if (!stopped_at.empty())
+            conn->write_buf += "\x1e" + stopped_at + "\n";
         return 0;
     }
     // A topic's records as NDJSON objects in a storage runtime's bucket, each shard its own partitions'.
@@ -5656,8 +5823,16 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         std::map<uint32_t, int64_t> next_of;
         uint32_t got = 0;
         bool all_done = true;
+        // No more than a round's worth an answer, whatever --count says: the CLI reads on from the cursor.
+        const bool capped = count > stream_round_records;
+        count = static_cast<uint32_t>(std::min<uint64_t>(count, stream_round_records));
         for (uint32_t p = partition == UINT32_MAX ? 0 : partition; got < count; ++p)
         {
+            if (out.size() >= stream_round_bytes)
+            {
+                all_done = false;
+                break;
+            }
             auto where = start(sm::verb::where);
             where.bytes(topic);
             where.u32(p);
@@ -5791,6 +5966,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             if (partition != UINT32_MAX)
                 break;
         }
+        // A round cut at its bound has not read every partition to its end.
+        if (capped && got >= count)
+            all_done = false;
         // The CLI's --follow asks again from here: a line it takes off, never printed.
         if (cursor)
         {
@@ -6875,6 +7053,12 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
         return 1;
     }
 
+    if (const std::string why = control_refusal(pa, 2); !why.empty())
+    {
+        std::cout << why;
+        return 1;
+    }
+
     runtime_type type = instance->get_type();
     bool is_running = instance->get_state() == runtime_running;
 
@@ -7487,9 +7671,15 @@ int daemon_handler::cmd_restart(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     // -i is restart's own and belongs to the start at the end; everything else is edit's, so the two are separated
-    // here and `edit` never sees a flag it would refuse by name.
+    // here and `edit` never sees a flag it would refuse by name, each word going on as it came, since a line made
+    // of them and split again cut a value at its spaces.
     bool interactive = false;
-    std::string flags;
+    parsed_args ep;
+    ep.args[0]   = "edit";
+    ep.hashes[0] = fnv1a("edit");
+    ep.args[1]   = pa.args[1];
+    ep.hashes[1] = pa.hashes[1];
+    ep.count     = 2;
     for (size_t i = 2; i < pa.count; ++i)
     {
         if (pa.args[i] == "-i")
@@ -7497,16 +7687,14 @@ int daemon_handler::cmd_restart(ipc_connection* conn, const parsed_args& pa)
             interactive = true;
             continue;
         }
-        flags += ' ';
-        flags += pa.args[i];
+        ep.args[ep.count]   = pa.args[i];
+        ep.hashes[ep.count] = pa.hashes[i];
+        ++ep.count;
     }
-    if (flags.empty())
+    if (ep.count == 2)
         return across_restart(conn, "restart", pa.args[1], nullptr, true, interactive);
     // The flags are edit's, read by edit's own parser: `restart x --shards 1` is `edit x --shards 1` with the stop
     // and the start around it, and a flag this daemon does not know is refused here by the one parser that knows.
-    const std::string line = "edit " + std::string(pa.args[1]) + flags;
-    parsed_args ep;
-    ep.parse(line);
     return across_restart(conn, "restart", pa.args[1], [&] { return cmd_edit(conn, ep, false); }, true, interactive);
 }
 
@@ -7627,6 +7815,12 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
     }
     if (!named)
         cfg.name = std::string(name);
+    // As create and edit refuse a word with one: a document is the other way to the same lines of other programs.
+    if (const std::string field = control_field(doc); !field.empty())
+    {
+        conn->write_buf = "\"" + field + "\": a value holds no control character, a line break or an escape among them\n";
+        return 1;
+    }
     // The *** show writes for a smarthost's password is the password this runtime has.
     if (instance->get_type() == runtime_mail && cfg.mail_relay.find(":***@") != std::string::npos)
     {

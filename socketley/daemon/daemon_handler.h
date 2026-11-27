@@ -238,6 +238,7 @@ private:
     // its segments rewritten into one; each a request of the API made on its worker, as socketley.search makes them.
     int cmd_search(ipc_connection* conn, const parsed_args& pa);
     int cmd_search_index(ipc_connection* conn, const parsed_args& pa);
+    int cmd_search_task(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_restore(ipc_connection* conn, const parsed_args& pa);
     // One request to a runtime's worker and its answer, waited for here; false with the reason in conn's write_buf.
     // The runtime `name` a verb is for, running and of `type` when one is given; nullptr with the answer in `conn`

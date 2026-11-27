@@ -1338,14 +1338,11 @@ static int parse_proxy_shared_flags(proxy_instance* proxy, const parsed_args& pa
                 return 1;
             }
             {
-                // Only the leading slash is checked, because parsed_args
-                // splits on whitespace before this runs, so a whitespace check
-                // here would be unreachable code with a comment claiming it
-                // guarded something.
+                // It is written into the request line of every check, which a space ends; control characters are cmd_create's and cmd_edit's to refuse.
                 const std::string_view hp = pa.args[i + 1];
-                if (hp.empty() || hp.front() != '/')
+                if (hp.empty() || hp.front() != '/' || hp.find(' ') != std::string_view::npos)
                 {
-                    flag_out() << "--health-path must begin with '/'\n";
+                    flag_out() << "--health-path must begin with '/' and hold no space\n";
                     return 1;
                 }
             }

@@ -19,6 +19,7 @@
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/json/json_doc.h"
 #include "../shared/persist/paths.h"
+#include "../shared/persist/replaced_file.h"
 #include "../shared/runtime/runtime_name.h"
 #include "../shared/util/settings.h"
 
@@ -590,17 +591,14 @@ int cli_export(int argc, char** argv)
     std::stable_sort(written.begin(), written.end(), [](const one& a, const one& b) { return rank(a.type) < rank(b.type); });
 
     std::filesystem::create_directories(dir / "runtimes", ec);
+    // For its owner alone, as a state file is: a runtime's file holds its master_pw, secret_key and join as `show` gives them.
     for (const one& w : written)
-    {
-        std::ofstream f(dir / "runtimes" / (w.name + ".lua"));
-        f << w.text;
-        f.close();
-        if (!f)
+        if (const std::string file = (dir / "runtimes" / (w.name + ".lua")).string();
+            !socketley::replace_file(file, w.text, socketley::durability::none, nullptr, 0600))
         {
-            std::cout << (dir / "runtimes" / (w.name + ".lua")).string() << " could not be written\n";
+            std::cout << file << " could not be written\n";
             return 2;
         }
-    }
     char date[32];
     const std::time_t now = std::time(nullptr);
     std::strftime(date, sizeof date, "%Y-%m-%d", std::localtime(&now));
@@ -618,15 +616,10 @@ int cli_export(int argc, char** argv)
     for (const one& w : written)
         top += "    include \"runtimes/" + w.name + ".lua\",\n";
     top += "}\n";
+    if (!socketley::replace_file((dir / "config.lua").string(), top, socketley::durability::none, nullptr, 0600))
     {
-        std::ofstream f(dir / "config.lua");
-        f << top;
-        f.close();
-        if (!f)
-        {
-            std::cout << (dir / "config.lua").string() << " could not be written\n";
-            return 2;
-        }
+        std::cout << (dir / "config.lua").string() << " could not be written\n";
+        return 2;
     }
 
     // Read back as `--lua` reads it, each runtime planned and held to what the daemon shows of it.

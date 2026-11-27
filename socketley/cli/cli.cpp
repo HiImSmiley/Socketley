@@ -536,7 +536,9 @@ int cli_dispatch(int argc, char** argv)
                 std::string_view arg = argv[i];
                 if (arg == "--name" || arg == "-n")
                 {
-                    std::string ipc_cmd = std::string("daemon-name ") + argv[++i];
+                    // Whole, as every other argument travels: a name or a directory with a space in it was cut at the space.
+                    std::string ipc_cmd = "daemon-name ";
+                    ipc_frame::append_arg(ipc_cmd, argv[++i]);
                     std::string data;
                     int rc = ipc_send(ipc_cmd, data);
                     if (rc < 0) { return ipc_report_failure(rc); }
@@ -544,7 +546,8 @@ int cli_dispatch(int argc, char** argv)
                 }
                 else if (arg == "--cluster")
                 {
-                    std::string ipc_cmd = std::string("daemon-cluster ") + argv[++i];
+                    std::string ipc_cmd = "daemon-cluster ";
+                    ipc_frame::append_arg(ipc_cmd, argv[++i]);
                     std::string data;
                     int rc = ipc_send(ipc_cmd, data);
                     if (rc < 0) { return ipc_report_failure(rc); }
@@ -778,10 +781,12 @@ int cli_dispatch(int argc, char** argv)
         case fnv1a("verb"):
         case fnv1a("db-query"):
         case fnv1a("search"):
+        case fnv1a("search-task"):
+            return cli_forward(argc, argv);
         case fnv1a("search-drop"):
         case fnv1a("search-repair"):
         case fnv1a("search-repartition"):
-            return cli_forward(argc, argv);
+            return cli_search_task(argc, argv);
         // A mail's or a storage's built-in index made again: `<runtime> reindex`, the runtime after the command.
         case fnv1a("search-reindex"):
         {
@@ -810,6 +815,8 @@ int cli_dispatch(int argc, char** argv)
             // `socketley stream topics` is the runtime named stream; `stream <stream> topics` is what its verbs run.
             if (argc >= 3 && cli_names_runtime("stream", argv[2]))
                 return cli_runtime_verb(argc, argv);
+            if (argc >= 4 && (std::string_view(argv[3]) == "replay" || std::string_view(argv[3]) == "dlq"))
+                return cli_stream_rounds(argc, argv);
             return cli_forward(argc, argv);
         case fnv1a("db-restore"):
         {
@@ -1100,6 +1107,41 @@ int cli_db_backup(int argc, char** argv)
         if (data.starts_with("done "))
             return 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+}
+
+// An index dropped, repaired or repartitioned: the task started, and waited for here by asking after it, as a backup is.
+int cli_search_task(int argc, char** argv)
+{
+    if (refused_tab(argc, argv))
+        return 1;
+    std::string cmd = argv[1], data;
+    for (int i = 2; i < argc; ++i)
+        ipc_frame::append_arg(cmd += ' ', argv[i]);
+    int rc = ipc_send(cmd, data);
+    if (rc < 0)
+        return ipc_report_failure(rc);
+    if (rc != 0 || !data.starts_with("task "))
+    {
+        cli_print(data);
+        return rc;
+    }
+    std::string ask = "search-task";
+    ipc_frame::append_arg(ask += ' ', argv[2]);
+    ask += ' ' + data.substr(5, data.find('\n') - 5);
+    for (;;)
+    {
+        data.clear();
+        rc = ipc_send(ask, data);
+        if (rc < 0)
+            return ipc_report_failure(rc);
+        if (rc != 0 || !data.starts_with("running"))
+        {
+            if (rc != 0)
+                cli_print(data);
+            return rc;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 

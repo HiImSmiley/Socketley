@@ -19,6 +19,7 @@ int cli_forward(int argc, char** argv);
 int cli_send(int argc, char** argv);
 int cli_idp_user(int argc, char** argv);
 int cli_db_backup(int argc, char** argv);
+int cli_search_task(int argc, char** argv);
 // `socketley mqtt-pub`, `mqtt-sub` and `mqtt-passwd`, in cli_mqtt.cpp.
 int cli_mqtt_pub(int argc, char** argv);
 int cli_mail_send(int argc, char** argv);
@@ -27,6 +28,8 @@ int cli_mqtt_sub(int argc, char** argv);
 int cli_mqtt_passwd(int argc, char** argv);
 int cli_stream_dump(int argc, char** argv);
 int cli_stream_check(int argc, char** argv);
+// `stream <stream> replay|dlq ...`, asked in rounds until the daemon says nothing is left.
+int cli_stream_rounds(int argc, char** argv);
 int cli_stdin_send(char** argv);
 int cli_edit(int argc, char** argv);
 int cli_import(int argc, char** argv);

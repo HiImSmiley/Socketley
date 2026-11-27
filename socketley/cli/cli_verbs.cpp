@@ -238,7 +238,7 @@ int follow_log(const std::string& name, int argc, char** argv)
 // other command too. Records on stdout, errors on stderr; ends on --count, at --to, or on ^C.
 volatile std::sig_atomic_t g_follow_stop = 0;
 
-int follow_stream(const std::string& name, int argc, char** argv, bool tail)
+int follow_stream(const std::string& name, int argc, char** argv, bool tail, bool follow = true)
 {
     if (argc < 4)
     {
@@ -311,11 +311,63 @@ int follow_stream(const std::string& name, int argc, char** argv, bool tail)
             ++seen;
         }
         std::cout.flush();
-        if (done || (want > 0 && seen >= want))
+        // Without --follow the end of what is there is the end.
+        if (done || (want > 0 && seen >= want) || (!follow && !any))
             break;
         if (!any)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    return 0;
+}
+
+// `replay` and `dlq`: the daemon copies or lists a round's worth a command and says where it stopped, so it is asked
+// again from there until nothing is left, and no command holds it for the length of a topic.
+int stream_rounds(const std::string& name, int argc, char** argv, int first)
+{
+    std::string cursor, total_tail;
+    unsigned long long total = 0;
+    bool counted = false;
+    for (;;)
+    {
+        std::string command = "stream";
+        ipc_frame::append_arg(command += ' ', name);
+        for (int i = first; i < argc; ++i)
+            ipc_frame::append_arg(command += ' ', argv[i]);
+        if (!cursor.empty())
+            ipc_frame::append_arg(command += " --resume ", cursor);
+        std::string reply;
+        if (const int rc = ipc_send(command, reply); rc != 0)
+        {
+            std::cout << reply;
+            return rc < 0 ? ipc_report_failure(rc) : rc;
+        }
+        cursor.clear();
+        for (std::string_view rest = reply; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            // The round's count, added up and said once at the end.
+            const std::string_view counts[] = {"copied ", "sent again: "};
+            const auto c = std::find_if(std::begin(counts), std::end(counts), [&](std::string_view w) { return line.starts_with(w); });
+            if (line.starts_with('\x1e'))
+                cursor = std::string(line.substr(1));
+            else if (c != std::end(counts))
+            {
+                total += std::strtoull(std::string(line.substr(c->size())).c_str(), nullptr, 10);
+                const size_t tail = line.find(" records");
+                total_tail = *c != "copied " ? std::string() : tail == std::string_view::npos ? " records" : std::string(line.substr(tail));
+                counted = true;
+            }
+            else
+                std::cout << line << "\n";
+        }
+        std::cout.flush();
+        if (cursor.empty())
+            break;
+    }
+    if (counted)
+        std::cout << (total_tail.empty() ? "sent again: " : "copied ") << total << total_tail << "\n";
     return 0;
 }
 
@@ -407,6 +459,11 @@ void help(std::string_view name, std::string_view type)
 
 }   // namespace
 
+int cli_stream_rounds(int argc, char** argv)
+{
+    return stream_rounds(argv[2], argc, argv, 3);
+}
+
 bool cli_is_type_verb(std::string_view type, std::string_view word)
 {
     for (const verb& v : verbs)
@@ -476,11 +533,19 @@ int cli_runtime_verb(int argc, char** argv)
     if (type == "stream" && (word == "tail" || word == "consume"))
     {
         bool follow = word == "tail";
+        long long count = 0;
         for (int i = 3; i < argc; ++i)
+        {
             follow |= std::string_view(argv[i]) == "--follow";
-        if (follow)
-            return follow_stream(name, argc, argv, word == "tail");
+            if (std::string_view(argv[i]) == "--count" && i + 1 < argc)
+                count = std::strtoll(argv[i + 1], nullptr, 10);
+        }
+        // More than the daemon answers in one command (stream_round_records) is read in rounds as well.
+        if (follow || count > 2000)
+            return follow_stream(name, argc, argv, word == "tail", follow);
     }
+    if (type == "stream" && (word == "replay" || word == "dlq"))
+        return stream_rounds(name, argc, argv, 2);
     if (type == "dns" && word == "log")
         for (int i = 3; i < argc; ++i)
             if (std::string_view(argv[i]) == "--follow")
