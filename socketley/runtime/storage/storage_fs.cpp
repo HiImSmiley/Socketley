@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <dirent.h>
 #include <ctime>
 #include <cstring>
 #include <array>
@@ -6363,6 +6364,8 @@ struct tree_move
     fs::fs_err              err{fs::fs_err::ok};
     std::string             undo_next;
     bool                    undo_last{false}, stuck{false};
+    // Where the rename is written down from its first key to its answer, which a start after a crash ends it by.
+    std::string             journal;
     std::function<void(fs::fs_err)> cb;
     // The client's answer itself, which cb gives once the table has let go of the folders.
     std::function<void(fs::fs_err)> client;
@@ -6388,6 +6391,7 @@ void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume
             {
                 t->err = err_of(r);
                 t->now = tree_move::step::undoing;
+                tree_journal(*t);
                 list_tree(t, {});
                 return;
             }
@@ -6401,7 +6405,7 @@ void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume
             for (const list_entry& e : p.objects)
                 if (!may_move(*t, e))
                 {
-                    t->cb(fs::fs_err::access);
+                    end_tree(*t, fs::fs_err::access);
                     return;
                 }
             t->found = t->found || !p.objects.empty();
@@ -6412,10 +6416,15 @@ void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume
             }
             if (!t->found)
             {
-                t->cb(fs::fs_err::not_found);
+                end_tree(*t, fs::fs_err::not_found);
                 return;
             }
             t->now = tree_move::step::moving;
+            if (!tree_journal(*t))
+            {
+                end_tree(*t, fs::fs_err::io);
+                return;
+            }
             list_tree(t, {});
             return;
         }
@@ -6439,11 +6448,125 @@ bool storage_backing::may_move(const tree_move& t, const list_entry& e)
            m_run.app_allowed(t.c, "GET", t.s.bucket, e.key, {}, &e.meta);
 }
 
+namespace
+{
+std::string tree_journal_dir(const std::string& store_dir)
+{
+    return store_dir + "/.fs/tree_moves";
+}
+}   // namespace
+
+bool storage_backing::tree_journal(tree_move& t)
+{
+    const std::string dir = tree_journal_dir(m_run.m_store.options().dir);
+    if (t.journal.empty())
+    {
+        const std::string id = socketley::random_hex(8);
+        if (id.empty() || (::mkdir((m_run.m_store.options().dir + "/.fs").c_str(), 0700) != 0 && errno != EEXIST) ||
+            (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST))
+            return false;
+        // By the shard that renames, which is the one that ends it after a crash.
+        t.journal = dir + "/" + std::to_string(m_run.m_store.shard()) + "." + id;
+    }
+    bytes::writer w;
+    w.bytes(t.s.bucket);
+    w.bytes(t.from);
+    w.bytes(t.to);
+    w.flag(t.now == tree_move::step::undoing);
+    std::string why;
+    if (socketley::replace_file(t.journal, w.take(), socketley::durability::data_and_dir, &why))
+        return true;
+    LOG_WARN(("storage: a folder's rename is not written down: " + why).c_str());
+    return false;
+}
+
+void storage_backing::end_tree(tree_move& t, fs::fs_err e)
+{
+    if (!t.journal.empty())
+        ::unlink(t.journal.c_str());
+    t.cb(e);
+}
+
+std::vector<std::string> storage_backing::tree_moves_left()
+{
+    // What this shard was renaming when it last ended, and, for the first shard, what shards that are no more were.
+    std::vector<std::string> out;
+    const std::string dir = tree_journal_dir(m_run.m_store.options().dir);
+    if (DIR* d = ::opendir(dir.c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+        {
+            const std::string_view name = e->d_name;
+            uint32_t shard = 0;
+            const size_t dot = name.find('.');
+            if (dot == 0 || dot == std::string_view::npos ||
+                std::from_chars(name.data(), name.data() + dot, shard).ptr != name.data() + dot)
+                continue;
+            if (shard == m_run.m_store.shard() || (m_run.m_store.shard() == 0 && shard >= m_run.m_store.shards()))
+                out.push_back(dir + "/" + std::string(name));
+        }
+        ::closedir(d);
+    }
+    return out;
+}
+
+void storage_backing::resume_tree_moves()
+{
+    std::vector<std::string>& pending = m_run.m_tree_moves_pending;
+    std::vector<std::string> now;
+    now.swap(pending);
+    for (const std::string& path : now)
+    {
+        std::string text;
+        auto t = std::make_shared<tree_move>();
+        bool undoing = false;
+        if (!socketley::read_file(path, text, {.missing_ok = false, .max_bytes = 16 * 1024}, nullptr))
+        {
+            ::unlink(path.c_str());
+            continue;
+        }
+        bytes::reader r(text);
+        if (!r.bytes(t->s.bucket, 255) || !r.bytes(t->from, 2048) || !r.bytes(t->to, 2048) || !r.flag(undoing))
+        {
+            ::unlink(path.c_str());
+            continue;
+        }
+        // As the runtime itself: every key was judged before the rename was written down.
+        fs::who w;
+        w.protocol = "rpc";
+        w.address = "daemon";
+        t->c = judge(w, t->s);
+        t->journal = path;
+        t->found = t->moved = true;
+        t->now = undoing ? tree_move::step::undoing : tree_move::step::moving;
+        t->err = undoing ? fs::fs_err::io : fs::fs_err::ok;
+        t->cb = [](fs::fs_err) {};
+        // Once the siblings answer a listing: one that fails now is a shard not up yet, tried again at the next tick.
+        list_query probe;
+        probe.prefix = t->from;
+        probe.max_keys = 1;
+        std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+        m_run.m_node.list(t->s.bucket, probe, [this, alive, t, path, undoing](st r, list_page)
+        {
+            if (alive.expired() || !*alive.lock())
+                return;
+            if (r != st::ok && r != st::no_such_bucket)
+            {
+                m_run.m_tree_moves_pending.push_back(path);
+                return;
+            }
+            LOG_INFO(("storage: the rename of " + t->s.bucket + "/" + t->from + " to " + t->to +
+                      ", under way when the runtime last ended, is " + (undoing ? "taken back" : "ended")).c_str());
+            list_tree(t, {});
+        });
+    }
+}
+
 void storage_backing::finish_tree(tree_move& t, fs::fs_err listed)
 {
     if (t.now != tree_move::step::undoing)
     {
-        t.cb(listed);
+        end_tree(t, listed);
         return;
     }
     // A key that would not go back (its old name taken meanwhile) leaves the folder in two places, as every rename
@@ -6451,7 +6574,7 @@ void storage_backing::finish_tree(tree_move& t, fs::fs_err listed)
     if (t.stuck)
         LOG_WARN(("storage: the rename of " + t.s.bucket + "/" + t.from + " to " + t.to +
                   " failed and could not all be taken back; both names hold files").c_str());
-    t.cb(t.err);
+    end_tree(t, t.err);
 }
 
 void storage_backing::move_tree(std::shared_ptr<tree_move> t)
@@ -6480,8 +6603,9 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
                 m_run.notify_delete(t->s.bucket, e.key);
                 m_run.notify_put(t->s.bucket, dst, e.meta);
             }
+            // A key whose old name is taken again was put there by someone else since, and stays where it is.
             else if (undoing)
-                t->stuck = true;
+                t->stuck = t->stuck || r != st::precondition_failed;
             else if (t->err == fs::fs_err::ok)
                 t->err = err_of(r);
             move_tree(t);
@@ -6502,10 +6626,11 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
     {
         if (!t->moved)
         {
-            t->cb(t->err);
+            end_tree(*t, t->err);
             return;
         }
         t->now = tree_move::step::undoing;
+        tree_journal(*t);
     }
     list_tree(t, {});
 }

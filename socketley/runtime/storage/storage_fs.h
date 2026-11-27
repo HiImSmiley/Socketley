@@ -129,6 +129,11 @@ public:
     // What the user table says of `w` now, and whether `id` is a user a sign-in elsewhere may name.
     auth_verdict user_verdict(const fs::who& w);
     bool is_user(std::string_view id);
+    // The folders' renames this shard had under way when it last ended, by where each was written down: looked for
+    // as the shard starts, before it renames anything itself, and then ended -- forward, or back where one was being
+    // taken back -- once its siblings list, which is tried again until they do.
+    std::vector<std::string> tree_moves_left();
+    void resume_tree_moves();
     // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user; for a runtime
     // asking through storage_rpc without a principal (protocol "rpc", no user), the runtime's own, as the daemon is.
     std::shared_ptr<conn> judge(const fs::who& w);
@@ -151,6 +156,9 @@ private:
     void move_file(const fs::who& w, std::shared_ptr<conn> c, const fs::share& s, std::string from, std::string to,
                    bool replace, std::function<void(fs::fs_err)> cb);
     void finish_tree(tree_move& t, fs::fs_err listed);
+    // The rename written down as its step is, false when it cannot be; and its answer, the record gone with it.
+    bool tree_journal(tree_move& t);
+    void end_tree(tree_move& t, fs::fs_err e);
     // Whether the rename's user may take `e` from its old name and put it under its new one.
     bool may_move(const tree_move& t, const list_entry& e);
     storage_run& m_run;

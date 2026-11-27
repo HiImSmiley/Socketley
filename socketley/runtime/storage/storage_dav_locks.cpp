@@ -8,6 +8,7 @@
 #include "s3_notify.h"
 #include "storage_run.h"
 #include "storage_dav.h"
+#include "storage_fs.h"
 
 #include "s3_xml.h"
 #include "s3_names.h"
@@ -106,6 +107,10 @@ void storage_run::fs_setup()
         e = static_cast<uint16_t>(m_store.now_ms());
     m_handle_epoch = e ? e : 1;
     m_node.set_fs_handler([this](std::string_view body, shard_node::fs_reply reply) { fs_serve(body, std::move(reply)); });
+    // Read now, before this start renames a folder of its own, whose record would look like one left behind.
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    m_tree_moves_pending = m_fs_backing->tree_moves_left();
 }
 
 void storage_run::fs_tick()
@@ -131,6 +136,9 @@ void storage_run::fs_tick()
                 m_handles_dropped = false;
         });
     }
+    // A folder's rename a crash cut short is ended: forward, or back where it was being taken back.
+    if (!m_tree_moves_pending.empty())
+        m_fs_backing->resume_tree_moves();
     if (!m_state_synced && !m_state_syncing && m_store.shards() > 1)
         state_sync();
     if (m_locks_synced || m_store.shards() <= 1)
