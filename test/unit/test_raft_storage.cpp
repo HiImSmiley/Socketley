@@ -472,7 +472,7 @@ TEST_CASE("a ring with no room at the moment defers a ready rather than ending t
         CHECK_FALSE(h.w.busy());
         // Nothing of the rotation left behind: no temporary, no next segment begun.
         for (const std::string& f : names_in(d.path))
-            CHECK_FALSE(f.ends_with(".tmp"));
+            CHECK(f.find(".tmp") == std::string::npos);
         h.w.room_for_test = nullptr;
         bool ok = false;
         REQUIRE(h.w.persist(r, *h.n, [&](bool k) {
@@ -518,4 +518,71 @@ TEST_CASE("the page cache's flags for a write-only file, as the WAL opens its se
     INFO("flags " << flags << ": " << (n < 0 ? std::strerror(errno) : "written"));
     CHECK(n == 1);
     ::close(fd);
+}
+
+TEST_CASE("a WAL opened on a directory while the last one's rotation is still on the ring: neither takes the other's temporary")
+{
+    // A raft group stopped with a compaction's chain submitted and its directory opened again at once (its successor in
+    // the same process): the old chain -- the snapshot's temporary written, synced and renamed in -- still runs in the
+    // kernel. Both chains named the temporary <snapshot>.tmp, so the old one's rename took the new one's file and the
+    // new WAL failed ("rename failed: No such file or directory"; test_raft_group on ext4, 3 runs in 5). Here the two
+    // chains are submitted before either runs, so it is so on every filesystem.
+    tmpdir d;
+    std::string err;
+    REQUIRE(st::initialize(d.path, fresh({1}), err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+
+    harness h;
+    REQUIRE(h.loop.init());
+    REQUIRE(h.w.open(h.loop, d.path, rec, err));
+    raft::options o;
+    o.id = 1;
+    h.n = std::make_unique<raft::node>(o, rec.state);
+    for (int i = 0; i < 40 && h.n->current_role() != raft::role::leader; ++i)
+    {
+        h.n->tick();
+        h.pump();
+    }
+    REQUIRE(h.n->current_role() == raft::role::leader);
+    for (int i = 0; i < 6; ++i)
+        REQUIRE(h.n->propose("p" + std::to_string(i)).status == raft::propose_status::ok);
+    h.pump();
+    const raft::index_t at = h.applied - 1;
+
+    // The first WAL's rotation submitted, its completions not reaped; the WAL let go of as raft_group::stop does.
+    REQUIRE(h.n->compact(at, "sm-state"));
+    raft::ready r1 = h.n->take_ready();
+    REQUIRE(h.w.persist(r1, *h.n, [](bool) {}));
+    h.w.retire();
+
+    // The directory opened again by a second WAL, which writes the same compaction (the same snapshot's name).
+    st::recovery rec2;
+    REQUIRE(st::recover(d.path, rec2, err));
+    st::wal w2;
+    REQUIRE(w2.open(h.loop, d.path, rec2, err));
+    bool called = false, ok = false;
+    REQUIRE(w2.persist(r1, *h.n, [&](bool k) {
+        ok = k;
+        called = true;
+    }));
+    for (int i = 0; i < 5000 && w2.busy(); ++i)
+        h.loop.poll_completions(1);
+    INFO(w2.error());
+    CHECK(called);
+    CHECK(ok);
+    CHECK_FALSE(w2.failed());
+    for (int i = 0; i < 50; ++i)
+        h.loop.poll_completions(1);
+
+    // What is on the disk is the compaction, written whole by the second WAL, and no temporary left of either.
+    st::recovery back;
+    REQUIRE(st::recover(d.path, back, err));
+    CHECK(back.state.snap.index == at);
+    CHECK(back.state.snap.data == "sm-state");
+    for (const std::string& f : names_in(d.path))
+        CHECK(f.find(".tmp") == std::string::npos);
+
+    w2.retire();
+    h.loop.shutdown_ring();
 }
