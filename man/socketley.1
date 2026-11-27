@@ -26343,7 +26343,16 @@ and
 .BR /ts2021 ,
 takes its registration through the same admission as a node's, and sends it
 the netmap as Tailscale's map, with relays behind TLS as DERP regions.
-Tested with 1.80.3 and 1.104.7 on Linux.
+Tailscale does not document its control protocol; it is in the open client
+code and changes with its releases.
+What is promised: the Tailscale versions the current Headscale release
+supports, up to the newest stable one on the day of a socketley release, for
+joining, the map, rules, routes, exit nodes and relays.
+A client version that breaks is taken off that list until it is mended, and
+holds no release up.
+Tested with 1.80.3 and 1.104.7 on Linux, not with the apps for macOS,
+Windows, iOS or Android.
+A client older than 1.80 is told so and not let in.
 .PP
 .B Certificates.
 .BI "socketley " node " cert"
