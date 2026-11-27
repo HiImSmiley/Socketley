@@ -95,22 +95,24 @@ while not os.path.exists(sys.argv[2]):
     time.sleep(0.02)
 PY
 sleep 2
+# The flooded runtime's CPU over the neighbour's measurement, from its cgroup: held to --cpu 0.5 is at most half a
+# core of it, whatever the flood could have taken, and throttled at all.
+c0=$(field flooded cgroup_cpu_seconds); t0=$(date +%s.%N)
 read -r rate1 p99_1 <<<"$(measure)"
 echo "  neighbour beside the flood: $rate1 requests/s, p99 $p99_1 ms"
-# The figure is the cgroup's as stats last read it, so it is waited for while the flood still runs.
-for _ in $(seq 1 25); do
-    thr=$(field flooded cgroup_cpu_throttled_seconds)
-    python3 -c "import sys; sys.exit(0 if float('${thr:-0}') > 0.2 else 1)" && break
-    sleep 0.2
-done
+sleep 1
+c1=$(field flooded cgroup_cpu_seconds); t1=$(date +%s.%N)
+thr=$(field flooded cgroup_cpu_throttled_seconds)
+cores=$(python3 -c "print('%.2f' % ((float('${c1:-0}') - float('${c0:-0}')) / (float('$t1') - float('$t0'))))")
+echo "  the flooded runtime beside it: $cores cores, throttled ${thr:-?} s in all"
 touch "$T/stop"; kill "$FLOOD" 2>/dev/null || true; wait "$FLOOD" 2>/dev/null || true; FLOOD=""
 
 if python3 -c "import sys; sys.exit(0 if float('$rate1') >= 0.75 * float('$rate0') else 1)"; then ok
 else bad "the neighbour fell from $rate0 to $rate1 requests/s beside the flood"; fi
 if python3 -c "import sys; sys.exit(0 if float('$p99_1') <= max(1.5 * float('$p99_0'), float('$p99_0') + 0.5) else 1)"; then ok
 else bad "the neighbour's p99 rose from $p99_0 to $p99_1 ms beside the flood"; fi
-if python3 -c "import sys; sys.exit(0 if float('${thr:-0}') > 0.2 else 1)"; then ok
-else bad "the flooded runtime was not held to --cpu 0.5: throttled ${thr:-?} s"; fi
+if python3 -c "import sys; sys.exit(0 if float('$cores') <= 0.6 and float('${thr:-0}') > 0 else 1)"; then ok
+else bad "the flooded runtime was not held to --cpu 0.5: $cores cores, throttled ${thr:-?} s"; fi
 shed=$(field flooded shed_connections)
 if [ "${shed:-0}" -gt 0 ]; then ok; else bad "the flooded runtime counted no refusal past --max-connections 40: $(sl stats flooded | grep shed)"; fi
 if curl -s -m 5 "http://127.0.0.1:$M/metrics" | has 'socketley_runtime_shed_total{name="flooded",reason="connections"}'; then ok
