@@ -42,16 +42,6 @@
 namespace socketley::storage
 {
 
-std::string prefix_successor(std::string s)
-{
-    while (!s.empty() && static_cast<unsigned char>(s.back()) == 0xFF)
-        s.pop_back();
-    if (s.empty())
-        return s;
-    s.back() = static_cast<char>(static_cast<unsigned char>(s.back()) + 1);
-    return s;
-}
-
 namespace
 {
 

@@ -180,7 +180,15 @@ st key_name_status(std::string_view key);
 
 // The smallest string greater than every string that begins with `s`, empty
 // when there is none because `s` is all 0xFF bytes.
-std::string prefix_successor(std::string s);
+inline std::string prefix_successor(std::string s)
+{
+    while (!s.empty() && static_cast<unsigned char>(s.back()) == 0xFF)
+        s.pop_back();
+    if (s.empty())
+        return s;
+    s.back() = static_cast<char>(static_cast<unsigned char>(s.back()) + 1);
+    return s;
+}
 
 // A key's versions, newest first: a deque, since a new latest goes in at the front.
 using version_list = std::deque<object_meta>;

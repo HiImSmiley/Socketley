@@ -2005,6 +2005,28 @@ project "fuzz_smb_sd"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the storage shards' messages to each other (shard_wire), the network drives' fs_* calls among them ───
+project "fuzz_shard_wire"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz" }
+    links(tls_libs())
+
+    files {
+        "test/fuzz/fuzz_shard_wire.cpp",
+        "socketley/runtime/storage/shard_wire.cpp",
+        "socketley/runtime/storage/object_format.cpp",
+        "socketley/runtime/storage/checksum.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_krb5"
     kind "ConsoleApp"
     language "C++"
