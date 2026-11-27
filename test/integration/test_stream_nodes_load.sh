@@ -56,7 +56,10 @@ for n in a b c; do
         || bad "node $n is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 wait_for 30 "the three nodes elect a controller" controller
-"$BIN" na topic create t --partitions 6 >/dev/null 2>&1 || bad "a topic of six partitions on three replicas" ""
+# Asked again as long as the answer says so: a node whose link to the controller's leader is not up yet answers "ask
+# again" (under load, a moment after the election), and the create is the controller's to do once it is.
+made_t() { "$BIN" na topic create t --partitions 6 >/dev/null 2>&1; "$BIN" na topics 2>/dev/null | grep -q '^t '; }
+wait_for 30 "a topic of six partitions on three replicas" made_t
 write_files 4 "a b c"
 "$BIN" create stream nd -p "$CD" --nodes "$T/d.nodes" --shards 1 --replicas 3 --anonymous --dir "$T/d" -s >/dev/null 2>&1 \
     || bad "node d is made with the new file" ""
