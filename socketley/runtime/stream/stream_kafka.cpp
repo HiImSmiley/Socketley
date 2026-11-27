@@ -2812,9 +2812,10 @@ bool stream_run::leave_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t
     if (!q.decode(r, v))
         return bad_request(c);
     k::LeaveGroupResponse resp;
-    if (coordinator_shard(q.group_id) != m_shard)
+    // Leaving takes the same right as joining: without it a stranger could put any member it can name out of a group.
+    if (coordinator_shard(q.group_id) != m_shard || !may(*c, acl_op::read, acl_resource::group, q.group_id))
     {
-        resp.error_code = err::not_coordinator;
+        resp.error_code = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator : err::group_authorization_failed;
         respond(c, 13, v, corr, resp);
         return true;
     }
@@ -2979,6 +2980,9 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
             if (g)
                 for (const auto& [t, parts] : g->offsets)
                 {
+                    // Only the topics the client may describe, as Kafka leaves the others out of "all".
+                    if (!may(*c, acl_op::describe, acl_resource::topic, t))
+                        continue;
                     // From v10 a topic is answered by its id: one deleted since its offsets were committed has none.
                     const topic_meta* tm = v >= 10 ? m_topics.find(t) : nullptr;
                     if (v >= 10 && !tm)
@@ -3008,10 +3012,20 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
                         else
                             unknown = true;
                     }
+                const bool allowed = unknown || may(*c, acl_op::describe, acl_resource::topic, name);
                 for (const int32_t p : t.partition_indexes)
                 {
                     auto& pr = tr.partitions.emplace_back();
-                    entry(name, p, pr);
+                    if (allowed)
+                        entry(name, p, pr);
+                    else
+                    {
+                        pr.partition_index = p;
+                        pr.committed_offset = -1;
+                        pr.committed_leader_epoch = -1;
+                        pr.metadata_null = false;
+                        pr.error_code = err::topic_authorization_failed;
+                    }
                     if (unknown)
                         pr.error_code = err::unknown_topic_id;
                 }
@@ -3067,7 +3081,9 @@ bool stream_run::offset_delete(const std::shared_ptr<kconn>& c, int16_t v, int32
             pr.partition_index = p.partition_index;
             if (resp.error_code)
                 continue;
-            if (group_coordinator::subscribed_to(*g, t.name))
+            if (!may(*c, acl_op::read, acl_resource::topic, t.name))
+                pr.error_code = err::topic_authorization_failed;
+            else if (group_coordinator::subscribed_to(*g, t.name))
                 pr.error_code = err::group_subscribed_to_topic;
             else
             {
@@ -4606,6 +4622,8 @@ bool stream_run::describe_producers(const std::shared_ptr<kconn>& c, int16_t v, 
             partition* p = tm ? local(tm->name, pi) : nullptr;
             if (!tm)
                 pr.error_code = err::unknown_topic_or_partition;
+            else if (!may(*c, acl_op::read, acl_resource::topic, tm->name))
+                pr.error_code = err::topic_authorization_failed;
             else if (!p)
                 pr.error_code = err::not_leader_or_follower;
             else
