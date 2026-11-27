@@ -24499,7 +24499,15 @@ fusing their ranked lists by reciprocal rank),
 time. A scroll or point in time is read, searched and freed only with the credential that opened it, at most 500 of
 each are open (429 past them), a
 .B keep_alive
-is at most 24 hours (400 past it), and the open scrolls hold at most five million hits. The Query DSL:
+is at most 24 hours (400 past it), and the open scrolls hold at most five million hits. One
+.B _msearch
+takes at most 100 searches, as one
+.B /multi\-search
+of the Meilisearch API does, and one Typesense
+.B /multi_search
+50 (400 past them);
+.B GET /
+names the runtime and its version to a key, not to a request without one. The Query DSL:
 .BR match ,
 .BR match_phrase ,
 .BR match_phrase_prefix ,

@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Ten refusals are new, and a setup that relied on what they refuse needs a change:
+Fourteen refusals are new, and a setup that relied on what they refuse needs a change:
 
 - `create`, `edit` and `import` refuse a flag, a value or a field with a control character in it (a line break, a
   carriage return, an escape) and name it; an mcp runtime's `--instructions` keeps its line breaks. A proxy's
   `--health-path` with a space in it is refused as well;
+- a search runtime takes at most 100 searches in one `/multi-search` or `_msearch` request and 50 in a Typesense
+  `multi_search` (Typesense's own `limit_multi_searches`); a request with more is answered `400`;
+- the Elasticsearch API's `GET /` asks for a key where the runtime has keys, as `/version` of the Meilisearch API
+  does: a health check that read it without one is answered `401` and reads `/health` instead;
+- a search index that follows a storage or a mail runtime (`source=storage://`, `mail://`) gives an account its rights
+  there only where both runtimes name the same `--idp`: an account of another idp finds nothing;
+- a search key held to index patterns is held to them on `/render-template`, `POST /indexes/<uid>/fields` and
+  `GET /tasks/events` too, and `documents/edit` by a key that is not the master key edits only the documents its
+  `_acl` tokens open and leaves every `_acl` as it was;
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -144,6 +153,24 @@ file holding one keeps the lines read before it, as any refused file does.
   all before it, some five million comparisons for one request of 16 KiB.
 - **A request's head is read once while its body arrives** (idp, db, mcp, metrics, web, search): it was parsed again
   for each piece of the body, 256 times for a 4 MiB upload.
+- A search runtime's copy (`--replicate`) holds what its source holds: Elasticsearch aliases and index templates,
+  Typesense aliases and sets, dynamic search rules, the experimental features and live values reach it (and a
+  cluster's followers), a copy sent while tasks end is the source at one moment, the last page of an index read from
+  its files is no longer left out of a copy, a copy behind a rewritten task log is sent the indexes again after the
+  source's restart instead of tasks without their documents, and a copy refuses a write whatever its document is
+  called (`POST /logs/_doc/search` was taken).
+- A search worker killed at the wrong moment does a task once: `swap-indexes` whose directories were exchanged is not
+  exchanged back at the next start, a `documents/edit` whose changes the journal holds is not run over them again, a
+  task line appended behind a torn one is not lost, and under `--fsync always` the `202` that names a task is sent
+  once the task's line is on the disk. A cluster node under `--fsync interval` or `never` writes how far it ran the
+  log only behind the tasks it stands for.
+- A search answers within its bounds: a vector search no further than `pagination.maxTotalHits`, a negated phrase
+  within the search's cutoff, a page of `GET /indexes/<uid>/documents` within 64 MiB (it says the `limit` it kept),
+  a dump without the index in memory, `documents/edit` off the worker's loop; an index following a storage counts
+  in its total and its facets only the objects the asker may read; Elasticsearch Basic sign-in from this machine
+  is taken on every shard's connections; wrong `X-TYPESENSE-API-KEY` guesses are barred as wrong keys are.
+- A search sorted by a field puts in order only as many documents as its page takes, a hit that shows every field
+  goes out as its document is kept, and a key made through `/keys` is derived once, not at every request.
 - A search runtime's `tasks.log` is rewritten as it grows and the bodies finished tasks keep are bounded (64 MiB):
   it was never rewritten in normal running, so the log and the worker's memory kept every document ever sent, and
   a deleted document's text stayed on disk. The oldest finished tasks are forgotten past 100,000, as Meilisearch
