@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <unistd.h>
 
 #include "../../shared/dns/message.h"
 #include "../../shared/dns/wire.h"
@@ -24,6 +25,11 @@ namespace
 constexpr uint32_t ttl_s = 60;
 constexpr size_t most_pending = 256;
 constexpr int64_t forward_limit_ms = 3000;
+constexpr size_t most_clients = 32;
+constexpr int64_t client_idle_ms = 10000;
+constexpr size_t client_out_max = 1u << 20;
+// What an answer of the network's own names may take over TCP: every address of a name, far below it.
+constexpr size_t own_answer_max = 4096;
 
 sockaddr_storage storage_of(const ip_block& b, uint16_t port, socklen_t& len)
 {
@@ -109,6 +115,12 @@ bool stub_dns::open(const ip_block& v4, const ip_block& v6, std::string& why)
         m_ports.arm(*p);
         m_listen.push_back(std::move(p));
         m_own.push_back(*b);
+        if (!open_tcp(on, len, why))
+        {
+            close();
+            why = "TCP port 53 on " + block_text(*b, false) + ": " + why;
+            return false;
+        }
     }
     read_forwarders();
     return !m_listen.empty();
@@ -122,6 +134,320 @@ void stub_dns::close()
     for (auto& [id, q] : m_pending)
         m_ports.retire(std::move(q.io));
     m_pending.clear();
+    for (auto& l : m_tcp)
+    {
+        const bool out = l->armed && m_loop.submit_cancel_request(&l->req);
+        m_loop.close_fd(l->fd);
+        l->fd = -1;
+        if (out)
+            m_tcp_dying.push_back(std::move(l));
+    }
+    m_tcp.clear();
+    if (m_pool)
+        for (const auto& [ticket, p] : m_tcp_pending)
+            m_pool->cancel(ticket);
+    m_tcp_pending.clear();
+    std::vector<uint64_t> ids;
+    for (auto& [id, cl] : m_clients)
+    {
+        drop(*cl);
+        ids.push_back(id);
+    }
+    for (const uint64_t id : ids)
+        reap(id);
+}
+
+void stub_dns::stop()
+{
+    close();
+    if (m_pool)
+        m_pool->stop();
+}
+
+bool stub_dns::open_tcp(const sockaddr_storage& on, socklen_t len, std::string& why)
+{
+    // A blocking socket: the ring's accept waits on it, where a non-blocking one would answer "none yet" at once.
+    const int fd = ::socket(on.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int one = 1;
+    if (fd < 0 || ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+        (on.ss_family == AF_INET6 && ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) ||
+        ::bind(fd, reinterpret_cast<const sockaddr*>(&on), len) < 0 || ::listen(fd, 16) < 0)
+    {
+        why = std::strerror(errno);
+        if (fd >= 0)
+            ::close(fd);
+        return false;
+    }
+    auto l = std::make_unique<tcp_listener>();
+    l->fd = fd;
+    arm_accept(*l);
+    m_tcp.push_back(std::move(l));
+    return true;
+}
+
+void stub_dns::arm_accept(tcp_listener& l)
+{
+    if (l.armed || l.fd < 0)
+        return;
+    l.req = io_request{};
+    l.req.owner = m_handler;
+    l.req.type = op_accept;
+    l.req.fd = l.fd;
+    l.armed = m_loop.submit_accept(l.fd, nullptr, nullptr, &l.req);
+}
+
+void stub_dns::accepted(tcp_listener& l, int res)
+{
+    l.armed = false;
+    if (res >= 0)
+    {
+        if (m_clients.size() >= most_clients)
+            ::close(res);
+        else
+        {
+            const uint64_t id = m_next_client++;
+            auto cl = std::make_unique<tcp_client>();
+            cl->fd = res;
+            cl->heard_ms = wall::now_ms();
+            tcp_client& ref = *cl;
+            m_clients[id] = std::move(cl);
+            arm_read(ref);
+            reap(id);
+        }
+    }
+    // A refusal the kernel may repeat at once (no descriptor left) waits for the next tick.
+    if (res >= 0 || res == -ECONNABORTED || res == -EINTR)
+        arm_accept(l);
+}
+
+void stub_dns::arm_read(tcp_client& c)
+{
+    c.rd = io_request{};
+    c.rd.owner = m_handler;
+    c.rd.type = op_read;
+    c.rd.fd = c.fd;
+    c.rd.buffer = c.buf;
+    c.rd.length = sizeof c.buf;
+    c.reading = m_loop.submit_read(c.fd, c.buf, sizeof c.buf, &c.rd);
+    if (!c.reading)
+        drop(c);
+}
+
+void stub_dns::drop(tcp_client& c)
+{
+    if (c.dying)
+        return;
+    c.dying = true;
+    // What is out on it comes back at once, and the client is freed with the last of it.
+    if (::shutdown(c.fd, SHUT_RDWR) < 0) {}
+}
+
+void stub_dns::reap(uint64_t id)
+{
+    const auto it = m_clients.find(id);
+    if (it == m_clients.end() || !it->second->dying || it->second->reading || it->second->writing)
+        return;
+    m_loop.close_fd(it->second->fd);
+    m_clients.erase(it);
+}
+
+void stub_dns::heard(uint64_t id, int res)
+{
+    tcp_client& cl = *m_clients.find(id)->second;
+    cl.reading = false;
+    if (res <= 0)
+        drop(cl);
+    else if (!cl.dying)
+    {
+        cl.heard_ms = wall::now_ms();
+        cl.in.append(cl.buf, static_cast<size_t>(res));
+        size_t at = 0;
+        while (!cl.dying && cl.in.size() - at >= 2)
+        {
+            const size_t n = dns::rd16(reinterpret_cast<const uint8_t*>(cl.in.data() + at));
+            if (n < dns::header_len)
+            {
+                drop(cl);
+                break;
+            }
+            if (cl.in.size() - at - 2 < n)
+                break;
+            // A copy: what answers it may be written while the buffer it came in is still read.
+            const std::string msg(cl.in, at + 2, n);
+            at += 2 + n;
+            ++c.tcp;
+            serve(id, cl, msg);
+        }
+        cl.in.erase(0, at);
+        if (!cl.dying)
+            arm_read(cl);
+    }
+    reap(id);
+}
+
+void stub_dns::wrote(uint64_t id, int res)
+{
+    tcp_client& cl = *m_clients.find(id)->second;
+    cl.writing = false;
+    if (res <= 0)
+        drop(cl);
+    else if (!cl.dying)
+    {
+        cl.out.erase(0, static_cast<size_t>(res));
+        if (cl.out.empty())
+            cl.out.swap(cl.later);
+        if (!cl.out.empty())
+        {
+            cl.wr = io_request{};
+            cl.wr.owner = m_handler;
+            cl.wr.type = op_write;
+            cl.wr.fd = cl.fd;
+            cl.writing = m_loop.submit_write(cl.fd, cl.out.data(), static_cast<uint32_t>(cl.out.size()), &cl.wr);
+            if (!cl.writing)
+                drop(cl);
+        }
+    }
+    reap(id);
+}
+
+void stub_dns::send(tcp_client& cl, std::string_view msg)
+{
+    if (cl.dying || msg.size() > dns::max_message)
+        return;
+    std::string& to = cl.writing ? cl.later : cl.out;
+    if (to.size() + msg.size() + 2 > client_out_max)
+    {
+        // A client that asks and does not read.
+        drop(cl);
+        return;
+    }
+    char len[2];
+    dns::wr16(reinterpret_cast<uint8_t*>(len), static_cast<uint16_t>(msg.size()));
+    to.append(len, 2);
+    to.append(msg);
+    if (cl.writing)
+        return;
+    cl.wr = io_request{};
+    cl.wr.owner = m_handler;
+    cl.wr.type = op_write;
+    cl.wr.fd = cl.fd;
+    cl.writing = m_loop.submit_write(cl.fd, cl.out.data(), static_cast<uint32_t>(cl.out.size()), &cl.wr);
+    if (!cl.writing)
+        drop(cl);
+}
+
+void stub_dns::servfail(tcp_client& cl, std::string_view query)
+{
+    std::string r(query);
+    r[2] = static_cast<char>(0x80 | (r[2] & 0x79));
+    r[3] = static_cast<char>(0x80 | dns::rcode::SERVFAIL);
+    send(cl, r);
+}
+
+void stub_dns::serve(uint64_t id, tcp_client& cl, std::string_view msg)
+{
+    uint8_t buf[own_answer_max];
+    bool pass = false;
+    const size_t n = answer(msg, buf, sizeof buf, pass);
+    if (pass)
+        forward_tcp(id, cl, msg);
+    else if (n)
+        send(cl, std::string_view(reinterpret_cast<const char*>(buf), n));
+}
+
+void stub_dns::forward_tcp(uint64_t id, tcp_client& cl, std::string_view msg)
+{
+    if (!m_pool)
+        m_pool = std::make_unique<dns::upstream_pool>(
+            m_loop, m_handler, [this](uint64_t ticket, std::string_view answer) { tcp_answered(ticket, answer); });
+    if (!m_forwarders.empty() && m_tcp_pending.size() < most_pending)
+    {
+        dns::server to;
+        to.addr = m_forwarders[m_next % m_forwarders.size()];
+        to.len = len_of(to.addr);
+        to.kind = dns::upstream_kind::plain;
+        std::string q(msg);
+        // Under an ID of its own, as over UDP; one that is out on the connection already is drawn again.
+        for (int tries = 0; tries < 4; ++tries)
+        {
+            uint16_t own = 0;
+            if (!random_bytes(&own, sizeof own))
+                break;
+            dns::wr16(reinterpret_cast<uint8_t*>(q.data()), own);
+            const uint64_t ticket = m_next++;
+            if (!m_pool->send(ticket, to, reinterpret_cast<const uint8_t*>(q.data()), q.size()))
+                continue;
+            tcp_pending& p = m_tcp_pending[ticket];
+            p.client = id;
+            p.client_id = dns::rd16(reinterpret_cast<const uint8_t*>(msg.data()));
+            p.asked_ms = wall::now_ms();
+            p.query = std::string(msg);
+            ++cl.asked;
+            return;
+        }
+    }
+    ++c.forward_failed;
+    servfail(cl, msg);
+}
+
+void stub_dns::tcp_answered(uint64_t ticket, std::string_view msg)
+{
+    const auto it = m_tcp_pending.find(ticket);
+    if (it == m_tcp_pending.end())
+        return;
+    const tcp_pending p = std::move(it->second);
+    m_tcp_pending.erase(it);
+    const auto cit = m_clients.find(p.client);
+    if (cit == m_clients.end())
+        return;
+    tcp_client& cl = *cit->second;
+    if (cl.asked)
+        --cl.asked;
+    if (msg.size() < dns::header_len)
+    {
+        ++c.forward_failed;
+        servfail(cl, p.query);
+        return;
+    }
+    std::string back(msg);
+    dns::wr16(reinterpret_cast<uint8_t*>(back.data()), p.client_id);
+    send(cl, back);
+    ++c.forwarded;
+}
+
+bool stub_dns::on_cqe(io_request* req, struct io_uring_cqe* cqe)
+{
+    if (m_pool && m_pool->on_cqe(req, cqe))
+        return true;
+    for (auto& l : m_tcp)
+        if (req == &l->req)
+        {
+            accepted(*l, cqe->res);
+            return true;
+        }
+    for (auto it = m_tcp_dying.begin(); it != m_tcp_dying.end(); ++it)
+        if (req == &(*it)->req)
+        {
+            // A connection taken as the listener closed has nobody to serve it.
+            if (cqe->res >= 0)
+                ::close(cqe->res);
+            m_tcp_dying.erase(it);
+            return true;
+        }
+    for (auto& [id, cl] : m_clients)
+    {
+        if (req == &cl->rd)
+        {
+            heard(id, cqe->res);
+            return true;
+        }
+        if (req == &cl->wr)
+        {
+            wrote(id, cqe->res);
+            return true;
+        }
+    }
+    return false;
 }
 
 void stub_dns::read_forwarders()
@@ -193,30 +519,40 @@ void stub_dns::names(const netmap& m, const welcome& self)
 
 void stub_dns::query(net::udp_port& from, std::string_view bytes)
 {
+    uint8_t buf[512];
+    bool pass = false;
+    const size_t n = answer(bytes, buf, sizeof buf, pass);
+    if (pass)
+        forward(from, bytes);
+    else if (n && ::sendto(from.fd, buf, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&from.from),
+                           len_of(from.from)) < 0) {}
+}
+
+size_t stub_dns::answer(std::string_view bytes, uint8_t* buf, size_t cap, bool& pass)
+{
     const auto* q = reinterpret_cast<const uint8_t*>(bytes.data());
     dns::query_view v;
     const dns::query_verdict verdict = dns::read_query(q, bytes.size(), v);
     if (verdict == dns::query_verdict::drop)
-        return;
+        return 0;
     const std::string_view name = v.name();
     const bool ours = !m_suffix.empty() && dns::is_subdomain(name, m_suffix);
     const auto rev = m_reverse.find(std::string(name));
     if (verdict == dns::query_verdict::ok && !ours && rev == m_reverse.end())
     {
-        forward(from, bytes);
-        return;
+        pass = true;
+        return 0;
     }
-    uint8_t buf[512];
-    dns::writer w(buf, sizeof buf);
+    dns::writer w(buf, cap);
     // The header and the question as asked, then the answers.
-    w.put(q, v.question_end > sizeof buf ? 0 : v.question_end);
+    w.put(q, v.question_end > cap ? 0 : v.question_end);
     if (w.size() != v.question_end || verdict != dns::query_verdict::ok)
     {
         ++c.refused;
         w.resume(0);
         w.put(q, 12);
         if (w.size() < 12)
-            return;
+            return 0;
         buf[2] = static_cast<uint8_t>(0x80 | (q[2] & 0x79));
         buf[3] = verdict == dns::query_verdict::notimp ? dns::rcode::NOTIMP : dns::rcode::FORMERR;
         std::memset(buf + 4, 0, 8);
@@ -268,10 +604,7 @@ void stub_dns::query(net::udp_port& from, std::string_view bytes)
         }
         ++c.answered;
     }
-    if (w.overflowed())
-        return;
-    if (::sendto(from.fd, buf, w.size(), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&from.from),
-                 len_of(from.from)) < 0) {}
+    return w.overflowed() ? 0 : w.size();
 }
 
 void stub_dns::forward(net::udp_port& from, std::string_view bytes)
@@ -338,6 +671,36 @@ void stub_dns::tick(int64_t now_ms)
         }
         else
             ++it;
+    // The same three seconds for a question passed on over TCP, which is answered that the server failed.
+    for (auto it = m_tcp_pending.begin(); it != m_tcp_pending.end();)
+        if (now_ms - it->second.asked_ms > forward_limit_ms)
+        {
+            ++c.forward_failed;
+            m_pool->cancel(it->first);
+            if (const auto cit = m_clients.find(it->second.client); cit != m_clients.end())
+            {
+                if (cit->second->asked)
+                    --cit->second->asked;
+                servfail(*cit->second, it->second.query);
+            }
+            it = m_tcp_pending.erase(it);
+        }
+        else
+            ++it;
+    if (m_pool)
+        m_pool->tick(now_ms);
+    // A client with nothing asked for ten seconds, and a listener the kernel refused a connection on, armed again.
+    std::vector<uint64_t> ids;
+    for (auto& [id, cl] : m_clients)
+    {
+        if (!cl->asked && now_ms - cl->heard_ms > client_idle_ms)
+            drop(*cl);
+        ids.push_back(id);
+    }
+    for (const uint64_t id : ids)
+        reap(id);
+    for (auto& l : m_tcp)
+        arm_accept(*l);
 }
 
 }   // namespace socketley::mesh

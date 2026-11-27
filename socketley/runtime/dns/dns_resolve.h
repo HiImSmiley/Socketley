@@ -37,7 +37,7 @@
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
-#include "dns_upstream.h"
+#include "../../shared/dns/upstream_pool.h"
 #include "dns_zone.h"
 #include "../../shared/dns/doq.h"
 #include "../../shared/http/h3_client.h"

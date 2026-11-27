@@ -885,6 +885,7 @@ constexpr field mesh_fields[] = {
     gauge("filter_rules", "socketley_mesh_nft_rules", "Rules of the policy a node holds in nftables."),
     counter("dns_answered", "socketley_mesh_dns_queries_total", "Questions a node's stub answered from the network's names."),
     counter("dns_forwarded", "socketley_mesh_dns_forwarded_total", "Questions a node's stub passed on and had answered."),
+    counter("dns_tcp", "socketley_mesh_dns_tcp_total", "Questions a node's stub was asked over TCP."),
     counter("stun_asked", "socketley_mesh_stun_asked_total", "STUN binding requests a node sent from its WireGuard port."),
     gauge("nodes", "socketley_mesh_nodes", "Nodes a mesh coordination's registry holds."),
     gauge("nodes_online", "socketley_mesh_nodes_online", "Nodes a mesh coordination has a link to now."),

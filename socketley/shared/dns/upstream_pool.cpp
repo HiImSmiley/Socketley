@@ -1,11 +1,11 @@
-#include "dns_upstream.h"
+#include "upstream_pool.h"
 
-#include "../../shared/crypto/tls_context.h"
-#include "../../shared/dns/wire.h"
-#include "../../shared/http/doh.h"
-#include "../../shared/http/h2_client.h"
-#include "../../shared/util/logging.h"
-#include "../../shared/util/settings.h"
+#include "../crypto/tls_context.h"
+#include "wire.h"
+#include "../http/doh.h"
+#include "../http/h2_client.h"
+#include "../util/logging.h"
+#include "../util/settings.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

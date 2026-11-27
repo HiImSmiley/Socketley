@@ -154,7 +154,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_netfilter(loop, this),
-      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp)
+      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this)
 {
 }
 
@@ -337,7 +337,7 @@ void node_run::stop()
     for (auto& [id, s] : m_shims)
         m_udp.retire(std::move(s.io));
     m_shims.clear();
-    m_dns.close();
+    m_dns.stop();
     m_watch.close();
     m_resolvectl_queue.clear();
     if (m_child)
@@ -407,6 +407,8 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         m_watch.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
+        return;
+    if (m_dns.on_cqe(req, cqe))
         return;
     if (m_dial)
         m_dial->on_cqe(req, cqe);
@@ -1614,6 +1616,7 @@ std::string node_run::stats() const
            "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
+           "\ndns_tcp:" + std::to_string(m_dns.c.tcp) +
            "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" + std::to_string(m_advertised.size()) +
            "\nroutes_taken:" + std::to_string(m_routes_now.size()) + "\n" + peer_lines();
 }

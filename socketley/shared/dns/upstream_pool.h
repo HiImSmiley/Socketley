@@ -1,5 +1,5 @@
 #pragma once
-// A resolver's upstreams over a stream: DNS over TLS (tls://, RFC 7858), DNS over HTTPS (https://, RFC 8484, over
+// A resolver's upstreams over a stream, a mesh node's stub DNS its second user: DNS over TLS (tls://, RFC 7858), DNS over HTTPS (https://, RFC 8484, over
 // HTTP/2 where the server offers it and HTTP/1.1 where it does not), and plain DNS over TCP to an authority or a
 // forwarder (RFC 7766: kept and pipelined, answers matched by ID, not one connection a question). One connection to each, kept and
 // shared by every question to it at once: a DoT answer found by its ID, a DoH one by its stream or, over HTTP/1.1, by
@@ -12,8 +12,8 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "../../shared/dns/resolver.h"
-#include "../../shared/loop/event_loop.h"
+#include "resolver.h"
+#include "../loop/event_loop.h"
 
 class tls_context;
 typedef struct ssl_st SSL;

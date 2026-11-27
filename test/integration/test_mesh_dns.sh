@@ -2,13 +2,17 @@
 # suite: isolated -- its own user and network namespaces, daemon, socket, state directory and port window
 # Integration test: a mesh node's stub DNS on its own mesh address, and systemd-resolved told of it. Three nodes of one
 # coordination in this namespace; a fake resolvectl (SOCKETLEY_RESOLVECTL) writes down what it is asked, and refuses
-# for the interface sl-b; a fake nameserver stands for the one resolv.conf named before.
+# for the interface sl-b; a fake nameserver stands for the one resolv.conf named before, and cuts every answer short
+# over UDP, giving it whole over TCP.
 #
 # What each check would catch:
 #   * no stub, or one on the wrong address: dig @<the node's address> gets no answer
 #   * names not from the netmap: a.home.internal, b.home.internal or their AAAA wrong, a PTR without its name
 #   * a name under the suffix that no member has passed on rather than NXDOMAIN, which would leak it
 #   * other names not passed on, or the client's ID not given back: ext.example unanswered at the stub
+#   * an answer the server cut short lost: the stub deaf on TCP 53, or passing nothing on over TCP, so the client that
+#     asks again over TCP, as every resolver does on TC, has no answer; an answer of 3000 bytes cut at a read's size
+#   * a question over TCP left hanging when the server is gone, rather than answered SERVFAIL
 #   * resolved not told the interface's server, its domain and no default route, or told on --no-dns
 #   * a resolvectl that fails taken as done: the node saying it was told
 #   * a rename not followed: the new name not answered
@@ -49,7 +53,7 @@ daemon_isolate meshdns
 T=$SOCKETLEY_TMPD
 PC=$((SL_PORT_BASE + 1980)); PF=$((SL_PORT_BASE + 1981))
 unset SOCKETLEY_CONFIG
-python3 "$HERE/lib_fake_dns.py" "$PF" 0 normal ext.example=192.0.2.5 >/dev/null 2>&1 &
+python3 "$HERE/lib_fake_dns.py" "$PF" 0 tcponly ext.example=192.0.2.5 "big.example=TXT:$(printf 'x%.0s' $(seq 1 3000))" >/dev/null 2>&1 &
 FAKE=$!
 printf 'nameserver 127.0.0.1\noptions port:%s\n' "$PF" > "$T/resolv.conf"
 cat > "$T/resolvectl" <<EOF
@@ -85,7 +89,17 @@ check "AAAA: b's IPv6 address" '[ -n "$(q b.home.internal AAAA)" ] && [[ "$(q b.
 check "a PTR names the member" '[ "$(q -x "$AB")" = "b.home.internal." ]' "$(q -x "$AB")"
 st=$(dig +time=2 +tries=1 "@$AA" nosuch.home.internal 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
 check "a name under the suffix no member has is NXDOMAIN, not passed on" '[ "$st" = NXDOMAIN ]' "$st"
-check "another name is passed on to the server resolv.conf named" '[ "$(q ext.example)" = 192.0.2.5 ]' "$(q ext.example); $("$BIN" stats a | grep dns)"
+cut=$(dig +time=2 +tries=1 +notcp +ignore "@$AA" ext.example 2>&1)
+check "another name is passed on to the server resolv.conf named, and its answer cut short comes back cut" \
+    'grep -q "flags:.* tc" <<<"$cut" && grep -q "status: NOERROR" <<<"$cut"' "$cut; $("$BIN" stats a | grep dns)"
+check "asked again over TCP, as a client does on a cut answer, it is answered whole" '[ "$(q ext.example)" = 192.0.2.5 ]' \
+    "$(q ext.example); $("$BIN" stats a | grep dns)"
+check "the network's own names are answered over TCP too" '[ "$(q +tcp b.home.internal)" = "$AB" ]' "$(q +tcp b.home.internal)"
+big=$(q +tcp big.example TXT | tr -d '" \n' | wc -c)
+check "an answer of 3000 bytes comes whole over TCP" '[ "$big" -eq 3000 ]' "$big bytes"
+tcp=""
+for _ in $(seq 1 30); do tcp=$("$BIN" stats a | sed -n 's/^dns_tcp://p'); [ "${tcp:-0}" -ge 3 ] && break; sleep 0.1; done
+check "and the node counts what it was asked over TCP" '[ "${tcp:-0}" -ge 3 ]' "$("$BIN" stats a | grep dns)"
 
 told=""
 for _ in $(seq 1 50); do grep -q "default-route sl-a false" "$T/resolvectl.log" 2>/dev/null && told=1 && break; sleep 0.1; done
@@ -112,6 +126,10 @@ sleep 1.5
 u1=$("$BIN" stats home | sed -n 's/^map_updates://p')
 check "the rename costs a netmap for the two nodes that see another name, none for the renamed one" '[ $((u1 - u0)) -eq 2 ]' \
     "$u0 -> $u1; $("$BIN" stats home | grep map_)"
+
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+st=$(dig +time=5 +tries=1 +tcp "@$AA" gone.example 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
+check "with the server gone, a question over TCP is answered SERVFAIL, not left hanging" '[ "$st" = SERVFAIL ]' "$st"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
