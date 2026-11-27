@@ -19,6 +19,9 @@
 #include "../../shared/crypto/nacl_box.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/rtnl.h"
+#include "../../shared/util/capabilities.h"
+
+#include <linux/capability.h>
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -164,6 +167,13 @@ bool node_run::save_control(std::string& why)
 bool node_run::start(std::string& why)
 {
     m_loop.register_owner(this);
+    caps::mesh_caps_into_effect();
+    if (!caps::in_effect(CAP_NET_ADMIN))
+    {
+        why = "a mesh node needs CAP_NET_ADMIN for its interface, routes and rules, and CAP_NET_RAW for direct ways: run "
+              "the daemon as the packaged service, as root, or from a binary given `setcap cap_net_admin,cap_net_raw,cap_setpcap+p`";
+        return false;
+    }
     m_dir = state_dir(m_owner.get_name());
     if (!private_dir(m_dir, false))
     {

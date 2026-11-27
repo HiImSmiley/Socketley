@@ -52,6 +52,7 @@
 #include "../shared/util/transparent_string.h"
 #endif
 #include "../shared/util/image_trim.h"
+#include "../shared/util/capabilities.h"
 
 static int g_signal_write_fd = -1;
 
@@ -980,6 +981,10 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
                       (lo_shortcut.error() ? std::string(" (") + std::strerror(lo_shortcut.error()) + ")"
                                            : std::string())).c_str());
     }
+    // After the shortcut has attached and before any worker: CAP_NET_ADMIN and CAP_NET_RAW only for the mesh nodes.
+    if (const std::string kept = socketley::caps::keep_for_mesh_nodes(lo_mode != socketley::fast_lo_mode::off);
+        !kept.empty())
+        LOG_INFO(kept.c_str());
 
     // Experimental and opt-in: a daemon given --raft-listen that cannot run Raft
     // refuses to start rather than serve without the cluster it was asked for.

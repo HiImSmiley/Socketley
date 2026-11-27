@@ -3,6 +3,7 @@
 #include "../shared/util/log_ring.h"
 #include "../shared/net/fast_lo.h"
 #include "../shared/ipc/worker_env.h"
+#include "../shared/util/capabilities.h"
 
 #include "../shared/ipc/peer_link.h"
 #include "../shared/ipc/send_link.h"
@@ -700,6 +701,9 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
     const socketley::worker_env child_env(cfg.type == runtime_cache, {{"SOCKETLEY_RING_FACTS", ring_facts}});
     // Its stderr through a pipe of its own, so the daemon's recent log knows which runtime wrote each line.
     const int log_fd = log_ring::worker_pipe(cfg.name);
+    // A mesh node's worker is the one given CAP_NET_ADMIN and CAP_NET_RAW, decided here since the child only makes calls.
+    const socketley::caps::child_plan child_caps =
+        socketley::caps::plan_for_worker(cfg.type == runtime_mesh && cfg.mesh_mode == 1, m_exec_path.c_str());
 
     // The line this child's callbacks are watched through, made once and zeroed for every child, and not fatal when
     // it cannot be made: that child then watches itself and keeps its compiler closed under a limit.
@@ -791,6 +795,8 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
             if (devnull > 2)
                 ::close(devnull);
         }
+
+        socketley::caps::apply_in_child(child_caps);
 
         const char* path = m_exec_path.c_str();
         char* const argv[] = { const_cast<char*>(path),
