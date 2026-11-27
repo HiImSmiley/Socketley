@@ -2135,3 +2135,33 @@ TEST_CASE("live fields: a change flips a document's value without a new view, a 
             counts[value] = n;
     CHECK(counts == (std::map<std::string, uint64_t>{{"false", 1}, {"true", 1}}));
 }
+
+TEST_CASE("segments past the bound are merged though no two neighbours are of like size")
+{
+    // One of 100 documents, then 1, 8, 1: no run whose largest is at most four times its smallest.
+    std::string why;
+    search_index::options o;
+    o.max_segments = 3;
+    auto ix = search_index::create(o, std::string("id"), why);
+    REQUIRE(ix);
+    int next = 0;
+    for (const int n : {100, 1, 8, 1})
+    {
+        std::vector<std::string> docs;
+        for (int i = 0; i < n; ++i, ++next)
+            docs.push_back("{\"id\":\"" + std::to_string(next) + "\",\"t\":\"k" + std::to_string(next) + " common\"}");
+        add(*ix, docs);
+    }
+    REQUIRE(ix->current()->segs.size() == 4);
+    auto m = ix->plan_merge();
+    REQUIRE(m);
+    REQUIRE(m->ok);
+    // The cheapest run: the small ones, never the hundred.
+    CHECK(m->sources.size() >= 2);
+    for (const auto& src : m->sources)
+        CHECK(src->size() < 100);
+    ix->publish_merge(*m);
+    CHECK(ix->current()->segs.size() <= 3);
+    CHECK(ix->current()->size() == 110);
+    CHECK(ids(*ix->current(), q("k105 ")) == v{"105"});
+}

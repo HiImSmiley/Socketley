@@ -1595,34 +1595,40 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
     else if (v.segs.size() <= m_opts.max_segments)
         return std::nullopt;
     // A tiered choice: the run of neighbouring disk segments of like size (the largest at most four times the
-    // smallest) that costs least per segment taken away, up to ten at once; past twice the bound any run of the
-    // smallest, so the count comes down whatever the sizes.
-    const bool any_size = v.segs.size() > 2 * m_opts.max_segments;
+    // smallest) that costs least per segment taken away, up to ten at once; past twice the bound, or where no run of
+    // like sizes exists (100000 8 56 8 56 11 ...), any run of the smallest, so the count comes down whatever the sizes.
     double best_cost = 0;
-    for (size_t i = 0; !whole && i < v.segs.size(); ++i)
+    const auto choose = [&](bool any_size)
     {
-        size_t n = 0, lo = SIZE_MAX, hi = 0;
-        for (size_t w = 1; w <= 10 && i + w <= v.segs.size(); ++w)
+        for (size_t i = 0; i < v.segs.size(); ++i)
         {
-            const size_t k = i + w - 1;
-            if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
-                break;
-            const size_t sz = std::max<size_t>(v.segs[k]->size(), 1);
-            n += sz;
-            lo = std::min(lo, sz);
-            hi = std::max(hi, sz);
-            if (w < 2 || (!any_size && hi > 4 * lo))
-                continue;
-            const double cost = static_cast<double>(n) / static_cast<double>(w - 1);
-            if (best_docs == SIZE_MAX || cost < best_cost)
+            size_t n = 0, lo = SIZE_MAX, hi = 0;
+            for (size_t w = 1; w <= 10 && i + w <= v.segs.size(); ++w)
             {
-                best_cost = cost;
-                best_docs = n;
-                best = i;
-                width = w;
+                const size_t k = i + w - 1;
+                if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+                    break;
+                const size_t sz = std::max<size_t>(v.segs[k]->size(), 1);
+                n += sz;
+                lo = std::min(lo, sz);
+                hi = std::max(hi, sz);
+                if (w < 2 || (!any_size && hi > 4 * lo))
+                    continue;
+                const double cost = static_cast<double>(n) / static_cast<double>(w - 1);
+                if (best_docs == SIZE_MAX || cost < best_cost)
+                {
+                    best_cost = cost;
+                    best_docs = n;
+                    best = i;
+                    width = w;
+                }
             }
         }
-    }
+    };
+    if (!whole)
+        choose(v.segs.size() > 2 * m_opts.max_segments);
+    if (!whole && best_docs == SIZE_MAX)
+        choose(true);
     if (best_docs == SIZE_MAX)
         return std::nullopt;
     std::vector<std::shared_ptr<const segment>> parts(v.segs.begin() + static_cast<ptrdiff_t>(best),
