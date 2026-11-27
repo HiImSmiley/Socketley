@@ -6151,12 +6151,20 @@ void connection::took_write_time(open& o)
         return;
     int64_t ft = 0;
     uint8_t sub = 0;
+    const fs::share* sh = share_of(o);
     // Its own staging's, else that of another open of the file on this shard.
-    if (!(o.staging && o.staging->mtime_ft(ft, sub)))
-        if (const fs::share* sh = share_of(o); !sh || !m_store.live_mtime(*sh, o.key, ft, sub))
-            return;
-    o.n.mtime_ms = fs::ms_of_filetime_floor(ft, &o.n.mtime_sub_ns);
-    o.n.mtime_sub_ns += sub;
+    if ((o.staging && o.staging->mtime_ft(ft, sub)) || (sh && m_store.live_mtime(*sh, o.key, ft, sub)))
+    {
+        o.n.mtime_ms = fs::ms_of_filetime_floor(ft, &o.n.mtime_sub_ns);
+        o.n.mtime_sub_ns += sub;
+    }
+    // A change that was no write (an allocation size set) moved the change time alone: the later of it and the
+    // modify time, on every handle (smbtorture smb2.timestamps.modern_write_time_update-2).
+    if (int64_t ct = 0; (o.staging && o.staging->ctime_ft(ct)) || (sh && m_store.live_ctime(*sh, o.key, ct)))
+    {
+        o.n.changed_ft = std::max(ct, fs::filetime_of_ms_sub(o.n.mtime_ms, o.n.mtime_sub_ns));
+        o.n.times_set |= fs::time_changed;
+    }
 }
 
 void connection::do_flush(uint64_t vid, reply r)
@@ -7159,14 +7167,50 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             r(status::success, build_set_info());
             return;
         case fi_allocation:
+        {
             // Kept as the open's reservation, which its queries answer (no space is held); it breaks what other
-            // clients cache as a change of size does (MS-FSA 2.1.4.12; smbtorture smb2.oplock.batch12).
-            if (q.buffer.size() >= 8 && o->writable && !o->directory)
-                o->allocation = (le64(q.buffer, 0) + 4095) & ~uint64_t{4095};
-            if (o->handle && o->writable && !o->directory)
-                o->handle->changed(fs::break_cause::setinfo);
-            r(status::success, build_set_info());
+            // clients cache as a change of size does (MS-FSA 2.1.4.12; smbtorture smb2.oplock.batch12), moves the
+            // file's change time, and one below the file's size cuts the file to it (MS-FSA 2.1.5.14.1).
+            if (q.buffer.size() < 8 || !o->writable || o->directory)
+            {
+                r(status::success, build_set_info());
+                return;
+            }
+            const uint64_t alloc = le64(q.buffer, 0);
+            o->allocation = (alloc + 4095) & ~uint64_t{4095};
+            staged(vid, [this, alive, vid, alloc, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                open* p = open_of(vid);
+                if (st != status::success || !p)
+                {
+                    r(p ? st : status::file_closed, {});
+                    return;
+                }
+                if (p->handle)
+                    p->handle->changed(fs::break_cause::setinfo);
+                if (alloc >= p->staging->size())
+                {
+                    p->staging->attr_changed();
+                    took_write_time(*p);
+                    r(status::success, build_set_info());
+                    return;
+                }
+                p->dirty = true;
+                hold_write_time(*p);
+                p->staging->truncate(alloc, [this, alive, vid, r](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    if (open* o2 = e == fs::fs_err::ok ? open_of(vid) : nullptr)
+                        wrote_through(*o2);
+                    r(e == fs::fs_err::ok ? status::success : status::disk_full,
+                      e == fs::fs_err::ok ? build_set_info() : std::string{});
+                });
+            });
             return;
+        }
         case fi_end_of_file:
         {
             if (q.buffer.size() < 8 || !o->writable || o->directory)

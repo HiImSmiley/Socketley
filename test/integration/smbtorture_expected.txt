@@ -52,7 +52,6 @@ smb2.streams.rename2	not built: a named stream is not renamed
 smb2.streams.attributes2	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code: whether a stream's attributes read as its file's when asked is a matter of timing (the drive keeps a stream's bytes only)
 smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code (a file's delete meets its streams' opens since then): the order its closes reach shard 0 in decides
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
-smb2.timestamps.modern_write_time_update-2	the change time moved on its own by an allocation-size change (step 4) is not kept: it follows the write time unless a client set one
 smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): a Samba quirk, Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it

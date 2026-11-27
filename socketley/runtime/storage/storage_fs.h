@@ -47,6 +47,7 @@ public:
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
     bool live_mtime(const fs::share& s, const std::string& key, int64_t& ft, uint8_t& sub) override;
+    bool live_ctime(const fs::share& s, const std::string& key, int64_t& ft) override;
     void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
     void set_link(const fs::who& w, const fs::share& s, std::string key, std::string target,
                   std::function<void(fs::fs_err)> cb) override;

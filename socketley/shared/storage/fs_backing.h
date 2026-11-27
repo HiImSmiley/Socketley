@@ -266,6 +266,14 @@ public:
     virtual void time_moved() {}
     // The file's modify time held at `ft`: a handle's that fixed it, its own writes after leaving it there.
     virtual void time_is(int64_t ft, uint8_t sub) { (void)ft, (void)sub; }
+    // Something of the file changed that is no write (its allocation): its change time is now, its modify time as
+    // it was; and that change time, false for none.
+    virtual void attr_changed() {}
+    virtual bool ctime_ft(int64_t& ft) const
+    {
+        (void)ft;
+        return false;
+    }
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
     // The same into the `len` bytes at `dst`, which outlive the call: how many it read, 0 past the end.
     virtual void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)
@@ -531,6 +539,12 @@ public:
     virtual bool live_mtime(const share& s, const std::string& key, int64_t& ft, uint8_t& sub)
     {
         (void)s, (void)key, (void)ft, (void)sub;
+        return false;
+    }
+    // The same for its change time (staging::ctime_ft).
+    virtual bool live_ctime(const share& s, const std::string& key, int64_t& ft)
+    {
+        (void)s, (void)key, (void)ft;
         return false;
     }
     // ─── Versions (fs_versions) ─────────────────────────────────────────────

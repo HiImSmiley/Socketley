@@ -283,6 +283,12 @@ public:
     uint64_t size() const override { return m_size; }
     void time_moved() override { m_client_mtime_set = false; }
     void time_is(int64_t ft, uint8_t sub) override { take_mtime(ft, sub); }
+    void attr_changed() override { m_changed_ft = fs::filetime_of_ms_sub(static_cast<int64_t>(m_run.m_store.now_ms())); }
+    bool ctime_ft(int64_t& ft) const override
+    {
+        ft = m_changed_ft;
+        return m_changed_ft != 0;
+    }
     bool mtime_ft(int64_t& ft, uint8_t& sub) const override
     {
         if (m_client_mtime_set)
@@ -2984,6 +2990,8 @@ private:
     bool         m_client_mtime_set{false};
     // When its last write or size change was (ns since 1970), 0 before any: the time a stat shows of it (mtime_ns).
     int64_t      m_written_ns{0};
+    // When something of it that is no write last changed (attr_changed), a FILETIME, 0 before any.
+    int64_t      m_changed_ft{0};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
@@ -5111,7 +5119,7 @@ void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string 
             if (e == fs::fs_err::ok)
             {
                 m_run.fs_attrs_changed(s.bucket, key);
-                m_run.fs_folder_touched(s.bucket, key, w.parent_lease);
+                m_run.fs_folder_touched(s.bucket, key, w.parent_lease, fs::break_cause::setinfo, fs::break_proto_of(w.protocol));
             }
             if (attributes && s.audit)
             {
@@ -5171,12 +5179,12 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
     ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value_of_filetime(written_ft, written_sub);
     ch.who   = m_run.origin_of(*c);
     m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
-                                [this, bucket = s.bucket, key, live, cb, parent = w.parent_lease](st r, std::string)
+                                [this, bucket = s.bucket, key, live, cb, parent = w.parent_lease, proto = fs::break_proto_of(w.protocol)](st r, std::string)
     {
         if (r == st::ok)
         {
             m_run.fs_attrs_changed(bucket, key);
-            m_run.fs_folder_touched(bucket, key, parent);
+            m_run.fs_folder_touched(bucket, key, parent, fs::break_cause::setinfo, proto);
         }
         // A file made here and not committed yet has no object for the header: its staging holds the time.
         if (live && r == st::no_such_key)
@@ -5219,7 +5227,7 @@ void storage_backing::set_times(const fs::who& w, const fs::share& s, std::strin
         [this, w, s, key, t, live, cb](st r, std::string)
     {
         if (r == st::ok)
-            m_run.fs_folder_touched(s.bucket, key, w.parent_lease);
+            m_run.fs_folder_touched(s.bucket, key, w.parent_lease, fs::break_cause::setinfo, fs::break_proto_of(w.protocol));
         // A file made here and not committed yet has no object for the header: its staging holds the times.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);
@@ -5726,6 +5734,12 @@ bool storage_backing::live_mtime(const fs::share& s, const std::string& key, int
     return live && !live->settled() && live->mtime_ft(ft, sub);
 }
 
+bool storage_backing::live_ctime(const fs::share& s, const std::string& key, int64_t& ft)
+{
+    const auto live = m_run.live_staging(s.bucket, key);
+    return live && !live->settled() && live->ctime_ft(ft);
+}
+
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
 {
     if (!key.empty() && key.back() == '/')
@@ -5773,6 +5787,12 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
                     n.mtime_sub_ns = static_cast<uint32_t>(ns - n.mtime_ms * 1000000);
                     // The change attribute's time: never older than the object's, a time set back included.
                     n.version_ms = std::max(n.version_ms, n.mtime_ms);
+                }
+                // A change of it that was no write (its allocation): the later of that and its modify time.
+                if (int64_t ct = 0; live->ctime_ft(ct))
+                {
+                    n.changed_ft = std::max(ct, fs::filetime_of_ms_sub(n.mtime_ms, n.mtime_sub_ns));
+                    n.times_set |= fs::time_changed;
                 }
             }
             if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
