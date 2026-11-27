@@ -4002,10 +4002,36 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
     k::DeleteRecordsRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
-    k::DeleteRecordsResponse resp;
+    auto resp = std::make_shared<k::DeleteRecordsResponse>();
+    // The records before `before` deleted from a partition led here, its answer filled in.
+    const auto purge = [this](const std::string& topic, int32_t index, int64_t before,
+                              k::DeleteRecordsResponse::DeleteRecordsPartitionResult& pr) {
+        partition* part = local(topic, index);
+        if (!part || !part->leader)
+            pr.error_code = err::not_leader_or_follower;
+        else if (!part->log->delete_before(before == -1 ? part->log->high_watermark() : before))
+            pr.error_code = err::offset_out_of_range;
+        else
+        {
+            part->log->retain(now_ms());
+            pr.low_watermark = part->log->start();
+        }
+    };
+    // Without --acl, a client that is no admin may still purge a Streams group's repartition topic as the group's own
+    // member, which the group's coordinator decides (streams_may_purge): asked there, each group the name could be of.
+    struct asked
+    {
+        size_t t, p;
+        std::string topic;
+        int32_t index;
+        int64_t before;
+        bool allowed{false};
+    };
+    auto asks = std::make_shared<std::vector<asked>>();
+    const bool no_acl = m_owner.get_acl().empty() && !c->admin && !c->idp_admin;
     for (const auto& t : q.topics)
     {
-        auto& tr = resp.topics.emplace_back();
+        auto& tr = resp->topics.emplace_back();
         tr.name = t.name;
         const topic_meta* tm = m_topics.find(t.name);
         for (const auto& p : t.partitions)
@@ -4016,21 +4042,86 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
             partition* part = tm ? local(tm->name, p.partition_index) : nullptr;
             if (!tm)
                 pr.error_code = err::unknown_topic_or_partition;
+            else if (no_acl && tm->name.ends_with("-repartition") && (!part || !part->leader))
+                pr.error_code = err::not_leader_or_follower;   // asked again at its leader, where it is decided
+            else if (no_acl && tm->name.ends_with("-repartition"))
+                asks->push_back({resp->topics.size() - 1, tr.partitions.size() - 1, tm->name, p.partition_index,
+                                 p.offset == -1 ? part->log->high_watermark() : p.offset});
             else if (!administers(*c, acl_op::del, acl_resource::topic, tm->name))
                 pr.error_code = err::topic_authorization_failed;
-            else if (!part || !part->leader)
-                pr.error_code = err::not_leader_or_follower;
-            else if (!part->log->delete_before(p.offset == -1 ? part->log->high_watermark() : p.offset))
-                pr.error_code = err::offset_out_of_range;
             else
-            {
-                part->log->retain(now_ms());
-                pr.low_watermark = part->log->start();
-            }
+                purge(tm->name, p.partition_index, p.offset, pr);
         }
     }
-    respond(c, 21, v, corr, resp);
-    return true;
+    if (asks->empty())
+    {
+        respond(c, 21, v, corr, *resp);
+        return true;
+    }
+    // Each group the topic could be of: <application.id>-<name>-repartition, the application id up to any '-'.
+    std::vector<std::pair<size_t, std::string>> questions;
+    for (size_t i = 0; i < asks->size(); ++i)
+    {
+        const std::string& topic = (*asks)[i].topic;
+        const size_t end = topic.size() - std::string_view("-repartition").size();
+        for (size_t dash = topic.find('-'); dash != std::string::npos && dash < end; dash = topic.find('-', dash + 1))
+            if (dash > 0)
+                questions.emplace_back(i, topic.substr(0, dash));
+    }
+    auto pending = std::make_shared<size_t>(questions.size());
+    std::weak_ptr<kconn> weak = c;
+    const std::string principal = c->principal;
+    const std::string host = peer_text(c->peer);   // as host_of() gives a member's client_host
+    // The answer once every group asked has said: the allowed partitions purged, the others refused as before.
+    const auto settle = [this, alive = m_alive, weak, v, corr, resp, asks, purge]() {
+        if (!*alive)
+            return;
+        for (auto& a : *asks)
+        {
+            auto& pr = resp->topics[a.t].partitions[a.p];
+            if (a.allowed)
+                purge(a.topic, a.index, a.before, pr);
+            else
+            {
+                audit("refused", "topic:" + a.topic, false);
+                pr.error_code = err::topic_authorization_failed;
+            }
+        }
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        respond(cc, 21, v, corr, *resp);
+        finish(cc);
+    };
+    if (questions.empty())
+    {
+        settle();
+        return false;
+    }
+    for (const auto& [i, gid] : questions)
+    {
+        const asked& a = (*asks)[i];
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::streams_purge));
+        w.bytes(gid);
+        w.bytes(a.topic);
+        w.u32(static_cast<uint32_t>(a.index));
+        w.u64(static_cast<uint64_t>(a.before));
+        w.bytes(principal);
+        w.bytes(host);
+        const int32_t broker = m_clustered ? coordinator_broker("__consumer_offsets", gid) : broker_id(coordinator_shard(gid));
+        const auto said = [asks, pending, settle, i](bool ok, std::string_view answer) {
+            if (ok && answer == "ok")
+                (*asks)[i].allowed = true;
+            if (--*pending == 0)
+                settle();
+        };
+        if (broker < 0)
+            said(false, {});
+        else
+            ask_broker(broker, w.take(), said);
+    }
+    return false;
 }
 
 bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)

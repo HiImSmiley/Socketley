@@ -265,6 +265,7 @@ bool stream_run::streams_group_heartbeat(const std::shared_ptr<kconn>& c, int16_
     m.last_heard_ms = now;
     m.client_id = c->client_id;
     m.client_host = host_of(c->peer);
+    m.principal = c->principal;
     m.topology_epoch = g.topo.epoch;
     if (q.rebalance_timeout_ms > 0)
         m.rebalance_timeout_ms = q.rebalance_timeout_ms;
@@ -485,6 +486,46 @@ void stream_run::streams_tick(int64_t now_ms)
         if (g.members.empty())
             g.shutdown = false;
     }
+}
+
+std::string stream_run::streams_may_purge(const std::string& gid, const std::string& topic, int32_t part, int64_t before,
+                                          std::string_view principal, std::string_view host) const
+{
+    // Without --acl, DeleteRecords is an admin's but for this one case, in which Kafka Streams purges what its group
+    // has read of its own repartition topic (repartition.purge.interval.ms): every condition holds, or it is refused.
+    if (coordinator_shard(gid) != m_shard)
+        return "no: not the group's coordinator";
+    const group* g = m_groups.find(gid);
+    if (!g || g->kind != group_kind::streams || !g->sg)
+        return "no: no Streams group " + gid;
+    // The group's own repartition topic by name, <application.id>-<name>-repartition; a changelog is compacted and
+    // never purged, and stays an admin's.
+    const std::string prefix = gid + "-";
+    if (topic.size() <= prefix.size() + std::string_view("-repartition").size() || !topic.starts_with(prefix) ||
+        !topic.ends_with("-repartition"))
+        return "no: not named as a repartition topic of the group";
+    // In the topology the group registered.
+    bool listed = false;
+    if (g->sg->has_topology)
+        for (const auto& sub : g->sg->topo.subs)
+            for (const auto& ti : sub.repartition_sources)
+                listed = listed || ti.name == topic;
+    if (!listed)
+        return "no: not a repartition topic of the group's topology";
+    // Asked by a member of the group now, signed in as it is and from where it is.
+    bool member = false;
+    for (const auto& [id, m] : g->sg->members)
+        member = member || (m.principal == principal && m.client_host == host);
+    if (!member)
+        return "no: no member of the group signed in as the asker from its address";
+    // And nothing the group has not read itself.
+    const auto t = g->offsets.find(topic);
+    const auto c = t == g->offsets.end() ? decltype(t->second.end()){} : t->second.find(part);
+    if (t == g->offsets.end() || c == t->second.end() || c->second.offset < 0)
+        return "no: the group has committed nothing on the partition";
+    if (before > c->second.offset)
+        return "no: past the group's committed offset";
+    return "ok";
 }
 
 }   // namespace socketley::stream

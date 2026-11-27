@@ -83,6 +83,8 @@ enum class verb : uint8_t
                               // "part <g>\t<topic>/<p>\t<start>\t<in flight>\t<acquired>\t<archived>" for its share-partitions
     nats_ws = 68,             // u8 op, u32 shard, u64 conn, bytes -> "ok": NATS over --web's WebSocket between a shard
                               // and shard 0 (1 open with the peer, 2 bytes in, 3 closed; 4 bytes out, 5 close)
+    streams_purge = 69,       // group, topic, u32 partition, u64 offset, principal, host -> "ok" or "no: ...": at a
+                              // Streams group's coordinator, whether its member may DeleteRecords on its repartition topic
     web_consumer = 120,       // principal, flag admin, peer, method, path, query, body, accept, content type, flag keep
                               // alive, cors -> the whole HTTP answer of a REST consumer instance kept on this shard
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
@@ -100,7 +102,7 @@ constexpr bool internal_verb(verb v)
         case verb::shard_load: case verb::lease: case verb::relay: case verb::txn_allow: case verb::txn_marker:
         case verb::txn_group_marker: case verb::txn_topic: case verb::internal_topic: case verb::share_state_read:
         case verb::share_state_write: case verb::share_reset: case verb::txn_add: case verb::replica_sizes:
-        case verb::node_sizes:
+        case verb::node_sizes: case verb::streams_purge:
             return true;
         default:
             return false;

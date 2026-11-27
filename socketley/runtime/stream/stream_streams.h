@@ -43,6 +43,8 @@ struct topology
 struct member
 {
     std::string id, instance_id, rack_id, client_id, client_host, process_id, host;
+    // The login its heartbeats came with: a DeleteRecords on the group's repartition topic is its own under it.
+    std::string principal;
     uint16_t port{0};
     std::vector<std::pair<std::string, std::string>> tags;
     int32_t epoch{0}, previous_epoch{-1}, topology_epoch{0}, rebalance_timeout_ms{300000};

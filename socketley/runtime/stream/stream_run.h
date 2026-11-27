@@ -1505,6 +1505,10 @@ private:
     // Kafka Streams groups (P4, KIP-1071) at their coordinator.
     bool streams_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool streams_group_describe(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    // Whether DeleteRecords before `before` on `topic`/`part` is a Streams group's own purge of its repartition topic,
+    // asked at the group's coordinator: "ok", or "no: " and the condition that failed.
+    std::string streams_may_purge(const std::string& gid, const std::string& topic, int32_t part, int64_t before,
+                                  std::string_view principal, std::string_view host) const;
     // Members silent past the session leave; groups whose internal topics are still missing ask for them again.
     void streams_tick(int64_t now_ms);
     // A group's topology laid against the topics: tasks counted, missing internal topics asked of shard 0, and a

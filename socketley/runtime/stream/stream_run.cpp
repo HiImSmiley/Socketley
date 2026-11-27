@@ -5099,6 +5099,17 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             }
             return answer(out);
         }
+        case verb::streams_purge:
+        {
+            std::string topic, principal, host;
+            uint32_t part = 0;
+            uint64_t before = 0;
+            if (!r.bytes(name, 255) || !r.bytes(topic, 255) || !r.u32(part) || !r.u64(before) ||
+                !r.bytes(principal, 32767) || !r.bytes(host, 255))
+                return answer("error: the command is cut off");
+            return answer(streams_may_purge(name, topic, static_cast<int32_t>(part), static_cast<int64_t>(before),
+                                            principal, host));
+        }
         case verb::share_groups:
         {
             if (!r.bytes(name, 255))
