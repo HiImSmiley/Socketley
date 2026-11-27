@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,6 +26,8 @@ constexpr std::string_view content_type = "protobuf:dnstap.Dnstap";
 constexpr uint32_t ctl_accept = 1, ctl_start = 2, ctl_stop = 3, ctl_ready = 4, ctl_finish = 5;
 constexpr uint32_t field_content_type = 1;
 constexpr size_t max_queue = 16384;
+// And in bytes: a frame is up to two messages of 64 KiB, so the count alone let a stalled receiver hold a gigabyte.
+constexpr size_t max_queue_bytes = size_t(32) << 20;
 
 void put_be32(std::string& o, uint32_t v)
 {
@@ -193,11 +197,12 @@ void dnstap_writer::client(bool response, const sockaddr_storage& client, proto 
     frame += msg;
     {
         std::lock_guard g(m_mu);
-        if (m_queue.size() >= max_queue)
+        if (m_queue.size() >= max_queue || m_queued + frame.size() > max_queue_bytes)
         {
             ++m_c.dropped;
             return;
         }
+        m_queued += frame.size();
         m_queue.push_back(std::move(frame));
     }
     m_cv.notify_one();
@@ -220,7 +225,11 @@ void dnstap_writer::run()
         if (fd < 0 || path.size() >= sizeof a.sun_path)
             return false;
         std::memcpy(a.sun_path, path.data(), path.size());
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0)
+        // A receiver that stops reading fails the write after this long, so the frames behind it are dropped and a
+        // stop is not held for good.
+        const timeval patience{2, 0};
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience) != 0 ||
+            ::connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0)
             return false;
         // The bidirectional handshake: READY, the receiver's ACCEPT, then START.
         return write_all(fd, control(ctl_ready, true)) && read_control(fd) == ctl_accept &&
@@ -243,6 +252,7 @@ void dnstap_writer::run()
             std::unique_lock g(m_mu);
             m_cv.wait_for(g, std::chrono::milliseconds(500), [&] { return m_stop || !m_queue.empty(); });
             batch.swap(m_queue);
+            m_queued = 0;
             stopping = m_stop;
         }
         if (fd < 0 && !batch.empty() && std::chrono::steady_clock::now() >= next_try)

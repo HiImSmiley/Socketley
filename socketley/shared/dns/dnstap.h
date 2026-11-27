@@ -61,6 +61,8 @@ private:
     std::mutex m_mu;
     std::condition_variable m_cv;
     std::deque<std::string> m_queue;
+    // The bytes of m_queue.
+    size_t m_queued{0};
     bool m_stop{false};
     counters m_c;
 };

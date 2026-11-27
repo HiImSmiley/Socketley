@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 
 namespace socketley::dns::zone_probe
@@ -141,8 +142,13 @@ std::string ask(const std::string& host, const std::string& port, const std::str
         if (::send(fd, q.data(), q.size(), 0) < 0)
             break;
         pollfd pfd{fd, POLLIN, 0};
-        while (::poll(&pfd, 1, 3000) > 0)
+        // Three seconds for the attempt, not for each datagram: ones that are no answer do not keep it waiting.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (;;)
         {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+            if (left <= 0 || ::poll(&pfd, 1, static_cast<int>(left)) <= 0)
+                break;
             char buf[4096];
             const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
             if (n < 0)
