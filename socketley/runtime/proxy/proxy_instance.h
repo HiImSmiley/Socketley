@@ -144,6 +144,8 @@ struct proxy_exchange
     // 15.2.2): a 101 to anything else is a backend switching to a protocol nobody asked for, and taking it as a
     // switch made the rest of the connection a byte relay past every check this proxy runs per request.
     bool upgrade_offered{false};
+    // The answer ended short of the length its backend framed it by, which a stream says with a reset and not an end.
+    bool answer_cut{false};
 
     // The client's half-close has been passed on with shutdown(SHUT_WR), a
     // flag because the call has to happen exactly once and every path asks
@@ -1135,6 +1137,13 @@ private:
     // waiting on it and the ordinary path goes on.
     bool refuse_desynced_answer(proxy_backend_connection* bconn, int bfd);
     bool refuse_unoffered_switch(proxy_backend_connection* bconn, int bfd, bool first_bytes);
+    // An answer whose head or chunk framing no two readers frame alike: 502 while none of it has reached the client,
+    // else the pair ends as a cut answer.
+    [[gnu::cold, gnu::noinline]] void refuse_malformed_answer(proxy_backend_connection* bconn, int bfd,
+                                                              bool first_bytes);
+    // The backend's close ended a stream's answer: END_STREAM behind what is still framed for it; false when the
+    // caller is to close the pair itself.
+    [[gnu::noinline]] bool stream_answer_ended_by_close(proxy_backend_connection* bconn, int bfd, bool clean);
     // Consumes the completion of the read that detach_and_pool_backend
     // cancelled, and releases the fd and the struct once it is the last one.
     void finish_pool_drain(proxy_backend_connection* bconn,

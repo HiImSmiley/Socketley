@@ -820,6 +820,9 @@ struct http_response_framing
     // one of these is never pooled.
     bool unknown{false};
 
+    // The head or the chunk framing is one no two readers frame alike, which is refused rather than relayed.
+    bool malformed{false};
+
     // More body bytes arrived than the response had room for, distinct from
     // `unknown` because the end of this response is known exactly and what is
     // wrong is the socket, which must never be pooled.
@@ -886,6 +889,7 @@ inline void http_response_walk_chunked(http_response_framing& st, std::string_vi
             return;
         case chunk_step::bad:
             st.unknown = true;
+            st.malformed = true;
             return;
         }
     }
@@ -980,12 +984,11 @@ inline void http_response_scan_chunk(http_response_framing& st, std::string_view
             return;
         }
 
-        // Same rule as the request side, except that there is nothing to
-        // reject here because the bytes are already on their way to the
-        // client, so only the socket is condemned.
+        // Same rule as the request side: the caller refuses the answer while none of it has reached the client.
         if (SOCKETLEY_UNLIKELY(!http_eol_framing_ok(rest.substr(0, hdr_end), true)))
         {
             st.unknown = true;
+            st.malformed = true;
             return;
         }
 
@@ -1000,6 +1003,7 @@ inline void http_response_scan_chunk(http_response_framing& st, std::string_view
             // No readable code means 1xx, 204 and 304 cannot be ruled out, and
             // those override every length the headers carry.
             st.unknown = true;
+            st.malformed = true;
             return;
         }
 
@@ -1014,6 +1018,7 @@ inline void http_response_scan_chunk(http_response_framing& st, std::string_view
         if (SOCKETLEY_UNLIKELY(!h.ok))
         {
             st.unknown = true;
+            st.malformed = true;
             return;
         }
 
@@ -1039,6 +1044,7 @@ inline void http_response_scan_chunk(http_response_framing& st, std::string_view
             if (SOCKETLEY_UNLIKELY(h.transfer_encoding))
             {
                 st.unknown = true;
+                st.malformed = true;
                 return;
             }
             if (SOCKETLEY_UNLIKELY(++st.interim_blocks >= 8))
@@ -1167,6 +1173,16 @@ inline bool http_response_frame_complete(const http_response_framing& st)
     // Everything else is over only once a declared length has run out, so a
     // response framed by connection close correctly fails here.
     return st.has_content_length && st.body_remaining == 0;
+}
+
+// An answer its sender framed by a length and has not finished, which a close behind it cuts short.
+inline bool http_response_cut_short(const http_response_framing& st)
+{
+    if (!st.headers_parsed || st.no_body || st.switched_protocols)
+        return false;
+    if (st.chunked)
+        return !st.chunk_done;
+    return st.has_content_length && !st.transfer_encoding && st.body_remaining > 0;
 }
 
 // May this socket be handed to the pool, which the message being finished is

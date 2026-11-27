@@ -4153,6 +4153,13 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
         // and is timed by --backend-timeout, not by this.
         conn->ex.awaiting_headers = false;
 
+        // A 2xx to CONNECT has no body for the client (RFC 9110 9.3.6) and one for this proxy, so it is not passed on.
+        if (SOCKETLEY_UNLIKELY(conn->ex.method.size() == 7 && conn->ex.method == "CONNECT"))
+        {
+            send_error(conn, "405 Method Not Allowed", "Method Not Allowed\n");
+            return;
+        }
+
         // A CA's HTTP-01 challenge for a token this daemon holds is answered whatever the prefix and the backends
         // say; any other token is a backend's own, and is proxied as before.
         if (std::string answer; SOCKETLEY_UNLIKELY(conn->ex.path.starts_with(cert_keeper::challenge_prefix)) &&
@@ -4552,6 +4559,9 @@ void proxy_instance::handle_backend_read(struct io_uring_cqe* cqe, io_request* r
         if (cqe->res == 0 && hold_backend_half_close(conn))
             return;
 
+        if (stream_answer_ended_by_close(conn, fd, cqe->res == 0))
+            return;
+
         // force: this pair has no source of further bytes and everything
         // answerable was answered above -- the answer-owed invariant found
         // this site, on a truncating backend whose framing is incomplete
@@ -4629,6 +4639,9 @@ void proxy_instance::handle_backend_read(struct io_uring_cqe* cqe, io_request* r
                     return;
                 }
             }
+            // A close_notify ends an answer as a FIN does; a record layer that failed cuts it.
+            if (stream_answer_ended_by_close(conn, fd, conn->tls_peer_closed))
+                return;
             if (!conn->write_pending && !conn->read_pending &&
                 !conn->splice_in_pending && !conn->splice_out_pending)
                 close_pair(conn->client_fd, fd);
@@ -4735,6 +4748,13 @@ void proxy_instance::handle_backend_read(struct io_uring_cqe* cqe, io_request* r
         {
             if (is_provided)
                 m_loop->return_buf(BUF_GROUP_ID, buf_id);
+            return;
+        }
+        if (SOCKETLEY_UNLIKELY(conn->http_frame.malformed))
+        {
+            if (is_provided)
+                m_loop->return_buf(BUF_GROUP_ID, buf_id);
+            refuse_malformed_answer(conn, fd, first_bytes);
             return;
         }
     }
@@ -7629,6 +7649,15 @@ bool proxy_instance::http_answer_settled(proxy_backend_connection* conn, int fd)
             detach_and_pool_backend(ce.client, fd);
         return true;
     }
+    // A backend that said close is not waited on to do it: its answer is whole, and the client, told close by the same
+    // head, ends as one that asked to.
+    if (conn->http_frame.close_said && !conn->closing && !conn->splice_active && !ce.client->closing &&
+        backend_response_complete(conn))
+    {
+        ce.client->ex.client_conn_close = true;
+        detach_and_pool_backend(ce.client, fd);
+        return true;
+    }
     // A held half-closed client whose answer is now complete is closed here, because everything past the detach had
     // no ending at all and the pair sat with only the backend's idle read armed -- asked out of client_answer_owed(),
     // the same predicate the hold and the invariant use.
@@ -8428,6 +8457,17 @@ void proxy_instance::close_pair(int client_fd, int backend_fd, close_reason reas
     if (client_fd >= 0 && client_fd < MAX_FDS && m_conn_idx[client_fd].side == conn_client)
         client_for_pool = m_conn_idx[client_fd].client;
 
+    // Whatever ends a stream's pair, an answer short of the length its backend framed it by is not said to be whole.
+    if (client_for_pool && (client_for_pool->h2_parent != nullptr || client_for_pool->h3s != nullptr) &&
+        client_for_pool->ex.response_started)
+    {
+        const int bfd = backend_fd >= 0 ? backend_fd : client_for_pool->ex.backend_fd;
+        if (bfd >= 0 && bfd < MAX_FDS && m_conn_idx[bfd].side == conn_backend &&
+            m_conn_idx[bfd].backend->client_fd == client_fd &&
+            http_response_cut_short(m_conn_idx[bfd].backend->http_frame))
+            client_for_pool->ex.answer_cut = true;
+    }
+
     // A splice the backend started towards the client's descriptor is as good
     // a reason to hold it as one of the client's own, which is where an
     // aborting client's payload landed in a stranger's socket -- kept although
@@ -9205,6 +9245,64 @@ bool proxy_instance::refuse_unoffered_switch(proxy_backend_connection* bconn, in
         }
     }
     close_pair(-1, bfd, close_reason::force);
+    return true;
+}
+
+void proxy_instance::refuse_malformed_answer(proxy_backend_connection* bconn, int bfd, bool first_bytes)
+{
+    proxy_client_connection* cconn = nullptr;
+    if (bconn->client_fd >= 0 && bconn->client_fd < MAX_FDS && m_conn_idx[bconn->client_fd].side == conn_client)
+        cconn = m_conn_idx[bconn->client_fd].client;
+    if (!cconn || cconn->ex.backend_fd != bfd)
+    {
+        close_pair(-1, bfd, close_reason::force);
+        return;
+    }
+    // Once per process: a backend that does it does it to every such request.
+    static bool warned = false;
+    if (!std::exchange(warned, true))
+        LOG_WARN("proxy: a backend's answer had a head or chunk framing no two readers frame alike (two lengths, a "
+                 "length beside a transfer coding, a folded or malformed field, a broken chunk); refused instead of "
+                 "relayed");
+    note_backend_failure(cconn);
+    // The head came whole in this first read and broke in itself, so nothing of the answer is with the client.
+    if (first_bytes && !bconn->http_frame.headers_parsed && bconn->http_frame.interim_blocks == 0 && !cconn->closing)
+    {
+        cconn->ex.response_started = false;
+        cconn->ex.backend_fd = -1;
+        bconn->client_fd = -1;
+        if (answer_gateway_failure(cconn, false))
+        {
+            close_pair(-1, bfd, close_reason::force);
+            return;
+        }
+    }
+    cconn->ex.answer_cut = true;
+    tls_context::withhold_close_notify(cconn->ssl);
+    cconn->closing = true;
+    close_pair(cconn->fd, bfd, close_reason::force);
+}
+
+bool proxy_instance::stream_answer_ended_by_close(proxy_backend_connection* bconn, int bfd, bool clean)
+{
+    if (m_protocol != protocol_http || bconn->client_fd < 0 || bconn->client_fd >= MAX_FDS ||
+        m_conn_idx[bconn->client_fd].side != conn_client)
+        return false;
+    proxy_client_connection* cconn = m_conn_idx[bconn->client_fd].client;
+    if ((cconn->h2_parent == nullptr && cconn->h3s == nullptr) || cconn->closing || cconn->ex.backend_fd != bfd ||
+        !cconn->ex.response_started)
+        return false;
+    if (!clean || http_response_cut_short(bconn->http_frame))
+    {
+        cconn->ex.answer_cut = true;
+        return false;
+    }
+    // Closed at once, the stream was reset with whatever its window still held back: 26.7 of 30 MB reached a client
+    // reading at 3 MB/s.
+    cconn->ex.backend_fd = -1;
+    bconn->client_fd = -1;
+    close_pair(-1, bfd, close_reason::force);
+    shutdown_client_write(cconn);
     return true;
 }
 

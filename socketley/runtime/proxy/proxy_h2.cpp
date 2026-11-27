@@ -372,7 +372,8 @@ void proxy_instance::h2_child_end(proxy_client_connection* child)
         return;
     proxy_h2_conn& s = *parent->h2;
     proxy_h2_stream& st = *child->h2s;
-    if (st.reset || st.local_closed)
+    // A cut answer is not ended: h2_stream_gone resets it.
+    if (st.reset || st.local_closed || child->ex.answer_cut)
         return;
     st.end_pending = true;
     h2::enqueue(s, st);
@@ -396,7 +397,8 @@ void proxy_instance::h2_stream_gone(proxy_client_connection* child)
         // how HTTP/1.1 says an answer ended (RFC 9112 6.3), and a client may throw away an answer it was reset out
         // of.  Measured on the live entrance before this: every completed request left one h2_resets_out, nine
         // streams and six resets, which is this line and not the clients.
-        const bool answered = st.os != h2::stream::out_state::head && st.hdr.empty() && !st.tx_left();
+        const bool answered = !child->ex.answer_cut && st.os != h2::stream::out_state::head && st.hdr.empty() &&
+                              !st.tx_left();
         if (!st.reset && !st.local_closed && answered)
         {
             h2::put_data(s.ctl, st.sid, {}, true);
@@ -405,7 +407,8 @@ void proxy_instance::h2_stream_gone(proxy_client_connection* child)
         // Ended before its answer did, or with its request's body still coming: the client is told.
         else if (!st.reset && (!st.local_closed || !st.remote_closed))
         {
-            h2::put_rst(s.ctl, st.sid, st.local_closed ? h2::NO_ERROR : h2::CANCEL);
+            h2::put_rst(s.ctl, st.sid,
+                        child->ex.answer_cut ? h2::INTERNAL_ERROR : st.local_closed ? h2::NO_ERROR : h2::CANCEL);
             ++m_h2.resets_out;
             st.reset = true;
         }

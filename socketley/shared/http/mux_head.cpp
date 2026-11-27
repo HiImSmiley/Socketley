@@ -111,7 +111,12 @@ void response_head(std::string_view head, response& out)
 {
     const size_t sp = head.find(' ');
     out.status = sp == std::string_view::npos ? "500" : std::string(head.substr(sp + 1, 3));
-    out.interim = out.status.size() == 3 && out.status[0] == '1';
+    // A status that is not three digits is no :status a peer takes, and it ends the peer's whole connection.
+    if (out.status.size() != 3 || out.status.find_first_not_of("0123456789") != std::string::npos)
+        out.status = "502";
+    out.interim = out.status[0] == '1';
+    // An answer without a body carries no length there (RFC 9110 8.6), and a peer refuses the stream that does.
+    const bool bodiless = out.interim || out.status == "204";
     size_t at = head.find("\r\n");
     at = at == std::string_view::npos ? head.size() : at + 2;
     while (at < head.size())
@@ -128,8 +133,10 @@ void response_head(std::string_view head, response& out)
         for (char& ch : name)
             ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
         std::string_view value = l.substr(colon + 1);
-        while (!value.empty() && value.front() == ' ')
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
             value.remove_prefix(1);
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+            value.remove_suffix(1);
         if (name == "transfer-encoding")
         {
             // A coding's name is case-insensitive (RFC 9112 7), so "Chunked" is chunked too.
@@ -140,6 +147,9 @@ void response_head(std::string_view head, response& out)
             continue;
         }
         if (name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "upgrade")
+            continue;
+        // A field HTTP/2 and HTTP/3 cannot carry is left out, where framing it ends every stream of the connection.
+        if (!lower_token(name) || !clean_value(value) || (bodiless && name == "content-length"))
             continue;
         out.fields.emplace_back(std::move(name), std::string(value));
     }

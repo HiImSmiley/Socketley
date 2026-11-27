@@ -262,6 +262,9 @@ void proxy_instance::h3_child_end(proxy_client_connection* child)
 {
     if (!child->h3s)
         return;
+    // A cut answer is not ended: h3_child_gone resets it.
+    if (child->ex.answer_cut)
+        return;
     if (!socketley::h3::answer_end(*child->h3s))
     {
         // It could not be ended -- no head was ever framed -- so the stream goes instead.
@@ -280,7 +283,7 @@ void proxy_instance::h3_child_gone(proxy_client_connection* child)
         // A connection closing after its answer is how HTTP/1.1 says the answer ended -- RFC 9112 6.3 -- and on a
         // stream that is END_STREAM.  answer_end refuses when no head was ever framed, which is a request nothing
         // answered, and then the stream is reset as a cancelled one.
-        if (socketley::h3::answer_end(*st))
+        if (!child->ex.answer_cut && socketley::h3::answer_end(*st))
             socketley::h3::release(*st);
         else
             socketley::h3::gone(*st);
