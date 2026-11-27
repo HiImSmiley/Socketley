@@ -124,7 +124,9 @@ inline const char* name_of(fs_err e)
 
 // A change to a key, as a watcher of a folder it is below is told of it.
 // attributes: a file's times, attributes or modify time set (its header), its bytes as they were.
-enum class change_action : uint8_t { added = 1, removed = 2, modified = 3, renamed = 4, attributes = 5 };
+// touched: attributes count as changed though none was set (the handle that renamed a file closed), which a watch of
+// attributes alone hears of -- not one of the last write or the creation time, which `attributes` reaches too.
+enum class change_action : uint8_t { added = 1, removed = 2, modified = 3, renamed = 4, attributes = 5, touched = 6 };
 struct key_change
 {
     change_action action{change_action::modified};

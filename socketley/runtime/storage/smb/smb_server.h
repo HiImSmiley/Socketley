@@ -357,6 +357,9 @@ private:
         // Windows holds a reservation until the handle goes: what its queries answer while its bytes take less.
         uint64_t   allocation{0};
         bool       dirty{false};
+        // The file was renamed through this open: its CLOSE tells the folder's watchers of attributes, as Windows does
+        // when the handle that renamed it goes (smbtorture smb2.notify.mask-change).
+        bool       renamed{false};
         // Writes taken, when the last was, and the commit under way with what waits for it.
         uint64_t   writes{0};
         uint64_t   last_write_ms{0};

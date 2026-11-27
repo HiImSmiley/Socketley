@@ -618,6 +618,12 @@ public:
         (void)w, (void)s, (void)key, (void)t, (void)set_attrs, (void)attrs;
         cb(fs_err::not_supported);
     }
+    // `key`'s attributes count as changed though none was set anew (a rename's handle closed): its folder's watchers
+    // of attributes are told, every shard's. Nothing where the backing keeps no watches.
+    virtual void attributes_touched(const who& w, const share& s, std::string key)
+    {
+        (void)w, (void)s, (void)key;
+    }
     // A file's last write time as a client sets it (SMB FileBasicInformation's LastWriteTime, SFTP's and NFS's mtime,
     // scp -p, rsync -t, WebDAV's getlastmodified), as a FILETIME and the ns past its 100 (`written_sub`, 0 to 99, where
     // a protocol of ns gave them): kept as the object's x-amz-meta-mtime (rclone's

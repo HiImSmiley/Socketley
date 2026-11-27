@@ -5520,6 +5520,10 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
             if (!name.empty() && (o->watch_filter & (notify_attributes | notify_last_write | notify_creation)))
                 got.emplace_back(action_modified, name);
             break;
+        case fs::change_action::touched:
+            if (!name.empty() && (o->watch_filter & notify_attributes))
+                got.emplace_back(action_modified, name);
+            break;
         case fs::change_action::renamed:
             // Into or out of what the watch sees is an arrival or a departure.
             if (!(o->watch_filter & names))
@@ -5615,6 +5619,9 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         const file_basics b = entry_of(*o).basics;
         const auto done = [this, vid, q, b, r](uint32_t st2)
         {
+            if (open* p = open_of(vid); p && p->renamed && st2 == status::success && !p->delete_on_close)
+                if (const fs::share* psh = share_of(*p))
+                    m_store.attributes_touched(who_of(*p), *psh, p->key);
             // A lock that waits on this open ends with it, never having been granted (smbtorture's cancel).
             // A CHANGE_NOTIFY on it ends with NOTIFY_CLEANUP (MS-SMB2 3.3.5.10), a lock that waited unlocked.
             const holding_after hold(*this);
@@ -7298,6 +7305,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     if (open* x = open_of(vid); x && e == fs::fs_err::ok)
                     {
                         x->key = to;
+                        x->renamed = !x->directory;
                         x->staging.reset();
                         if (x->handle)
                             x->handle->renamed(to);

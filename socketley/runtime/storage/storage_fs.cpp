@@ -4426,6 +4426,12 @@ void walk_versions(storage_run& run, std::shared_ptr<version_walk> w)
 
 }   // namespace
 
+void storage_backing::attributes_touched(const fs::who& w, const fs::share& s, std::string key)
+{
+    (void)w;
+    m_run.fs_attrs_changed(s.bucket, key, fs::change_action::touched);
+}
+
 void storage_backing::versions(const fs::who& w, const fs::share& s, std::string key,
                                std::function<void(fs::fs_err, std::vector<fs::version_entry>)> cb)
 {

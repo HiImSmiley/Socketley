@@ -323,7 +323,7 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             std::string bucket;
             uint8_t action = 0;
             fs::key_change c;
-            if (!r.bytes(bucket, 255) || !r.u8(action) || action < 1 || action > 5 || !r.bytes(c.key, 4096) ||
+            if (!r.bytes(bucket, 255) || !r.u8(action) || action < 1 || action > 6 || !r.bytes(c.key, 4096) ||
                 !r.bytes(c.old_key, 4096))
             {
                 reply(false, {});
@@ -1239,13 +1239,13 @@ void storage_run::fs_changed(const change_note& n)
     fs_send(n.bucket, c, it->second);
 }
 
-void storage_run::fs_attrs_changed(const std::string& bucket, const std::string& key)
+void storage_run::fs_attrs_changed(const std::string& bucket, const std::string& key, fs::change_action action)
 {
     const auto it = m_watch_shards.find(bucket);
     if (it == m_watch_shards.end())
         return;
     fs::key_change c;
-    c.action = fs::change_action::attributes;
+    c.action = action;
     c.key = key;
     fs_send(bucket, c, it->second);
 }
