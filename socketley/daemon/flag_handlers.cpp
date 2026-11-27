@@ -2598,6 +2598,9 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--exit-node-lan"):
             ms->set_exit_node_lan(true);
             return 0;
+        case fnv1a("--dns"):
+            return text("--dns", "the name of a dns runtime of this daemon, whose resolver the members are told (none for no one)",
+                        [&](std::string_view v) { ms->set_dns(v == "none" ? std::string_view{} : v); });
         case fnv1a("--anycast"):
             return text("--anycast", "the runtimes of this daemon whose address the node offers while their --health is up",
                         [&](std::string_view v) { ms->set_anycast(v); });

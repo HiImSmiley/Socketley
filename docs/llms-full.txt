@@ -4052,7 +4052,7 @@ socketley home member add phone --format qr
 
 ## Works with
 
-The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`, and one with `--recursion mesh` the members' server with the coordination's `--dns`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
 
 ## Flags
 
@@ -4117,6 +4117,7 @@ Every flag a mesh runtime takes, by group.
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. |
+| `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. |
 | `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. |
 | `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. |
 | `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. |
@@ -5969,6 +5970,7 @@ Every flag of every runtime type, with the types that take it.
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. Types: mesh. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. Types: mesh. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. Types: mesh. |
+| `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. Types: mesh. |
 | `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. Types: mesh. |
 | `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. Types: mesh. |
 | `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. Types: mesh. |
@@ -6816,7 +6818,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Web flags](man-web-flags.txt) (6 entries)
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
-- [Mesh flags](man-mesh-flags.txt) (52 entries)
+- [Mesh flags](man-mesh-flags.txt) (53 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -14629,6 +14631,10 @@ The coordination or a relay: the UDP port, on every address, where nodes learn t
 
 The coordination: where its nodes send names that are not the network's, in the resolver's form: a server with no **zone=** before it is the global one, one after **zone=***name* answers that zone.
 
+### `--dns runtime`
+
+The coordination: a **dns** runtime of its daemon whose **--recursion** takes **mesh** and whose **--bind** is on the network, usually **mesh:***node*. The members are told it as their server for every name that is not the network's, before **--forward**'s global one. The coordination writes the names of all its nodes and members to *<state>/mesh/<name>/names*, which every resolver of the daemon answers from. A runtime that is not such a resolver is said in the log and not told; **none** tells the members no runtime.
+
 ### `--udp-relay first-last`
 
 A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other.
@@ -14651,7 +14657,7 @@ A relay: where it stands, which nodes and people tell relays apart by.
 
 **With other runtimes.** **--bind** *mesh:node* binds a runtime to a node's addresses alone. **--auth mesh:***node*[/*selector*] lets in, at a proxy or an mqtt broker, who the address is in that node's network. A cache takes **--tls** with **--replicate** to a mesh address, which WireGuard encrypts. A metrics scrape target **mesh:***node***/***selector***:***port* scrapes every member the selector names. The daemon's **--raft-listen mesh:***node***:***port* runs its Raft inside the network. A node created with no **--to** and no **--join** takes **SOCKETLEY_MESH_TO** and **SOCKETLEY_MESH_JOIN** of the daemon's environment.
 
-A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. An edit of **--acl**, **--key-expiry**, **--device-approval**, **--forward**, **--mtu**, **--no-dns**, **--hostname**, **--tags**, **--exit-node**, **--exit-node-lan** or **--anycast** reaches a running runtime; any other needs **--restart**.
+A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. An edit of **--acl**, **--key-expiry**, **--device-approval**, **--forward**, **--dns**, **--mtu**, **--no-dns**, **--hostname**, **--tags**, **--exit-node**, **--exit-node-lan** or **--anycast** reaches a running runtime; any other needs **--restart**.
 
 A node needs **CAP_NET_ADMIN** for its interface, addresses and routes. In a container or a user namespace whose root it is, it has it.
 

@@ -189,6 +189,14 @@ private:
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_replica_links;
     // The relay each Tailscale client said is its home, by node.
     std::unordered_map<uint32_t, uint32_t> m_ts_home;
+    // The network's names for this daemon's resolvers (<state>/names, a netmap of every node and member), as last
+    // written; and --dns's resolver as the members' server, looked at every five seconds.
+    std::string m_names_written;
+    std::string m_dns_server;
+    int64_t m_dns_looked{0};
+    bool m_dns_said{false};
+    void write_names();
+    void look_dns(int64_t now);
     // Members' HTTPS certificates (`<node> cert`): the name each was asked for, issued over DNS-01 into
     // <state>/certs/<id>/ and renewed there, and the file as last sent to the node.
     struct member_cert_want

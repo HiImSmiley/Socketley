@@ -295,6 +295,7 @@ constexpr row rows[] = {
     {"--exit-node", "N", "text", "Through exit node", "The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile.", "Mesh", {}, "home"},
     {"--flow-logs", "N", "switch", "Flow logs", "The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way.", "Mesh"},
     {"--anycast", "N", "list", "Anycast", "Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address.", "Mesh", {}, "fleetdns"},
+    {"--dns", "N", "text", "DNS runtime", "The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's.", "Mesh", {}, "names"},
     {"--exit-node-lan", "N", "switch", "LAN beside exit node", "With an exit node in use, the network the machine stands in is still reached directly: the printer in the room.", "Mesh"},
     {"--no-snat", "N", "switch", "No SNAT", "A router leaves its packets' sources as they are, for two sites that route to each other.", "Mesh"},
     {"--notify-targets", "N", "path", "Event targets", "Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused.", "Mesh", {}, "/etc/socketley/mesh-targets"},

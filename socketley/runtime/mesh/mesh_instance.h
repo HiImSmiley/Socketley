@@ -91,6 +91,10 @@ public:
     // Where the network's nodes send names that are not its own (--forward at a coordination), in the resolver's
     // format: `zone=server` for one zone's names, a server alone for every other name.
     void set_forward(std::string_view f) { m_forward = std::string(f); }
+    // A coordination's dns runtime of this daemon (--dns), as mail has one: a resolver whose --recursion takes the
+    // mesh is told to the members as their server for every name that is not the network's.
+    void set_dns(std::string_view d) { m_dns = std::string(d); }
+    std::string_view get_dns() const { return m_dns; }
     std::string_view get_forward() const { return m_forward; }
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
@@ -163,6 +167,7 @@ private:
     std::string m_acl;
     std::string m_notify_targets;
     std::string m_forward;
+    std::string m_dns;
     int32_t m_stun{-1};
     bool m_no_dns{false};
     std::string m_advertise_routes;

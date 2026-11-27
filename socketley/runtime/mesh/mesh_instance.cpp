@@ -140,6 +140,8 @@ std::string mesh_instance::config_refusal() const
         }
         else if (!m_join.empty())
             return "mesh: --join at a coordination goes with --to, the coordination to join\n";
+        if (!m_dns.empty() && (m_dns.size() > 64 || m_dns.find_first_of(" /\\:,") != std::string::npos))
+            return "mesh: --dns takes the name of a dns runtime of this daemon\n";
         if (!m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
             !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
             m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() || m_exit_node_lan || m_flow_logs ||
@@ -156,6 +158,8 @@ std::string mesh_instance::config_refusal() const
         }
         return {};
     }
+    if (!m_dns.empty())
+        return "mesh: --dns names a coordination's dns runtime; this is a node (--mode control for one)\n";
     if (!get_domains().empty() || !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() ||
         m_device_approval || m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty() || m_stun >= 0 ||
         !m_notify_targets.empty())

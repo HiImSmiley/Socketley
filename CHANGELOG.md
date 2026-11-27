@@ -1060,7 +1060,8 @@ Three more come with the fleet:
   log); node keys renewed before they end; HTTPS certificates for members over DNS-01 (`<node> cert`); several
   coordinations of one network in a Raft log of their own (`key create --control`, `coordinations`); unchanged
   Tailscale clients from 1.80 on (`tailscale up --login-server`); `--anycast` for a resolver whose `--health` says it
-  is up; a node joining from `SOCKETLEY_MESH_TO` and `SOCKETLEY_MESH_JOIN`. Elsewhere: `--bind mesh:<node>`,
+  is up; `--dns <runtime>` telling the members a resolver of the coordination's daemon, which answers the
+  network's names; a node joining from `SOCKETLEY_MESH_TO` and `SOCKETLEY_MESH_JOIN`. Elsewhere: `--bind mesh:<node>`,
   `--auth mesh:<node>[/<selector>]` at a proxy and an mqtt broker, a cache's `--tls` with `--replicate` to a mesh
   address, metrics scrape targets `mesh:<node>/<selector>:<port>`, and the daemon's `--raft-listen mesh:<node>:<port>`
   with `--raft-join mesh:<peer>:<port>`.

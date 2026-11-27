@@ -2826,7 +2826,7 @@ void resolve_role::follow_mesh()
     std::error_code ec;
     std::map<std::string, list_stamp> stamps;
     for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
-        for (const char* f : {"welcome", "netmap", "registry"})
+        for (const char* f : {"welcome", "netmap", "names", "registry"})
             if (const std::string p = (it->path() / f).string(); std::filesystem::exists(p, ec))
                 stamps[p] = stamp_of(p);
     if (stamps == m_mesh_stamps)
@@ -2842,14 +2842,17 @@ void resolve_role::follow_mesh()
         // A label alone is under the network's domain; a name with dots is taken as it is written.
         if (label.find('.') == std::string_view::npos && !domain_wire.empty())
             w = w.substr(0, w.size() - 1) + std::string(domain_wire);
+        // A name several files of the daemon have, a node's netmap and the coordination's names, has its address once.
         mesh_name& m = names[w];
-        if (v4.family == AF_INET)
-            m.v4.push_back({v4.addr[0], v4.addr[1], v4.addr[2], v4.addr[3]});
+        if (const std::array<uint8_t, 4> a{v4.addr[0], v4.addr[1], v4.addr[2], v4.addr[3]};
+            v4.family == AF_INET && std::find(m.v4.begin(), m.v4.end(), a) == m.v4.end())
+            m.v4.push_back(a);
         if (v6.family == AF_INET6)
         {
             std::array<uint8_t, 16> a{};
             std::memcpy(a.data(), v6.addr, 16);
-            m.v6.push_back(a);
+            if (std::find(m.v6.begin(), m.v6.end(), a) == m.v6.end())
+                m.v6.push_back(a);
         }
     };
     for (const auto& [path, st] : m_mesh_stamps)
@@ -2873,8 +2876,9 @@ void resolve_role::follow_mesh()
                 mesh::decode(nm, m) && !m.domain.empty() && host_to_wire(m.domain, domain))
                 add(w.name, domain, w.v4, w.v6);
         }
-        else if (path.ends_with("/netmap"))
+        else if (path.ends_with("/netmap") || path.ends_with("/names"))
         {
+            // A node's netmap, or the names a coordination of this daemon writes of all its nodes and members.
             mesh::netmap m;
             std::string domain;
             if (!mesh::decode(text, m) || m.domain.empty() || !host_to_wire(m.domain, domain))
@@ -2882,6 +2886,8 @@ void resolve_role::follow_mesh()
             domains.push_back(domain);
             for (const auto& p : m.peers)
                 add(p.name, domain, p.v4, p.v6);
+            for (const auto& [name, addr] : m.records)
+                add(name, domain, addr.family == AF_INET ? addr : ip_block{}, addr.family == AF_INET6 ? addr : ip_block{});
         }
         else
         {

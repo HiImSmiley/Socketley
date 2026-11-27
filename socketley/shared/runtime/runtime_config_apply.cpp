@@ -418,6 +418,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_acl(cfg.mesh_acl);
     if (asked("forward", !cfg.mesh_forward.empty()))
         ms.set_forward(cfg.mesh_forward);
+    if (asked("dns", !cfg.mesh_dns.empty()))
+        ms.set_dns(cfg.mesh_dns);
     if (asked("stun", cfg.mesh_stun >= 0))
         ms.set_stun(cfg.mesh_stun);
     if (asked("no_dns", cfg.mesh_no_dns))
@@ -895,6 +897,7 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         auto& ms = static_cast<mesh_instance&>(rt);
         ms.set_acl(cfg.mesh_acl);
         ms.set_forward(cfg.mesh_forward);
+        ms.set_dns(cfg.mesh_dns);
         ms.set_key_expiry(cfg.mesh_key_expiry);
         ms.set_device_approval(cfg.mesh_device_approval);
         if (cfg.mesh_mtu)

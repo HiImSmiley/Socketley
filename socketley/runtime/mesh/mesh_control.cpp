@@ -18,6 +18,7 @@
 #include "../../shared/crypto/cert_keeper.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/net/mesh_whois.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/peer_uid.h"
 #include "../../shared/net/stun_codec.h"
@@ -1147,6 +1148,7 @@ void control_run::tick()
     if (!m_sessions.empty())
         tend_sessions(now);
     send_certs(now);
+    look_dns(now);
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
     // A person's node ends with the sign-in it joined by: signed out everywhere, disabled, reset or removed at the
@@ -2270,7 +2272,9 @@ netmap control_run::netmap_for(const node_record& self) const
         p.exit = mem.exit;
         m.peers.push_back(std::move(p));
     }
-    m.forward = std::string(m_owner.get_forward());
+    // --dns's resolver first, the server for every name the network and --forward's zones do not answer.
+    m.forward = m_dns_server.empty() ? std::string(m_owner.get_forward())
+                                     : m_dns_server + (m_owner.get_forward().empty() ? "" : "," + std::string(m_owner.get_forward()));
     // The apps of the rules, each with the connectors that are in the network now.
     for (const policy::app& a : m_policy.apps())
     {
@@ -2748,9 +2752,97 @@ void control_run::choose_routers()
     m_route_primary = std::move(next);
 }
 
+void control_run::write_names()
+{
+    netmap names;
+    names.domain = m_owner.get_domains().empty() ? std::string(m_owner.get_name()) + ".internal"
+                                                 : first_of(m_owner.get_domains());
+    const int64_t now = wall::now_sec();
+    for (const node_record& n : m_reg.nodes)
+        if (node_live(n, now))
+        {
+            peer_info p;
+            p.id = n.id;
+            p.name = n.name;
+            p.v4 = n.v4;
+            p.v6 = n.v6;
+            names.peers.push_back(std::move(p));
+        }
+    for (const member_record& m : m_reg.members)
+    {
+        peer_info p;
+        p.id = m.id;
+        p.name = m.name;
+        p.v4 = m.v4;
+        p.v6 = m.v6;
+        p.member = true;
+        names.peers.push_back(std::move(p));
+    }
+    for (const name_record& r : m_reg.names)
+        names.records.emplace_back(r.name, r.addr);
+    const std::string text = encode(names);
+    if (text == m_names_written)
+        return;
+    std::string why;
+    if (replace_file(m_dir + "/names", text, durability::none, &why, 0600))
+        m_names_written = text;
+}
+
+void control_run::look_dns(int64_t now)
+{
+    if (now - m_dns_looked < 5)
+        return;
+    m_dns_looked = now;
+    std::string server;
+    const std::string name(m_owner.get_dns());
+    if (!name.empty())
+    {
+        // The runtime as its daemon keeps it: a resolver of the mesh, and where it listens.
+        std::string state;
+        json::jvalue d;
+        const auto root = socketley_paths::resolve().state_dir;
+        if (read_file((root / (name + ".json")).string(), state, {.missing_ok = true, .max_bytes = 1 << 20}, nullptr) &&
+            !state.empty() && json::json_reader(state).document(d) && json::string_of(d, "type") == "dns")
+        {
+            const std::string_view recursion = json::string_of(d, "recursion");
+            std::string bind(json::string_of(d, "bind"));
+            ip_block v4, v6;
+            if (bind.starts_with("mesh:") && net::node_addresses(bind.substr(5), v4, v6))
+                bind = block_text(v4, false);
+            const int64_t port = json::int_of(d, "port", 53);
+            ip_block at;
+            if (("," + std::string(recursion) + ",").find(",mesh,") != std::string::npos && ip_block::parse(bind, at) &&
+                at.family == AF_INET && m_reg.prefix4.family == AF_INET && port > 0 && port < 65536)
+            {
+                sockaddr_in sa{};
+                sa.sin_family = AF_INET;
+                std::memcpy(&sa.sin_addr, at.addr, 4);
+                if (m_reg.prefix4.contains(reinterpret_cast<const sockaddr*>(&sa)))
+                    server = block_text(at, false) + ":" + std::to_string(port);
+            }
+        }
+        if (server.empty() && m_dns_server.empty() && !m_dns_said)
+        {
+            m_dns_said = true;
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": --dns " + name + " is no dns runtime of this daemon "
+                      "with --recursion mesh and a --bind on the network (mesh:<node>); the members are told no server of "
+                      "it").c_str());
+        }
+    }
+    if (server != m_dns_server)
+    {
+        m_dns_server = server;
+        if (!server.empty())
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the members ask " + name + " at " + server +
+                      " for the names that are not the network's").c_str());
+        m_netmap_due = true;
+    }
+}
+
 void control_run::send_netmaps()
 {
     choose_routers();
+    write_names();
     m_netmap_due = false;
     m_endpoints_due = false;
     ++m_serial;

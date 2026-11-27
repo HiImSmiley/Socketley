@@ -1967,6 +1967,7 @@ flags_options() {
     echo "│ --notify-targets <f>   │ Who is told of the network's events │"
     echo "│ --stun <port>          │ STUN for nodes' NATs (3478, 0 off)  │"
     echo "│ --forward <servers>    │ Split DNS for names not the net's   │"
+    echo "│ --dns <runtime>        │ The daemon's resolver, for members  │"
     echo "│ --udp-relay <a-b>      │ A relay's UDP ports, two a pair     │"
     echo "│ --region <name>        │ Where a relay stands                │"
     echo "└────────────────────────┴─────────────────────────────────────┘"

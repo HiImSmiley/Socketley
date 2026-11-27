@@ -25,7 +25,7 @@ socketley home member add phone --format qr
 
 ## Works with
 
-The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`, and one with `--recursion mesh` the members' server with the coordination's `--dns`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
 
 ## Flags
 
@@ -90,6 +90,7 @@ Every flag a mesh runtime takes, by group.
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. |
+| `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. |
 | `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. |
 | `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. |
 | `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. |
