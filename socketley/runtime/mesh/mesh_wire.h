@@ -54,6 +54,8 @@ struct hello
     uint16_t wg_port{0};
     // The node's disco key, new with each start of its worker; zero for none.
     noise::key disco_key{};
+    // The prefixes behind it that it offers to route (--advertise-routes).
+    std::vector<ip_block> routes;
 };
 
 struct welcome

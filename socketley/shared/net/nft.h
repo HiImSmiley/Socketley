@@ -45,7 +45,10 @@ inline constexpr int32_t chain_priority = -150;
 std::vector<netlink::message> replace_table(std::string_view table, std::string_view ifname,
                                             const std::vector<allow>& allowed, size_t& ack,
                                             const std::vector<forwarded>& members = {}, const ip_block& self4 = {},
-                                            const ip_block& self6 = {});
+                                            const ip_block& self6 = {}, const std::vector<ip_block>& routed = {});
+// The transaction that makes `table` hold one chain on postrouting that gives what came in over `ifname` and leaves by
+// another interface the address of that interface (masquerade): a subnet router's, whose LAN knows no way back.
+std::vector<netlink::message> replace_nat(std::string_view table, std::string_view ifname, size_t& ack);
 // The transaction that removes `table` where it is, and is no error where it is not.
 std::vector<netlink::message> delete_table(std::string_view table, size_t& ack);
 

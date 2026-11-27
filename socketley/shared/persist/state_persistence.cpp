@@ -1065,6 +1065,9 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_acl = std::string(ms->get_acl());
             cfg.mesh_stun = ms->get_stun();
             cfg.mesh_no_dns = ms->get_no_dns();
+            cfg.mesh_advertise_routes = std::string(ms->get_advertise_routes());
+            cfg.mesh_accept_routes = ms->get_accept_routes();
+            cfg.mesh_no_snat = ms->get_no_snat();
             break;
         }
         case runtime_stream:
@@ -1805,6 +1808,12 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_int_field("stun", cfg.mesh_stun);
             if (cfg.mesh_no_dns)
                 append_bool_field("no_dns", true);
+            if (!cfg.mesh_advertise_routes.empty())
+                append_str_field("advertise_routes", cfg.mesh_advertise_routes);
+            if (cfg.mesh_accept_routes)
+                append_bool_field("accept_routes", true);
+            if (cfg.mesh_no_snat)
+                append_bool_field("no_snat", true);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -2398,6 +2407,9 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_acl = json_get_string(d, "acl");
             cfg.mesh_stun = json_get_int(d, "stun", -1);
             cfg.mesh_no_dns = json_get_bool(d, "no_dns");
+            cfg.mesh_advertise_routes = json_get_string(d, "advertise_routes");
+            cfg.mesh_accept_routes = json_get_bool(d, "accept_routes");
+            cfg.mesh_no_snat = json_get_bool(d, "no_snat");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

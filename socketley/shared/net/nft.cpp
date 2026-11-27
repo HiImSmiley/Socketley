@@ -364,7 +364,7 @@ void accept_from(std::vector<message>& out, std::string_view table, std::string_
 
 std::vector<message> replace_table(std::string_view table, std::string_view ifname, const std::vector<allow>& allowed,
                                    size_t& ack, const std::vector<forwarded>& members, const ip_block& self4,
-                                   const ip_block& self6)
+                                   const ip_block& self6, const std::vector<ip_block>& routed)
 {
     std::vector<message> out;
     out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
@@ -444,12 +444,75 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
         if (f.v6.family == AF_INET6 && self6.family == AF_INET6)
             accept_from(out, table, ifname, true, f.v6, self6);
     }
+    // A router carries what goes to the prefixes behind it, whose own devices are theirs to guard.
+    for (const ip_block& r : routed)
+    {
+        const bool v6 = r.family == AF_INET6;
+        const size_t n = v6 ? 16 : 4;
+        uint8_t mask[16] = {}, zero[16] = {};
+        for (int b = 0; b < r.bits; ++b)
+            mask[b / 8] |= static_cast<uint8_t>(0x80 >> (b % 8));
+        message m = rule_msg(table);
+        const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+        from_interface(m, ifname);
+        family_and_dst(m, v6, nullptr);
+        payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, static_cast<uint32_t>(n), NFT_REG_1);
+        expr(m, "bitwise", [&] {
+            be32(m, NFTA_BITWISE_SREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_DREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_LEN, static_cast<uint32_t>(n));
+            data_value(m, NFTA_BITWISE_MASK, mask, n);
+            data_value(m, NFTA_BITWISE_XOR, zero, n);
+        });
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, first_of(r).addr, n);
+        verdict(m, NF_ACCEPT);
+        m.nest_end(exprs);
+        out.push_back(std::move(m));
+    }
     {
         // iifname "<if>" drop
         message m = rule_msg(table);
         const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
         from_interface(m, ifname);
         verdict(m, NF_DROP);
+        m.nest_end(exprs);
+        out.push_back(std::move(m));
+    }
+    ack = out.size() - 1;
+    out.push_back(batch(NFNL_MSG_BATCH_END));
+    return out;
+}
+
+std::vector<message> replace_nat(std::string_view table, std::string_view ifname, size_t& ack)
+{
+    std::vector<message> out;
+    out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    out.push_back(table_msg(NFT_MSG_DELTABLE, 0, table));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    {
+        message c = command(NFT_MSG_NEWCHAIN, NLM_F_CREATE);
+        c.attr_str(NFTA_CHAIN_TABLE, table);
+        c.attr_str(NFTA_CHAIN_NAME, "in");
+        const size_t hook = c.nest_begin(NFTA_CHAIN_HOOK);
+        be32(c, NFTA_HOOK_HOOKNUM, NF_INET_POST_ROUTING);
+        // After the kernel's own source NAT priority, as nft's `srcnat` is.
+        be32(c, NFTA_HOOK_PRIORITY, 100);
+        c.nest_end(hook);
+        c.attr_str(NFTA_CHAIN_TYPE, "nat");
+        be32(c, NFTA_CHAIN_POLICY, NF_ACCEPT);
+        out.push_back(std::move(c));
+    }
+    {
+        // iifname "<if>" oifname != "<if>" masquerade
+        message m = rule_msg(table);
+        const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+        from_interface(m, ifname);
+        char name[IFNAMSIZ]{};
+        std::memcpy(name, ifname.data(), std::min<size_t>(ifname.size(), IFNAMSIZ - 1));
+        meta(m, NFT_META_OIFNAME, NFT_REG_1);
+        cmp(m, NFT_REG_1, NFT_CMP_NEQ, name, sizeof name);
+        expr(m, "masq", [] {});
         m.nest_end(exprs);
         out.push_back(std::move(m));
     }

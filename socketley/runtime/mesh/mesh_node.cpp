@@ -271,7 +271,11 @@ bool node_run::start(std::string& why)
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_to, why))
         return false;
-    if (!m_owner.get_hub().empty())
+    // What it offers to route, read once: an edit of it takes a restart.
+    std::string bad;
+    if (!m_owner.get_advertise_routes().empty())
+        ip_block::parse_list(m_owner.get_advertise_routes(), m_advertised, bad);
+    if (!m_owner.get_hub().empty() || !m_advertised.empty())
         set_forwarding();
     // A disco key of this start only, so one stolen from an earlier run steers no path.
     if (!noise::generate(m_disco))
@@ -299,7 +303,8 @@ bool node_run::start(std::string& why)
 
 void node_run::set_forwarding()
 {
-    // A hub forwards its members' packets to the other nodes; set and left set, since other software may want it too.
+    // A hub forwards its members' packets and a router those for the prefixes behind it; set and left set, since other
+    // software may want it too.
     for (const char* path : {"/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"})
     {
         const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
@@ -307,7 +312,7 @@ void node_run::set_forwarding()
         if (fd >= 0)
             ::close(fd);
         if (!ok)
-            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a hub forwards, and " + path + " could not be set: " +
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a hub or router forwards, and " + path + " could not be set: " +
                       std::strerror(errno)).c_str());
     }
 }
@@ -334,6 +339,11 @@ void node_run::stop()
     // The filter table goes with the node; the channel closes once the kernel has answered.
     if (m_netfilter.is_open())
     {
+        if (m_nat_set)
+        {
+            size_t nat_ack = 0;
+            m_netfilter.ask_batch(nft::delete_table(m_table_name + "_nat", nat_ack), nat_ack, nullptr);
+        }
         size_t ack = 0;
         std::vector<netlink::message> parts = nft::delete_table(m_table_name, ack);
         m_netfilter.ask_batch(std::move(parts), ack, [this](int, const std::string&) { m_netfilter.close(); });
@@ -346,6 +356,8 @@ void node_run::stop()
         for (const ip_block& p : {m_self.prefix4, m_self.prefix6})
             if (p.family)
                 m_route.ask(rtnl::del_rule(m_table, m_priority, p), nullptr, nullptr);
+        for (const ip_block& r : m_routes_now)
+            m_route.ask(rtnl::del_rule(m_table, m_priority, r), nullptr, nullptr);
         m_route.ask(rtnl::del_link(m_ifindex), nullptr, [this](int, const std::string&) {
             m_deleting = false;
             m_route.close();
@@ -510,6 +522,7 @@ void node_run::dial()
         h.os = std::string(u.sysname) + " " + u.release;
     h.tags = std::string(m_owner.get_tags());
     h.hub = std::string(m_owner.get_hub());
+    h.routes = m_advertised;
     h.wg_port = m_port;
     h.disco_key = m_disco.pub;
     std::string msg1;
@@ -651,6 +664,24 @@ void node_run::message(link&, kind k, std::string& body)
     }
     ++m_c.netmaps;
     if (!replace_file(m_dir + "/netmap", body, durability::none, nullptr, 0600)) {}
+    // What a peer routes beyond the network's own range is taken only by a node told to (--accept-routes); a hub's
+    // members lie inside the range and are always its.
+    const auto inside = [&](const ip_block& r) {
+        const ip_block& range = r.family == AF_INET ? m_self.prefix4 : m_self.prefix6;
+        if (!range.family || r.bits < range.bits)
+            return false;
+        for (int i = 0; i < range.bits; ++i)
+            if ((r.addr[i / 8] ^ range.addr[i / 8]) & (0x80 >> (i % 8)))
+                return false;
+        return true;
+    };
+    for (peer_info& p : m.peers)
+        std::erase_if(p.routes, [&](const ip_block& r) { return !inside(r) && !m_owner.get_accept_routes(); });
+    m_routes_wanted.clear();
+    for (const peer_info& p : m.peers)
+        for (const ip_block& r : p.routes)
+            if (!inside(r))
+                m_routes_wanted.push_back(r);
     // A peer that came or went, by its name, for the script.
     for (const peer_info& now : m.peers)
         if (std::none_of(m_map.peers.begin(), m_map.peers.end(), [&](const peer_info& x) { return x.id == now.id; }))
@@ -907,9 +938,31 @@ void node_run::pass_step()
             return;
         }
         case 6:
+        {
             m_route.ask(rtnl::add_rule(m_table, m_priority, m_self.prefix4), nullptr, nullptr);
+            // The prefixes other nodes route: a route in this node's table and a rule to it each, those no longer
+            // offered taken away.
+            const auto has = [](const std::vector<ip_block>& v, const ip_block& r) {
+                return std::any_of(v.begin(), v.end(), [&](const ip_block& x) { return block_text(x) == block_text(r); });
+            };
+            ip_block v4 = m_self.v4, v6 = m_self.v6;
+            v4.bits = 32;
+            v6.bits = 128;
+            for (const ip_block& r : m_routes_now)
+                if (!has(m_routes_wanted, r))
+                {
+                    m_route.ask(rtnl::del_rule(m_table, m_priority, r), nullptr, nullptr);
+                    m_route.ask(rtnl::del_route(m_table, r, m_ifindex), nullptr, nullptr);
+                }
+            for (const ip_block& r : m_routes_wanted)
+            {
+                m_route.ask(rtnl::add_route(m_table, r, m_ifindex, r.family == AF_INET ? v4 : v6), nullptr, nullptr);
+                m_route.ask(rtnl::add_rule(m_table, m_priority, r), nullptr, nullptr);
+            }
+            m_routes_now = m_routes_wanted;
             m_route.ask(rtnl::add_rule(m_table, m_priority, m_self.prefix6), nullptr, next);
             return;
+        }
         case 7:
         {
             m_device = wg::device{};
@@ -939,6 +992,19 @@ void node_run::pass_step()
         }
         case 9:
         {
+            // A router gives what it carries into its LAN its own address there, unless told the LAN routes back.
+            if (!m_advertised.empty() && !m_owner.get_no_snat() && !m_nat_set)
+            {
+                m_nat_set = true;
+                size_t nat_ack = 0;
+                std::vector<netlink::message> nat = nft::replace_nat(m_table_name + "_nat", m_ifname, nat_ack);
+                m_netfilter.ask_batch(std::move(nat), nat_ack, [this](int err, const std::string& text) {
+                    if (err < 0)
+                        LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the router's source NAT could not be set, so " +
+                                   "its LAN answers only if it routes the network back here: " + std::strerror(-err) +
+                                   (text.empty() ? std::string() : " (" + text + ")")).c_str());
+                });
+            }
             // The policy's inbound rules, held in nftables; a change only, and the table removed once none is in force.
             const bool want = m_have_map && m_map.filtered;
             std::vector<nft::allow> wanted = want ? filter_wanted(0) : std::vector<nft::allow>{};
@@ -968,7 +1034,7 @@ void node_run::pass_step()
             self4.bits = 32;
             self6.bits = 128;
             std::vector<netlink::message> parts =
-                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6)
+                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6, m_advertised)
                      : nft::delete_table(m_table_name, ack);
             size_t rules = wanted.size();
             for (const nft::forwarded& f : members)
@@ -1443,7 +1509,8 @@ std::string node_run::stats() const
            "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
-           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\n" + peer_lines();
+           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" + std::to_string(m_advertised.size()) +
+           "\nroutes_taken:" + std::to_string(m_routes_now.size()) + "\n" + peer_lines();
 }
 
 void node_run::call(uint64_t ticket, std::string_view verb_and_args)

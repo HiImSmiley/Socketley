@@ -97,6 +97,9 @@ private:
     bool save(std::string& why);
     // Every link sent the netmap it should have now.
     void send_netmaps();
+    // Which node routes each approved prefix now.
+    void choose_routers();
+    std::string verb_routes(std::vector<std::string_view>& args, bool& ok);
     netmap netmap_for(const node_record& n) const;
     bool node_live(const node_record& n, int64_t now) const;
     // `<id>.<secret>.<key>` with this coordination's key, the form every credential it gives has.

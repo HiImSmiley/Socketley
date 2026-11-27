@@ -139,6 +139,11 @@ private:
     netlink::nl_channel m_netfilter;
     std::string m_table_name;
     std::string m_filter_key;
+    // The prefixes this node offers to route, and whether its source NAT for them is set.
+    std::vector<ip_block> m_advertised;
+    bool m_nat_set{false};
+    // The prefixes other nodes route that this node takes: as the netmap says, and as its table holds.
+    std::vector<ip_block> m_routes_wanted, m_routes_now;
     size_t m_filter_rules{0};
     bool m_filter_set{false};
     bool m_filter_unknown{true};

@@ -43,6 +43,23 @@ namespace socketley::mesh
 namespace
 {
 
+// Whether two prefixes of one family share an address.
+bool overlaps(const ip_block& a, const ip_block& b)
+{
+    if (!a.family || a.family != b.family)
+        return false;
+    const int bits = std::min<int>(a.bits, b.bits);
+    for (int i = 0; i < bits; ++i)
+        if ((a.addr[i / 8] ^ b.addr[i / 8]) & (0x80 >> (i % 8)))
+            return false;
+    return true;
+}
+
+}   // namespace
+
+namespace
+{
+
 constexpr size_t max_front = 4096;
 constexpr size_t max_head = 16 * 1024;
 // A join token and a member's one-time link hold this long.
@@ -942,6 +959,23 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     }
     n->node = h.node_key;
     n->hub = h.hub;
+    // What it offers to route now: a prefix it no longer offers goes, a new one waits for an admin unless its key was
+    // made preapproved. One that lies in the network's own range, or is everything, is no route.
+    std::erase_if(m_reg.routes, [&](const route_record& r) {
+        return r.node == n->id && std::none_of(h.routes.begin(), h.routes.end(), [&](const ip_block& x) {
+                   return block_text(x) == block_text(r.prefix);
+               });
+    });
+    for (const ip_block& r : h.routes)
+    {
+        const bool known = std::any_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& x) {
+            return x.node == n->id && block_text(x.prefix) == block_text(r);
+        });
+        if (known || r.bits == 0 || overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))
+            continue;
+        m_reg.routes.push_back({n->id, r, preapproved});
+        audit(preapproved ? "route.approve" : "route.offer", {{"node", n->name}, {"route", block_text(r)}, {"by", n->name}});
+    }
     std::string why;
     if (!save(why))
     {
@@ -1079,6 +1113,7 @@ void control_run::link_gone(link& l)
         if (!c || static_cast<front_conn&>(*c).l.get() == &l || static_cast<front_conn&>(*c).l == nullptr)
         {
             m_links.erase(it);
+            m_gone_at[l.node_id] = wall::now_sec();
             m_netmap_due = true;
             if (const node_record* off = m_reg.node_by_id(l.node_id); off && !m_stopped)
                 hook_event(m_owner, "on_mesh_node", off->name, "offline");
@@ -1194,6 +1229,12 @@ netmap control_run::netmap_for(const node_record& self) const
             p.disco = it->second;
         if (const auto it = m_links.find(n.id); it != m_links.end())
             p.online = !it->second.expired();
+        // The prefixes this node is the router of now, one router a prefix.
+        for (const auto& [prefix, router] : m_route_primary)
+            if (router == n.id)
+                for (const route_record& r : m_reg.routes)
+                    if (r.node == n.id && r.approved && block_text(r.prefix) == prefix)
+                        p.routes.push_back(r.prefix);
         // A hub is the way to its members for every other node that may reach them.
         for (const member_record& mem : m_reg.members)
             if (mem.hub == n.id && visible(mem.id))
@@ -1222,8 +1263,46 @@ netmap control_run::netmap_for(const node_record& self) const
     return m;
 }
 
+void control_run::choose_routers()
+{
+    // WireGuard takes a prefix for one peer, so of the nodes that offer an approved prefix one is its router: the one
+    // that was, while it is linked or has been gone for less than fifteen seconds; else the first that is linked.
+    const int64_t now = wall::now_sec();
+    const auto linked = [&](uint32_t id) {
+        const auto it = m_links.find(id);
+        return it != m_links.end() && !it->second.expired();
+    };
+    std::unordered_map<std::string, std::vector<uint32_t>> offered;
+    for (const route_record& r : m_reg.routes)
+        if (const node_record* n = m_reg.node_by_id(r.node); r.approved && n && node_live(*n, now))
+            offered[block_text(r.prefix)].push_back(r.node);
+    std::unordered_map<std::string, uint32_t> next;
+    for (auto& [prefix, ids] : offered)
+    {
+        std::sort(ids.begin(), ids.end());
+        const auto was = m_route_primary.find(prefix);
+        if (was != m_route_primary.end() && std::find(ids.begin(), ids.end(), was->second) != ids.end())
+        {
+            const auto gone = m_gone_at.find(was->second);
+            if (linked(was->second) || (gone != m_gone_at.end() && now - gone->second < 15))
+            {
+                next[prefix] = was->second;
+                continue;
+            }
+        }
+        for (const uint32_t id : ids)
+            if (linked(id))
+            {
+                next[prefix] = id;
+                break;
+            }
+    }
+    m_route_primary = std::move(next);
+}
+
 void control_run::send_netmaps()
 {
+    choose_routers();
     m_netmap_due = false;
     m_endpoints_due = false;
     ++m_serial;
@@ -1386,6 +1465,8 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         return verb_nodes();
     if (v == "audit")
         return verb_audit(a, ok);
+    if (v == "routes")
+        return verb_routes(a, ok);
     if (v == "show" && a.size() == 2)
         return verb_show(a[1], ok);
     if (v == "key")
@@ -1576,6 +1657,63 @@ std::string control_run::verb_nodes() const
                "\tnever\t" + (m.tags.empty() ? "-" : m.tags) + "\n";
     }
     return out;
+}
+
+std::string control_run::verb_routes(std::vector<std::string_view>& a, bool& ok)
+{
+    const auto refuse = [&](std::string why) {
+        ok = false;
+        return why + "\n";
+    };
+    // routes | routes <node> --approve <prefixes|all> | routes <node> --reject <prefixes|all>
+    if (a.size() == 1)
+    {
+        choose_routers();
+        std::string out = "NODE\tROUTE\tSTATE\tROUTER\n";
+        for (const route_record& r : m_reg.routes)
+        {
+            const node_record* n = m_reg.node_by_id(r.node);
+            const auto p = m_route_primary.find(block_text(r.prefix));
+            out += (n ? n->name : std::to_string(r.node)) + "\t" + block_text(r.prefix) + "\t" +
+                   (r.approved ? "approved" : "pending") + "\t" +
+                   (!r.approved ? "-" : p != m_route_primary.end() && p->second == r.node ? "yes" : "standby") + "\n";
+        }
+        return out;
+    }
+    if (a.size() != 4 || (a[2] != "--approve" && a[2] != "--reject"))
+        return refuse("routes takes nothing, or <node> --approve <prefixes or all>, or <node> --reject <prefixes or all>");
+    const node_record* n = m_reg.node_by_name(a[1]);
+    if (!n)
+        return refuse("no node named " + std::string(a[1]));
+    std::vector<ip_block> which;
+    std::string bad;
+    if (a[3] != "all" && (!ip_block::parse_list(a[3], which, bad) || which.empty()))
+        return refuse("not a prefix: " + (bad.empty() ? std::string(a[3]) : bad));
+    const bool approve = a[2] == "--approve";
+    size_t changed = 0;
+    for (const ip_block& w : which)
+        if (std::none_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& r) {
+                return r.node == n->id && block_text(r.prefix) == block_text(w);
+            }))
+            return refuse(n->name + " offers no route " + block_text(w) + "; socketley <mesh> routes lists what is offered");
+    for (route_record& r : m_reg.routes)
+    {
+        if (r.node != n->id || (a[3] != "all" && std::none_of(which.begin(), which.end(), [&](const ip_block& w) {
+                                    return block_text(w) == block_text(r.prefix);
+                                })))
+            continue;
+        if (r.approved != approve)
+        {
+            r.approved = approve;
+            ++changed;
+            audit(approve ? "route.approve" : "route.reject", {{"node", n->name}, {"route", block_text(r.prefix)}, {"by", "admin"}});
+        }
+    }
+    std::string why;
+    if (changed && !save(why))
+        return refuse("the registry could not be written: " + why);
+    m_netmap_due = true;
+    return {};
 }
 
 std::string control_run::verb_show(std::string_view name, bool& ok)

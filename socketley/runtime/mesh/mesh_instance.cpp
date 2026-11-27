@@ -45,9 +45,10 @@ std::string mesh_instance::config_refusal() const
         if (!get_port())
             return "mesh: a coordination needs -p, the port nodes reach it on behind the entrance\n";
         if (!m_to.empty() || !m_join.empty() || !m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
-            !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns)
-            return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub and --no-dns are a node's; this "
-                   "is a coordination (--mode node for one)\n";
+            !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
+            m_accept_routes || m_no_snat)
+            return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
+                   "--accept-routes and --no-snat are a node's; this is a coordination (--mode node for one)\n";
         if (!m_prefixes.empty())
         {
             socketley::mesh::registry r;
@@ -81,6 +82,18 @@ std::string mesh_instance::config_refusal() const
         return "mesh: --mtu is from 1280, which every IPv6 path carries, to 65535\n";
     if (!m_tags.empty() && !tags_ok(m_tags))
         return "mesh: --tags takes tag:<name>, a comma between each\n";
+    if (!m_advertise_routes.empty())
+    {
+        std::vector<socketley::ip_block> routes;
+        std::string bad;
+        if (!socketley::ip_block::parse_list(m_advertise_routes, routes, bad) || routes.empty() || routes.size() > 32)
+            return "mesh: --advertise-routes takes prefixes such as 192.168.10.0/24, a comma between each, at most 32\n";
+        for (const socketley::ip_block& r : routes)
+            if (r.bits == 0)
+                return "mesh: --advertise-routes takes no default route; a node that carries everything is an exit node\n";
+    }
+    if (m_no_snat && m_advertise_routes.empty())
+        return "mesh: --no-snat is a router's, which --advertise-routes makes this node\n";
     if (!m_hub.empty() && !socketley::wg::is_endpoint(m_hub))
         return "mesh: --hub takes the host:port static members reach this node at\n";
     return {};

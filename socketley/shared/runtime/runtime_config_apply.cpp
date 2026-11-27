@@ -418,6 +418,12 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_stun(cfg.mesh_stun);
     if (asked("no_dns", cfg.mesh_no_dns))
         ms.set_no_dns(cfg.mesh_no_dns);
+    if (asked("advertise_routes", !cfg.mesh_advertise_routes.empty()))
+        ms.set_advertise_routes(cfg.mesh_advertise_routes);
+    if (asked("accept_routes", cfg.mesh_accept_routes))
+        ms.set_accept_routes(cfg.mesh_accept_routes);
+    if (asked("no_snat", cfg.mesh_no_snat))
+        ms.set_no_snat(cfg.mesh_no_snat);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)

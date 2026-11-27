@@ -81,6 +81,14 @@ public:
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
     std::string_view get_acl() const { return m_acl; }
+    // The prefixes behind this node it routes for the network (--advertise-routes), a comma between each; whether it
+    // takes the routes other nodes offer (--accept-routes); and a router that leaves its packets' sources (--no-snat).
+    void set_advertise_routes(std::string_view r) { m_advertise_routes = std::string(r); }
+    std::string_view get_advertise_routes() const { return m_advertise_routes; }
+    void set_accept_routes(bool on) { m_accept_routes = on; }
+    bool get_accept_routes() const { return m_accept_routes; }
+    void set_no_snat(bool on) { m_no_snat = on; }
+    bool get_no_snat() const { return m_no_snat; }
     // A node that leaves the system's DNS as it is (--no-dns): its stub answers on its mesh addresses all the same.
     void set_no_dns(bool on) { m_no_dns = on; }
     bool get_no_dns() const { return m_no_dns; }
@@ -118,6 +126,9 @@ private:
     std::string m_acl;
     int32_t m_stun{-1};
     bool m_no_dns{false};
+    std::string m_advertise_routes;
+    bool m_accept_routes{false};
+    bool m_no_snat{false};
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

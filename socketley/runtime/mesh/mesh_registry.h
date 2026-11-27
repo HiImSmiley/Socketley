@@ -75,6 +75,16 @@ struct join_token
     std::string hash;
     std::string user;
     int64_t expires{0};
+    std::string sub;
+    int64_t signed_in_ms{0};
+};
+
+// A prefix a node offers to route, and whether an admin let the network use it.
+struct route_record
+{
+    uint32_t node{0};
+    ip_block prefix;
+    bool approved{false};
 };
 
 struct released_address

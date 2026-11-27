@@ -93,7 +93,8 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "stream-check") return "stream-check <stream>";
     if (verb == "mesh")
         return "mesh <mesh> nodes | show <node> | approve <node> | expire <node> | forget <node> | rename <node> <name> | "
-               "tag <node> <tags> | address <node> <address> | audit [--since <duration>] | key create "
+               "tag <node> <tags> | address <node> <address> | audit [--since <duration>] | routes [<node> --approve|--reject "
+               "<prefixes or all>] | key create "
                "[--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user <name>] | key list | key revoke "
                "<id> | member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive "
                "<seconds>] [--tags <tags>] [--user <name>] | member list | member remove <name> | peers | policy set <file> | "
