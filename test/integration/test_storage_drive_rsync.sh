@@ -47,7 +47,8 @@ for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" !=
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 SSH="ssh -p $PF -i $T/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR"
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PF") 2>/dev/null && break; sleep 0.2; done
-rs() { timeout 120 rsync -e "$SSH" "$@" 2>&1; }
+# In the C locale: rsync writes its figures with the locale's separator ("1.048.576" where the decimal mark is a comma).
+rs() { LC_ALL=C timeout 120 rsync -e "$SSH" "$@" 2>&1; }
 moved() { echo "$1" | sed -n 's/^Number of regular files transferred: //p'; }
 keys() { s3 "$ANN" "$U/fotos?list-type=2&prefix=$1" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | tr '\n' ' '; }
 
