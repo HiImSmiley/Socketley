@@ -371,7 +371,9 @@ CONF
     KAFKA_LOG4J_OPTS="-Dlog4j2.configurationFile=$KAFKA_HOME/config/connect-log4j2.yaml" LOG_DIR="$T/connect-logs" \
         timeout 150 "$KAFKA_HOME/bin/connect-standalone.sh" "$T/worker.properties" "$T/sink.properties" > "$T/connect.log" 2>&1 &
     cpid=$!
-    for _ in $(seq 1 240); do [ "$(grep -c . "$T/sink.out" 2>/dev/null)" -ge 7 ] && break; sleep 0.5; done
+    # The collection holds the seven orders and the 630 documents of the writes above: waited for until the seven with
+    # a total are out, whichever order the snapshot gives them in.
+    for _ in $(seq 1 240); do [ "$(grep -c 'total' "$T/sink.out" 2>/dev/null)" -ge 7 ] && break; sleep 0.5; done
     sleep 2; kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
     sink=$(cat "$T/sink.out" 2>/dev/null)
     tally < <(python3 - "$sink" "$(grep -E 'ERROR|Exception' "$T/connect.log" | head -5)" <<'PY'
