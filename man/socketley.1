@@ -164,6 +164,10 @@ A
 .B proxy
 does the same on its own port and verifies client certificates with
 .BR \-\-client\-ca .
+A client that signed in with a certificate resumes its TLS session when it
+returns, and is still known by that certificate.
+A TLS connection whose peer has this side write more than 64 KiB of records
+it does not read (answers to key updates) is closed.
 The proxy reaches an
 .B https://
 backend over TLS: it verifies the backend's certificate chain and name, and
@@ -5645,7 +5649,10 @@ Called for each newline-delimited message received from an upstream.
 Called when an upstream connects (including reconnects).
 .TP
 .B on_upstream_disconnect(conn_id)
-Called when an upstream disconnects.
+Called when an upstream disconnects. It is not called for a dial that reached
+nothing: only an upstream
+.B on_upstream_connect
+was called for has an end to tell.
 .RE
 .RS
 Upstream Lua actions:
@@ -19555,7 +19562,11 @@ writes them. The file is read again within two seconds of a change.
 Ten wrong passwords or tokens from one address within fifteen minutes bar that
 address until the fifteen minutes are over; during that time the right password
 is refused too. 127.0.0.1, which the entrance's clients come from, is not
-counted. Each shard counts for itself.
+counted. A WebSocket client that comes from 127.0.0.1 with an
+.B X\-Forwarded\-For
+is counted as the last address in it, which a proxy on this machine wrote; a
+client that reaches the broker itself is the address it comes from. Each shard
+counts for itself.
 .TP
 .BI "\-\-idp " runtime
 The idp runtime whose access tokens, given as the password, sign clients in.
@@ -27312,7 +27323,7 @@ Use \-u to configure upstreams.
 Called when an upstream connects, including automatic reconnects (server only).
 .TP
 .B on_upstream_disconnect(conn_id)
-Called when an upstream disconnects (server only).
+Called when an upstream that connected disconnects, never for a dial that reached nothing (server only).
 .TP
 .B on_cluster_join(daemon)
 Called when a new remote daemon is discovered (cluster only).

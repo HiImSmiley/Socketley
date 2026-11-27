@@ -72,6 +72,14 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
+- **A client that signs in with a certificate is answered when it comes back**: a listener that asks for client
+  certificates (a server's, a cache's, an mqtt broker's or a stream's `--ca`, a proxy's `--client-ca`) answered every
+  client that returned with the session of its last connection with a fatal `internal_error` alert, over TLS 1.2 and
+  1.3 alike: curl, browsers, Java and Go all offer one. Such a session is resumed now and still names its
+  certificate; one from a listener that asks for no certificate, or for another CA's, is not taken.
+- **A server's upstream that nothing listens on is dialled at 1, 2, 4, 8 and then every 16 seconds**, as the manual
+  says: the dial itself ended the backoff, so a refused port was dialled every second. `on_upstream_disconnect` runs
+  only for an upstream `on_upstream_connect` ran for; it ran once for every dial that reached nothing.
 - **An entrance's HTTP/2 and HTTP/3 clients get an answer whole or are told it was cut**: a stream ended with
   END_STREAM once everything queued for it was framed, whether or not the backend's answer had reached its end. A
   chunked answer its backend cut after 65,636 of 131,072 bytes arrived as a complete `200` (curl exit 0), where
@@ -328,6 +336,17 @@ file holding one keeps the lines read before it, as any refused file does.
 - **A metrics runtime holds a Kafka client's telemetry to a scraped line's bounds**: a series a stream passed on from
   a client's OTLP push was stored with as many labels of any length as the push carried; it now has at most 64
   labels, names of 256 bytes and 64 KiB in all, as a `remote_write` series has, and one past that is counted refused.
+- **A TLS peer cannot make a server or a proxy keep what it never reads**: a TLS 1.3 client may ask for a new key as
+  often as it likes, and each ask is owed a record in answer. One that asked without end and read nothing had every
+  answer kept for it, on any TLS port and before any sign-in: 40 MB for the 1.5 million asks one connection sends in
+  ten seconds. A connection with more than 64 KiB of such records waiting is ended.
+- **An mqtt broker behind a proxy on its own machine counts wrong passwords again**: the ten tries an address has do
+  not count 127.0.0.1, so every client of a WebSocket port reached through such a proxy guessed without end. A
+  WebSocket client that comes from 127.0.0.1 is counted as the last address of the `X-Forwarded-For` the proxy wrote;
+  one that reaches the broker itself stays the address it comes from, whatever it writes there.
+- **A sharded mqtt broker forgets a shared subscription's group once nobody is in it**: whose turn a
+  `$share/<group>/...` filter's next message is was kept for every group ever published to on two shards, under the
+  filter its clients chose (up to 64 KiB each), after the last of them had gone.
 - **An mqtt rule to a stream writes only its own record headers**: a `stream://` rule put the topic and the client id
   into the record's headers as lines, and MQTT allows a line feed in both: a publisher with a topic such as
   `sensor/a<LF>mqtt.client=admin` added a header of its own making, `mqtt.client` and `ce_source` among them. A line
