@@ -133,6 +133,10 @@ static socketley::cluster::timing cluster_timing(const raft_host_config& c)
     t.election_ms   = static_cast<uint64_t>(c.election_ticks) * c.tick_ms;
     t.down_after_ms = c.down_after_ms ? c.down_after_ms : 4 * t.election_ms;
     t.gate_ms       = c.gate_ms ? c.gate_ms : 60000;
+    if (c.scale_up_ms)
+        t.scale_up_ms = c.scale_up_ms;
+    if (c.scale_down_ms)
+        t.scale_down_ms = c.scale_down_ms;
     return t;
 }
 

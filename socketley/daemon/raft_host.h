@@ -45,6 +45,10 @@ struct raft_host_config
     uint32_t    capacity_cpu   = 0;
     // How long a node a rolling update reached must run its replicas ready before the next node goes, zero for 60 s.
     uint64_t    gate_ms        = 0;
+    // How long every replica of a ranged runtime is tight before it gets one more, and calm before it gives one
+    // back; zero for the brain's 30 s and five minutes.
+    uint64_t    scale_up_ms    = 0;
+    uint64_t    scale_down_ms  = 0;
     // What --spread zone spreads a runtime over: this node's rack, site or provider.
     std::string zone;
 

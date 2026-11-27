@@ -991,6 +991,10 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
             raft_cfg.tick_ms = *v;
         if (const auto v = socketley::settings::number<uint64_t>("SOCKETLEY_RAFT_COMPACT_EVERY"))
             raft_cfg.compact_every = *v;
+        if (const auto v = socketley::settings::number<uint64_t>("SOCKETLEY_RAFT_SCALE_UP_MS"))
+            raft_cfg.scale_up_ms = *v;
+        if (const auto v = socketley::settings::number<uint64_t>("SOCKETLEY_RAFT_SCALE_DOWN_MS"))
+            raft_cfg.scale_down_ms = *v;
         if (const std::string why = raft_timing_refusal(raft_cfg); !why.empty())
         {
             std::cout << why;
