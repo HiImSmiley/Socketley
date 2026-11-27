@@ -59,7 +59,8 @@ try:
     m = s.recv(65535)
 except socket.timeout:
     print("no answer"); sys.exit()
-except ConnectionResetError:
+except (ConnectionResetError, BrokenPipeError):
+    # Closed after the question was sent or before it: refused either way.
     print("refused"); sys.exit()
 except OSError as e:
     print("not asked:", e.strerror or e); sys.exit()
