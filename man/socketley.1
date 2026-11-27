@@ -2701,6 +2701,19 @@ This machine's state and configuration directories are not among them.
 No file is restored setuid or setgid.
 Outside the state and configuration directories, a file that the archive says
 root owns is owned by the daemon's user.
+.IP
+Run as root for a daemon that runs as another user, a restore writes outside
+the state and configuration directories only where the directory belongs to
+the daemon's user or the restore made it itself: a directory that was there
+and is root's is left, and named.
+A place the manifest names that is not there yet is made in a top\-level data
+directory
+.RI ( /srv ,
+.IR /var/lib ,
+.IR /opt ,
+.I /mnt
+and the like) or on a file system of its own; inside any other directory of
+root's it is left, until that directory is given to the daemon's user.
 .RS
 .PP
 .nf
