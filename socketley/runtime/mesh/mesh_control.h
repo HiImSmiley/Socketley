@@ -104,7 +104,13 @@ private:
     bool split_ours(std::string_view cred, std::string& id, std::string& secret) const;
 
     std::string verb(std::vector<std::string_view>& args, bool& ok);
+    // One line of the audit log, audit.log in the state directory, appended only: when, what, and the fields that say
+    // of whom, as JSON; an admin's verb is by "admin", a person's or a node's own doing by its name.
+    void audit(std::string_view event, std::initializer_list<std::pair<std::string_view, std::string_view>> fields);
+    std::string verb_audit(std::vector<std::string_view>& args, bool& ok);
     std::string verb_nodes() const;
+    // One node as the coordination holds it, with the endpoints it last reported.
+    std::string verb_show(std::string_view name, bool& ok);
     std::string verb_policy(std::vector<std::string_view>& args, bool& ok);
     // The access rules: from --acl, else policy.hujson in the state directory, read again when the file changes; one
     // that does not read or whose tests fail leaves the rules before it, and is said once.

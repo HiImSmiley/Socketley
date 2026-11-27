@@ -720,6 +720,7 @@ void control_run::join(const std::shared_ptr<http::server_conn>& c, std::string_
     }
     ++m_c.joins;
     LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": \"" + j.user + "\" asked to join a machine").c_str());
+    audit("join.token", {{"by", j.user}});
     answer(c, 200, "text/plain", credential(j.id, secret) + "\n");
 }
 
@@ -842,10 +843,15 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         n = &m_reg.nodes.back();
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + n->name + "\" of \"" + n->user + "\" joined as " +
                   block_text(n->v4, false) + (n->approved ? "" : ", waiting to be approved")).c_str());
+        audit(n->approved ? "node.join" : "node.join.pending",
+              {{"node", n->name}, {"address", block_text(n->v4, false)}, {"by", n->user}, {"tags", n->tags}});
     }
     else if (credited)
+    {
         // A known machine that signs in again keeps its address and name, its key's time starting anew.
         n->expires = (life == 0 || !n->tags.empty()) ? 0 : now + static_cast<int64_t>(life);
+        audit("node.login", {{"node", n->name}, {"by", user}});
+    }
     else if (n->expires && n->expires <= now)
     {
         refusal = "the node's key expired; sign in again with `socketley mesh login`";
@@ -1291,6 +1297,10 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
     std::string why;
     if (v == "nodes")
         return verb_nodes();
+    if (v == "audit")
+        return verb_audit(a, ok);
+    if (v == "show" && a.size() == 2)
+        return verb_show(a[1], ok);
     if (v == "key")
         return verb_key(a, ok);
     if (v == "member")
@@ -1326,6 +1336,7 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         m_netmap_due = true;
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + std::string(a[1]) + "\" " +
                   (v == "approve" ? "approved" : v == "expire" ? "expired" : "removed")).c_str());
+        audit(v == "approve" ? "node.approve" : v == "expire" ? "node.expire" : "node.forget", {{"node", a[1]}, {"by", "admin"}});
         return {};
     }
     if (v == "rename" && a.size() == 3)
@@ -1341,9 +1352,62 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         if (!save(why))
             return refuse("the registry could not be written: " + why);
         m_netmap_due = true;
+        audit("node.rename", {{"node", a[1]}, {"to", a[2]}, {"by", "admin"}});
         return {};
     }
     return refuse("no such verb for a coordination: " + std::string(v));
+}
+
+void control_run::audit(std::string_view event,
+                        std::initializer_list<std::pair<std::string_view, std::string_view>> fields)
+{
+    std::string line = "{\"at\":" + std::to_string(wall::now_sec()) + ",\"event\":" + json::quote(event);
+    for (const auto& [k, v] : fields)
+        if (!v.empty())
+            line += "," + json::quote(k) + ":" + json::quote(v);
+    line += "}";
+    m_audit.append(line);
+    ++m_audit_events;
+}
+
+std::string control_run::verb_audit(std::vector<std::string_view>& a, bool& ok)
+{
+    // audit [--since <duration>]: the last thousand lines at most, as they were written.
+    int64_t from = 0;
+    if (a.size() == 3 && a[1] == "--since")
+    {
+        uint64_t secs = 0;
+        if (parse_duration_seconds(a[2], 10ull * 365 * 86400, secs) != duration_parse::ok)
+        {
+            ok = false;
+            return "--since takes how far back, as 1d or 90m\n";
+        }
+        from = wall::now_sec() - static_cast<int64_t>(secs);
+    }
+    else if (a.size() != 1)
+    {
+        ok = false;
+        return "audit takes --since <duration>, or nothing for all of it\n";
+    }
+    std::string text;
+    read_file(m_dir + "/audit.log", text, {.missing_ok = true, .max_bytes = 256u << 20}, nullptr);
+    std::vector<std::string_view> lines;
+    for (std::string_view rest = text; !rest.empty();)
+    {
+        const size_t nl = rest.find('\n');
+        const std::string_view line = rest.substr(0, nl);
+        rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
+        // Each line begins {"at":<seconds>, which is all that is read of it here.
+        int64_t at = 0;
+        if (line.starts_with("{\"at\":"))
+            std::from_chars(line.data() + 6, line.data() + line.size(), at);
+        if (at >= from && !line.empty())
+            lines.push_back(line);
+    }
+    std::string out;
+    for (size_t i = lines.size() > 1000 ? lines.size() - 1000 : 0; i < lines.size(); ++i)
+        out += std::string(lines[i]) + "\n";
+    return out;
 }
 
 std::string control_run::verb_nodes() const
@@ -1435,6 +1499,8 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
             m_reg.keys.pop_back();
             return refuse("the registry could not be written: " + why);
         }
+        audit("key.create", {{"key", k.id}, {"tags", k.tags}, {"user", k.user}, {"reusable", k.reusable ? "yes" : ""},
+                             {"by", "admin"}});
         return credential(k.id, secret) + "\n";
     }
     if (a.size() == 2 && a[1] == "list")
@@ -1455,6 +1521,7 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
             return refuse("no key " + std::string(a[2]));
         if (!save(why))
             return refuse("the registry could not be written: " + why);
+        audit("key.revoke", {{"key", a[2]}, {"by", "admin"}});
         return {};
     }
     return refuse("key takes create [--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user "
@@ -1580,6 +1647,7 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         noise::wipe(private_key.data(), private_key.size());
         if (!made)
             return refuse(config);
+        audit("member.add", {{"member", m.name}, {"address", block_text(m.v4, false)}, {"user", m.user}, {"by", "admin"}});
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": member \"" + m.name + "\" added at " +
                   block_text(m.v4, false) + " via \"" + hub->name + "\"").c_str());
         if (by_link)
@@ -1615,6 +1683,7 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         if (!save(why))
             return refuse("the registry could not be written: " + why);
         m_netmap_due = true;
+        audit("member.remove", {{"member", a[2]}, {"by", "admin"}});
         return {};
     }
     return refuse("member takes add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] "
@@ -1744,6 +1813,7 @@ std::string control_run::verb_policy(std::vector<std::string_view>& a, bool& ok)
         m_policy_from = m_dir + "/policy.hujson";
         m_policy_stamp = file_stamp::of(m_policy_from);
         m_policy_error.clear();
+        audit("policy.set", {{"file", a[2]}, {"by", "admin"}});
         return "the policy is in force\n";
     }
     if (a.size() >= 4 && a[1] == "test")
@@ -1770,6 +1840,7 @@ std::string control_run::verb_policy(std::vector<std::string_view>& a, bool& ok)
         m_policy = policy{};
         m_policy_error.clear();
         m_netmap_due = true;
+        audit("policy.clear", {{"by", "admin"}});
         return "no policy is in force: every device reaches every other\n";
     }
     return refuse("usage: policy set <file> | check <file> | test <source> <destination>:<port> [proto] | show | clear");

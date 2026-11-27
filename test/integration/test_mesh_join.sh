@@ -11,6 +11,7 @@
 #   * a pre-auth key that lets in a second machine though it was made for one
 #   * --device-approval not holding a node: pending, with no peers, until `approve`; then running with the network
 #   * expire not ending a node: its state needs-login, and the other node drops it from its peers
+#   * what was done to the network left unsaid: no line of the audit log for a join, an expiry, a key or a policy
 #   * a node whose key expired needing a new join: `mesh login` signs the person in again, the node keeps its address
 set -uo pipefail
 
@@ -167,6 +168,22 @@ check "mesh login signs the person in again" '[ "$rc" -eq 0 ]' "rc $rc: $(cat "$
 running one running; r=$?; check "and the node links again" '[ $r -eq 0 ]' "$("$BIN" one peers 2>&1 | head -1)"
 check "with the address it had" '[ "$("$BIN" one peers | head -1 | awk "{print \$6}")" = "$A1" ]' "$A1 / $("$BIN" one peers 2>&1 | head -1)"
 check "and the coordination counts it online, not expired" '"$BIN" home nodes | grep -P "\tlaptop\t.*\talice\tonline" >/dev/null' "$("$BIN" home nodes 2>&1)"
+
+# ─── the audit log ───
+au=$("$BIN" home audit 2>&1)
+check "the audit log holds the join token a person asked for, the node that joined, its expiry and its sign-in again" \
+    'grep -q "\"event\":\"join.token\",\"by\":\"alice\"" <<<"$au" && grep -q "\"event\":\"node.join\",\"node\":\"laptop\"" <<<"$au" && grep -q "\"event\":\"node.expire\",\"node\":\"laptop\",\"by\":\"admin\"" <<<"$au" && grep -q "\"event\":\"node.login\",\"node\":\"laptop\",\"by\":\"alice\"" <<<"$au"' "$au"
+check "and the key an admin made and the policy set and cleared" \
+    'grep -q "\"event\":\"key.create\"" <<<"$au" && grep -q "\"event\":\"policy.set\"" <<<"$au" && grep -q "\"event\":\"policy.clear\"" <<<"$au"' "$au"
+check "each line is JSON with its time" 'python3 -c "
+import json, sys, time
+for l in sys.stdin.read().splitlines():
+    d = json.loads(l); assert abs(d[\"at\"] - time.time()) < 600 and d[\"event\"]
+" <<<"$au"' "$au"
+check "the file is this user\x27s alone and only appended to" '[ "$(stat -c %a "$(find "$T" -path "*mesh/home/audit.log")")" = 600 ]' "$(find "$T" -name audit.log -exec stat -c '%a %n' {} +)"
+check "audit --since a second ago holds none of it" '[ -z "$(sleep 2.2; "$BIN" home audit --since 1s 2>&1)" ]' "$("$BIN" home audit --since 1s 2>&1)"
+out=$("$BIN" home audit --since soon 2>&1); rc=$?
+check "audit --since takes a duration" '[ "$rc" -ne 0 ] && [[ "$out" == *"--since takes how far back"* ]]' "rc $rc: $out"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
