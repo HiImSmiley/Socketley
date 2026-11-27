@@ -538,3 +538,41 @@ TEST_CASE("GSS per-message tokens (RFC 4121 4.2): each side's GetMIC and Wrap ta
         CHECK_FALSE(gss::verify_mic(k, msg, std::string(16, '\0'), seq));
     }
 }
+
+TEST_CASE("a keytab entry whose name holds a slash is skipped, so what is read writes back as itself")
+{
+    using namespace socketley::krb5;
+    const auto counted = [](std::string& o, std::string_view v) {
+        o += static_cast<char>(v.size() >> 8);
+        o += static_cast<char>(v.size() & 0xff);
+        o += v;
+    };
+    const auto entry = [&](std::vector<std::string_view> names) {
+        std::string r;
+        r += static_cast<char>(0);
+        r += static_cast<char>(names.size());
+        counted(r, "EXAMPLE.COM");
+        for (const auto n : names)
+            counted(r, n);
+        r += std::string("\0\0\0\x03", 4);   // name type NT-SRV-HST
+        r += std::string("\0\0\0\0", 4);     // timestamp
+        r += static_cast<char>(2);              // kvno, the byte
+        r += std::string("\0\x12", 2);         // aes256-cts-hmac-sha1-96
+        counted(r, std::string(32, 'k'));
+        r += std::string("\0\0\0\x02", 4);   // kvno, the 32 bits
+        std::string sized;
+        for (int s = 24; s >= 0; s -= 8)
+            sized += static_cast<char>((r.size() >> s) & 0xff);
+        return sized + r;
+    };
+    const std::string kt = std::string("\x05\x02", 2) + entry({"cifs", "files.example.com"}) + entry({"host", "a/b"});
+    std::vector<keytab_entry> read;
+    REQUIRE(decode_keytab(kt, read));
+    REQUIRE(read.size() == 1);
+    CHECK(read[0].principal == "cifs/files.example.com");
+    CHECK(read[0].kvno == 2);
+    // And it writes back as what was read.
+    std::vector<keytab_entry> again;
+    REQUIRE(decode_keytab(encode_keytab(read), again));
+    CHECK(encode_keytab(again) == encode_keytab(read));
+}

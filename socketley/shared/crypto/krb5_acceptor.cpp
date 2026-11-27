@@ -138,11 +138,16 @@ bool decode_keytab(std::string_view bytes, std::vector<keytab_entry>& out)
         const uint32_t n = e.u(2);
         k.realm.assign(e.bytes(e.u(2)));
         std::string name;
+        // A principal is kept as its text, its names joined by '/': one whose name holds a '/' could not be written
+        // back as itself (fuzz_krb5: 14 names that held slashes came back as 17 and did not read), and is skipped.
+        bool slashed = false;
         for (uint32_t i = 0; i < n && e.ok && i < 16; ++i)
         {
             if (i)
                 name += '/';
-            name.append(e.bytes(e.u(2)));
+            const std::string_view part = e.bytes(e.u(2));
+            slashed = slashed || part.find('/') != std::string_view::npos;
+            name.append(part);
         }
         k.principal = std::move(name);
         e.u(4);
@@ -155,6 +160,8 @@ bool decode_keytab(std::string_view bytes, std::vector<keytab_entry>& out)
             k.kvno = static_cast<int32_t>(e.u(4));
         if (!e.ok || n == 0 || n > 16)
             return false;
+        if (slashed)
+            continue;
         out.push_back(std::move(k));
     }
     return true;
