@@ -6,6 +6,9 @@
 # once its record is on the disk. The state directory lies on a dm-flakey device (lib_power_cut.sh) that drops every
 # write from the cut on; the processes are killed, the filesystem comes back as the disk held it.
 #
+# It holds what the journal promised and shows no defect: on the tree before 645fd0a9f (the journal taking a refused
+# change out again) it is green as well, 5 of 5. What that fix is about is test_idp_full_disk.sh, red there.
+#
 #   acknowledged   every account whose `add` answered before the cut is an account after it, with its password
 #   the runtime    comes back from its state on the disk and takes a new account
 set -uo pipefail
