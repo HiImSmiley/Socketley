@@ -9,7 +9,7 @@
 #   * restore not making an older version the latest again, as S3 then reads it
 #   * a call shaped wrongly hanging or raising instead of answering nil and its usage
 #   * sessions or disconnect served to another runtime's script, which is no admin of the drives
-#   * a bucket of another runtime reached without a principal
+#   * a bucket of another runtime reached without a principal, or a principal not passed on to be judged
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -58,6 +58,9 @@ function on_client_message(client_id, msg)
     elseif cmd == "disconnect" then
         local r, code = socketley.storage.disconnect("lvstg", "someone")
         say(client_id, show(r), show(code))
+    elseif cmd == "principal" then
+        local v, code, message = socketley.storage.versions("lvstg", "other", "a.txt", { principal = "not-a-token" })
+        say(client_id, show(v), show(code), show(message))
     elseif cmd == "badshape" then
         local r, why = socketley.storage.versions("lvstg", "lvsrv-docs")
         say(client_id, show(r), show(why))
@@ -104,6 +107,8 @@ vid=$(ask "oldest lvsrv-docs a.txt")
 check "restore makes the older version the latest again" "$(ask "restore lvsrv-docs a.txt $vid")" "true nil"
 check "and S3 reads it" "$(curl -s "$S/lvsrv-docs/a.txt")" "one"
 check "a bucket of another runtime is not reached without a principal" "$(ask "versions other a.txt")" "err AccessDenied"
+check "a principal is judged, one the storage's idp does not know refused as such" \
+      "$(ask principal | grep -c '^nil AccessDenied the principal is no access token')" 1
 check "a call shaped wrongly answers nil and its usage" \
       "$(ask badshape | grep -c 'usage: socketley.storage.versions(runtime, bucket, key')" 1
 check "sessions are no other runtime's to see" "$(ask sessions)" "nil AccessDenied"

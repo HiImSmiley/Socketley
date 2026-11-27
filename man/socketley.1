@@ -17456,10 +17456,10 @@ socketley.storage.get(runtime, bucket, key [, callback])
 socketley.storage.head(runtime, bucket, key [, callback])
 socketley.storage.delete(runtime, bucket, key [, callback])
 socketley.storage.list(runtime, bucket [, prefix] [, {delimiter=, max_keys=, start_after=}] [, callback])
-socketley.storage.versions(runtime, bucket, key [, callback])
-socketley.storage.restore(runtime, bucket, key, version_id [, callback])
-socketley.storage.sessions(runtime [, callback])
-socketley.storage.disconnect(runtime, session_id|user|address [, callback])
+socketley.storage.versions(runtime, bucket, key [, {principal=}] [, callback])
+socketley.storage.restore(runtime, bucket, key, version_id [, {principal=}] [, callback])
+socketley.storage.sessions(runtime [, {principal=}] [, callback])
+socketley.storage.disconnect(runtime, session_id|user|address [, {principal=}] [, callback])
 .fi
 .PP
 .B versions
@@ -17474,6 +17474,14 @@ and
 are the network drives', for the storage runtime's own script (an
 .B on_session
 that ends a user's other sessions, say); another runtime's script is answered
+.BR AccessDenied .
+With
+.B principal
+(an access token of the storage's
+.B \-\-idp
+runtime) a call is judged as that token's user instead, its bucket by the S3
+rules and the drives' sessions for an admin; a token the idp does not take is
+answered
 .BR AccessDenied .
 .PP
 Some callbacks can pause:

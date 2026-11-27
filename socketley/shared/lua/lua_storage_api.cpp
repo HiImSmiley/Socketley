@@ -25,13 +25,13 @@ const char* usage(op kind)
         case op::list:
             return "socketley.storage.list(runtime, bucket [, prefix] [, {delimiter=, max_keys=, start_after=}] [, callback])";
         case op::versions:
-            return "socketley.storage.versions(runtime, bucket, key [, callback])";
+            return "socketley.storage.versions(runtime, bucket, key [, {principal=}] [, callback])";
         case op::restore:
-            return "socketley.storage.restore(runtime, bucket, key, version_id [, callback])";
+            return "socketley.storage.restore(runtime, bucket, key, version_id [, {principal=}] [, callback])";
         case op::sessions:
-            return "socketley.storage.sessions(runtime [, callback])";
+            return "socketley.storage.sessions(runtime [, {principal=}] [, callback])";
         case op::disconnect:
-            return "socketley.storage.disconnect(runtime, session_id|user|address [, callback])";
+            return "socketley.storage.disconnect(runtime, session_id|user|address [, {principal=}] [, callback])";
         case op::users:
         case op::put_begin:
         case op::put_more:
@@ -277,10 +277,24 @@ lua_storage_client::mode lua_storage_client::begin(lua_State* L, int tag)
 
     const auto shape = [&] { return refuse(std::string("usage: ") + usage(kind)); };
 
+    // The v5 calls' last argument may be {principal = <an access token of the storage's --idp runtime>}: the call is
+    // then judged as that user, rather than as the asking runtime (storage_rpc.h, "Who asks").
+    int logical_v5 = logical;
+    if (kind == op::versions || kind == op::restore || kind == op::sessions || kind == op::disconnect)
+        if (logical >= 1 && lua_type(L, logical) == LUA_TTABLE)
+        {
+            lua_getfield(L, logical, "principal");
+            const bool ok = lua_type(L, -1) == LUA_TSTRING && string_at(L, -1, rq.principal) && !rq.principal.empty();
+            lua_pop(L, 1);
+            if (!ok)
+                return shape();
+            --logical_v5;
+        }
+
     // The drives' sessions name no bucket: the runtime alone, and for disconnect whom to end.
     if (kind == op::sessions || kind == op::disconnect)
     {
-        if (!string_at(L, 1, target) || target.empty() || logical != (kind == op::sessions ? 1 : 2) ||
+        if (!string_at(L, 1, target) || target.empty() || logical_v5 != (kind == op::sessions ? 1 : 2) ||
             (kind == op::disconnect && (!text_at(L, 2, rq.key) || rq.key.empty())))
             return shape();
         return send(L, tag, target, storage_rpc::encode(rq));
@@ -342,11 +356,11 @@ lua_storage_client::mode lua_storage_client::begin(lua_State* L, int tag)
             break;
         }
         case op::versions:
-            if (logical != 3 || !string_at(L, 3, rq.key) || rq.key.empty())
+            if (logical_v5 != 3 || !string_at(L, 3, rq.key) || rq.key.empty())
                 return shape();
             break;
         case op::restore:
-            if (logical != 4 || !string_at(L, 3, rq.key) || rq.key.empty() || !text_at(L, 4, rq.version_id) ||
+            if (logical_v5 != 4 || !string_at(L, 3, rq.key) || rq.key.empty() || !text_at(L, 4, rq.version_id) ||
                 rq.version_id.empty())
                 return shape();
             break;
