@@ -2188,6 +2188,12 @@ A test hook that makes a stream drop every second answer to a produce to a topic
 
 Inherited by worker processes, which have no command line of their own.
 
+#### `SOCKETLEY_SYNC_MAX_LISTED`
+
+The most objects one listing of the storage may name for a sync runtime's folder. A sync holds the whole listing until it has decided what to bring, so a storage that lists more than this is not followed: the runtime notes it, brings and removes nothing, and asks again later. Default 4000000; at least 1.
+
+Inherited by worker processes, which have no command line of their own.
+
 #### `SOCKETLEY_STREAM_LEAVE_SLOW_MS`
 
 A test hook that makes the controller node of a stream cluster wait this many milliseconds, once it is stopped, before it proposes its own fence and stop, as a slow disk or a busy core would make it wait. A test can then show what the other nodes do while a stopping controller is late. 0 to 60000; default 0, no wait.
@@ -6541,7 +6547,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (127 entries)
+- [Environment](man-environment.txt) (128 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -16839,6 +16845,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_STREAM_LOSE_ANSWERS`
 
 A test hook that makes a stream drop every second answer to a produce to a topic whose name begins with this string. The batches are written and durable, but the answer is not sent and the connection is closed, so the client sends the same batches again. A test can then show that an idempotent producer's retry is not written twice. Unset by default.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_SYNC_MAX_LISTED`
+
+The most objects one listing of the storage may name for a sync runtime's folder. A sync holds the whole listing until it has decided what to bring, so a storage that lists more than this is not followed: the runtime notes it, brings and removes nothing, and asks again later. Default 4000000; at least 1.
 
 Inherited by worker processes, which have no command line of their own.
 
