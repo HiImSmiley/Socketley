@@ -63,10 +63,26 @@ topics=$("$BIN" ks topics 2>/dev/null)
 grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog' <<<"$topics" && \
     grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-repartition' <<<"$topics" && ok \
     || bad "the changelog and repartition topics are made" "$topics"
+# The output topic's records, every partition read to its end over Fetch: a console consumer of its own group, cut off
+# at 25 s or after 12 s without a record, gave an incomplete read when its JVM or its join was slow (red with kafka 4
+# in the topic).
 counts() {
-    timeout 25 "$KAFKA_HOME/bin/kafka-console-consumer.sh" --bootstrap-server "$B" --topic streams-wordcount-output \
-        --from-beginning --property print.key=true --timeout-ms 12000 \
-        --value-deserializer org.apache.kafka.common.serialization.LongDeserializer 2>/dev/null
+    timeout 25 python3 - "$P" "$HERE" <<'PY'
+import struct, sys; sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = k.Conn(int(sys.argv[1]))
+for p in range(4):
+    off = 0
+    while True:
+        _, part = k.fetch(c, "streams-wordcount-output", p, off)
+        recs = [(o, key, v) for b in k.read_batches(part[4]) for o, key, v, _ in b[2]]
+        if not recs:
+            break
+        for o, key, v in recs:
+            if key is not None and v is not None and len(v) == 8:
+                print("%s\t%d" % (key.decode(), struct.unpack(">q", v)[0]))
+        off = recs[-1][0] + 1
+PY
 }
 out=$(counts)
 grep -qP '^kafka\t3$' <<<"$out" && ok || bad "kafka counted three times" "$out"
