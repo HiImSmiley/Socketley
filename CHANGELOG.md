@@ -234,6 +234,15 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+- **A stream's web and NATS clients stay inside its ACL and out of the operator's settings**: the REST API's
+  CreateTopics refuses a setting whose name or value holds a control character (a line end in a value was a second
+  setting, `source` or `inbox` among them); NATS over `/~nats` counts wrong passwords against the client's address as
+  `--nats` does; a JetStream stream needs read on each of its subjects and a push consumer write on its
+  `deliver_subject`; a wildcard subscription is refused when a `deny` names a subject it reaches; an idp account's
+  groups (`Group:<name>`) hold on every shard and over `--web`; a REST consumer commits and seeks only what it
+  subscribed; a NATS connection ends with its `--users` or `--keys` line, and one that says no CONNECT in ten
+  seconds is let go; a consumer keeps 512 pulls waiting; the broker's settings are described to who may
+  describe-configs on the cluster; a client certificate's sign-in asks the script's `on_auth` (mechanism `SSL`).
 - **A resolver's connections to upstream servers are bounded**: one TCP or TLS connection an address, kept ten
   seconds or more, had no count, so zones that name hundreds of addresses and answer every UDP question truncated
   had one opened to each (over 500 at once in a test); at most 256 are open at once now. The validator's table of

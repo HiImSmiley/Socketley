@@ -57,6 +57,19 @@ public:
     // any of them allows.
     bool allows(std::string_view principal, const std::vector<std::string>& groups, acl_op op, acl_resource kind,
                 std::string_view name, const sockaddr* peer) const;
+    // Whether a deny of `op` for the principal from `peer` names a resource of `kind` that `covers` says is reached:
+    // what a pattern (a NATS wildcard) asks for is refused whole when one of the names it reaches is denied.
+    template <class Covers>
+    bool denies_within(std::string_view principal, acl_op op, acl_resource kind, const sockaddr* peer, Covers covers) const
+    {
+        for (const auto& r : m_rules)
+            if (!r.allow && r.resource == kind && (r.op == op || r.op == acl_op::all) && principal_is(r.principal, principal) &&
+                (r.any_host || (peer && r.host.contains(peer))) && covers(r))
+                return true;
+        return false;
+    }
+    // Whether a rule's principal names `who`: itself, or its type's wildcard (User:*).
+    static bool principal_is(std::string_view rule, std::string_view who);
     const std::vector<acl_rule>& rules() const { return m_rules; }
     bool empty() const { return m_rules.empty(); }
     void assign(std::vector<acl_rule> rules) { m_rules = std::move(rules); }

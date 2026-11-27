@@ -358,18 +358,15 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
         respond(c, 204, {}, {}, socketley::http::cors::preflight("GET, POST, DELETE", "Authorization, Content-Type, Last-Event-ID"));
         return;
     }
-    // NATS over a WebSocket signs in by its CONNECT, as on --nats.
-    if (rq.path == "/~nats" && rq.method == "GET")
-        return open_nats(c, rq);
     // A webhook is let in by its signature, and nothing else of it signs in.
     if (rq.path.starts_with("/~in/"))
     {
         inbox(c, rq, rq.path.substr(5));
         return;
     }
-    const std::string auth = rq.header("authorization");
     std::string_view cred;
     c->idp_sub.clear();
+    c->groups.clear();
     // Wrong passwords, keys and tokens are counted per client, as every other sign-in's: ten in fifteen minutes bar it.
     c->client = socketley::http::key_bar::client(c->peer, rq.header("x-forwarded-for"));
     c->acl_peer = c->peer;
@@ -386,6 +383,10 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
         if (named.ss_family)
             c->acl_peer = named;
     }
+    // NATS over a WebSocket signs in by its CONNECT, as on --nats, from the address found above.
+    if (rq.path == "/~nats" && rq.method == "GET")
+        return open_nats(c, rq);
+    const std::string auth = rq.header("authorization");
     if (!auth.empty())
         if (const int64_t wait = m_bar.barred_for(c->client); wait > 0)
         {
@@ -425,6 +426,7 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
             c->idp_sub = who.sub;
             c->idp_sid = who.sid;
             c->idp_signed_in_ms = who.issued_ms;
+            c->groups = who.groups;
         }
         return route(c, rq);
     }
@@ -502,6 +504,7 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
             c->idp_sub = who.sub;
             c->idp_sid = who.sid;
             c->idp_signed_in_ms = who.issued_ms;
+            c->groups = who.groups;
             return route(c, rq);
         }
     }
@@ -513,6 +516,11 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
     respond(c, 401, R"({"error_code":401,"message":"sign in: Basic with a --users account, or a Bearer token of --idp"})",
             "application/json",
             !m_run.m_owner.get_users().empty() ? "WWW-Authenticate: Basic realm=\"stream\"\r\n" : "WWW-Authenticate: Bearer\r\n");
+}
+
+bool web_front::permits(const wconn& c, acl_op op, acl_resource kind, std::string_view name) const
+{
+    return m_run.may_as(c.principal, c.acl_peer, op, kind, name, c.groups.empty() ? nullptr : &c.groups);
 }
 
 void web_front::route(const std::shared_ptr<wconn>& c, const web_request& rq)
@@ -574,7 +582,7 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         respond(c, 404, "{\"error_code\":404,\"message\":" + q(msg) + "}");
     };
     const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
-        return m_run.may_as(c->principal, c->acl_peer, op, kind, name);
+        return permits(*c, op, kind, name);
     };
     if (rest == "/clusters" || rest == "/clusters/")
     {
@@ -624,6 +632,13 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         if (const json::jvalue* cfg = json::member(doc, "configs"); cfg && cfg->k == json::jvalue::kind::array)
             for (const auto& e : cfg->items)
             {
+                // The settings go to shard 0 a line each, so a name or value holding a line end would be two of them.
+                const auto one_line = [](std::string_view s) {
+                    return std::none_of(s.begin(), s.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x20; });
+                };
+                if (json::string_of(e, "name").empty() || json::string_of(e, "name").find('=') != std::string_view::npos ||
+                    !one_line(json::string_of(e, "name")) || !one_line(json::string_of(e, "value")))
+                    return respond(c, 400, R"({"error_code":40002,"message":"a setting's name and value hold no control character, its name no ="})");
                 // A source or an inbox names an address, a file or a secret: the operator's, set with the CLI.
                 if (config_is_operators(json::string_of(e, "name")))
                     return respond(c, 403, "{\"error_code\":40301,\"message\":" +
@@ -766,7 +781,7 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
 {
     const std::string type = "application/vnd.kafka.v2+json";
     const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
-        return m_run.may_as(c->principal, c->acl_peer, op, kind, name);
+        return permits(*c, op, kind, name);
     };
     if (rest.empty() || rest == "/")
     {
@@ -874,6 +889,7 @@ void web_front::serve_relayed(std::string principal, bool admin, const sockaddr_
     auto c = std::make_shared<wconn>();
     c->fd = -1;
     c->principal = std::move(principal);
+    stream_run::split_groups(c->principal, c->groups);
     c->admin = admin;
     c->acl_peer = peer;
     c->keep_alive = keep_alive;
@@ -893,7 +909,7 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
     const size_t slash = rest.find('/');
     const std::string group(rest.substr(0, slash));
     rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
-    if (group.empty() || !m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::group, group))
+    if (group.empty() || !permits(*c, acl_op::read, acl_resource::group, group))
         return respond(c, 403, R"({"error_code":40301,"message":"Not authorized to access group."})", type);
     // An instance lives on one shard, the one its group and name hash to, whichever shard its requests come to (the
     // shards share the --web port): a request for another's is passed on and its answer passed back.
@@ -924,7 +940,7 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
         {
             socketley::bytes::writer w(command_prefix);
             w.u8(static_cast<uint8_t>(verb::web_consumer));
-            w.bytes(c->principal);
+            w.bytes(stream_run::with_groups(c->principal, c->groups));
             w.flag(c->admin);
             w.bytes(std::string_view(reinterpret_cast<const char*>(&c->acl_peer), sizeof c->acl_peer));
             w.bytes(rq.method);
@@ -1029,7 +1045,7 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
             {
                 if (!m_run.m_topics.find(t.s))
                     return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})", type);
-                if (!m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::topic, t.s))
+                if (!permits(*c, acl_op::read, acl_resource::topic, t.s))
                     return respond(c, 403, R"({"error_code":40301,"message":"Not authorized to access topics."})", type);
                 rc.topics.push_back(t.s);
             }
@@ -1047,10 +1063,23 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
     {
         std::vector<std::tuple<std::string, int32_t, int64_t>> commits;
         const json::jvalue* offs = has_body ? json::member(doc, "offsets") : nullptr;
+        // Only for what the instance subscribed, whose topics its principal was let read then: a commit for any
+        // other name would write the group's offsets for a topic it may not read, or one that is none.
+        const auto subscribed = [&](std::string_view topic, int64_t part) {
+            const topic_meta* tm = m_run.m_topics.find(topic);
+            return tm && part >= 0 && static_cast<size_t>(part) < tm->owners.size() &&
+                   std::find(rc.topics.begin(), rc.topics.end(), topic) != rc.topics.end();
+        };
         if (offs && offs->k == json::jvalue::kind::array)
+        {
             for (const auto& o : offs->items)
-                commits.emplace_back(std::string(json::string_of(o, "topic")), static_cast<int32_t>(json::int_of(o, "partition", 0)),
-                                     json::int_of(o, "offset", -1) + 1);
+            {
+                const int64_t part = json::int_of(o, "partition", 0), off = json::int_of(o, "offset", -1);
+                if (!subscribed(json::string_of(o, "topic"), part) || off < 0 || off == INT64_MAX)
+                    return respond(c, 422, R"({"error_code":42202,"message":"an offset is committed for a partition of a topic the instance subscribed"})", type);
+                commits.emplace_back(std::string(json::string_of(o, "topic")), static_cast<int32_t>(part), off + 1);
+            }
+        }
         else
             for (const auto& [tp, next] : rc.pos)
                 if (next >= 0)
@@ -1076,6 +1105,12 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
             return respond(c, 422, R"({"error_code":42201,"message":"the body names the partitions"})", type);
         for (const auto& o : list->items)
         {
+            // A position is kept for a partition the instance reads, so what it keeps is bounded by what there is.
+            const topic_meta* tm = m_run.m_topics.find(json::string_of(o, "topic"));
+            const int64_t part = json::int_of(o, "partition", 0);
+            if (!tm || part < 0 || static_cast<size_t>(part) >= tm->owners.size() ||
+                std::find(rc.topics.begin(), rc.topics.end(), json::string_of(o, "topic")) == rc.topics.end())
+                return respond(c, 422, R"({"error_code":42202,"message":"a position is set for a partition of a topic the instance subscribed"})", type);
             const std::pair<std::string, int32_t> tp{std::string(json::string_of(o, "topic")),
                                                      static_cast<int32_t>(json::int_of(o, "partition", 0))};
             rc.pos[tp] = rest == "/positions" ? json::int_of(o, "offset", 0) : rest == "/positions/beginning" ? -1 : -2;
@@ -1246,7 +1281,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
             finish(cc);
     };
     const topic_meta* t = m_run.m_topics.find(topic);
-    const bool allowed = !topic_is_daemons(topic) && m_run.may_as(c->principal, c->acl_peer, acl_op::write, acl_resource::topic, topic);
+    const bool allowed = !topic_is_daemons(topic) && permits(*c, acl_op::write, acl_resource::topic, topic);
     c->waiting = true;
     for (size_t i = 0; i < records.size(); ++i)
     {
@@ -1343,7 +1378,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
 void web_front::open_sse(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic)
 {
     const topic_meta* t = m_run.m_topics.find(topic);
-    if (!t || t->internal || !m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::topic, topic))
+    if (!t || t->internal || !permits(*c, acl_op::read, acl_resource::topic, topic))
         return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})");
     // One address holds a few streams at once, as the db's feed has it.
     c->client = socketley::http::key_bar::client(c->peer, rq.header("x-forwarded-for"));

@@ -794,7 +794,7 @@ void stream_cluster::ask_controller(const kconn& from, std::string frame, std::f
         return done(false, {});
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
-    send(*l, 'K', node_frame::encode_kafka_ask(cookie, from.principal, from.admin || from.idp_admin, frame));
+    send(*l, 'K', node_frame::encode_kafka_ask(cookie, stream_run::with_groups(from.principal, from.groups), from.admin || from.idp_admin, frame));
 }
 
 uint64_t stream_cluster::links_up() const

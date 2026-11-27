@@ -1293,7 +1293,7 @@ private:
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.
     void load_users(bool first);
     // Where an account stands, which sign_in keeps and the sweep compares.
-    static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4, from_token = 5;
+    static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4, from_token = 5, from_cert = 6;
     // Signed in as `user`; false when the stream's script's on_auth refused it, the connection then not signed in.
     bool sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
     // socketley.audit (P2): who changed what, and who was refused administering, a record each keyed by the principal,
@@ -1337,6 +1337,9 @@ private:
     bool may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const;
     bool may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
                 std::string_view name, const std::vector<std::string>* groups = nullptr) const;
+    // A principal and its idp groups as the one field a sibling or the controller's node is passed, and back.
+    static std::string with_groups(std::string_view principal, const std::vector<std::string>& groups);
+    static void split_groups(std::string& principal, std::vector<std::string>& groups);
     // A word of the channel asked of shard `s`, `done` called with its answer on a later turn; this shard's own
     // asked under a local ticket, as the channel takes no word to the shard that sends it.
     void ask(uint32_t s, std::string payload, sub_done done);

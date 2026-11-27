@@ -40,7 +40,7 @@ inline bool decode_greeting(std::string_view body, greeting& g)
 }
 
 // 'P' a record for the controller's leader, 'V' a stream command, 'v' and 'k' an answer: a cookie and one field.
-constexpr size_t record_cap = 16u << 20, payload_cap = 256u << 20, principal_cap = 1024;
+constexpr size_t record_cap = 16u << 20, payload_cap = 256u << 20, principal_cap = 64u << 10;
 
 inline std::string encode_cookie_bytes(uint64_t cookie, std::string_view field)
 {

@@ -79,6 +79,8 @@ bool principal_matches(std::string_view rule, std::string_view who)
 }
 }   // namespace
 
+bool acl_table::principal_is(std::string_view rule, std::string_view who) { return principal_matches(rule, who); }
+
 bool acl_table::parse(std::string_view text, std::string& why)
 {
     std::vector<acl_rule> rules;

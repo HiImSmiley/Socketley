@@ -221,10 +221,11 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         // The common name, or what --principal-rules make of the whole subject; no rule matching signs nobody in.
         const std::string name = m_principal_rules.empty() ? tls_context::peer_principal(c->ssl)
                                                            : map_principal(m_principal_rules, tls_context::peer_dn(c->ssl));
-        if (!name.empty())
+        // The stream's script has the last word on this sign-in as on every other.
+        if (!name.empty() && !sign_in(c, name, from_cert))
         {
-            c->authed = true;
-            c->principal = "User:" + name;
+            server_of(c)->close_conn(c);
+            return true;
         }
     }
     if (!c->authed && api != k::ApiVersionsRequest::api_key && api != k::SaslHandshakeRequest::api_key &&
@@ -398,6 +399,7 @@ void stream_run::sub_request(const kconn& from, uint32_t s, std::string frame, s
         sc->authed = true;
         sc->forwarded = true;
         sc->principal = from.principal;
+        sc->groups = from.groups;
         sc->peer = from.peer;
         sc->admin = from.admin;
         sc->idp_admin = from.idp_admin;
@@ -411,7 +413,7 @@ void stream_run::sub_request(const kconn& from, uint32_t s, std::string frame, s
     socketley::bytes::writer w(command_prefix);
     w.u8(static_cast<uint8_t>(verb::kafka));
     w.bytes(frame);
-    w.bytes(from.principal);
+    w.bytes(with_groups(from.principal, from.groups));
     w.bytes(std::string_view(reinterpret_cast<const char*>(&from.peer), sizeof from.peer));
     // Whether the account administers, which the shard that answers judges as this one would.
     w.flag(from.admin);
@@ -3956,6 +3958,12 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
         }
         else if (res.resource_type == 4)
         {
+            // The broker's settings, the data directory among them, are told to who may describe the cluster's.
+            if (!may(*c, acl_op::describe_configs, acl_resource::cluster, "kafka-cluster"))
+            {
+                rr.error_code = err::cluster_authorization_failed;
+                continue;
+            }
             // The broker's settings are the runtime's flags, read only here and changed with socketley edit.
             // Kafka's ConfigType: 1 BOOLEAN, 2 STRING, 3 INT, 5 LONG, 7 LIST.
             const bool always = m_defaults.sync == seglog::sync_policy::always;

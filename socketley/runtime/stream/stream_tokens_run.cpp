@@ -164,8 +164,9 @@ bool stream_run::renew_token(const std::shared_ptr<kconn>& c, int16_t v, int32_t
         }
         else
         {
-            const int64_t p = period < 0 ? token_store::expiry_ms : period;
-            t->expiry_ms = std::min(now + p, t->max_ms);
+            // Never past the token's last day, which also keeps `now + period` from running over.
+            const int64_t p = std::min(period < 0 ? token_store::expiry_ms : period, std::max<int64_t>(0, t->max_ms - now));
+            t->expiry_ms = now + p;
             expiry = t->expiry_ms;
         }
         if (std::string why; !save_tokens(next, why))

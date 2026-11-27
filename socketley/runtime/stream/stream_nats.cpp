@@ -31,6 +31,7 @@ namespace
 constexpr size_t max_conns = 10000;
 constexpr size_t max_payload = 1u << 20;
 constexpr size_t max_line = 4096;
+constexpr size_t max_waiting = 512;
 constexpr size_t max_subs = 10000;
 // Consumers a JetStream stream keeps (each persisted beside its partition): a client's to make, so a bound.
 constexpr size_t max_consumers = 1000;
@@ -282,7 +283,7 @@ void nats_front::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     auto c = std::static_pointer_cast<nconn>(sc);
     c->client = socketley::http::key_bar::client(c->peer, {});
     c->serial = m_next_conn++;
-    c->last_ping_ms = socketley::wall::now_ms_coarse();
+    c->last_ping_ms = c->opened_ms = socketley::wall::now_ms_coarse();
     m_conns.push_back(c);
     c->queue_out(info(*c));
     flush_conn(c);
@@ -307,7 +308,7 @@ void nats_front::bridge_open(uint32_t shard, uint64_t id, const sockaddr_storage
     c->peer = peer;
     c->client = socketley::http::key_bar::client(c->peer, {});
     c->serial = m_next_conn++;
-    c->last_ping_ms = socketley::wall::now_ms_coarse();
+    c->last_ping_ms = c->opened_ms = socketley::wall::now_ms_coarse();
     c->bridge = [this, shard, id](nconn& nc) {
         // Whatever it was answered goes to the web port's connection, and its end when it is closed.
         std::string bytes = std::move(nc.out);
@@ -387,7 +388,29 @@ bool nats_front::allowed(const nconn& c, bool write, std::string_view subject) c
     // A subject is judged as the topic of the same name, when the stream has an --acl.
     if (c.admin)
         return true;
-    return m_run.may_as(c.principal, c.peer, write ? acl_op::write : acl_op::read, acl_resource::topic, subject, nullptr);
+    const acl_op op = write ? acl_op::write : acl_op::read;
+    if (!m_run.may_as(c.principal, c.peer, op, acl_resource::topic, subject, nullptr))
+        return false;
+    if (m_run.m_owner.get_acl().empty())
+        return true;
+    // A pattern reaches every subject it matches, so one a deny names for this principal refuses the pattern whole.
+    size_t head = std::string_view::npos;
+    for (size_t at = 0; at <= subject.size() && head == std::string_view::npos;)
+    {
+        const size_t dot = std::min(subject.find('.', at), subject.size());
+        if (const std::string_view tok = subject.substr(at, dot - at); tok == "*" || tok == ">")
+            head = at;
+        at = dot + 1;
+    }
+    if (head == std::string_view::npos)
+        return true;
+    const std::string_view fixed = subject.substr(0, head);
+    return !m_run.m_acl_all.denies_within(c.principal, op, acl_resource::topic, reinterpret_cast<const sockaddr*>(&c.peer),
+                                          [&](const acl_rule& r) {
+                                              if (!r.prefixed)
+                                                  return r.name == "*" || matches(subject, r.name);
+                                              return fixed.starts_with(r.name) || std::string_view(r.name).starts_with(fixed);
+                                          });
 }
 
 void nats_front::connect(const std::shared_ptr<nconn>& c, std::string_view json)
@@ -423,6 +446,8 @@ void nats_front::connect(const std::shared_ptr<nconn>& c, std::string_view json)
         {
             c->principal = "User:" + k.name;
             c->admin = k.admin;
+            c->account_from = stream_run::from_keys;
+            c->account_print = m_run.account_print(k.name, stream_run::from_keys);
             c->connected = true;
             return ok(c);
         }
@@ -452,6 +477,8 @@ void nats_front::connect(const std::shared_ptr<nconn>& c, std::string_view json)
                             {
                                 cc->principal = "User:" + user;
                                 cc->admin = m_run.m_users.is_admin(user);
+                                cc->account_from = stream_run::from_users;
+                                cc->account_print = m_run.account_print(user, stream_run::from_users);
                                 cc->connected = true;
                                 ok(cc);
                             }
@@ -1304,12 +1331,15 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
         const int64_t offset = num_of(doc, "offset", 0);
         for (const auto& [name, s] : m_streams)
         {
+            // A stream is listed to who may see it, as STREAM.INFO tells it.
+            if (!c->admin && !m_run.may_as(c->principal, c->peer, acl_op::describe, acl_resource::topic, s->topic, nullptr))
+                continue;
             if (static_cast<int64_t>(n++) < offset)
                 continue;
             items += (items.empty() ? "" : ",") + (names ? q(name) : stream_info(*s));
         }
         return reply_json(reply, std::string("{\"type\":\"io.nats.jetstream.api.v1.stream_") +
-                                     (names ? "names" : "list") + "_response\",\"total\":" + std::to_string(m_streams.size()) +
+                                     (names ? "names" : "list") + "_response\",\"total\":" + std::to_string(n) +
                                      ",\"offset\":" + std::to_string(offset) + ",\"limit\":1024,\"" +
                                      (names ? "streams" : "streams") + "\":[" + items + "]}");
     }
@@ -1332,6 +1362,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             // nats-server's codes: 10056 for a body naming another stream than the subject, 10052 (an invalid
             // configuration, which it answers 500) for a name it cannot be: empty, or with '.', '*', '>', '\\', '/'
             // or white space anywhere in it.
+            // A body that is no JSON would be kept as the topic's setting and never read back as a stream.
+            if (!body.empty() && doc.k != jv::kind::object)
+                return fail(type, 400, 10025, "invalid JSON");
             if (str_of(doc, "name", name) != name)
                 return fail(type, 400, 10056, "stream name in subject does not match request");
             if (!valid_subject(name, false) || name.find_first_of(".*>\\/ \t\r\n") != std::string::npos)
@@ -1371,6 +1404,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             {
                 if (!valid_subject(sj, true) || sj.starts_with("$JS."))
                     return fail(type, 400, 10052, "invalid subject " + sj);
+                // The stream takes every message of its subjects to itself: its maker must be one who may read them.
+                if (!allowed(*c, false, sj))
+                    return fail(type, 403, 10003, "authorization violation: subject " + sj);
                 for (const auto& [on, os] : m_streams)
                     if (on != name)
                         for (const auto& osj : os->subjects)
@@ -1412,6 +1448,12 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             }
             else
             {
+                // A topic as any other is: its name one a topic may have, and room for its partition.
+                std::string no = topic_store::name_refusal(topic);
+                if (no.empty())
+                    m_run.partitions_fit(1, no);
+                if (!no.empty())
+                    return fail(type, 400, 10052, no);
                 // One partition, led by this shard, where NATS is served.
                 topic_meta tm;
                 tm.name = topic;
@@ -1614,6 +1656,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                 cj.insert(1, "\"name\":" + q(name) + (cj.size() > 2 ? "," : ""));
             k->config_json = cj;
             k->deliver_subject = str_of(*cfg, "deliver_subject");
+            // A push consumer's messages are published to its subject by the broker: its maker must be one who may.
+            if (!k->deliver_subject.empty() && (!valid_subject(k->deliver_subject, false) || !allowed(*c, true, k->deliver_subject)))
+                return fail(type, 403, 10003, "authorization violation: deliver_subject " + k->deliver_subject);
             k->deliver_group = str_of(*cfg, "deliver_group");
             k->deliver_policy = str_of(*cfg, "deliver_policy", "all");
             k->ack_policy = str_of(*cfg, "ack_policy", "explicit");
@@ -1724,6 +1769,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             }
             if (reply.empty())
                 return;
+            // nats-server's max_waiting: a consumer keeps 512 pulls waiting, and the next is told so.
+            if (k.waiting.size() >= max_waiting)
+                return deliver(reply, {}, "NATS/1.0 409 Exceeded MaxWaiting\r\n\r\n", {}, nullptr);
             k.waiting.push_back(pl);
             pump_consumer(*s, k, socketley::wall::now_ms_coarse());
             return;
@@ -2035,7 +2083,25 @@ void nats_front::tick(int64_t now_ms)
         return !c || c->dead;
     });
     for (const auto& w : m_conns)
-        if (auto c = w.lock(); c && now_ms - c->last_ping_ms >= 60000)
+    {
+        auto c = w.lock();
+        if (!c || c->closing)
+            continue;
+        // A client that says no CONNECT in ten seconds is let go, as nats-server's authentication timeout does; one
+        // whose --users or --keys line went or changed since it signed in is too.
+        const bool late = !c->connected && !c->waiting && now_ms - c->opened_ms >= 10000;
+        const bool lapsed = c->connected && c->account_from && c->principal.starts_with("User:") &&
+                            m_run.account_print(std::string_view(c->principal).substr(5), c->account_from) != c->account_print;
+        if (late || lapsed)
+        {
+            err(c, late ? "Authentication Timeout" : "Authorization Violation", true);
+            c->connected = false;
+            c->subs.clear();
+            flush_conn(c);
+        }
+    }
+    for (const auto& w : m_conns)
+        if (auto c = w.lock(); c && !c->closing && now_ms - c->last_ping_ms >= 60000)
         {
             c->last_ping_ms = now_ms;
             if (++c->pings_out > 2)

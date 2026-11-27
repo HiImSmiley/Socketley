@@ -85,6 +85,40 @@ print("end")
 PY
 )
 
+# ─── the stream's script has the last word on a certificate's sign-in too ───
+P2=$((SL_PORT_BASE + 1883))
+cat > "$T/auth.lua" <<'LUA'
+function on_auth(principal, mechanism, peer)
+    return not (mechanism == "SSL" and principal == "User:evil")
+end
+LUA
+"$BIN" create stream tl2 -p "$P2" --tls --cert "$T/srv.pem" --key "$T/srv.key" --ca "$T/ca.pem" --lua "$T/auth.lua" \
+    --dir "$T/data2" -s >/dev/null 2>&1 && ok || bad "a stream with --ca and a script is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P2 " && break; sleep 0.1; done
+tally_to_end < <(timeout 60 python3 -u - "$P2" "$HERE" "$T" 2>&1 <<'PY'
+import sys, ssl
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); T = sys.argv[3]
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
+def ctx(who):
+    c = ssl.create_default_context(cafile=T + "/ca.pem")
+    c.load_cert_chain(T + "/%s.pem" % who, T + "/%s.key" % who)
+    return c
+try:
+    served = bool(k.metadata(k.Conn(port, tls=ctx("shop")), None, 1))
+except Exception as e:
+    served = repr(e)
+check("a certificate on_auth lets in is served", served is True, served)
+try:
+    k.metadata(k.Conn(port, tls=ctx("evil")), None, 1)
+    check("a certificate on_auth(principal, \"SSL\", peer) refuses is not served", False, "it was answered")
+except Exception:
+    check("a certificate on_auth(principal, \"SSL\", peer) refuses is not served", True)
+print("end")
+PY
+)
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

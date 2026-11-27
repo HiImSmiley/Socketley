@@ -23714,7 +23714,10 @@ the certificate of that dns runtime's entrance, as mail's
 .BI "\-\-lua " file
 The stream's own script.
 .BI on_auth( principal ", " mechanism ", " peer )
-has the last word on a sign\-in its credentials allowed: false refuses it.
+has the last word on a sign\-in its credentials allowed: false refuses it. The mechanism is SASL's name, or
+.B SSL
+for a client certificate under
+.BR \-\-ca .
 .BI on_topic( event ", " topic )
 is told
 .BR created ,

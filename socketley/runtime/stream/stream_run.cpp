@@ -442,6 +442,7 @@ void stream_run::serve_for_node(std::string principal, bool admin, std::string f
     c->forwarded = true;
     c->from_node = true;
     c->principal = std::move(principal);
+    split_groups(c->principal, c->groups);
     c->admin = admin;
     c->in = std::move(frame);
     c->on_done = std::move(done);
@@ -3118,6 +3119,37 @@ bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_v
     return may_as(c.principal, c.peer, op, kind, name, c.groups.empty() ? nullptr : &c.groups);
 }
 
+std::string stream_run::with_groups(std::string_view principal, const std::vector<std::string>& groups)
+{
+    // The groups after the last NUL, a line each, so a principal that holds a NUL itself names no group by it.
+    std::string out(principal);
+    out += '\0';
+    bool first = true;
+    for (const auto& g : groups)
+    {
+        if (g.find_first_of(std::string_view("\0\n", 2)) != std::string::npos)
+            continue;
+        out.append(first ? "" : "\n").append(g);
+        first = false;
+    }
+    return out;
+}
+
+void stream_run::split_groups(std::string& principal, std::vector<std::string>& groups)
+{
+    groups.clear();
+    const size_t nul = principal.rfind('\0');
+    if (nul == std::string::npos)
+        return;
+    for (std::string_view rest = std::string_view(principal).substr(nul + 1); !rest.empty();)
+    {
+        const size_t nl = rest.find('\n');
+        groups.emplace_back(rest.substr(0, nl));
+        rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+    }
+    principal.resize(nul);
+}
+
 bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
                         std::string_view name, const std::vector<std::string>* groups) const
 {
@@ -3231,8 +3263,8 @@ void stream_run::ask(uint32_t s, std::string payload, sub_done done)
 
 bool stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from)
 {
-    const char* mech = c->sasl == 1 ? "PLAIN" : c->sasl == 2 ? "SCRAM-SHA-256" : c->sasl == 3 ? "SCRAM-SHA-512"
-                     : c->sasl == 4 ? "OAUTHBEARER" : "PLAIN";
+    const char* mech = from == from_cert ? "SSL" : c->sasl == 1 ? "PLAIN" : c->sasl == 2 ? "SCRAM-SHA-256"
+                     : c->sasl == 3 ? "SCRAM-SHA-512" : c->sasl == 4 ? "OAUTHBEARER" : "PLAIN";
     c->authed = true;
     c->admin = from == from_users ? m_users.is_admin(user)
              : from == from_keys  ? m_keys.contains(user) && m_keys.at(user).admin
@@ -4191,15 +4223,16 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 return answer("");
             std::string frame, principal, peer;
             bool admin = false, idp_admin = false;
-            if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 1024) || !r.bytes(peer, sizeof(sockaddr_storage)) ||
+            if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 64u << 10) || !r.bytes(peer, sizeof(sockaddr_storage)) ||
                 !r.flag(admin) || !r.flag(idp_admin))
                 return answer("");
             auto c = std::make_shared<kconn>();
             c->authed = true;
             c->forwarded = true;
             c->ticket = ticket;
-            // Judged as the client the sibling serves, by its principal and from its address.
+            // Judged as the client the sibling serves, by its principal, its groups and from its address.
             c->principal = principal;
+            split_groups(c->principal, c->groups);
             c->admin = admin;
             c->idp_admin = idp_admin;
             std::memcpy(&c->peer, peer.data(), std::min(peer.size(), sizeof c->peer));
@@ -4340,7 +4373,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         {
             std::string principal, peer, method, path, query, body, accept, ctype, cors;
             bool admin = false, keep = true;
-            if (!r.bytes(principal, 1024) || !r.flag(admin) || !r.bytes(peer, sizeof(sockaddr_storage)) || !r.bytes(method, 16) ||
+            if (!r.bytes(principal, 64u << 10) || !r.flag(admin) || !r.bytes(peer, sizeof(sockaddr_storage)) || !r.bytes(method, 16) ||
                 !r.bytes(path, 4096) || !r.bytes(query, 4096) || !r.bytes(body, 16u << 20) || !r.bytes(accept, 256) ||
                 !r.bytes(ctype, 256) || !r.flag(keep) || !r.bytes(cors, 4096) || peer.size() != sizeof(sockaddr_storage))
                 return answer("error: the command is cut off");

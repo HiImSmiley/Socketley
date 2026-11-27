@@ -212,6 +212,78 @@ print("end")
 PY
 )
 
+# ─── a person's groups hold on every shard and on --web ─────────────────────
+# A request for what shard 0 keeps is passed there from the shard the client reached, and --web judges its own
+# requests: a deny of Group:<name> holds on both, with the groups the token's account has.
+P2=$((SL_PORT_BASE + 1736))
+W2=$((SL_PORT_BASE + 1739))
+printf 'allow User:* all topic:*\nallow User:* all cluster\ndeny Group:blocked delete topic:*\n' > "$T/acl2"
+"$BIN" create stream ev2 -p "$P2" --shards 2 --web "$W2" --idp auth --idp-audience kafka-svc,spa --acl "$T/acl2" \
+    --dir "$T/data2" -s >/dev/null 2>&1 && ok || bad "a stream of two shards with --web and --idp is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+for q in "$P2" $((P2 + 1)) $((P2 + 2)) "$W2"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
+"$BIN" ev2 topic create keep --partitions 2 >/dev/null 2>&1
+"$BIN" ev2 topic create spare --partitions 2 >/dev/null 2>&1
+tally_to_end < <(timeout 60 python3 -u - "$P2" "$HERE" "$PI" "$W2" 2>&1 <<'PY'
+import base64, hashlib, json, os, sys, urllib.parse, urllib.request, urllib.error
+port, pi, web = int(sys.argv[1]), int(sys.argv[3]), int(sys.argv[4])
+sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
+op = urllib.request.build_opener(type("N", (urllib.request.HTTPRedirectHandler,), {"redirect_request": lambda *a, **kw: None}))
+def at(path, form):
+    r = urllib.request.Request("http://127.0.0.1:%d%s" % (pi, path), data=urllib.parse.urlencode(form).encode(),
+                               method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with op.open(r) as resp:
+            return resp.status, resp.read().decode(), resp.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(), e.headers
+cb = "http://localhost:5173/cb"
+def person(user, pw):
+    v = base64.urlsafe_b64encode(os.urandom(40)).rstrip(b"=").decode()
+    ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+    _, _, hh = at("/authorize", dict(client_id="spa", redirect_uri=cb, response_type="code", scope="openid", state="s",
+                                     code_challenge=ch, code_challenge_method="S256", username=user, password=pw))
+    cc = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hh.get("Location", "")).query)).get("code")
+    st2, b2, _ = at("/token", dict(grant_type="authorization_code", code=cc, redirect_uri=cb, client_id="spa", code_verifier=v))
+    return json.loads(b2).get("access_token", "") if st2 == 200 else ""
+def signed_in(p, token):
+    c = k.Conn(p)
+    c.call(17, 1, k.W().string("OAUTHBEARER").b)
+    r = c.call(36, 1, k.W().bytes_(("n,,\x01auth=Bearer %s\x01\x01" % token).encode()).b)
+    return c, r.i16()
+def delete_topic(c, name):
+    r = c.call(20, 1, k.W().i32(1).string(name).i32(5000).b)
+    r.i32(); r.i32(); r.string()
+    return r.i16()
+erin, fay = person("erin", "erinpassword1"), person("fay", "faypassword11")
+check("both people have a token", bool(erin) and bool(fay))
+# Each shard has a port of its own after the shared one: the second shard passes DeleteTopics to the first.
+for shard in (0, 1):
+    c, e = signed_in(port + 1 + shard, erin)
+    d = delete_topic(c, "keep")
+    check("shard %d refuses a topic's deletion to one whose group the ACL denies it" % shard, (e, d) == (0, 29), (e, d))
+def web_delete(token, topic):
+    cid = json.load(urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%d/v3/clusters" % web, headers={"Authorization": "Bearer " + token})))["data"][0]["cluster_id"]
+    try:
+        with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/v3/clusters/%s/topics/%s" % (web, cid, topic),
+                                                           method="DELETE", headers={"Authorization": "Bearer " + token})) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+st = web_delete(erin, "keep")
+check("--web refuses it too", st == 403, st)
+c, e = signed_in(port + 2, fay)
+d = delete_topic(c, "spare")
+check("one in no denied group deletes through the second shard", (e, d) == (0, 0), (e, d))
+st = web_delete(fay, "keep")
+check("and over --web", st == 204, st)
+print("end")
+PY
+)
+
 stream_settled ev
 failed=$("$BIN" stats ev 2>/dev/null | awk -F: '$1 ~ /auth_failures$/ {s += $2} END {print s + 0}')
 [ "$failed" -ge 4 ] && ok || bad "the refused tokens are counted as failed sign-ins" "$("$BIN" stats ev 2>&1 | grep auth)"

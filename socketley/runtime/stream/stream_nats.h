@@ -40,6 +40,10 @@ struct nconn : socketley::http::server_conn
     bool verbose{false}, pedantic{false}, headers{false}, no_responders{false}, echo{true};
     std::string principal;
     bool admin{false};
+    // Which file its account is a line of and that line's print at the sign-in: the line gone or changed ends it.
+    uint8_t account_from{0};
+    uint64_t account_print{0};
+    int64_t opened_ms{0};
     std::string client;
     struct sub
     {

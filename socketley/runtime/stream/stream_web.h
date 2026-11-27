@@ -16,6 +16,7 @@
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/cors.h"
 #include "../../shared/http/key_bar.h"
+#include "stream_acl.h"
 #include "stream_web_parse.h"
 
 namespace socketley::stream
@@ -45,6 +46,8 @@ struct wconn : socketley::http::server_conn
     // A sign-in by the idp's cookie or a person's token, which the stream ends with.
     std::string idp_sub, idp_sid;
     int64_t idp_signed_in_ms{0};
+    // The idp account's groups, each a principal Group:<name> an --acl may name.
+    std::vector<std::string> groups;
     // NATS over WebSocket (P4, /~nats): its frames' bytes go to shard 0's NATS front, which answers through this.
     bool nats_ws{false};
     // A request another shard passed on (a REST consumer instance kept here): no socket, its answer handed back.
@@ -78,6 +81,8 @@ public:
     void serve_relayed(std::string principal, bool admin, const sockaddr_storage& peer, web_request rq, bool keep_alive,
                        std::string cors, std::function<void(std::string)> done);
 private:
+    // Whether the request's principal, with its groups and from its address, may do `op` to the resource.
+    bool permits(const wconn& c, acl_op op, acl_resource kind, std::string_view name) const;
     // The webhooks taken, by their signature, until their time is past: a delivery sent again is answered and not
     // written twice, as Standard Webhooks asks of a receiver.
     std::unordered_map<std::string, int64_t> m_delivered;
