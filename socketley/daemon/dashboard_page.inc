@@ -197,6 +197,8 @@ const TYPES = {
 const ARRAYS = new Set(['backends', 'upstreams']);
 const TUNNEL_AGENT = new Set(['--to', '--join', '--offer']);
 const TUNNEL_EDGE = new Set(['-p', '--bind', '--domain', '--forward', '--idp', '--idp-audience']);
+const MESH_NODE = new Set(['--to', '--join', '--hostname', '--interface', '--mtu', '--tags', '--hub', '--no-dns']);
+const MESH_CONTROL = new Set(['--bind', '--domain', '--idp', '--idp-audience', '--prefixes', '--key-expiry', '--device-approval', '--acl', '--stun']);
 const HEALTH = ['', 'tcp', 'http'];
 // Durations as the flags take them and seconds as the configuration keeps them; sizes alike in bytes.
 const toSec = v => { const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w)?$/i.exec(String(v).trim()); if (!m) return null; const n = +m[1], u = (m[2] || 's').toLowerCase(); return Math.round(n * { ms: .001, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[u]); };
@@ -525,6 +527,9 @@ function actions(r) {
     // An edge's agents and shares, known to be an edge once its configuration has been read.
     r.type === 'tunnel' && shown && shown.name === n && shown.conf && shown.conf.mode !== 'agent'
       ? { icon: 'users', label: 'Agents', full: true, fn: () => tunnelDlg(r) } : null,
+    // A coordination's network, or a node's peers, once its configuration says which it is.
+    r.type === 'mesh' && on && shown && shown.name === n && shown.conf
+      ? { icon: 'mesh', label: shown.conf.mode === 'node' ? 'Peers' : 'Network', full: true, fn: () => meshDlg(r, shown.conf.mode === 'node') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Topics', full: true, fn: () => streamDlg(r, 'topics') } : null,
     r.type === 'stream' && on ? { icon: 'users', label: 'Groups', full: true, fn: () => streamDlg(r, 'groups') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'ACLs', full: true, fn: () => streamText(r, ['acl', 'list'], 'Access rules of ' + r.name, 'No rule: without --acl a signed-in client reads, writes and makes topics, and only admins administer.') } : null,
@@ -1311,6 +1316,70 @@ async function tunnelDlg(r) {
   paint();
 }
 
+// ─── a mesh: a coordination's nodes, keys, members and audit log, or a node's peers ─────────────────────────────
+async function meshDlg(r, node) {
+  const name = r.name, body = el('div');
+  const fmt = v => { let n = +v || 0, u = 0; while (n >= 1024 && u < 4) { n /= 1024; u++; } return (Math.round(n * 10) / 10) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][u]; };
+  const L = modal((node ? 'Peers of ' : 'Network of ') + name, [body], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
+  const act = async (args, said) => { const x = await run('mesh', name, ...args); if (x.code) { toast((x.out || 'Failed').trim(), 'bad', 8000); return null; } if (said) toast(said); return x.out || ''; };
+  // A list as the verbs print it: a line of column names, then a row a line; a node's begins with lines after a #.
+  const rows = out => (out || '').split('\n').filter(l => l && !l.startsWith('#')).slice(1).map(l => l.split('\t'));
+  const table = (title, heads, list, none, row) => {
+    body.append(el('div', { class: 'fsec', style: 'cursor:default' }, el('span', { text: title })));
+    const T = el('table', { class: 'mtbl' });
+    T.append(el('tr', {}, ...heads.map(t => el('th', { text: t }))));
+    for (const x of list) T.append(row(x));
+    if (!list.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: String(heads.length), text: none })));
+    body.append(T);
+  };
+  // What is shown once and never again: a key, or a member's configuration with its private key.
+  const once = (title, text, what, note) => {
+    const box = el('textarea', { class: 'inp', readonly: true, spellcheck: 'false', rows: String(Math.min(16, text.split('\n').length + 1)), style: 'height:auto;min-height:0;font-family:var(--mono);font-size:12px;white-space:pre' }); box.value = text;
+    const D = modal(title, [el('p', { class: 'mut', style: 'font-size:12.5px;margin-top:0', text: note }), box], [el('span', { style: 'flex:1' }), btn('copy', 'Copy', () => copyText(text, what)), btn(null, 'Close', () => D.close(), 'pri')], true);
+  };
+  const paint = async () => {
+    if (node) {
+      const p = await run('mesh', name, 'status');
+      body.textContent = '';
+      for (const l of (p.out || '').split('\n').filter(l => l.startsWith('#'))) body.append(el('div', { class: 'mut', style: 'font-size:12.5px', text: l.slice(2) }));
+      table('Peers', ['Peer', 'Address', 'Reached', 'At', 'Handshake', 'In', 'Out'], p.code ? [] : rows(p.out), p.code ? (p.out || 'The peers could not be read').trim() : 'No peer yet.',
+        ([n, a, path, at, hs, rx, tx]) => el('tr', {}, el('td', {}, el('b', { text: n })), el('td', { text: a, style: 'font-family:var(--mono)' }), el('td', { text: path }), el('td', { text: at, style: 'font-family:var(--mono)' }), el('td', { text: hs }), el('td', { text: fmt(+rx) }), el('td', { text: fmt(+tx) })));
+      return;
+    }
+    const [n, k, m, a] = await Promise.all([run('mesh', name, 'nodes'), run('mesh', name, 'key', 'list'), run('mesh', name, 'member', 'list'), run('mesh', name, 'audit', '--since', '7d')]);
+    body.textContent = '';
+    // Nodes and members come in one list, a member's state saying whose hub carries it.
+    const all = n.code ? [] : rows(n.out);
+    table('Nodes', ['Node', 'Address', 'Whose', 'State', 'Key ends', 'Tags', ''], all.filter(x => !(x[4] || '').startsWith('member')), n.code ? (n.out || 'The nodes could not be read').trim() : 'No node yet: socketley mesh join on a machine, or a key from below.',
+      ([id, nm, addr, user, state, exp, tags]) => el('tr', {}, el('td', {}, el('b', { text: nm })), el('td', { text: addr, style: 'font-family:var(--mono)' }), el('td', { text: user }),
+        el('td', {}, el('span', { class: 'chip', text: state })), el('td', { text: exp }), el('td', { class: 'w', text: tags }),
+        el('td', { style: 'white-space:nowrap' }, state === 'pending' ? btn(null, 'Approve', async () => { if (await act(['approve', nm], nm + ' approved') !== null) paint(); }, 'sm pri') : btn(null, 'Expire', async () => { if (await ask({ title: 'Expire ' + nm + '?', text: 'Its key ends now: it leaves the network until its person signs in again with socketley mesh login.', ok: 'Expire', danger: true }) && await act(['expire', nm], nm + ' expired') !== null) paint(); }, 'sm'), ' ',
+          btn('trash', 'Forget', async () => { if (await ask({ title: 'Forget ' + nm + '?', text: 'It is no node of the network any more, and its address is held back for 30 days.', ok: 'Forget', danger: true }) && await act(['forget', nm], nm + ' forgotten') !== null) paint(); }, 'sm bad'))));
+    table('Pre-auth keys', ['Key', 'More than once', 'Ends', 'Used', 'Tags', ''], k.code ? [] : rows(k.out), 'No key: a machine joins with one, or its person signs in with socketley mesh join.',
+      ([id, reuse, exp, used, tags]) => el('tr', {}, el('td', { text: id, style: 'font-family:var(--mono)' }), el('td', { text: reuse }), el('td', { text: exp }), el('td', { text: used }), el('td', { class: 'w', text: tags }),
+        el('td', {}, btn('trash', 'Revoke', async () => { if (await act(['key', 'revoke', id], 'Key revoked') !== null) paint(); }, 'sm bad'))));
+    const reuse = el('input', { type: 'checkbox' }), tags = el('input', { class: 'inp', placeholder: 'tag:server', spellcheck: 'false', autocomplete: 'off', style: 'max-width:220px' });
+    body.append(el('div', { class: 'acts', style: 'margin:10px 0 4px;align-items:center' }, btn('plus', 'New key', async () => {
+      const t = tags.value.trim(), out = await act(['key', 'create', ...(reuse.checked ? ['--reusable'] : []), ...(t ? ['--tags', t] : [])]);
+      if (out === null) return;
+      once('A new pre-auth key', out.trim(), 'Key', 'Shown this once. On the machine: socketley mesh join <this coordination> --key <the key>.'); paint();
+    }, 'pri'), el('label', { class: 'mut', style: 'font-size:12.5px;display:flex;gap:6px;align-items:center' }, reuse, 'for more than one machine'), tags));
+    table('Members with a WireGuard app', ['Member', 'Address', 'Hub', 'Whose', 'Tags', ''], m.code ? [] : rows(m.out), 'No member: a phone or router with a WireGuard app joins through a node that is a hub (--hub).',
+      ([nm, addr, hub, keep, user, tags]) => el('tr', {}, el('td', {}, el('b', { text: nm })), el('td', { text: addr, style: 'font-family:var(--mono)' }), el('td', { text: hub }), el('td', { text: user }), el('td', { class: 'w', text: tags }),
+        el('td', {}, btn('trash', 'Remove', async () => { if (await ask({ title: 'Remove ' + nm + '?', text: 'Its hub drops it at once; its configuration works no more.', ok: 'Remove', danger: true }) && await act(['member', 'remove', nm], nm + ' removed') !== null) paint(); }, 'sm bad'))));
+    const mname = el('input', { class: 'inp', placeholder: 'phone', spellcheck: 'false', autocomplete: 'off', style: 'max-width:220px' });
+    const add = async fmt => { const nm = mname.value.trim(); if (!nm) { toast('A member needs a name', 'bad'); return; }
+      const out = await act(['member', 'add', nm, '--format', fmt]); if (out === null) return;
+      once(fmt === 'qr' ? 'Scan with the WireGuard app' : 'Configuration of ' + nm, out.replace(/\n+$/, ''), 'Configuration', 'Shown this once: it holds the member’s private key, which the coordination does not keep.'); mname.value = ''; paint(); };
+    body.append(el('div', { class: 'acts', style: 'margin:10px 0 4px;align-items:center' }, mname, btn('plus', 'Add, as a file', () => add('conf'), 'pri'), btn('plus', 'Add, as a QR code', () => add('qr'))));
+    const lines = a.code ? [] : (a.out || '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean).reverse().slice(0, 50);
+    table('The last week', ['When', 'What', 'Whom', 'By'], lines, 'Nothing was done to the network this week.',
+      e => el('tr', {}, el('td', { text: new Date(e.at * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }), style: 'white-space:nowrap' }), el('td', { text: e.event }),
+        el('td', { class: 'w', text: e.node || e.member || e.key || e.file || '' }), el('td', { text: e.by || '' })));
+  };
+  paint();
+}
+
 // The fields of `type`, sectioned as the schema says; `conf` fills them for an edit.
 function form(type, conf, editing, running) {
   const box = el('div');
@@ -1319,7 +1388,9 @@ function form(type, conf, editing, running) {
   const vals = new Map();
   const sections = new Map();
   // A tunnel being edited is an edge or an agent already, and the other's fields are ones it refuses.
-  const other = type === 'tunnel' && editing && conf ? (conf.mode === 'agent' ? TUNNEL_EDGE : TUNNEL_AGENT) : null;
+  // A mesh runtime alike: a coordination or a node.
+  const other = type === 'tunnel' && editing && conf ? (conf.mode === 'agent' ? TUNNEL_EDGE : TUNNEL_AGENT)
+    : type === 'mesh' && editing && conf ? (conf.mode === 'node' ? MESH_CONTROL : MESH_NODE) : null;
   for (const f of schema.flags) {
     if (f.hidden || !f.types.includes(type)) continue;
     if (editing && (!f.key || f.flag === '-s')) continue;
