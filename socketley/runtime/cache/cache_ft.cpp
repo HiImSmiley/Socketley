@@ -8,8 +8,17 @@
 #include <iostream>
 #include <sstream>
 #include <functional>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include "cache_store.h"
 #include "resp_parser.h"
@@ -117,7 +126,12 @@ constexpr std::string_view defs_magic = "socketley-ft 1";
 }   // namespace
 
 cache_ft::cache_ft(cache_store& store, std::string defs_path) : m_store(store), m_defs_path(std::move(defs_path)) {}
-cache_ft::~cache_ft() = default;
+cache_ft::~cache_ft()
+{
+    // The worker ends, its batch finished, before the batch and the indexes it reads do.
+    m_worker.reset();
+    m_job.reset();
+}
 
 const cache_ft::field* cache_ft::field_of(const ft_index& f, std::string_view name) const
 {
@@ -230,6 +244,17 @@ bool cache_ft::writes(std::string_view verb)
     }
 }
 
+bool cache_ft::grows(std::string_view verb)
+{
+    switch (fnv1a_lower(verb))
+    {
+        case fnv1a("ft.create"): case fnv1a("ft.alter"): case fnv1a("ft.synupdate"): case fnv1a("ft.dictadd"):
+            return true;
+        default:
+            return false;
+    }
+}
+
 void cache_ft::mortal_set(ft_index& f, const std::string& key, int64_t deadline)
 {
     if (const auto it = f.mortal_of.find(key); it != f.mortal_of.end())
@@ -257,41 +282,72 @@ void cache_ft::catch_up(ft_index& f)
     }
 }
 
-void cache_ft::save() const
+namespace
+{
+
+// One record of the definitions file: its parts as <length>:<bytes>, and those as one <length>:<bytes>.
+void put_record(std::string& out, const std::vector<std::string_view>& parts)
+{
+    std::string one;
+    socketley::stream_args_encode(one, parts.data(), parts.size());
+    const std::string_view whole(one);
+    socketley::stream_args_encode(out, &whole, 1);
+}
+
+}   // namespace
+
+void cache_ft::save()
 {
     if (m_defs_path.empty())
         return;
-    // Each record its parts as <length>:<bytes> and the file its records the same way, so a name of any bytes reads
-    // back as it was written.
     std::string out;
-    const auto record = [&](const std::vector<std::string_view>& parts) {
-        std::string one;
-        socketley::stream_args_encode(one, parts.data(), parts.size());
-        const std::string_view whole(one);
-        socketley::stream_args_encode(out, &whole, 1);
-    };
-    record({defs_magic});
+    put_record(out, {defs_magic});
     for (const auto& [name, f] : m_indexes)
     {
         std::vector<std::string_view> parts{"I"};
         parts.insert(parts.end(), f->definition.begin(), f->definition.end());
-        record(parts);
+        put_record(out, parts);
         for (const auto& [group, terms] : f->synonyms)
         {
             parts.assign({"S", name, group});
             parts.insert(parts.end(), terms.begin(), terms.end());
-            record(parts);
+            put_record(out, parts);
         }
     }
     for (const auto& [d, terms] : m_dicts)
     {
         std::vector<std::string_view> parts{"D", d};
         parts.insert(parts.end(), terms.begin(), terms.end());
-        record(parts);
+        put_record(out, parts);
     }
     std::string why;
     if (!socketley::replace_file(m_defs_path, out, socketley::durability::none, &why))
+    {
         std::cerr << "[cache] the FT.* definitions were not written: " << why << "\n";
+        return;
+    }
+    m_defs_whole = out.size();
+    m_defs_added = 0;
+}
+
+void cache_ft::append(const std::vector<std::string_view>& parts)
+{
+    if (m_defs_path.empty())
+        return;
+    std::string out;
+    put_record(out, parts);
+    // The file written whole where there is none yet, and again once what was added outweighs it, so it stays
+    // within twice what it says.
+    if (m_defs_whole == 0 || m_defs_added + out.size() > std::max<size_t>(m_defs_whole, 64 * 1024))
+        return save();
+    const int fd = ::open(m_defs_path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+    const bool put = fd >= 0 && ::write(fd, out.data(), out.size()) == static_cast<ssize_t>(out.size());
+    if (fd >= 0)
+        ::close(fd);
+    // Half a record at the end would hide every one after it: the file is written whole instead.
+    if (!put)
+        return save();
+    m_defs_added += out.size();
 }
 
 void cache_ft::load()
@@ -305,12 +361,26 @@ void cache_ft::load()
         std::cerr << "[cache] the FT.* definitions were not read: " << why << "\n";
         return;
     }
-    std::vector<std::string_view> records;
     if (in.empty())
         return;
+    // Record by record, so one cut short at the end (the process died in its write) costs that record alone.
+    std::vector<std::string_view> records;
+    bool cut = false;
+    for (std::string_view rest = in; !rest.empty();)
+    {
+        size_t len = 0;
+        const auto r = std::from_chars(rest.data(), rest.data() + rest.size(), len);
+        const size_t head = static_cast<size_t>(r.ptr - rest.data()) + 1;
+        if (r.ec != std::errc{} || r.ptr == rest.data() || head > rest.size() || *r.ptr != ':' || rest.size() - head < len)
+        {
+            cut = true;
+            break;
+        }
+        records.push_back(rest.substr(head, len));
+        rest.remove_prefix(head + len);
+    }
     std::vector<std::string_view> head;
-    if (!socketley::stream_args_decode(in, records) || records.empty() ||
-        !socketley::stream_args_decode(records[0], head) || head.size() != 1 || head[0] != defs_magic)
+    if (records.empty() || !socketley::stream_args_decode(records[0], head) || head.size() != 1 || head[0] != defs_magic)
     {
         std::cerr << "[cache] " << m_defs_path << " is no FT.* definitions file of this version, left unread\n";
         return;
@@ -332,7 +402,16 @@ void cache_ft::load()
         }
         else if (parts[0] == "D" && parts.size() >= 2)
             m_dicts[std::string(parts[1])].insert(parts.begin() + 2, parts.end());
+        // A dictionary's terms added, or taken away, since the file was last written whole.
+        else if (parts[0] == "A" && parts.size() >= 2)
+            m_dicts[std::string(parts[1])].insert(parts.begin() + 2, parts.end());
+        else if (parts[0] == "R" && parts.size() >= 2)
+            for (size_t i = 2; i < parts.size(); ++i)
+                m_dicts[std::string(parts[1])].erase(std::string(parts[i]));
     }
+    // What it holds counts as written whole, so the next change is put at its end -- unless that end is half a
+    // record, behind which nothing would be read: then the next change writes the file again.
+    m_defs_whole = cut ? 0 : in.size();
 }
 
 std::unique_ptr<cache_ft::ft_index> cache_ft::parse(const std::vector<std::string>& a, std::string& why) const
@@ -478,241 +557,616 @@ std::unique_ptr<cache_ft::ft_index> cache_ft::parse(const std::vector<std::strin
     return f;
 }
 
-void cache_ft::apply(ft_index& f, std::vector<std::string> keys, std::string& why)
+// ---- building ----
+
+// One batch's documents by key: a key read again takes its place, and they go to the index in key order, so a few
+// documents written together rank among equals as their keys do.
+struct cache_ft::batch
 {
-    std::vector<s::write_op> ops;
-    std::vector<std::pair<std::string_view, std::string_view>> page;
-    const int64_t now = steady_ms();
-    for (const std::string& key : keys)
+    std::map<std::string, s::write_op> ops;
+    std::vector<s::write_op> take()
     {
-        s::write_op op;
-        m_store.check_expiry(key);
-        if (!matches(f, key) || m_store.hlen(key) <= 0)
+        std::vector<s::write_op> out;
+        out.reserve(ops.size());
+        for (auto& [key, op] : ops)
+            out.push_back(std::move(op));
+        ops.clear();
+        return out;
+    }
+};
+
+// A batch to stage and build, or a merge to plan, on the worker; `done` once it has, when the loop takes it back.
+struct cache_ft::job
+{
+    std::string name;
+    std::shared_ptr<s::index> ix;
+    // A merge of the smallest neighbours, or with `whole` of every segment into one.
+    bool merge{false}, whole{false};
+    std::vector<s::write_op> ops;
+    s::staged_batch staged;
+    s::built_batch built;
+    std::optional<s::built_batch> merged;
+    size_t grew{0}, shrank{0};
+    std::string error;
+    // What the loop is done with -- indexes made again or dropped, batches published -- freed on the worker, as an
+    // index of a hundred thousand documents takes tens of milliseconds to free.
+    std::vector<std::shared_ptr<void>> trash;
+    std::atomic<bool> done{false};
+
+    // What the worker does with it, touching nothing the loop writes: the index's own view, which stays as it is
+    // while a job of that index is out.
+    void run()
+    {
+        trash.clear();
+        if (!ix)
+            return;
+        if (merge)
         {
-            mortal_set(f, key, -1);
-            op.k = s::write_op::kind::remove;
-            op.key = key_in(key);
-            ops.push_back(std::move(op));
-            continue;
-        }
-        // A hash with a TTL is looked at again a millisecond past its end, when the store has dropped it.
-        const int64_t left = m_store.get_pttl(key);
-        mortal_set(f, key, left < 0 ? -1 : now + left + 1);
-        jvalue doc;
-        doc.k = jvalue::kind::object;
-        doc.members.emplace_back("__key", str(key_in(key)));
-        jvalue vectors;
-        vectors.k = jvalue::kind::object;
-        for (const field& fd : f.fields)
-        {
-            bool listed = false;
-            const std::vector<std::string> vs = values_of(key, fd, listed);
-            if (vs.empty())
-                continue;
-            switch (fd.k)
+            merged = ix->plan_merge(true, whole);
+            if (merged && merged->ok)
             {
-                case field::kind::text:
+                grew = merged->seg ? merged->seg->memory() : 0;
+                for (const auto& src : merged->sources)
+                    shrank += src->memory();
+            }
+            return;
+        }
+        staged = ix->stage(ops, std::string("__key"));
+        if (!staged.error.empty())
+        {
+            error = staged.error;
+            return;
+        }
+        built = ix->build(staged);
+        if (!built.ok)
+            error = built.error;
+        else
+            grew = built.seg ? built.seg->memory() : 0;
+    }
+};
+
+// The one thread that builds and merges, a job at a time.
+struct cache_ft::worker
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    job* next{nullptr};
+    bool quit{false};
+    std::thread thread;
+
+    worker() : thread([this] { loop(); }) {}
+    ~worker()
+    {
+        {
+            const std::lock_guard<std::mutex> g(mu);
+            quit = true;
+        }
+        cv.notify_one();
+        thread.join();
+    }
+    void give(job* j)
+    {
+        {
+            const std::lock_guard<std::mutex> g(mu);
+            next = j;
+        }
+        cv.notify_one();
+    }
+    void loop()
+    {
+        ::pthread_setname_np(::pthread_self(), "ft-index");
+        for (;;)
+        {
+            job* j = nullptr;
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cv.wait(l, [this] { return quit || next != nullptr; });
+                if (next == nullptr)
+                    return;
+                j = next;
+                next = nullptr;
+            }
+            j->run();
+            j->done.store(true, std::memory_order_release);
+        }
+    }
+};
+
+cache_ft::ft_index::ft_index() = default;
+cache_ft::ft_index::~ft_index() = default;
+
+namespace
+{
+
+int64_t steady_us()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// What a command spends at its index before it answers, the documents it publishes at once, and the size up to
+// which an index merges its segments on the loop; a batch the worker builds, and a page of the keyspace's walk.
+constexpr int64_t inline_us = 2000;
+constexpr size_t inline_docs = 64;
+constexpr size_t inline_merge_docs = 4096;
+constexpr size_t batch_docs = 2048;
+constexpr size_t scan_page = 64;
+
+// A prefix as the glob that matches the keys beginning with it and no others.
+std::string prefix_glob(std::string_view prefix)
+{
+    std::string out;
+    for (const char c : prefix)
+    {
+        if (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\')
+            out += '\\';
+        out += c;
+    }
+    return out + '*';
+}
+
+}   // namespace
+
+void cache_ft::add_doc(ft_index& f, const std::string& key, int64_t now_ms, batch& into)
+{
+    s::write_op op;
+    m_store.check_expiry(key);
+    if (!matches(f, key) || m_store.hlen(key) <= 0)
+    {
+        mortal_set(f, key, -1);
+        op.k = s::write_op::kind::remove;
+        op.key = key_in(key);
+        into.ops.insert_or_assign(key, std::move(op));
+        return;
+    }
+    // A hash with a TTL is looked at again a millisecond past its end, when the store has dropped it.
+    const int64_t left = m_store.get_pttl(key);
+    mortal_set(f, key, left < 0 ? -1 : now_ms + left + 1);
+    jvalue doc;
+    doc.k = jvalue::kind::object;
+    doc.members.emplace_back("__key", str(key_in(key)));
+    jvalue vectors;
+    vectors.k = jvalue::kind::object;
+    for (const field& fd : f.fields)
+    {
+        bool listed = false;
+        const std::vector<std::string> vs = values_of(key, fd, listed);
+        if (vs.empty())
+            continue;
+        switch (fd.k)
+        {
+            case field::kind::text:
+            {
+                if (!listed)
                 {
-                    if (!listed)
-                    {
-                        doc.members.emplace_back(fd.alias, str(vs[0]));
-                        break;
-                    }
-                    jvalue texts;
-                    texts.k = jvalue::kind::array;
-                    for (const std::string& x : vs)
-                        texts.items.push_back(str(x));
-                    doc.members.emplace_back(fd.alias, texts);
+                    doc.members.emplace_back(fd.alias, str(vs[0]));
                     break;
                 }
-                case field::kind::numeric:
+                jvalue texts;
+                texts.k = jvalue::kind::array;
+                for (const std::string& x : vs)
+                    texts.items.push_back(str(x));
+                doc.members.emplace_back(fd.alias, texts);
+                break;
+            }
+            case field::kind::numeric:
+            {
+                jvalue nums;
+                nums.k = jvalue::kind::array;
+                for (const std::string& x : vs)
                 {
-                    jvalue nums;
-                    nums.k = jvalue::kind::array;
+                    double d = 0;
+                    const auto r = std::from_chars(x.data(), x.data() + x.size(), d);
+                    if (r.ec == std::errc{} && std::isfinite(d))
+                    {
+                        jvalue n;
+                        n.k = jvalue::kind::number;
+                        n.s = num_text(d);
+                        nums.items.push_back(n);
+                    }
+                }
+                if (nums.items.size() == 1 && !listed)
+                    doc.members.emplace_back(fd.alias, nums.items[0]);
+                else if (!nums.items.empty())
+                    doc.members.emplace_back(fd.alias, nums);
+                break;
+            }
+            case field::kind::tag:
+            {
+                jvalue tags;
+                tags.k = jvalue::kind::array;
+                const auto tag = [&](std::string t) {
+                    while (!t.empty() && t.front() == ' ')
+                        t.erase(0, 1);
+                    while (!t.empty() && t.back() == ' ')
+                        t.pop_back();
+                    if (!t.empty())
+                        tags.items.push_back(str(fd.case_sensitive ? t : lower(t)));
+                };
+                for (const std::string& x : vs)
+                {
+                    // An array's items are a tag each, as Redis reads a JSON array; a string is split.
+                    if (listed)
+                    {
+                        tag(x);
+                        continue;
+                    }
+                    size_t at = 0;
+                    while (at <= x.size())
+                    {
+                        const size_t e = std::min(x.find(fd.separator, at), x.size());
+                        tag(x.substr(at, e - at));
+                        if (e >= x.size())
+                            break;
+                        at = e + 1;
+                    }
+                }
+                doc.members.emplace_back(fd.alias, tags);
+                break;
+            }
+            case field::kind::vector:
+            {
+                jvalue arr;
+                arr.k = jvalue::kind::array;
+                if (fd.path.empty())
+                {
+                    // FLOAT32 little-endian, DIM of them.
+                    const std::string& v = vs[0];
+                    if (v.size() != static_cast<size_t>(fd.dim) * 4)
+                        break;
+                    for (uint32_t k = 0; k < fd.dim; ++k)
+                    {
+                        float x = 0;
+                        std::memcpy(&x, v.data() + k * 4, 4);
+                        jvalue n;
+                        n.k = jvalue::kind::number;
+                        n.s = num_text(x);
+                        arr.items.push_back(n);
+                    }
+                }
+                else
+                {
+                    // A JSON array of DIM numbers.
+                    if (!listed || vs.size() != fd.dim)
+                        break;
                     for (const std::string& x : vs)
                     {
                         double d = 0;
                         const auto r = std::from_chars(x.data(), x.data() + x.size(), d);
-                        if (r.ec == std::errc{} && std::isfinite(d))
-                        {
-                            jvalue n;
-                            n.k = jvalue::kind::number;
-                            n.s = num_text(d);
-                            nums.items.push_back(n);
-                        }
-                    }
-                    if (nums.items.size() == 1 && !listed)
-                        doc.members.emplace_back(fd.alias, nums.items[0]);
-                    else if (!nums.items.empty())
-                        doc.members.emplace_back(fd.alias, nums);
-                    break;
-                }
-                case field::kind::tag:
-                {
-                    jvalue tags;
-                    tags.k = jvalue::kind::array;
-                    const auto tag = [&](std::string t) {
-                        while (!t.empty() && t.front() == ' ')
-                            t.erase(0, 1);
-                        while (!t.empty() && t.back() == ' ')
-                            t.pop_back();
-                        if (!t.empty())
-                            tags.items.push_back(str(fd.case_sensitive ? t : lower(t)));
-                    };
-                    for (const std::string& x : vs)
-                    {
-                        // An array's items are a tag each, as Redis reads a JSON array; a string is split.
-                        if (listed)
-                        {
-                            tag(x);
-                            continue;
-                        }
-                        size_t at = 0;
-                        while (at <= x.size())
-                        {
-                            const size_t e = std::min(x.find(fd.separator, at), x.size());
-                            tag(x.substr(at, e - at));
-                            if (e >= x.size())
-                                break;
-                            at = e + 1;
-                        }
-                    }
-                    doc.members.emplace_back(fd.alias, tags);
-                    break;
-                }
-                case field::kind::vector:
-                {
-                    jvalue arr;
-                    arr.k = jvalue::kind::array;
-                    if (fd.path.empty())
-                    {
-                        // FLOAT32 little-endian, DIM of them.
-                        const std::string& v = vs[0];
-                        if (v.size() != static_cast<size_t>(fd.dim) * 4)
+                        if (r.ec != std::errc{} || !std::isfinite(d))
                             break;
-                        for (uint32_t k = 0; k < fd.dim; ++k)
-                        {
-                            float x = 0;
-                            std::memcpy(&x, v.data() + k * 4, 4);
-                            jvalue n;
-                            n.k = jvalue::kind::number;
-                            n.s = num_text(x);
-                            arr.items.push_back(n);
-                        }
+                        jvalue n;
+                        n.k = jvalue::kind::number;
+                        n.s = num_text(static_cast<float>(d));
+                        arr.items.push_back(n);
                     }
-                    else
-                    {
-                        // A JSON array of DIM numbers.
-                        if (!listed || vs.size() != fd.dim)
-                            break;
-                        for (const std::string& x : vs)
-                        {
-                            double d = 0;
-                            const auto r = std::from_chars(x.data(), x.data() + x.size(), d);
-                            if (r.ec != std::errc{} || !std::isfinite(d))
-                                break;
-                            jvalue n;
-                            n.k = jvalue::kind::number;
-                            n.s = num_text(static_cast<float>(d));
-                            arr.items.push_back(n);
-                        }
-                        if (arr.items.size() != fd.dim)
-                            break;
-                    }
-                    vectors.members.emplace_back(fd.alias, arr);
-                    break;
+                    if (arr.items.size() != fd.dim)
+                        break;
                 }
+                vectors.members.emplace_back(fd.alias, arr);
+                break;
             }
         }
-        if (!vectors.members.empty())
-            doc.members.emplace_back("_vectors", vectors);
-        op.k = s::write_op::kind::replace;
-        op.doc = std::move(doc);
-        ops.push_back(std::move(op));
     }
-    if (ops.empty())
-        return;
-    s::staged_batch staged = f.ix->stage(ops, std::string("__key"));
-    if (!staged.error.empty())
-    {
-        why = staged.error;
-        return;
-    }
-    s::built_batch built = f.ix->build(staged);
-    if (!built.ok)
-    {
-        why = built.error;
-        return;
-    }
-    f.ix->publish(staged, built);
-    if (auto merge = f.ix->plan_merge(); merge && merge->ok)
-        f.ix->publish_merge(*merge);
+    if (!vectors.members.empty())
+        doc.members.emplace_back("_vectors", vectors);
+    op.k = s::write_op::kind::replace;
+    op.doc = std::move(doc);
+    into.ops.insert_or_assign(key, std::move(op));
 }
 
-bool cache_ft::refresh(ft_index& f, std::string& why)
+bool cache_ft::begin_build(ft_index& f, std::string& why)
 {
-    if (f.full || !f.ix)
+    s::index::options o;
+    if (f.ix)
+        m_trash.push_back(std::move(f.ix));
+    f.ix = std::shared_ptr<s::index>(s::index::create(o, std::string("__key"), why));
+    if (!f.ix)
+        return false;
+    auto st = std::make_shared<s::index_settings>();
+    st->searchable.clear();
+    std::vector<const field*> texts;
+    for (const field& fd : f.fields)
     {
-        // The index made again from every hash under its prefixes.
-        s::index::options o;
-        f.ix = s::index::create(o, std::string("__key"), why);
-        if (!f.ix)
-            return false;
-        auto st = std::make_shared<s::index_settings>();
-        st->searchable.clear();
-        std::vector<const field*> texts;
-        for (const field& fd : f.fields)
+        if (fd.k == field::kind::text)
+            texts.push_back(&fd);
+        if (fd.k == field::kind::vector)
         {
-            if (fd.k == field::kind::text)
-                texts.push_back(&fd);
-            if (fd.k == field::kind::vector)
-            {
-                s::embedder_role r;
-                r.name = fd.alias;
-                r.dims = fd.dim;
-                st->roles.embedders.push_back(std::move(r));
-            }
+            s::embedder_role r;
+            r.name = fd.alias;
+            r.dims = fd.dim;
+            st->roles.embedders.push_back(std::move(r));
         }
-        std::stable_sort(texts.begin(), texts.end(), [](const field* a, const field* b) { return a->weight > b->weight; });
-        for (const field* t : texts)
-            st->searchable.push_back(t->alias);
-        if (st->searchable.empty())
-            st->searchable.push_back("__none");
-        for (const auto& [group, terms] : f.synonyms)
-            for (const std::string& a : terms)
-                for (const std::string& b : terms)
-                    if (a != b)
-                        st->synonyms[lower(a)].push_back(lower(b));
-        f.ix->adopt_settings(st);
-        f.full = false;
-        f.dirty.clear();
-        f.mortal.clear();
-        f.mortal_of.clear();
-        std::vector<std::string> keys;
-        for (const std::string& p : f.prefixes.empty() ? std::vector<std::string>{""} : f.prefixes)
-        {
-            uint64_t cursor = 0;
-            const auto filter = cache_store::scan_filter::one(nullptr, cache_store::scan_map_of_type("hash"));
-            do
-            {
-                std::vector<std::string_view> page;
-                cursor = m_store.scan(cursor, p + "*", 1000, page, filter);
-                for (const auto& k : page)
-                    keys.emplace_back(k);
-            } while (cursor != 0);
-        }
-        std::sort(keys.begin(), keys.end());
-        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-        apply(f, std::move(keys), why);
-        return why.empty();
     }
-    catch_up(f);
-    if (f.dirty.empty())
-        return true;
-    std::vector<std::string> keys(f.dirty.begin(), f.dirty.end());
+    std::stable_sort(texts.begin(), texts.end(), [](const field* a, const field* b) { return a->weight > b->weight; });
+    for (const field* t : texts)
+        st->searchable.push_back(t->alias);
+    if (st->searchable.empty())
+        st->searchable.push_back("__none");
+    for (const auto& [group, terms] : f.synonyms)
+        for (const std::string& a : terms)
+            for (const std::string& b : terms)
+                if (a != b)
+                    st->synonyms[lower(a)].push_back(lower(b));
+    f.ix->adopt_settings(st);
+    f.full = false;
     f.dirty.clear();
-    apply(f, std::move(keys), why);
-    return why.empty();
+    f.mortal.clear();
+    f.mortal_of.clear();
+    f.next.reset();
+    f.merge_due = false;
+    f.whole_due = false;
+    f.memory = 0;
+    f.scanning = true;
+    f.scan_prefix = 0;
+    f.scan_cursor = 0;
+    account();
+    return true;
+}
+
+bool cache_ft::gather(ft_index& f, int64_t until_us, size_t want)
+{
+    if (!f.next)
+        f.next = std::make_unique<batch>();
+    batch& b = *f.next;
+    const int64_t now_ms = steady_ms();
+    for (size_t read = 0; b.ops.size() < want && !f.dirty.empty();)
+    {
+        auto node = f.dirty.extract(f.dirty.begin());
+        add_doc(f, node.value(), now_ms, b);
+        if ((++read & 31) == 0 && steady_us() >= until_us)
+            return true;
+    }
+    const auto filter = cache_store::scan_filter::one(nullptr, cache_store::scan_map_of_type("hash"));
+    std::vector<std::string> keys;
+    while (b.ops.size() < want && f.scanning)
+    {
+        const size_t prefixes = std::max<size_t>(1, f.prefixes.size());
+        const std::string glob = prefix_glob(f.prefixes.empty() ? std::string_view() : std::string_view(f.prefixes[f.scan_prefix]));
+        {
+            // Copied out before any is read: reading one may drop an expired key and move the others' names.
+            std::vector<std::string_view> page;
+            f.scan_cursor = m_store.scan(f.scan_cursor, glob, scan_page, page, filter);
+            keys.assign(page.begin(), page.end());
+        }
+        for (const std::string& key : keys)
+            add_doc(f, key, now_ms, b);
+        if (f.scan_cursor == 0 && ++f.scan_prefix >= prefixes)
+        {
+            f.scanning = false;
+            f.whole_due = true;
+        }
+        if (steady_us() >= until_us)
+            break;
+    }
+    return f.scanning || !f.dirty.empty();
+}
+
+void cache_ft::account()
+{
+    size_t all = 0;
+    for (const auto& [name, f] : m_indexes)
+        all += f->memory;
+    m_store.set_external_memory(all);
+}
+
+bool cache_ft::publish_now(ft_index& f, std::string& why)
+{
+    if (!f.next || f.next->ops.empty())
+        return true;
+    std::vector<s::write_op> ops = f.next->take();
+    s::staged_batch staged = f.ix->stage(ops, std::string("__key"));
+    if (!staged.error.empty())
+        return why = staged.error, false;
+    s::built_batch built = f.ix->build(staged);
+    if (!built.ok)
+        return why = built.error, false;
+    f.ix->publish(staged, built);
+    f.memory += built.seg ? built.seg->memory() : 0;
+    if (const auto v = f.ix->current(); v->segs.size() > f.ix->opts().max_segments)
+    {
+        // A small index merges here and stays exact; a large one's merge is the worker's.
+        if (v->size() > inline_merge_docs)
+            f.merge_due = true;
+        else if (auto merge = f.ix->plan_merge(); merge && merge->ok)
+        {
+            size_t gone = 0;
+            for (const auto& src : merge->sources)
+                gone += src->memory();
+            const size_t came = merge->seg ? merge->seg->memory() : 0;
+            if (f.ix->publish_merge(*merge))
+                f.memory = f.memory + came > gone ? f.memory + came - gone : 0;
+        }
+    }
+    account();
+    return true;
+}
+
+void cache_ft::submit(ft_index* f, bool merge, bool whole)
+{
+    m_job = std::make_unique<job>();
+    m_job->trash = std::move(m_trash);
+    m_trash.clear();
+    if (f)
+    {
+        m_job->name = f->name;
+        m_job->ix = f->ix;
+        m_job->merge = merge;
+        m_job->whole = whole;
+        if (!merge)
+            m_job->ops = f->next->take();
+    }
+    try
+    {
+        if (!m_worker)
+            m_worker = std::make_unique<worker>();
+        m_worker->give(m_job.get());
+    }
+    catch (const std::system_error&)
+    {
+        // No thread to be had: the batch is built here, late rather than never.
+        m_job->run();
+        m_job->done.store(true, std::memory_order_release);
+    }
+}
+
+void cache_ft::finish_job()
+{
+    const std::shared_ptr<job> j(m_job.release());
+    // One that only freed things holds nothing now; one that built is, with its documents, the next one's to free.
+    if (!j->ix)
+        return;
+    m_trash.push_back(j);
+    const auto it = m_indexes.find(j->name);
+    // An index dropped or made again while its batch was out is another index: the batch is let go.
+    if (it == m_indexes.end() || it->second->ix != j->ix)
+        return;
+    ft_index& f = *it->second;
+    if (j->merge)
+    {
+        if (j->merged && j->merged->ok && f.ix->publish_merge(*j->merged))
+            f.memory = f.memory + j->grew > j->shrank ? f.memory + j->grew - j->shrank : 0;
+    }
+    else if (!j->error.empty())
+        std::cerr << "[cache] FT index " << f.name << ": a batch of " << j->ops.size() << " documents was not indexed: "
+                  << j->error << "\n";
+    else
+    {
+        f.ix->publish(j->staged, j->built);
+        f.memory += j->grew;
+    }
+    f.merge_due = f.ix->current()->segs.size() > f.ix->opts().max_segments;
+    account();
+}
+
+void cache_ft::start_job()
+{
+    if (m_job)
+        return;
+    for (auto& [name, fp] : m_indexes)
+    {
+        ft_index& f = *fp;
+        if (!f.ix || f.full)
+            continue;
+        // Its segments brought back under their bound before another is added to them.
+        if (f.merge_due)
+        {
+            f.merge_due = false;
+            return submit(&f, true);
+        }
+        // A full batch, and the last one of a build or of the noted keys, however small.
+        if (f.next && !f.next->ops.empty() &&
+            (f.next->ops.size() >= batch_docs || (!f.scanning && f.dirty.size() <= inline_docs)))
+            return submit(&f, false);
+        // A build done and published: its segments made one, so a search of it walks one, as after a build in one batch.
+        if (f.whole_due && !f.scanning && (!f.next || f.next->ops.empty()))
+        {
+            f.whole_due = false;
+            if (f.ix->current()->segs.size() > 1 && f.ix->current()->size() > inline_merge_docs)
+                return submit(&f, true, true);
+        }
+    }
+    // Nothing to build but something to free: a job that carries only that.
+    if (!m_trash.empty())
+        submit(nullptr, false);
+}
+
+bool cache_ft::settle(ft_index& f, std::string& why)
+{
+    if (m_job && m_job->done.load(std::memory_order_acquire))
+    {
+        finish_job();
+        start_job();
+    }
+    if ((f.full || !f.ix) && !begin_build(f, why))
+        return false;
+    // Nothing noted, no build under way, no hash with a TTL: the index is what the hashes are.
+    if (!f.scanning && f.dirty.empty() && f.mortal.empty() && (!f.next || f.next->ops.empty()))
+        return true;
+    catch_up(f);
+    // A batch or a merge of this index is with the worker, or its segments wait for one: its view stays as it is
+    // until that is published, and what is noted goes into the worker's next batch.
+    if ((m_job && m_job->ix == f.ix) || f.merge_due)
+        return true;
+    const int64_t until = steady_us() + inline_us;
+    for (;;)
+    {
+        const bool more = gather(f, until, inline_docs + 1);
+        // More than a command publishes at once is a batch the worker builds.
+        if (f.next->ops.size() > inline_docs)
+            break;
+        if (!publish_now(f, why))
+            return false;
+        if (!more || f.merge_due || steady_us() >= until)
+            break;
+    }
+    start_job();
+    return true;
+}
+
+bool cache_ft::indexing(const ft_index& f) const
+{
+    // Whatever may leave its view behind its hashes: a walk, keys noted, a batch read, segments to merge, or any of
+    // those with the worker.
+    return f.full || f.scanning || !f.dirty.empty() || (f.next && !f.next->ops.empty()) || f.merge_due || f.whole_due ||
+           (m_job && m_job->ix == f.ix);
+}
+
+bool cache_ft::busy() const
+{
+    if (m_job || !m_trash.empty())
+        return true;
+    for (const auto& [name, f] : m_indexes)
+        // A few noted keys are their next command's to apply, which then answers exactly.
+        if (f->ix && !f->full &&
+            (f->scanning || f->merge_due || f->whole_due || (f->next && !f->next->ops.empty()) ||
+             f->dirty.size() > inline_docs))
+            return true;
+    return false;
+}
+
+bool cache_ft::work(int64_t budget_us)
+{
+    if (m_job && m_job->done.load(std::memory_order_acquire))
+        finish_job();
+    start_job();
+    const int64_t until = steady_us() + budget_us;
+    for (auto& [name, fp] : m_indexes)
+    {
+        ft_index& f = *fp;
+        // An index marked to be read again whole is begun by its next command, which answers for it.
+        if (!f.ix || f.full)
+            continue;
+        const size_t held = f.next ? f.next->ops.size() : 0;
+        if (held >= batch_docs || (!f.scanning && held == 0 && f.dirty.size() <= inline_docs))
+            continue;
+        catch_up(f);
+        gather(f, until, batch_docs);
+        if (steady_us() >= until)
+            break;
+    }
+    start_job();
+    return busy();
+}
+
+std::vector<std::string> cache_ft::keys_under(const ft_index& f) const
+{
+    std::vector<std::string> keys;
+    const auto filter = cache_store::scan_filter::one(nullptr, cache_store::scan_map_of_type("hash"));
+    for (size_t i = 0; i < std::max<size_t>(1, f.prefixes.size()); ++i)
+    {
+        const std::string glob = prefix_glob(f.prefixes.empty() ? std::string_view() : std::string_view(f.prefixes[i]));
+        uint64_t cursor = 0;
+        do
+        {
+            std::vector<std::string_view> page;
+            cursor = m_store.scan(cursor, glob, 1000, page, filter);
+            keys.insert(keys.end(), page.begin(), page.end());
+        } while (cursor != 0);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
 }
 
 // ---- the query language ----
@@ -1219,8 +1673,15 @@ void cache_ft::search(ft_index& f, const std::string_view* args, int argc, std::
         all.push_back(std::move(h));
         return true;
     });
+    // SORTBY the KNN's own distance is the order by nearness, turned by DESC; it is no field of the index.
+    const bool by_distance = !sortby.empty() && sortby == score_name;
     std::stable_sort(all.begin(), all.end(), [&](const hit& a, const hit& b) {
-        if (!sortby.empty())
+        if (by_distance)
+        {
+            if (a.score != b.score)
+                return desc ? a.score < b.score : a.score > b.score;
+        }
+        else if (!sortby.empty())
         {
             if (a.n && b.n && *a.n != *b.n)
                 return desc ? *a.n > *b.n : *a.n < *b.n;
@@ -1452,7 +1913,7 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
 void cache_ft::info(const ft_index& f, std::string& rb) const
 {
     const auto v = f.ix->current();
-    resp::encode_array_header_into(rb, 10);
+    resp::encode_array_header_into(rb, 12);
     resp::encode_bulk_into(rb, "index_name");
     resp::encode_bulk_into(rb, f.name);
     resp::encode_bulk_into(rb, "index_definition");
@@ -1480,8 +1941,24 @@ void cache_ft::info(const ft_index& f, std::string& rb) const
     }
     resp::encode_bulk_into(rb, "num_docs");
     resp::encode_integer_into(rb, static_cast<int64_t>(v->size()));
+    // As Redis says a background build: that one is under way, and how far its walk of the keyspace has come.
+    const bool behind = indexing(f);
     resp::encode_bulk_into(rb, "indexing");
-    resp::encode_integer_into(rb, 0);
+    resp::encode_integer_into(rb, behind ? 1 : 0);
+    double part = 1;
+    if (f.scanning)
+    {
+        // The cursor names its bucket and, in 23 bits, how many there are.
+        const double buckets = static_cast<double>((f.scan_cursor >> 32) & 0x7FFFFFu);
+        const double at = static_cast<double>(f.scan_cursor & 0xFFFFFFFFu);
+        const double inside = buckets > 0 ? std::min(at / buckets, 1.0) : 0.0;
+        part = std::min(0.99, (static_cast<double>(f.scan_prefix) + inside) /
+                                  static_cast<double>(std::max<size_t>(1, f.prefixes.size())));
+    }
+    else if (behind)
+        part = 0.99;
+    resp::encode_bulk_into(rb, "percent_indexed");
+    resp::encode_bulk_into(rb, num_text(part));
 }
 
 void cache_ft::command(const std::string_view* args, int argc, std::string& rb, std::vector<std::string>& doomed)
@@ -1529,7 +2006,10 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         int64_t n = 0;
         for (int i = 2; i < argc; ++i)
             n += cmd == "ft.dictadd" ? d.insert(std::string(args[i])).second : static_cast<int64_t>(d.erase(std::string(args[i])));
-        save();
+        // The change as one record at the file's end, not the file again for every term a dictionary gains.
+        std::vector<std::string_view> parts{cmd == "ft.dictadd" ? "A" : "R", args[1]};
+        parts.insert(parts.end(), args + 2, args + argc);
+        append(parts);
         return resp::encode_integer_into(rb, n);
     }
     if (argc < 2)
@@ -1545,8 +2025,11 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         auto made = parse(a, why);
         if (!made)
             return error(rb, why);
-        m_indexes[name] = std::move(made);
+        ft_index& born = *(m_indexes[name] = std::move(made));
         save();
+        // Its build begins with it, as Redis's does, and a small one is done before the answer.
+        if (!settle(born, why))
+            std::cerr << "[cache] FT index " << name << " could not be built: " << why << "\n";
         return resp::encode_ok_into(rb);
     }
     const auto it = m_indexes.find(name);
@@ -1555,17 +2038,12 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
     ft_index& f = *it->second;
     if (cmd == "ft.dropindex")
     {
-        const bool dd = argc > 2 && lower(args[2]) == "dd";
-        if (dd && refresh(f, why))
-            f.ix->current()->live.each([&](uint32_t o) {
-                jvalue doc;
-                socketley::json::json_reader(f.ix->current()->doc(o).text, socketley::json::json_policy{16, true, false, false})
-                    .document(doc);
-                if (const jvalue* k = s::value_at(doc, "__key"))
-                    doomed.push_back(key_out(k->s));
-                return true;
-            });
+        // DD's hashes are those under the prefixes now, read from the store: an index still being built names fewer.
+        if (argc > 2 && lower(args[2]) == "dd")
+            doomed = keys_under(f);
+        m_trash.push_back(std::shared_ptr<ft_index>(it->second.release()));
         m_indexes.erase(it);
+        account();
         save();
         return resp::encode_ok_into(rb);
     }
@@ -1582,8 +2060,11 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         if (!made)
             return error(rb, why);
         made->synonyms = std::move(f.synonyms);
-        it->second = std::move(made);
+        m_trash.push_back(std::shared_ptr<ft_index>(it->second.release()));
+        ft_index& born = *(it->second = std::move(made));
         save();
+        if (!settle(born, why))
+            std::cerr << "[cache] FT index " << name << " could not be built: " << why << "\n";
         return resp::encode_ok_into(rb);
     }
     if (cmd == "ft.synupdate")
@@ -1597,6 +2078,8 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         f.synonyms[std::string(args[2])] = terms;
         f.full = true;
         save();
+        if (!settle(f, why))
+            std::cerr << "[cache] FT index " << name << " could not be built: " << why << "\n";
         return resp::encode_ok_into(rb);
     }
     if (cmd == "ft.syndump")
@@ -1615,7 +2098,7 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         }
         return;
     }
-    if (!refresh(f, why))
+    if (!settle(f, why))
         return error(rb, "the index could not be brought up to the hashes: " + why);
     if (cmd == "ft.search")
     {

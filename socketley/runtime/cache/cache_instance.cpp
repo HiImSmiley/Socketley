@@ -884,6 +884,11 @@ bool cache_instance::setup(event_loop& loop)
     m_ttl_timer_armed = false;
     if (m_has_ttl_keys)
         arm_ttl_timer();
+    // The tick an FT.* index is built and merged on while one is behind, a millisecond apart; armed by an FT.* command.
+    m_ft_timer = std::make_unique<timer_op>();
+    m_ft_timer->ts = { 0, 1'000'000 };
+    m_ft_timer->req = { this, nullptr, -1, 0, op_timeout };
+    m_ft_timer_armed = false;
 
     // A fresh journal timer per run for the same reason as the sweep's, and
     // armed only once a write is buffered, because an idle cache owes the
@@ -1132,6 +1137,8 @@ void cache_instance::teardown(event_loop& /*loop*/)
         bool withdrawn = true;
         if (m_ttl_timer_armed && m_ttl_timer)
             withdrawn &= m_loop->submit_timeout_remove(&m_ttl_timer->req);
+        if (m_ft_timer_armed && m_ft_timer)
+            withdrawn &= m_loop->submit_timeout_remove(&m_ft_timer->req);
         if (m_journal_timer_armed && m_journal_timer)
             withdrawn &= m_loop->submit_timeout_remove(&m_journal_timer->req);
         if (m_idle_sweep_timer)
@@ -1170,6 +1177,12 @@ void cache_instance::teardown(event_loop& /*loop*/)
             const size_t n = m_ttl_timer_armed ? 1 : 0;
             owed[0] = &m_ttl_timer->req;
             retire(std::shared_ptr<void>(std::move(m_ttl_timer)), owed, n);
+        }
+        if (m_ft_timer)
+        {
+            const size_t n = m_ft_timer_armed ? 1 : 0;
+            owed[0] = &m_ft_timer->req;
+            retire(std::shared_ptr<void>(std::move(m_ft_timer)), owed, n);
         }
         if (m_journal_timer)
         {
@@ -1237,11 +1250,19 @@ void cache_instance::teardown(event_loop& /*loop*/)
     m_finish_due.clear();
 
     m_ttl_timer_armed = false;
+    m_ft_timer_armed = false;
     m_journal_timer_armed = false;
     m_loop = nullptr;
     m_multishot_active = false;
     m_cluster_multishot_active = false;
     m_cluster_ports = false;
+}
+
+void cache_instance::arm_ft_timer()
+{
+    if (m_ft_timer_armed || !m_loop || !m_ft_timer)
+        return;
+    m_ft_timer_armed = m_loop->submit_timeout(&m_ft_timer->ts, &m_ft_timer->req);
 }
 
 void cache_instance::arm_ttl_timer()
@@ -1279,6 +1300,15 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
 
     if (!m_loop)
         return;
+
+    // An FT.* index behind its hashes: this tick's share of the build, and the next tick while there is more.
+    if (m_ft_timer && req == &m_ft_timer->req)
+    {
+        m_ft_timer_armed = false;
+        if (m_ft && m_ft->work(ft_tick_budget_us))
+            arm_ft_timer();
+        return;
+    }
 
     // Periodic TTL sweep timer
     if (m_ttl_timer && req == &m_ttl_timer->req)
@@ -10251,8 +10281,16 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         if (!m_ft)
             m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
+        // A verb that makes the indexes grow is a write, refused as one is when the memory limit leaves no room.
+        if (cache_ft::grows(args[0]) && !m_store.check_memory(0))
+        {
+            resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
+            return;
+        }
         std::vector<std::string> doomed;
         m_ft->command(args, argc, rb, doomed);
+        if (m_ft->busy())
+            arm_ft_timer();
         // FT.DROPINDEX DD's hashes go as a DEL of each goes -- the journal, the followers, WATCH, the trackers and
         // on_delete -- its own answer set aside as EXEC sets a queued command's.
         for (const std::string& k : doomed)

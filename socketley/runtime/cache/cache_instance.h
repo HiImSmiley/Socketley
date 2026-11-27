@@ -1770,4 +1770,11 @@ private:
     // The same flags sorted by who is obliged to report them, which is the
     // seam between conn_reachability.h and this runtime's connection struct.
     socketley::reach::owed conn_owed(const client_connection* conn) const;
+
+    // The FT.* indexes' build tick, armed while one is behind, and the loop's share of a tick in microseconds; last in
+    // the class, where they move no member a command reads.
+    static constexpr int64_t ft_tick_budget_us = 400;
+    void arm_ft_timer();
+    std::unique_ptr<timer_op> m_ft_timer;
+    bool m_ft_timer_armed{false};
 };

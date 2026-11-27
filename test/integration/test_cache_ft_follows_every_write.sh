@@ -16,7 +16,7 @@
 #   * a hash that expired, was evicted, or was taken by a command of another type (SUNIONSTORE) still found
 #   * a hash written or deleted over the line protocol, or by the cache's script, not taken up
 #   * a script's or a transaction's own HSET not taken up once EVAL and EXEC no longer rebuild
-#   * EVAL "return 1" making the next search read every hash (its time against the first build's)
+#   * EVAL "return 1" or an EXEC having every hash read again (FT.INFO then says indexing 1)
 #   * FT.DROPINDEX DD or FT.CREATE obeyed by a read-only cache
 #   * DD's deletions missing from the journal: the hashes back after the worker is killed
 set -uo pipefail
@@ -112,15 +112,21 @@ print("exec |", c.cmd("EXEC"), find("quasar"), find("comet"))
 block = b"".join(enc("HSET", "doc:n%d" % i, "t", "filler word%d" % (i % 97)) for i in range(40000))
 c.s.sendall(block)
 for _ in range(40000): c.read()
+def indexing():
+    r = c.cmd("FT.INFO", "big")
+    return dict(zip(r[::2], r[1::2])).get("indexing")
 c.cmd("FT.CREATE", "big", "ON", "HASH", "PREFIX", "1", "doc:n", "SCHEMA", "t", "TEXT")
-t0 = time.perf_counter(); first = c.cmd("FT.SEARCH", "big", "filler", "LIMIT", "0", "0"); build = time.perf_counter() - t0
+# A large index is built behind the answers (test_cache_ft_builds_in_the_background.sh): waited for here.
+for _ in range(2000):
+    if indexing() == 0: break
+    time.sleep(0.01)
+first = c.cmd("FT.SEARCH", "big", "filler", "LIMIT", "0", "0")
 c.cmd("EVAL", "return 1", "0")
-t0 = time.perf_counter(); again = c.cmd("FT.SEARCH", "big", "filler", "LIMIT", "0", "0"); after = time.perf_counter() - t0
+after_eval = indexing(); again = c.cmd("FT.SEARCH", "big", "filler", "LIMIT", "0", "0")
 c.cmd("MULTI"); c.cmd("GET", "nothing"); c.cmd("EXEC")
-t0 = time.perf_counter(); c.cmd("FT.SEARCH", "big", "filler", "LIMIT", "0", "0"); after_exec = time.perf_counter() - t0
+after_exec = indexing()
 print("big |", first, again)
-print("times | build %.0f ms, after EVAL %.1f ms, after EXEC %.1f ms" % (build * 1000, after * 1000, after_exec * 1000))
-print("no rebuild |", after * 4 < build and after_exec * 4 < build)
+print("no rebuild |", after_eval == 0 and after_exec == 0)
 c.cmd("FT.DROPINDEX", "big")
 
 # The memory limit takes a hash: it is no hit any more.
@@ -147,7 +153,7 @@ same "and not once SUNIONSTORE of nothing took its key" "$(line 'store over it')
 same "a script's HSET is taken up" "$(line 'eval hset')" "1 [1, 'doc:5']"
 same "a transaction's HSET and DEL are taken up" "$(line 'exec')" "[1, 1] [1, 'doc:6'] [0]"
 same "40 000 hashes are indexed" "$(line 'big')" "[40000] [40000]"
-same "a script and a transaction that write nothing leave the index as it is ($(line 'times'))" "$(line 'no rebuild')" "True"
+same "a script and a transaction that write nothing leave the index as it is: FT.INFO says indexing 0 after each" "$(line 'no rebuild')" "True"
 same "a hash is found before the memory limit takes it" "$(line 'before eviction')" "[1, 'e:1']"
 same "and not after" "$(line 'evicted')" "0 [0]"
 

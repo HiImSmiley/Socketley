@@ -609,7 +609,10 @@ public:
     size_t get_max_memory() const { return m_max_memory; }
     // Payload plus the cost of the containers holding it, because counting
     // payload alone read 10 MB where the process had grown by 111 MB.
-    size_t get_memory_used() const { return m_current_memory + structural_overhead(); }
+    size_t get_memory_used() const { return m_current_memory + structural_overhead() + m_external_memory; }
+    // Bytes an owner holds beside the store for the store's keys (the FT.* indexes), counted with its own against
+    // the limit and said in every figure of what it uses.
+    void set_external_memory(size_t bytes) { m_external_memory = bytes; }
     void set_eviction(eviction_policy policy);
     eviction_policy get_eviction() const { return m_eviction; }
     // How many keys the memory limit has evicted since the store was made.
@@ -1003,4 +1006,5 @@ private:
     void*            m_chan_observer_ctx{nullptr};
     // Where log_evictions() has try_evict() write its victims' names; last, so it moves no member a command reads.
     std::vector<std::string>* m_evict_log{nullptr};
+    size_t m_external_memory{0};
 };
