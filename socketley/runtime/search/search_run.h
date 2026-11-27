@@ -209,6 +209,17 @@ private:
     };
     std::optional<api_error> authenticate(const request& r, const std::string& action, who& w);
     std::optional<api_error> authenticate_key(const request& r, const std::string& action, who& w);
+    // Whether `authorization` bears a credential this runtime knows, whatever it may do: a key of --keys or of /keys,
+    // a scoped Typesense key of one, a tenant or idp token, the cluster's key; `why` is the refusal of one that is not.
+    bool credential_known(const std::string& authorization, api_error& why);
+    // The Authorization an ES client sent as the bearer of its secret: Basic's password, ApiKey's key, or as it came.
+    static std::string es_bearer(std::string_view authorization);
+    // The key a Typesense client sent, in its header or its query string.
+    static std::string ts_secret(const request& r, std::string_view header_key);
+    // Asked when a request's head is whole and its body is not: false, and the refusal answered in the request's own
+    // API, for a request that shows no credential this runtime knows, so nobody without one has a body held.
+    bool admits_head(const std::shared_ptr<socketley::http::server_conn>& c, request& r, bool typesense_key,
+                     std::string_view ts_key);
     std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
     // The `_acl` tokens an asker that is not the master key holds.
     static std::vector<std::string> acl_tokens_of(const who& w);

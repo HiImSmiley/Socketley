@@ -1622,6 +1622,23 @@ std::string search_run::es_result_json(const es_result& res, const jvalue& body,
 
 // ---- the routes ----
 
+std::string search_run::es_bearer(std::string_view authorization)
+{
+    if (authorization.starts_with("Basic "))
+    {
+        const std::string userpass = base64_decode(authorization.substr(6));
+        return "Bearer " + userpass.substr(userpass.find(':') == std::string::npos ? 0 : userpass.find(':') + 1);
+    }
+    if (authorization.starts_with("ApiKey "))
+    {
+        const std::string raw(authorization.substr(7));
+        const std::string decoded = base64_decode(raw);
+        const size_t colon = decoded.find(':');
+        return "Bearer " + (colon == std::string::npos ? raw : decoded.substr(colon + 1));
+    }
+    return std::string(authorization);
+}
+
 search_run::response search_run::route_es(request& r)
 {
     const auto& p = r.parts;
@@ -1637,22 +1654,11 @@ search_run::response search_run::route_es(request& r)
     const auto ok = [&](std::string body, int status = 200) { return es_out(r, status, std::move(body)); };
     // Basic (a --keys name and its secret), ApiKey (base64 of id:key) and Bearer all name one of the runtime's keys.
     request authed = r;
-    if (r.authorization.starts_with("Basic "))
-    {
-        if (!r.local)
-            return fail(401, "security_exception",
-                        "Basic authentication sends a password readable on the wire: use it over TLS (the entrance) or "
-                        "from this machine, or send `Authorization: ApiKey` or `Bearer`.");
-        const std::string userpass = base64_decode(std::string_view(r.authorization).substr(6));
-        authed.authorization = "Bearer " + userpass.substr(userpass.find(':') == std::string::npos ? 0 : userpass.find(':') + 1);
-    }
-    else if (r.authorization.starts_with("ApiKey "))
-    {
-        const std::string raw = r.authorization.substr(7);
-        const std::string decoded = base64_decode(raw);
-        const size_t colon = decoded.find(':');
-        authed.authorization = "Bearer " + (colon == std::string::npos ? raw : decoded.substr(colon + 1));
-    }
+    if (r.authorization.starts_with("Basic ") && !r.local)
+        return fail(401, "security_exception",
+                    "Basic authentication sends a password readable on the wire: use it over TLS (the entrance) or "
+                    "from this machine, or send `Authorization: ApiKey` or `Bearer`.");
+    authed.authorization = es_bearer(r.authorization);
     who w;
     const auto auth = [&](const std::string& action, const std::string& uid = {}) -> std::optional<response> {
         if (auto e = authenticate(authed, action, w))

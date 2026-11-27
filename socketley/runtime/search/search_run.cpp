@@ -1374,6 +1374,95 @@ std::optional<api_error> search_run::authenticate_key(const request& r, const st
     return invalid;
 }
 
+bool search_run::credential_known(const std::string& authorization, api_error& why)
+{
+    who w;
+    request probe;
+    probe.authorization = authorization;
+    const std::string_view secret = !authorization.starts_with("Bearer") ? std::string_view()
+                                    : std::string_view(authorization).substr(authorization.size() > 6 && authorization[6] == ' ' ? 7 : 6);
+    // Every kind of credential may search, so asking for a search finds each but a key made for other actions alone.
+    const auto refused = authenticate_key(probe, "search", w);
+    if (!refused)
+        return true;
+    why = *refused;
+    if (secret.empty())
+        return false;
+    if (m_cluster && socketley::crypto::secure_equal(m_cluster->key, secret))
+        return true;
+    if (master_key().empty())
+        return false;
+    // A scoped Typesense key is base64 of an HMAC under its parent, the parent's first four characters and its parameters.
+    std::string scoped;
+    const bool is_scoped = socketley::base64::decode(secret, scoped) && scoped.size() > 48;
+    const int64_t now_s = wall::now_sec();
+    for (const api_key& k : m_api_keys)
+    {
+        const std::string own = key_of(k);
+        if (socketley::crypto::secure_equal(own, secret))
+            return !(k.expires_s && now_s >= k.expires_s);
+        if (is_scoped && own.starts_with(std::string_view(scoped).substr(44, 4)) &&
+            socketley::crypto::secure_equal(
+                socketley::base64::encode(socketley::crypto::hmac_sha256(own, std::string_view(scoped).substr(48))),
+                std::string_view(scoped).substr(0, 44)))
+            return true;
+    }
+    return false;
+}
+
+bool search_run::admits_head(const std::shared_ptr<socketley::http::server_conn>& c, request& r, bool typesense_key,
+                             std::string_view ts_key)
+{
+    // A preflight asks no key, and a search of an index --schema made public is anyone's.
+    if (r.method == "OPTIONS" || any_open_index())
+        return true;
+    r.parts = path_parts(r.path);
+    const std::string_view api = api_of(r, typesense_key);
+    // The credential as the request's API carries it and as that API's route hands it to the keys.
+    const std::string shown = api == "typesense"       ? "Bearer " + ts_secret(r, ts_key)
+                              : api == "elasticsearch" ? es_bearer(r.authorization)
+                                                       : r.authorization;
+    static_cast<search_conn&>(*c).coding = {};
+    const std::string from = m_owner.get_keys_path().empty() || r.authorization.empty()
+                                 ? std::string()
+                                 : socketley::http::key_bar::client(c->peer, r.forwarded_for);
+    response no;
+    api_error why;
+    if (const int64_t left = m_wrong_keys.barred_for(from))
+    {
+        no.status = 429;
+        no.body = api_fail("too_many_requests", "Too many wrong API keys from this address.").json();
+        no.extra = "Retry-After: " + std::to_string(left) + "\r\n";
+    }
+    else if (credential_known(shown, why))
+        return true;
+    else if (api == "typesense")
+    {
+        no.status = 401;
+        no.body = "{\"message\":\"Forbidden - a valid `x-typesense-api-key` header must be sent.\"}";
+    }
+    else if (api == "elasticsearch")
+    {
+        es_error e;
+        e.status = 401;
+        e.type = "security_exception";
+        e.reason = "unable to authenticate: " + why.message;
+        no = es_fail(r, e);
+    }
+    else
+    {
+        no.status = why.status;
+        no.body = why.json();
+    }
+    if (no.status != 429)
+    {
+        m_wrong_keys.missed(from);
+        ++m_fig.keys_refused;
+    }
+    answer(c, no, r.origin);
+    return false;
+}
+
 std::string search_run::idp_filter(const api_index& ix, const who& w)
 {
     const auto quoted = [](std::string_view v) {
@@ -1703,7 +1792,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 coding.append(coding.empty() ? "" : ", ").append(value);
             else if (header_name_equals(f, "accept-encoding", 15))
                 accepted.append(accepted.empty() ? "" : ", ").append(value);
-        }, [] { return true; }, &dechunked);
+        }, [&] {
+            r.method = std::string(v.method);
+            r.path = std::string(v.path);
+            r.query = std::string(v.query);
+            return admits_head(c, r, typesense_key, ts_key);
+        }, &dechunked);
         if (got == 0)
             break;
         static_cast<search_conn&>(*c).coding = got > 0 ? socketley::http::answer_coding(accepted) : std::string_view();

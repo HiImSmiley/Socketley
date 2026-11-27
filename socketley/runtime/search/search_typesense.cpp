@@ -407,6 +407,15 @@ bool search_run::ts_document(const jvalue& meta, jvalue& doc, bool whole, std::s
     return true;
 }
 
+std::string search_run::ts_secret(const request& r, std::string_view header_key)
+{
+    if (!header_key.empty())
+        return std::string(header_key);
+    const auto params = params_of(r.query);
+    const auto it = params.find("x-typesense-api-key");
+    return it == params.end() ? std::string() : it->second;
+}
+
 search_run::response search_run::route_typesense(request& r, std::string_view header_key)
 {
     const auto& p = r.parts;
@@ -421,10 +430,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
     const auto fail = [&](int status, const std::string& message) { return out(status, "{\"message\":" + q(message) + "}"); };
     // The key from its header or the query string, as Typesense takes it; a scoped key is its parent's, with the search
     // parameters it embeds.
-    std::string key(header_key);
-    if (key.empty())
-        if (const auto it = params.find("x-typesense-api-key"); it != params.end())
-            key = it->second;
+    const std::string key = ts_secret(r, header_key);
     request authed = r;
     authed.authorization = "Bearer " + key;
     jvalue embedded;
