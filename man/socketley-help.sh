@@ -325,6 +325,7 @@ cli_commands() {
     echo -e "  ${BOLD}stream${NC} <stream> <verb>, ${BOLD}stream-check${NC} <stream>: a stream's verbs and its check, as above."
     echo -e "  ${BOLD}verb${NC} <name> <verb> ...: what a runtime's own verbs run as, carried to its worker whole."
     echo -e "  ${BOLD}search${NC} <search> <index> [query], ${BOLD}search-drop${NC}, ${BOLD}search-repair${NC} <search> <index> and ${BOLD}search-repartition${NC} <search> <index> <n>: as <search> search|drop|repair|repartition."
+    echo -e "  ${BOLD}search-task${NC} <search> <task>: running, done or its error, for the task one of those three began."
     echo -e "  ${BOLD}search-reindex${NC} <mail|storage> [user]: as <runtime> reindex, its built-in index made again."
     echo ""
 
@@ -4167,6 +4168,7 @@ OTHER
   db-query <db> <collection>     the documents a query of a db runtime finds
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,
                                  search-repartition <search> <index> <partitions>
+  search-task <search> <task>    how a drop, a repair or a repartition stands: running, done, or its error
   search-reindex <mail|storage>  a mail's or a storage's built-in index made again ([user] for one mailbox)
   mail [<mail>]                  what a mail runtime is and how it does (the name where there are more)
   mail <mail> queue|show|flush   its spool; dns [--check], trace, usage, suppressed, forgive, unsubscribed
