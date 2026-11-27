@@ -1660,7 +1660,8 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
         ikey sort;
     };
     std::vector<hit> hits;
-    const size_t enough = q.skip + q.limit + 1;
+    // Every match, kept as a hit or not: a count keeps none, and an answer read in its order none before its page.
+    size_t matched = 0;
     jvalue scratch, body;
     std::string json;
     bool in_order = false;
@@ -1703,6 +1704,9 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
             if (!ok)
                 return true;
         }
+        ++matched;
+        if (q.count || (in_order && matched <= q.skip))
+            return true;
         hit h{id, &d, {}, {}};
         if (!q.sort.empty() && !in_order)
             h.sort = sort_ix >= 0      ? d.keys[static_cast<size_t>(sort_ix)]
@@ -1711,7 +1715,8 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
         if (have_body)
             h.json = std::move(json);
         hits.push_back(std::move(h));
-        return !in_order || q.count || hits.size() < enough;
+        // One past the page says whether there is a next.
+        return !in_order || hits.size() <= q.limit;
     };
     // A source already in the answer's order, read from the end it starts at as far as the answer needs.
     const auto walk_run = [&](auto lo, auto hi) {
@@ -1842,7 +1847,7 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
     }
     if (q.count)
     {
-        out += "{\"count\":" + std::to_string(hits.size()) + "}";
+        out += "{\"count\":" + std::to_string(matched) + "}";
         return true;
     }
     const size_t stop = q.skip > SIZE_MAX - q.limit ? SIZE_MAX : q.skip + q.limit;
@@ -1867,10 +1872,12 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
     else if (!in_order && q.desc)
         std::reverse(hits.begin(), hits.end());
     out += "{\"docs\":[";
-    const size_t end = std::min(hits.size(), stop);
-    for (size_t i = q.skip; i < end; ++i)
+    // The hits of an answer read in its order begin at its page; the others hold what comes before it too.
+    const size_t first = in_order ? 0 : q.skip;
+    const size_t end = std::min(hits.size(), in_order ? q.limit : stop);
+    for (size_t i = first; i < end; ++i)
     {
-        if (i > q.skip)
+        if (i > first)
             out += ',';
         std::string_view j;
         const bool hit = hits[i].json.empty() && cached(*hits[i].d, j);
@@ -1882,7 +1889,7 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
         write_doc(*hits[i].id, *hits[i].d, hit ? j : std::string_view(hits[i].json), out);
     }
     out += ']';
-    if (hits.size() > stop)
+    if (hits.size() > (in_order ? q.limit : stop))
         out += ",\"next\":" + std::to_string(stop);
     out += '}';
     return true;
