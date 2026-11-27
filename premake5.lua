@@ -5881,6 +5881,40 @@ project "test_stun_codec"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_child_process"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    links { "dl", "uring:static" }
+
+    files { "test/unit/test_child_process.cpp", "socketley/shared/loop/child_process.cpp",
+            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_persist"
     kind "ConsoleApp"
     language "C++"
