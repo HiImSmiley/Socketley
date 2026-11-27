@@ -134,9 +134,14 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
     # zstandard, kafka-python, boto3 under ~/.local): a helper that finds no module sends less or skips, and the
     # gate lost those rows without a word. Python is told where they are, as found before the namespace is entered.
     local pybase="${PYTHONUSERBASE:-$(python3 -m site --user-base 2>/dev/null)}"
+    # So are the clients and the Kafka release of the compat kit under ~/.local/share/socketley-test/compat, which a
+    # file finds through these names before its HOME: some twenty Kafka-tools rows were skipped in the namespace.
+    local compat="$HOME/.local/share/socketley-test/compat"
     # The capabilities the namespace gives are kept for bringing the loopback up and mounting /tmp, and given up
     # before the file runs, so it is the user it would be on the host: a file of mode 000 is refused to it.
-    PYTHONUSERBASE="$pybase" unshare --user --map-current-user --keep-caps --net --mount --pid --fork --mount-proc --kill-child -- bash -c '
+    PYTHONUSERBASE="$pybase" SOCKETLEY_COMPAT_BIN="${SOCKETLEY_COMPAT_BIN:-$compat/bin}" \
+        SOCKETLEY_COMPAT_NODE="${SOCKETLEY_COMPAT_NODE:-$compat/node}" SOCKETLEY_COMPAT_GO="${SOCKETLEY_COMPAT_GO:-$compat/go}" \
+        unshare --user --map-current-user --keep-caps --net --mount --pid --fork --mount-proc --kill-child -- bash -c '
         ip link set lo up || exit 2
         # An address that is not loopback, which a test of what reaches this machine from elsewhere needs, in the
         # benchmarking range no test names: 192.0.2.x is what tests use for an address the host does not have, and
