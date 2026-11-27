@@ -28,10 +28,10 @@ Eight refusals are new, and a setup that relied on what they refuse needs a chan
 - the runtimes that answer HTTP on a port of their own (idp, db, mcp, metrics, web,
   search, a stream's `--web`, a resolver's `--doh`) close a request that is not
   whole 10 seconds after its first byte (one second more per 4 KiB it brought,
-  answered `408`), and take from one address at most a sixteenth of their
-  connections, never fewer than sixteen. This machine's own address is not counted;
-  a reverse proxy on another machine needs a `--max-connections` of sixteen times
-  the connections it keeps;
+  answered `408`), and let one address have at most a sixteenth of their
+  connections, never fewer than 64, waiting to finish their first request's head.
+  A connection that has sent a whole head counts for nothing, so clients behind
+  one proxy or NAT are not held to it, and this machine's own address never is;
 - an idp's `GET /users` and `GET /groups` take the access token of a client of
   `--clients` alone (`403` for a token made for a resource server or for an
   application known only by its metadata address), and one account holds at most
@@ -231,10 +231,13 @@ file holding one keeps the lines read before it, as any refused file does.
 - **An HTTP runtime bounds a request before it is whole** (idp, db, mcp, metrics, web, search, stream `--web`,
   DoH): half a request head and a byte now and then held a connection for good, so 256 such connections took a
   metrics runtime's port and 4096 an idp's, and nobody signed in. A request is now whole within 10 seconds of its
-  first byte and a second per 4 KiB after, or is answered `408`; one address holds a sixteenth of the connections.
-- **A db, mcp or metrics runtime refuses a request by its head**: the body was read whole, up to 4 MiB (16 MiB with
-  `--receive`), before the key was looked at, so 4096 connections without a key held 16 GiB in a worker. A wrong or
-  missing credential is answered `401` before the body, and what unfinished requests hold together is 256 MiB at most.
+  first byte and a second per 4 KiB after, or is answered `408`; one address has a sixteenth of the connections
+  before their first head is whole.
+- **A db, mcp, metrics or search runtime refuses a request by its head**: the body was read whole, up to 4 MiB (16 MiB
+  with `--receive`, a search runtime's `--max-packet` of 100 MB), before the key was looked at, so 4096 connections
+  without a key held 16 GiB in a worker. A wrong or missing credential is answered before the body (`401`, a search
+  runtime's `403` for a key it does not know, in each of its three APIs), and what unfinished requests hold together
+  is 256 MiB at most.
 - **A mail runtime's HTTP request signs in for itself alone**: the address an idp account sends as stayed on the
   connection, and behind the entrance the next client's request came on the same one, so a `--users` account read
   another's address from `/~mail/session` and sent as it by JMAP, signed with the domain's DKIM key.
