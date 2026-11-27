@@ -69,6 +69,24 @@ struct lease_entry
     bool operator==(const lease_entry&) const = default;
 };
 // A break the holder's shard is to tell the client of, through the open `open` that holds the lease.
+// Why a lease or oplock is broken and which protocol's request did it (share_P76 8.7,
+// socketley_storage_share_lease_breaks_total{cause, proto}): set by shard 0 where the table is asked, carried to the
+// shard that tells the client.
+enum class break_cause : uint8_t { open = 0, write = 1, rename = 2, remove = 3, setinfo = 4 };
+enum class break_proto : uint8_t { other = 0, smb = 1, nfs = 2, sftp = 3, ftp = 4, s3 = 5, webdav = 6, cluster = 7 };
+inline constexpr uint8_t break_causes = 5, break_protos = 8;
+inline constexpr std::string_view break_cause_names[break_causes] = {"open", "write", "rename", "delete", "setinfo"};
+inline constexpr std::string_view break_proto_names[break_protos] = {"other", "smb", "nfs", "sftp", "ftp", "s3",
+                                                                     "webdav", "cluster"};
+// The protocol a drive's fs::who names ("smb", "nfs", "sftp", "ftp", "webdav"), `other` for any else.
+inline break_proto break_proto_of(std::string_view protocol)
+{
+    for (uint8_t i = 1; i < break_protos; ++i)
+        if (protocol == break_proto_names[i])
+            return static_cast<break_proto>(i);
+    return break_proto::other;
+}
+
 struct lease_break
 {
     uint64_t    open{0};
@@ -80,6 +98,10 @@ struct lease_break
     // Not a break: the open is closed by the server, an open of its application instance by another client having
     // taken its place (MS-SMB2 3.3.5.9.13), and is no longer in the table.
     bool        forced{false};
+    // Why, and by which protocol's request (set where the table was asked; last, for the initializers that name the
+    // fields before them by place).
+    break_cause cause{break_cause::open};
+    break_proto proto{break_proto::other};
 };
 
 // What an open asks of the table beside its share modes, and what it is given.
@@ -123,6 +145,8 @@ struct open_ask
     // (only_new) or told the file existed (open_got::existed) -- smbtorture smb2.create.multi, smb2.create.mkdir-dup.
     bool new_name{false};
     bool only_new{false};
+    // The protocol that asks, for the breaks it makes (lease_break::proto).
+    break_proto proto{break_proto::other};
 };
 // The table's key of `key`'s open as `ask` names it: the file's, or one of its named streams'.
 inline std::string table_key(std::string key, const open_ask& ask)

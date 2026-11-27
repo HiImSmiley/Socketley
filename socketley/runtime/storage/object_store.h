@@ -412,6 +412,9 @@ struct change_origin
     // Another node of the cluster made the change, which no node sends on, and the stamp it made it with.
     bool        cluster{false};
     std::string stamp{};
+    // The protocol the change came by, as the lease breaks it makes are counted (an fs::break_proto: 5 S3, 6 WebDAV,
+    // 7 another node of the cluster; 0 for one that does not say).
+    uint8_t     spoke{0};
     // A drive's commit of a file its client wrote, whose writes told shard 0 of the leases they break as they came.
     bool        drive{false};
     // A drive's rename of a file: the renamer's lease goes with it to the new name, and no other client's open is on

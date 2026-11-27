@@ -1175,9 +1175,12 @@ public:
     {
         // A drive's own commit ends no client's lease: its writer's breaks went with each WRITE. Its folder's
         // directory leases see any change of a name in it, a drive's too.
+        const fs::break_cause why = n.lock_change ? fs::break_cause::setinfo
+                                    : n.has_object ? fs::break_cause::write : fs::break_cause::remove;
+        const auto spoke = static_cast<fs::break_proto>(n.who.spoke < fs::break_protos ? n.who.spoke : 0);
         if (!n.who.drive && !n.who.drive_move)
-            fs_touched(n.bucket, n.key);
-        fs_folder_touched(n.bucket, n.key, n.who.parent_lease);
+            fs_touched(n.bucket, n.key, why, spoke);
+        fs_folder_touched(n.bucket, n.key, n.who.parent_lease, n.who.drive_move ? fs::break_cause::rename : why, spoke);
         fs_changed(n);
     }
     void staged(uint64_t ticket, std::function<void()> then) override;
@@ -1326,9 +1329,19 @@ public:
     void break_delivered(const fs::lease_break& b);
     // A change to an object of a bucket (an S3 or WebDAV write or removal, a drive's rename or removal) that ends the
     // caches of the drive's clients; a drive's own commit of a key is none.
-    void fs_touched(const std::string& bucket, const std::string& key);
+    void fs_touched(const std::string& bucket, const std::string& key, fs::break_cause cause, fs::break_proto proto);
+    // The breaks a table call made, marked with why and by which protocol before they are sent.
+    static void caused(std::vector<fs::lease_break>& breaks, fs::break_cause cause, fs::break_proto proto)
+    {
+        for (fs::lease_break& b : breaks)
+        {
+            b.cause = cause;
+            b.proto = proto;
+        }
+    }
     // A child of a folder changed: its directory leases broken, but for `spared`, the changer's own (ParentLeaseKey).
-    void fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared = {});
+    void fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared,
+                           fs::break_cause cause, fs::break_proto proto);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.

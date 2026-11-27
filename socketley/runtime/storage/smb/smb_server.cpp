@@ -5014,7 +5014,8 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
         return;
     }
     if (m_cfg.counters)
-        ++m_cfg.counters->breaks;
+        ++m_cfg.counters->breaks[static_cast<uint8_t>(b.cause) % fs::break_causes]
+                                [static_cast<uint8_t>(b.proto) % fs::break_protos];
     open* o = open_of(vid);
     if (m_ended || !o || (!o->leased && !o->oplock))
         return;
@@ -7090,7 +7091,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             if (q.buffer.size() >= 8 && o->writable && !o->directory)
                 o->allocation = (le64(q.buffer, 0) + 4095) & ~uint64_t{4095};
             if (o->handle && o->writable && !o->directory)
-                o->handle->written();
+                o->handle->changed(fs::break_cause::setinfo);
             r(status::success, build_set_info());
             return;
         case fi_end_of_file:
@@ -7119,7 +7120,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 p->dirty = true;
                 hold_write_time(*p);
                 if (p->handle)
-                    p->handle->written();
+                    p->handle->changed(fs::break_cause::setinfo);
                 p->staging->truncate(size, [this, alive, vid, r](fs::fs_err e)
                 {
                     if (!*alive)

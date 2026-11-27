@@ -396,6 +396,13 @@ public:
     virtual void on_flush(std::function<void(std::function<void()> done)> fn) = 0;
     // A write, a size change or a byte-range lock through this open: every other client's cache of the file ends.
     virtual void written() = 0;
+    // written() for a change that is no WRITE of bytes (a SET_INFO of the size or the allocation), which the breaks
+    // it makes are counted as.
+    virtual void changed(break_cause cause)
+    {
+        (void)cause;
+        written();
+    }
     // The file is delete-pending (on) or no longer (off): every new open of it is refused until its last open closes
     // (MS-FSA 2.1.5.14.3). not_supported where the backing keeps no such state, and the caller removes at its close.
     virtual void set_delete_pending(bool on, std::function<void(fs_err)> cb)

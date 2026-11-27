@@ -381,13 +381,17 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             fs::lease_break b;
             bytes::reader r(body.substr(1));
             uint32_t epoch = 0;
+            uint8_t why = 0, spoke = 0;
             if (!r.u64(b.open) || !r.bytes(b.key, 2048) || !r.u32(b.from) || !r.u32(b.to) || !r.u32(epoch) ||
-                !r.flag(b.ack) || !r.flag(b.forced))
+                !r.flag(b.ack) || !r.flag(b.forced) || !r.u8(why) || !r.u8(spoke) || why >= fs::break_causes ||
+                spoke >= fs::break_protos)
             {
                 reply(false, {});
                 return;
             }
             b.epoch = static_cast<uint16_t>(epoch);
+            b.cause = static_cast<fs::break_cause>(why);
+            b.proto = static_cast<fs::break_proto>(spoke);
             break_delivered(b);
             reply(true, {});
             return;
@@ -587,18 +591,23 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         {
             uint64_t id = 0;
             uint32_t epoch = 0;
+            uint8_t spoke = 0;
             fs::open_ask ask;
             if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(ask.uses) || !r.u32(ask.shares) ||
                 !r.bytes(ask.lease.key, 64) || !r.u32(ask.lease.want) || !r.u32(epoch) ||
                 !r.flag(ask.lease.level_only) || !r.flag(ask.overwrite) || !r.flag(ask.directory) ||
                 !r.flag(ask.may_wait) || !r.flag(ask.not_stat) || !r.flag(ask.not_stat_oplock) || !r.flag(ask.waited) || !r.flag(ask.delete_on_close) || !r.bytes(ask.app, 16) || !r.flag(ask.app_versioned) || !r.u64(ask.app_high) ||
-                !r.u64(ask.app_low) || !r.bytes(ask.client, 16) || !r.flag(ask.new_name) || !r.flag(ask.only_new))
+                !r.u64(ask.app_low) || !r.bytes(ask.client, 16) || !r.flag(ask.new_name) || !r.flag(ask.only_new) ||
+                !r.u8(spoke) || spoke >= fs::break_protos)
                 break;
+            ask.proto = static_cast<fs::break_proto>(spoke);
             ask.lease.epoch = static_cast<uint16_t>(epoch);
             fs::open_got got;
             std::vector<fs::lease_break> breaks;
             const auto before = m_handles.leases_of(bucket);
             const fs::fs_err s = m_handles.admit(bucket, id, ask, now, got, breaks);
+            // An open that removes its file at its close breaks as a delete does.
+            caused(breaks, ask.delete_on_close ? fs::break_cause::remove : fs::break_cause::open, ask.proto);
             // Another node's open of a bucket kept here lasts while that node renews it (lock_home_tick).
             if (s == fs::fs_err::ok && (id >> 48) >= m_store.shards())
                 m_remote_opens[id] = now;
@@ -674,7 +683,11 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 }
                 std::vector<fs::lease_break> breaks;
                 std::vector<std::string> keys;
+                uint8_t spoke = 0;
+                if (r.left() > 0 && (!r.u8(spoke) || spoke >= fs::break_protos))
+                    break;
                 const fs::fs_err s = m_handles.begin_tree_move(bucket, lease, now, breaks, keys);
+                caused(breaks, fs::break_cause::rename, static_cast<fs::break_proto>(spoke));
                 const bool any = !breaks.empty();
                 breaks_sent(std::move(breaks));
                 if (!any)
@@ -689,8 +702,12 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             std::string onto;
             if (r.left() > 0 && !r.bytes(onto, 2048))
                 break;
+            uint8_t spoke = 0;
+            if (r.left() > 0 && (!r.u8(spoke) || spoke >= fs::break_protos))
+                break;
             std::vector<fs::lease_break> breaks;
             const fs::fs_err s = m_handles.renaming(bucket, lease, now, breaks, onto);
+            caused(breaks, fs::break_cause::rename, static_cast<fs::break_proto>(spoke));
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
             if (!any)
@@ -715,9 +732,12 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         case 'p':
         {
             std::string spared;
-            if (!r.bytes(bucket, 2048) || !r.bytes(spared, 64))
+            uint8_t why = 0, spoke = 0;
+            if (!r.bytes(bucket, 2048) || !r.bytes(spared, 64) || !r.u8(why) || !r.u8(spoke) ||
+                why >= fs::break_causes || spoke >= fs::break_protos)
                 break;
             std::vector<fs::lease_break> breaks = m_handles.child_changed(bucket, now, spared);
+            caused(breaks, static_cast<fs::break_cause>(why), static_cast<fs::break_proto>(spoke));
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
             if (!any)
@@ -731,9 +751,12 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         case 'Y':
         {
             std::string lease;
-            if (!r.bytes(bucket, 2048) || !r.bytes(lease, 64))
+            uint8_t why = 0, spoke = 0;
+            if (!r.bytes(bucket, 2048) || !r.bytes(lease, 64) || !r.u8(why) || !r.u8(spoke) ||
+                why >= fs::break_causes || spoke >= fs::break_protos)
                 break;
             std::vector<fs::lease_break> breaks = m_handles.written(bucket, lease, now);
+            caused(breaks, static_cast<fs::break_cause>(why), static_cast<fs::break_proto>(spoke));
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
             if (!any)
@@ -1003,6 +1026,7 @@ std::string storage_run::open_call(std::string_view bucket_key, uint64_t id, con
     bw.bytes(ask.client);
     bw.flag(ask.new_name);
     bw.flag(ask.only_new);
+    bw.u8(static_cast<uint8_t>(ask.proto));
     return "H" + bw.take();
 }
 
@@ -1113,6 +1137,8 @@ void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
         w.u32(b.epoch);
         w.flag(b.ack);
         w.flag(b.forced);
+        w.u8(static_cast<uint8_t>(b.cause));
+        w.u8(static_cast<uint8_t>(b.proto));
         // Waits for room rather than leave the break to its deadline; a shard that does not take it has lost the open.
         m_node.fs_call_patiently(shard, "K" + w.take(), [](bool, std::string_view) {});
     }
@@ -1380,7 +1406,8 @@ void storage_run::break_delivered(const fs::lease_break& b)
 }
 
 
-void storage_run::fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared)
+void storage_run::fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared,
+                                    fs::break_cause cause, fs::break_proto proto)
 {
     // The folder the key is named in: up to its last '/', the bucket's root for a top-level one.
     std::string_view k(key);
@@ -1396,10 +1423,13 @@ void storage_run::fs_folder_touched(const std::string& bucket, const std::string
     bytes::writer w;
     w.bytes(folder);
     w.bytes(spared);
+    w.u8(static_cast<uint8_t>(cause));
+    w.u8(static_cast<uint8_t>(proto));
     handle_op("p" + w.take(), [](fs::fs_err) {});
 }
 
-void storage_run::fs_touched(const std::string& bucket, const std::string& key)
+void storage_run::fs_touched(const std::string& bucket, const std::string& key, fs::break_cause cause,
+                             fs::break_proto proto)
 {
     const std::string k = bucket + '\0' + key;
     if (!leases_stale_on_write(k, {}))
@@ -1407,6 +1437,8 @@ void storage_run::fs_touched(const std::string& bucket, const std::string& key)
     bytes::writer w;
     w.bytes(k);
     w.bytes({});
+    w.u8(static_cast<uint8_t>(cause));
+    w.u8(static_cast<uint8_t>(proto));
     handle_op("Y" + w.take(), [](fs::fs_err) {});
 }
 

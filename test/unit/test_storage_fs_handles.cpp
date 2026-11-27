@@ -945,3 +945,17 @@ TEST_CASE("beside byte-range locks a lease of reads alone is granted nothing, on
     REQUIRE(t.admit("b/k", 3, asking(use_read, use_all, "L3", R), 0, third, br) == fs_err::ok);
     CHECK(third.lease_state == 0);
 }
+
+TEST_CASE("a protocol's name is the one its lease breaks are counted under, any other is `other`")
+{
+    CHECK(break_proto_of("smb") == break_proto::smb);
+    CHECK(break_proto_of("nfs") == break_proto::nfs);
+    CHECK(break_proto_of("sftp") == break_proto::sftp);
+    CHECK(break_proto_of("ftp") == break_proto::ftp);
+    CHECK(break_proto_of("webdav") == break_proto::webdav);
+    CHECK(break_proto_of("rpc") == break_proto::other);
+    CHECK(break_proto_of("") == break_proto::other);
+    // The names the counter's labels carry, by value.
+    CHECK(break_cause_names[static_cast<uint8_t>(break_cause::remove)] == "delete");
+    CHECK(break_proto_names[static_cast<uint8_t>(break_proto::cluster)] == "cluster");
+}

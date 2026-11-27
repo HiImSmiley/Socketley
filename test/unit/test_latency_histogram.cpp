@@ -258,3 +258,28 @@ TEST_CASE("a network drive's locks, watchers, credits, sealed bytes and commit t
     // None of them is left to the catch-all.
     CHECK(out.find("stat=\"share_") == std::string::npos);
 }
+
+TEST_CASE("the drives' lease breaks carry their cause and the protocol that made them, summed over the shards")
+{
+    const std::string text = "[shard 0]\nshare_breaks_open/smb:3\nshare_breaks_write/s3:2\nshare_breaks_rename/nfs:1\n"
+                             "[shard 1]\nshare_breaks_write/s3:5\nshare_breaks_delete/webdav:1\n";
+    mc::figures f;
+    f.parse(runtime_storage, text);
+    std::string out;
+    {
+        socketley::metric_text::writer w(out);
+        const mc::source src{"st", &f};
+        mc::emit(*mc::entry_for(runtime_storage), std::span<const mc::source>(&src, 1), w);
+    }
+    CAPTURE(out);
+    // Before, one label: cause, and every break counted as "open".
+    CHECK(out.find("socketley_storage_share_lease_breaks_total{name=\"st\",cause=\"open\",proto=\"smb\"} 3\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_lease_breaks_total{name=\"st\",cause=\"write\",proto=\"s3\"} 7\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_lease_breaks_total{name=\"st\",cause=\"rename\",proto=\"nfs\"} 1\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_lease_breaks_total{name=\"st\",cause=\"delete\",proto=\"webdav\"} 1\n") !=
+          std::string::npos);
+    CHECK(out.find("stat=\"share_breaks_") == std::string::npos);
+}

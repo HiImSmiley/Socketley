@@ -57,7 +57,8 @@ struct smb_counters
     uint64_t bytes_read{0}, bytes_written{0};
     uint64_t logins_ntlm_ok{0}, logins_ntlm_fail{0}, logins_guest_ok{0}, logins_guest_fail{0};
     uint64_t logins_kerberos_ok{0}, logins_kerberos_fail{0};
-    uint64_t breaks{0};
+    // Breaks told, by cause and by the protocol whose request made them (fs::break_cause, fs::break_proto).
+    std::array<std::array<uint64_t, fs::break_protos>, fs::break_causes> breaks{};
     // COMPRESSION_TRANSFORM_HEADER frames opened and sent; connections that became a channel of a session.
     uint64_t compressed_in{0}, compressed_out{0}, channels_bound{0};
     // Connections this shard's QUIC endpoint took for a client another shard serves, relayed there.

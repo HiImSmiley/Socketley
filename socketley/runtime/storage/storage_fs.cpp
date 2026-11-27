@@ -3400,6 +3400,7 @@ public:
         w.flag(false);
         w.bytes(m_lease);
         w.bytes(to.empty() ? std::string() : m_bucket + '\0' + to);
+        w.u8(static_cast<uint8_t>(m_proto));
         auto alive = m_alive;
         m_run.handle_op("T" + w.take(), [alive, cb](fs::fs_err e)
         {
@@ -3446,7 +3447,9 @@ public:
 
     bool stream_removed() const override { return m_stream_removed; }
 
-    void written() override
+    void written() override { changed(fs::break_cause::write); }
+
+    void changed(fs::break_cause cause) override
     {
         // Only when this shard knows of another client's cache to break, so a write costs no round trip otherwise.
         const std::string k = m_bucket + '\0' + m_key;
@@ -3455,8 +3458,13 @@ public:
         bytes::writer w;
         w.bytes(k);
         w.bytes(m_lease);
+        w.u8(static_cast<uint8_t>(cause));
+        w.u8(static_cast<uint8_t>(m_proto));
         m_run.handle_op("Y" + w.take(), [](fs::fs_err) {});
     }
+
+    // The protocol its client speaks, which the breaks its writes and renames make are counted under.
+    void spoken(fs::break_proto p) { m_proto = p; }
 
 private:
     // The version this handle has: from its descriptor, or through the staging that holds the file when it keeps none.
@@ -3624,6 +3632,7 @@ private:
     std::shared_ptr<storage_staging> m_borrowed;
     // Closed by its client (closing): shard 0 has let go of it already.
     bool                  m_closed{false};
+    fs::break_proto       m_proto{fs::break_proto::other};
     // A named stream's: its close was the last open of the stream set to be removed (stream_removed).
     bool                  m_stream_removed{false};
     // The version it keeps is stored sealed, packed or in a tier, and read decoded (read_coded), never pinned.
@@ -6111,6 +6120,7 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+    ask.proto = fs::break_proto_of(w.protocol);
     m_run.handle_call(storage_run::open_call(s.bucket + '\0' + key, id, ask),[this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
     {
         if (alive.expired() || !*alive.lock())
@@ -6133,6 +6143,7 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
         // A named stream's handle is its entry of the table alone: its key is the stream's there, and it reads nothing.
         auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, ask.stream.empty() ? key : fs::table_key(key, ask), id,
                                                   got.lease_state || got.breaking ? ask.lease.key : std::string{});
+        h->spoken(ask.proto);
         if (token)
             h->held_at(home, token);
         // The file as it is now, after what other shards' opens wrote was committed for this one.
@@ -6854,6 +6865,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
             ++(!from.empty() && from.back() == '/' ? m_run.m_c.drive_moves_dir : m_run.m_c.drive_moves_file);
         inner(e);
     };
+    const fs::break_proto spoken = fs::break_proto_of(w.protocol);
     auto c = judge(w, s);
     // A name the share's veto hides is not there to rename, nor made by a rename; nor a denied ending.
     if (fs::vetoed(s, from))
@@ -6903,6 +6915,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         w.bytes(s.bucket + '\0' + from);
         w.flag(true);
         w.bytes(s.bucket + '\0' + to);
+        w.u8(static_cast<uint8_t>(spoken));
         std::weak_ptr<bool> alive = m_run.m_store.alive_token();
         m_run.handle_op("T" + w.take(), [this, alive, t](fs::fs_err e)
         {
@@ -7615,7 +7628,13 @@ std::string storage_run::drive_stats()
         line("share_smb_login_fail_guest", c->logins_guest_fail);
         line("share_smb_login_ok_kerberos", c->logins_kerberos_ok);
         line("share_smb_login_fail_kerberos", c->logins_kerberos_fail);
-        line("share_breaks_open", c->breaks);
+        // cause/proto, the second label's value behind the '/' (metric_catalog's label2).
+        for (uint8_t why = 0; why < fs::break_causes; ++why)
+            for (uint8_t spoke = 0; spoke < fs::break_protos; ++spoke)
+                if (c->breaks[why][spoke])
+                    line(std::string("share_breaks_") + std::string(fs::break_cause_names[why]) + '/' +
+                             std::string(fs::break_proto_names[spoke]),
+                         c->breaks[why][spoke]);
         line("share_smb_compressed_in", c->compressed_in);
         line("share_smb_compressed_out", c->compressed_out);
         line("share_smb_channels_bound", c->channels_bound);

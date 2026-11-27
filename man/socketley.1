@@ -17249,7 +17249,8 @@ and
 .B _logins_total
 (protocol, method: ntlm, guest; result: ok, fail),
 .B _lease_breaks_total
-(cause),
+(cause: open, write, rename, delete, setinfo; proto, the protocol whose request
+made the break: smb, nfs, sftp, ftp, s3, webdav, cluster, other),
 .B _commits_total
 (result: ok, conflict, quota, failed),
 .B _moves_total

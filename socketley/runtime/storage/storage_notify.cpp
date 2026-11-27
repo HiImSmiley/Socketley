@@ -81,6 +81,9 @@ change_origin storage_run::origin_of(const conn& c) const
     change_origin o;
     o.parent_lease = c.parent_lease;
     o.replica = c.replica;
+    o.spoke = static_cast<uint8_t>(c.cluster ? fs::break_proto::cluster
+                                   : c.dav_share || !c.drive_gated.empty() ? fs::break_proto::webdav
+                                                                           : fs::break_proto::s3);
     if (o.replica)
         o.source_version = std::string(c.req.header(replica_version_header));
     // Another node's change is one no node sends on, made with that node's stamp.

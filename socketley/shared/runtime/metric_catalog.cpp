@@ -126,7 +126,9 @@ constexpr family storage_share_bytes_written{"socketley_storage_share_bytes_writ
 constexpr family storage_share_logins{"socketley_storage_share_logins_total", kind::counter,
                                       "Network drive sign-ins, by protocol, method and result."};
 constexpr family storage_share_breaks{"socketley_storage_share_lease_breaks_total", kind::counter,
-                                      "Leases and oplocks network drives called back, by cause."};
+                                      "Leases and oplocks network drives called back, by cause (open, write, rename, delete, "
+                                      "setinfo) and by the protocol whose request made it (smb, nfs, sftp, ftp, s3, "
+                                      "webdav, cluster, other)."};
 constexpr family storage_share_compressed{"socketley_storage_share_smb_compressed_frames_total", kind::counter,
                                           "SMB 3.1.1 frames sent or taken compressed, by direction."};
 constexpr family storage_share_commits{"socketley_storage_share_commits_total", kind::counter,
@@ -237,7 +239,7 @@ constexpr field storage_fields[] = {
           "result", "ok"},
     field{"share_smb_login_fail_", storage_share_logins, "method", {}, merge::sum, true, false, {}, false, "protocol", "smb",
           "result", "fail"},
-    field{"share_breaks_", storage_share_breaks, "cause", {}, merge::sum, true},
+    labeled("share_breaks_", storage_share_breaks, "cause", "proto"),
     member("share_smb_compressed_in", storage_share_compressed, "direction", "in"),
     member("share_smb_compressed_out", storage_share_compressed, "direction", "out"),
     counter("share_smb_channels_bound", "socketley_storage_share_smb_channels_bound_total",

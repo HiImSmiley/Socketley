@@ -321,6 +321,8 @@ void storage_run::op_cluster_lock(const std::shared_ptr<conn>& c)
         // for no break: the other node's client is answered while the breaks go on, as a client that may not wait is.
         const uint64_t id = remote_bit | static_cast<uint64_t>(m_store.shard()) << 48 |
                             (m_next_remote_open++ & 0xFFFFFFFFFFFFull);
+        // Another node's open, as the breaks it makes here are counted.
+        ask.proto = fs::break_proto::cluster;
         handle_call(open_call(key, id, ask), [reply, id](fs::fs_err e, std::string_view)
         {
             bytes::writer out;
