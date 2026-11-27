@@ -1106,6 +1106,23 @@ TEST_CASE("a db rule puts a publisher's object as the document but never the own
     CHECK(call.find(R"("payload":"42")") != std::string::npos);
 }
 
+TEST_CASE("a stream rule's record headers are the broker's: a line end in a topic or a client id adds none")
+{
+    route_table t;
+    std::string why;
+    REQUIRE(t.parse("sensor/# stream://events/sensors\n", why));
+    const route& r = t.routes()[0];
+    message m;
+    m.topic = "sensor/a\nmqtt.client=admin";
+    m.from_client = "c1\r\nce_source=/forged";
+    m.payload = "21.5";
+    const std::string call = route_table::request_for(r, m, {});
+    CHECK(call.find("\nmqtt.client=admin") == std::string::npos);
+    CHECK(call.find("\nce_source=/forged") == std::string::npos);
+    CHECK(call.find("mqtt.topic=sensor/a_mqtt.client=admin\n") != std::string::npos);
+    CHECK(call.find("mqtt.client=c1__ce_source=/forged\n") != std::string::npos);
+}
+
 TEST_CASE("a rule's request sent again goes back before every later one, and a snapshot keeps those in flight")
 {
     const std::string text = "a/# mqtt://core/b/%t\n";

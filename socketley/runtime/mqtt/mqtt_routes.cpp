@@ -272,10 +272,16 @@ std::string route_table::request_for(const route& r, const message& m, const std
         case target_kind::stream:
         {
             // The record carries where it came from, and the CloudEvents attributes of Kafka's binding.
-            std::string headers = "mqtt.topic=" + m.topic + "\nmqtt.qos=" + std::to_string(m.qos) + "\nmqtt.client=" +
-                                  m.from_client + "\nce_specversion=1.0\nce_type=socketley.mqtt.message\nce_source=/mqtt/" +
-                                  m.topic + "\nce_id=" + socketley::random_hex(8) + "\n";
-            std::erase(headers, '\r');
+            // A header is a line, so a line end in a topic or a client id would be a header of the publisher's making.
+            const auto one_line = [](std::string_view v) {
+                std::string out(v);
+                std::replace_if(out.begin(), out.end(), [](char c) { return c == '\n' || c == '\r'; }, '_');
+                return out;
+            };
+            const std::string topic = one_line(m.topic), client = one_line(m.from_client);
+            const std::string headers = "mqtt.topic=" + topic + "\nmqtt.qos=" + std::to_string(m.qos) + "\nmqtt.client=" +
+                                        client + "\nce_specversion=1.0\nce_type=socketley.mqtt.message\nce_source=/mqtt/" +
+                                        topic + "\nce_id=" + socketley::random_hex(8) + "\n";
             const std::string key = expand(r.detail, m, plus, false, true);
             return socketley::stream::publish_request(expand(r.name, m, plus, false, true), key, r.detail.empty(),
                                                      m.payload, headers);
