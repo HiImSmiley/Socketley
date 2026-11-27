@@ -1,0 +1,6 @@
+HTTP/1.1 404 No
+CACHE-CONTROL: max-age=120
+ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1
+USN: uuid:1234::urn:schemas-upnp-org:device:InternetGatewayDevice:1
+LOCATION: http://192.168.1.1:5000/rootDesc.xml
+

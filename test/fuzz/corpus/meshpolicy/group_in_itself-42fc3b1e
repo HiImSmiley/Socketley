@@ -1,0 +1,1 @@
+{"groups":{"group:a":["group:a"]},"acls":[{"action":"accept","src":["group:a"],"dst":["*:*"]}]}

@@ -3547,6 +3547,137 @@ def meshnetmap_seeds():
     }
 
 
+# A Tailscale client at a mesh coordination (fuzz_mesh_ts2021.cpp): a handshake's first message, records, a
+# registration and a map request as a client writes them.
+def meshts2021_seeds():
+    node = "nodekey:" + "a1" * 32
+    disco = "discokey:" + "b2" * 32
+    init = struct.pack(">HBH", 113, 1, 96) + bytes(range(96))
+    record = lambda body: b"\x04" + struct.pack(">H", len(body)) + body
+    register = ('{"Version":113,"NodeKey":"%s","OldNodeKey":"nodekey:%s","Auth":{"AuthKey":"k0011.secret.key"},'
+                '"Expiry":"0001-01-01T00:00:00Z","Followup":"","Hostinfo":{"Hostname":"box","OS":"linux",'
+                '"RequestTags":["tag:server"],"RoutableIPs":["10.1.0.0/24","0.0.0.0/0","::/0"],'
+                '"NetInfo":{"PreferredDERP":901,"DERPLatency":{"901-v4":0.02}}}}' % (node, "00" * 32)).encode()
+    logout = ('{"NodeKey":"%s","Expiry":"1970-01-01T00:00:01Z"}' % node).encode()
+    stream = ('{"Version":113,"Compress":"zstd","KeepAlive":true,"NodeKey":"%s","DiscoKey":"%s","Stream":true,'
+              '"Endpoints":["203.0.113.21:41641","[fd00::1]:41641"],"Hostinfo":{"Hostname":"box \\"quoted\\" \\u00e9",'
+              '"RoutableIPs":["192.168.50.0/24"],"NetInfo":{"PreferredDERP":901}}}' % (node, disco)).encode()
+    lite = ('{"Version":113,"NodeKey":"%s","Stream":false,"OmitPeers":true,"Endpoints":["10.0.0.5:41641"]}' % node).encode()
+    return {
+        "handshake": b"\x00\x00" + init,
+        "handshake_short": b"\x00\x00" + init[:60],
+        "handshake_wrong_type": b"\x00\x00" + struct.pack(">HBH", 113, 2, 96) + bytes(96),
+        "records": b"\x01\x00" + record(bytes(40)) + record(bytes(16)),
+        "records_cut_5": b"\x01\x05" + record(bytes(100)) + record(bytes(4000)),
+        "records_too_long": b"\x01\x00" + b"\x04\xff\xff" + bytes(64),
+        "records_not_a_record": b"\x01\x00" + record(bytes(20)) + b"\x03\x00\x10" + bytes(16),
+        "register": b"\x02\x00" + register,
+        "register_logout": b"\x02\x00" + logout,
+        "register_no_key": b"\x02\x00" + b'{"Version":113,"Hostinfo":{"Hostname":"x"}}',
+        "map_stream": b"\x03\x00" + stream,
+        "map_lite": b"\x03\x00" + lite,
+        "map_many_endpoints": b"\x03\x00" + ('{"NodeKey":"%s","Endpoints":[%s]}' % (node, ",".join(['"1.2.3.4:5"'] * 80))).encode(),
+    }
+
+
+# A mesh network's access rules (fuzz_mesh_policy.cpp): HuJSON as an admin writes it.
+def meshpolicy_seeds():
+    full = b"""{
+  // who is who
+  "groups": { "group:family": ["ann", "bob"], "group:ops": ["bob"], },
+  "tagOwners": { "tag:server": ["group:ops"] },
+  "hosts": { "printer": "192.168.10.50", "lan": "192.168.10.0/24" },
+  "acls": [
+    { "action": "accept", "src": ["group:family"], "dst": ["tag:server:22,443", "nas:*"] },
+    { "action": "accept", "src": ["ann"], "proto": "udp", "dst": ["laptop:5000-5010"] },
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["lan:8080", "autogroup:internet:*"] },
+  ],
+  "autoApprovers": { "routes": { "192.168.10.0/24": ["bob"] }, "exitNode": ["tag:server"] },
+  "nodeAttrs": [ { "target": ["tag:server"], "app": { "tailscale.com/app-connectors": [
+      { "name": "wiki", "connectors": ["tag:server"], "domains": ["wiki.example.com", "*.wiki.example.com"] } ] } } ],
+  "tests": [ { "src": "ann", "accept": ["nas:22"], "deny": ["router:22"] } ],
+  "join": ["group:family"],
+}"""
+    return {
+        "full": full,
+        "allow_all": b'{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}',
+        "empty": b"{}",
+        "no_rules": b'{"acls":[]}',
+        "bad_action": b'{"acls":[{"action":"drop","src":["*"],"dst":["*:*"]}]}',
+        "bad_port": b'{"acls":[{"action":"accept","src":["*"],"dst":["nas:70000"]}]}',
+        "unknown_group": b'{"acls":[{"action":"accept","src":["group:none"],"dst":["nas:22"]}]}',
+        "group_in_itself": b'{"groups":{"group:a":["group:a"]},"acls":[{"action":"accept","src":["group:a"],"dst":["*:*"]}]}',
+        "failing_test": b'{"acls":[],"tests":[{"src":"ann","accept":["nas:22"]}]}',
+        "cidr_src": b'{"acls":[{"action":"accept","src":["100.80.0.0/24","fd7a:115c:a1e0:1::/64"],"dst":["*:53"]}]}',
+        "comment_only": b"// nothing\n/* at all */",
+        "not_an_object": b"[1,2,3]",
+        "cut": full[:300],
+    }
+
+
+# A relay's DERP front and a node's disco (fuzz_derp.cpp): DERP frames of a type byte, a big-endian u32 length and a
+# body; a disco packet of magic, sender key, nonce and box; a disco plaintext of type, version and body.
+def derp_seeds():
+    frame = lambda t, body: bytes([t]) + struct.pack(">I", len(body)) + body
+    key = bytes(range(32))
+    client_info = frame(2, key + bytes(24) + bytes(40))
+    send = frame(4, key + b"a WireGuard packet")
+    disco_magic = b"TS\xf0\x9f\x92\xac"
+    packet = disco_magic + key + bytes(24) + bytes(16 + 46)
+    ping = bytes([1, 0]) + bytes(12) + key
+    pong = bytes([2, 0]) + bytes(12) + bytes(10) + b"\xff\xff" + bytes([203, 0, 113, 7]) + struct.pack(">H", 41641)
+    cmm = bytes([3, 0]) + (bytes(10) + b"\xff\xff" + bytes([10, 0, 0, 5]) + struct.pack(">H", 41641)) * 2
+    return {
+        "client_info": b"\x00\x00" + client_info,
+        "client_info_then_send": b"\x00\x00" + client_info + send,
+        "send_before_info": b"\x00\x00" + send,
+        "note_preferred_ping": b"\x00\x03" + client_info + frame(7, b"\x01") + frame(12, bytes(8)),
+        "giant_frame": b"\x00\x00" + bytes([4]) + struct.pack(">I", 0x7fffffff) + b"x",
+        "unknown_frame": b"\x00\x00" + frame(99, b"later"),
+        "disco_packet": b"\x01\x00" + packet,
+        "disco_packet_short": b"\x01\x00" + packet[:50],
+        "disco_no_magic": b"\x01\x00" + bytes(100),
+        "disco_ping": b"\x02\x00" + ping,
+        "disco_pong": b"\x02\x00" + pong,
+        "disco_call_me_maybe": b"\x02\x00" + cmm,
+        "disco_call_me_maybe_cut": b"\x02\x00" + cmm[:-3],
+    }
+
+
+# What a router answers a node that asks it for a port (fuzz_portmap.cpp): NAT-PMP, PCP, SSDP, a UPnP description
+# and SOAP answers.
+def portmap_seeds():
+    natpmp_addr = bytes([0, 128]) + struct.pack(">HI", 0, 100) + bytes([203, 0, 113, 2])
+    natpmp_map = bytes([0, 129]) + struct.pack(">HIHHI", 0, 100, 41641, 50000, 7200)
+    pcp = (bytes([2, 129, 0, 0]) + struct.pack(">II", 7200, 100) + bytes(12) + bytes(12) + bytes([17, 0, 0, 0]) +
+           struct.pack(">HH", 41641, 50000) + bytes(10) + b"\xff\xff" + bytes([203, 0, 113, 2]))
+    ssdp = (b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+            b"USN: uuid:1234::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\n\r\n")
+    desc = (b"<?xml version=\"1.0\"?><root><URLBase>http://192.168.1.1:5000</URLBase><device><serviceList><service>"
+            b"<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+            b"<controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>")
+    soap = (b"<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.2"
+            b"</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>")
+    fault = b"<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>725</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+    return {
+        "natpmp_address": b"\x00" + natpmp_addr,
+        "natpmp_map": b"\x00" + natpmp_map,
+        "natpmp_request_opcode": b"\x00" + bytes([0, 1]) + bytes(10),
+        "pcp_map": b"\x01" + pcp,
+        "pcp_unsupported_version": b"\x01" + bytes([0, 129, 0, 1]) + bytes(20),
+        "pcp_short": b"\x01" + pcp[:30],
+        "ssdp": b"\x02" + ssdp,
+        "ssdp_no_location": b"\x02" + ssdp.replace(b"LOCATION", b"X-NOT"),
+        "ssdp_not_200": b"\x02" + ssdp.replace(b"200 OK", b"404 No"),
+        "description": b"\x03" + desc,
+        "description_whole_url": b"\x03" + desc.replace(b"/ctl/IPConn", b"http://192.168.1.1:5000/ctl/IPConn"),
+        "description_no_service": b"\x03" + b"<root><device></device></root>",
+        "soap_value": b"\x04" + soap,
+        "soap_fault": b"\x04" + fault,
+        "soap_fault_huge_code": b"\x04" + fault.replace(b"725", b"99999999999"),
+    }
+
+
 # WireGuard configurations in wg-quick's form (fuzz_wg_config.cpp): what a member is given, what an app exports, and
 # the shapes the strict reader refuses.
 def wgconfig_seeds():
@@ -4436,6 +4567,10 @@ def main(argv):
                         ("noise", noise_seeds()),
                         ("netlink", netlink_seeds()),
                         ("wgconfig", wgconfig_seeds()),
+                        ("meshts2021", meshts2021_seeds()),
+                        ("derp", derp_seeds()),
+                        ("meshpolicy", meshpolicy_seeds()),
+                        ("portmap", portmap_seeds()),
                         ("meshnetmap", meshnetmap_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),

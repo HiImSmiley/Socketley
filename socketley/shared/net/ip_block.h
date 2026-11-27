@@ -135,4 +135,13 @@ struct ip_block
     }
 };
 
+// A block as text, with its prefix length or as the bare address; empty for one of no family.
+inline std::string block_text(const ip_block& b, bool with_bits = true)
+{
+    char buf[INET6_ADDRSTRLEN];
+    if ((b.family != AF_INET && b.family != AF_INET6) || !::inet_ntop(b.family, b.addr, buf, sizeof buf))
+        return {};
+    return with_bits ? std::string(buf) + "/" + std::to_string(b.bits) : std::string(buf);
+}
+
 }   // namespace socketley

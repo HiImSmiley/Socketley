@@ -1,0 +1,7 @@
+{
+  // who is who
+  "groups": { "group:family": ["ann", "bob"], "group:ops": ["bob"], },
+  "tagOwners": { "tag:server": ["group:ops"] },
+  "hosts": { "printer": "192.168.10.50", "lan": "192.168.10.0/24" },
+  "acls": [
+    { "action": "accept", "src": ["group:family"], "dst": ["tag:server:22,443", "n

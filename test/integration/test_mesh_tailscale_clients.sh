@@ -20,6 +20,7 @@
 #   * a map the client does not take: no address on its interface, no peer in `tailscale status`
 #   * a peer's endpoints, keys or addresses wrong in the map: no ping between the clients
 #   * a node of socketley's own and a client not told of each other alike: no ping between them
+#   * a route a client offers not taken, or told to the others before an admin approved it
 #   * `tailscale logout` not ending the node's key
 set -u
 
@@ -183,6 +184,18 @@ check "a ping goes from socketley's node to a client" 'until_ok 30 "in_ns s ping
     "$(scli s peers 2>&1); $(ts t1 status 2>&1 | head -5)"
 check "and from a client to socketley's node" 'until_ok 30 "in_ns t2 ping -c 1 -W 2 $AS >/dev/null 2>&1"' \
     "$(scli s peers 2>&1); $(ts t2 status 2>&1 | head -5)"
+
+# A client that offers a route is a subnet router as a node of socketley's own is: offered, approved, then told.
+ts t1 set --advertise-routes=192.168.50.0/24 >/dev/null 2>&1
+check "a route a client offers waits at the coordination for an admin" \
+    'until_ok 100 "\"\$BIN\" home routes | grep -qP \"^t1\t192.168.50.0/24\tpending\""' "$("$BIN" home routes 2>&1)"
+check "and no other client is told it before" '! ts t2 status --json 2>/dev/null | grep -q "192.168.50.0/24"' \
+    "$(ts t2 status --json 2>&1 | grep -B2 -A2 192.168.50 | head -8)"
+"$BIN" home routes t1 --approve 192.168.50.0/24 >/dev/null 2>&1
+check "approved, it is what the other client sends to this one" \
+    'until_ok 100 "ts t2 status --json 2>/dev/null | grep -q \"192.168.50.0/24\""' "$("$BIN" home routes 2>&1); $(ts t2 status --json 2>&1 | grep -A6 AllowedIPs | head -16)"
+check "and socketley's node, told to accept routes or not, lists the client as the way to it" \
+    'until_ok 50 "\"\$BIN\" home routes | grep -qP \"^t1\t192.168.50.0/24\tapproved\tyes\""' "$("$BIN" home routes 2>&1)"
 
 out=$(ts t2 logout 2>&1); rc=$?
 check "tailscale logout ends the node's key at the coordination" \

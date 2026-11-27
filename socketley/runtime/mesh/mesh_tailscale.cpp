@@ -1,10 +1,8 @@
 #include "mesh_tailscale.h"
 
-#include "mesh_registry.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
-#include "../../shared/util/base64.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/zstd_frame.h"

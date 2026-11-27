@@ -13,14 +13,6 @@ namespace socketley::wg
 namespace
 {
 
-std::string block_text(const ip_block& b)
-{
-    char buf[INET6_ADDRSTRLEN];
-    if (!::inet_ntop(b.family, b.addr, buf, sizeof buf))
-        return {};
-    return std::string(buf) + "/" + std::to_string(b.bits);
-}
-
 std::string join(const std::vector<ip_block>& bs)
 {
     std::string out;

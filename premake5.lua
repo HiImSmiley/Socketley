@@ -2940,6 +2940,85 @@ project "fuzz_wg_config"
 
     fuzz_target_settings()
 
+project "fuzz_derp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_derp.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/derp_server.cpp",
+        "socketley/runtime/mesh/mesh_disco.cpp",
+        "socketley/shared/crypto/nacl_box.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
+project "fuzz_portmap"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_portmap.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/portmap_natpmp.cpp",
+        "socketley/shared/net/portmap_pcp.cpp",
+        "socketley/shared/net/portmap_upnp.cpp",
+        "socketley/shared/net/ssdp.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_mesh_policy"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_mesh_policy.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/mesh/mesh_policy.cpp",
+        "socketley/shared/json/hujson.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_mesh_ts2021"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_mesh_ts2021.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/mesh/mesh_tailscale.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp",
+        "socketley/shared/crypto/noise_handshake.cpp",
+        "socketley/shared/crypto/noise_transport.cpp",
+        "socketley/shared/util/zstd_frame.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 project "fuzz_mesh_netmap"
     kind "ConsoleApp"
     language "C++"

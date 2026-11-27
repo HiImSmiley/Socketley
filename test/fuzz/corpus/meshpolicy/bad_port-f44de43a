@@ -1,0 +1,1 @@
+{"acls":[{"action":"accept","src":["*"],"dst":["nas:70000"]}]}

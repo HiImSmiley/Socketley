@@ -120,16 +120,6 @@ ip_block host_in(const ip_block& prefix, uint32_t host)
 
 }   // namespace
 
-std::string block_text(const ip_block& b, bool with_bits)
-{
-    char buf[INET6_ADDRSTRLEN];
-    if (b.family != AF_INET && b.family != AF_INET6)
-        return {};
-    if (!::inet_ntop(b.family, b.addr, buf, sizeof buf))
-        return {};
-    return with_bits ? std::string(buf) + "/" + std::to_string(b.bits) : std::string(buf);
-}
-
 std::string key_text(const noise::key& k)
 {
     return base64::encode(std::string_view(reinterpret_cast<const char*>(k.data()), k.size()));

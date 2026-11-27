@@ -236,7 +236,6 @@ private:
 };
 
 // Text forms shared with the CLI's answers.
-std::string block_text(const ip_block& b, bool with_bits = true);
 std::string key_text(const noise::key& k);
 bool key_of_text(std::string_view b64, noise::key& out);
 // A DNS label from any text: lower case letters, digits and hyphens, at most 63, never empty.

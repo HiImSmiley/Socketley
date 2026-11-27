@@ -18,6 +18,7 @@
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/wall_clock.h"
 
+#include <algorithm>
 #include <charconv>
 
 namespace socketley::mesh
@@ -392,6 +393,38 @@ void control_run::ts_map(const std::shared_ptr<http::server_conn>& c, uint32_t s
             m_endpoints_due = true;
         }
     }
+    // What it offers to route (`tailscale set --advertise-routes`, `--advertise-exit-node`) is taken as a node's
+    // hello has it taken: through the same admission, where it differs from what the coordination holds.
+    if (r.has_hostinfo)
+    {
+        std::vector<std::string> have, offered;
+        for (const route_record& x : m_reg.routes)
+            if (x.node == n->id && !x.app)
+                have.push_back(block_text(x.prefix));
+        for (const ip_block& x : r.routes)
+            offered.push_back(block_text(x));
+        std::sort(have.begin(), have.end());
+        std::sort(offered.begin(), offered.end());
+        offered.erase(std::unique(offered.begin(), offered.end()), offered.end());
+        if (have != offered)
+        {
+            hello h;
+            h.node_key = n->node;
+            h.tags = n->tags;
+            h.hub = n->hub;
+            h.routes = r.routes;
+            std::string refusal;
+            const uint32_t id = n->id;
+            admit(h, f.ts->machine, refusal);
+            n = m_reg.node_by_id(id);
+            if (!n)
+            {
+                ts_answer(c, sid, 401, "text/plain", "this machine is not registered\n", true);
+                return;
+            }
+            m_netmap_due = true;
+        }
+    }
     if (!r.stream)
     {
         // What it had to say is taken; its map goes out on the stream it holds open.
@@ -476,6 +509,10 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
     }
     if (const auto e = m_endpoints.find(n.id); e != m_endpoints.end())
         a.self.endpoints = e->second;
+    // What it offered to route and an admin or the rules approved: a client routes what its own node is allowed.
+    for (const route_record& x : m_reg.routes)
+        if (x.node == n.id && x.approved && !x.app)
+            a.self.routes.push_back(x.prefix);
     for (const peer_info& p : m.peers)
     {
         // A static member is its hub's to carry, and no peer a client could reach by itself.

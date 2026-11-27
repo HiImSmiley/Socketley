@@ -1,0 +1,16 @@
+{
+  // who is who
+  "groups": { "group:family": ["ann", "bob"], "group:ops": ["bob"], },
+  "tagOwners": { "tag:server": ["group:ops"] },
+  "hosts": { "printer": "192.168.10.50", "lan": "192.168.10.0/24" },
+  "acls": [
+    { "action": "accept", "src": ["group:family"], "dst": ["tag:server:22,443", "nas:*"] },
+    { "action": "accept", "src": ["ann"], "proto": "udp", "dst": ["laptop:5000-5010"] },
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["lan:8080", "autogroup:internet:*"] },
+  ],
+  "autoApprovers": { "routes": { "192.168.10.0/24": ["bob"] }, "exitNode": ["tag:server"] },
+  "nodeAttrs": [ { "target": ["tag:server"], "app": { "tailscale.com/app-connectors": [
+      { "name": "wiki", "connectors": ["tag:server"], "domains": ["wiki.example.com", "*.wiki.example.com"] } ] } } ],
+  "tests": [ { "src": "ann", "accept": ["nas:22"], "deny": ["router:22"] } ],
+  "join": ["group:family"],
+}
