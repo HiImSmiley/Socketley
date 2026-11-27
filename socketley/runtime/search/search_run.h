@@ -226,8 +226,11 @@ private:
     // Whether an asker may see document `o` of `v`: the master key every one, any other one whose `_acl` it holds.
     static bool sees(const who& w, const view& v, ordinal o);
     bool reload_keys(std::string& why);
-    std::string master_key() const;
-    std::string key_of(const api_key& k) const;
+    const std::string& master_key() const;
+    const std::string& key_of(const api_key& k) const;
+    // Each /keys key's secret as derived from the master key, by its uid, and the master key they were derived from.
+    mutable std::unordered_map<std::string, std::string> m_derived;
+    mutable std::string m_derived_from;
     std::optional<api_error> tenant_token(std::string_view token, who& w);
     // The filter an idp token's search of `ix` is held to: its tenantFilter with the account put in.
     static std::string idp_filter(const api_index& ix, const who& w);
@@ -903,7 +906,7 @@ private:
     void save_keys();
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
     bool load_api_keys();
-    int64_t m_keys_json_mtime{-1};
+    int64_t m_keys_json_mtime{-1}, m_keys_json_checked{-1};
     api_index* find_index(const std::string& uid);
     const api_index* find_index(const std::string& uid) const
     {
@@ -973,6 +976,9 @@ private:
     std::string part_dir(const std::string& uid, uint32_t k, uint32_t partitions) const;
     // The bytes every index takes on disk, which --max-bytes bounds.
     uint64_t disk_bytes() const;
+    std::map<std::string, std::pair<int64_t, uint64_t>> m_index_disk;   // an index's bytes, and the second they were read
+    mutable int64_t m_disk_at{-1};
+    mutable uint64_t m_disk_sum{0};
     // `event` about index `uid`, its fields `detail` (a JSON object's members, or empty), told to every target of
     // --notify-targets.
     void notify_event(std::string_view event, const std::string& uid, std::string_view detail);

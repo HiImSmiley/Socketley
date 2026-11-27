@@ -550,6 +550,38 @@ void search_run::es_published(uint64_t task)
     m_es_task_keys.erase(it);
 }
 
+namespace
+{
+
+// The version and sequence number es_stamp() put last into a document, read off the end of its text as the index wrote
+// it (...,"_es_v":3,"_es_s":41}) without reading the document; false for a text that does not end so.
+bool es_stamp_of(std::string_view text, int64_t& version, int64_t& seq)
+{
+    static constexpr std::string_view seq_key = ",\"_es_s\":", version_key = "\"_es_v\":";
+    const auto digits_before = [&](size_t end) {
+        size_t at = end;
+        while (at > 0 && text[at - 1] >= '0' && text[at - 1] <= '9')
+            --at;
+        return at;
+    };
+    if (text.size() < 2 || text.back() != '}')
+        return false;
+    const size_t seq_end = text.size() - 1, seq_at = digits_before(seq_end);
+    if (seq_at == seq_end || seq_at < seq_key.size() || text.substr(seq_at - seq_key.size(), seq_key.size()) != seq_key)
+        return false;
+    const size_t version_end = seq_at - seq_key.size(), version_at = digits_before(version_end);
+    if (version_at == version_end || version_at <= version_key.size() ||
+        text.substr(version_at - version_key.size(), version_key.size()) != version_key)
+        return false;
+    const char before = text[version_at - version_key.size() - 1];
+    if (before != ',' && before != '{')
+        return false;
+    return std::from_chars(text.data() + version_at, text.data() + version_end, version).ec == std::errc{} &&
+           std::from_chars(text.data() + seq_at, text.data() + seq_end, seq).ec == std::errc{};
+}
+
+}   // namespace
+
 search_run::es_doc_state search_run::es_state(const std::string& uid, const std::string& key) const
 {
     if (const auto ix = m_es_unpublished.find(uid); ix != m_es_unpublished.end())
@@ -564,8 +596,12 @@ search_run::es_doc_state search_run::es_state(const std::string& uid, const std:
     if (!o)
         return st;
     st.exists = true;
+    // A document the ES API wrote ends in its stamp: a bulk of updates reads that, not each document's tree.
+    const doc_text held = v->doc(*o);
+    if (es_stamp_of(held.text, st.version, st.seq))
+        return st;
     jvalue d;
-    if (json::json_reader(v->doc(*o).text, json::json_policy{json::document_depth, true, false, false}).document(d))
+    if (json::json_reader(held.text, json::json_policy{json::document_depth, true, false, false}).document(d))
     {
         if (const jvalue* x = es_at(d, "_es_v"))
             st.version = std::atoll(text_of(*x).c_str());

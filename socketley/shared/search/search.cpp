@@ -2142,6 +2142,7 @@ private:
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
     std::vector<uint32_t> m_left, m_right;   // the proximity rule's two terms' positions, reused
     std::unique_ptr<matcher> m_matcher;   // the words hits are marked for, made at the first hit rendered
+    std::optional<bool> m_plain;           // whether a hit is its document as kept, decided at the first hit rendered
     // The words bucket the documents being ranked are all of, where the words rule took them a bucket at a time; -1
     // where that is not known (the single bucket aside).
     int m_in_bucket{-1};
@@ -2369,7 +2370,6 @@ private:
         std::string label;
     };
     std::vector<sort_spec> m_sorts;
-    std::unordered_map<std::string, std::unordered_map<ordinal, std::pair<int, std::pair<double, std::string>>>> m_sort_keys;
 };
 
 void searcher::build_nodes()
@@ -4478,26 +4478,99 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
     {
         all.reserve(docs.size());
         const sort_spec& sp = m_sorts[std::stoul(r.substr(5))];
-        auto& keys = m_sort_keys[r];
-        if (keys.empty() && !sp.geo)
+        if (!sp.geo)
         {
+            // Each document's place by the field's value column, which the view makes once a field: a number's or a
+            // string's place among the field's values, the least a document holds ascending and the greatest
+            // descending, numbers before strings before none.  No table of the index a search, no value formatted but a
+            // bucket's that is ranked, and only as many documents put in order as the page takes.
             const auto vals_held = m_v.values_ref(sp.field, false);
             const auto& vals = *vals_held;
-            // A document's number (its least or greatest), else its string, else nothing.
-            for (size_t i = 0; i < vals.numbers.size(); ++i)
-                vals.number_docs[i].each([&](uint32_t o) {
-                    auto [it, made] = keys.try_emplace(o, std::make_pair(0, std::make_pair(vals.numbers[i], std::string())));
-                    if (!made && !sp.asc && it->second.first == 0)
-                        it->second.second.first = vals.numbers[i];
-                    return true;
-                });
-            for (size_t i = 0; i < vals.strings.size(); ++i)
-                vals.string_docs[i].each([&](uint32_t o) {
-                    auto [it, made] = keys.try_emplace(o, std::make_pair(1, std::make_pair(0.0, vals.strings[i])));
-                    if (!made && it->second.first == 1 && !sp.asc)
-                        it->second.second.second = vals.strings[i];
-                    return true;
-                });
+            const auto col = m_v.column_ref(sp.field);
+            const uint32_t numbers = static_cast<uint32_t>(vals.numbers.size());
+            const uint32_t strings = static_cast<uint32_t>(vals.strings.size());
+            constexpr uint32_t none = std::numeric_limits<uint32_t>::max();
+            std::vector<std::pair<uint32_t, uint32_t>> order;   // a document's place, and where it stands in `docs`
+            order.reserve(docs.size());
+            for (uint32_t at = 0; at < docs.size(); ++at)
+            {
+                const ordinal o = docs[at];
+                uint32_t number = none, string = none;
+                if (static_cast<size_t>(o) + 1 < col->off.size())
+                    for (uint32_t k = col->off[o]; k < col->off[o + 1]; ++k)
+                    {
+                        const uint32_t id = col->ids[k];
+                        uint32_t& held = id < numbers ? number : string;
+                        held = held == none ? id : sp.asc ? std::min(held, id) : std::max(held, id);
+                    }
+                uint32_t place = none;
+                if (number != none)
+                    place = sp.asc ? number : numbers - 1 - number;
+                else if (string != none)
+                    place = numbers + (sp.asc ? string - numbers : strings - 1 - (string - numbers));
+                order.push_back({place, at});
+            }
+            // The first of them in order, the rest only if the page reaches them.
+            const size_t want = m_need > m_out.size() ? m_need - m_out.size() : 0;
+            size_t sorted_to = std::min(order.size(), std::max<size_t>(want * 2, 256));
+            if (order.size() > sorted_to * 4)
+                std::partial_sort(order.begin(), order.begin() + static_cast<ptrdiff_t>(sorted_to), order.end());
+            else
+            {
+                std::sort(order.begin(), order.end());
+                sorted_to = order.size();
+            }
+            const auto sort_rest = [&] {
+                std::sort(order.begin() + static_cast<ptrdiff_t>(sorted_to), order.end());
+                sorted_to = order.size();
+            };
+            std::vector<ordinal> group;
+            size_t i = 0;
+            while (i < order.size() && !m_stop && m_out.size() < m_need)
+            {
+                if (i >= sorted_to)
+                    sort_rest();
+                size_t j = i + 1;
+                for (;;)
+                {
+                    // A bucket that reaches the end of what is in order may go on past it.
+                    if (j == sorted_to && sorted_to < order.size())
+                        sort_rest();
+                    if (j >= order.size() || order[j].first != order[i].first)
+                        break;
+                    ++j;
+                }
+                group.clear();
+                for (size_t k = i; k < j; ++k)
+                    group.push_back(docs[order[k].second]);
+                score_part head;
+                head.key = sp.label;
+                head.relevancy = false;
+                head.sortable.ascending = sp.asc;
+                const uint32_t place = order[i].first;
+                if (place == none)
+                {
+                    head.sortable.k = hit::part::kind::sort_missing;
+                    head.json = "\"value\":null";
+                }
+                else if (place < numbers)
+                {
+                    head.sortable.k = hit::part::kind::sort_number;
+                    head.sortable.number = vals.numbers[sp.asc ? place : numbers - 1 - place];
+                    head.json = "\"value\":" + fmt_double(head.sortable.number);
+                }
+                else
+                {
+                    head.sortable.k = hit::part::kind::sort_string;
+                    head.sortable.text = vals.strings[sp.asc ? place - numbers : strings - 1 - (place - numbers)];
+                    head.json = "\"value\":" + json::quote(head.sortable.text);
+                }
+                stack.push_back(std::move(head));
+                bucket_sort(group, rule + 1, stack);
+                stack.pop_back();
+                i = j;
+            }
+            return;
         }
         for (const ordinal o : docs)
         {
@@ -4505,7 +4578,6 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
             x.p.key = sp.label;
             x.p.relevancy = false;
             x.p.sortable.ascending = sp.asc;
-            if (sp.geo)
             {
                 size_t s = 0, l = 0;
                 double dist = -1;
@@ -4532,27 +4604,6 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                     x.p.sortable.number = std::round(dist * 1000) / 1000;
                     x.p.json = "\"value\":{\"lat\":" + fmt_double(sp.lat) + ",\"lng\":" + fmt_double(sp.lng) +
                                "},\"distance\":" + fmt_double(x.p.sortable.number);
-                }
-            }
-            else
-            {
-                const auto it = keys.find(o);
-                if (it == keys.end())
-                {
-                    x.p.sortable.k = hit::part::kind::sort_missing;
-                    x.p.json = "\"value\":null";
-                }
-                else if (it->second.first == 0)
-                {
-                    x.p.sortable.k = hit::part::kind::sort_number;
-                    x.p.sortable.number = it->second.second.first;
-                    x.p.json = "\"value\":" + fmt_double(x.p.sortable.number);
-                }
-                else
-                {
-                    x.p.sortable.k = hit::part::kind::sort_string;
-                    x.p.sortable.text = it->second.second.second;
-                    x.p.json = "\"value\":" + json::quote(x.p.sortable.text);
                 }
             }
             all.push_back(std::move(x));
@@ -5127,20 +5178,8 @@ std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
     // Held while the text is read: it may stand in a block of the document cache.
     const doc_text held = m_v.doc(o);
     const std::string_view text = held.text;
-    jvalue doc;
-    json::json_reader(text, json::json_policy{json::document_depth, true, false, false}).document(doc);
-    const auto keep = [&](const std::string& name) { return displayed(m_s, name) && wanted(m_r.retrieve, name); };
-    const auto below = [&](const std::string& name) {
-        for (const auto& f : m_r.retrieve)
-            if (f.size() > name.size() && f.compare(0, name.size(), name) == 0 && f[name.size()] == '.')
-                return true;
-        return false;
-    };
-    const jvalue shown = cut_doc(doc, "", keep, below);
     std::string out;
-    write_json(out, shown);
-    out.pop_back();   // reopened for the extra keys
-    bool comma = !shown.members.empty();
+    bool comma = false;
     const auto key = [&](const char* k) {
         if (comma)
             out += ',';
@@ -5149,118 +5188,146 @@ std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
         out += k;
         out += "\":";
     };
-    // _geoDistance where a geo sort ran and the hit shows _geo.
-    for (const auto& sp : m_sorts)
-        if (sp.geo)
-            if (const jvalue* g = value_at(shown, "_geo"))
-            {
-                double lat = 0, lng = 0;
-                const jvalue* la = value_at(*g, "lat");
-                const jvalue* ln = value_at(*g, "lng");
-                if (la && ln && std::from_chars(la->s.data(), la->s.data() + la->s.size(), lat).ec == std::errc{} &&
-                    std::from_chars(ln->s.data(), ln->s.data() + ln->s.size(), lng).ec == std::errc{})
+    // Every field displayed, every field asked for and nothing marked, cropped or measured: the hit is the document as
+    // it is kept, which the index wrote as write_json() writes it -- no tree read, cut and written again a hit.
+    if (!m_plain)
+        m_plain = m_s.displayed.size() == 1 && m_s.displayed[0] == "*" &&
+                  std::find(m_r.retrieve.begin(), m_r.retrieve.end(), "*") != m_r.retrieve.end() && m_r.highlight.empty() &&
+                  m_r.crop.empty() && !m_r.matches_position &&
+                  std::none_of(m_sorts.begin(), m_sorts.end(), [](const sort_spec& sp) { return sp.geo; });
+    if (*m_plain && text.size() >= 2 && text.front() == '{' && text.back() == '}')
+    {
+        out.assign(text.data(), text.size() - 1);
+        comma = text.size() > 2;
+    }
+    else
+    {
+        jvalue doc;
+        json::json_reader(text, json::json_policy{json::document_depth, true, false, false}).document(doc);
+        const auto keep = [&](const std::string& name) { return displayed(m_s, name) && wanted(m_r.retrieve, name); };
+        const auto below = [&](const std::string& name) {
+            for (const auto& f : m_r.retrieve)
+                if (f.size() > name.size() && f.compare(0, name.size(), name) == 0 && f[name.size()] == '.')
+                    return true;
+            return false;
+        };
+        const jvalue shown = cut_doc(doc, "", keep, below);
+        write_json(out, shown);
+        out.pop_back();   // reopened for the extra keys
+        comma = !shown.members.empty();
+        // _geoDistance where a geo sort ran and the hit shows _geo.
+        for (const auto& sp : m_sorts)
+            if (sp.geo)
+                if (const jvalue* g = value_at(shown, "_geo"))
                 {
-                    key("_geoDistance");
-                    out += std::to_string(static_cast<int64_t>(std::llround(geo::haversine_m(sp.lat, sp.lng, lat, lng))));
+                    double lat = 0, lng = 0;
+                    const jvalue* la = value_at(*g, "lat");
+                    const jvalue* ln = value_at(*g, "lng");
+                    if (la && ln && std::from_chars(la->s.data(), la->s.data() + la->s.size(), lat).ec == std::errc{} &&
+                        std::from_chars(ln->s.data(), ln->s.data() + ln->s.size(), lng).ec == std::errc{})
+                    {
+                        key("_geoDistance");
+                        out += std::to_string(static_cast<int64_t>(std::llround(geo::haversine_m(sp.lat, sp.lng, lat, lng))));
+                    }
+                }
+        // The words a hit's text is marked for: the search's, made once for every hit of the page.
+        if (!m_matcher)
+        {
+            m_matcher = std::make_unique<matcher>();
+            matcher& mm = *m_matcher;
+            for (const node& nd : m_nodes)
+                for (const deriv& d : nd.derivs)
+                {
+                    if (d.words.size() > 1)
+                        mm.phrases.push_back(d.words);
+                    else if (d.prefix_of)
+                    {
+                        if (std::find(mm.prefixes.begin(), mm.prefixes.end(), d.typed) == mm.prefixes.end())
+                            mm.prefixes.push_back(d.typed);
+                    }
+                    else
+                        mm.whole.insert(d.words[0]);
+                }
+            for (const qterm& t : m_q.terms)
+                if (t.prefix && !t.phrase && std::find(mm.prefixes.begin(), mm.prefixes.end(), t.words[0]) == mm.prefixes.end())
+                    mm.prefixes.push_back(t.words[0]);
+        }
+        const matcher& m = *m_matcher;
+        // _formatted: the retrieved fields and every field with a format option, highlighted or cropped.
+        std::map<std::string, std::pair<bool, size_t>> fmt;
+        for (const auto& h : m_r.highlight)
+            fmt[h].first = true;
+        for (const auto& c : m_r.crop)
+        {
+            const size_t colon = c.rfind(':');
+            std::string name = c;
+            size_t n = m_r.crop_length;
+            if (colon != std::string::npos)
+            {
+                size_t v = 0;
+                if (std::from_chars(c.data() + colon + 1, c.data() + c.size(), v).ec == std::errc{})
+                {
+                    n = v;
+                    name = c.substr(0, colon);
                 }
             }
-    // The words a hit's text is marked for: the search's, made once for every hit of the page.
-    if (!m_matcher)
-    {
-        m_matcher = std::make_unique<matcher>();
-        matcher& mm = *m_matcher;
-        for (const node& nd : m_nodes)
-            for (const deriv& d : nd.derivs)
+            if (!fmt[name].second)
+                fmt[name].second = n;
+        }
+        bool any = false;
+        for (const auto& [name, opt] : fmt)
+            for (const auto& [field, value] : doc.members)
+                any = any || ((name == "*" || pattern_matches(name, field)) && displayed(m_s, field));
+        if (any)
+        {
+            key("_formatted");
+            out += '{';
+            bool first = true;
+            for (const auto& [field, value] : doc.members)
             {
-                if (d.words.size() > 1)
-                    mm.phrases.push_back(d.words);
-                else if (d.prefix_of)
-                {
-                    if (std::find(mm.prefixes.begin(), mm.prefixes.end(), d.typed) == mm.prefixes.end())
-                        mm.prefixes.push_back(d.typed);
-                }
-                else
-                    mm.whole.insert(d.words[0]);
+                if (!displayed(m_s, field))
+                    continue;
+                bool mark = false;
+                size_t crop = 0;
+                bool named = false;
+                for (const auto& [name, opt] : fmt)
+                    if (name == "*" || pattern_matches(name, field))
+                    {
+                        named = true;
+                        mark = mark || opt.first;
+                        if (!crop)
+                            crop = opt.second;
+                    }
+                if (!named && !wanted(m_r.retrieve, field))
+                    continue;
+                if (!first)
+                    out += ',';
+                first = false;
+                json::quote_into(out, field);
+                out += ':';
+                format_value(*m_v.cutter, m, value, mark, crop, m_r, out);
             }
-        for (const qterm& t : m_q.terms)
-            if (t.prefix && !t.phrase && std::find(mm.prefixes.begin(), mm.prefixes.end(), t.words[0]) == mm.prefixes.end())
-                mm.prefixes.push_back(t.words[0]);
-    }
-    const matcher& m = *m_matcher;
-    // _formatted: the retrieved fields and every field with a format option, highlighted or cropped.
-    std::map<std::string, std::pair<bool, size_t>> fmt;
-    for (const auto& h : m_r.highlight)
-        fmt[h].first = true;
-    for (const auto& c : m_r.crop)
-    {
-        const size_t colon = c.rfind(':');
-        std::string name = c;
-        size_t n = m_r.crop_length;
-        if (colon != std::string::npos)
+            out += '}';
+        }
+        if (m_r.matches_position)
         {
-            size_t v = 0;
-            if (std::from_chars(c.data() + colon + 1, c.data() + c.size(), v).ec == std::errc{})
+            std::map<std::string, std::string> pos;
+            if (!m_placeholder)
+                collect_positions(*m_v.cutter, m, doc, "", pos, -1, m_s);
+            key("_matchesPosition");
+            out += '{';
+            bool first = true;
+            for (const auto& [k, v] : pos)
             {
-                n = v;
-                name = c.substr(0, colon);
+                if (!first)
+                    out += ',';
+                first = false;
+                json::quote_into(out, k);
+                out += ':';
+                out += v;
             }
+            out += '}';
         }
-        if (!fmt[name].second)
-            fmt[name].second = n;
-    }
-    bool any = false;
-    for (const auto& [name, opt] : fmt)
-        for (const auto& [field, value] : doc.members)
-            any = any || ((name == "*" || pattern_matches(name, field)) && displayed(m_s, field));
-    if (any)
-    {
-        key("_formatted");
-        out += '{';
-        bool first = true;
-        for (const auto& [field, value] : doc.members)
-        {
-            if (!displayed(m_s, field))
-                continue;
-            bool mark = false;
-            size_t crop = 0;
-            bool named = false;
-            for (const auto& [name, opt] : fmt)
-                if (name == "*" || pattern_matches(name, field))
-                {
-                    named = true;
-                    mark = mark || opt.first;
-                    if (!crop)
-                        crop = opt.second;
-                }
-            if (!named && !wanted(m_r.retrieve, field))
-                continue;
-            if (!first)
-                out += ',';
-            first = false;
-            json::quote_into(out, field);
-            out += ':';
-            format_value(*m_v.cutter, m, value, mark, crop, m_r, out);
-        }
-        out += '}';
-    }
-    if (m_r.matches_position)
-    {
-        std::map<std::string, std::string> pos;
-        if (!m_placeholder)
-            collect_positions(*m_v.cutter, m, doc, "", pos, -1, m_s);
-        key("_matchesPosition");
-        out += '{';
-        bool first = true;
-        for (const auto& [k, v] : pos)
-        {
-            if (!first)
-                out += ',';
-            first = false;
-            json::quote_into(out, k);
-            out += ':';
-            out += v;
-        }
-        out += '}';
     }
     if (m_r.show_score)
     {
@@ -5905,6 +5972,20 @@ bitmap acl_visible(const view& v, const std::vector<std::string>& tokens, bool o
     if (open)
         seen |= v.live - vals.exists;
     return seen;
+}
+
+bool acl_admits(const view& v, const std::vector<std::string>& tokens, ordinal o)
+{
+    const auto vals_held = v.values_ref("_acl", false);
+    const auto& vals = *vals_held;
+    for (const std::string& t : tokens)
+    {
+        const std::string want = facet_norm(t);
+        const auto it = std::lower_bound(vals.strings.begin(), vals.strings.end(), want);
+        if (it != vals.strings.end() && *it == want && vals.string_docs[static_cast<size_t>(it - vals.strings.begin())].contains(o))
+            return true;
+    }
+    return v.live.contains(o) && !vals.exists.contains(o);
 }
 
 int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,

@@ -476,6 +476,9 @@ void mail_search::commit(const std::string& name, user& u)
         std::optional<search::built_batch> merged;
         std::unique_ptr<search::index> ix;
         size_t added{0};
+        // The view last published and its table, made on the pool.
+        std::shared_ptr<const search::view> view;
+        std::shared_ptr<const held> now;
     };
     auto j = std::make_shared<job>();
     for (const auto& op : u.batch)
@@ -503,33 +506,58 @@ void mail_search::commit(const std::string& name, user& u)
             }
             u.ix->publish(j->staged, j->built);
             m_indexed += j->added;
-            u.now = hold(u.ix->current());
+            // The table of the mailbox's messages by hash is made on the pool with the merge's plan, never here: it
+            // walks every message the index holds, a batch after a batch.  Until it is in, searches read the view
+            // and table before it, which name no message of this batch, so each of those is judged by its text.
+            j->view = u.ix->current();
             // Segments merged as they pile up, on the pool, the index lent to it meanwhile.
             j->ix = std::move(u.ix);
             u.busy = true;
+            const auto settle = [this, name](user& u) {
+                u.ix->collect();
+                u.reconciling = !u.todo.empty() || !u.batch.empty();
+                if (u.reconciling)
+                    read_more(name);
+                // The index holds every message the folders have: the per-message filters serve no search now.
+                else if (u.unreadable.empty() && !u.filters_gone)
+                {
+                    u.filters_gone = true;
+                    m_store.drop_text_filters(name);
+                }
+            };
             m_run.pool().submit(
-                m_run.cpu_lane(), [j] { j->merged = j->ix->plan_merge(); },
-                [this, j, name, alive] {
+                m_run.cpu_lane(),
+                [j] {
+                    j->now = hold(j->view);
+                    j->merged = j->ix->plan_merge();
+                },
+                [this, j, name, alive, settle] {
                     if (!*alive)
                         return;
                     user& u = m_users[name];
                     u.ix = std::move(j->ix);
                     u.busy = false;
-                    if (j->merged && j->merged->ok)
+                    u.now = std::move(j->now);
+                    if (!j->merged || !j->merged->ok)
                     {
-                        u.ix->publish_merge(*j->merged);
-                        u.now = hold(u.ix->current());
+                        settle(u);
+                        return;
                     }
-                    u.ix->collect();
-                    u.reconciling = !u.todo.empty() || !u.batch.empty();
-                    if (u.reconciling)
-                        read_more(name);
-                    // The index holds every message the folders have: the per-message filters serve no search now.
-                    else if (u.unreadable.empty() && !u.filters_gone)
-                    {
-                        u.filters_gone = true;
-                        m_store.drop_text_filters(name);
-                    }
+                    u.ix->publish_merge(*j->merged);
+                    j->view = u.ix->current();
+                    j->ix = std::move(u.ix);
+                    u.busy = true;
+                    m_run.pool().submit(
+                        m_run.cpu_lane(), [j] { j->now = hold(j->view); },
+                        [this, j, name, alive, settle] {
+                            if (!*alive)
+                                return;
+                            user& u = m_users[name];
+                            u.ix = std::move(j->ix);
+                            u.busy = false;
+                            u.now = std::move(j->now);
+                            settle(u);
+                        });
                 });
         });
 }

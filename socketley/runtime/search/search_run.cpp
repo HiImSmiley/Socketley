@@ -1107,25 +1107,36 @@ bool search_run::reload_keys(std::string& why)
     return true;
 }
 
-std::string search_run::master_key() const
+const std::string& search_run::master_key() const
 {
+    static const std::string none;
     for (const auto& k : m_file_keys)
         if (k.admin)
             return k.secret;
-    return {};
+    return none;
 }
 
-std::string search_run::key_of(const api_key& k) const
+const std::string& search_run::key_of(const api_key& k) const
 {
-    const std::string mac = socketley::crypto::hmac_sha256(master_key(), k.uid);
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    for (const unsigned char c : mac)
+    // Derived once a key and kept while the master key is the one it was derived from: a request compares, no more.
+    const std::string& master = master_key();
+    if (master != m_derived_from)
     {
-        out += hex[c >> 4];
-        out += hex[c & 15];
+        m_derived.clear();
+        m_derived_from = master;
     }
-    return out;
+    const auto [it, made] = m_derived.try_emplace(k.uid);
+    if (made)
+    {
+        const std::string mac = socketley::crypto::hmac_sha256(master, k.uid);
+        static const char* hex = "0123456789abcdef";
+        for (const unsigned char c : mac)
+        {
+            it->second += hex[c >> 4];
+            it->second += hex[c & 15];
+        }
+    }
+    return it->second;
 }
 
 void search_run::save_keys()
@@ -1310,15 +1321,23 @@ std::optional<api_error> search_run::authenticate_key(const request& r, const st
     if (!reload_keys(why))
         LOG_WARN(("search " + std::string(m_owner.get_name()) + ": " + why).c_str());
     // A shard other than 0 takes the keys shard 0 made through /keys once it wrote them.
-    if (m_shard != 0)
-    {
+    // Looked at once a second, as --keys is: a stat a request is a syscall a search.  A key that matches none is
+    // looked for once more in the file as it is now, so a key shard 0 just made holds here at once.
+    const auto shard_keys = [&](bool now_too) {
+        const int64_t now = wall::now_sec_coarse();
+        if (m_shard == 0 || (!now_too && now == m_keys_json_checked))
+            return false;
+        m_keys_json_checked = now;
         struct stat st{};
         const int64_t mt = ::stat((m_dir + "/keys.json").c_str(), &st) == 0
                                ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec
                                : -1;
-        if (mt != m_keys_json_mtime)
-            load_api_keys();
-    }
+        if (mt == m_keys_json_mtime)
+            return false;
+        load_api_keys();
+        return true;
+    };
+    shard_keys(false);
     if (r.authorization.rfind("Bearer", 0) != 0)
         return api_fail("missing_authorization_header",
                         "The Authorization header is missing. It must use the bearer authorization method.");
@@ -1346,9 +1365,18 @@ std::optional<api_error> search_run::authenticate_key(const request& r, const st
     const int64_t now_s = wall::now_sec();
     // The keys made through /keys are derived from the master key, so none holds without one.
     const bool derived = !master_key().empty();
-    for (const auto& k : m_api_keys)
-        if (derived && socketley::crypto::secure_equal(key_of(k), token))
+    const auto made_key = [&]() -> const api_key* {
+        for (const auto& k : m_api_keys)
+            if (derived && socketley::crypto::secure_equal(key_of(k), token))
+                return &k;
+        return nullptr;
+    };
+    const api_key* found = made_key();
+    if (!found && shard_keys(true))
+        found = made_key();
+    if (found)
         {
+            const api_key& k = *found;
             if (k.expires_s && now_s >= k.expires_s)
                 return invalid;
             bool allowed = false;

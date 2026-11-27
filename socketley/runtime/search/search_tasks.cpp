@@ -19,6 +19,7 @@
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
 
 namespace socketley::search
 {
@@ -150,9 +151,16 @@ uint64_t file_bytes_under(const std::string& dir)
 
 uint64_t search_run::disk_bytes() const
 {
+    // Walked once a second at most: a batch a second apart from the last reads the files' sizes, one within it the sum
+    // the last one read, so a stream of small writes costs no walk of every index's directory each.
+    const int64_t now = wall::now_sec_coarse();
+    if (now == m_disk_at)
+        return m_disk_sum;
     uint64_t sum = 0;
     for (const auto& [uid, ix] : m_indexes)
         sum += file_bytes_under(index_dir(uid));
+    m_disk_at = now;
+    m_disk_sum = sum;
     return sum;
 }
 
@@ -472,7 +480,15 @@ void search_run::run_batch(std::vector<task*> batch)
         if (const api_index* ix = find_index(uid))
         {
             const uint64_t docs = ix->documents();
-            const uint64_t held = d->max_bytes ? file_bytes_under(index_dir(uid)) : 0;
+            // Its directory walked once a second at most, as disk_bytes() walks them all.
+            uint64_t held = 0;
+            if (d->max_bytes)
+            {
+                auto& kept = m_index_disk[uid];
+                if (const int64_t now = wall::now_sec_coarse(); kept.first != now)
+                    kept = {now, file_bytes_under(index_dir(uid))};
+                held = kept.second;
+            }
             if ((d->max_docs && docs >= d->max_docs) || (d->max_bytes && held >= d->max_bytes))
             {
                 const std::string why = d->max_docs && docs >= d->max_docs

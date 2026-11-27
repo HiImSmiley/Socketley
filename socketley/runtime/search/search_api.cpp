@@ -255,7 +255,7 @@ std::vector<std::string> search_run::acl_tokens_of(const who& w)
 
 bool search_run::sees(const who& w, const view& v, ordinal o)
 {
-    return w.master || acl_visible(v, acl_tokens_of(w)).contains(o);
+    return w.master || acl_admits(v, acl_tokens_of(w), o);
 }
 
 std::string search_run::index_json(const api_index& ix) const
@@ -2216,14 +2216,38 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         std::erase_if(res.hits, [&](const hit& h) {
             return !storage_keeps(uid, v && job.views.size() <= 1 ? v->doc(h.o).text : std::string_view(h.json));
         });
+        // Over partitions no candidate was checked before it was counted: the answer then counts its own hits and
+        // no facet, rather than tell of objects the asker may not read.
+        if (job.views.size() > 1 && storage_line(uid) && storage_line(uid)->source_kind == "storage")
+        {
+            res.total = res.hits.size();
+            for (auto& [name, values] : res.distribution)
+                values.clear();
+            res.stats.clear();
+        }
+        else if (res.hits.size() < before)
+            res.total = std::min<uint64_t>(res.total, req.offset + res.hits.size());
+    }
     out = "{\"hits\":[";
+    {
+        size_t bytes = 256;
+        for (const hit& h : res.hits)
+            bytes += h.json.size() + 1;
+        out.reserve(bytes);
+    }
     for (size_t i = 0; i < res.hits.size(); ++i)
     {
-        std::string h = with_vectors(res.hits[i].json, retrieve_vectors);
-        out += (i ? "," : "") + h;
+        if (i)
+            out += ',';
+        // A hit that names no vectors goes out as it was made, with no copy of it on the way.
+        const std::string& h = res.hits[i].json;
+        if (!retrieve_vectors && h.find("\"_vectors\"") == std::string::npos)
+            out += h;
+        else
+            out += with_vectors(h, retrieve_vectors);
     }
     out += "],\"query\":" + jstr(req.q.value_or("")) + ",\"processingTimeMs\":" +
-           std::to_string((now_ns() - t0) / 1000000);
+           std::to_string((mono_ns() - t0) / 1000000);
     if (req.page || req.hits_per_page)
     {
         const uint64_t hpp = req.hits_per_page.value_or(20);
@@ -2618,8 +2642,9 @@ search_run::response search_run::search_answer(const jvalue& q, const std::strin
                 (res.rule_outcomes.empty() ? std::string() : ",\"inlineRuleConditionOutcomes\":" + res.rule_outcomes) + "}";
     }
     if (const jvalue* pd = value_at(q, "showPerformanceDetails"); pd && ((pd->k == jvalue::kind::boolean && pd->b) || pd->s == "true"))
-        body += ",\"performanceDetails\":{\"search\":\"" + std::to_string((now_ns() - t0) / 1000) + "µs\"}";
-    out.body = body + "}";
+        body += ",\"performanceDetails\":{\"search\":\"" + std::to_string((mono_ns() - t0) / 1000) + "µs\"}";
+    body += '}';
+    out.body = std::move(body);
     return out;
 }
 
