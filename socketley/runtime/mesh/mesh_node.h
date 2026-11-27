@@ -20,6 +20,7 @@
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/loop/child_process.h"
 #include "../../shared/net/mesh_whois.h"
+#include "../../shared/net/nat_behavior.h"
 #include "../../shared/net/nft.h"
 #include "../../shared/net/nl_channel.h"
 #include "../../shared/net/raw_udp.h"
@@ -95,8 +96,8 @@ private:
     // Disco: every peer's candidates pinged from the WireGuard port, a pong's address taken as the way to it, and
     // call-me-maybe through the relay so both sides ping at once.
     void disco_tick();
-    void on_disco(const sockaddr_in* from, std::string_view packet);
-    void send_disco(uint32_t peer, const sockaddr_in* to, const disco::message& m);
+    void on_disco(const sockaddr_storage* from, std::string_view packet);
+    void send_disco(uint32_t peer, const sockaddr_storage* to, const disco::message& m);
     const peer_info* peer_by_disco(const noise::key& k) const;
 
     mesh_instance& m_owner;
@@ -180,14 +181,20 @@ private:
     int64_t m_last_read{0};
     int64_t m_last_report{0};
     std::vector<std::string> m_reported;
+    // The machine's own addresses among them, without what a NAT gives.
+    std::vector<std::string> m_local;
     // STUN from the WireGuard port to the coordination's --stun: the address and port its NAT gives that port, the
     // way in for peers whose NAT does not keep ports; asked every 25 s, which also keeps the mapping.
     void ask_stun();
-    void on_stun(const sockaddr_in& from, std::string_view packet);
-    sockaddr_in m_stun_to{};
+    void on_stun(const sockaddr_storage& from, std::string_view packet);
+    sockaddr_storage m_stun_to{};
     uint8_t m_stun_tx[12]{};
     int64_t m_stun_asked{0};
     std::string m_reflexive;
+    // Where STUN and each peer's pongs saw this node, the last sixteen, for what its NAT does.
+    void observed(const sockaddr_storage& server, const sockaddr_storage& mapped);
+    std::vector<nat::observation> m_nat_seen;
+    std::string nat_text() const;
     // The stub on this node's addresses, and systemd-resolved told of it: the interface's DNS server and domain.
     void tend_dns();
     void resolvectl_next();
@@ -205,9 +212,9 @@ private:
 
     struct path_state
     {
-        std::vector<sockaddr_in> candidates;
+        std::vector<sockaddr_storage> candidates;
         bool confirmed{false};
-        sockaddr_in way{};
+        sockaddr_storage way{};
         uint32_t unanswered{0};
         uint32_t rtt_us{0};
         int64_t last_ping{0};
@@ -217,7 +224,7 @@ private:
         struct sent
         {
             disco::txid tx{};
-            sockaddr_in to{};
+            sockaddr_storage to{};
             int64_t at_us{0};
         };
         std::vector<sent> pending;

@@ -56,6 +56,16 @@ bool nl_channel::open(int protocol, std::string& why)
     return true;
 }
 
+bool nl_channel::subscribe(unsigned group, std::string& why)
+{
+    if (::setsockopt(m_fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof group) < 0)
+    {
+        why = std::string("netlink group ") + std::to_string(group) + ": " + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
 void nl_channel::ask(message m, each_fn each, done_fn done)
 {
     if (!is_open())
@@ -187,6 +197,16 @@ void nl_channel::got(std::string_view datagram)
 {
     header h;
     bool bad = false;
+    // A group's message, told to the subscriber: it answers no request, whatever its sequence number.
+    if (m_from.nl_groups != 0)
+    {
+        while (next_message(datagram, h, bad))
+            if (notified)
+                notified(h);
+        if (bad)
+            ++m_errors;
+        return;
+    }
     while (next_message(datagram, h, bad))
     {
         if (m_queue.empty() || !m_queue.front().sent || h.seq != m_queue.front().seq)

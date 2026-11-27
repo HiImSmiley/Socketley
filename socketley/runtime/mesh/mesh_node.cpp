@@ -26,6 +26,7 @@
 #include "../../shared/util/settings.h"
 
 #include <linux/capability.h>
+#include <linux/rtnetlink.h>
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -151,7 +152,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 }   // namespace
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_netfilter(loop, this),
+    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_netfilter(loop, this),
       m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp)
 {
 }
@@ -257,6 +258,14 @@ bool node_run::start(std::string& why)
     if (!m_route.open(NETLINK_ROUTE, why) || !m_generic.open(NETLINK_GENERIC, why) ||
         !m_netfilter.open(NETLINK_NETFILTER, why))
         return false;
+    // Without the watch the endpoints still go every 30 s; with it, as soon as an address comes or goes.
+    std::string no_watch;
+    if (m_watch.open(NETLINK_ROUTE, no_watch) && m_watch.subscribe(RTNLGRP_LINK, no_watch) &&
+        m_watch.subscribe(RTNLGRP_IPV4_IFADDR, no_watch) && m_watch.subscribe(RTNLGRP_IPV6_IFADDR, no_watch))
+        m_watch.notified = [this](const netlink::header& h) {
+            if (h.type == RTM_NEWADDR || h.type == RTM_DELADDR || h.type == RTM_NEWLINK || h.type == RTM_DELLINK)
+                m_addresses_changed = true;
+        };
     m_table_name = "socketley_mesh_" + std::string(m_owner.get_name());
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_to, why))
@@ -272,7 +281,7 @@ bool node_run::start(std::string& why)
     std::string no_disco;
     m_disco_ok = m_raw.open(m_port, disco::magic, no_disco);
     if (m_disco_ok)
-        m_raw.got = [this](const sockaddr_in& from, std::string_view packet) {
+        m_raw.got = [this](const sockaddr_storage& from, std::string_view packet) {
             if (stun::looks_like_stun({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}))
                 on_stun(from, packet);
             else
@@ -316,6 +325,7 @@ void node_run::stop()
         m_udp.retire(std::move(s.io));
     m_shims.clear();
     m_dns.close();
+    m_watch.close();
     m_resolvectl_queue.clear();
     if (m_child)
         m_child->stop(0);
@@ -352,7 +362,7 @@ bool node_run::drained() const
         if (!c->done())
             return false;
     return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_netfilter.drained() &&
-           (!m_child || m_child->done());
+           (!m_child || m_child->done()) && m_watch.drained();
 }
 
 void node_run::on_loop_turn()
@@ -373,7 +383,8 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
-    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe))
+    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) ||
+        m_watch.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
@@ -413,8 +424,11 @@ void node_run::tick()
         read_device();
     if (m_state == state::running && m_disco_ok && m_self.stun && now - m_stun_asked >= 25)
         ask_stun();
-    if (m_state == state::running && now - m_last_report >= report_every_s)
+    if (m_state == state::running && (m_addresses_changed || now - m_last_report >= report_every_s))
+    {
+        m_addresses_changed = false;
         report_endpoints();
+    }
     if (m_state == state::running && m_disco_ok)
         disco_tick();
     if (!m_looking && m_netfilter.is_open() && now - m_last_firewall_look >= 60)
@@ -649,8 +663,10 @@ void node_run::message(link&, kind k, std::string& body)
         for (const std::string& e : p.endpoints)
         {
             sockaddr_storage a{};
-            if (literal(e, a) && a.ss_family == AF_INET && ps.candidates.size() < 8)
-                ps.candidates.push_back(reinterpret_cast<const sockaddr_in&>(a));
+            // An IPv6 way only where this node has a raw IPv6 socket to ping it from.
+            if (literal(e, a) && (a.ss_family == AF_INET || (a.ss_family == AF_INET6 && m_raw.has_v6())) &&
+                ps.candidates.size() < 8)
+                ps.candidates.push_back(a);
         }
         paths.emplace(p.id, std::move(ps));
     }
@@ -684,9 +700,7 @@ sockaddr_storage node_run::endpoint_for(const peer_info& p)
         return direct;
     if (const auto it = m_paths.find(p.id); it != m_paths.end() && it->second.confirmed)
     {
-        sockaddr_storage w{};
-        std::memcpy(&w, &it->second.way, sizeof it->second.way);
-        return w;
+        return it->second.way;
     }
     // A peer the kernel found directly -- WireGuard takes the source of the last authentic packet as the endpoint --
     // is left where it is while its handshakes are fresh, rather than sent back to the relay.
@@ -1078,6 +1092,7 @@ void node_run::report_endpoints()
                         if (r.endpoints.size() >= 16)
                             break;
                     }
+                    m_local = r.endpoints;
                     // What the NAT gives the WireGuard port first: the one way in a peer beyond it has.
                     if (!m_reflexive.empty() &&
                         std::find(r.endpoints.begin(), r.endpoints.end(), m_reflexive) == r.endpoints.end())
@@ -1215,11 +1230,13 @@ void node_run::ask_stun()
 {
     m_stun_asked = wall::now_sec();
     sockaddr_storage far{};
-    // Over IPv4 only, which is what the raw socket speaks.
-    if (!m_dial || !m_dial->far_address(far) || far.ss_family != AF_INET)
+    if (!m_dial || !m_dial->far_address(far) || (far.ss_family != AF_INET && !(far.ss_family == AF_INET6 && m_raw.has_v6())))
         return;
-    m_stun_to = reinterpret_cast<const sockaddr_in&>(far);
-    m_stun_to.sin_port = htons(m_self.stun);
+    m_stun_to = far;
+    if (far.ss_family == AF_INET)
+        reinterpret_cast<sockaddr_in&>(m_stun_to).sin_port = htons(m_self.stun);
+    else
+        reinterpret_cast<sockaddr_in6&>(m_stun_to).sin6_port = htons(m_self.stun);
     stun::txid id;
     if (!random_bytes(id.b, sizeof id.b))
         return;
@@ -1230,18 +1247,43 @@ void node_run::ask_stun()
         ++m_c.stun_asked;
 }
 
-void node_run::on_stun(const sockaddr_in& from, std::string_view packet)
+std::string node_run::nat_text() const
+{
+    std::vector<sockaddr_storage> own;
+    for (const std::string& e : m_local)
+        if (sockaddr_storage a{}; literal(e, a))
+            own.push_back(a);
+    const nat::verdict v = nat::classify(m_nat_seen, own);
+    return std::string("mapping ") + nat::name_of(v.map) + ", port " + (v.port_preserved ? "kept" : "changed") + " (" +
+           v.why + ")";
+}
+
+void node_run::observed(const sockaddr_storage& server, const sockaddr_storage& mapped)
+{
+    nat::observation o;
+    o.server = server;
+    o.mapped = mapped;
+    o.local_port = m_port;
+    // One per server, the newest, so a chatty peer does not crowd the others out.
+    std::erase_if(m_nat_seen, [&](const nat::observation& x) { return endpoint_text(x.server) == endpoint_text(server); });
+    m_nat_seen.push_back(o);
+    if (m_nat_seen.size() > 16)
+        m_nat_seen.erase(m_nat_seen.begin());
+}
+
+void node_run::on_stun(const sockaddr_storage& from, std::string_view packet)
 {
     stun::message_view m;
     sockaddr_storage seen{};
     // Only the answer to this node's last question, from where it was asked.
-    if (from.sin_addr.s_addr != m_stun_to.sin_addr.s_addr || from.sin_port != m_stun_to.sin_port ||
+    if (endpoint_text(from) != endpoint_text(m_stun_to) ||
         stun::read({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}, m) != stun::parse::ok ||
         m.type != stun::binding_success || m.classic || std::memcmp(m.id.b, m_stun_tx, sizeof m_stun_tx) != 0 ||
-        !stun::mapped_address(m, seen) || seen.ss_family != AF_INET)
+        !stun::mapped_address(m, seen) || seen.ss_family != from.ss_family)
         return;
     std::memset(m_stun_tx, 0, sizeof m_stun_tx);
     ++m_c.stun_answered;
+    observed(from, seen);
     const std::string mine = endpoint_text(seen);
     if (mine == m_reflexive)
         return;
@@ -1349,7 +1391,7 @@ std::string node_run::stats() const
            "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
-           "\nresolved:" + m_resolved + "\n";
+           "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\n";
 }
 
 void node_run::call(uint64_t ticket, std::string_view verb_and_args)
@@ -1491,11 +1533,11 @@ bool node_run::start_verb_ping(uint64_t ticket, std::string_view peer, std::stri
     disco::message ping;
     ping.t = disco::type::ping;
     ping.node_key = m_node.pub;
-    const auto send = [&](const sockaddr_in* to) {
+    const auto send = [&](const sockaddr_storage* to) {
         if (!random_bytes(ping.tx.data(), ping.tx.size()))
             return;
         vp.tx.push_back(ping.tx);
-        ps.pending.push_back({ping.tx, to ? *to : sockaddr_in{}, mono_us()});
+        ps.pending.push_back({ping.tx, to ? *to : sockaddr_storage{}, mono_us()});
         if (ps.pending.size() > 32)
             ps.pending.erase(ps.pending.begin());
         send_disco(p->id, to, ping);
@@ -1505,7 +1547,7 @@ bool node_run::start_verb_ping(uint64_t ticket, std::string_view peer, std::stri
     {
         if (ps.confirmed)
             send(&ps.way);
-        for (const sockaddr_in& c : ps.candidates)
+        for (const sockaddr_storage& c : ps.candidates)
             send(&c);
     }
     send(nullptr);
@@ -1528,7 +1570,7 @@ const peer_info* node_run::peer_by_disco(const noise::key& k) const
     return nullptr;
 }
 
-void node_run::send_disco(uint32_t peer, const sockaddr_in* to, const disco::message& m)
+void node_run::send_disco(uint32_t peer, const sockaddr_storage* to, const disco::message& m)
 {
     const peer_info* p = nullptr;
     for (const peer_info& x : m_map.peers)
@@ -1568,7 +1610,7 @@ void node_run::disco_tick()
         disco::message ping;
         ping.t = disco::type::ping;
         ping.node_key = m_node.pub;
-        for (const sockaddr_in& c : ps.candidates)
+        for (const sockaddr_storage& c : ps.candidates)
         {
             if (!random_bytes(ping.tx.data(), ping.tx.size()))
                 continue;
@@ -1597,7 +1639,7 @@ void node_run::disco_tick()
         reconcile();
 }
 
-void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
+void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
 {
     noise::key sender{};
     disco::message m;
@@ -1637,7 +1679,7 @@ void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
                     char took[32];
                     std::snprintf(took, sizeof took, "%.1f", ms);
                     answer(vp->ticket, true, "pong from " + p->name + " (" + block_text(p->v4, false) + ") via " +
-                                                 (from ? "direct " + endpoint_text(reinterpret_cast<const sockaddr_storage&>(*from))
+                                                 (from ? "direct " + endpoint_text(*from)
                                                        : std::string("the relay")) +
                                                  " in " + took + " ms\n");
                     m_verb_pings.erase(vp);
@@ -1646,14 +1688,21 @@ void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
             if (sent == ps.pending.end() || !from)
                 break;
             ++m_c.disco_pongs;
-            const sockaddr_in way = sent->to;
+            const sockaddr_storage way = sent->to;
+            if (m.src.ss_family == way.ss_family)
+                observed(way, m.src);
             const uint32_t rtt = static_cast<uint32_t>(std::max<int64_t>(0, mono_us() - sent->at_us));
             ps.pending.erase(sent);
-            ps.unanswered = 0;
-            // The first way that answers is taken, and a later one only when it answers faster by a margin.
-            const bool better = !ps.confirmed || (rtt + 1000 < ps.rtt_us && std::memcmp(&way, &ps.way, sizeof way) != 0);
+            const bool same = std::memcmp(&way, &ps.way, sizeof way) == 0;
+            // Only the way in use answering keeps it; another way's pongs do not hide that it went quiet.
+            if (same || !ps.confirmed)
+                ps.unanswered = 0;
+            // The first way that answers is taken, and a later one when it answers faster by a margin or the one in
+            // use has missed two rounds.
+            const bool better = !ps.confirmed || (!same && (rtt + 1000 < ps.rtt_us || ps.unanswered >= 2));
             if (better)
             {
+                ps.unanswered = 0;
                 if (!ps.confirmed)
                     ++m_c.directs_found;
                 ps.confirmed = true;
@@ -1681,9 +1730,10 @@ void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
             {
                 if (sent >= 8)
                     break;
-                if (e.ss_family != AF_INET || !random_bytes(ping.tx.data(), ping.tx.size()))
+                if ((e.ss_family != AF_INET && !(e.ss_family == AF_INET6 && m_raw.has_v6())) ||
+                    !random_bytes(ping.tx.data(), ping.tx.size()))
                     continue;
-                const auto& to = reinterpret_cast<const sockaddr_in&>(e);
+                const sockaddr_storage& to = e;
                 ps.pending.push_back({ping.tx, to, mono_us()});
                 if (ps.pending.size() > 32)
                     ps.pending.erase(ps.pending.begin());

@@ -14,6 +14,7 @@
 #   * a hub reached directly: with --hub, the other node's kernel sends to the hub's own address, not a loopback shim
 #   * a credential of another network taken: a node whose credential names another key never links
 #   * a one-time key taken twice: the second node to use it is refused, and says so
+#   * disco over IPv4 alone: with IPv4 closed to a peer's WireGuard port, no direct way to it over IPv6
 #   * a node that dies taking the network with it: kill -9 of its worker leaves the interface and its peers, and the
 #     worker that comes back takes it over with no peer changed; a ping goes through after
 #   * a stranger trying handshakes without end: past ten refusals its address is answered 429 before any key work,
@@ -202,8 +203,26 @@ check "a one-time key used twice is refused" '"$BIN" d peers | head -1 | grep -q
 check "and it says why" 'grep -q "was used, revoked or expired" "$SOCKETLEY_DLOG"'
 "$BIN" remove d >/dev/null 2>&1
 
-# ─── a hub is reached directly ───
+# ─── a direct way over IPv6, where IPv4 is closed to WireGuard ───
+# The addresses come while the nodes run, so they are reported as the kernel tells of them.
 nft delete table inet blockudp; inb nft delete table inet blockudp
+ip addr add fd00:9::1/64 dev vb0 nodad
+inb ip addr add fd00:9::2/64 dev vb1 nodad
+inb nft add table inet v4block
+inb nft add chain inet v4block in '{ type filter hook input priority -200 ; }'
+inb nft add rule inet v4block in meta nfproto ipv4 udp dport 41642 drop
+v6way=""
+for _ in $(seq 1 60); do
+    "$BIN" a peers 2>/dev/null | grep -P "^b\t.*\tdirect\t\[fd00:9::2\]:41642\t" >/dev/null && v6way=1 && break
+    sleep 1
+done
+check "with IPv4 closed to b's WireGuard port, a finds the way to b over IPv6" '[ -n "$v6way" ]' \
+    "$("$BIN" a peers 2>&1 | tr '\n' '|'); $("$BIN" stats a | grep -E 'disco|direct' | tr '\n' ' '); $("$BIN" home show b 2>&1 | grep endpoint | tr '\n' ' '); $(grep -i 'raw\|direct' "$SOCKETLEY_DLOG" | tail -3)"
+reaches 10 "$AA" "$AB"; r=$?
+check "and a ping goes across it" '[ $r -eq 0 ]' "$(wg show sl-a endpoints 2>&1)"
+inb nft delete table inet v4block
+
+# ─── a hub is reached directly ───
 bcli stop b >/dev/null 2>&1
 bcli edit b --hub 10.9.0.2:41642 >/dev/null 2>&1
 bcli start b >/dev/null 2>&1

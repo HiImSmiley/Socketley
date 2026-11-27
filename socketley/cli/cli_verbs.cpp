@@ -148,6 +148,8 @@ constexpr verb verbs[] = {
      "group show <group> | delete <group> | reset <group> --topic <t> --to earliest|latest|<offset>|<time> | "
      "--shift <n> | --by <duration> [--execute]"},
     {"mesh", "nodes", "mesh", shape::name_verb_rest, {}, "nodes"},
+    {"mesh", "show", "mesh", shape::name_verb_rest, {}, "show <node>"},
+    {"mesh", "audit", "mesh", shape::name_verb_rest, {}, "audit [--since <duration>]"},
     {"mesh", "approve", "mesh", shape::name_verb_rest, {}, "approve <node>"},
     {"mesh", "expire", "mesh", shape::name_verb_rest, {}, "expire <node>"},
     {"mesh", "forget", "mesh", shape::name_verb_rest, {}, "forget <node>"},

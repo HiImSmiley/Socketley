@@ -18,6 +18,7 @@
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/net/udp_port.h"
+#include "../../shared/persist/appending_file.h"
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/said_once.h"
 

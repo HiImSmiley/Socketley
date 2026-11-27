@@ -34,6 +34,9 @@ public:
     // A socket of `protocol` (NETLINK_ROUTE, NETLINK_GENERIC...) asking for extended ACKs; false with `why`.
     bool open(int protocol, std::string& why);
     bool is_open() const { return m_fd >= 0 && !m_closing; }
+    // The kernel's messages to `group` (RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR...) handed to `notified` as they come.
+    bool subscribe(unsigned group, std::string& why);
+    each_fn notified;
     // `m` sent once those before it are answered, its sequence number set here and an ACK asked for unless it dumps.
     void ask(message m, each_fn each, done_fn done);
     // A transaction of several messages sent as one datagram (nf_tables' batches), all under one sequence number, an

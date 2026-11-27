@@ -1440,6 +1440,37 @@ std::string control_run::verb_nodes() const
     return out;
 }
 
+std::string control_run::verb_show(std::string_view name, bool& ok)
+{
+    const node_record* n = m_reg.node_by_name(name);
+    if (!n)
+    {
+        ok = false;
+        return "no node of this network is named " + std::string(name) + "\n";
+    }
+    const int64_t now = wall::now_sec();
+    const auto link = m_links.find(n->id);
+    std::string out = "id: " + std::to_string(n->id) + "\nname: " + n->name + "\naddress: " + block_text(n->v4, false) +
+                      "\naddress6: " + block_text(n->v6, false) + "\nuser: " + (n->user.empty() ? "-" : n->user) +
+                      "\ntags: " + (n->tags.empty() ? "-" : n->tags) + "\nstate: " +
+                      (!n->approved ? "pending"
+                       : (n->expires && n->expires <= now) ? "expired"
+                       : link != m_links.end() && !link->second.expired() ? "online"
+                                                                          : "offline") +
+                      "\nexpires: " +
+                      (n->expires ? std::to_string(std::max<int64_t>(0, n->expires - now) / 86400) + "d" : std::string("never")) +
+                      "\nkey: " + key_text(n->node) + "\n";
+    if (!n->hub.empty())
+        out += "hub: " + n->hub + "\n";
+    // Where it says it is reached, and where its link comes from: what a peer tries for a direct way.
+    if (const auto e = m_endpoints.find(n->id); e != m_endpoints.end())
+        for (const std::string& ep : e->second)
+            out += "endpoint: " + ep + "\n";
+    if (const auto o = m_observed.find(n->id); o != m_observed.end())
+        out += "observed: " + o->second + "\n";
+    return out;
+}
+
 std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
 {
     const auto refuse = [&](std::string why) {
