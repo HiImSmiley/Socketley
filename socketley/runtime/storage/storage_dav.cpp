@@ -2825,114 +2825,54 @@ void storage_run::dav_purge(const std::shared_ptr<conn>& c, std::string bucket)
 
 void storage_run::dav_trash(const std::shared_ptr<conn>& c, std::string bucket, std::string prefix)
 {
-    if (!app_allowed(c, "GET", bucket, {}, "versions"))
-    {
-        app_reply(c, 403, "Access denied.\n");
-        return;
-    }
-    // A key whose newest version is a delete marker is in the trash, with the version behind the marker to restore.
-    struct walk
-    {
-        std::weak_ptr<conn> who;
-        std::string bucket, out, key;
-        version_query q;
-        size_t found{0};
-        bool deleted{false}, first{true};
-        // Each page's answer holds the walk, so it lives exactly as long as a page is outstanding.
-        std::weak_ptr<walk> self;
-        std::function<void()> page;
-    };
-    auto w = std::make_shared<walk>();
-    w->who = c;
-    w->bucket = std::move(bucket);
-    w->q.prefix = std::move(prefix);
-    w->out = "[";
-    w->self = w;
-    walk* raw = w.get();
-    w->page = [this, raw]()
-    {
-        m_node.list_versions(raw->bucket, raw->q, [this, raw, hold = raw->self.lock()](st s, version_page p)
-        {
-            for (const version_item& it : p.items)
-            {
-                if (it.prefix)
-                    continue;
-                if (it.latest)
-                {
-                    // A marker with nothing behind it still closes its entry before the next key.
-                    if (raw->deleted)
-                        raw->out += ",\"size\":0}";
-                    raw->key = it.key;
-                    // A marker a rename left (moved_to_extra) names where the file went: it is not in the trash.
-                    raw->deleted = is_delete_marker(it.meta) && moved_to_of(it.meta).empty();
-                    if (raw->deleted)
-                    {
-                        raw->out += raw->first ? "{" : ",{";
-                        raw->first = false;
-                        raw->out += "\"key\":\"" + socketley::json::escape(it.key) + "\",\"deleted\":\"" +
-                                    iso8601(it.meta.mtime_ms) + "\"";
-                    }
-                    continue;
-                }
-                // The first version behind a marker is what a restore brings back.
-                if (raw->deleted && it.key == raw->key && !is_delete_marker(it.meta))
-                {
-                    raw->out += ",\"size\":" + std::to_string(it.meta.size) + "}";
-                    raw->deleted = false;
-                    ++raw->found;
-                }
-            }
-            if (s == st::ok && p.truncated && !p.items.empty() && raw->found < listing_max)
-            {
-                raw->q.key_marker = p.items.back().key;
-                raw->q.version_marker = std::string(version_id_of(p.items.back().meta));
-                raw->page();
-                return;
-            }
-            // A marker with nothing behind it on the last page still closes its entry.
-            if (raw->deleted)
-                raw->out += ",\"size\":0}";
-            raw->out += "]";
-            if (auto cc = raw->who.lock(); cc && !cc->dead)
-            {
-                if (s == st::ok)
-                    app_reply(cc, 200, std::move(raw->out), "application/json");
-                else
-                    app_reply(cc, s == st::no_such_bucket ? 404 : 500, "The versions could not be listed.\n");
-            }
-        });
-    };
-    raw->page();
-}
-
-void storage_run::dav_restore(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
-{
-    if (!app_allowed(c, "DELETE", bucket, key, "versionId"))
-    {
-        app_reply(c, 403, "Access denied.\n");
-        return;
-    }
-    // The key sorts first among those it is a prefix of, so its newest version leads the page.
-    version_query q;
-    q.prefix = key;
-    q.max_keys = 1;
+    // The file layer's trash (fs_versions: storage_backing::trash_as), as the recycle view of the drives has it.
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
     std::weak_ptr<conn> weak = c;
-    m_node.list_versions(bucket, q, [this, weak, bucket, key](st s, version_page p)
+    m_fs_backing->trash_as(c, std::move(bucket), std::move(prefix), listing_max,
+                           [this, weak](fs::fs_err e, std::vector<storage_backing::trashed> found)
     {
         auto cc = weak.lock();
         if (!cc || cc->dead)
             return;
-        if (s != st::ok || p.items.empty() || p.items.front().key != key || !p.items.front().latest ||
-            !is_delete_marker(p.items.front().meta))
+        if (e != fs::fs_err::ok)
         {
-            app_reply(cc, 409, "The file is not in the trash.\n");
+            if (e == fs::fs_err::access)
+                app_reply(cc, 403, "Access denied.\n");
+            else
+                app_reply(cc, e == fs::fs_err::not_found ? 404 : 500, "The versions could not be listed.\n");
             return;
         }
-        m_store.remove_version(bucket, key, std::string(version_id_of(p.items.front().meta)), [this, weak](remove_result rr)
+        std::string out = "[";
+        for (const storage_backing::trashed& t : found)
         {
-            if (auto c2 = weak.lock(); c2 && !c2->dead)
-                app_reply(c2, rr.status == st::ok ? 204 : 500);
-        });
+            out += out.size() > 1 ? ",{" : "{";
+            out += "\"key\":\"" + socketley::json::escape(t.key) + "\",\"deleted\":\"" + iso8601(t.deleted_ms) +
+                   "\",\"size\":" + std::to_string(t.size) + "}";
+        }
+        out += "]";
+        app_reply(cc, 200, std::move(out), "application/json");
+    });
+}
+
+void storage_run::dav_restore(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    std::weak_ptr<conn> weak = c;
+    m_fs_backing->restore_trashed_as(c, std::move(bucket), std::move(key), [this, weak](fs::fs_err e)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (e == fs::fs_err::ok)
+            app_reply(cc, 204);
+        else if (e == fs::fs_err::access)
+            app_reply(cc, 403, "Access denied.\n");
+        else if (e == fs::fs_err::not_found)
+            app_reply(cc, 409, "The file is not in the trash.\n");
+        else
+            app_reply(cc, 500);
     });
 }
 

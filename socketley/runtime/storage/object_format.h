@@ -781,6 +781,14 @@ std::string encode_object_header_carrying(std::string_view key, const object_met
 // `m`'s fs fields as fs_extra holds them (no streams), false for none.
 // The named stream kept in the header's fs part rather than the stream area, and in the fs meta extra too.
 inline constexpr std::string_view header_stream_afp = "AFP_AfpInfo";
+// Windows' mark of a downloaded file (its zone, some 26 bytes), which Explorer and Office ask of every file they open:
+// in the header too while it is that small; with the URLs a browser may add it outgrows the slot and is a stream.
+inline constexpr std::string_view header_stream_zone = "Zone.Identifier";
+// Whether a named stream of `size` bytes is kept in the header's fs part (share_P76 fs_xattr: very small streams).
+inline constexpr bool header_stream(std::string_view name, size_t size)
+{
+    return (name == header_stream_afp && size <= 64) || (name == header_stream_zone && size <= 128);
+}
 bool fs_fields_of(const object_meta& m, decoded_header::fs_fields& fs);
 // fs_extra set to `fs` without its streams (removed when nothing is left).
 void set_fs_extra(object_meta& m, const decoded_header::fs_fields& fs);

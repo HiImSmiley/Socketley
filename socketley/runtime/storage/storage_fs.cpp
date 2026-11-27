@@ -4376,6 +4376,13 @@ fs::version_entry version_of_item(const version_item& it)
 
 // The versions under a prefix a page at a time, `each` told every item until it says stop or `limit` items were seen,
 // `done` once with how the walk ended.
+// Whether a key whose newest version is `m` is in the trash (the recycle view, WebDAV's ?trash): a delete marker,
+// unless a rename left it, which names where the file went (moved_to_extra).
+bool in_trash(const object_meta& m)
+{
+    return is_delete_marker(m) && moved_to_of(m).empty();
+}
+
 struct version_walk
 {
     std::string bucket;
@@ -4641,6 +4648,119 @@ void storage_backing::read_version(const fs::who& w, const fs::share& s, std::st
     });
 }
 
+void storage_backing::trash_as(std::shared_ptr<conn> c, std::string bucket, std::string prefix, size_t max,
+                               std::function<void(fs::fs_err, std::vector<trashed>)> cb)
+{
+    if (!m_run.app_allowed(c, "GET", bucket, {}, "versions"))
+    {
+        cb(fs::fs_err::access, {});
+        return;
+    }
+    struct state
+    {
+        std::vector<trashed> out;
+        bool open{false};
+    };
+    auto stt = std::make_shared<state>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = std::move(bucket);
+    wk->q.prefix = std::move(prefix);
+    wk->limit = 4 * max + 1000;
+    wk->each = [stt, max](const version_item& it)
+    {
+        if (it.prefix)
+            return true;
+        if (it.latest)
+        {
+            stt->open = in_trash(it.meta);
+            if (stt->open)
+            {
+                if (stt->out.size() >= max)
+                    return false;
+                stt->out.push_back({it.key, it.meta.mtime_ms, 0, {}});
+            }
+            return true;
+        }
+        // The first version behind the markers is what a restore brings back.
+        if (stt->open && it.key == stt->out.back().key && !is_delete_marker(it.meta))
+        {
+            stt->out.back().size = it.meta.size;
+            stt->out.back().version_id = std::string(version_id_of(it.meta));
+            stt->open = false;
+        }
+        return true;
+    };
+    wk->done = [stt, cb](st r) { cb(err_of(r), std::move(stt->out)); };
+    walk_versions(m_run, wk);
+}
+
+void storage_backing::restore_trashed_as(std::shared_ptr<conn> c, std::string bucket, std::string key,
+                                         std::function<void(fs::fs_err)> cb)
+{
+    if (!m_run.app_allowed(c, "DELETE", bucket, key, "versionId"))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    // The markers in front of the file's newest version, newest first; the key sorts first among those it is a
+    // prefix of, so its versions lead the walk.
+    struct state
+    {
+        std::vector<std::string> markers;
+        bool trashed{false}, done{false};
+    };
+    auto stt = std::make_shared<state>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = bucket;
+    wk->q.prefix = key;
+    wk->limit = 10000;
+    wk->each = [stt, key](const version_item& it)
+    {
+        if (it.prefix || it.key != key)
+            return it.key < key || it.prefix;
+        if (it.latest)
+            stt->trashed = in_trash(it.meta);
+        if (!stt->trashed || stt->done)
+            return false;
+        if (is_delete_marker(it.meta))
+            stt->markers.push_back(std::string(version_id_of(it.meta)));
+        else
+            stt->done = true;
+        return !stt->done;
+    };
+    wk->done = [this, stt, bucket, key, cb](st r)
+    {
+        if (r != st::ok || !stt->trashed)
+        {
+            cb(r != st::ok ? err_of(r) : fs::fs_err::not_found);
+            return;
+        }
+        // Oldest marker first, so the file is in the trash until the last of them is gone.
+        auto next = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> wnext = next;
+        *next = [this, stt, bucket, key, cb, wnext]()
+        {
+            auto self = wnext.lock();
+            if (stt->markers.empty())
+            {
+                cb(fs::fs_err::ok);
+                return;
+            }
+            const std::string id = stt->markers.back();
+            stt->markers.pop_back();
+            m_run.m_store.remove_version(bucket, key, id, [cb, self](remove_result rr)
+            {
+                if (rr.status != st::ok)
+                    cb(err_of(rr.status));
+                else if (self)
+                    (*self)();
+            });
+        };
+        (*next)();
+    };
+    walk_versions(m_run, wk);
+}
+
 void storage_backing::removed(const fs::who& w, const fs::share& s, std::string folder,
                               std::function<void(fs::fs_err, std::vector<std::pair<std::string, fs::version_entry>>)> cb)
 {
@@ -4675,8 +4795,7 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
         if (it.latest)
         {
             stt->key = it.key;
-            // A marker a rename left names where the file went: it was not removed.
-            stt->deleted = is_delete_marker(it.meta) && moved_to_of(it.meta).empty();
+            stt->deleted = in_trash(it.meta);
             return true;
         }
         if (stt->deleted && it.key == stt->key && !is_delete_marker(it.meta))
@@ -5272,8 +5391,8 @@ void storage_backing::read_stream_as(std::shared_ptr<conn> c, std::string bucket
             cb(fs::fs_err::access, {});
             return;
         }
-        // AFP_AfpInfo is kept in the header (its fs part), where a listing sees it too.
-        if (name == header_stream_afp)
+        // AFP_AfpInfo and a small Zone.Identifier are kept in the header (its fs part), which the stat just read.
+        if (name == header_stream_afp || name == header_stream_zone)
         {
             decoded_header::fs_fields fs;
             if (fs_fields_of(m, fs))
@@ -5307,10 +5426,21 @@ void storage_backing::write_stream_as(std::shared_ptr<conn> c, std::string bucke
         cb(fs::fs_err::access);
         return;
     }
-    if (name == header_stream_afp && data.size() <= 64)
+    if (header_stream(name, data.size()))
     {
-        // Into the header's fs part, as set_basics writes it; the stream area's copy, from before, goes.
-        m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, name, data = std::move(data), remove, cb](
+        // Into the header's fs part, as set_basics writes it; the stream area's copy, from before, goes. The file's id
+        // is the index's (a stat), as every other stream call takes it: an open's header gives a renamed file the id
+        // of its new name, under which the area's copy is not found.
+        m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, data = std::move(data), remove, cb](
+                                                     st sr, const object_meta& sm) mutable
+        {
+        if (sr != st::ok)
+        {
+            cb(err_of(sr));
+            return;
+        }
+        const uint64_t fid = file_id_of(sm, s.bucket, key);
+        m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, name, fid, data = std::move(data), remove, cb](
                                                         open_result o) mutable
         {
             if (o.fd >= 0)
@@ -5330,13 +5460,13 @@ void storage_backing::write_stream_as(std::shared_ptr<conn> c, std::string bucke
             ch.who   = m_run.origin_of(*c);
             if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
                 live->take_fs(fs);
-            const uint64_t fid = file_id_of(o.meta, s.bucket, key);
             m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, s, fid, name, cb](st r, std::string)
             {
                 if (r == st::ok)
                     m_run.stream_put(s.bucket, fid, name, {}, true, [](st) {});
                 cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
             });
+        });
         });
         return;
     }
@@ -5349,13 +5479,38 @@ void storage_backing::write_stream_as(std::shared_ptr<conn> c, std::string bucke
             return;
         }
         const uint64_t fid = file_id_of(m, s.bucket, key);
-        if (remove)
-            m_run.stream_put(s.bucket, fid, name, {}, true, [cb](st r2) { cb(err_of(r2)); });
-        else
-            m_run.stream_put(s.bucket, fid, name, std::move(data), false, [cb](st r2)
+        const auto put = [this, s, fid, name, remove, cb](std::string bytes)
+        {
+            if (remove)
+                m_run.stream_put(s.bucket, fid, name, {}, true, [cb](st r2) { cb(err_of(r2)); });
+            else
+                m_run.stream_put(s.bucket, fid, name, std::move(bytes), false, [cb](st r2)
+                {
+                    cb(r2 == st::too_large ? fs::fs_err::too_large : err_of(r2));
+                });
+        };
+        // A stream that outgrew the header (a Zone.Identifier with its URLs) leaves it: a read looks there first.
+        decoded_header::fs_fields fs;
+        if ((name == header_stream_afp || name == header_stream_zone) && fs_fields_of(m, fs) &&
+            std::any_of(fs.streams.begin(), fs.streams.end(), [&name](const auto& x) { return x.first == name; }))
+        {
+            erase_if(fs.streams, [&name](const auto& x) { return x.first == name; });
+            header_change ch;
+            ch.what  = header_change::kind::fs;
+            ch.value = encode_fs_part(fs);
+            if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+                live->take_fs(fs);
+            m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
+                                        [put, cb, data = std::move(data)](st r2, std::string) mutable
             {
-                cb(r2 == st::too_large ? fs::fs_err::too_large : err_of(r2));
+                if (r2 != st::ok)
+                    cb(err_of(r2));
+                else
+                    put(std::move(data));
             });
+            return;
+        }
+        put(std::move(data));
     });
 }
 

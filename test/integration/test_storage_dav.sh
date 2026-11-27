@@ -16,7 +16,7 @@
 #   * a library deleted with its contents taking a file, and then itself,
 #     that a policy denies deleting
 #   * a versioned bucket's deleted file missing from its trash, or not brought
-#     back by a restore
+#     back by a restore; one deleted twice left behind its second marker
 #   * the interface not served, or served without its content policy
 #   * a browser at the root reading S3's XML refusal rather than being
 #     sent to the interface, or an S3 request being sent there instead
@@ -302,6 +302,10 @@ check "a restore is 204" "$(code -u "$A" -X POST "$U/~dav/docs/t/keep.txt?restor
 check "and brings back the last version" "$(curl -s -u "$A" "$U/~dav/docs/t/keep.txt")" v2
 check "which leaves the trash" "$(curl -s -u "$A" "$U/~dav/docs/?trash")" "[]"
 check "a file not in the trash is 409" "$(code -u "$A" -X POST "$U/~dav/docs/t/keep.txt?restore")" 409
+# Deleted twice (S3 puts a second marker over the first): one restore takes both away, as the drives' recycle does.
+s3 -o /dev/null -X DELETE "$U/docs/t/keep.txt"; s3 -o /dev/null -X DELETE "$U/docs/t/keep.txt"
+check "a file deleted twice is in the trash once" "$(curl -s -u "$A" "$U/~dav/docs/t/?trash" | grep -o keep.txt | wc -l)" 1
+check "and one restore brings it back" "$(code -u "$A" -X POST "$U/~dav/docs/t/keep.txt?restore") $(curl -s -u "$A" "$U/~dav/docs/t/keep.txt")" "204 v2"
 
 # The web interface.
 check "the interface is served" "$(code "$U/~ui/")" 200

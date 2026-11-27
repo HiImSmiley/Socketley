@@ -75,6 +75,21 @@ public:
                       std::function<void(fs::fs_err, uint32_t)> cb);
     void stage_as(std::shared_ptr<conn> c, const fs::share& s, const fs::who& w, std::string key, bool keep,
                   std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb);
+    // fs_versions for a caller already judged (WebDAV's ?trash and ?restore): every file under `prefix` whose newest
+    // version is a delete marker no rename left, with when it was deleted and the version a restore brings back (its
+    // size; none behind the marker: size 0, no id), at most `max`; and such a file made its latest again, every
+    // marker in front of that version taken away (not_found for a file that is not in the trash).
+    struct trashed
+    {
+        std::string key;
+        int64_t     deleted_ms{0};
+        uint64_t    size{0};
+        std::string version_id;
+    };
+    void trash_as(std::shared_ptr<conn> c, std::string bucket, std::string prefix, size_t max,
+                  std::function<void(fs::fs_err, std::vector<trashed>)> cb);
+    void restore_trashed_as(std::shared_ptr<conn> c, std::string bucket, std::string key,
+                            std::function<void(fs::fs_err)> cb);
     void read_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
                         std::function<void(fs::fs_err, std::string)> cb);
     void write_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,

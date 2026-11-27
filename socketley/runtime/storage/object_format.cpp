@@ -1658,9 +1658,9 @@ bool fs_fields_of(const object_meta& m, decoded_header::fs_fields& fs)
 void set_fs_extra(object_meta& m, const decoded_header::fs_fields& fs)
 {
     decoded_header::fs_fields bare = fs;
-    // Only the streams a listing shows something of ride along: AFP_AfpInfo, the Finder's 60 bytes (colors, tags,
-    // types), which a Mac's listing carries per entry (AAPL READ_DIR_ATTR).
-    erase_if(bare.streams, [](const auto& st) { return st.first != header_stream_afp || st.second.size() > 64; });
+    // Only the streams kept in the header ride along: AFP_AfpInfo, the Finder's 60 bytes (colors, tags, types), which
+    // a Mac's listing carries per entry (AAPL READ_DIR_ATTR), and a small Zone.Identifier.
+    erase_if(bare.streams, [](const auto& st) { return !header_stream(st.first, st.second.size()); });
     bare.file_id = 0;
     erase_if(m.extra, [](const auto& e) { return e.first == fs_extra; });
     if (bare.empty())
