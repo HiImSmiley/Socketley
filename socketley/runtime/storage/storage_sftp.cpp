@@ -333,7 +333,8 @@ void storage_run::sftp_host_cert()
     // day before its thirty days run out; an idp without --ssh-ca says so, and the host key alone serves.
     const std::string idp(m_owner.get_idp());
     const std::string domains(m_owner.get_domain());
-    if (!m_sftp || idp.empty() || domains.empty() || m_store.shard() != 0)
+    // Every shard asks for its own: a connection lands on any of them, and all hold the one host key.
+    if (!m_sftp || idp.empty() || domains.empty())
         return;
     const int64_t now = wall::now_sec();
     if (m_sftp->cert_until > now + 86400 || now - m_sftp->cert_asked < 600)
