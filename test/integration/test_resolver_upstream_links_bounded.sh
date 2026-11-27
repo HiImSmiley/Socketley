@@ -73,7 +73,7 @@ LAB_TLD_EXTRA=$(for k in $(seq 0 59); do for i in $(seq 1 10); do
 lab_env
 export SOCKETLEY_DNS_TRUST_ANCHOR="$T/anchor"
 daemon_start "$BIN"
-lab_up "$T" signed || { echo "  FATAL: the lab did not come up"; exit 2; }
+lab_up "$T" signed || { echo "  FATAL: the lab did not come up"; "$BIN" ps 2>&1 | head -8; tail -5 "$SOCKETLEY_DLOG"; exit 2; }
 # `it` resolves from the lab's root and validates.
 "$BIN" create dns it -p 5300 --bind 127.0.0.1 --recursion local -s >/dev/null 2>&1 || bad "a resolver is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 lab_wait 127.0.0.1 5300

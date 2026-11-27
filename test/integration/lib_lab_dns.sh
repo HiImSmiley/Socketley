@@ -50,7 +50,9 @@ lab_resolv_conf() {
 
 lab_wait() {
     local a=$1 p=$2 kind=${3:-udp} i
-    for i in $(seq 1 100); do
+    # Until it listens, half a minute at most: a loaded machine took more than the ten seconds this once gave, and a
+    # lab that was only slow read as one that never came up.
+    for i in $(seq 1 300); do
         if [ "$kind" = udp ]; then ss -lun 2>/dev/null | grep -q "$a:$p " && return 0
         else ss -ltn 2>/dev/null | grep -q "$a:$p " && return 0; fi
         sleep 0.1
@@ -126,9 +128,14 @@ EOF
 
 # The DS record runtime $1 signs its zone with, in the RFC 3597 form a parent's zone file takes.
 lab_ds_rr() {
-    local line owner tag alg dt hex
-    line=$("$BIN" dnssec "$1" 2>/dev/null | awk '$3 == "DS" && $1 == "'"$2"'" {print; exit}')
-    read -r owner _ _ tag alg dt hex <<<"$line"
+    local line owner tag alg dt hex i
+    # Asked until the runtime has signed its zone and says the DS: its port is bound before its keys are there.
+    for i in $(seq 1 300); do
+        line=$("$BIN" dnssec "$1" 2>/dev/null | awk '$3 == "DS" && $1 == "'"$2"'" {print; exit}')
+        read -r owner _ _ tag alg dt hex <<<"$line"
+        [ -n "$hex" ] && break
+        sleep 0.1
+    done
     [ -n "$hex" ] || return 1
     printf '%s IN DS \\# %d %04x%02x%02x%s\n' "$owner" $((4 + ${#hex} / 2)) "$tag" "$alg" "$dt" "$hex"
 }
@@ -162,7 +169,12 @@ lab_up() {
     "$BIN" create dns labroot -p 53 --bind 127.0.0.40 --zone "$d/root.zone" $sec --proxy none --rrl 0 -s >/dev/null 2>&1
     lab_wait 127.0.0.40 53 || return 1
     if [ -n "$sec" ]; then
-        "$BIN" dnssec labroot 2>/dev/null | awk '$3 == "DS" && $1 == "."' > "$d/anchor"
+        local i
+        for i in $(seq 1 300); do
+            "$BIN" dnssec labroot 2>/dev/null | awk '$3 == "DS" && $1 == "."' > "$d/anchor"
+            [ -s "$d/anchor" ] && break
+            sleep 0.1
+        done
         [ -s "$d/anchor" ] || return 1
     fi
     return 0
