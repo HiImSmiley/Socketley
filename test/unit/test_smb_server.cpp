@@ -3565,6 +3565,7 @@ TEST_CASE("a LOGOFF that ends a waiting LOCK runs the rest of that LOCK's compou
     CHECK(compound_statuses(a, {{cmd::logoff, off}, {cmd::logoff, off, true}}) == st{status::success, status::success});
     file_id again;
     CHECK(a.create("w.bin", disp_open, 0, again) == status::user_session_deleted);
+}
 
 TEST_CASE("a new file's AlSi is the allocation its open's queries answer, as its CREATE's answer says it")
 {
@@ -3629,7 +3630,6 @@ TEST_CASE("a file a handle writes has its last write's time on that handle, and 
     REQUIRE(h.status == status::success);
     REQUIRE(body.size() >= 32);
     CHECK(g64(body, 24) == ::socketley::fs::filetime_of_ms(1005000));
-}
 
 TEST_CASE("a READ's answer inside a compound is padded to eight bytes before the answer after it (smbtorture "
           "smb2.compound.compound-padding)")
@@ -3682,4 +3682,22 @@ TEST_CASE("a CHANGE_NOTIFY with related requests behind it in its compound is IN
     CHECK(compound_statuses(c, {{cmd::create, create_body("docs", disp_open)}, {cmd::change_notify, nt, true},
                                 {cmd::close, close_related_body(), true}}) ==
           st{status::success, status::internal_error, status::success});
+}
+
+TEST_CASE("a file set to be removed has no link left in FileStandardInformation (smbtorture smb2.setinfo)")
+{
+    client c;
+    signed_in(c, "files");
+    file_id f;
+    REQUIRE(c.create("gone-soon.txt", disp_create, 0, f) == status::success);
+    std::string info;
+    REQUIRE(c.query_info(f, info_file, fi_standard, info) == status::success);
+    REQUIRE(info.size() >= 22);
+    CHECK(g32(info, 16) == 1);
+    REQUIRE(c.set_delete(f) == status::success);
+    REQUIRE(c.query_info(f, info_file, fi_standard, info) == status::success);
+    // Before, one link beside DeletePending.
+    CHECK(g32(info, 16) == 0);
+    CHECK(info[20] == 1);
+    REQUIRE(c.close(f) == status::success);
 }

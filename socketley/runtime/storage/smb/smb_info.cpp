@@ -178,7 +178,8 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
     {
         put64(out, e.directory ? 0 : e.basics.allocation);
         put64(out, e.directory ? 0 : e.basics.end_of_file);
-        put32(out, 1);
+        // A file set to be removed has no link left (MS-FSCC 2.4.41 as Windows fills it; smbtorture smb2.setinfo).
+        put32(out, e.delete_pending ? 0 : 1);
         out += static_cast<char>(e.delete_pending ? 1 : 0);
         out += static_cast<char>(e.directory ? 1 : 0);
         put16(out, 0);
