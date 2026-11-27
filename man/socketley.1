@@ -26211,10 +26211,13 @@ A node: carries to the internet what those who choose it send, once an admin or
 .B autoApprovers.exitNode
 approves it.
 .TP
-.BI \-\-exit\-node " node"
+.BI \-\-exit\-node " node\fR[\fB,\fInode\fR...]"
 A node: everything it sends leaves through that node, but what goes to the
 coordination and the network itself; the network the machine stands in is not
 reached meanwhile.
+Up to four names: the nearest of them that is online, by the round trip disco
+measures, and the next when it is gone; one in use gives way only to another
+nearer by a fifth and two milliseconds.
 A machine whose
 .B net.ipv4.conf.all.rp_filter
 is 1 (strict) drops what the exit node sends back; the node says so, and

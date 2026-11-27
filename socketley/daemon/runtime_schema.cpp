@@ -292,7 +292,7 @@ constexpr row rows[] = {
     {"--advertise-routes", "N", "list", "Routes offered", "The prefixes behind this node it carries for the network, once an admin approves them.", "Mesh", {}, "192.168.10.0/24"},
     {"--accept-routes", "N", "switch", "Take routes", "The node takes the routes other nodes offer.", "Mesh"},
     {"--advertise-exit-node", "N", "switch", "Exit node", "The node carries to the internet what those who choose it send, once an admin approves it.", "Mesh"},
-    {"--exit-node", "N", "text", "Through exit node", "The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile.", "Mesh", {}, "home"},
+    {"--exit-node", "N", "text", "Through exit node", "The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile.", "Mesh", {}, "home"},
     {"--flow-logs", "N", "switch", "Flow logs", "The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way.", "Mesh"},
     {"--anycast", "N", "list", "Anycast", "Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address.", "Mesh", {}, "fleetdns"},
     {"--exit-node-lan", "N", "switch", "LAN beside exit node", "With an exit node in use, the network the machine stands in is still reached directly: the printer in the room.", "Mesh"},

@@ -103,9 +103,9 @@ A router leaves the sources of what it carries as they are, for two sites that r
 
 A node: carries to the internet what those who choose it send, once an admin or **autoApprovers.exitNode** approves it.
 
-### `--exit-node node`
+### `--exit-node node[,node...]`
 
-A node: everything it sends leaves through that node, but what goes to the coordination and the network itself; the network the machine stands in is not reached meanwhile. A machine whose **net.ipv4.conf.all.rp_filter** is 1 (strict) drops what the exit node sends back; the node says so, and **rp_filter=2** lets it in.
+A node: everything it sends leaves through that node, but what goes to the coordination and the network itself; the network the machine stands in is not reached meanwhile. Up to four names: the nearest of them that is online, by the round trip disco measures, and the next when it is gone; one in use gives way only to another nearer by a fifth and two milliseconds. A machine whose **net.ipv4.conf.all.rp_filter** is 1 (strict) drops what the exit node sends back; the node says so, and **rp_filter=2** lets it in.
 
 ### `--exit-node-lan`
 

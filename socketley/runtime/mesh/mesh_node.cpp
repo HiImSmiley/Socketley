@@ -565,6 +565,7 @@ void node_run::tick()
         say_flows(now);
     if (m_rekey_at && now >= m_rekey_at && m_link && m_state == state::running && !m_passing)
         rekey();
+    choose_exit(now);
     // An edit's --exit-node, taken with the next pass.
     if ((m_exit_seen != m_owner.get_exit_node() || m_exit_lan_seen != m_owner.get_exit_node_lan()) && !m_passing)
     {
@@ -1036,12 +1037,62 @@ sockaddr_storage node_run::endpoint_for(const peer_info& p)
 const peer_info* node_run::exit_peer() const
 {
     const std::string_view want = m_owner.get_exit_node();
-    if (want.empty() || !m_have_map)
+    if (want.empty() || want == "none" || !m_have_map)
         return nullptr;
-    for (const peer_info& p : m_map.peers)
-        if (p.exit && !p.member && p.name == want)
-            return &p;
-    return nullptr;
+    // The one chosen among those named while it still is one of them; else the first named that is.
+    const peer_info* first = nullptr;
+    for (std::string_view list = want; !list.empty();)
+    {
+        const std::string_view name = trim_blanks(take_item(list));
+        for (const peer_info& p : m_map.peers)
+            if (p.exit && !p.member && p.name == name)
+            {
+                if (p.id == m_exit_choice)
+                    return &p;
+                if (!first)
+                    first = &p;
+            }
+    }
+    return first;
+}
+
+void node_run::choose_exit(int64_t now)
+{
+    const std::string_view want = m_owner.get_exit_node();
+    if (want.find(',') == std::string_view::npos || !m_have_map || now - m_exit_chosen_at < 5)
+        return;
+    m_exit_chosen_at = now;
+    // A named exit node's round trip: a direct way's as disco measured it, a relayed one counted as far.
+    const auto rtt_of = [&](const peer_info& p) -> uint64_t {
+        const auto it = m_paths.find(p.id);
+        return it != m_paths.end() && it->second.confirmed ? it->second.rtt_us : 10'000'000;
+    };
+    const peer_info* now_on = nullptr;
+    const peer_info* best = nullptr;
+    for (std::string_view list = want; !list.empty();)
+    {
+        const std::string_view name = trim_blanks(take_item(list));
+        for (const peer_info& p : m_map.peers)
+            if (p.exit && !p.member && p.online && p.name == name)
+            {
+                if (p.id == m_exit_choice)
+                    now_on = &p;
+                if (!best || rtt_of(p) < rtt_of(*best))
+                    best = &p;
+            }
+    }
+    // The one in use is left for another only when that one is nearer by a fifth and two milliseconds, so two exit
+    // nodes about as far do not take turns.
+    if (!best || best->id == m_exit_choice ||
+        (now_on && rtt_of(*best) + 2000 + rtt_of(*now_on) / 5 >= rtt_of(*now_on)))
+        return;
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": exit node " + best->name + " now, " +
+              std::to_string(rtt_of(*best) / 1000) + " ms away" +
+              (now_on ? " where " + now_on->name + " is " + std::to_string(rtt_of(*now_on) / 1000) + " ms" : std::string()))
+                 .c_str());
+    m_exit_choice = best->id;
+    ++m_c.exit_changes;
+    reconcile();
 }
 
 std::string node_run::exit_text() const
@@ -1049,9 +1100,11 @@ std::string node_run::exit_text() const
     if (m_owner.get_advertise_exit_node())
         return "offered";
     const std::string want(m_owner.get_exit_node());
-    if (want.empty())
+    if (want.empty() || want == "none")
         return "-";
-    return want + (m_exit_on ? "" : exit_peer() ? " (not yet set)" : " (not approved as one, or not of this network)");
+    const peer_info* p = exit_peer();
+    const std::string name = p && want.find(',') != std::string::npos ? p->name : want;
+    return name + (m_exit_on ? "" : p ? " (not yet set)" : " (not approved as one, or not of this network)");
 }
 
 void node_run::exit_rules(bool on)
@@ -1364,7 +1417,7 @@ void node_run::pass_step()
                         exit_rules(true);
                     m_exit_on = want;
                     LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": " +
-                              (want ? "everything goes through the exit node " + std::string(m_owner.get_exit_node())
+                              (want ? "everything goes through the exit node " + exit_peer()->name
                                     : std::string("nothing goes through an exit node any more"))).c_str());
                 }
             }
@@ -2400,6 +2453,7 @@ std::string node_run::stats() const
                    a += (a.empty() ? "" : ",") + block_text(b);
                return a.empty() ? std::string("-") : a;
            }() + "\nanycast_changes:" + std::to_string(m_c.anycast_changes) +
+           "\nexit_changes:" + std::to_string(m_c.exit_changes) +
            "\ncert:" + (m_cert_state.empty() ? std::string("-") : m_cert_state) + "\ncerts:" + std::to_string(m_c.certs) +
            "\nbirthdays:" + std::to_string(m_c.birthdays) + "\nbirthday_found:" + std::to_string(m_c.birthday_found) +
            "\nprobes_refused:" + std::to_string(m_c.probes_refused) +

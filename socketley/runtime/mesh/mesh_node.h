@@ -241,6 +241,10 @@ private:
     std::vector<ip_block> m_anycast_up;
     int64_t m_anycast_looked{0};
     std::string m_anycast_said;
+    // Of several --exit-node names, the one in use, and when the choice was last looked at.
+    uint32_t m_exit_choice{0};
+    int64_t m_exit_chosen_at{0};
+    void choose_exit(int64_t now);
     // The name the coordination last sent a certificate for, or why it sent none.
     std::string m_cert_state;
     void look_anycast(int64_t now);
@@ -417,7 +421,7 @@ private:
 
     struct counters
     {
-        uint64_t anycast_changes{0}, certs{0}, birthdays{0}, birthday_found{0}, probes_refused{0}, probes_heard{0};
+        uint64_t anycast_changes{0}, exit_changes{0}, certs{0}, birthdays{0}, birthday_found{0}, probes_refused{0}, probes_heard{0};
         uint64_t netmaps{0}, netlink_errors{0}, passes{0}, filter_changes{0}, filter_errors{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
             disco_pongs{0}, directs_found{0}, directs_lost{0}, stun_asked{0}, stun_answered{0};
     } m_c;

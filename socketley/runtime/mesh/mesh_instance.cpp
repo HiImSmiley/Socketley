@@ -203,8 +203,15 @@ std::string mesh_instance::config_refusal() const
     if (m_advertise_exit_node && !m_exit_node.empty())
         return "mesh: --advertise-exit-node and --exit-node do not go together; a node that carries everything sends "
                "its own through no other\n";
-    if (!m_exit_node.empty() && socketley::mesh::label_of(m_exit_node) != m_exit_node)
-        return "mesh: --exit-node takes a node's name in the network, as socketley <mesh> peers lists it\n";
+    if (!m_exit_node.empty() && m_exit_node != "none")
+    {
+        size_t names = 0;
+        for (std::string_view list = m_exit_node; !list.empty(); ++names)
+            if (const std::string_view n = socketley::trim_blanks(socketley::take_item(list));
+                n.empty() || socketley::mesh::label_of(n) != n || names >= 4)
+                return "mesh: --exit-node takes a node's name in the network, as socketley <mesh> peers lists it, or "
+                       "up to four, a comma between each, the nearest of which is used\n";
+    }
     if (!m_hub.empty() && !socketley::wg::is_endpoint(m_hub))
         return "mesh: --hub takes the host:port static members reach this node at\n";
     return {};
