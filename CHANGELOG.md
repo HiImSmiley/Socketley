@@ -51,6 +51,12 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- A runtime's commands (`mqtt-sessions`, a stream's, a mail's or an idp's verbs, `db-query`) are taken again after
+  one of them ran into its bound: the worker's slot stayed taken, and every later one was answered "busy with
+  another command; ask again" until the worker was started anew.
+- The cluster directory no longer grows for good: the file of a node that wrote none for an hour and what its crashes
+  left are removed, and a file there is read to 4 MiB at most.
+- An idp's account snapshot takes its name only after the journal that holds its latest changes is on the disk.
 - **`WATCH` sees every writer**: `EXEC` committed over a key written through the line protocol (`socketley send`, a
   server with `--cache`, another runtime, a follower's stream), by the cache's own script, or taken by its TTL or
   the memory limit, because only a RESP command marked a watched key; two line-protocol clients never aborted each
@@ -303,6 +309,10 @@ file holding one keeps the lines read before it, as any refused file does.
   directory is the daemon's user's or the restore made it; a root not there yet is made in a top-level data directory
   or on a file system of its own. What it leaves is named, as before. A data directory that is root's while the
   daemon is not must be given to the daemon's user before a restore fills it.
+
+- **`socketley login` sends no sign-in over plain http to another machine**: an idp address given as `http://`
+  was taken for any host, and so were the token and device endpoints the idp names, so the device code and the
+  tokens crossed the network in the clear. `http://` is taken for this machine only now, as `mesh join` does.
 
 - **A script reaches no runtime but a cache through `socketley.cache.command`**:
   it sent any bytes to any runtime, so a script could ask a storage runtime for
@@ -907,6 +917,14 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Changed
 
+- **`stats` and `ps --json` say what a client changed a moment ago**: they asked the daemon's copy of a worker's
+  figures, published at most every 250 ms, so a count read right after a client's request was the one of before.
+  The daemon asks the workers when the command is given and waits a tenth of a second at most; a worker that does not
+  answer in time is read from the copy, with `figures_age_ms` saying how old it is.
+- **A journal damaged in its middle refuses the start**: a cache, an idp, a search index or a stream whose journal
+  holds a record that does not read *with whole records after it* no longer starts on what came before it and cuts
+  the rest away; the log names the file, the byte and the `truncate -s` that goes on without what follows. A tail
+  with nothing whole after it, the write a crash tore, is cut as before.
 - A raft WAL and a stream's segment once it is in the tier's bucket let go of the page cache: written with
   RWF_DONTCACHE where the filesystem takes it (Linux 6.14), else dropped once synced or uploaded. Data read only at
   a recovery, or from the bucket, no longer pushes out what is read. The tier writes the pieces it reads into its
