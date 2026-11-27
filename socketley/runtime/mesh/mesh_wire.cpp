@@ -186,7 +186,7 @@ enum welcome_field : uint16_t
     w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun
 };
 enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound };
-enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi };
+enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi, i_member };
 enum peer_field : uint16_t
 {
     p_id = 1, p_name, p_key, p_v4, p_v6, p_endpoint, p_route, p_hub, p_user, p_tags, p_member, p_online, p_keepalive,
@@ -344,6 +344,8 @@ std::string encode(const netmap& m)
         x.u8(i_proto, a.proto);
         x.u16(i_lo, a.lo);
         x.u16(i_hi, a.hi);
+        if (a.member)
+            x.u32(i_member, a.member);
         w.bytes(n_inbound, inner);
     }
     return o;
@@ -438,6 +440,7 @@ bool decode(std::string_view b, netmap& out)
                     case i_proto: ok = take_u8(u, a.proto); break;
                     case i_lo: ok = take_u16(u, a.lo); break;
                     case i_hi: ok = take_u16(u, a.hi); break;
+                    case i_member: ok = take_u32(u, a.member); break;
                     default: break;
                 }
                 if (!ok)

@@ -12,6 +12,7 @@
 #   * resolved not told the interface's server, its domain and no default route, or told on --no-dns
 #   * a resolvectl that fails taken as done: the node saying it was told
 #   * a rename not followed: the new name not answered
+#   * every node sent a netmap for a change that is not its own: three netmaps for a rename two nodes see
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -102,9 +103,15 @@ check "and its stub answers all the same" '[ "$(dig +time=2 +tries=1 +short "@$A
 check "mesh status says where names are answered" '"$BIN" mesh status --node a | grep -q "^# dns \*.home.internal answered on $AA"' \
     "$("$BIN" mesh status --node a 2>&1 | head -4)"
 
+u0=$("$BIN" stats home | sed -n 's/^map_updates://p')
 "$BIN" home rename b bee >/dev/null 2>&1
 until_answer bee.home.internal A "$AB"; r=$?
 check "a rename is answered under the new name" '[ $r -eq 0 ]' "$(q bee.home.internal)"
+
+sleep 1.5
+u1=$("$BIN" stats home | sed -n 's/^map_updates://p')
+check "the rename costs a netmap for the two nodes that see another name, none for the renamed one" '[ $((u1 - u0)) -eq 2 ]' \
+    "$u0 -> $u1; $("$BIN" stats home | grep map_)"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

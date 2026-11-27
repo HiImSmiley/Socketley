@@ -4,6 +4,8 @@
 # configuration once and reaching the network through a hub, with wg-quick standing in for a phone's app.
 #
 # What each check would catch:
+#   * a policy a static member cannot hold itself not held by its hub: a port of the member no rule names reached
+#     through the hub, or the member's own packets to another node dropped at the hub
 #   * a configuration wg-quick does not take: `wg-quick up` on what `member add` printed, and `wg setconf` on what
 #     `wg-quick strip` makes of it
 #   * the hub not given the member as a peer, or the member not given the hub: a ping from the member's address to the

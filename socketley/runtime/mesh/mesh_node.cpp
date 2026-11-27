@@ -915,20 +915,40 @@ void node_run::pass_step()
         {
             // The policy's inbound rules, held in nftables; a change only, and the table removed once none is in force.
             const bool want = m_have_map && m_map.filtered;
-            std::vector<nft::allow> wanted = want ? filter_wanted() : std::vector<nft::allow>{};
-            const auto same = [](const std::vector<nft::allow>& a, const std::vector<nft::allow>& b) {
-                return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const nft::allow& x, const nft::allow& y) {
-                           return x.proto == y.proto && x.lo == y.lo && x.hi == y.hi && x.src.family == y.src.family &&
-                                  x.src.bits == y.src.bits && std::memcmp(x.src.addr, y.src.addr, 16) == 0;
-                       });
+            std::vector<nft::allow> wanted = want ? filter_wanted(0) : std::vector<nft::allow>{};
+            // A hub holds its static members' rules for them, each member a pair of sets of its own.
+            std::vector<nft::forwarded> members;
+            if (want)
+                for (const peer_info& p : m_map.peers)
+                    if (p.member && members.size() < 256)
+                        members.push_back({p.v4, p.v6, filter_wanted(p.id)});
+            // What the table is to hold, as text, so a netmap that changes nothing of it changes nothing in the kernel.
+            std::string key;
+            const auto add = [&](const std::vector<nft::allow>& v) {
+                for (const nft::allow& x : v)
+                    key += block_text(x.src) + " " + std::to_string(x.proto) + " " + std::to_string(x.lo) + "-" +
+                           std::to_string(x.hi) + ";";
             };
-            if (!m_filter_unknown && want == m_filter_set && (!want || same(wanted, m_filter_now)))
+            add(wanted);
+            for (const nft::forwarded& f : members)
+            {
+                key += "|" + block_text(f.v4) + " " + block_text(f.v6) + ":";
+                add(f.allowed);
+            }
+            if (!m_filter_unknown && want == m_filter_set && (!want || key == m_filter_key))
                 return next(0, {});
             size_t ack = 0;
-            std::vector<netlink::message> parts = want ? nft::replace_table(m_table_name, m_ifname, wanted, ack)
-                                                       : nft::delete_table(m_table_name, ack);
+            ip_block self4 = m_self.v4, self6 = m_self.v6;
+            self4.bits = 32;
+            self6.bits = 128;
+            std::vector<netlink::message> parts =
+                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6)
+                     : nft::delete_table(m_table_name, ack);
+            size_t rules = wanted.size();
+            for (const nft::forwarded& f : members)
+                rules += f.allowed.size();
             m_netfilter.ask_batch(std::move(parts), ack,
-                                  [this, next, want, wanted = std::move(wanted)](int err, const std::string& text) mutable {
+                                  [this, next, want, rules, key = std::move(key)](int err, const std::string& text) mutable {
                                       if (err < 0)
                                       {
                                           ++m_c.filter_errors;
@@ -943,7 +963,8 @@ void node_run::pass_step()
                                       m_filter_error.clear();
                                       m_filter_unknown = false;
                                       m_filter_set = want;
-                                      m_filter_now = std::move(wanted);
+                                      m_filter_key = std::move(key);
+                                      m_filter_rules = want ? rules : 0;
                                       ++m_c.filter_changes;
                                       next(0, {});
                                   });
@@ -981,11 +1002,13 @@ void node_run::write_whois()
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the whois file could not be written: " + why).c_str());
 }
 
-std::vector<nft::allow> node_run::filter_wanted() const
+std::vector<nft::allow> node_run::filter_wanted(uint32_t member) const
 {
     std::vector<nft::allow> out;
     for (const inbound_rule& r : m_map.inbound)
     {
+        if (r.member != member)
+            continue;
         // A rule that names no protocol is TCP, UDP and SCTP on its ports, and a ping from any source a rule lets in.
         if (r.proto == 0)
             for (const uint8_t p : {uint8_t{6}, uint8_t{17}, uint8_t{132}})
@@ -1315,7 +1338,7 @@ std::string node_run::stats() const
            "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) +
            "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
-           "\nfilter_rules:" + std::to_string(m_filter_now.size()) + "\nfilter_changes:" + std::to_string(m_c.filter_changes) +
+           "\nfilter_rules:" + std::to_string(m_filter_rules) + "\nfilter_changes:" + std::to_string(m_c.filter_changes) +
            "\nfilter_errors:" + std::to_string(m_c.filter_errors) +
            "\nfirewall:" + (m_firewall.empty() ? std::string("none") : m_firewall) + "\nlinked:" + (m_link ? "1" : "0") +
            "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
@@ -1393,12 +1416,12 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
         if (v == "status")
         {
             out += "# linked " + std::string(m_link ? "yes" : "no") + ", policy " +
-                   (m_filter_set ? "held (" + std::to_string(m_filter_now.size()) + " rules in nftables)"
+                   (m_filter_set ? "held (" + std::to_string(m_filter_rules) + " rules in nftables)"
                     : m_have_map && m_map.filtered ? "NOT held: " + m_filter_error
                                                    : std::string("none, every peer let in")) +
                    "\n# firewall " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n# dns " +
                    (m_dns.is_open() ? "*." + m_dns.suffix_text() + " answered on " + m_dns_on : std::string("not yet answered")) +
-                   ", systemd-resolved " + m_resolved + "\n";
+                   ", systemd-resolved " + m_resolved + "\n# nat " + nat_text() + "\n";
         }
         out += "NAME\tADDRESS\tPATH\tENDPOINT\tHANDSHAKE\tRX\tTX\n";
         for (const peer_info& p : m_map.peers)

@@ -24,6 +24,14 @@ struct allow
     uint16_t hi{65535};
 };
 
+// A static member the interface forwards to, and what it lets in: its hub holds that for it.
+struct forwarded
+{
+    ip_block v4;
+    ip_block v6;
+    std::vector<allow> allowed;
+};
+
 // The prerouting priority the chain takes: after conntrack (-200), before DNAT (-100), so it sees the address and
 // port a member asked for, before Docker turns them into a container's.
 inline constexpr int32_t chain_priority = -150;
@@ -31,8 +39,13 @@ inline constexpr int32_t chain_priority = -150;
 // The transaction that makes `table` hold exactly the chain for `ifname`: established and related traffic let in,
 // new connections only when a set holds their source, protocol and port, everything else from the interface dropped,
 // every other interface left alone. `parts[ack]` is the message to ask an ACK on.
+//
+// A hub gives its `members` and its own addresses: what goes to a member is let through by the member's sets alone,
+// and what a member sends to another node is let through to it, which holds its own rules.
 std::vector<netlink::message> replace_table(std::string_view table, std::string_view ifname,
-                                            const std::vector<allow>& allowed, size_t& ack);
+                                            const std::vector<allow>& allowed, size_t& ack,
+                                            const std::vector<forwarded>& members = {}, const ip_block& self4 = {},
+                                            const ip_block& self6 = {});
 // The transaction that removes `table` where it is, and is no error where it is not.
 std::vector<netlink::message> delete_table(std::string_view table, size_t& ack);
 

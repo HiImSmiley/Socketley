@@ -175,7 +175,7 @@ private:
     struct counters
     {
         uint64_t registrations{0}, refused{0}, handshakes_failed{0}, netmaps{0}, netmap_bytes{0}, relay_packets{0},
-            relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0};
+            relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0}, netmaps_unchanged{0};
     } m_c;
 };
 

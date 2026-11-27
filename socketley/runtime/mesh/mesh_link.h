@@ -60,6 +60,10 @@ public:
     // Stream messages held for the far side's credit, and whether a netmap was skipped while they waited.
     size_t queued() const { return m_pending.size(); }
     bool netmap_owed{false};
+    // The netmap it was last sent, its serial apart, as its length and hash: one that says the same is not sent again.
+    uint64_t netmap_hash{0};
+    size_t netmap_size{0};
+    bool netmap_sent{false};
     uint64_t datagrams_dropped{0};
     uint64_t datagrams_in{0};
     uint64_t datagrams_out{0};

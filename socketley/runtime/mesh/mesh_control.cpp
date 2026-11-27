@@ -477,11 +477,13 @@ std::string control_run::stats() const
            "\nnodes_expired:" + std::to_string(expired) + "\nmembers_static:" + std::to_string(m_reg.members.size()) +
            "\npreauth_keys:" + std::to_string(m_reg.keys.size()) + "\nmap_sessions:" + std::to_string(m_links.size()) +
            "\nmap_updates:" + std::to_string(m_c.netmaps) + "\nmap_bytes:" + std::to_string(m_c.netmap_bytes) +
+           "\nmap_unchanged:" + std::to_string(m_c.netmaps_unchanged) +
            "\nregistrations:" + std::to_string(m_c.registrations) + "\nregistrations_refused:" +
            std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
            "\nrelay_packets:" + std::to_string(m_c.relay_packets) + "\nrelay_bytes:" + std::to_string(m_c.relay_bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
            "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
+           "\naudit_events:" + std::to_string(m_audit_events) +
            "\npolicy:" + (m_policy.in_force() ? "in-force" : "none") +
            "\nstun:" + (m_stun_port ? std::to_string(m_stun_port) : std::string("off")) +
            "\nstun_answers:" + std::to_string(m_stun_answers) + "\nstun_limited:" + std::to_string(m_stun_limited) +
@@ -1057,7 +1059,12 @@ netmap control_run::netmap_for(const node_record& self) const
     {
         m.filtered = true;
         for (const allowance& a : m_policy.inbound(me, all, ids))
-            m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi});
+            m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, 0});
+        // A static member filters nothing itself: its hub is told what the member lets in, and holds it for it.
+        for (const member_record& mem : m_reg.members)
+            if (mem.hub == self.id)
+                for (const allowance& a : m_policy.inbound(as_device(mem.id), all, ids))
+                    m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, mem.id});
     }
     m.domain = m_owner.get_domains().empty() ? std::string(m_owner.get_name()) + ".internal"
                                              : first_of(m_owner.get_domains());
@@ -1066,7 +1073,14 @@ netmap control_run::netmap_for(const node_record& self) const
         // A hub stays the way to its members, whom another node may reach though it reaches no port of the hub.
         const bool hub_of_reached = std::any_of(m_reg.members.begin(), m_reg.members.end(),
                                                 [&](const member_record& mem) { return mem.hub == n.id && visible(mem.id); });
-        if (n.id == self.id || !node_live(n, now) || (!visible(n.id) && !hub_of_reached))
+        // And a hub is given every node one of its own members reaches or is reached by, since it carries that.
+        const bool for_a_member = std::any_of(m_reg.members.begin(), m_reg.members.end(), [&](const member_record& mem) {
+            if (mem.hub != self.id || !m_policy.in_force())
+                return false;
+            const device d = as_device(mem.id), other = as_device(n.id);
+            return m_policy.reaches(d, other, all, ids) || m_policy.reaches(other, d, all, ids);
+        });
+        if (n.id == self.id || !node_live(n, now) || (!visible(n.id) && !hub_of_reached && !for_a_member))
             continue;
         peer_info p;
         p.id = n.id;
@@ -1135,9 +1149,21 @@ void control_run::send_netmaps()
             continue;
         }
         l.netmap_owed = false;
-        netmap none;
-        none.serial = m_serial;
-        const std::string body = encode(node_live(*n, now) ? netmap_for(*n) : none);
+        // What it would be told, its serial apart: a change that is not this node's costs it nothing.
+        netmap m = node_live(*n, now) ? netmap_for(*n) : netmap{};
+        m.serial = 0;
+        const std::string same = encode(m);
+        const uint64_t hash = keyed_hash(same);
+        if (l.netmap_sent && l.netmap_size == same.size() && l.netmap_hash == hash)
+        {
+            ++m_c.netmaps_unchanged;
+            continue;
+        }
+        l.netmap_sent = true;
+        l.netmap_size = same.size();
+        l.netmap_hash = hash;
+        m.serial = m_serial;
+        const std::string body = encode(m);
         l.send(kind::netmap, body);
         ++m_c.netmaps;
         m_c.netmap_bytes += body.size();

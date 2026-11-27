@@ -101,6 +101,8 @@ struct inbound_rule
     uint8_t proto{0};
     uint16_t lo{0};
     uint16_t hi{65535};
+    // The static member of this node, a hub, that the rule is for, by its id; 0 for the node itself.
+    uint32_t member{0};
 };
 
 struct netmap

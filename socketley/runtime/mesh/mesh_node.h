@@ -130,16 +130,21 @@ private:
 
     netlink::nl_channel m_route;
     netlink::nl_channel m_generic;
+    // The machine's links and addresses as they change, so the endpoints are reported again at the next tick.
+    netlink::nl_channel m_watch;
+    bool m_addresses_changed{false};
     // nf_tables, where the policy's inbound rules are held: the table's name, what it holds now, and whether it is
     // there; a filter the kernel refused is said once and tried again with the next change.
     netlink::nl_channel m_netfilter;
     std::string m_table_name;
-    std::vector<nft::allow> m_filter_now;
+    std::string m_filter_key;
+    size_t m_filter_rules{0};
     bool m_filter_set{false};
     bool m_filter_unknown{true};
     std::string m_filter_error;
     // The netmap's inbound rules as the table holds them: every protocol spelled out, ICMP from every source.
-    std::vector<nft::allow> filter_wanted() const;
+    // Those for this node itself (0), or for one of its static members by its id.
+    std::vector<nft::allow> filter_wanted(uint32_t member) const;
     // Another table's base chain at prerouting, input or forward whose policy drops holds mesh traffic back whatever
     // our table lets in, as nftables takes no table's accept for another's: found by a dump once a minute, and what
     // to do about it said in the log once and in stats and `mesh status`.

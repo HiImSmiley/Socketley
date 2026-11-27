@@ -295,24 +295,66 @@ void elements(std::vector<message>& out, std::string_view table, const char* set
     }
 }
 
-void lookup_rule(std::vector<message>& out, std::string_view table, std::string_view ifname, bool v6)
+// The packet's family, and then its destination when `dst` is given: the tests a rule for one member begins with.
+void family_and_dst(message& m, bool v6, const ip_block* dst)
+{
+    const uint8_t family = v6 ? NFPROTO_IPV6 : NFPROTO_IPV4;
+    meta(m, NFT_META_NFPROTO, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, &family, 1);
+    if (dst)
+    {
+        payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, v6 ? 16 : 4, NFT_REG_1);
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, dst->addr, v6 ? 16 : 4);
+    }
+}
+
+void lookup_rule(std::vector<message>& out, std::string_view table, std::string_view ifname, bool v6,
+                 const std::string& set, uint32_t set_id, const ip_block* dst = nullptr)
 {
     message m = rule_msg(table);
     const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
     from_interface(m, ifname);
-    const uint8_t family = v6 ? NFPROTO_IPV6 : NFPROTO_IPV4;
-    meta(m, NFT_META_NFPROTO, NFT_REG_1);
-    cmp(m, NFT_REG_1, NFT_CMP_EQ, &family, 1);
+    family_and_dst(m, v6, dst);
     // The concatenation, each part in a register of its own from NFT_REG32_00 on.
     const uint32_t addr_words = v6 ? 4 : 1;
     payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 8 : 12, v6 ? 16 : 4, NFT_REG32_00);
     meta(m, NFT_META_L4PROTO, NFT_REG32_00 + addr_words);
     payload(m, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2, NFT_REG32_00 + addr_words + 1);
     expr(m, "lookup", [&] {
-        m.attr_str(NFTA_LOOKUP_SET, v6 ? "allow6" : "allow4");
-        be32(m, NFTA_LOOKUP_SET_ID, v6 ? set6_id : set4_id);
+        m.attr_str(NFTA_LOOKUP_SET, set);
+        be32(m, NFTA_LOOKUP_SET_ID, set_id);
         be32(m, NFTA_LOOKUP_SREG, NFT_REG32_00);
     });
+    verdict(m, NF_ACCEPT);
+    m.nest_end(exprs);
+    out.push_back(std::move(m));
+}
+
+// iifname "<if>" <family> daddr <dst> drop: what no set of the member's let through.
+void drop_to(std::vector<message>& out, std::string_view table, std::string_view ifname, bool v6, const ip_block& dst)
+{
+    message m = rule_msg(table);
+    const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+    from_interface(m, ifname);
+    family_and_dst(m, v6, &dst);
+    verdict(m, NF_DROP);
+    m.nest_end(exprs);
+    out.push_back(std::move(m));
+}
+
+// iifname "<if>" <family> saddr <member> daddr != <self> accept: a member's packets to another node, which holds its
+// own rules; those to the hub itself fall to the hub's sets, before this.
+void accept_from(std::vector<message>& out, std::string_view table, std::string_view ifname, bool v6,
+                 const ip_block& member, const ip_block& self)
+{
+    message m = rule_msg(table);
+    const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+    from_interface(m, ifname);
+    family_and_dst(m, v6, nullptr);
+    payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 8 : 12, v6 ? 16 : 4, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, member.addr, v6 ? 16 : 4);
+    payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, v6 ? 16 : 4, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_NEQ, self.addr, v6 ? 16 : 4);
     verdict(m, NF_ACCEPT);
     m.nest_end(exprs);
     out.push_back(std::move(m));
@@ -321,7 +363,8 @@ void lookup_rule(std::vector<message>& out, std::string_view table, std::string_
 }   // namespace
 
 std::vector<message> replace_table(std::string_view table, std::string_view ifname, const std::vector<allow>& allowed,
-                                   size_t& ack)
+                                   size_t& ack, const std::vector<forwarded>& members, const ip_block& self4,
+                                   const ip_block& self6)
 {
     std::vector<message> out;
     out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
@@ -345,6 +388,16 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
     out.push_back(set_msg(table, "allow6", set6_id, true));
     elements(out, table, "allow4", set4_id, disjoint(allowed, AF_INET));
     elements(out, table, "allow6", set6_id, disjoint(allowed, AF_INET6));
+    // A pair of sets a member, named by its place: m0_4, m0_6, m1_4...
+    for (size_t i = 0; i < members.size(); ++i)
+    {
+        const std::string n4 = "m" + std::to_string(i) + "_4", n6 = "m" + std::to_string(i) + "_6";
+        const uint32_t id4 = static_cast<uint32_t>(3 + 2 * i), id6 = id4 + 1;
+        out.push_back(set_msg(table, n4.c_str(), id4, false));
+        out.push_back(set_msg(table, n6.c_str(), id6, true));
+        elements(out, table, n4.c_str(), id4, disjoint(members[i].allowed, AF_INET));
+        elements(out, table, n6.c_str(), id6, disjoint(members[i].allowed, AF_INET6));
+    }
     {
         // iifname "<if>" ct state established,related accept
         message m = rule_msg(table);
@@ -367,8 +420,30 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
         m.nest_end(exprs);
         out.push_back(std::move(m));
     }
-    lookup_rule(out, table, ifname, false);
-    lookup_rule(out, table, ifname, true);
+    // What goes to a member: its sets, then nothing.
+    for (size_t i = 0; i < members.size(); ++i)
+    {
+        const uint32_t id4 = static_cast<uint32_t>(3 + 2 * i);
+        if (members[i].v4.family == AF_INET)
+        {
+            lookup_rule(out, table, ifname, false, "m" + std::to_string(i) + "_4", id4, &members[i].v4);
+            drop_to(out, table, ifname, false, members[i].v4);
+        }
+        if (members[i].v6.family == AF_INET6)
+        {
+            lookup_rule(out, table, ifname, true, "m" + std::to_string(i) + "_6", id4 + 1, &members[i].v6);
+            drop_to(out, table, ifname, true, members[i].v6);
+        }
+    }
+    lookup_rule(out, table, ifname, false, "allow4", set4_id);
+    lookup_rule(out, table, ifname, true, "allow6", set6_id);
+    for (const forwarded& f : members)
+    {
+        if (f.v4.family == AF_INET && self4.family == AF_INET)
+            accept_from(out, table, ifname, false, f.v4, self4);
+        if (f.v6.family == AF_INET6 && self6.family == AF_INET6)
+            accept_from(out, table, ifname, true, f.v6, self6);
+    }
     {
         // iifname "<if>" drop
         message m = rule_msg(table);
