@@ -114,5 +114,5 @@ done
 FAIL=$((FAIL + new_red + now_green))
 echo "  $new_red red not on the list, $now_green on the list and green"
 # smbtorture's own words for every case, red and listed ones too, kept where SMBTORTURE_KEEP says.
-[ -n "${SMBTORTURE_KEEP:-}" ] && mkdir -p "$SMBTORTURE_KEEP" && cp "$T"/*.subunit "$SMBTORTURE_KEEP"/ 2>/dev/null
+[ -n "${SMBTORTURE_KEEP:-}" ] && mkdir -p "$SMBTORTURE_KEEP" && cp "$T"/*.subunit "$T"/*.err "$SMBTORTURE_KEEP"/ 2>/dev/null
 drive_done
