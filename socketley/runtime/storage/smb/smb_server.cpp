@@ -5348,11 +5348,14 @@ void connection::do_change_notify(const std::shared_ptr<work>& w, const header& 
         r(status::access_denied, {});
         return;
     }
-    // What a folder's open hears of is what its first request asked (the filter stays until the open closes); how
-    // deep, each request says.
+    // What a folder's open hears of, and how deep, is what its first request asked: filter and WATCH_TREE stay until
+    // the open closes, whatever a later request says (MS-SMB2 3.3.5.19 with MS-FSA 2.1.5.11: the open's notify state
+    // is made once; smbtorture smb2.notify.rec asks a tree first and one level after, and hears the tree's nine).
     if (!o->watch_asked)
+    {
         o->watch_filter = q.filter;
-    o->watch_tree = (q.flags & notify_watch_tree) != 0;
+        o->watch_tree = (q.flags & notify_watch_tree) != 0;
+    }
     // What came since the last answer is this one's at once.
     if (o->watch_ready && (!o->notify_events.empty() || o->notify_over))
     {

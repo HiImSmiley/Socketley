@@ -102,7 +102,9 @@ print("dav delete %s" % told(root, lambda: dav_delete("new.txt")))
 print("smb rename %s" % told(root, lambda: smb_rename("a.txt", "b.txt")))
 # A grandchild is no child: what is told is the child put after it.
 print("not tree %s" % told(root, lambda: (put("sub/deep.txt"), time.sleep(0.5), put("top.txt"))))
-print("tree %s" % told(root, lambda: put("sub/deep2.txt"), flags=ChangeNotifyFlags.SMB2_WATCH_TREE))
+# How deep an open hears is its first request's (as its filter): the tree is another open's watch.
+tree_root = folder(t)
+print("tree %s" % told(tree_root, lambda: put("sub/deep2.txt"), flags=ChangeNotifyFlags.SMB2_WATCH_TREE))
 # Changes between two requests are the next one's at once.
 put("between.txt")
 time.sleep(0.5)
