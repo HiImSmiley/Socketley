@@ -1500,6 +1500,52 @@ TEST_CASE("tls_hello: the name and the protocols a ClientHello asks for, from it
     CHECK_FALSE(read_hello(other, h));
 }
 
+TEST_CASE("tls_hello: a ClientHello cut over records or reads gathered whole, within its cap")
+{
+    using socketley::tls_hello::gathered;
+    socketley::tls_hello::hello h;
+    const std::string whole = client_hello("relay.example", {"h2"});
+    const auto gather = [](const std::string& d, size_t cap, std::string& one) {
+        return socketley::tls_hello::gather(reinterpret_cast<const uint8_t*>(d.data()), d.size(), cap, one);
+    };
+    std::string one;
+    // One record: the same bytes back.
+    REQUIRE(gather(whole, 16384, one) == gathered::whole);
+    CHECK(one == whole);
+    // The handshake split over two records, the second starting inside the hello's own head.
+    const std::string hs = whole.substr(5);
+    for (size_t cut : {size_t{2}, size_t{40}, hs.size() - 1})
+    {
+        std::string two("\x16\x03\x01", 3);
+        two += static_cast<char>(cut >> 8);
+        two += static_cast<char>(cut & 0xff);
+        two += hs.substr(0, cut);
+        two += std::string("\x16\x03\x03", 3);
+        two += static_cast<char>((hs.size() - cut) >> 8);
+        two += static_cast<char>((hs.size() - cut) & 0xff);
+        two += hs.substr(cut);
+        // Every prefix but the whole wants more; the whole is the hello as one record.
+        for (size_t n : {size_t{3}, size_t{5 + cut}, two.size() - 1})
+            CHECK(gather(two.substr(0, n), 16384, one) == gathered::more);
+        REQUIRE(gather(two, 16384, one) == gathered::whole);
+        REQUIRE(read_hello(one, h));
+        CHECK(h.sni == "relay.example");
+        CHECK(h.h2);
+    }
+    // Past the cap, a record of another type, a handshake that is no hello, a record of nothing: none of them.
+    CHECK(gather(whole, whole.size() - 10, one) == gathered::no);
+    std::string other = whole;
+    other[0] = 23;
+    CHECK(gather(other, 16384, one) == gathered::no);
+    other = whole;
+    other[5] = 2;
+    CHECK(gather(other, 16384, one) == gathered::no);
+    CHECK(gather(std::string("\x16\x03\x01\x00\x00", 5), 16384, one) == gathered::no);
+    // A hello whose own length says 20000 bytes is past a cap of 16 KiB however many records bring it.
+    std::string big("\x16\x03\x01\x00\x04\x01\x00\x4e\x20", 9);
+    CHECK(gather(big, 16384, one) == gathered::no);
+}
+
 TEST_CASE("filter: a list that is not trusted redirects nothing, however its $dnsrewrite is written")
 {
     filter_builder b;

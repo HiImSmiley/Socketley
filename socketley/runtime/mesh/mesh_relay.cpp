@@ -100,16 +100,14 @@ relay_run::~relay_run()
 
 std::string relay_run::url() const
 {
-    // Its own TLS on its port, under its first --domain where it has one.
+    // Under its first --domain on 443: through the entrance, which passes it through when it ends its own TLS, or on
+    // its own port 443. With none, on --bind and its port, in TLS with --tls.
     const std::string port = ":" + std::to_string(m_owner.get_port());
     std::string_view all = m_owner.get_domains();
     const std::string domain(trim_blanks(all.substr(0, all.find(','))));
-    if (m_owner.get_tls())
-        return "https://" + (domain.empty() ? std::string(m_owner.get_bind_address()) : domain) +
-               (m_owner.get_port() == 443 ? std::string() : port);
     if (!domain.empty())
         return "https://" + domain;
-    return "http://" + std::string(m_owner.get_bind_address()) + port;
+    return (m_owner.get_tls() ? "https://" : "http://") + std::string(m_owner.get_bind_address()) + port;
 }
 
 bool relay_run::start(std::string& why)

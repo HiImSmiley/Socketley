@@ -157,7 +157,7 @@ A relay: N processes on its port, each with its share of the nodes' links and DE
 
 ### `--tls`
 
-A relay: TLS on its own port, with **--cert** and **--key**, instead of an entrance in front of it; nodes reach it as **https://***domain***:***port* (its first **--domain**, or its **--bind**). Once a node's link or a DERP client is upgraded, the send key goes to the kernel (see **SOCKETLEY_KERNEL_TLS**). A coordination or a node refuses it: the coordination stands behind a proxy that ends TLS.
+A relay: TLS on its own port, with **--cert** and **--key**, or behind an entrance that passes its name through (see **--proxy**). Nodes reach it as **https://***domain* on 443 (its first **--domain**, through the entrance or on its own port 443), or as **https://***bind***:***port* without one. Once a node's link or a DERP client is upgraded, the send key goes to the kernel (see **SOCKETLEY_KERNEL_TLS**). A coordination or a node refuses it: the coordination stands behind a proxy that ends TLS.
 
 **Rules.** A rule names sources and destinations by user, group (of the file or of the idp), tag, host, address or range, autogroup:member, autogroup:self, autogroup:admin, autogroup:tagged and autogroup:internet, with ports and protocols. A node sees only the peers it may reach or that may reach it. A router lets through to its ranges, by source and port, what the rules give addresses within them.
 

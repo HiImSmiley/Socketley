@@ -2892,6 +2892,27 @@ def _h2_headers(sid, end_stream, fields):
     return _h2_frame(1, 0x04 | (0x01 if end_stream else 0), sid, block)
 
 
+def tlshello_seeds():
+    # A cut byte, then a connection's first bytes: a hello whole, cut over two records, cut over reads, past the cap.
+    rnd = "8d" * 32
+    sid = "5a" * 32
+    share = "77" * 32
+    out = {}
+    for label, sni, alpn in (("named", "relay.example", ["h2", "http/1.1"]), ("unnamed", "", []),
+                             ("acme", "derp.example", ["acme-tls/1"])):
+        rec = _tls_hello(sni, alpn, rnd, sid, share)
+        hs = rec[5:]
+        out[label + "_whole"] = bytes([0]) + rec
+        out[label + "_reads"] = bytes([7]) + rec
+        for cut in (2, 100, len(hs) - 1):
+            two = b"\x16\x03\x01" + struct.pack("!H", cut) + hs[:cut] + b"\x16\x03\x03" + struct.pack("!H", len(hs) - cut) + hs[cut:]
+            out["%s_records_%d" % (label, cut)] = bytes([0]) + two
+            out["%s_records_%d_reads" % (label, cut)] = bytes([33]) + two
+    out["past_cap"] = bytes([0]) + b"\x16\x03\x01\x00\x04\x01\x00\x4e\x20"
+    out["not_tls"] = bytes([0]) + b"GET / HTTP/1.1\r\n\r\n"
+    return out
+
+
 def doh_seeds():
     import base64
     b64 = base64.urlsafe_b64encode(_DOH_Q).decode().rstrip("=")
@@ -4572,6 +4593,7 @@ def main(argv):
                         ("meshpolicy", meshpolicy_seeds()),
                         ("portmap", portmap_seeds()),
                         ("meshnetmap", meshnetmap_seeds()),
+                        ("tlshello", tlshello_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),

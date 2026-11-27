@@ -183,6 +183,19 @@ std::string http_address(const runtime_instance& r)
            std::to_string(r.effective_port());
 }
 
+// Where the entrance passes a runtime's connections through as they came, empty for none: a runtime that ends its own
+// TLS on its own port, which its --tls says (a dns runtime's DoT and DoH are its own business).
+std::string pass_address(const runtime_instance& r)
+{
+    if (!r.get_tls() || r.get_type() == runtime_dns || r.web_port() != 0 || !r.get_listen_path().empty())
+        return {};
+    const std::string_view bind = r.get_bind_address();
+    const uint16_t port = r.effective_port() != 0 ? r.effective_port() : r.get_port();
+    if (port == 0)
+        return {};
+    return (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : std::string(bind)) + ":" + std::to_string(port);
+}
+
 }   // namespace
 
 std::string refusal(const runtime_instance& rt, const std::vector<const runtime_instance*>& others)
@@ -243,10 +256,34 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         else if (std::find(it->second.begin(), it->second.end(), box) == it->second.end())
             it->second.push_back(box);
     };
+    // Name -> where a runtime that ends its own TLS is passed through to.
+    std::vector<std::pair<std::string, std::vector<std::string>>> passes;
+    const auto add_pass = [&](const std::string& name, const std::string& addr)
+    {
+        auto it = std::find_if(passes.begin(), passes.end(), [&](const auto& r) { return r.first == name; });
+        if (it == passes.end())
+            passes.push_back({name, {addr}});
+        else if (std::find(it->second.begin(), it->second.end(), addr) == it->second.end())
+            it->second.push_back(addr);
+    };
     for (const runtime_instance* r : all)
     {
         if (!r || r == &entrance || !speaks_http(*r))
             continue;
+        if (const std::string pass = pass_address(*r); !pass.empty())
+        {
+            for (const auto& n : own(*r, /*with_buckets=*/false))
+            {
+                const bool relative = n.find('.') == std::string::npos ||
+                                      (n.starts_with("*.") && n.find('.', 2) == std::string::npos);
+                if (!relative)
+                    add_pass(n, pass);
+                else
+                    for (const auto& z : zones)
+                        add_pass(n + "." + z, pass);
+            }
+            continue;
+        }
         const std::string addr = http_address(*r);
         if (addr.empty())
             continue;
@@ -341,6 +378,16 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
     {
         std::sort(addrs.begin(), addrs.end());
         out += "route " + name;
+        for (const auto& a : addrs)
+            out += " " + a;
+        out += "\n";
+    }
+    // After the routes too: an entrance that does not know the line reaches none of these names, as before.
+    std::sort(passes.begin(), passes.end());
+    for (auto& [name, addrs] : passes)
+    {
+        std::sort(addrs.begin(), addrs.end());
+        out += "passthrough " + name;
         for (const auto& a : addrs)
             out += " " + a;
         out += "\n";

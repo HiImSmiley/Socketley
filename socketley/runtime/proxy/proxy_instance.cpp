@@ -2,6 +2,7 @@
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
 #include "proxy_instance.h"
+#include "../../shared/net/tls_hello.h"
 #include "../../shared/net/quic_relay.h"
 #include "../../shared/net/orderly_close.h"
 #include "../../shared/loop/blocking_write.h"
@@ -304,6 +305,7 @@ void proxy_client_connection::reset(int new_fd)
     ssl = nullptr;
     tls_state = tls_conn_none;
     hello_seen = false;
+    hello_buf.clear();
     tls_peer_closed = false;
     read_pending = false;
     write_pending = false;
@@ -3719,18 +3721,37 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
     std::string tls_plain;
     if (SOCKETLEY_UNLIKELY(conn->ssl != nullptr))
     {
-        // A ClientHello for a resolver that takes its connections whole goes to it as it came, unread by OpenSSL.
+        // A ClientHello for a name passed through goes to that runtime as it came, and one for a resolver that takes
+        // its connections whole goes to it, both unread by OpenSSL; a hello still cut short is waited for.
+        const char* feed = read_data;
+        size_t feed_len = static_cast<size_t>(cqe->res);
+        std::string gathered;
         if (!conn->hello_seen)
         {
+            if (!m_entrance_pass.empty() || !m_entrance_pass_wild.empty())
+            {
+                const pass_verdict v = pass_through(conn, fd, read_data, feed_len);
+                if (v != pass_verdict::not_ours)
+                {
+                    if (is_provided)
+                        m_loop->return_buf(BUF_GROUP_ID, buf_id);
+                    if (v == pass_verdict::more && !conn->read_pending && SOCKETLEY_UNLIKELY(!arm_read(fd, conn, drained)))
+                        close_pair(fd, conn->ex.backend_fd);
+                    return;
+                }
+                gathered.swap(conn->hello_buf);
+                feed = gathered.data();
+                feed_len = gathered.size();
+            }
             conn->hello_seen = true;
-            if (!m_entrance_doh.empty() && doh_hand_over(conn, fd, read_data, static_cast<size_t>(cqe->res)))
+            if (!m_entrance_doh.empty() && doh_hand_over(conn, fd, feed, feed_len))
             {
                 if (is_provided)
                     m_loop->return_buf(BUF_GROUP_ID, buf_id);
                 return;
             }
         }
-        tls_feed(conn, read_data, static_cast<size_t>(cqe->res));
+        tls_feed(conn, feed, feed_len);
         if (is_provided)
         {
             m_loop->return_buf(BUF_GROUP_ID, buf_id);
@@ -6151,6 +6172,8 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> exact;
     std::unordered_map<std::string, entrance_doh, string_hash, string_equal> doh;
     std::vector<std::pair<std::string, entrance_route>> wild;
+    std::unordered_map<std::string, entrance_route, string_hash, string_equal> pass_exact;
+    std::vector<std::pair<std::string, entrance_route>> pass_wild;
     std::vector<std::string> zones;
     std::unordered_map<std::string, std::string, string_hash, string_equal> smb;
     for (size_t p = 0; p < text.size();)
@@ -6201,11 +6224,13 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
                 doh[std::string(words[0])] = std::move(d);
             continue;
         }
-        if (!line.starts_with("route "))
+        // `passthrough <name> <addr>...`: a runtime that ends its own TLS, reached with the connection as it came.
+        const bool pass = line.starts_with("passthrough ");
+        if (!pass && !line.starts_with("route "))
             continue;   // a zone line, or one this version does not know
 
         std::vector<std::string_view> words;
-        for (size_t w = 6; w < line.size();)
+        for (size_t w = pass ? 12 : 6; w < line.size();)
         {
             const size_t sp = std::min(line.find(' ', w), line.size());
             if (sp > w)
@@ -6248,13 +6273,24 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
             continue;
 
         std::string name(words[0]);
-        if (name.starts_with("*."))
+        if (pass)
+        {
+            if (name.starts_with("*."))
+                pass_wild.emplace_back(name.substr(1), std::move(route));
+            else
+                pass_exact[std::move(name)] = std::move(route);
+        }
+        else if (name.starts_with("*."))
             wild.emplace_back(name.substr(1), std::move(route));
         else
             exact[std::move(name)] = std::move(route);
     }
     std::sort(wild.begin(), wild.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    std::sort(pass_wild.begin(), pass_wild.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    m_entrance_pass = std::move(pass_exact);
+    m_entrance_pass_wild = std::move(pass_wild);
     m_entrance_exact = std::move(exact);
     // A name's turn among its mailboxes carries over a table read again.
     for (auto& [name, d] : doh)
@@ -6266,6 +6302,80 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     m_entrance_smb = std::move(smb);
     if (m_entrance_auto_cert)
         entrance_certify();
+}
+
+proxy_instance::pass_verdict proxy_instance::pass_through(proxy_client_connection* conn, int fd, const char* data,
+                                                          size_t n)
+{
+    if (m_protocol != protocol_http || conn->h2_parent != nullptr || conn->h3s != nullptr || conn->write_pending ||
+        conn->ssl == nullptr)
+        return pass_verdict::not_ours;
+    conn->hello_buf.append(data, n);
+    std::string one;
+    switch (socketley::tls_hello::gather(reinterpret_cast<const uint8_t*>(conn->hello_buf.data()), conn->hello_buf.size(),
+                                         pass_hello_cap, one))
+    {
+        case socketley::tls_hello::gathered::more: return pass_verdict::more;
+        case socketley::tls_hello::gathered::no: return pass_verdict::not_ours;
+        case socketley::tls_hello::gathered::whole: break;
+    }
+    // No name, a CA's TLS-ALPN-01 validation (this side's certificate), or a name no line passes: this side's TLS.
+    socketley::tls_hello::hello h;
+    if (!socketley::tls_hello::read(reinterpret_cast<const uint8_t*>(one.data()), one.size(), h) || h.sni.empty() ||
+        h.acme || h.sni.size() > 253)
+        return pass_verdict::not_ours;
+    std::string name(h.sni);
+    for (char& c : name)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c | 0x20);
+    entrance_route* r = nullptr;
+    if (const auto it = m_entrance_pass.find(name); it != m_entrance_pass.end())
+        r = &it->second;
+    else
+        for (auto& [suffix, route] : m_entrance_pass_wild)
+            if (name.size() > suffix.size() && name.ends_with(suffix))
+            {
+                r = &route;
+                break;
+            }
+    if (r == nullptr || r->idx.empty())
+        return pass_verdict::not_ours;
+    const uint32_t idx = r->idx[r->next++ % r->idx.size()];
+    if (idx >= m_backends.size())
+        return pass_verdict::not_ours;
+    // OpenSSL has seen none of it: the session goes, and the bytes are the runtime's from the first.
+    tls_context::free_ssl(conn->ssl);
+    conn->ssl = nullptr;
+    conn->tls_state = tls_conn_none;
+    conn->hello_seen = true;
+    conn->ex.passthrough = true;
+    conn->ex.header_parsed = true;
+    conn->ex.awaiting_headers = false;
+    conn->ex.backend_idx = idx;
+    conn->ex.saved_request = std::move(conn->hello_buf);
+    conn->hello_buf.clear();
+    bool ours = false;
+    if (!connect_to_backend(conn, &m_backends[idx], &ours))
+    {
+        if (!ours)
+            note_backend_failure(conn);
+        close_pair(fd, -1);
+        return pass_verdict::passed;
+    }
+    // A tunnel's answer is the runtime's business, timed by nothing here.
+    clear_response_deadline(conn);
+    ++m_passed;
+    if (!conn->connect_pending && conn->ex.backend_fd >= 0 && conn->ex.backend_fd < MAX_FDS &&
+        m_conn_idx[conn->ex.backend_fd].side == conn_backend)
+    {
+        // A socket of the pool, already connected: the tunnel at once, the hello first.
+        m_conn_idx[conn->ex.backend_fd].backend->http_frame.switched_protocols = true;
+        forward_to_backend(conn, conn->ex.saved_request);
+        conn->ex.saved_request.clear();
+        if (!conn->closing && !conn->read_pending && SOCKETLEY_UNLIKELY(!arm_read(fd, conn, false)))
+            close_pair(fd, conn->ex.backend_fd);
+    }
+    return pass_verdict::passed;
 }
 
 void proxy_instance::entrance_certify()
@@ -10247,6 +10357,9 @@ void proxy_instance::handle_connect(struct io_uring_cqe* cqe, io_request* req)
     m_backend_count++;
     m_conn_idx[bfd].side = conn_backend;
     m_conn_idx[bfd].backend = ptr;
+    // A connection passed through is bytes from its first: its backend leg is the tunnel a 101 would have made.
+    if (SOCKETLEY_UNLIKELY(conn->ex.passthrough))
+        ptr->http_frame.switched_protocols = true;
 
     // Set up splice for TCP mode
     if (m_protocol == protocol_tcp && m_splice_enabled &&
@@ -10313,8 +10426,9 @@ void proxy_instance::handle_connect(struct io_uring_cqe* cqe, io_request* req)
     if (!conn->ex.saved_request.empty())
     {
         forward_to_backend(conn, conn->ex.saved_request);
-        // Kept while it may be sent again: by --retry, or once if the backend closes before answering.
-        if (m_mesh.retry_count <= 0 && !conn->ex.reissue_ok)
+        // Kept while it may be sent again: by --retry, or once if the backend closes before answering; a hello passed
+        // through goes once.
+        if ((m_mesh.retry_count <= 0 && !conn->ex.reissue_ok) || conn->ex.passthrough)
             conn->ex.saved_request.clear();
     }
 
@@ -11363,6 +11477,8 @@ std::string proxy_instance::stats_lines() const
     // Client connections handed to a resolver whole, only where one was.
     if (m_doh_handed > 0)
         st::put(out, "doh_handed", m_doh_handed);
+    if (m_passed > 0)
+        st::put(out, "passed_through", m_passed);
 
     // And the HTTP/3 endpoint's, on the same rule: only where something spoke it.
     if (m_h3t.conns > 0)

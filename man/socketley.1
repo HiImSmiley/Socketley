@@ -16754,6 +16754,26 @@ for no entrance. An entrance is a proxy without
 It routes each HTTP request, by the name the request asks for, to the runtime
 that has that name (see
 .BR "PROXY FLAGS" ).
+A runtime that ends its own TLS
+.RB ( \-\-tls
+with
+.B \-\-cert
+and
+.BR \-\-key )
+and has a
+.B \-\-domain
+is passed through instead, as nginx's ssl_preread does: the entrance reads the
+name in the ClientHello and nothing else, and the connection goes to that
+runtime's own port as it came, its TLS the runtime's own. The ClientHello is
+gathered over records and reads up to 16 KiB first. A hello with no name,
+another name, one past 16 KiB, or a CA's TLS\-ALPN\-01 validation is the
+entrance's own to answer.
+.B socketley stats
+counts the connections as
+.BR passed_through .
+Its table holds these as
+.BI "passthrough " "name address"
+lines.
 .IP
 .B create
 makes the entrance as this runtime's child. Its name is
@@ -26329,12 +26349,15 @@ A relay: TLS on its own port, with
 .B \-\-cert
 and
 .BR \-\-key ,
-instead of an entrance in front of it; nodes reach it as
-.BI https:// domain : port
-(its first
+or behind an entrance that passes its name through (see
+.BR \-\-proxy ).
+Nodes reach it as
+.BI https:// domain
+on 443 (its first
 .BR \-\-domain ,
-or its
-.BR \-\-bind ).
+through the entrance or on its own port 443), or as
+.BI https:// bind : port
+without one.
 Once a node's link or a DERP client is upgraded, the send key goes to the
 kernel (see
 .BR SOCKETLEY_KERNEL_TLS ).

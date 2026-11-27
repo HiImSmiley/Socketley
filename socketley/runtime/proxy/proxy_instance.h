@@ -192,6 +192,9 @@ struct proxy_exchange
     // The request in saved_request went whole onto a socket taken from
     // parking, so an answer that never starts may be asked for again.
     bool reissue_ok{false};
+    // The connection is passed through to a runtime's own TLS port (a `passthrough` line of the entrance's table):
+    // bytes from its first, never a request this side reads.
+    bool passthrough{false};
     bool backend_from_group{false};
     std::string backend_host;
     uint16_t backend_port{0};
@@ -328,6 +331,8 @@ struct alignas(64) proxy_client_connection
     tls_conn_state tls_state{tls_conn_none};
     // The first read was looked at for a ClientHello an entrance hands on whole (proxy_doh.cpp, doh_hand_over).
     bool hello_seen{false};
+    // A ClientHello gathered over reads and records, while it may yet be a name the entrance passes through.
+    std::string hello_buf;
     // The peer's close_notify, remembered rather than acted on, because the
     // read that carries it can carry the last request ahead of it.
     bool tls_peer_closed{false};
@@ -968,6 +973,13 @@ private:
     void entrance_certify();
     // The route for a host name, exact before wildcard; nullptr for none.
     entrance_route* entrance_find(std::string_view host);
+    // A ClientHello for a name of the table's `passthrough` lines: the connection goes to that runtime's own TLS port
+    // as it came, the hello first, and is relayed as bytes from there; `more` keeps the bytes for the next read, and
+    // `not_ours` leaves them all in hello_buf for this side's own TLS.
+    enum class pass_verdict : uint8_t { passed, more, not_ours };
+    pass_verdict pass_through(proxy_client_connection* conn, int fd, const char* data, size_t n);
+    // The most of a ClientHello gathered before it is this side's TLS's to answer.
+    static constexpr size_t pass_hello_cap = 16384;
     // proxy_doh.cpp: a resolver's DoH by its mailboxes, for a name the table's `doh` lines give. A request to
     // /dns-query whose DNS message is in hand goes to one as a message on a SOCK_SEQPACKET connection (doh_box.h) and
     // is answered here from the message that comes back; false relays it to the route as any other request.
@@ -1530,6 +1542,10 @@ private:
     // "*.ui.example.com" kept as ".ui.example.com", longest first, so the most
     // specific wildcard answers.
     std::vector<std::pair<std::string, entrance_route>> m_entrance_wild;
+    // The `passthrough` lines, exact names and wildcards (longest first), and the connections passed through.
+    std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_pass;
+    std::vector<std::pair<std::string, entrance_route>> m_entrance_pass_wild;
+    uint64_t m_passed{0};
     std::unordered_map<std::string, uint32_t, string_hash, string_equal> m_entrance_addr;
     std::optional<socketley::file_stamp> m_entrance_stamp;
     std::chrono::steady_clock::time_point m_entrance_checked{};

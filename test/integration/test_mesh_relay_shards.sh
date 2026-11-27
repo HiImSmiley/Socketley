@@ -103,13 +103,13 @@ out=$("$BIN" create mesh bad --mode node --to "$TO" --join "$K" --tls --cert "$T
 "$BIN" remove bad >/dev/null 2>&1
 check "--tls at a node is refused" '[ "$rc" -ne 0 ] && [[ "$out" == *"--tls is a relay"* ]]' "rc $rc: $out"
 
-"$BIN" create mesh r1 --mode relay --to "$TO" --join "$KR" -p "$PR" --domain relay.example --shards 2 \
+"$BIN" create mesh r1 --mode relay --to "$TO" --join "$KR" -p 443 --domain relay.example --shards 2 \
     --tls --cert "$T/r.pem" --key "$T/r.key" -s >/dev/null 2>&1
 for _ in $(seq 1 200); do [[ "$(each r1 state)" == *linked* ]] && [[ "$(each r1 state)" == *shard* ]] && break; sleep 0.1; done
 check "shard 0 joins the coordination and its sibling listens beside it" \
-    '[[ "$(each r1 state)" == *linked* ]] && [[ "$(each r1 state)" == *"shard "* ]] && [ "$(ss -ltn "sport = :$PR" | grep -c LISTEN)" -ge 2 ]' \
-    "state: $(each r1 state); $(ss -ltn "sport = :$PR")"
-check "and nodes are told it over TLS" '"$BIN" home relays | grep -qP "^r1\t.*\thttps://relay\.example:$PR\tlinked"' "$("$BIN" home relays 2>&1)"
+    '[[ "$(each r1 state)" == *linked* ]] && [[ "$(each r1 state)" == *"shard "* ]] && [ "$(ss -ltn "sport = :443" | grep -c LISTEN)" -ge 2 ]' \
+    "state: $(each r1 state); $(ss -ltn "sport = :443")"
+check "and nodes are told it over TLS" '"$BIN" home relays | grep -qP "^r1\t.*\thttps://relay\.example\tlinked"' "$("$BIN" home relays 2>&1)"
 
 "$BIN" create mesh a --mode node --to "$TO" --join "$K" --hostname a -p 41697 --no-dns -s >/dev/null 2>&1
 bcli create mesh b --mode node --to "$TO" --join "$K" --hostname b -p 41698 --no-dns -s >/dev/null 2>&1

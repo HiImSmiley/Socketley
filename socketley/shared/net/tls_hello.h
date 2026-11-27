@@ -4,6 +4,7 @@
 // bytes left exactly as they came for the process that answers it.
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace socketley::tls_hello
@@ -110,6 +111,55 @@ inline bool read(const uint8_t* d, size_t n, hello& out)
         }
     }
     return p == ext_end;
+}
+
+// Where a connection's first bytes stand as a ClientHello that may be cut over several records or reads: `whole` puts
+// the hello into `one` as the single record read() takes, `more` wants more bytes, and `no` is anything that is not a
+// hello's records, or one past `cap` bytes of them. What follows the hello in its last record is left out of `one`.
+enum class gathered : uint8_t { more, whole, no };
+inline gathered gather(const uint8_t* d, size_t n, size_t cap, std::string& one)
+{
+    one.clear();
+    std::string hs;
+    size_t at = 0;
+    for (;;)
+    {
+        if (hs.size() >= 4)
+        {
+            if (static_cast<uint8_t>(hs[0]) != 1)
+                return gathered::no;
+            const size_t len = (size_t{static_cast<uint8_t>(hs[1])} << 16) |
+                               (size_t{static_cast<uint8_t>(hs[2])} << 8) | static_cast<uint8_t>(hs[3]);
+            if (len + 4 > cap)
+                return gathered::no;
+            if (hs.size() >= len + 4)
+            {
+                hs.resize(len + 4);
+                one.reserve(5 + hs.size());
+                one += static_cast<char>(22);
+                one += static_cast<char>(3);
+                one += static_cast<char>(1);
+                one += static_cast<char>(hs.size() >> 8);
+                one += static_cast<char>(hs.size() & 0xff);
+                one += hs;
+                return gathered::whole;
+            }
+        }
+        if (at > cap)
+            return gathered::no;
+        if (n - at < 5)
+            return gathered::more;
+        if (d[at] != 22 || d[at + 1] != 3)
+            return gathered::no;
+        const size_t rec = (size_t{d[at + 3]} << 8) | d[at + 4];
+        // An empty handshake record is not allowed (RFC 8446 5.1), nor one past a record's largest.
+        if (rec == 0 || rec > 16384)
+            return gathered::no;
+        if (n - at - 5 < rec)
+            return at + 5 + rec > cap + 5 ? gathered::no : gathered::more;
+        hs.append(reinterpret_cast<const char*>(d + at + 5), rec);
+        at += 5 + rec;
+    }
 }
 
 }   // namespace socketley::tls_hello
