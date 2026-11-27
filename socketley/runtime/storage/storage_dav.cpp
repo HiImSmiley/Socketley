@@ -630,6 +630,35 @@ storage_run::idp_basic_verdict storage_run::idp_basic(const std::shared_ptr<conn
     return idp_basic_verdict::pending;
 }
 
+storage_run::idp_basic_verdict storage_run::password_basic(const std::shared_ptr<conn>& c, std::string_view user,
+                                                            std::string_view password, auth_verdict& v)
+{
+    const std::string id = sha256_hex(std::string(user) + '\0' + std::string(password));
+    // What a digest thread said no to a moment ago, when this request was last here.
+    if (c->password_refused == id)
+        return idp_basic_verdict::refused;
+    const authenticator::password_probe p = m_auth->probe_password(user, password);
+    // Settled without a scrypt (a password that held within the last minutes, an authenticator of no users), or a
+    // request of HTTP/2 or 3, whose connection reads on while one of its streams waits: answered here.
+    if (p.settled || c->ph != phase::head)
+    {
+        v = p.settled ? m_auth->password_verdict(user, password, p) : m_auth->authorize_password(user, password);
+        return v.allowed ? idp_basic_verdict::taken : idp_basic_verdict::refused;
+    }
+    // The scrypt on a digest thread, tens of milliseconds the loop does not spend; the request comes here again after.
+    std::weak_ptr<conn> weak = c;
+    drive_login(std::string(user), std::string(password), [this, weak, id](auth_verdict got)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (!got.allowed)
+            cc->password_refused = id;
+        dispatch(cc);
+    });
+    return idp_basic_verdict::pending;
+}
+
 bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view realm)
 {
     const std::string_view h = c->req.header("authorization");
@@ -656,8 +685,8 @@ bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view rea
         {
             const std::string_view name = std::string_view(pair).substr(0, colon), secret = std::string_view(pair).substr(colon + 1);
             v = m_auth->authorize_basic(name, secret);
-            if (!v.allowed)
-                v = m_auth->authorize_password(name, secret);
+            if (!v.allowed && password_basic(c, name, secret, v) == idp_basic_verdict::pending)
+                return false;
             if (!v.allowed)
                 switch (idp_basic(c, name, secret, v))
                 {

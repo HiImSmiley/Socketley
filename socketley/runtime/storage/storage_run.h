@@ -645,6 +645,8 @@ struct conn
     bool        by_idp_refused{false};
     // The Basic credentials (their hash) the idp refused as a drive password, for this request's second dispatch.
     std::string idp_refused_basic;
+    // The same for a name and password this storage's own users were asked for on a digest thread.
+    std::string password_refused;
     // The S3 error code the answer carries, for the access log.
     std::string error_code;
     // Given the answer before it is sent, by an application that turns an S3 answer into its own; it sends it on.
@@ -787,6 +789,9 @@ public:
     // The blocking-call thread (m_blocking), attached on first use; null where it cannot be waited for, and the caller
     // then takes its fallback through the loop's ring.
     hash_pool* blocking_pool();
+    // A drive's sign-in by name and password -- an access key and its secret, or a user and its login profile's
+    // password -- answered once, the scrypt on a digest thread and not on the loop.
+    void drive_login(std::string user, std::string password, std::function<void(auth_verdict)> cb);
     // A file-layer action into this shard's audit ring (fs_audit.h), appended on the blocking-call thread, and sent to
     // the share file's audit_targets and the bucket's access log; in storage_protect.cpp.
     void audit(const fs::who& w, fs::audit_record r);
@@ -1356,6 +1361,10 @@ public:
     enum class idp_basic_verdict : uint8_t { taken, refused, pending };
     idp_basic_verdict idp_basic(const std::shared_ptr<conn>& c, std::string_view user, std::string_view password,
                                 auth_verdict& v);
+    // A user's name and its login profile's password from a Basic header, the scrypt off the loop: pending while a
+    // digest thread runs it, after which the request is dispatched again and finds it settled.
+    idp_basic_verdict password_basic(const std::shared_ptr<conn>& c, std::string_view user, std::string_view password,
+                                     auth_verdict& v);
     // A WebDAV path that begins with a share's name made the share's view (conn::dav_share), false when it was
     // answered: a share not offered to this request. A Destination's share is the request's own, or refused.
     bool dav_route(const std::shared_ptr<conn>& c);

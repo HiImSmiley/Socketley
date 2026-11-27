@@ -192,6 +192,18 @@ public:
         v.error   = {"AccessDenied", "The user or password given is not one of this runtime's.", 401};
         return v;
     }
+    // authorize_password in two halves, for a caller that runs the scrypt between them off its loop: the probe names
+    // the hash to try (or is settled already), the verdict takes whether it matched.
+    struct password_probe
+    {
+        bool settled{true}, matched{false};
+        std::string hash;
+    };
+    virtual password_probe probe_password(std::string_view /*user*/, std::string_view /*password*/) { return {}; }
+    virtual auth_verdict password_verdict(std::string_view user, std::string_view password, const password_probe&)
+    {
+        return authenticator::authorize_password(user, password);
+    }
     // User `id` as a sign-in an identity provider vouched for names it, with the rights the user has here; refused
     // for a name that is no user here.
     virtual auth_verdict authorize_identity(std::string_view /*id*/)

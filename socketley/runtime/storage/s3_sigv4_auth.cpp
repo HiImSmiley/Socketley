@@ -1077,8 +1077,16 @@ auth_verdict sigv4_authenticator::authorize_basic(std::string_view access_key, s
 
 auth_verdict sigv4_authenticator::authorize_password(std::string_view user, std::string_view password)
 {
+    password_probe p = probe_password(user, password);
+    if (!p.settled)
+        p.matched = crypto::password_matches(p.hash, password);
+    return password_verdict(user, password, p);
+}
+
+authenticator::password_probe sigv4_authenticator::probe_password(std::string_view user, std::string_view password)
+{
     maybe_reload();
-    auth_verdict v;
+    password_probe p;
     auto it = m_logins.find(user);
     if (it == m_logins.end() && iam_changed())
     {
@@ -1087,19 +1095,31 @@ auth_verdict sigv4_authenticator::authorize_password(std::string_view user, std:
     }
     // A name without a profile costs what a wrong password does, so a refusal does not say which names are users.
     static const std::string none = crypto::password_hash("socketley: no such user");
-    const auto now = std::chrono::steady_clock::now();
-    const std::string given = sha256_hex(password);
-    bool ok = false;
+    p.settled = false;
+    p.hash    = it == m_logins.end() ? none : it->second.hash;
     if (it == m_logins.end())
-        ok = (crypto::password_matches(none, password), false);
-    else if (const auto seen = m_logins_seen.find(user); seen != m_logins_seen.end() && seen->second.until > now &&
-             seen->second.hash == it->second.hash && !given.empty() && crypto::secure_equal(seen->second.given, given))
-        ok = true;
-    else if ((ok = crypto::password_matches(it->second.hash, password)))
+        return p;
+    const std::string given = sha256_hex(password);
+    if (const auto seen = m_logins_seen.find(user); seen != m_logins_seen.end() &&
+        seen->second.until > std::chrono::steady_clock::now() && seen->second.hash == it->second.hash && !given.empty() &&
+        crypto::secure_equal(seen->second.given, given))
+        p.settled = p.matched = true;
+    return p;
+}
+
+auth_verdict sigv4_authenticator::password_verdict(std::string_view user, std::string_view password,
+                                                   const password_probe& probe)
+{
+    auth_verdict v;
+    // The profile as it is now: a password changed while the scrypt ran no longer signs in.
+    const auto it = m_logins.find(user);
+    const bool ok = probe.matched && it != m_logins.end() && it->second.hash == probe.hash;
+    if (ok)
     {
         if (m_logins_seen.size() > 1024)
             m_logins_seen.clear();
-        m_logins_seen[std::string(user)] = login_seen{given, it->second.hash, now + std::chrono::minutes(5)};
+        m_logins_seen[std::string(user)] =
+            login_seen{sha256_hex(password), it->second.hash, std::chrono::steady_clock::now() + std::chrono::minutes(5)};
     }
     const std::string key = "~" + std::string(user);
     v.user = ok ? m_creds.user_of(key) : nullptr;

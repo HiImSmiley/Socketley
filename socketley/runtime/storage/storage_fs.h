@@ -21,6 +21,7 @@ class storage_backing final : public fs::backing
 {
 public:
     explicit storage_backing(storage_run& run);
+    ~storage_backing() override { *m_alive = false; }
 
     std::vector<fs::share> shares(const fs::who& w) override;
     void ids_of(const fs::who& w, uint32_t& uid, uint32_t& gid) override;
@@ -162,6 +163,8 @@ private:
     // Whether the rename's user may take `e` from its old name and put it under its new one.
     bool may_move(const tree_move& t, const list_entry& e);
     storage_run& m_run;
+    // False once this is gone, for an answer that comes from a digest thread's completion.
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::unordered_set<std::string> m_short_said;
     // Kerberos: the acceptor over the keytab of the --idp runtime and the share file's `keytab` (an Active Directory's),
     // read when either changed and looked at once a minute; the realm each one's keys are of.

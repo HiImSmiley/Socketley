@@ -717,7 +717,8 @@ Three more come with the fleet:
   left the folder under both names behind `STATUS_ACCESS_DENIED`. Every file is
   judged before the first is renamed, what a later failure leaves renamed is
   renamed back, and the folder is read a page at a time, where every key of it
-  was held in memory first.
+  was held in memory first. The rename is written down while it runs, and a
+  start after a crash ends it: forward, or back where it was being taken back.
 - **A WebDAV `LOCK` of a free name no longer empties a file put at the same
   moment**: the empty file it makes there was put without asking that none be
   there, after a stat, a listing and the lock's round of the shards, so a `PUT`
@@ -1102,6 +1103,14 @@ Three more come with the fleet:
   shard 0's byte-range locks and leases, a page at a time: a table of more than
   4 MiB was cut there and taken for whole, so the shard let a write past a lock
   it had not been told of.
+- **An FTP connection that does not sign in ends after a minute**, as an SMB
+  one does: greeted and never signed in, it held one of the listener's places
+  for as long as it sent a `NOOP` or a new `USER` every quarter of an hour.
+- **A WebDAV or Nextcloud sign-in by a user's name and password is checked off
+  the loop**: the scrypt of a login profile's password, some 40 ms, ran on the
+  loop that serves every other connection of the shard, for each first sign-in
+  and each wrong password. It runs on a digest thread, as a drive's sign-in over
+  FTP and SFTP does.
 
 ### Added
 

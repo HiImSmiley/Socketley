@@ -4059,11 +4059,14 @@ void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, 
 void storage_backing::check_password(const fs::who& w, std::string user, std::string password,
                                      std::function<void(fs::ntlm_check)> cb)
 {
-    if (m_run.m_auth)
+    const bool idp = !std::string(m_run.m_owner.get_idp()).empty();
+    // The password is kept only where an idp is asked after the runtime's own users said no.
+    m_run.drive_login(user, idp ? password : std::move(password),
+                      [this, alive = m_alive, w, user, password = idp ? std::move(password) : std::string(),
+                       idp, cb = std::move(cb)](auth_verdict v) mutable
     {
-        auth_verdict v = m_run.m_auth->authorize_basic(user, password);
-        if (!v.allowed)
-            v = m_run.m_auth->authorize_password(user, password);
+        if (!*alive)
+            return;
         if (v.allowed && v.user && !v.user->disabled)
         {
             OPENSSL_cleanse(password.data(), password.size());
@@ -4074,14 +4077,13 @@ void storage_backing::check_password(const fs::who& w, std::string user, std::st
             cb(std::move(c));
             return;
         }
-    }
-    if (std::string(m_run.m_owner.get_idp()).empty())
-    {
-        OPENSSL_cleanse(password.data(), password.size());
-        cb({});
-        return;
-    }
-    fs::backing::check_password(w, std::move(user), std::move(password), std::move(cb));
+        if (!idp)
+        {
+            cb({});
+            return;
+        }
+        fs::backing::check_password(w, std::move(user), std::move(password), std::move(cb));
+    });
 }
 
 bool storage_backing::kerberos_ready()

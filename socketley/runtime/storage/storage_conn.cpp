@@ -1,6 +1,9 @@
 // The wire side of a storage run: accepting, reading, writing, HTTP framing,
 // the streaming of a body into an object and of an object out to a socket.
 #include "storage_run.h"
+#include <openssl/crypto.h>
+
+#include "../../shared/crypto/password_hash.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/storage/git_names.h"
 
@@ -3139,6 +3142,42 @@ void storage_run::tend_sync_runners()
     }
 }
 
+
+void storage_run::drive_login(std::string user, std::string password, std::function<void(auth_verdict)> cb)
+{
+    if (!m_auth)
+    {
+        auth_verdict none;
+        none.allowed = false;
+        cb(std::move(none));
+        return;
+    }
+    auth_verdict v = m_auth->authorize_basic(user, password);
+    if (v.allowed)
+    {
+        OPENSSL_cleanse(password.data(), password.size());
+        cb(std::move(v));
+        return;
+    }
+    auto probe = std::make_shared<authenticator::password_probe>(m_auth->probe_password(user, password));
+    auto pw = std::make_shared<std::string>(std::move(password));
+    const auto answer = [this, probe, pw, user = std::move(user), cb = std::move(cb)]
+    {
+        auth_verdict got;
+        got.allowed = false;
+        if (m_auth)
+            got = m_auth->password_verdict(user, *pw, *probe);
+        OPENSSL_cleanse(pw->data(), pw->size());
+        cb(std::move(got));
+    };
+    if (probe->settled)
+    {
+        answer();
+        return;
+    }
+    // scrypt costs tens of milliseconds, which a loop serving every other connection of the shard does not spend.
+    m_hash.submit(m_hash.next_lane(), [probe, pw] { probe->matched = crypto::password_matches(probe->hash, *pw); }, answer);
+}
 
 hash_pool* storage_run::blocking_pool()
 {

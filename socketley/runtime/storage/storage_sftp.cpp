@@ -117,12 +117,16 @@ public:
             return;
         }
         // An access key and its secret, or a user's name and its login profile's password, as WebDAV takes them.
-        auth_verdict v = m_run.m_auth->authorize_basic(user, password);
-        if (!v.allowed)
-            v = m_run.m_auth->authorize_password(user, password);
-        if (v.allowed && v.user)
-            remember(user, v.user->id, v.user->id, {}, 0);
-        cb(v.allowed && v.user && !v.user->disabled);
+        auto alive = m_alive;
+        m_run.drive_login(std::string(user), std::string(password),
+                          [this, alive, login = std::string(user), cb = std::move(cb)](auth_verdict v)
+        {
+            if (!*alive)
+                return;
+            if (v.allowed && v.user)
+                remember(login, v.user->id, v.user->id, {}, 0);
+            cb(v.allowed && v.user && !v.user->disabled);
+        });
     }
     bool wants_code(std::string_view) override { return !idp().empty(); }
     void check_password_code(std::string_view user, std::string_view password, std::string_view code,
