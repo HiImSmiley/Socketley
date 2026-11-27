@@ -133,7 +133,8 @@ try:
 except Exception:
     pass'; }
 inflow=""
-for _ in $(seq 1 $([ -n "$quick" ] && echo 150 || echo 750)); do inflow=$(lines | grep '"peer":"b","direction":"in","proto":"tcp","port":7001' | head -1); [ -n "$inflow" ] && lines | grep -q '"direction":"out"' && break; sleep 0.2; done
+# The kernel lets go of an ended connection when its collector next passes, which is up to a minute after it ended.
+for _ in $(seq 1 $([ -n "$quick" ] && echo 500 || echo 1000)); do inflow=$(lines | grep '"peer":"b","direction":"in","proto":"tcp","port":7001' | head -1); [ -n "$inflow" ] && lines | grep -q '"direction":"out"' && break; sleep 0.2; done
 check "what the peer sent in is logged with the peer's name, the direction, the protocol and the port asked for" '[ -n "$inflow" ]' \
     "$(lines | head -6); $("$BIN" stats a | grep flows); $(nft list table inet socketley_mesh_a_flows 2>&1 | head -8); $(grep -i "flow" "$SOCKETLEY_DLOG" | tail -3)"
 total=$(lines | grep '"peer":"b","direction":"in","proto":"tcp","port":7001' | python3 -c '

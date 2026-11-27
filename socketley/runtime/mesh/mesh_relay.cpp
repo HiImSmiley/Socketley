@@ -323,6 +323,13 @@ void relay_run::refused(std::string_view status_line, std::string_view body)
 {
     const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
     const std::string why = std::string(status_line) + (text.empty() ? "" : ": " + text);
+    // A coordination that follows another says which one answers: that one is dialled next.
+    if (std::string no; text.starts_with("follows http") && m_dial->target(text.substr(8), no))
+    {
+        m_pin.to = text.substr(8);
+        m_why = why;
+        return;
+    }
     if (why != m_why)
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the coordination refused this relay: " + why).c_str());
     m_why = why;

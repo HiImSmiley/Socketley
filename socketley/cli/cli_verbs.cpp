@@ -152,6 +152,7 @@ constexpr verb verbs[] = {
     {"mesh", "audit", "mesh", shape::name_verb_rest, {}, "audit [--since <duration>]"},
     {"mesh", "routes", "mesh", shape::name_verb_rest, {}, "routes [<node> --approve|--reject <prefixes or all>]"},
     {"mesh", "relays", "mesh", shape::name_verb_rest, {}, "relays [remove <relay>]"},
+    {"mesh", "coordinations", "mesh", shape::name_verb_rest, {}, "coordinations [remove <number>]"},
     {"mesh", "service", "mesh", shape::name_verb_rest, {}, "service list | add <name> --host <node> --port <port> [--tags <tags>] | del <name>"},
     {"mesh", "dns-record", "mesh", shape::name_verb_rest, {}, "dns-record list | add <name> <address> | del <name> [<address>]"},
     {"mesh", "approve", "mesh", shape::name_verb_rest, {}, "approve <node>"},
@@ -161,7 +162,7 @@ constexpr verb verbs[] = {
     {"mesh", "tag", "mesh", shape::name_verb_rest, {}, "tag <node> <tags>"},
     {"mesh", "address", "mesh", shape::name_verb_rest, {}, "address <node> <address>"},
     {"mesh", "key", "mesh", shape::name_verb_rest, {},
-     "key create [--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>"},
+     "key create [--reusable] [--preapproved] [--ephemeral] [--control] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>"},
     {"mesh", "member", "mesh", shape::name_verb_rest, {},
      "member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] "
      "[--tags <tags>] [--user <name>] | find <text> | list | remove <name>"},

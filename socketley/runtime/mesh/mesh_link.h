@@ -57,6 +57,8 @@ public:
     int64_t last_ping{0};
     // The node this link is of, at a coordination; 0 until it registered.
     uint32_t node_id{0};
+    // The replica this link is of, at a coordination another dialled; 0 for a node's or a relay's.
+    uint32_t replica_id{0};
     // Stream messages held for the far side's credit, and whether a netmap was skipped while they waited.
     size_t queued() const { return m_pending.size(); }
     bool netmap_owed{false};

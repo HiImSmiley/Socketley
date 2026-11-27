@@ -75,6 +75,8 @@ struct preauth_key
     bool preapproved{false};
     // The nodes it lets in are gone half an hour after they were last linked (CI runs, containers).
     bool ephemeral{false};
+    // It lets another coordination in as a replica, which is handed the network's key, and lets in nothing else.
+    bool control{false};
 };
 
 struct join_token

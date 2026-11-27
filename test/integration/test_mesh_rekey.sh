@@ -90,8 +90,10 @@ up=""
 for _ in $(seq 1 100); do Q 'mesh_test_answers{job="apps-t",node="t"}' | grep -q '"7"' && up=1 && break; sleep 0.2; done
 check "a scrape target that names a mesh's tagged members scrapes each at its mesh address, under its name" '[ -n "$up" ]' \
     "$(Q 'mesh_test_answers' | cut -c1-400); $("$BIN" scr targets 2>&1 | head -5); $(grep scr "$SOCKETLEY_DLOG" | tail -3)"
+people=""
+for _ in $(seq 1 100); do Q 'up{job="people-b"}' | grep -q '"1"' && people=1 && break; sleep 0.2; done
 check "and one that names people's nodes scrapes those: b, and not the tagged t" \
-    'Q "up{job=\"people-b\"}" | grep -q "\"1\"" && ! Q "up" | grep -q "people-t"' "$(Q 'up' | cut -c1-500)"
+    '[ -n "$people" ] && ! Q "up" | grep -q "people-t"' "$(Q 'up' | cut -c1-500); $("$BIN" scr targets 2>&1 | head -5)"
 
 # A minute on, each person's node has made a new key, and neither has ended.
 changed=""

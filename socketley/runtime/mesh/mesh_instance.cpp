@@ -122,10 +122,28 @@ std::string mesh_instance::config_refusal() const
     {
         if (!get_port())
             return "mesh: a coordination needs -p, the port nodes reach it on behind the entrance\n";
-        if (!m_to.empty() || !m_join.empty() || !m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
+        // A coordination with --to joins that network as another of its coordinations.
+        if (!m_to.empty())
+        {
+            if (!m_to.starts_with("https://") && !m_to.starts_with("http://"))
+                return "mesh: --to takes the address of the coordination to join, https:// or http://\n";
+            const std::string_view bind = get_bind_address();
+            if (get_domains().empty() && (bind.empty() || bind.starts_with("127.") || bind == "0.0.0.0"))
+                return "mesh: a coordination that joins another needs --domain or --bind, the address the others reach "
+                       "it at\n";
+            if (!m_prefixes.empty())
+                return "mesh: a coordination that joins another takes that network's ranges, and no --prefixes\n";
+            std::string key;
+            if (m_join.empty() && !socketley::read_file(socketley::mesh::state_dir(get_name()) + "/control.key", key,
+                                                        {.missing_ok = true}, nullptr))
+                return "mesh: a coordination joins another with --join, a key `key create --control` printed there\n";
+        }
+        else if (!m_join.empty())
+            return "mesh: --join at a coordination goes with --to, the coordination to join\n";
+        if (!m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
             !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
             m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() || m_exit_node_lan || m_flow_logs)
-            return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
+            return "mesh: --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
                    "--accept-routes, --no-snat, --advertise-exit-node and --exit-node are a node's; this is a "
                    "coordination (--mode node for one)\n";
         if (!m_prefixes.empty())

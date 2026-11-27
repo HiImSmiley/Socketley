@@ -402,7 +402,7 @@ std::string registry::render() const
     for (const preauth_key& k : keys)
         o += "key " + k.id + " " + k.hash + " " + (k.reusable ? "1" : "0") + " " + std::to_string(k.expires) + " " +
              field(k.tags) + " " + field(k.user) + " " + (k.used ? "1" : "0") + " " + (k.preapproved ? "1" : "0") +
-             (k.ephemeral ? " 1" : "") + "\n";
+             (k.control ? " control" : k.ephemeral ? " 1" : "") + "\n";
     for (const join_token& j : joins)
         o += "join " + j.id + " " + j.hash + " " + field(j.user) + " " + std::to_string(j.expires) +
              (j.sub.empty() ? std::string() : " " + field(j.sub) + " " + std::to_string(j.signed_in_ms)) + "\n";
@@ -501,7 +501,7 @@ bool registry::parse(std::string_view text, std::string& why)
                 return fail("a member line that cannot be read");
             members.push_back(std::move(m));
         }
-        else if (w[0] == "key" && (w.size() == 9 || (w.size() == 10 && w[9] == "1")))
+        else if (w[0] == "key" && (w.size() == 9 || (w.size() == 10 && (w[9] == "1" || w[9] == "control"))))
         {
             preauth_key k;
             k.id = std::string(w[1]);
@@ -514,7 +514,8 @@ bool registry::parse(std::string_view text, std::string& why)
             k.user = std::string(unfield(w[6]));
             k.used = w[7] == "1";
             k.preapproved = w[8] == "1";
-            k.ephemeral = w.size() == 10;
+            k.ephemeral = w.size() == 10 && w[9] == "1";
+            k.control = w.size() == 10 && w[9] == "control";
             keys.push_back(std::move(k));
         }
         else if (w[0] == "join" && (w.size() == 5 || w.size() == 7))

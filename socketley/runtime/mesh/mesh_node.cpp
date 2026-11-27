@@ -755,9 +755,36 @@ void node_run::data(std::string_view bytes)
     flush();
 }
 
+void node_run::next_control(std::string_view named)
+{
+    const std::vector<std::string>& all = m_map.controls;
+    std::string to;
+    if (!named.empty() && (all.empty() || std::find(all.begin(), all.end(), named) != all.end()))
+        to = std::string(named);
+    else if (all.size() > 1)
+    {
+        const auto at = std::find(all.begin(), all.end(), m_pin.to);
+        to = at == all.end() || at + 1 == all.end() ? all.front() : *(at + 1);
+    }
+    std::string why;
+    if (to.empty() || to == m_pin.to || !m_dial || !m_dial->target(to, why))
+        return;
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the coordination at " + to + " is dialled next").c_str());
+    m_pin.to = to;
+}
+
 void node_run::refused(std::string_view status_line, std::string_view body)
 {
     const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
+    // A coordination that follows another answers no node, and says which one does.
+    if (text.starts_with("follows "))
+    {
+        m_follows = text.substr(8) == "-" ? std::string() : text.substr(8);
+        m_why = "the coordination asked follows another";
+        if (m_state != state::running && m_state != state::pending)
+            m_state = state::connecting;
+        return;
+    }
     const std::string why = std::string(status_line) + (text.empty() ? "" : ": " + text);
     if (why != m_why)
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the coordination refused: " + why).c_str());
@@ -779,7 +806,14 @@ void node_run::gone(std::string_view why)
         m_state = state::connecting;
     }
     if (m_state == state::connecting)
+    {
         m_why = std::string(why);
+        // Where the network has more than one coordination, the one named or the next is asked.
+        next_control(m_follows);
+        if (!m_follows.empty())
+            m_redial_now = true;
+        m_follows.clear();
+    }
     // The peers stay in the kernel, and so do the shims; only the relay waits for the link.
     m_next_dial_ms = m_redial_now ? 0 : wall::now_ms() + m_backoff.next();
     m_redial_now = false;

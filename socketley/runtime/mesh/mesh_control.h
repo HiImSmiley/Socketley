@@ -11,6 +11,10 @@
 #include "mesh_link.h"
 #include "mesh_policy.h"
 #include "mesh_registry.h"
+#include "mesh_replicas.h"
+#include "mesh_join.h"
+#include "../../shared/net/upgrade_dial.h"
+#include "../../shared/crypto/noise_handshake.h"
 #include "mesh_run.h"
 #include "../../shared/crypto/noise_primitives.h"
 #include "../../shared/http/conn_server.h"
@@ -49,7 +53,7 @@ public:
     void closing(const std::shared_ptr<http::server_conn>& c) override;
 };
 
-class control_run : public mesh_run, public link_events
+class control_run : public mesh_run, public link_events, public replica_events, public net::upgrade_dial::events
 {
 public:
     control_run(mesh_instance& owner, event_loop& loop);
@@ -69,6 +73,19 @@ public:
 
     void message(link& l, kind k, std::string& body) override;
     void datagram(link& l, uint32_t flow, std::string_view bytes) override;
+
+    // replica_events: the network as the replicas' log holds it.
+    void replica_restore(std::string_view state) override;
+    void replica_entry(std::string_view record) override;
+    void replica_applied(uint64_t term) override;
+    std::string replica_state() override;
+    void replica_leads(bool leader) override;
+
+    // upgrade_dial::events: the dial of a coordination that joins another's network as a replica.
+    void upgraded(std::string_view head, std::string_view rest) override;
+    void data(std::string_view) override {}
+    void refused(std::string_view status_line, std::string_view body) override;
+    void gone(std::string_view why) override;
 
 private:
     friend class control_front;
@@ -123,6 +140,58 @@ private:
     std::string verb_dns_record(std::vector<std::string_view>& args, bool& ok);
     std::string verb_service(std::vector<std::string_view>& args, bool& ok);
     bool save(std::string& why);
+    // What start() does once the coordination has its key: the registry, the front, STUN, the replicas' group.
+    bool begin(std::string& why);
+    // Whether this coordination answers nodes and takes changes: the only one there is, or the replicas' leader with
+    // everything committed before its term applied.
+    bool serving() const;
+    // Where another machine reaches this coordination: its --domain, else its --bind and port; empty for neither.
+    std::string own_url() const;
+    // Where the replica that leads is reached; "-" while none is known.
+    std::string leader_url() const;
+    // A request this replica does not answer, told who does.
+    void follow(const std::shared_ptr<http::server_conn>& c);
+    // An upgrade whose hello is a coordination's: a replica's link, or one that joins as a replica.
+    void upgrade_control(const std::shared_ptr<http::server_conn>& c, noise::ik_handshake& hs, const hello& h,
+                         const std::string& client);
+    welcome admit_control(const hello& h, std::string& refusal);
+    bool open_replicas(uint32_t self, const std::vector<uint32_t>& voters, std::string& why);
+    void arm_raft();
+    // The registry and the policy made what the replicas' log holds, where they are not.
+    void adopt();
+    // The policy file as a record holds it: "0" for none, "1" and its text.
+    std::string policy_form() const;
+    // Every link of a node or a relay closed: they come back to the replica that leads.
+    void drop_links();
+    void dial_join();
+    std::string verb_replicas(std::vector<std::string_view>& args, bool& ok);
+
+    std::unique_ptr<replica_set> m_replicas;
+    uint32_t m_replica_id{0};
+    // The replicas a coordination that joined was told of, dialled until the log names them.
+    std::vector<replica_record> m_told;
+    // The link each other replica dialled to this one, by its number.
+    std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_replica_links;
+    // The registry's lines and the policy as the replicas' log holds them, and whether the log has said either.
+    std::vector<std::string> m_committed;
+    std::string m_committed_policy;
+    bool m_adopt_due{false};
+    // The leader has applied everything committed before its term.
+    bool m_ready{false};
+    // False at a replica that joined and has not been sent the network yet.
+    bool m_have_registry{true};
+    std::string m_policy_proposed;
+    io_request m_raft_req{};
+    struct __kernel_timespec m_raft_ts{};
+    bool m_raft_armed{false};
+    // A coordination that joins: its dial to the one it joins, the pair it shows until it holds the network's.
+    bool m_joining{false};
+    std::unique_ptr<net::upgrade_dial> m_join_dial;
+    std::unique_ptr<noise::ik_handshake> m_join_hs;
+    noise::keypair m_join_key{};
+    pin m_pin;
+    int64_t m_join_next_ms{0};
+    std::string m_join_why;
     // Every link sent the netmap it should have now.
     void send_netmaps();
     // Which node routes each approved prefix now.

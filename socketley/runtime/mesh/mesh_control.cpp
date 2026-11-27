@@ -28,6 +28,8 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/duration_parse.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/number_parse.h"
+#include "../../shared/util/version.h"
 #include "../../shared/util/qr_code.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/settings.h"
@@ -35,6 +37,8 @@
 #include "../../shared/util/wall_clock.h"
 
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <sys/stat.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -198,6 +202,37 @@ bool control_run::start(std::string& why)
         why = m_dir + " is not a directory of this user's alone";
         return false;
     }
+    // A coordination given --to that holds no key yet joins that network as a replica, and begins once it holds its key.
+    struct stat st{};
+    if (!m_owner.get_to().empty() && ::lstat((m_dir + "/control.key").c_str(), &st) != 0)
+    {
+        if (own_url().empty())
+        {
+            why = "a coordination that joins another needs --domain or --bind, the address the others reach it at";
+            return false;
+        }
+        EVP_PKEY* shown = make_x25519();
+        const bool made = raw_pair(shown, m_join_key);
+        EVP_PKEY_free(shown);
+        if (!made || !load_pin(m_dir, m_owner.get_join(), m_owner.get_to(), m_pin, why))
+        {
+            if (why.empty())
+                why = "no key could be made";
+            return false;
+        }
+        m_join_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
+        if (!m_join_dial->target(m_pin.to, why))
+            return false;
+        m_joining = true;
+        dial_join();
+        arm_tick();
+        return true;
+    }
+    return begin(why);
+}
+
+bool control_run::begin(std::string& why)
+{
     EVP_PKEY* k = key_file::load_or_make(m_dir + "/control.key", "the mesh coordination's key", make_x25519, why);
     const bool ok = raw_pair(k, m_key);
     EVP_PKEY_free(k);
@@ -211,7 +246,35 @@ bool control_run::start(std::string& why)
     bool existed = false;
     if (!m_store.open(m_dir, m_reg, existed, why))
         return false;
-    if (!existed)
+    // The replica this coordination is, where it is one, and the voters it was told of when it joined.
+    std::vector<uint32_t> voters;
+    {
+        std::string text;
+        if (read_file(m_dir + "/replica", text, {.missing_ok = true}, nullptr))
+            for (std::string_view rest = text; !rest.empty();)
+            {
+                const size_t nl = rest.find('\n');
+                std::string_view line = rest.substr(0, nl);
+                rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
+                uint32_t n = 0;
+                if (line.starts_with("id ") && parse_whole(line.substr(3), n))
+                    m_replica_id = n;
+                else if (line.starts_with("peer "))
+                {
+                    // The replicas it was told of when it joined: who it answers before the log has named anyone.
+                    line.remove_prefix(5);
+                    const size_t sp = line.find(' ');
+                    if (sp != std::string_view::npos && parse_whole(line.substr(0, sp), n))
+                    {
+                        m_told.push_back({n, std::string(line.substr(sp + 1))});
+                        voters.push_back(n);
+                    }
+                }
+            }
+    }
+    // A replica that joined and was not sent the network yet has none, and makes none of its own.
+    m_have_registry = existed || m_replica_id == 0;
+    if (!existed && m_replica_id == 0)
     {
         if (!m_reg.create(m_owner.get_prefixes(), why) || !m_store.create(m_dir, m_reg, why))
             return false;
@@ -249,8 +312,477 @@ bool control_run::start(std::string& why)
     m_front->srv.start_accepting();
     if (!open_stun(why))
         return false;
+    if (m_replica_id && !open_replicas(m_replica_id, voters, why))
+        return false;
     arm_tick();
     return true;
+}
+
+// ─── the coordinations of one network ───────────────────────────────────────
+
+std::string control_run::own_url() const
+{
+    if (!m_owner.get_domains().empty())
+    {
+        std::string_view all = m_owner.get_domains();
+        return "https://" + std::string(trim_blanks(all.substr(0, all.find(','))));
+    }
+    const std::string_view bind = m_owner.get_bind_address();
+    if (bind.empty() || bind.starts_with("127.") || bind == "::1" || bind == "0.0.0.0" || bind == "::")
+        return {};
+    return "http://" + (bind.find(':') != std::string_view::npos ? "[" + std::string(bind) + "]" : std::string(bind)) + ":" +
+           std::to_string(m_owner.get_port());
+}
+
+bool control_run::serving() const
+{
+    return !m_joining && m_have_registry && (!m_replicas || (m_replicas->leads() && m_ready));
+}
+
+std::string control_run::leader_url() const
+{
+    const uint32_t leader = m_replicas ? m_replicas->leader() : 0;
+    for (const replica_record& r : m_reg.replicas)
+        if (r.id == leader)
+            return r.url;
+    return "-";
+}
+
+void control_run::follow(const std::shared_ptr<http::server_conn>& c)
+{
+    answer(c, 503, "text/plain", "follows " + leader_url() + "\n", "Retry-After: 1\r\n");
+}
+
+bool control_run::open_replicas(uint32_t self, const std::vector<uint32_t>& voters, std::string& why)
+{
+    m_replica_id = self;
+    m_replicas = std::make_unique<replica_set>(m_loop, this, m_owner, *this, m_key,
+                                               "mesh " + std::string(m_owner.get_name()) + ": ");
+    if (!m_replicas->open(m_dir + "/raft", self, voters, why))
+    {
+        m_replicas.reset();
+        return false;
+    }
+    m_replicas->peers(m_reg.replicas.empty() ? m_told : m_reg.replicas);
+    arm_raft();
+    return true;
+}
+
+void control_run::arm_raft()
+{
+    if (m_raft_armed || m_stopped || !m_replicas)
+        return;
+    m_raft_req = io_request{};
+    m_raft_req.owner = this;
+    m_raft_req.type = op_timeout;
+    m_raft_ts = {0, 100'000'000};
+    m_raft_armed = m_loop.submit_timeout(&m_raft_ts, &m_raft_req);
+}
+
+std::string control_run::policy_form() const
+{
+    std::string text;
+    if (!m_owner.get_acl().empty() || !read_file(m_dir + "/policy.hujson", text, {.missing_ok = true}, nullptr) ||
+        !file_stamp::of(m_dir + "/policy.hujson").exists())
+        return "0";
+    return "1" + text;
+}
+
+namespace
+{
+
+// A snapshot of the replicas' state: the policy's form with its length before it, then the registry's text.
+std::string state_of(const std::string& policy, const std::vector<std::string>& lines)
+{
+    return std::to_string(policy.size()) + "\n" + policy + registry_store::text_of(lines);
+}
+
+}   // namespace
+
+std::string control_run::replica_state()
+{
+    return state_of(m_committed_policy, m_committed);
+}
+
+void control_run::replica_restore(std::string_view state)
+{
+    const size_t nl = state.find('\n');
+    size_t n = 0;
+    if (nl == std::string_view::npos || !parse_whole(state.substr(0, nl), n) || state.size() - nl - 1 < n)
+    {
+        LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": a snapshot of the replicas' log does not read").c_str());
+        return;
+    }
+    m_committed_policy = std::string(state.substr(nl + 1, n));
+    m_committed = registry_store::lines_in(state.substr(nl + 1 + n));
+    m_adopt_due = true;
+    if (!(m_replicas && m_replicas->leads() && m_ready))
+        adopt();
+}
+
+void control_run::replica_entry(std::string_view record)
+{
+    if (record.starts_with('R'))
+        registry_store::lay(m_committed, record.substr(1));
+    else if (record.starts_with('P'))
+        m_committed_policy = std::string(record.substr(1));
+    m_adopt_due = true;
+}
+
+void control_run::replica_applied(uint64_t term)
+{
+    if (!m_replicas)
+        return;
+    if (!m_replicas->leads())
+    {
+        adopt();
+        return;
+    }
+    if (m_ready || term != m_replicas->term())
+        return;
+    // Everything committed before this term is applied: from here this coordination answers.
+    if (m_committed.empty() && m_have_registry)
+    {
+        // The founder's first record is the whole of what it held, so every replica begins from the same nothing.
+        std::string record = "R";
+        for (const std::string& l : registry_store::lines_in(m_reg.render()))
+            record += "+" + l + "\n";
+        if (!m_replicas->propose(std::move(record)))
+            return;
+        m_adopt_due = false;
+    }
+    else
+        adopt();
+    m_ready = true;
+    m_policy_proposed = m_committed_policy;
+    choose_routers();
+    m_netmap_due = true;
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": this coordination answers the network's nodes").c_str());
+}
+
+void control_run::replica_leads(bool leader)
+{
+    if (leader)
+        return;
+    // What this coordination changed and the others never held is gone with its term; the nodes go to who leads now.
+    const bool was = m_ready;
+    m_ready = false;
+    if (was)
+    {
+        drop_links();
+        m_adopt_due = true;
+        adopt();
+    }
+}
+
+void control_run::adopt()
+{
+    if (!m_adopt_due || m_committed.empty())
+        return;
+    m_adopt_due = false;
+    std::string why;
+    registry r;
+    if (!registry_store::read(m_committed, r, why))
+    {
+        LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the replicas' log holds a registry that does not read: " + why).c_str());
+        return;
+    }
+    m_reg = std::move(r);
+    const bool kept = m_have_registry ? m_store.save(m_reg, why) : m_store.create(m_dir, m_reg, why);
+    if (!kept)
+        LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the registry could not be written: " + why).c_str());
+    else if (!m_have_registry)
+    {
+        m_have_registry = true;
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a replica of the network " + block_text(m_reg.prefix4) +
+                  " and " + block_text(m_reg.prefix6)).c_str());
+    }
+    // The rules follow the log where no --acl names this machine's own file.
+    if (m_owner.get_acl().empty() && !m_committed_policy.empty() && m_committed_policy != policy_form())
+    {
+        const std::string path = m_dir + "/policy.hujson";
+        if (m_committed_policy == "0")
+            ::unlink(path.c_str());
+        else if (!replace_file(path, m_committed_policy.substr(1), durability::data_and_dir, &why, 0600))
+            LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the policy could not be kept: " + why).c_str());
+        load_policy();
+    }
+    if (m_replicas)
+        m_replicas->peers(m_reg.replicas.empty() ? m_told : m_reg.replicas);
+    m_netmap_due = true;
+}
+
+void control_run::drop_links()
+{
+    if (!m_front)
+        return;
+    std::vector<std::shared_ptr<http::server_conn>> conns;
+    m_front->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
+        if (const auto& l = static_cast<front_conn&>(*c).l; l && !l->replica_id)
+            conns.push_back(c);
+    });
+    for (const auto& c : conns)
+    {
+        link& l = *static_cast<front_conn&>(*c).l;
+        l.goaway("another coordination leads the network now");
+        flush(l);
+        m_front->srv.close_conn(c);
+    }
+}
+
+void control_run::dial_join()
+{
+    if (m_stopped || !m_joining || !m_join_dial->idle())
+        return;
+    m_join_hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_join_key, m_pin.control, upgrade_token));
+    hello h;
+    h.credential = m_pin.credential;
+    h.node_key = m_join_key.pub;
+    h.hostname = std::string(m_owner.get_name());
+    h.control = true;
+    h.url = own_url();
+    std::string msg1;
+    if (!m_join_hs->write_message(encode(h), msg1))
+        return;
+    m_join_dial->dial("GET /.mesh HTTP/1.1\r\nUpgrade: " + std::string(upgrade_token) +
+                      "\r\nConnection: Upgrade\r\nUser-Agent: socketley/" + std::string(SOCKETLEY_VERSION) +
+                      "\r\nMesh-Handshake: " + base64::encode(msg1) + "\r\n");
+}
+
+void control_run::upgraded(std::string_view head, std::string_view)
+{
+    const std::string me = "mesh " + std::string(m_owner.get_name()) + ": ";
+    std::string msg2, payload;
+    welcome w;
+    if (!m_joining || !m_join_hs || !base64::decode(header_of(head, "mesh-handshake"), msg2) ||
+        !m_join_hs->read_message(msg2, payload) || !decode(payload, w) || w.replicas.empty() || w.id == 0)
+    {
+        m_join_why = "the coordination's answer is not one that lets a replica in";
+        LOG_WARN((me + m_join_why).c_str());
+        m_join_dial->close();
+        return;
+    }
+    m_join_hs.reset();
+    // The network's key, kept as this coordination's own from here on, and checked against the one --join named.
+    std::string why, pem;
+    EVP_PKEY* k = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, w.secret.data(), w.secret.size());
+    noise::keypair pair;
+    if (BIO* b = k ? BIO_new(BIO_s_mem()) : nullptr)
+    {
+        if (PEM_write_bio_PrivateKey(b, k, nullptr, nullptr, 0, nullptr, nullptr) == 1)
+        {
+            char* p = nullptr;
+            const long n = BIO_get_mem_data(b, &p);
+            pem.assign(p, static_cast<size_t>(n));
+        }
+        BIO_free(b);
+    }
+    const bool ours = raw_pair(k, pair) && pair.pub == m_pin.control;
+    EVP_PKEY_free(k);
+    std::string replica = "id " + std::to_string(w.id) + "\n";
+    for (const std::string& r : w.replicas)
+        if (uint32_t id = 0; parse_whole(std::string_view(r).substr(0, r.find(' ')), id) && id != w.id)
+            replica += "peer " + r + "\n";
+    if (!ours || pem.empty() || !replace_file(m_dir + "/replica", replica, durability::data_and_dir, &why, 0600) ||
+        !replace_file(m_dir + "/control.key", pem, durability::data_and_dir, &why, 0600))
+    {
+        m_join_why = ours ? "the network's key could not be kept: " + why : std::string("the key handed over is not the network's");
+        LOG_ERROR((me + m_join_why).c_str());
+        m_join_dial->close();
+        return;
+    }
+    m_joining = false;
+    m_join_dial->stop();
+    LOG_INFO((me + "joined " + w.network + " as replica " + std::to_string(w.id)).c_str());
+    if (!begin(why))
+    {
+        LOG_ERROR((me + "the replica could not begin: " + why).c_str());
+        m_have_registry = false;
+    }
+}
+
+void control_run::refused(std::string_view status_line, std::string_view body)
+{
+    const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
+    const std::string why = std::string(status_line) + (text.empty() ? "" : ": " + text);
+    if (why != m_join_why)
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the coordination did not let this one in: " + why).c_str());
+    m_join_why = why;
+    // A replica that follows says who leads: that one is asked next.
+    std::string no;
+    if (text.starts_with("follows http"))
+        m_join_dial->target(text.substr(8), no);
+}
+
+void control_run::gone(std::string_view why)
+{
+    m_join_hs.reset();
+    if (m_join_why.empty())
+        m_join_why = std::string(why);
+    m_join_next_ms = wall::now_ms() + 2000;
+}
+
+welcome control_run::admit_control(const hello& h, std::string& refusal)
+{
+    welcome w;
+    w.network = std::string(m_owner.get_name());
+    const int64_t now = wall::now_sec();
+    const std::string mine = own_url();
+    if (mine.empty())
+    {
+        refusal = "this coordination has no address another could reach it at: give it --domain or --bind";
+        return w;
+    }
+    if (!(h.url.starts_with("https://") || h.url.starts_with("http://")) || h.url.size() > 255 ||
+        h.url.find_first_of(" \t\r\n") != std::string::npos || h.url == mine)
+    {
+        refusal = "the coordination names no address of its own the others could reach it at";
+        return w;
+    }
+    std::string id, secret;
+    preauth_key* k = nullptr;
+    if (split_ours(h.credential, id, secret))
+        for (preauth_key& x : m_reg.keys)
+            if (x.id == id && crypto::enrollment::credential_matches(x.hash, secret))
+                k = &x;
+    if (!k || !k->control || (k->used && !k->reusable) || (k->expires && k->expires <= now))
+    {
+        refusal = "a coordination joins with a key made by `key create --control`, and this is none, or it was used, "
+                  "revoked or expired";
+        return w;
+    }
+    if (m_reg.replicas.size() >= 7)
+    {
+        refusal = "the network has seven coordinations, and takes no more";
+        return w;
+    }
+    k->used = true;
+    m_reg.prune(now);
+    if (m_reg.replicas.empty())
+        m_reg.replicas.push_back({1, mine});
+    uint32_t number = 0;
+    for (const replica_record& r : m_reg.replicas)
+    {
+        if (r.url == h.url)
+            w.id = r.id;
+        number = std::max(number, r.id);
+    }
+    if (!w.id)
+    {
+        w.id = number + 1;
+        m_reg.replicas.push_back({w.id, h.url});
+    }
+    std::string why;
+    if (!save(why))
+    {
+        refusal = "the registry could not be written";
+        return w;
+    }
+    // The first to join makes this coordination a replica too, the only voter until the other is added.
+    if (!m_replicas)
+    {
+        if (!replace_file(m_dir + "/replica", "id 1\n", durability::data_and_dir, &why, 0600) || !open_replicas(1, {1}, why))
+        {
+            LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the replicas' log could not be begun: " + why).c_str());
+            refusal = "the replicas' log could not be begun";
+            return w;
+        }
+    }
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the coordination at " + h.url + " joined as replica " +
+              std::to_string(w.id)).c_str());
+    audit("replica.join", {{"replica", std::to_string(w.id)}, {"url", h.url}});
+    w.st = status::registered;
+    w.secret = m_key.priv;
+    for (const replica_record& r : m_reg.replicas)
+        w.replicas.push_back(std::to_string(r.id) + " " + r.url);
+    return w;
+}
+
+void control_run::upgrade_control(const std::shared_ptr<http::server_conn>& c, noise::ik_handshake& hs, const hello& h,
+                                  const std::string& client)
+{
+    // Whoever proves the network's key is one of its coordinations.
+    const noise::key shown = hs.remote_static();
+    const bool member = h.replica != 0 && m_replicas &&
+                        crypto::secure_equal(std::string_view(reinterpret_cast<const char*>(shown.data()), shown.size()),
+                                             std::string_view(reinterpret_cast<const char*>(m_key.pub.data()), m_key.pub.size()));
+    welcome w;
+    w.network = std::string(m_owner.get_name());
+    if (member)
+    {
+        w.st = status::registered;
+        w.id = h.replica;
+    }
+    else
+    {
+        if (!serving())
+        {
+            follow(c);
+            return;
+        }
+        std::string refusal;
+        w = admit_control(h, refusal);
+        if (!refusal.empty())
+        {
+            ++m_c.refused;
+            missed(client, "a coordination that would join (" + refusal + ")");
+            answer(c, 403, "text/plain", refusal + "\n");
+            return;
+        }
+    }
+    std::string msg2;
+    noise::cipher_state send, recv;
+    if (!hs.write_message(encode(w), msg2) || !hs.split(send, recv))
+    {
+        answer(c, 500, "text/plain", "the handshake could not be answered\n");
+        return;
+    }
+    auto& f = static_cast<front_conn&>(*c);
+    c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " + std::string(upgrade_token) +
+              "\r\nConnection: Upgrade\r\nMesh-Handshake: " + base64::encode(msg2) + "\r\n\r\n";
+    f.l = std::make_shared<link>(false, noise::transport(std::move(send), std::move(recv)), *this);
+    // A coordination's link is no node's: 0 here keeps it out of everything a node's link is looked up for.
+    f.l->node_id = 0;
+    f.l->replica_id = member ? h.replica : UINT32_MAX;
+    // The link this replica dialled last is the one its pings are answered on.
+    m_replica_links[f.l->replica_id] = c;
+    f.l->last_heard = wall::now_sec();
+    if (!c->in.empty())
+        link_bytes(c);
+    else
+        flush(*f.l);
+}
+
+std::string control_run::verb_replicas(std::vector<std::string_view>& a, bool& ok)
+{
+    const auto refuse = [&](std::string why) {
+        ok = false;
+        return why + "\n";
+    };
+    if (a.size() == 1)
+    {
+        if (!m_replicas)
+            return "this coordination is the network's only one\n";
+        return m_replicas->describe(m_reg.replicas);
+    }
+    if (a.size() == 3 && a[1] == "remove")
+    {
+        if (!serving())
+            return refuse("this coordination follows " + leader_url() + ": ask there");
+        uint32_t id = 0;
+        if (!parse_whole(a[2], id) || std::none_of(m_reg.replicas.begin(), m_reg.replicas.end(),
+                                                    [&](const replica_record& r) { return r.id == id; }))
+            return refuse("no coordination " + std::string(a[2]));
+        if (id == m_replica_id)
+            return refuse("a coordination does not remove itself: stop it, and ask the one that leads then");
+        std::erase_if(m_reg.replicas, [&](const replica_record& r) { return r.id == id; });
+        std::string why;
+        if (!save(why))
+            return refuse("the registry could not be written: " + why);
+        audit("replica.remove", {{"replica", std::string(a[2])}, {"by", "admin"}});
+        return "coordination " + std::string(a[2]) + " is none of the network's any more\n";
+    }
+    return refuse("coordinations lists the network's coordinations; coordinations remove <number> takes one out");
 }
 
 bool control_run::open_stun(std::string& why)
@@ -378,6 +910,10 @@ void control_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    if (m_join_dial)
+        m_join_dial->stop();
+    if (m_replicas)
+        m_replicas->stop();
     if (m_front)
         m_front->srv.stop();
     for (auto& p : m_stun)
@@ -396,7 +932,11 @@ void control_run::on_loop_turn()
 {
     if (m_front)
         m_front->srv.on_loop_turn();
-    if (m_netmap_due)
+    if (m_join_dial)
+        m_join_dial->on_loop_turn();
+    if (m_replicas)
+        m_replicas->on_loop_turn();
+    if (m_netmap_due && m_front)
         send_netmaps();
 }
 
@@ -411,6 +951,18 @@ void control_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
+    if (req == &m_raft_req)
+    {
+        m_raft_armed = false;
+        if (m_replicas)
+            m_replicas->tick();
+        arm_raft();
+        return;
+    }
+    if (m_join_dial && m_join_dial->on_cqe(req, cqe))
+        return;
+    if (m_replicas && m_replicas->on_cqe(req, cqe))
+        return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
     if (m_notify && m_notify->owns(req))
@@ -441,6 +993,16 @@ void control_run::arm_tick()
 void control_run::tick()
 {
     if (m_stopped)
+        return;
+    if (m_joining)
+    {
+        if (m_join_dial->idle() && wall::now_ms() >= m_join_next_ms)
+            dial_join();
+        m_join_dial->trim(wall::now_sec());
+        arm_tick();
+        return;
+    }
+    if (!m_front)
         return;
     load_policy();
     const int64_t now = wall::now_sec();
@@ -475,6 +1037,26 @@ void control_run::tick()
         }
     }
     std::erase_if(m_one_time, [&](const auto& kv) { return kv.second.until <= now; });
+    if (m_replicas)
+    {
+        m_replicas->second(now);
+        if (serving())
+        {
+            m_replicas->reconcile(m_reg.replicas);
+            // The rules an admin set here go to the other coordinations with the log.
+            if (const std::string form = policy_form(); m_owner.get_acl().empty() && form != m_policy_proposed &&
+                                                        m_replicas->propose("P" + form))
+                m_policy_proposed = form;
+        }
+    }
+    if (!serving())
+    {
+        // A replica that follows keeps its links to the others and nothing of the nodes.
+        m_front->srv.sweep(now, 30);
+        m_front->srv.trim(now);
+        arm_tick();
+        return;
+    }
     // An edit's --forward goes to the nodes with the next netmaps.
     if (m_forward_sent != m_owner.get_forward())
     {
@@ -615,8 +1197,18 @@ std::string control_run::stats() const
 
 bool control_run::save(std::string& why)
 {
-    if (m_store.save(m_reg, why))
+    std::string record;
+    if (m_store.save(m_reg, why, m_replicas ? &record : nullptr))
+    {
+        // The change goes to the other coordinations; one that stopped leading has it taken back with its term.
+        if (m_replicas && !record.empty())
+        {
+            if (!m_replicas->propose("R" + record))
+                LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a change was not taken by the replicas' log").c_str());
+            m_replicas->peers(m_reg.replicas.empty() ? m_told : m_reg.replicas);
+        }
         return true;
+    }
     LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the registry could not be written: " + why).c_str());
     return false;
 }
@@ -757,6 +1349,11 @@ void control_run::request(const std::shared_ptr<http::server_conn>& c)
     }
     if (line.starts_with("POST /.mesh/join "))
     {
+        if (!serving())
+        {
+            follow(c);
+            return;
+        }
         join(c, head);
         return;
     }
@@ -898,7 +1495,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
             for (preauth_key& x : m_reg.keys)
                 if (x.id == id && crypto::enrollment::credential_matches(x.hash, secret))
                     k = &x;
-            if (!k || (k->used && !k->reusable) || (k->expires && k->expires <= now))
+            if (!k || k->control || (k->used && !k->reusable) || (k->expires && k->expires <= now))
             {
                 refusal = "the pre-auth key is not one this coordination gave, or it was used, revoked or expired";
                 return w;
@@ -1120,6 +1717,16 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
                                          std::to_string(protocol_version) + "\n");
         return;
     }
+    if (h.control)
+    {
+        upgrade_control(c, hs, h, client);
+        return;
+    }
+    if (!serving())
+    {
+        follow(c);
+        return;
+    }
     std::string refusal;
     const welcome w = h.relay ? admit_relay(h, hs.remote_static(), refusal) : admit(h, hs.remote_static(), refusal);
     if (!refusal.empty())
@@ -1210,8 +1817,9 @@ bool control_run::relay_linked(uint32_t id) const
 
 void control_run::flush(link& l)
 {
-    auto it = m_links.find(l.node_id);
-    if (it == m_links.end() && (it = m_relay_links.find(l.node_id)) == m_relay_links.end())
+    auto it = l.replica_id ? m_replica_links.find(l.replica_id) : m_links.find(l.node_id);
+    if (l.replica_id ? it == m_replica_links.end()
+                     : it == m_links.end() && (it = m_relay_links.find(l.node_id)) == m_relay_links.end())
         return;
     const auto c = it->second.lock();
     if (!c || c->dead || static_cast<front_conn&>(*c).l.get() != &l)
@@ -1255,6 +1863,14 @@ void control_run::link_gone(link& l)
 
 void control_run::message(link& l, kind k, std::string& body)
 {
+    if (l.replica_id)
+    {
+        if (k == kind::raft && m_replicas && l.replica_id != UINT32_MAX)
+            m_replicas->step(l.replica_id, body);
+        return;
+    }
+    if (k == kind::raft || !serving())
+        return;
     const node_record* from = m_reg.node_by_id(l.node_id);
     if (k == kind::app_addresses)
     {
@@ -1360,6 +1976,9 @@ netmap control_run::netmap_for(const node_record& self) const
     const int64_t now = wall::now_sec();
     netmap m;
     m.serial = m_serial;
+    if (m_reg.replicas.size() > 1)
+        for (const replica_record& r : m_reg.replicas)
+            m.controls.push_back(r.url);
     // Under a policy a node sees only the peers it may reach or that may reach it, and is told what it lets in.
     const std::vector<device> all = m_policy.in_force() ? devices() : std::vector<device>{};
     const identities ids = who();
@@ -1768,7 +2387,7 @@ welcome control_run::admit_relay(const hello& h, const noise::key& machine, std:
             for (preauth_key& x : m_reg.keys)
                 if (x.id == id && crypto::enrollment::credential_matches(x.hash, secret))
                     k = &x;
-        if (!k || (k->used && !k->reusable) || (k->expires && k->expires <= now))
+        if (!k || k->control || (k->used && !k->reusable) || (k->expires && k->expires <= now))
         {
             refusal = "a relay joins with a pre-auth key of this coordination, and this is none, or it was used, revoked "
                       "or expired";
@@ -2189,6 +2808,12 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
     const std::string_view v = a[0];
     const int64_t now = wall::now_sec();
     std::string why;
+    if (v == "coordinations")
+        return verb_replicas(a, ok);
+    if (m_joining)
+        return refuse("this coordination is joining " + m_pin.to + (m_join_why.empty() ? "" : " (" + m_join_why + ")"));
+    if (!serving())
+        return refuse("this coordination follows " + leader_url() + ": ask there");
     if (v == "nodes")
         return verb_nodes();
     if (v == "audit")
@@ -2522,6 +3147,8 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
                 k.preapproved = true;
             else if (f == "--ephemeral")
                 k.ephemeral = true;
+            else if (f == "--control")
+                k.control = true;
             else if (f == "--expires" && !next.empty())
             {
                 uint64_t s = 0;
@@ -2544,7 +3171,7 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
                 ++i;
             }
             else
-                return refuse("key create takes --reusable, --preapproved, --expires <duration>, --tags <tags> and "
+                return refuse("key create takes --reusable, --preapproved, --ephemeral, --control, --expires <duration>, --tags <tags> and "
                               "--user <name>: " + std::string(f));
         }
         // A day unless asked otherwise, so a key printed into a log does not let a machine in for ever.

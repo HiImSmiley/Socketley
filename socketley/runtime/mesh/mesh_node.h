@@ -199,6 +199,11 @@ private:
     // link rather than left where it is.
     std::vector<std::pair<sockaddr_storage, int64_t>> m_udp_stale;
     reconnect_policy m_backoff{1000, 30000, 1000};
+    // The coordination a follower named in its refusal, dialled next.
+    std::string m_follows;
+    // The next of the network's coordinations made the one dialled: `named` where the netmap knows it, else the one
+    // after the one dialled now.
+    void next_control(std::string_view named);
     int64_t m_next_dial_ms{0};
     state m_state{state::connecting};
     std::string m_why;
