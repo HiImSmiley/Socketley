@@ -518,23 +518,49 @@ const std::map<std::string, std::map<std::string, std::string>>* imap_store::fol
     return &v.folders;
 }
 
-bool imap_store::set_acl(const std::string& owner, const std::string& folder, const std::string& who,
-                         const std::string& r)
+imap_store::acl_refusal imap_store::set_acl(const std::string& owner, const std::string& folder, const std::string& who,
+                                            const std::string& r)
 {
     user(owner);
     const std::string fname = canonical(folder);
-    bool there = false;
+    acl_refusal why = acl_refusal::no_folder;
     const bool written = mutate(owner, [&](user_state& u, std::string& lines) {
-        if (!u.folders.count(fname))
+        const auto f = u.folders.find(fname);
+        if (f == u.folders.end())
             return;
-        there = true;
+        // A new entry only while the user's folders hold fewer than the most: SETACL in a loop grew the index, and
+        // the list of shares every LIST reads, without end.
+        if (!r.empty() && !f->second->acl.count(who))
+        {
+            size_t held = 0;
+            for (const auto& [n, x] : u.folders)
+                held += x->acl.size();
+            if (held >= max_acl_entries)
+            {
+                why = acl_refusal::too_many;
+                return;
+            }
+        }
+        why = acl_refusal::none;
         const std::string line = "L " + fname + "\t" + who + "\t" + r + "\n";
         apply(u, line, false);
         lines += line;
     });
-    if (written && there)
+    if (!written)
+        return acl_refusal::no_folder;
+    if (why == acl_refusal::none)
         note_share(owner, fname, who, !r.empty());
-    return written && there;
+    return why;
+}
+
+bool imap_store::keyword_ok(std::string_view k)
+{
+    if (k.empty() || k.size() > 255 || k.front() == '\\')
+        return false;
+    for (const unsigned char c : k)
+        if (c <= 0x20 || c >= 0x7f || std::strchr("(){%*\"\\]", c))
+            return false;
+    return true;
 }
 
 std::map<std::string, std::string> imap_store::acl(const std::string& owner, const std::string& folder)
@@ -1542,13 +1568,16 @@ size_t imap_store::set_flags(const std::string& name, const std::shared_ptr<imap
                              const keyword_change& words)
 {
     size_t changed = 0;
+    // Whoever asks -- IMAP, JMAP, a script -- a word that is no keyword is not one the index writes.
+    keyword_change kept = words;
+    std::erase_if(kept.words, [](const std::string& w) { return !keyword_ok(w); });
     if (!mutate(name, [&](user_state&, std::string& lines) {
             for (const uint32_t uid : uids)
                 if (imap_message* m = f->by_uid(uid))
                 {
                     const uint8_t now = change(m->flags);
                     std::vector<std::string> kws = m->keywords;
-                    const bool kw = words.apply(kws);
+                    const bool kw = kept.apply(kws);
                     if (now == m->flags && !kw)
                         continue;
                     ++changed;
@@ -1899,7 +1928,7 @@ void imap_store::folders(const std::string& name, std::function<void(std::vector
                            std::string f = p.substr(name.size() + 1);
                            if (!f.empty() && f.back() == '/')
                                f.pop_back();
-                           if (!f.empty() && !u.folders.count(canonical(f)) && f.find('\t') == std::string::npos)
+                           if (!u.folders.count(canonical(f)) && folder_name_ok(canonical(f)))
                                found.push_back(canonical(f));
                        }
                    // A folder the bucket has and the index not is given its UIDVALIDITY once, for every shard.
@@ -2776,6 +2805,7 @@ std::vector<uint32_t> imap_store::add_messages(const std::string& name, const st
             {
                 imap_message m{f->uidnext++, in.key,    in.size,    in.date_ms, in.flags,
                                true,         ++f->highestmodseq, in.keywords, in.thread};
+                std::erase_if(m.keywords, [](const std::string& w) { return !keyword_ok(w); });
                 uid = m.uid;
                 m.saved_ms = wall::now_ms();
                 lines += "A " + std::to_string(m.uid) + " " + std::to_string(m.flags) + " " + std::to_string(m.size) +
@@ -2808,9 +2838,13 @@ void imap_store::expunge(const std::string& name, const std::shared_ptr<imap_fol
 {
     refresh(name);
     std::vector<std::pair<uint32_t, std::string>> going;
+    // Looked up by halving: each message was looked for in the list from its start, so a MOVE of 100,000 messages
+    // made 5 * 10^9 comparisons on the loop.
+    std::vector<uint32_t> sorted(only);
+    std::sort(sorted.begin(), sorted.end());
     for (const auto& m : f->msgs)
         if ((any || (m.flags & flag_deleted)) &&
-            (only.empty() || std::find(only.begin(), only.end(), m.uid) != only.end()))
+            (sorted.empty() || std::binary_search(sorted.begin(), sorted.end(), m.uid)))
             going.emplace_back(m.uid, m.key);
     if (going.empty())
     {

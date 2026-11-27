@@ -24,6 +24,7 @@
 //     that says application/json holds JSON.  An API answer of 200 is an object.
 //   * Neither session is called again once it is gone, whatever the store still owed it.
 
+#include <cstring>
 #include <algorithm>
 #include <charconv>
 #include <deque>
@@ -425,18 +426,28 @@ std::string imap_store::rights(const std::string& owner, const std::string& fold
     return it == u->second.folders.end() ? std::string() : granted(it->second->acl, who);
 }
 
-bool imap_store::set_acl(const std::string& owner, const std::string& folder, const std::string& who,
-                         const std::string& rights)
+imap_store::acl_refusal imap_store::set_acl(const std::string& owner, const std::string& folder, const std::string& who,
+                                            const std::string& rights)
 {
     const auto& fs = user(owner).folders;
     const auto it = fs.find(canonical(folder));
     if (it == fs.end())
-        return false;
+        return acl_refusal::no_folder;
     if (rights.empty())
         it->second->acl.erase(who);
     else if (it->second->acl.count(who) || it->second->acl.size() < 16)
         it->second->acl[who] = rights;
     ++it->second->version;
+    return acl_refusal::none;
+}
+
+bool imap_store::keyword_ok(std::string_view k)
+{
+    if (k.empty() || k.size() > 255 || k.front() == '\\')
+        return false;
+    for (const unsigned char c : k)
+        if (c <= 0x20 || c >= 0x7f || std::strchr("(){%*\"\\]", c))
+            return false;
     return true;
 }
 

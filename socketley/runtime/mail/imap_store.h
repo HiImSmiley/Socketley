@@ -185,9 +185,17 @@ public:
 
     // ACL (RFC 4314).  A folder's owner has every right; another user what the folder's ACL gives them and anyone.
     static constexpr std::string_view all_rights = "lrswipkxtea";
+    // The ACL entries a user's folders hold together: each is a line of the index and of the runtime's list of
+    // shares, which every LIST of every user reads.
+    static constexpr size_t max_acl_entries = 1000;
+    enum class acl_refusal : uint8_t { none, no_folder, too_many };
     std::string rights(const std::string& owner, const std::string& folder, const std::string& who);
-    // The rights of `who` on the owner's folder made `rights`, none taking them away; false where there is no folder.
-    bool set_acl(const std::string& owner, const std::string& folder, const std::string& who, const std::string& rights);
+    // The rights of `who` on the owner's folder made `rights`, none taking them away; why not where it is not.
+    acl_refusal set_acl(const std::string& owner, const std::string& folder, const std::string& who,
+                        const std::string& rights);
+    // A keyword a message may hold, whoever sets it: an atom of IMAP's that is no system flag (RFC 3501 9
+    // flag-keyword), since it is written as it is into the index's lines and into every FLAGS answer.
+    static bool keyword_ok(std::string_view k);
     std::map<std::string, std::string> acl(const std::string& owner, const std::string& folder);
     // The folders others gave `who`, or anyone, `right` (l, to list, unless named) on, as owner and folder, from the
     // runtime's list of shares.

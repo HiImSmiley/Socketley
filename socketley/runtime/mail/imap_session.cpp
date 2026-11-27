@@ -120,12 +120,7 @@ int64_t internal_date_ms(std::string_view v)
 // A keyword a client may set: an atom of IMAP's, not a system flag, short enough to keep (RFC 3501 9 flag-keyword).
 bool keyword_ok(std::string_view k)
 {
-    if (k.empty() || k.size() > 64 || k.front() == '\\')
-        return false;
-    for (const unsigned char c : k)
-        if (c <= 0x20 || c >= 0x7f || std::strchr("(){%*\"\\]", c))
-            return false;
-    return true;
+    return k.size() <= 64 && imap_store::keyword_ok(k);
 }
 
 uint8_t flag_bit(std::string_view f)
@@ -1908,6 +1903,19 @@ void imap_session::cmd_append(const std::string& tag, const std::vector<token>& 
         return refuse(tag, p);
     const std::string owner = p.owner.empty() ? m_user : p.owner;
     const std::string folder = p.owner.empty() ? box(a[1].text) : p.folder;
+    // Into another user's folder a message takes only the flags its ACL gives a right to, as STORE sets them: \Seen
+    // by s, \Deleted by t, the rest and the keywords by w (RFC 4314 4).
+    if (!p.owner.empty() && !p.own(m_user))
+    {
+        const uint8_t allowed = static_cast<uint8_t>((p.may('s') ? flag_seen : 0) | (p.may('t') ? flag_deleted : 0) |
+                                                     (p.may('w') ? flag_answered | flag_flagged | flag_draft : 0));
+        for (auto& m : *all)
+        {
+            m.flags &= allowed;
+            if (!p.may('w'))
+                m.keywords.clear();
+        }
+    }
     m_waiting = true;
     auto made = std::make_shared<std::vector<uint32_t>>();
     auto step = std::make_shared<std::function<void(size_t)>>();
@@ -1979,9 +1987,17 @@ bool imap_session::threads_first(const std::vector<token>& a, size_t from, std::
     if (!names)
         return false;
     m_threads_known = true;
-    m_store.know_threads(m_user, [again = std::move(again), alive = m_alive] {
-        if (*alive)
-            again();
+    // The session is held while the conversations are read, as for any answer that comes later: the next command of
+    // the line ran before this one otherwise, and this one then in whatever the session had become.
+    m_waiting = true;
+    m_store.know_threads(m_user, [this, again = std::move(again), alive = m_alive] {
+        if (!*alive || m_state == state::logout)
+            return;
+        m_waiting = false;
+        again();
+        // A command answered at once, as a refused one is, leaves the lines behind it to be read.
+        if (!m_waiting && !m_running)
+            run();
     });
     return true;
 }
@@ -2095,7 +2111,10 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
         // Whether an item reads the message's structure, which a whole BODY[] does not.
         bool needs_part{false};
         bool looping{false};
-        bool waiting{false};
+        // A read of the message's bytes or structure is out, or the connection is asked to drain: the step goes on
+        // once neither is.
+        bool reading{false};
+        bool draining{false};
         std::shared_ptr<const std::string> bytes;
         // The messages this FETCH marks \Seen, written together at its end.
         std::vector<uint32_t> seen;
@@ -2117,9 +2136,19 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
             size_t len{0};
             uint32_t modseq_of{0};
         };
+        // What is made and not yet handed to the connection, which takes it a piece at a time as it drains.
         std::vector<piece> held;
+        size_t sent{0};
         size_t held_bytes{0};
         bool holding{false};
+        // The parts of the message being answered with their encoding undone, each once however many items name it.
+        struct undone
+        {
+            std::string section;
+            int r{0};
+            std::shared_ptr<const std::string> bytes;
+        };
+        std::vector<undone> decoded;
         // Whether an item read sets \Seen, where the folder's ACL lets it.
         bool marks{false};
     };
@@ -2140,7 +2169,7 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
     std::weak_ptr<std::function<void()>> weak = step;
     *step = [this, j, tag, uid, weak, alive = m_alive]() {
         auto self = weak.lock();
-        if (!*alive || !self)
+        if (!*alive || !self || j->reading || j->draining)
             return;
         j->looping = true;
         const auto flush_seen = [this, j] {
@@ -2154,25 +2183,43 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                 m_told_modseq = m_folder->highestmodseq;
             j->seen.clear();
         };
-        const auto say = [this, j](std::string text) {
-            if (!j->holding)
-                return m_hooks.reply(text);
+        const auto say = [j](std::string text) {
+            if (text.empty())
+                return;
             j->held_bytes += text.size();
             j->held.push_back({std::move(text), nullptr, 0, 0, 0});
         };
-        const auto say_shared = [this, j](const std::shared_ptr<const std::string>& bytes, size_t off, size_t len) {
-            if (!j->holding)
-                return m_hooks.reply_shared(bytes, off, len);
+        const auto say_shared = [j](const std::shared_ptr<const std::string>& bytes, size_t off, size_t len) {
             j->held_bytes += len;
             j->held.push_back({{}, bytes, off, len, 0});
         };
-        // The held lines go once the marks they wait on are written, each MODSEQ the one its message now has.
-        const auto release = [this, j, &flush_seen] {
+        // The marks the held lines wait on written, so they may go, each MODSEQ the one its message now has.
+        const auto release = [j, &flush_seen] {
             if (!j->holding)
                 return;
             flush_seen();
             j->holding = false;
-            for (auto& p : j->held)
+        };
+        // What is made handed to the connection, a piece at a time and only while it owes its client less than the
+        // backlog: 256 items of one message were 256 copies of it in one line, queued before anything was asked.
+        // False where the connection must drain first; the step comes again once it has.
+        const auto pump = [this, j, self, alive] {
+            while (j->sent < j->held.size())
+            {
+                if (m_hooks.backlog() > max_backlog)
+                {
+                    j->draining = true;
+                    m_hooks.when_drained([j, self, alive] {
+                        if (!*alive)
+                            return;
+                        j->draining = false;
+                        if (!j->looping)
+                            (*self)();
+                    });
+                    if (j->draining)
+                        return false;
+                }
+                auto& p = j->held[j->sent++];
                 if (p.modseq_of)
                 {
                     const imap_message* m = m_folder->by_uid(p.modseq_of);
@@ -2182,11 +2229,23 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                     m_hooks.reply_shared(p.bytes, p.off, p.len);
                 else
                     m_hooks.reply(p.text);
+                p = {};
+            }
             j->held.clear();
+            j->sent = 0;
             j->held_bytes = 0;
+            return true;
         };
-        while (j->at < j->idx.size())
+        for (;;)
         {
+            // Lines wait only for marks owed; the rest goes as far as the connection takes it.
+            if (!j->holding && !pump())
+            {
+                j->looping = false;
+                return;
+            }
+            if (j->at >= j->idx.size())
+                break;
             const size_t i = j->idx[j->at];
             imap_message* m = i < m_view.size() ? m_folder->by_uid(m_view[i]) : nullptr;
             if (!m)
@@ -2202,13 +2261,13 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                     for (j->ahead = std::max(j->ahead, j->at + 1); j->ahead < std::min(j->idx.size(), j->at + 9);
                          ++j->ahead)
                         read_ahead(j->idx[j->ahead], !j->head_only);
-                j->waiting = true;
+                j->reading = true;
                 const auto got = [j, self, alive](std::shared_ptr<const std::string> b) {
                     if (!*alive)
                         return;
                     j->unreadable = !b;
                     j->bytes = b ? b : std::make_shared<const std::string>();
-                    j->waiting = false;
+                    j->reading = false;
                     if (!j->looping)
                         (*self)();
                 };
@@ -2218,32 +2277,38 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                     m_store.head(m->key, m->size, got);
                 else
                     m_store.body(m->key, m->size, got);
-                if (j->waiting)
+                if (j->reading)
                 {
-                    j->looping = false;
+                    // What is made so far goes while the bytes are read.
                     release();
+                    pump();
+                    j->looping = false;
                     return;
                 }
             }
             // A message the storage cannot give is no empty message: the FETCH says it could not be answered.
             if (j->unreadable)
             {
-                j->looping = false;
-                release();
-                flush_seen();
-                finish(tag, "NO", "[UNAVAILABLE] A message could not be read from the storage");
-                resume();
-                return;
+                j->at = j->idx.size();
+                continue;
             }
-            if (j->needs_part && j->bytes && !j->from_head && !j->bytes->empty() &&
-                m_store.parse_later(m->key, j->bytes, [j, self, alive] {
-                    if (*alive && !j->looping)
-                        (*self)();
-                }))
+            if (j->needs_part && j->bytes && !j->from_head && !j->bytes->empty())
             {
-                j->looping = false;
-                release();
-                return;
+                j->reading = true;
+                if (m_store.parse_later(m->key, j->bytes, [j, self, alive] {
+                        if (!*alive)
+                            return;
+                        j->reading = false;
+                        if (!j->looping)
+                            (*self)();
+                    }))
+                {
+                    release();
+                    pump();
+                    j->looping = false;
+                    return;
+                }
+                j->reading = false;
             }
             std::shared_ptr<const mime::part> part;
             if (j->needs_part && j->bytes && !j->bytes->empty())
@@ -2302,8 +2367,19 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                     out += mime::structure(*part, *j->bytes, it.name == "BODYSTRUCTURE");
                 else if (it.binary)
                 {
-                    std::string decoded;
-                    const int r = mime::binary_of(*j->bytes, *part, it.section, decoded);
+                    // Undone once a message, however many items name the section: 256 of them undid a part of
+                    // 18 MB 256 times on the loop and copied each into the line.
+                    auto d = std::find_if(j->decoded.begin(), j->decoded.end(),
+                                          [&](const job::undone& u) { return u.section == it.section; });
+                    if (d == j->decoded.end())
+                    {
+                        std::string made;
+                        const int made_r = mime::binary_of(*j->bytes, *part, it.section, made);
+                        j->decoded.push_back({it.section, made_r, std::make_shared<const std::string>(std::move(made))});
+                        d = std::prev(j->decoded.end());
+                    }
+                    const int r = d->r;
+                    const std::string& decoded = *d->bytes;
                     j->unknown_cte = j->unknown_cte || r < 0;
                     if (it.binary == 2)
                         out += r > 0 ? std::to_string(decoded.size()) : std::string("0");
@@ -2317,7 +2393,14 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                         // A literal8 where a NUL is in it, which no literal may hold.
                         out += (got.find('\0') != std::string_view::npos ? "~{" : "{") + std::to_string(got.size()) +
                                "}\r\n";
-                        out.append(got);
+                        if (got.size() >= shared_from)
+                        {
+                            say(std::move(out));
+                            out.clear();
+                            say_shared(d->bytes, static_cast<size_t>(got.data() - decoded.data()), got.size());
+                        }
+                        else
+                            out.append(got);
                     }
                     if (!it.peek)
                         seen_now = true;
@@ -2387,30 +2470,23 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                 say(std::move(out));
             }
             j->bytes.reset();
+            j->decoded.clear();
             ++j->at;
             if (j->held_bytes > max_backlog)
                 release();
-            if (j->at < j->idx.size() && m_hooks.backlog() > max_backlog)
-            {
-                j->waiting = true;
-                m_hooks.when_drained([j, self, alive] {
-                    if (!*alive)
-                        return;
-                    j->waiting = false;
-                    if (!j->looping)
-                        (*self)();
-                });
-                if (j->waiting)
-                {
-                    j->looping = false;
-                    return;
-                }
-            }
+        }
+        // The last lines go before the FETCH is answered, which the connection may have to drain for.
+        release();
+        if (!pump())
+        {
+            j->looping = false;
+            return;
         }
         j->looping = false;
-        release();
         flush_seen();
-        if (j->unknown_cte)
+        if (j->unreadable)
+            finish(tag, "NO", "[UNAVAILABLE] A message could not be read from the storage");
+        else if (j->unknown_cte)
             finish(tag, "NO", "[UNKNOWN-CTE] A part's Content-Transfer-Encoding is none this decodes");
         else
             finish(tag, "OK", uid ? "UID FETCH completed" : "FETCH completed");
@@ -4031,8 +4107,14 @@ void imap_session::cmd_acl(const std::string& tag, const std::string& cmd, const
                 ordered += r;
         now = ordered;
     }
-    if (!m_store.set_acl(p.owner, p.folder, who, now))
-        return finish(tag, "NO", "[NONEXISTENT] No such mailbox");
+    switch (m_store.set_acl(p.owner, p.folder, who, now))
+    {
+        case imap_store::acl_refusal::none: break;
+        case imap_store::acl_refusal::too_many:
+            return finish(tag, "NO", "[LIMIT] The mailboxes of a user take at most " +
+                                         std::to_string(imap_store::max_acl_entries) + " ACL entries");
+        case imap_store::acl_refusal::no_folder: return finish(tag, "NO", "[NONEXISTENT] No such mailbox");
+    }
     return finish(tag, "OK", cmd + " completed");
 }
 
@@ -4057,8 +4139,14 @@ void imap_session::cmd_notify(const std::string& tag, const std::vector<token>& 
     }
     std::vector<notify_filter> filters;
     bool selected = false;
+    // Every poll holds each folder against each name of each filter, so their number is bounded: a client names a
+    // handful, and a command of a literal could name a million.
+    constexpr size_t max_notify_filters = 64, max_notify_names = 1000;
+    size_t names = 0;
     while (i < a.size())
     {
+        if (filters.size() >= max_notify_filters)
+            return finish(tag, "NO", "[LIMIT] A NOTIFY takes at most 64 filters");
         if (a[i].k != token::open || i + 2 >= a.size())
             return finish(tag, "BAD", "A NOTIFY filter is (filter events)");
         ++i;
@@ -4089,6 +4177,9 @@ void imap_session::cmd_notify(const std::string& tag, const std::vector<token>& 
             return finish(tag, "NO", "[BADEVENT (MessageNew MessageExpunge FlagChange MailboxName "
                                      "SubscriptionChange)] Unknown filter " +
                                          kind);
+        names += f.names.size();
+        if (names > max_notify_names)
+            return finish(tag, "NO", "[LIMIT] A NOTIFY names at most 1000 mailboxes");
         if (i >= a.size())
             return finish(tag, "BAD", "A NOTIFY filter needs its events");
         if (a[i].k == token::atom && upper(a[i].text) == "NONE")

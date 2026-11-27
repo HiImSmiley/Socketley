@@ -165,7 +165,8 @@ uint8_t flags_of(const std::vector<std::string>& keywords, std::vector<std::stri
             bits |= flag_flagged;
         else if (k == "$draft")
             bits |= flag_draft;
-        else if (!k.empty() && k.size() <= 255 && k.find_first_of(" ()[]{}%*\"\\") == std::string::npos)
+        // One rule for a keyword whoever sets it; "[" and "}" besides, which this method has always refused.
+        else if (imap_store::keyword_ok(k) && k.find_first_of("[}") == std::string::npos)
             words.push_back(std::move(k));
     }
     return bits;

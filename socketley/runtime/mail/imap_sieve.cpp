@@ -38,7 +38,7 @@ uint8_t split_flags(const std::vector<std::string>& flags, std::vector<std::stri
                 bits |= bit;
                 system = true;
             }
-        if (!system && !f.empty() && f.front() != '\\' &&
+        if (!system && imap_store::keyword_ok(f) &&
             std::none_of(words.begin(), words.end(), [&](const std::string& w) { return socketley::ascii::iequals(w, f); }))
             words.push_back(f);
     }
