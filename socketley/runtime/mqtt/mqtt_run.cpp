@@ -634,6 +634,18 @@ void mqtt_run::ws_handshake(conn& c)
         close(c.id);
         return;
     }
+    // A browser names the page that opened the socket, and only the broker's own host or a listed origin may drive
+    // it through the browser of someone who can reach it, as a server's WebSocket is held.
+    if (!ws_origin_admitted(header_value(head, "origin"), header_value(head, "host"),
+                            header_value(head, "x-forwarded-host"), m_owner.get_origins()))
+    {
+        ++m_ws_refused;
+        constexpr std::string_view body = "this page's origin may not open a WebSocket here; see --origins\n";
+        raw_out(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\n\r\n" + std::string(body));
+        close(c.id);
+        return;
+    }
     std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                        "Sec-WebSocket-Accept: ";
     ws_accept_key_into(resp, key);

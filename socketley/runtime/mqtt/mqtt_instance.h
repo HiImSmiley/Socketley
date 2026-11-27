@@ -43,6 +43,9 @@ public:
     // The port browsers reach it on over WebSocket, 0 for none.
     void set_ws_port(uint16_t p) { m_ws_port = p; }
     uint16_t get_ws_port() const { return m_ws_port; }
+    // The web origins besides its own whose pages may open a WebSocket to it, comma-separated, * for any.
+    void set_origins(std::string_view list) { m_origins = std::string(list); }
+    std::string_view get_origins() const { return m_origins; }
     void set_max_packet(uint32_t n) { m_max_packet = n; }
     uint32_t get_max_packet() const { return m_max_packet; }
     // The longest a session outlives its connection, in seconds.
@@ -95,6 +98,7 @@ private:
     std::string m_routes;
     bool        m_anonymous{false};
     uint16_t    m_ws_port{0};
+    std::string m_origins;
     uint32_t    m_max_packet{256u << 10};
     uint32_t    m_session_expiry{86400};
     uint32_t    m_session_queue{1000};

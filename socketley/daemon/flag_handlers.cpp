@@ -3702,6 +3702,15 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
             mq->set_ws_port(static_cast<uint16_t>(port));
             return 0;
         }
+        // The web origins besides its own whose pages may open a WebSocket here.
+        case fnv1a("--origins"):
+            if (!origins_ok(next))
+            {
+                flag_out() << origins_usage;
+                return 1;
+            }
+            mq->set_origins(pa.args[++i]);
+            return 0;
         // The snapshot file: alone, the one under the state directory; with a value that begins with a slash,
         // that file. Any other word after it is the next argument, as the value of a bare switch would be; `on`,
         // the word this was once asked for with, is refused rather than taken for one.

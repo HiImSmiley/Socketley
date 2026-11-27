@@ -19386,6 +19386,12 @@ frame may hold any number of packets. A frame may be no longer than four times
 With
 .BR \-\-tls ,
 it is wss.
+A browser says which page opened the socket (its
+.BR Origin ).
+A page of the broker's own host may, and a page of any other site is answered
+403 unless
+.BI "\-\-origins " list
+names it; a client that is no browser sends no origin and is not held to this.
 .PP
 .B On several cores.
 With
@@ -19562,6 +19568,16 @@ above).
 .TP
 .BI "\-\-ws " port
 A second port, which serves MQTT over WebSocket.
+.TP
+.BI "\-\-origins " list
+Lists the web origins, besides the broker's own, whose pages may open a
+WebSocket to it.
+The list is comma\-separated, such as
+.BR https://app.example.com .
+.B *
+admits any origin.
+Each origin is written whole, as a browser sends it: a scheme, a host and an
+optional port, with no path and no pattern.
 .TP
 .BR \-\-persistent " [\fIfile\fR]"
 The snapshot that sessions and retained messages are kept in. Alone, it is

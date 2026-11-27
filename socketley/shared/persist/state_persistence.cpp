@@ -1146,6 +1146,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mqtt_routes = std::string(mq->get_routes());
             cfg.mqtt_anonymous = mq->get_anonymous();
             cfg.mqtt_ws_port = mq->get_ws_port();
+            cfg.origins = std::string(mq->get_origins());
             cfg.mqtt_max_packet = mq->get_max_packet();
             cfg.mqtt_session_expiry = mq->get_session_expiry();
             cfg.mqtt_session_queue = mq->get_session_queue();
@@ -1914,6 +1915,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("anonymous", true);
             if (cfg.mqtt_ws_port)
                 append_int_field("ws_port", cfg.mqtt_ws_port);
+            if (!cfg.origins.empty())
+                append_str_field("origins", cfg.origins);
             append_int_field("max_packet", cfg.mqtt_max_packet);
             append_int_field("session_expiry", cfg.mqtt_session_expiry);
             append_int_field("session_queue", cfg.mqtt_session_queue);
@@ -2444,6 +2447,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mqtt_routes = json_get_string(d, "routes");
             cfg.mqtt_anonymous = json_get_bool(d, "anonymous");
             cfg.mqtt_ws_port = json_get_uint16(d, "ws_port");
+            cfg.origins = json_get_string(d, "origins");
             cfg.mqtt_max_packet = json_get_uint32(d, "max_packet", 256u << 10);
             cfg.mqtt_session_expiry = json_get_uint32(d, "session_expiry", 86400);
             cfg.mqtt_session_queue = json_get_uint32(d, "session_queue", 1000);

@@ -1982,6 +1982,8 @@ flags_options() {
     echo "│                        │ subscribers                         │"
     echo "│ --ws <port>            │ MQTT over WebSocket on a second     │"
     echo "│                        │ port                                │"
+    echo "│ --origins <list>       │ Other sites whose pages may open    │"
+    echo "│                        │ that WebSocket                      │"
     echo "│ --persistent [/file]   │ Snapshot of sessions and retained   │"
     echo "│ --persistent-interval  │ How often changes reach it (1s)     │"
     echo "│ <d>                    │                                     │"

@@ -638,6 +638,8 @@ void apply_mqtt_config(mqtt_instance& mq, const runtime_config& cfg, bool by_pre
         mq.set_anonymous(cfg.mqtt_anonymous);
     if (asked("ws_port", cfg.mqtt_ws_port != 0))
         mq.set_ws_port(cfg.mqtt_ws_port);
+    if (asked("origins", !cfg.origins.empty()))
+        mq.set_origins(cfg.origins);
     if (asked("max_packet", cfg.mqtt_max_packet != defaults.mqtt_max_packet))
         mq.set_max_packet(cfg.mqtt_max_packet);
     if (asked("session_expiry", cfg.mqtt_session_expiry != defaults.mqtt_session_expiry))
