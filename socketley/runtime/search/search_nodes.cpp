@@ -7,6 +7,7 @@
 #include "search_run.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <charconv>
 
@@ -436,10 +437,98 @@ void search_run::cluster_apply(const raft::ready& r)
     if (!moved)
         return;
     // Written after the records of the tasks it covers, on the same lane.
-    const std::string path = m_dir + "/raft-applied";
-    const std::string text = std::to_string(c.applied) + " " + std::to_string(c.applied_uid) + "\n";
-    m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+    save_raft_applied();
     schedule();
+}
+
+void search_run::save_raft_applied()
+{
+    // How far this node ran the log is never on the disk before what it stands for.  Under --fsync always each task's
+    // line is synced as it is written, so the position goes behind it on the same lane.  Under interval and never a
+    // line and a journal reach the disk later: the position waits here until its tasks have ended and the syncs after
+    // them are in -- the interval's tick, or the stop -- so a power cut leaves an older position and the entries after
+    // it are run again from the log, rather than a newer one whose tasks the disk never held.
+    cluster_state& c = *m_cluster;
+    if (m_owner.fsync_mode() == socketley::persist::sync_mode::always)
+    {
+        write_raft_applied(c.applied, c.applied_uid, false);
+        return;
+    }
+    if (!c.applied_due.empty() && c.applied_due.back().second == c.applied_uid)
+        c.applied_due.back().first = c.applied;
+    else
+        c.applied_due.push_back({c.applied, c.applied_uid});
+}
+
+void search_run::write_raft_applied(uint64_t applied, uint64_t applied_uid, bool now)
+{
+    const std::string path = m_dir + "/raft-applied";
+    const std::string text = std::to_string(applied) + " " + std::to_string(applied_uid) + "\n";
+    const auto write = [fd = m_log_fd, path, text] {
+        if (fd >= 0 && ::fdatasync(fd) < 0)
+            return;
+        replace_file(path, text, durability::data_and_dir);
+    };
+    if (now)
+        write();
+    else
+        m_lane.submit(0, write, [] {});
+}
+
+bool search_run::raft_applied_ready(std::pair<uint64_t, uint64_t>& at)
+{
+    if (!m_cluster)
+        return false;
+    const uint64_t ended = tasks_ended();
+    bool any = false;
+    auto& due = m_cluster->applied_due;
+    while (!due.empty() && due.front().second <= ended)
+    {
+        at = due.front();
+        due.pop_front();
+        any = true;
+    }
+    return any;
+}
+
+void search_run::save_raft_applied_synced()
+{
+    std::pair<uint64_t, uint64_t> at;
+    if (m_owner.fsync_mode() != socketley::persist::sync_mode::interval || !raft_applied_ready(at))
+        return;
+    struct pending
+    {
+        size_t left = 1;
+        bool ok = true;
+    };
+    auto p = std::make_shared<pending>();
+    auto done = [this, p, at, alive = m_alive] {
+        if (--p->left || !*alive || !m_cluster)
+            return;
+        // A sync that failed leaves the position where it was; it is due again with the next tick.
+        if (!p->ok)
+            m_cluster->applied_due.push_front(at);
+        else
+            write_raft_applied(at.first, at.second, false);
+    };
+    for (auto& [uid, ix] : m_indexes)
+        if (ix->journal)
+        {
+            ++p->left;
+            ix->journal->when_durable([p, done](bool ok) {
+                p->ok = p->ok && ok;
+                done();
+            });
+        }
+    done();
+}
+
+void search_run::save_raft_applied_at_stop()
+{
+    std::pair<uint64_t, uint64_t> at;
+    // On the lane, which the stop lets finish: behind every task line still to be written.
+    if (m_owner.fsync_mode() != socketley::persist::sync_mode::always && raft_applied_ready(at))
+        write_raft_applied(at.first, at.second, false);
 }
 
 void search_run::cluster_apply_entry(const raft::entry& e)
@@ -457,6 +546,11 @@ void search_run::cluster_apply_entry(const raft::entry& e)
         const std::string path = m_dir + "/keys.json";
         replace_file(path, *ce.keys, durability::data_and_dir);
         load_api_keys();
+        return;
+    }
+    if (ce.meta)
+    {
+        take_meta(*ce.meta);
         return;
     }
     const uint64_t uid = ce.uid;
@@ -531,7 +625,8 @@ void search_run::cluster_compact()
     cluster_state& c = *m_cluster;
     if (c.restoring || c.applied < c.snap_index + compact_every())
         return;
-    std::string data = "{\"uid\":" + std::to_string(c.applied_uid) + ",\"keys\":" + jstr(keys_json()) + "}";
+    std::string data = "{\"uid\":" + std::to_string(c.applied_uid) + ",\"keys\":" + jstr(keys_json()) +
+                       ",\"meta\":" + jstr(meta_json(false)) + "}";
     if (c.node->compact(c.applied, std::move(data)))
     {
         c.snap_index = c.applied;
@@ -556,6 +651,8 @@ void search_run::cluster_restore(const raft::snapshot& snap)
             replace_file(m_dir + "/keys.json", keys->s, durability::data_and_dir);
             load_api_keys();
         }
+        if (const jvalue* meta = value_at(v, "meta"); meta && meta->k == jvalue::kind::string)
+            take_meta(meta->s);
         if (const jvalue* u = value_at(v, "uid"); u && u->k == jvalue::kind::number)
             std::from_chars(u->s.data(), u->s.data() + u->s.size(), upto);
     }
@@ -607,9 +704,7 @@ void search_run::cluster_restored()
     for (const raft::entry& e : held)
         cluster_apply_entry(e);
     // Where the node stands now, as after entries run: a restart asks from here, not from before the snapshot.
-    const std::string path = m_dir + "/raft-applied";
-    const std::string text = std::to_string(c.applied) + " " + std::to_string(c.applied_uid) + "\n";
-    m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+    save_raft_applied();
     LOG_INFO(("search " + std::string(m_owner.get_name()) + ": the snapshot is in, " +
               (c.restore_copy ? std::string("by a copy of every index")
                               : "by the " + std::to_string(c.restore_taken) + " writes after task " +

@@ -15,6 +15,8 @@ std::string cluster_entry_json(const cluster_entry& e)
 {
     if (e.keys)
         return "{\"keys\":" + json::quote(*e.keys) + "}";
+    if (e.meta)
+        return "{\"meta\":" + json::quote(*e.meta) + "}";
     return "{\"uid\":" + std::to_string(e.uid) + ",\"type\":" + json::quote(e.type) + ",\"indexUid\":" +
            json::quote(e.index_uid) + ",\"primaryKey\":" + (e.primary_key ? json::quote(*e.primary_key) : "null") +
            ",\"received\":" + std::to_string(e.received) + ",\"details\":" + (e.details.empty() ? "{}" : e.details) +
@@ -32,6 +34,13 @@ bool read_cluster_entry(std::string_view data, cluster_entry& out)
         if (keys->k != jvalue::kind::string)
             return false;
         out.keys = keys->s;
+        return true;
+    }
+    if (const jvalue* meta = value_at(v, "meta"))
+    {
+        if (meta->k != jvalue::kind::string)
+            return false;
+        out.meta = meta->s;
         return true;
     }
     const auto text = [&](const char* k) {

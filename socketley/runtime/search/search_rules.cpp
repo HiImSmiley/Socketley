@@ -498,6 +498,7 @@ void search_run::save_rules()
     const bool sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
     m_lane.submit(0, [path, out, sync] { replace_file(path, out, sync ? durability::data_and_dir : durability::none); },
                   [] {});
+    meta_changed();
 }
 
 search_run::response search_run::r_rules(request& r, who& w)
@@ -1250,6 +1251,7 @@ void search_run::save_features()
     const bool sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
     m_lane.submit(0, [path, out, sync] { replace_file(path, out, sync ? durability::data_and_dir : durability::none); },
                   [] {});
+    meta_changed();
 }
 
 }   // namespace socketley::search

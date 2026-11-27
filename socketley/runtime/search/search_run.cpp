@@ -598,7 +598,10 @@ void search_run::stop()
                           ": its journal could not be synced at the stop").c_str());
             }
     if (synced)
+    {
         save_replica_seq_at_stop();
+        save_raft_applied_at_stop();
+    }
     if (m_peers)
         m_peers->stop();
     m_http.stop();
@@ -693,6 +696,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         if (m_owner.fsync_mode() == socketley::persist::sync_mode::interval)
         {
             save_replica_seq_synced();
+            save_raft_applied_synced();
             for (auto& [uid, ix] : m_indexes)
                 if (ix->journal)
                     ix->journal->sync_soon();
@@ -2252,7 +2256,12 @@ void search_run::compact_tasks(size_t keep)
         t.body.clear();
         t.body.shrink_to_fit();
     }
-    std::string all;
+    // No finished task's line keeps what it sent, so a start reads the newest of them as the replicas' floor.
+    uint64_t floor = m_replica_floor;
+    for (const auto& t : m_tasks)
+        if (replicated_type(*t))
+            floor = std::max(floor, t->uid);
+    std::string all = "{\"floor\":\"" + std::to_string(floor) + "\"}\n";
     for (const auto& t : m_tasks)
         all += task_line(*t);
     m_log_lines = m_log_base = m_tasks.size();
@@ -2293,7 +2302,14 @@ void search_run::load_tasks()
         if (json::json_reader(std::string_view(text).substr(at, nl - at), json::json_policy{64, true, false, false})
                 .document(rec))
         {
-            if (const jvalue* gone = value_at(rec, "deleted"))
+            if (const jvalue* floor = value_at(rec, "floor"))
+            {
+                // Written when the log was rewritten: no task up to it kept what it sent, so a replica behind it copies.
+                uint64_t u = 0;
+                std::from_chars(floor->s.data(), floor->s.data() + floor->s.size(), u);
+                m_replica_floor = std::max(m_replica_floor, u);
+            }
+            else if (const jvalue* gone = value_at(rec, "deleted"))
             {
                 uint64_t u = 0;
                 std::from_chars(gone->s.data(), gone->s.data() + gone->s.size(), u);

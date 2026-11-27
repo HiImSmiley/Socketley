@@ -711,6 +711,7 @@ size_t search_run::apply_live(const std::string& uid, const std::vector<live_cha
 size_t search_run::live_everywhere(const std::string& uid, const std::vector<live_change>& changes)
 {
     const size_t n = apply_live(uid, changes);
+    tell_replicas_live(uid, changes);
     if (m_nshards <= 1 || !m_peers || changes.empty())
         return n;
     live_set l;

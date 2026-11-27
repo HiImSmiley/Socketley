@@ -342,6 +342,7 @@ void search_run::save_ts_meta()
     out += "}";
     const std::string path = m_dir + "/ts.json";
     m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+    meta_changed();
 }
 
 bool search_run::ts_document(const jvalue& meta, jvalue& doc, bool whole, std::string& why) const

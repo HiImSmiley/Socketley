@@ -3351,6 +3351,7 @@ void search_run::save_es_meta()
     out += "}}";
     const std::string path = m_dir + "/es.json";
     m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+    meta_changed();
 }
 
 }   // namespace socketley::search

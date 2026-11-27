@@ -19,6 +19,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
+#include "search_cluster_entry.h"
 #include "search_instance.h"
 #include "search_json.h"
 
@@ -94,10 +95,25 @@ void search_run::open_replica_stream(const std::shared_ptr<socketley::http::serv
     // A replica of another source, a new one, one ahead of these tasks or behind what they still hold takes a copy.
     if ((!until && from != m_replica_id) || since == 0 || since >= m_next_task || since < m_replica_floor)
     {
+        // Every index as it stands now, which is where `synced` says the copy stands: a task that ends while the copy
+        // is sent is in none of it and follows it once, never in it and after it both (a swap, an edition).
+        // The mark moved up to now first: it is moved only while streams are fed, and a copy that took an older one
+        // would be sent every task since after it, the ones its indexes already hold.
+        mark_replicas();
         s.copying = true;
         s.synced = m_replica_mark;
         for (const auto& [uid, ix] : m_indexes)
-            s.left.push_back(uid);
+        {
+            const auto cur = ix->current();
+            replica_stream::held h;
+            h.uid = uid;
+            h.head = "{\"uid\":" + jstr(uid) + ",\"primaryKey\":" +
+                     (cur && cur->primary_key ? jstr(*cur->primary_key) : std::string("null")) + ",\"settings\":" +
+                     (ix->settings_json.empty() ? std::string("{}") : ix->settings_json) + ",\"foreignKeys\":" +
+                     ix->foreign_keys + "}";
+            h.views = ix->views();
+            s.left.push_back(std::move(h));
+        }
         socketley::http::sse::event(c->out, std::to_string(s.synced), "reset", "{}");
     }
     c->waiting = true;
@@ -113,6 +129,14 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
     bool wrote = false;
     while (c.out.size() < socketley::http::sse::window / 2)
     {
+        // What no task carries, whole, when the stream opens and whenever any of it changed.
+        if (s.meta != m_meta_seq)
+        {
+            socketley::http::sse::event(c.out, {}, "meta", meta_json(true));
+            s.meta = m_meta_seq;
+            wrote = true;
+            continue;
+        }
         if (s.copying)
         {
             // The next index's settings, then its documents a page at a time, then the end of the copy.
@@ -126,21 +150,10 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
                     wrote = true;
                     continue;
                 }
-                s.uid = std::move(s.left.back());
+                s.uid = std::move(s.left.back().uid);
+                socketley::http::sse::event(c.out, {}, "index", s.left.back().head);
+                s.views = std::move(s.left.back().views);
                 s.left.pop_back();
-                const api_index* ix = find_index(s.uid);
-                if (!ix)
-                {
-                    s.uid.clear();
-                    continue;
-                }
-                const auto cur = ix->current();
-                std::string d = "{\"uid\":" + jstr(s.uid) + ",\"primaryKey\":" +
-                                (cur && cur->primary_key ? jstr(*cur->primary_key) : std::string("null")) +
-                                ",\"settings\":" + (ix->settings_json.empty() ? std::string("{}") : ix->settings_json) +
-                                ",\"foreignKeys\":" + ix->foreign_keys + "}";
-                socketley::http::sse::event(c.out, {}, "index", d);
-                s.views = ix->views();
                 s.docs.clear();
                 for (uint32_t k = 0; k < s.views.size(); ++k)
                     s.views[k]->live.each([&](uint32_t o) {
@@ -151,18 +164,19 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
                 wrote = true;
                 continue;
             }
-            if (s.at >= s.docs.size())
-            {
-                s.uid.clear();
-                s.views.clear();
-                s.docs.clear();
-                continue;
-            }
+            // A page read on the pool goes out before the index is found done: its last page moved `at` to the end.
             if (!s.ready.empty())
             {
                 socketley::http::sse::event(c.out, {}, "docs", s.ready);
                 s.ready.clear();
                 wrote = true;
+                continue;
+            }
+            if (s.at >= s.docs.size())
+            {
+                s.uid.clear();
+                s.views.clear();
+                s.docs.clear();
                 continue;
             }
             if (s.reading)
@@ -252,7 +266,7 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
     return wrote;
 }
 
-void search_run::feed_replicas()
+void search_run::mark_replicas()
 {
     // Where every task before has ended: the writes up to it are sent in order.
     while (m_replica_mark + 1 < m_next_task)
@@ -262,6 +276,11 @@ void search_run::feed_replicas()
             break;
         ++m_replica_mark;
     }
+}
+
+void search_run::feed_replicas()
+{
+    mark_replicas();
     std::erase_if(m_replica_streams, [&](replica_stream& s) {
         auto c = s.conn.lock();
         if (!c || c->dead)
@@ -298,21 +317,41 @@ std::optional<search_run::response> search_run::replica_refusal(const request& r
     if (m == "GET" || m == "HEAD" || m == "OPTIONS")
         return std::nullopt;
     const auto& p = r.parts;
-    const std::string last = p.empty() ? std::string() : p.back();
     // Each replica keeps its own keys; a cluster's are the leader's.
     if (replica() && !p.empty() && p[0] == "keys")
         return std::nullopt;
-    if (m == "POST")
+    // A read is told by its route, never by a path's last piece, which a document's id may spell as it likes.
+    const std::string_view api = api_of(r, typesense);
+    const auto is = [&](size_t i, std::string_view what) { return i < p.size() && p[i] == what; };
+    if (api == "elasticsearch")
     {
-        static const std::set<std::string, std::less<>> reads = {
-            "search", "multi-search", "facet-search", "similar", "fetch", "_search", "_msearch", "_count", "_mget",
-            "_field_caps", "_validate", "_analyze", "_pit", "scroll", "multi_search", "_refresh", "_flush",
-            "_forcemerge", "_termvectors", "_mtermvectors"};
-        if (reads.count(last) || (p.size() >= 2 && (p[p.size() - 2] == "_explain" || p[p.size() - 2] == "_termvectors")))
+        // The action stands first, or behind the index it is asked of.
+        const std::string_view action = p.empty() ? std::string_view()
+                                        : p[0].starts_with('_') ? std::string_view(p[0])
+                                        : p.size() > 1 ? std::string_view(p[1]) : std::string_view();
+        static const std::set<std::string_view> reads = {"_search", "_msearch", "_count", "_mget", "_field_caps",
+                                                         "_validate", "_analyze", "_pit", "_refresh", "_flush",
+                                                         "_forcemerge", "_termvectors", "_mtermvectors", "_explain"};
+        if (m == "POST" && reads.count(action))
+            return std::nullopt;
+        if (m == "DELETE" && ((is(0, "_search") && is(1, "scroll")) || (p.size() == 1 && is(0, "_pit"))))
             return std::nullopt;
     }
-    if (m == "DELETE" && (last == "scroll" || last == "_pit"))
-        return std::nullopt;
+    else if (api == "typesense")
+    {
+        if (m == "POST" && p.size() == 1 && is(0, "multi_search"))
+            return std::nullopt;
+    }
+    else if (m == "POST")
+    {
+        if (p.size() == 1 && (is(0, "multi-search") || is(0, "render-template")))
+            return std::nullopt;
+        if (p.size() == 3 && is(0, "indexes") &&
+            (is(2, "search") || is(2, "facet-search") || is(2, "similar") || is(2, "fields")))
+            return std::nullopt;
+        if (p.size() == 4 && is(0, "indexes") && is(2, "documents") && is(3, "fetch"))
+            return std::nullopt;
+    }
     const bool led = !replica();
     const std::string source = led ? cluster_leader_url() : std::string(m_owner.get_replicate());
     std::string at = source;
@@ -483,7 +522,7 @@ void search_run::write_replica_seq(const std::string& source, uint64_t seq, bool
         m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
 }
 
-bool search_run::replica_ready()
+uint64_t search_run::tasks_ended()
 {
     // Where every task before has ended, as feed_replicas marks it for the streams: a task's batch is in its journal
     // once it has ended, so a sync begun after holds it.  The tasks before the oldest kept are ended, not walked.
@@ -497,6 +536,12 @@ bool search_run::replica_ready()
             break;
         ++m_replica_ended;
     }
+    return m_replica_ended;
+}
+
+bool search_run::replica_ready()
+{
+    tasks_ended();
     while (!m_replica_due.empty() && m_replica_due.front().upto <= m_replica_ended)
     {
         m_replica_ready = std::move(m_replica_due.front());
@@ -632,8 +677,34 @@ void search_run::take_replicated()
             moved = true;
             continue;
         }
+        if (e.name == "meta")
+        {
+            take_meta(e.data);
+            continue;
+        }
         if (!json::json_reader(e.data, policy).document(v))
             continue;
+        if (e.name == "live")
+        {
+            const jvalue* uid = value_at(v, "uid");
+            const jvalue* list = value_at(v, "changes");
+            if (!uid || uid->k != jvalue::kind::string || !list || list->k != jvalue::kind::array)
+                continue;
+            std::vector<live_change> changes;
+            for (const jvalue& x : list->items)
+            {
+                const jvalue* key = value_at(x, "key");
+                const jvalue* field = value_at(x, "field");
+                const jvalue* value = value_at(x, "value");
+                if (!key || !field)
+                    continue;
+                changes.push_back({key->s, field->s,
+                                   value && value->k == jvalue::kind::string ? std::optional<std::string>(value->s)
+                                                                             : std::nullopt});
+            }
+            live_everywhere(uid->s, changes);
+            continue;
+        }
         const auto text = [&](const char* k) {
             const jvalue* x = value_at(v, k);
             return x && x->k == jvalue::kind::string ? std::optional<std::string>(x->s) : std::nullopt;
@@ -739,6 +810,147 @@ void search_run::take_replicated()
         else
             m_replica_due.push_back({m_replica_source, m_replica_seq.load(), m_next_task - 1});
     }
+}
+
+// ---- what no task carries: the dynamic search rules, ES aliases and templates, Typesense aliases and sets ----
+
+std::string search_run::meta_json(bool rules) const
+{
+    const auto sets = [](const std::map<std::string, jvalue>& of) {
+        std::string out = "{";
+        for (const auto& [name, v] : of)
+        {
+            out += (out.size() > 1 ? "," : "") + jstr(name) + ":";
+            write_json(out, v);
+        }
+        return out + "}";
+    };
+    std::string out = "{\"esAliases\":{";
+    bool first = true;
+    for (const auto& [alias, names] : m_es_aliases)
+    {
+        out += (first ? "" : ",") + jstr(alias) + ":[";
+        first = false;
+        bool inner = true;
+        for (const std::string& ix : names)
+        {
+            out += (inner ? "" : ",") + jstr(ix);
+            inner = false;
+        }
+        out += "]";
+    }
+    out += "},\"esTemplates\":" + sets(m_es_templates) + ",\"tsAliases\":{";
+    first = true;
+    for (const auto& [alias, name] : m_ts_aliases)
+    {
+        out += (first ? "" : ",") + jstr(alias) + ":" + jstr(name);
+        first = false;
+    }
+    out += "},\"tsSynonymSets\":" + sets(m_ts_synonym_sets) + ",\"tsCurationSets\":" + sets(m_ts_curation_sets) +
+           ",\"features\":{";
+    first = true;
+    for (const auto& [name, on] : m_features)
+    {
+        out += (first ? "" : ",") + jstr(name) + ":" + (on ? "true" : "false");
+        first = false;
+    }
+    out += "}";
+    if (rules)
+        out += ",\"rules\":" + sets(m_rules);
+    return out + "}";
+}
+
+void search_run::take_meta(std::string_view text)
+{
+    jvalue v;
+    if (!json::json_reader(text, json::json_policy{64, true, false, false}).document(v) || v.k != jvalue::kind::object)
+        return;
+    const auto object = [&](const char* name) {
+        const jvalue* x = value_at(v, name);
+        return x && x->k == jvalue::kind::object ? x : nullptr;
+    };
+    const auto sets = [&](const char* name, std::map<std::string, jvalue>& into) {
+        const jvalue* x = object(name);
+        if (!x)
+            return false;
+        into.clear();
+        for (const auto& [k, item] : x->members)
+            into[k] = item;
+        return true;
+    };
+    // Saved as the source's own change is, and told no further by this node.
+    struct taking
+    {
+        bool& flag;
+        ~taking() { flag = false; }
+    } scope{m_meta_taking};
+    m_meta_taking = true;
+    bool es = sets("esTemplates", m_es_templates);
+    if (const jvalue* a = object("esAliases"))
+    {
+        m_es_aliases.clear();
+        for (const auto& [alias, names] : a->members)
+            for (const jvalue& ix : names.items)
+                m_es_aliases[alias].insert(ix.s);
+        es = true;
+    }
+    if (es)
+        save_es_meta();
+    bool ts = sets("tsSynonymSets", m_ts_synonym_sets);
+    ts = sets("tsCurationSets", m_ts_curation_sets) || ts;
+    if (const jvalue* a = object("tsAliases"))
+    {
+        m_ts_aliases.clear();
+        for (const auto& [alias, name] : a->members)
+            m_ts_aliases[alias] = name.s;
+        ts = true;
+    }
+    if (ts)
+        save_ts_meta();
+    if (sets("rules", m_rules))
+        save_rules();
+    // The experimental features, which a replica and a follower take no PATCH of their own for.
+    if (const jvalue* f = object("features"))
+    {
+        m_features.clear();
+        for (const auto& [name, on] : f->members)
+            m_features[name] = on.k == jvalue::kind::boolean && on.b;
+        save_features();
+    }
+}
+
+void search_run::meta_changed()
+{
+    if (m_meta_taking || m_shard != 0)
+        return;
+    ++m_meta_seq;
+    feed_replicas();
+    // A cluster's nodes take it from the log, as they take the keys; the rules are tasks there already.
+    if (m_cluster && !cluster_follower() && !m_cluster_local)
+    {
+        cluster_entry e;
+        e.meta = meta_json(false);
+        m_cluster->node->propose(cluster_entry_json(e));
+        cluster_pump();
+    }
+}
+
+void search_run::tell_replicas_live(const std::string& uid, const std::vector<live_change>& changes)
+{
+    if (m_replica_streams.empty() || changes.empty())
+        return;
+    std::string d = "{\"uid\":" + jstr(uid) + ",\"changes\":[";
+    for (size_t i = 0; i < changes.size(); ++i)
+        d += std::string(i ? "," : "") + "{\"key\":" + jstr(changes[i].key) + ",\"field\":" + jstr(changes[i].field) +
+             ",\"value\":" + (changes[i].value ? jstr(*changes[i].value) : std::string("null")) + "}";
+    d += "]}";
+    // A stream still copying reads the documents as they were written; the values reach it with their next change.
+    for (replica_stream& s : m_replica_streams)
+        if (auto c = s.conn.lock(); c && !c->dead && !s.copying && !s.until)
+        {
+            socketley::http::sse::event(c->out, {}, "live", d);
+            m_http.flush(c);
+        }
 }
 
 }   // namespace socketley::search

@@ -21,6 +21,7 @@ inline bool leader_names_tasks(const raft::node& n, raft::index_t applied)
 struct cluster_entry
 {
     std::optional<std::string> keys;   // keys.json as the leader holds it; an entry of its own, no task
+    std::optional<std::string> meta;   // search_run::meta_json() as the leader holds it; an entry of its own, no task
     uint64_t uid{0};
     std::string type, index_uid;
     std::optional<std::string> primary_key;

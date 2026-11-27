@@ -544,7 +544,15 @@ private:
         // A cluster node installing a snapshot: the task the snapshot names, sent as `synced` once the tasks up to it
         // are; 0 for a replica, which follows on.
         uint64_t until{0};
-        std::vector<std::string> left;
+        // The indexes a copy still sends, each as it stood when the copy opened: its head and its partitions' views.
+        struct held
+        {
+            std::string uid, head;
+            std::vector<std::shared_ptr<const view>> views;
+        };
+        std::vector<held> left;
+        // What of meta_json() it was last sent, by m_meta_seq.
+        uint64_t meta{0};
         std::string uid;
         std::vector<std::shared_ptr<const view>> views;
         std::vector<std::pair<uint32_t, uint32_t>> docs;
@@ -561,6 +569,7 @@ private:
     std::string m_replica_id;      // this runtime's replication id, kept in <dir>/replication-id
     void open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r, bool node);
     void feed_replicas();
+    void mark_replicas();
     bool feed_replica(replica_stream& s, socketley::http::server_conn& c);
     void ping_replicas();
     static bool replicated_type(const task& t);
@@ -600,10 +609,22 @@ private:
     uint64_t m_replica_ended{0};           // every task of this runtime up to it ended
     uint64_t m_replica_saved{0};           // the position last given to the disk
     bool replica_ready();
+    // The task every task up to which has ended (m_replica_ended, moved on).
+    uint64_t tasks_ended();
     void write_replica_seq(const std::string& source, uint64_t seq, bool now);
     void save_replica_seq_synced();
     void save_replica_seq_at_stop();
     bool replica() const;
+    // What no task carries -- the dynamic search rules, the experimental features, ES aliases and templates, Typesense
+    // aliases and sets -- as one JSON object (the rules left out for a cluster, where they are tasks of the log), taken whole by a replica or a
+    // cluster's node, and told to both whenever one of them is saved.
+    uint64_t m_meta_seq{1};
+    bool m_meta_taking{false};
+    std::string meta_json(bool rules) const;
+    void take_meta(std::string_view text);
+    void meta_changed();
+    // Live values set on the source, sent on to its replicas as they are set.
+    void tell_replicas_live(const std::string& uid, const std::vector<live_change>& changes);
     // A write a replica refuses: 403 naming where to make it; nullopt for a read.
     std::optional<response> replica_refusal(const request& r, bool typesense);
 
@@ -631,6 +652,8 @@ private:
         io_request tick_req{};
         __kernel_timespec tick_ts{};
         bool tick_armed{false};
+        // Under --fsync interval and never: positions (applied, applied_uid) not yet written to raft-applied.
+        std::deque<std::pair<uint64_t, uint64_t>> applied_due;
         uint64_t sent{0}, dropped{0}, received{0}, lost{0};
         // Compaction: where the last snapshot stands.
         socketley::raft::index_t snap_index{0};
@@ -673,6 +696,12 @@ private:
     bool m_cluster_local{false};
     std::string keys_json() const;   // tasks enqueued for this node alone (a snapshot's copy), not proposed
     void cluster_apply_entry(const socketley::raft::entry& e);
+    void save_raft_applied();
+    void write_raft_applied(uint64_t applied, uint64_t applied_uid, bool now);
+    // The furthest position due whose tasks have all ended, taken out of the due ones; false where there is none.
+    bool raft_applied_ready(std::pair<uint64_t, uint64_t>& at);
+    void save_raft_applied_synced();
+    void save_raft_applied_at_stop();
     void cluster_take(task&& t);
     void cluster_restore(const socketley::raft::snapshot& snap);
     void cluster_restored();
