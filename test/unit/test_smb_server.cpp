@@ -3675,3 +3675,45 @@ TEST_CASE("a file set to be removed has no link left in FileStandardInformation 
     CHECK(info[20] == 1);
     REQUIRE(c.close(f) == status::success);
 }
+
+TEST_CASE("a named stream is renamed within its file: its bytes under the new name, the old name gone; a path is no "
+          "stream's name (smbtorture smb2.streams.rename)")
+{
+    client c;
+    signed_in(c, "files");
+    file_id s;
+    REQUIRE(c.create("readme.txt:one", disp_create, 0, s) == status::success);
+    REQUIRE(c.write(s, 0, "stream bytes") == status::success);
+    const auto rename_to = [&](const std::string& name, bool replace)
+    {
+        const std::string n = u16(name);
+        std::string info(1, replace ? '\x01' : '\0');
+        info += std::string(7, '\0');
+        p64(info, 0);
+        p32(info, static_cast<uint32_t>(n.size()));
+        info += n;
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_rename);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += client::id_bytes(s);
+        header h;
+        c.send(cmd::set_info, b + info, h);
+        return h.status;
+    };
+    // Before, any rename of a stream was NOT_SUPPORTED.
+    CHECK(rename_to("readme.txt:two", true) == status::sharing_violation);
+    CHECK(rename_to(":two:$DATA", false) == status::success);
+    REQUIRE(c.close(s) == status::success);
+    file_id again;
+    CHECK(c.create("readme.txt:one", disp_open, 0, again) == status::object_name_not_found);
+    REQUIRE(c.create("readme.txt:two", disp_open, 0, again) == status::success);
+    std::string got;
+    CHECK(c.read(again, 0, 64, got) == status::success);
+    CHECK(got == "stream bytes");
+    REQUIRE(c.close(again) == status::success);
+}

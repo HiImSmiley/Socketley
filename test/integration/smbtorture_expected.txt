@@ -46,10 +46,7 @@ smb2.session.anon-encryption3	an anonymous session: the drive admits none withou
 smb2.session.anon-signing1	an anonymous session: the drive admits none without a guest share
 smb2.session.anon-signing2	an anonymous session: the drive admits none without a guest share
 smb2.setinfo.setinfo	open (share-lead, 2026-11-24): (setinfo.c:218) BASIC_INFORMATION - NT_STATUS_OK (should be NT_STATUS_INVALID_PARAMETER)
-smb2.streams.names	not built: two opens of one named stream take no part in share modes with each other
-smb2.streams.rename	not built: a named stream is not renamed (RENAME_INFORMATION on a stream is NOT_SUPPORTED)
-smb2.streams.rename2	not built: a named stream is not renamed
-smb2.streams.attributes2	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code: whether a stream's attributes read as its file's when asked is a matter of timing (the drive keeps a stream's bytes only)
+smb2.streams.rename2	not built: a stream renamed onto its file's own data ("::$DATA"), NOT_SUPPORTED; a stream's rename within its file is had
 smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code (a file's delete meets its streams' opens since then): the order its closes reach shard 0 in decides
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): a Samba quirk, Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does

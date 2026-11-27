@@ -6925,7 +6925,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
         set_info_recycled(*o, q, std::move(r));
         return;
     }
-    // A named stream: its own size, its delete; a rename of it is not had; the rest is its file's.
+    // A named stream: its own size, its delete, its rename within its file; the rest is its file's.
     if (!o->stream.empty() && q.type == info_file)
         switch (q.info_class)
         {
@@ -6972,8 +6972,98 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::success, build_set_info());
                 return;
             case fi_rename:
-                r(status::not_supported, {});
+            {
+                // A stream is renamed within its file: ":name" or ":name:$DATA" (MS-FSA 2.1.5.14.11.1). A name that
+                // is a path is no stream's (SHARING_VIOLATION, as Windows answers smbtorture smb2.streams.rename2);
+                // onto the file's own data ("::$DATA") is not had.
+                std::string name;
+                if (q.buffer.size() < 20 || le32(q.buffer, 16) > q.buffer.size() - 20 || le32(q.buffer, 16) % 2 ||
+                    !unicode::from_utf16le(q.buffer.substr(20, le32(q.buffer, 16)), name))
+                {
+                    r(q.buffer.size() < 20 ? status::info_length_mismatch : status::object_name_invalid, {});
+                    return;
+                }
+                if (name.empty() || name.front() != ':')
+                {
+                    r(status::sharing_violation, {});
+                    return;
+                }
+                name.erase(0, 1);
+                if (std::string tail; name.size() >= 6 && unicode::fold(std::string_view(name).substr(name.size() - 6), tail) &&
+                                      tail == ":$data")
+                    name.erase(name.size() - 6);
+                if (name.empty())
+                {
+                    r(status::not_supported, {});
+                    return;
+                }
+                if (name.size() > 255 || name.find_first_of(std::string_view(":/\\\0", 4)) != std::string::npos)
+                {
+                    r(status::object_name_invalid, {});
+                    return;
+                }
+                const fs::share* sh = share_of(*o);
+                if (!o->writable || !sh)
+                {
+                    r(sh ? status::access_denied : status::file_closed, {});
+                    return;
+                }
+                const bool replace = q.buffer[0] != 0;
+                const fs::share share = *sh;
+                const fs::who who = who_of(*o);
+                const std::string key = o->key;
+                m_store.stream_names(who, share, key, [this, alive = m_alive, vid, who, share, key, name, replace, r](
+                                                          fs::fs_err e, std::vector<std::string> names)
+                {
+                    if (!*alive)
+                        return;
+                    open* p = open_of(vid);
+                    if (!p || (e != fs::fs_err::ok && e != fs::fs_err::not_found))
+                    {
+                        r(p ? status_of(e) : status::file_closed, {});
+                        return;
+                    }
+                    // Names are one whatever their case, as Windows holds them.
+                    std::string want, mine, have;
+                    unicode::fold(name, want);
+                    unicode::fold(p->stream, mine);
+                    if (want == mine)
+                    {
+                        p->stream = name;
+                        r(status::success, build_set_info());
+                        return;
+                    }
+                    for (const std::string& n : names)
+                        if (unicode::fold(n, have) && have == want && !replace)
+                        {
+                            r(status::object_name_collision, {});
+                            return;
+                        }
+                    // The bytes under the new name first, then the old name gone: a failure between leaves both.
+                    const std::string old = p->stream;
+                    m_store.write_stream(who, share, key, name, p->stream_bytes, false,
+                                         [this, alive, vid, who, share, key, name, old, r](fs::fs_err e2)
+                    {
+                        if (!*alive)
+                            return;
+                        if (e2 != fs::fs_err::ok)
+                        {
+                            r(status_of(e2), {});
+                            return;
+                        }
+                        m_store.write_stream(who, share, key, old, {}, true, [this, alive, vid, name, r](fs::fs_err e3)
+                        {
+                            if (!*alive)
+                                return;
+                            if (open* x = open_of(vid); x && (e3 == fs::fs_err::ok || e3 == fs::fs_err::not_found))
+                                x->stream = name;
+                            r(e3 == fs::fs_err::ok || e3 == fs::fs_err::not_found ? status::success : status_of(e3),
+                              e3 == fs::fs_err::ok || e3 == fs::fs_err::not_found ? build_set_info() : std::string{});
+                        });
+                    });
+                });
                 return;
+            }
             default:
                 break;
         }
