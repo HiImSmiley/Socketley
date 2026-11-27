@@ -624,7 +624,7 @@ public:
                     upload_grew();
                 }
                 else
-                    m_stream_ok = false;
+                    m_stream_ok = false, m_torn = true;
                 parts_written(first_part, last_part, end > off);
                 written_one();
                 if (!whole)
@@ -638,6 +638,7 @@ public:
             parts_written(first_part, last_part, end > off);
             written_one();
             m_stream_ok = false;
+            m_torn = true;
             cb(fs::fs_err::io);
         }
     }
@@ -946,7 +947,7 @@ public:
                 copied_parts(*v, from, off, end);
             }
             else
-                m_stream_ok = false;
+                m_stream_ok = false, m_torn = true;
             parts_written(first_part, last_part, true);
             written_one();
             cb(ok ? fs::fs_err::ok
@@ -1286,6 +1287,13 @@ public:
     {
         // Asked by commit_visible() for this commit alone: a later one syncs.
         const bool relaxed = std::exchange(m_relaxed_pending, false);
+        // A write that failed left its range counted as written and not on the file: committed, the object would
+        // have whatever lies there in place of its own bytes, under a write its client was told had failed.
+        if (m_torn)
+        {
+            cb(fs::fs_err::io);
+            return;
+        }
         // A share's quota: what the file adds, with what its folder holds, may not pass it.
         if (m_share && m_share->quota_bytes && !m_quota_passed && m_size > prior_size())
         {
@@ -2653,6 +2661,7 @@ private:
             m_parts.clear();
             m_md5_ready.clear();
             m_stream_ok = true;
+            m_torn = false;
             m_fd = fd;
             m_tmp = std::move(name);
             m_dropped = false;
@@ -2924,6 +2933,8 @@ private:
     uint32_t     m_md5_lane{0};
     std::vector<uint64_t> m_md5_ready;
     bool         m_stream_ok{true};
+    // A write of this staging failed part way: its ranges say more than its file holds, and it is not committed.
+    bool         m_torn{false};
     uint32_t     m_hash_out{0};
     uint32_t     m_writes_out{0};
     std::vector<std::function<void()>> m_hashed_then;
