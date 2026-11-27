@@ -125,11 +125,43 @@ bool next_record(std::string_view bytes, size_t off, uint8_t& type, std::string_
     return true;
 }
 
-// Whether a record that reads whole begins anywhere after `from`.
+// Whether what begins at `off` has the shape of a record of `len` bytes, asked before any of it is summed: a type this
+// file holds, with the length that type's payload has.
+bool record_shaped(std::string_view bytes, size_t off, uint32_t len)
+{
+    const char* p = bytes.data() + off + record_header;
+    switch (static_cast<uint8_t>(bytes[off + 8]))
+    {
+        case static_cast<uint8_t>(record::hard):
+        case rec_base:
+            return len == 16;
+        case static_cast<uint8_t>(record::truncate):
+            return len == 8;
+        case rec_seal:
+            return len == 0;
+        case static_cast<uint8_t>(record::entry):
+            return len >= 21 && bytes::load32(p + 17) == len - 21;
+        case static_cast<uint8_t>(record::snapshot):
+            return len >= 28;
+        default:
+            return false;
+    }
+}
+
+// Whether a record that reads whole begins anywhere after `from`. Every byte is a place one may begin, and summing a
+// candidate costs its length: only what is shaped as a record is summed, and a tail made to look like records all the
+// same is given up on past sixteen times its size, as one that may hold a record, which refuses the start.
 bool whole_record_after(std::string_view bytes, size_t from)
 {
+    uint64_t budget = 16 * static_cast<uint64_t>(bytes.size() - from) + (64u << 20);
     for (size_t off = from + 1; off + record_header <= bytes.size(); ++off)
     {
+        const uint32_t len = bytes::load32(bytes.data() + off);
+        if (len > max_record || bytes.size() - off - record_header < len || !record_shaped(bytes, off, len))
+            continue;
+        if (len > budget)
+            return true;
+        budget -= len;
         uint8_t type = 0;
         std::string_view payload;
         size_t next = 0;

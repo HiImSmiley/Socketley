@@ -7,6 +7,7 @@
 #include "shared/persist/page_cache.h"
 #include "shared/util/crc.h"
 
+#include <chrono>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -263,6 +264,29 @@ TEST_CASE("a damaged record with whole ones after it is refused, not cut away wi
     CHECK_FALSE(st::recover(d.path, again, err));
     CHECK(err.find("damaged") != std::string::npos);
     CHECK(slurp(rec.segment) == whole);
+}
+
+TEST_CASE("a torn tail whose every byte could begin a long record is cut in the time its size takes, not its square")
+{
+    tmpdir d;
+    std::string err;
+    REQUIRE(st::initialize(d.path, fresh({1}), err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+    const std::string before = slurp(rec.segment);
+
+    // Four mebibytes that read, at every fourth byte, as the head of a record a mebibyte long: none is one, and each
+    // was summed whole to find that out, 768 GiB of it.
+    std::string tail;
+    for (size_t i = 0; i < (4u << 20) / 4; ++i)
+        tail.append("\x00\x00\x10\x00", 4);
+    spill(rec.segment, before + tail);
+
+    const auto began = std::chrono::steady_clock::now();
+    st::recovery again;
+    REQUIRE_MESSAGE(st::recover(d.path, again, err), err);
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(5));
+    CHECK(slurp(rec.segment) == before);
 }
 
 TEST_CASE("an unfinished rotation is discarded and the segment before it decides")
