@@ -3036,11 +3036,28 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
             if (const int16_t e = m_groups.may_fetch(gid, member, epoch); e != err::none)
                 return e;
         const group* g = m_groups.find(gid);
+        // A partition this group holds a transaction's offset for whose marker is not yet written: a client asking for
+        // stable offsets (RequireStable, librdkafka's read_committed) is told so and asks again, as Kafka tells it,
+        // rather than given the offset from before a transaction its EndTxn was already answered for.
+        const auto unstable = [&](std::string_view topic, int32_t p) {
+            if (!q.require_stable)
+                return false;
+            for (const auto& [pid, held] : m_txn_offsets)
+                for (const txn_offset& o : held)
+                    if (o.partition == p && o.group == gid && o.topic == topic)
+                        return true;
+            return false;
+        };
         const auto entry = [&](std::string_view topic, int32_t p, auto& out) {
             out.partition_index = p;
             out.committed_offset = -1;
             out.committed_leader_epoch = -1;
             out.metadata_null = false;
+            if (unstable(topic, p))
+            {
+                out.error_code = err::unstable_offset_commit;
+                return;
+            }
             if (!g)
                 return;
             auto t = g->offsets.find(std::string(topic));
