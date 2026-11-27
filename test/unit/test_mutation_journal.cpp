@@ -201,7 +201,12 @@ TEST_CASE("a block of zeros with whole records behind it is a power cut's hole: 
             for (int i = 0; i < 60; ++i)
             {
                 starts.push_back(j.bytes());
-                j.append("set key-" + std::to_string(i) + " " + std::string(300, 'v'));
+                // Built by appending: g++ 13 on arm64 takes the temporaries' operator+ for a copy past a 16-byte buffer.
+                std::string line = "set key-";
+                line += std::to_string(i);
+                line += ' ';
+                line.append(300, 'v');
+                j.append(line);
             }
             REQUIRE(j.flush());
             end = j.bytes();
