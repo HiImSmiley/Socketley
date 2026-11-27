@@ -7,6 +7,8 @@
 #   * the idp's authority not trusted: a signed-in person's certificate refused
 #   * a certificate taken for another principal: ben signing in with alice's certificate
 #   * the KRL not read, or not asked: a revoked certificate still let in
+#   * a certificate taken out of its time, without the user as a principal, of the host kind, from an address its
+#     source-address does not hold, with a critical option nothing here keeps, or signed by a stranger's authority
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -69,6 +71,38 @@ as() { sftp -q -P "$PF" -i "$T/alice_key" -o CertificateFile="$T/alice_key-cert.
 for _ in $(seq 1 30); do as alice | grep -q fotos && break; sleep 0.3; done
 check "alice signs in with the certificate alone" "$(as alice | grep -c fotos)" 1
 check "and ben is not alice by her certificate" "$(as ben | grep -c fotos)" 0
+
+# Certificates the idp's authority key signs by hand (ssh-keygen -s), each wrong in one way; the same key signed
+# rightly is taken, so a refusal is the certificate's and not the signing's.
+CAK=$(find "$T" -name auth.ssh-ca 2>/dev/null | head -1)
+cp "$CAK" "$T/ca_key" 2>/dev/null; chmod 600 "$T/ca_key" 2>/dev/null
+ssh-keygen -q -t ed25519 -N '' -f "$T/other_ca"
+# signed NAME CA-KEY ssh-keygen-options...: a key pair NAME and its certificate; with USER "in" or "refused".
+signed() { local n=$1 ca=$2; shift 2; ssh-keygen -q -t ed25519 -N '' -f "$T/$n"; ssh-keygen -q -s "$ca" -I "$n" "$@" "$T/$n.pub" 2>/dev/null; }
+with() { sftp -q -P "$PF" -i "$T/$1" -o CertificateFile="$T/$1-cert.pub" "${SSHO[@]}" -b "$T/ls" "$2@127.0.0.1" 2>&1 | grep -q fotos && echo in || echo refused; }
+if signed good "$T/ca_key" -n alice -V -5m:+1h && [ -s "$T/good-cert.pub" ]; then
+    check "a certificate signed by hand with the authority's key is taken" "$(with good alice)" in
+    signed expired "$T/ca_key" -n alice -V -2d:-1d
+    check "an expired certificate is refused" "$(with expired alice)" refused
+    signed early "$T/ca_key" -n alice -V +1d:+2d
+    check "one not yet valid is refused" "$(with early alice)" refused
+    signed forben "$T/ca_key" -n ben -V -5m:+1h
+    check "a certificate for ben does not sign alice in" "$(with forben alice)" refused
+    signed nobody "$T/ca_key" -V -5m:+1h
+    check "one that names no principal is no one's" "$(with nobody alice)" refused
+    signed hostkind "$T/ca_key" -h -n alice -V -5m:+1h
+    check "a host certificate is not a user's" "$(with hostkind alice)" refused
+    signed elsewhere "$T/ca_key" -n alice -V -5m:+1h -O source-address=10.9.8.0/24
+    check "source-address elsewhere is refused" "$(with elsewhere alice)" refused
+    signed here "$T/ca_key" -n alice -V -5m:+1h -O source-address=127.0.0.0/8
+    check "and here taken" "$(with here alice)" in
+    signed forced "$T/ca_key" -n alice -V -5m:+1h -O force-command=/bin/true
+    check "a critical option the drive does not keep (force-command) is refused" "$(with forced alice)" refused
+    signed stranger "$T/other_ca" -n alice -V -5m:+1h
+    check "a certificate of an authority the idp is not is refused" "$(with stranger alice)" refused
+else
+    echo "  NOTE: this ssh-keygen does not sign with the authority's PEM key; the hand-signed certificates are not checked"
+fi
 
 # Disabling her account revokes her certificates; the storage reads the KRL again within a minute.
 "$BIN" idp-user auth disable alice >/dev/null 2>&1

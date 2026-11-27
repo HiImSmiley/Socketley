@@ -297,12 +297,10 @@ bool userauth::key_allowed(std::string_view user, std::string_view algo, std::st
     {
         if (name != "source-address")
             return false;
-        // The value is an SSH string holding the comma list.
-        wire_reader v(value);
-        const std::string_view list = v.string(4096);
+        // The comma list, which parse_cert took out of the string it comes in.
         std::vector<ip_block> blocks;
         std::string bad;
-        if (!v.done() || !ip_block::parse_list(list, blocks, bad) ||
+        if (value.size() > 4096 || !ip_block::parse_list(value, blocks, bad) ||
             !ip_block::any_contains(blocks, reinterpret_cast<const sockaddr*>(&m_peer)))
             return false;
     }
