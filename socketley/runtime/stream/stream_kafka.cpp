@@ -4495,8 +4495,12 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
                 }
                 else if (key == "errors.deadletterqueue.topic.name")
                 {
+                    // The group's dead letters are written there by the stream itself, so the one who names the
+                    // topic needs to be one who may write it: a grant on a group is no write on any topic.
                     if (!value.empty() && !topic_store::name_refusal(value).empty())
                         why = topic_store::name_refusal(value);
+                    else if (!value.empty() && !may(*c, acl_op::write, acl_resource::topic, value))
+                        why = "errors.deadletterqueue.topic.name names a topic this account may not write";
                 }
                 else
                     why = "no group setting named " + key;

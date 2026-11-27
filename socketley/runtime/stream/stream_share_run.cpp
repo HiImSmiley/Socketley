@@ -291,8 +291,11 @@ void stream_run::share_dead_letters(const std::string& group, partition& p, cons
                 rec.key_null = r.key_null;
                 rec.value = std::string(r.value);
                 rec.value_null = r.value_null;
+                // A header the lines cannot hold whole (a name with '=' or a line break, a value with a line break) is
+                // left out, as the routes leave it out: it would split into headers of the producer's choosing.
                 for (const auto& hv : r.headers)
-                    rec.headers += std::string(hv.key) + "=" + std::string(hv.value) + "\n";
+                    if (hv.key.find_first_of("=\n") == std::string_view::npos && hv.value.find('\n') == std::string_view::npos)
+                        rec.headers += std::string(hv.key) + "=" + std::string(hv.value) + "\n";
                 // KIP-1191's headers: where it came from and why it is here.
                 rec.headers += "__dlq.errors.topic=" + p.topic + "\n__dlq.errors.partition=" + std::to_string(p.index) +
                                "\n__dlq.errors.offset=" + std::to_string(r.offset) + "\n__dlq.errors.group=" + group + "\n";
