@@ -243,8 +243,6 @@ private:
     int cmd_search_index(ipc_connection* conn, const parsed_args& pa);
     int cmd_search_task(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_restore(ipc_connection* conn, const parsed_args& pa);
-    // The running runtime of `type` named `name`, or null with "no <type> runtime named" or "not running" on `conn`.
-    runtime_instance* running_of(runtime_type type, std::string_view name, ipc_connection* conn);
     // One request to a runtime's worker and its answer, waited for here; false with the reason in conn's write_buf.
     // The runtime `name` a verb is for, running and of `type` when one is given; nullptr with the answer in `conn`
     // ("no stream runtime named x", "x is not running") when it is not.
