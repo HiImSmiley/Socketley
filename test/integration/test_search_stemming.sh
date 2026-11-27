@@ -33,7 +33,14 @@ q() { api "$P" POST "/indexes/$1/search" --data "{\"q\":\"$2\"}" | hit_ids; }
 wait_task "$P" "$(api "$P" POST /indexes/en/documents --data '[{"id":1,"t":"she runs"},{"id":2,"t":"running late"},{"id":3,"t":"a run"}]' | task_of)" >/dev/null
 same "without stemming only the written form" "$(q en runs)" "1"
 wait_task "$P" "$(api "$P" PATCH /indexes/en/settings --data '{"x-socketley-stemming":"en"}' | task_of)" >/dev/null
-same "with it every form, the written one first" "$(q en runs | cut -d, -f1) $(q en runs | tr ',' '\n' | sort | tr '\n' ' ')" "1 1 2 3 "
+# Snowball's stemmer is built in where the tree has it (premake5.lua asks for this file); a build with it gives its forms.
+SKIPPED=0
+if [ -f "$HERE/../../thirdparty/libstemmer/lib/libstemmer.a" ]; then
+    same "with it every form, the written one first" "$(q en runs | cut -d, -f1) $(q en runs | tr ',' '\n' | sort | tr '\n' ' ')" "1 1 2 3 "
+else
+    echo "  SKIP: built without Snowball (no thirdparty/libstemmer/lib/libstemmer.a; ./scripts/build-thirdparty.sh stemmer): English's forms are not checked"
+    SKIPPED=1
+fi
 wait_task "$P" "$(api "$P" POST /indexes/de/documents --data '[{"id":1,"t":"die Häuser"},{"id":2,"t":"das Haus"}]' | task_of)" >/dev/null
 wait_task "$P" "$(api "$P" PATCH /indexes/de/settings --data '{"x-socketley-stemming":"de"}' | task_of)" >/dev/null
 same "German" "$(q de haus | tr ',' '\n' | sort | tr '\n' ' ')" "1 2 "
@@ -48,4 +55,4 @@ wait_task "$P" "$(api "$P" PATCH /indexes/c/settings --data '{"x-socketley-decom
 same "a compound found by its parts" "$(q c boot | tr ',' '\n' | sort | tr '\n' ' ')" "1 3 "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 7 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq $((7 - SKIPPED)) ] || exit 1

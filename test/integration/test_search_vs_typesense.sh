@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# suite: host -- its containers are on the host's network, which a network namespace of its own cannot reach
 # Integration test: the search runtime's Typesense API against typesense-server 30.2 itself -- the same collection,
 # documents and searches sent to both with Typesense's own HTTP API, and their answers compared: found, the hits'
 # ids in order, facet counts, groups, an import's per-line results, a scoped key's filter.  Skipped without docker

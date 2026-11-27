@@ -266,12 +266,12 @@ std::string route_request(const stream_route& r, const route_record& rec)
         }
         case target_kind::search:
         {
-            // A JSON object is a document of the index (its key the record's when it names none); a tombstone deletes
-            // the record key's document; anything else goes as the record.
-            std::string call(socketley::search::call_marker);
+            // A JSON object is the document, its id the record's key where it carries none (its place in the topic
+            // where it has no key); anything else is the record as JSON. The answer waits for the index to hold it.
+            // A tombstone deletes the record key's document.
             if (rec.value_null && !rec.key_null)
             {
-                std::string path = "/indexes/" + t.name + "/documents/";
+                std::string path = "/indexes/" + route_expand(t.name, rec) + "/documents/";
                 for (const char c : rec.key)
                     if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
                         path += c;
@@ -281,32 +281,37 @@ std::string route_request(const stream_route& r, const route_record& rec)
                         std::snprintf(b, sizeof b, "%%%02X", static_cast<unsigned char>(c));
                         path += b;
                     }
-                call += "{\"method\":\"DELETE\",\"path\":";
-                json::quote_into(call, path);
-                return call + "}";
+                std::string gone(socketley::search::call_marker);
+                gone += "{\"method\":\"DELETE\",\"path\":";
+                json::quote_into(gone, path);
+                return gone + ",\"wait\":true}";
             }
             json::jvalue v;
-            std::string doc;
-            if (json::json_reader(rec.value).document(v) && v.k == json::jvalue::kind::object)
+            if (!json::json_reader(rec.value).document(v) || v.k != json::jvalue::kind::object)
             {
-                const bool has_id = std::any_of(v.members.begin(), v.members.end(), [](const auto& kv) { return kv.first == "id"; });
-                if (!has_id && !rec.key_null)
-                {
-                    json::jvalue id;
-                    id.k = json::jvalue::kind::string;
-                    id.s = rec.key;
-                    v.members.insert(v.members.begin(), {"id", id});
-                }
-                json::write_into(doc, v);
+                v = json::jvalue{};
+                json::json_reader(record_json(rec)).document(v);
             }
-            else
-                doc = record_json(rec);
-            std::string body = "[" + doc + "]";
+            if (!json::member(v, "id"))
+            {
+                json::jvalue id;
+                id.k = json::jvalue::kind::string;
+                id.s = rec.key_null || rec.key.empty()
+                           ? rec.topic + "-" + std::to_string(rec.partition) + "-" + std::to_string(rec.offset)
+                           : rec.key;
+                for (char& c : id.s)
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'))
+                        c = '_';
+                v.members.emplace_back("id", std::move(id));
+            }
+            std::string call(socketley::search::call_marker);
             call += "{\"method\":\"POST\",\"path\":";
-            json::quote_into(call, "/indexes/" + t.name + "/documents");
+            json::quote_into(call, "/indexes/" + route_expand(t.name, rec) + "/documents?primaryKey=id");
+            std::string body = "[";
+            json::write_into(body, v);
             call += ",\"body\":";
-            json::quote_into(call, body);
-            return call + "}";
+            json::quote_into(call, body + "]");
+            return call + ",\"wait\":true}";
         }
         case target_kind::server:
             return record_json(rec);

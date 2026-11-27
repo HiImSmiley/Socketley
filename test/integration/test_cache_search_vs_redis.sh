@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# suite: host -- its containers are on the host's network, which a network namespace of its own cannot reach
 # Integration test: the cache runtime's FT.* against Redis 8's Query Engine itself -- the same hashes and the same
 # FT.CREATE, FT.SEARCH, FT.AGGREGATE and FT.INFO sent to both over RESP, their answers compared (ids in order, totals,
 # returned fields, groups).  Takes a redis-server whose FT.* answers, else the redis:8.2 image under docker, else is

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# suite: host -- its containers are on the host's network, which a network namespace of its own cannot reach
 # Integration test: the applications the guide "Moving from Elasticsearch" names, against a search runtime's
 # Elasticsearch API, each in its own container on the host's network -- Fluent Bit's and Vector's `elasticsearch`
 # outputs writing log records, elasticdump copying an index's mapping and data to another, Grafana's Elasticsearch
