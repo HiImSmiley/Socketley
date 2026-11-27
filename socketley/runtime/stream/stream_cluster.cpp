@@ -2,6 +2,7 @@
 #include "stream_node_frames.h"
 
 #include <algorithm>
+#include <limits>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -219,6 +220,7 @@ void stream_cluster::stop()
     m_waiting.clear();
     for (auto& [i, fn] : waiting)
         fn(false);
+    fail_forwarded(std::numeric_limits<int64_t>::max());
     for (auto& [n, l] : m_out)
         if (l && l->state != link::phase::dead)
             l->fail("stopping");
@@ -456,6 +458,7 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             {
                 auto fn = std::move(it->second);
                 m_forwarded.erase(it);
+                m_forwarded_until.erase(cookie);
                 fn(ok);
             }
             return true;
@@ -570,6 +573,9 @@ void stream_cluster::tick(int64_t now_ms)
     for (const auto& n : m_nodes.nodes)
         if (n.number != m_self->number && !m_run.node_removed(n.number))
             dial(n);
+    // A record handed to the leader whose verdict did not come back in 3 s (the leader gone, its link dropped):
+    // answered as not committed, so its asker asks again rather than waiting for good.
+    fail_forwarded(now_ms);
     // Questions no answer came back to within their time, given up.
     for (auto it = m_asked_until.begin(); it != m_asked_until.end();)
     {
@@ -730,6 +736,27 @@ std::string stream_cluster::membership_line() const
     return "voters " + (v.empty() ? std::string("-") : v) + " learners " + (l.empty() ? std::string("-") : l);
 }
 
+void stream_cluster::fail_forwarded(int64_t due_ms)
+{
+    std::vector<std::function<void(bool)>> due;
+    for (auto it = m_forwarded_until.begin(); it != m_forwarded_until.end();)
+    {
+        if (it->second > due_ms)
+        {
+            ++it;
+            continue;
+        }
+        if (auto f = m_forwarded.find(it->first); f != m_forwarded.end())
+        {
+            due.push_back(std::move(f->second));
+            m_forwarded.erase(f);
+        }
+        it = m_forwarded_until.erase(it);
+    }
+    for (auto& fn : due)
+        fn(false);
+}
+
 void stream_cluster::propose(std::string record, std::function<void(bool)> done)
 {
     if (m_stopped || !m_group.is_open())
@@ -748,6 +775,7 @@ void stream_cluster::propose(std::string record, std::function<void(bool)> done)
         return done(false);
     const uint64_t cookie = m_next_cookie++;
     m_forwarded[cookie] = std::move(done);
+    m_forwarded_until[cookie] = socketley::wall::now_ms_coarse() + 3000;
     send(*l, 'P', node_frame::encode_cookie_bytes(cookie, record));
 }
 

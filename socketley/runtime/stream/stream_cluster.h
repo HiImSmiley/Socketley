@@ -180,6 +180,9 @@ private:
     std::map<raft::index_t, std::function<void(bool)>> m_waiting;
     uint64_t m_next_cookie{1};
     std::map<uint64_t, std::function<void(bool)>> m_forwarded;
+    // Until when each is waited for: the leader it went to may step down, or its link drop, with the verdict unsent.
+    std::map<uint64_t, int64_t> m_forwarded_until;
+    void fail_forwarded(int64_t due_ms);
     std::map<uint64_t, std::function<void(bool, std::string_view)>> m_asked;
     // When each of them is given up as unanswered: a link that died with a question on it answers none.
     std::map<uint64_t, int64_t> m_asked_until;
