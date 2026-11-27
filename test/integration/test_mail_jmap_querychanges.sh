@@ -50,7 +50,13 @@ def call(calls):
 c = http.client.HTTPConnection("127.0.0.1", jm, timeout=20)
 c.request("GET", "/.well-known/jmap", headers={"Authorization": AUTH})
 acct = json.loads(c.getresponse().read())["primaryAccounts"]["urn:ietf:params:jmap:mail"]
-send(1, "alpha"); send(2, "beta")
+# One after the other is in: two deliveries at once take their UIDs in the order they end, and the numbers below are
+# the order they were sent in.
+send(1, "alpha")
+for _ in range(100):
+    if len(call([["Email/query", {"accountId": acct}, "q"]])[0][1]["ids"]) >= 1: break
+    time.sleep(0.1)
+send(2, "beta")
 for _ in range(100):
     r = call([["Email/query", {"accountId": acct, "sort": [{"property": "receivedAt", "isAscending": True}]}, "q"]])[0][1]
     if len(r["ids"]) >= 2: break
