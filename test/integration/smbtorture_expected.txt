@@ -68,7 +68,7 @@ smb2.dirlease.setctime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value 
 smb2.dirlease.setatime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.rename	open (share-h2, 2026-11-27): lease.c:6778: Expression `ret' failed: samedir-wrong-parent-leaskey failed
 smb2.dirlease.rename_dst_parent	open (share-h2, 2026-11-27): lease.c:6845: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: smb2_setinfo_file
-smb2.dirlease.overwrite	open (share-h2, 2026-11-27): lease.c:7033: Expression `n != -1' failed: smb2_deltree failed
+smb2.dirlease.overwrite	flaky: the deltree at its end fails or not (lease.c:7033), green with 4.24.6 and once of three runs with 4.23.13
 smb2.dirlease.hardlink	open (share-h2, 2026-11-27): lease.c:7280: Expression `ret' failed: samedir-correct-parent-leaskey failed
 smb2.dirlease.unlink_same_set_and_close	open (share-h2, 2026-11-27): (lease.c:7390): wrong value for (&lease_break_info.lease_break_ack)->out.lease.lease_key.data[1] got 0x.. - should be 0x..
 smb2.dirlease.unlink_different_set_and_close	open (share-h2, 2026-11-27): (lease.c:7544): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0x..
