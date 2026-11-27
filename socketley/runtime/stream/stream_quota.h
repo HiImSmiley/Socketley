@@ -63,6 +63,9 @@ class quota_meter
 {
 public:
     static constexpr int windows = 11;
+    // At most this many buckets: past it a new one shares one bucket with every other new one, so a client naming a
+    // new client id each request holds no memory for each and still has its rate metered, with theirs.
+    static constexpr size_t max_buckets = 100000;
     // `amount` recorded now, and the milliseconds the client is to wait so its rate comes back to `bound`.
     int64_t record(const std::string& bucket, double amount, double bound, int64_t now_ms);
     // Buckets not touched for a minute let go.

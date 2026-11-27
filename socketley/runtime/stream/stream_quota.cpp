@@ -240,7 +240,14 @@ std::optional<quota_table::bound> quota_table::resolve(std::string_view user, st
 
 int64_t quota_meter::record(const std::string& key, double amount, double bound, int64_t now_ms)
 {
-    bucket& b = m_buckets[key];
+    auto it = m_buckets.find(key);
+    if (it == m_buckets.end() && m_buckets.size() >= max_buckets)
+    {
+        sweep(now_ms);
+        if (m_buckets.size() >= max_buckets)
+            it = m_buckets.try_emplace(std::string("\x01overflow")).first;
+    }
+    bucket& b = it != m_buckets.end() ? it->second : m_buckets[key];
     const int64_t sec = now_ms / 1000;
     if (b.first_ms == 0)
         b.first_ms = now_ms;
