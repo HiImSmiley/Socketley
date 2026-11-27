@@ -618,6 +618,7 @@ private:
             o.incarnation = c->second.role.incarnation();
             o.epoch       = item.epoch;
             o.valid_ms    = static_cast<uint32_t>(item.valid_ms);
+            o.sent_ms     = m_now;
             if (item.valid_ms != 0 && item.role == cl::replica_mode::primary)
             {
                 o.mode = cl::replica_mode::primary;

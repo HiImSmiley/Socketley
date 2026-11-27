@@ -579,11 +579,32 @@ cl::replica_order ordered(cl::replica_mode m, uint64_t inc, uint64_t epoch, uint
     return cl::replica_order{m, inc, epoch, valid_ms, target};
 }
 
+// The order as a daemon that sent it at `at` wrote it.
+cl::replica_order sent(cl::replica_order o, uint64_t at)
+{
+    o.sent_ms = at;
+    return o;
+}
+
 }   // namespace
+
+TEST_CASE("an order that lay unread stands from when it was sent, not from when it was read")
+{
+    cl::replica_role role(7);
+    // Sent at 1000 with three seconds of lease, read at 3500 by a worker that was busy: half a second is left of it.
+    CHECK(role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), 1000), 3500).mode == cl::replica_mode::primary);
+    CHECK(role.left_ms(3500) == 500);
+    CHECK(role.mode(4000) == cl::replica_mode::fenced);
+    // Read after the lease it carried ran out, it makes nobody a primary.
+    CHECK(role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), 5000), 8200).mode == cl::replica_mode::fenced);
+    // A sending time ahead of the reader's clock gives no more than the lease itself.
+    CHECK(role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), 99000), 9000).mode == cl::replica_mode::primary);
+    CHECK(role.left_ms(9000) == 3000);
+}
 
 TEST_CASE("an order round-trips, and one that contradicts itself or is torn is refused")
 {
-    for (const cl::replica_order& o : {ordered(cl::replica_mode::fenced, 7, 0, 0), ordered(cl::replica_mode::primary, 7, 3, 2999),
+    for (const cl::replica_order& o : {ordered(cl::replica_mode::fenced, 7, 0, 0), sent(ordered(cl::replica_mode::primary, 7, 3, 2999), 123456789012ull),
                                        ordered(cl::replica_mode::follower, 7, 3, 2999, "10.0.0.2:6301")})
     {
         const std::string bytes = cl::encode(o);
@@ -610,7 +631,7 @@ TEST_CASE("a replica is fenced until it is told, and fences itself when the daem
     CHECK(role.mode(1000) == cl::replica_mode::fenced);
 
     const auto lead = ordered(cl::replica_mode::primary, 7, 1, 3000);
-    CHECK(role.order(lead, 1000).mode == cl::replica_mode::primary);
+    CHECK(role.order(sent(lead, 1000), 1000).mode == cl::replica_mode::primary);
     CHECK(role.mode(3999) == cl::replica_mode::primary);
     // The order stands for what the lease had left when it was sent, and not a millisecond longer.
     CHECK(role.mode(4000) == cl::replica_mode::fenced);
@@ -619,23 +640,23 @@ TEST_CASE("a replica is fenced until it is told, and fences itself when the daem
 
     // Each tick renews it, so a daemon that is running never lets it lapse, and one that is not does.
     for (uint64_t t = 1100; t < 6000; t += 100)
-        role.order(ordered(cl::replica_mode::primary, 7, 1, 3000), t);
+        role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), t), t);
     CHECK(role.mode(5900 + 2999) == cl::replica_mode::primary);
     CHECK(role.mode(5900 + 3000) == cl::replica_mode::fenced);
 
     // A renewal with no time left is a fence, and so is a fenced order.
-    CHECK(role.order(ordered(cl::replica_mode::primary, 7, 1, 0), 7000).mode == cl::replica_mode::fenced);
-    CHECK(role.order(lead, 7100).mode == cl::replica_mode::primary);
-    CHECK(role.order(ordered(cl::replica_mode::fenced, 7, 1, 3000), 7200).mode == cl::replica_mode::fenced);
+    CHECK(role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 0), 7000), 7000).mode == cl::replica_mode::fenced);
+    CHECK(role.order(sent(lead, 7100), 7100).mode == cl::replica_mode::primary);
+    CHECK(role.order(sent(ordered(cl::replica_mode::fenced, 7, 1, 3000), 7200), 7200).mode == cl::replica_mode::fenced);
     CHECK(role.mode(7201) == cl::replica_mode::fenced);
 }
 
 TEST_CASE("an order for another incarnation reaches nobody and fences the one it finds")
 {
     cl::replica_role role(7);
-    role.order(ordered(cl::replica_mode::primary, 7, 1, 3000), 1000);
+    role.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), 1000), 1000);
     REQUIRE(role.mode(1001) == cl::replica_mode::primary);
-    CHECK(role.order(ordered(cl::replica_mode::primary, 8, 2, 3000), 1002).mode == cl::replica_mode::fenced);
+    CHECK(role.order(sent(ordered(cl::replica_mode::primary, 8, 2, 3000), 1002), 1002).mode == cl::replica_mode::fenced);
     CHECK(role.mode(1003) == cl::replica_mode::fenced);
     CHECK(role.epoch() == 1);
 }
@@ -644,7 +665,7 @@ TEST_CASE("a follower's copy is nothing while a dump arrives, and is the primary
 {
     cl::replica_role f(7);
     auto follow = ordered(cl::replica_mode::follower, 7, 4, 3000, "10.0.0.2:6301");
-    auto e = f.order(follow, 1000);
+    auto e = f.order(sent(follow, 1000), 1000);
     CHECK(e.mode == cl::replica_mode::follower);
     CHECK(e.retarget);
     CHECK(f.epoch() == 0);
@@ -661,14 +682,14 @@ TEST_CASE("a follower's copy is nothing while a dump arrives, and is the primary
     CHECK(f.offset() == 925);
 
     // The same order again is not a reason to dial again, and a different primary or a newer epoch is.
-    CHECK_FALSE(f.order(follow, 1100).retarget);
-    CHECK(f.order(ordered(cl::replica_mode::follower, 7, 4, 3000, "10.0.0.3:6301"), 1200).retarget);
-    CHECK(f.order(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1300).retarget);
-    CHECK_FALSE(f.order(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1400).retarget);
+    CHECK_FALSE(f.order(sent(follow, 1100), 1100).retarget);
+    CHECK(f.order(sent(ordered(cl::replica_mode::follower, 7, 4, 3000, "10.0.0.3:6301"), 1200), 1200).retarget);
+    CHECK(f.order(sent(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1300), 1300).retarget);
+    CHECK_FALSE(f.order(sent(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1400), 1400).retarget);
     // A spell without a lease is not a reason to sync again: the link stood through it, and the same order after it changes nothing.
-    CHECK(f.order(ordered(cl::replica_mode::fenced, 7, 5, 0), 1250).mode == cl::replica_mode::fenced);
+    CHECK(f.order(sent(ordered(cl::replica_mode::fenced, 7, 5, 0), 1250), 1250).mode == cl::replica_mode::fenced);
     CHECK(f.following());
-    CHECK_FALSE(f.order(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1260).retarget);
+    CHECK_FALSE(f.order(sent(ordered(cl::replica_mode::follower, 7, 5, 3000, "10.0.0.3:6301"), 1260), 1260).retarget);
     // A copy is still the old primary's until the new dump lands, and empty while it is landing.
     CHECK(f.epoch() == 4);
     CHECK(f.offset() == 925);
@@ -683,12 +704,12 @@ TEST_CASE("a follower's copy is nothing while a dump arrives, and is the primary
 TEST_CASE("a follower promoted keeps the offset it had reached and leads from it in the new epoch")
 {
     cl::replica_role r(7);
-    r.order(ordered(cl::replica_mode::follower, 7, 4, 3000, "10.0.0.2:6301"), 1000);
+    r.order(sent(ordered(cl::replica_mode::follower, 7, 4, 3000, "10.0.0.2:6301"), 1000), 1000);
     r.sync_started();
     r.sync_done(900);
     for (int i = 0; i < 25; ++i)
         r.record();
-    CHECK(r.order(ordered(cl::replica_mode::primary, 7, 5, 3000), 2000).mode == cl::replica_mode::primary);
+    CHECK(r.order(sent(ordered(cl::replica_mode::primary, 7, 5, 3000), 2000), 2000).mode == cl::replica_mode::primary);
     CHECK(r.epoch() == 5);
     CHECK(r.offset() == 925);
     r.record();
@@ -696,7 +717,7 @@ TEST_CASE("a follower promoted keeps the offset it had reached and leads from it
 
     // And a primary demoted keeps what it wrote until the primary that replaced it sends a dump, so a copy that
     // outranks nothing is not mistaken for one that does.
-    CHECK(r.order(ordered(cl::replica_mode::follower, 7, 6, 3000, "10.0.0.3:6301"), 3000).retarget);
+    CHECK(r.order(sent(ordered(cl::replica_mode::follower, 7, 6, 3000, "10.0.0.3:6301"), 3000), 3000).retarget);
     CHECK(r.epoch() == 5);
     CHECK(r.offset() == 926);
 }
@@ -704,7 +725,7 @@ TEST_CASE("a follower promoted keeps the offset it had reached and leads from it
 TEST_CASE("a fresh replica promoted into the first epoch leads an empty copy")
 {
     cl::replica_role r(7);
-    CHECK(r.order(ordered(cl::replica_mode::primary, 7, 1, 3000), 1000).mode == cl::replica_mode::primary);
+    CHECK(r.order(sent(ordered(cl::replica_mode::primary, 7, 1, 3000), 1000), 1000).mode == cl::replica_mode::primary);
     CHECK(r.epoch() == 1);
     CHECK(r.offset() == 0);
 }
@@ -712,7 +733,7 @@ TEST_CASE("a fresh replica promoted into the first epoch leads an empty copy")
 TEST_CASE("the report lines survive the stats text they travel in, and a text that lacks one says nothing")
 {
     cl::replica_role r(0xFFFFFFFFFFFFFFF1ull);
-    r.order(ordered(cl::replica_mode::primary, 0xFFFFFFFFFFFFFFF1ull, 12, 3000), 1000);
+    r.order(sent(ordered(cl::replica_mode::primary, 0xFFFFFFFFFFFFFFF1ull, 12, 3000), 1000), 1000);
     for (int i = 0; i < 5; ++i)
         r.record();
     const std::string lines = cl::report_lines(r, 1500);

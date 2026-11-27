@@ -13640,12 +13640,8 @@ cache_instance::repl_role cache_instance::get_repl_role() const
 
 namespace {
 
-// The same monotonic base every order's validity is counted from.
-uint64_t role_clock_ms()
-{
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
+// The base every order's validity is counted from, the daemon's when it sent one.
+uint64_t role_clock_ms() { return socketley::cluster::order_clock_ms(); }
 
 }   // namespace
 

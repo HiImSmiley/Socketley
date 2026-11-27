@@ -3,14 +3,16 @@
 #include "../util/byte_codec.h"
 #include "../runtime/stats_text.h"
 
+#include <algorithm>
 #include <charconv>
+#include <ctime>
 
 namespace socketley::cluster
 {
 
 namespace {
 
-constexpr uint8_t order_version = 1;
+constexpr uint8_t order_version = 2;
 // A host and a port, so anything longer is a corrupt frame.
 constexpr size_t max_target = 300;
 
@@ -21,6 +23,13 @@ bool number(std::string_view text, uint64_t& out)
 }
 
 }   // namespace
+
+uint64_t order_clock_ms()
+{
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+}
 
 const char* mode_name(replica_mode m)
 {
@@ -41,6 +50,7 @@ std::string encode(const replica_order& o)
     w.u64(o.incarnation);
     w.u64(o.epoch);
     w.u32(o.valid_ms);
+    w.u64(o.sent_ms);
     w.bytes(o.target);
     return w.take();
 }
@@ -51,7 +61,7 @@ bool decode(std::string_view data, replica_order& out)
     uint8_t version = 0, mode = 0;
     replica_order o;
     if (!r.u8(version) || version != order_version || !r.u8(mode) || mode > static_cast<uint8_t>(replica_mode::follower)
-        || !r.u64(o.incarnation) || !r.u64(o.epoch) || !r.u32(o.valid_ms) || !r.bytes(o.target, max_target) || r.left() != 0)
+        || !r.u64(o.incarnation) || !r.u64(o.epoch) || !r.u32(o.valid_ms) || !r.u64(o.sent_ms) || !r.bytes(o.target, max_target) || r.left() != 0)
         return false;
     o.mode = static_cast<replica_mode>(mode);
     // A follower with nobody to follow is a fenced replica, and a primary that follows somebody is not one.
@@ -83,7 +93,8 @@ replica_role::effect replica_role::order(const replica_order& o, uint64_t now)
         m_following = false;
     }
     m_order    = o;
-    m_deadline = now + o.valid_ms;
+    // Counted from the sending: an order that lay unread in the socket has spent that much of the lease it carries.
+    m_deadline = std::min(o.sent_ms, now) + o.valid_ms;
     // A follower promoted keeps the offset it had reached and now leads from it, in the epoch it was promoted into, and
     // a dump it was in the middle of is abandoned: what it holds is what the cluster has left of the data.
     if (o.mode == replica_mode::primary)

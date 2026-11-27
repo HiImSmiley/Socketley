@@ -35,13 +35,18 @@ struct replica_order
     // The incarnation the order is for, so one meant for a replica that has since been made again reaches nobody.
     uint64_t incarnation = 0;
     uint64_t epoch       = 0;
-    // How long the order stands from when the worker receives it, which is the lease the daemon still holds.
+    // How long the order stands from when the daemon sent it, which is the lease the daemon still held then.
     uint32_t valid_ms = 0;
     // Where a follower dials the primary, as host:port.
     std::string target;
+    // When the daemon sent it, on order_clock_ms(), which the worker reads too.
+    uint64_t sent_ms = 0;
 
     bool operator==(const replica_order&) const = default;
 };
+
+// The machine's monotonic clock in milliseconds, the one base an order's sender and its reader both count from.
+uint64_t order_clock_ms();
 
 std::string encode(const replica_order& o);
 bool        decode(std::string_view data, replica_order& out);

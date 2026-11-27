@@ -188,6 +188,7 @@ void cluster_reconciler::order(const cl::want::item& item)
     // The lease is read as the word is sent and not when the tick began, since a tick that created other replicas first has spent some of it.
     const uint64_t left = m_raft.lease_left_ms();
     o.valid_ms = static_cast<uint32_t>(std::min<uint64_t>(left, 0xFFFFFFFFull));
+    o.sent_ms  = cl::order_clock_ms();
     if (left != 0 && item.role == cl::replica_mode::primary)
         o.mode = cl::replica_mode::primary;
     else if (left != 0 && item.role == cl::replica_mode::follower && !item.target.empty())
