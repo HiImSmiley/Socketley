@@ -31246,6 +31246,15 @@ default.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_STREAM_LEAVE_SLOW_MS
+A test hook that makes the controller node of a stream cluster wait this many
+milliseconds, once it is stopped, before it proposes its own fence and stop, as
+a slow disk or a busy core would make it wait. A test can then show what the
+other nodes do while a stopping controller is late. 0 to 60000; default 0, no
+wait.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS
 A test hook for Kafka's producer.id.expiration.ms: a producer that wrote nothing
 for this many milliseconds is forgotten, and its next batch is refused with
