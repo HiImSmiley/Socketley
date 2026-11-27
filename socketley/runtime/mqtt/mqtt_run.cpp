@@ -89,6 +89,42 @@ std::string_view header_value(std::string_view head, std::string_view name)
     return {};
 }
 
+// The client a proxy on this machine heard from, as the last hop of the last X-Forwarded-For it wrote; empty for a
+// peer that is no such proxy or a head that names no address.
+std::string forwarded_peer(const sockaddr_in& peer, std::string_view head)
+{
+    if (ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK)
+        return {};
+    std::string_view last;
+    std::string_view rest = head;
+    socketley::take_item(rest, '\n');
+    while (!rest.empty())
+    {
+        std::string_view line = socketley::take_item(rest, '\n');
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos && socketley::ascii::iequals(line.substr(0, colon), "x-forwarded-for"))
+            last = line.substr(colon + 1);
+    }
+    if (const size_t comma = last.rfind(','); comma != std::string_view::npos)
+        last.remove_prefix(comma + 1);
+    while (!last.empty() && (last.front() == ' ' || last.front() == '\t'))
+        last.remove_prefix(1);
+    while (!last.empty() && (last.back() == ' ' || last.back() == '\t'))
+        last.remove_suffix(1);
+    char text[INET6_ADDRSTRLEN] = {};
+    unsigned char addr[16];
+    if (last.empty() || last.size() >= sizeof text)
+        return {};
+    std::memcpy(text, last.data(), last.size());
+    if (::inet_pton(AF_INET, text, addr) == 1)
+        return std::string(last) + ":0";
+    if (::inet_pton(AF_INET6, text, addr) != 1)
+        return {};
+    return "[" + std::string(last) + "]:0";
+}
+
 bool list_has(std::string_view list, std::string_view word)
 {
     while (!list.empty())
@@ -654,10 +690,14 @@ void mqtt_run::ws_handshake(conn& c)
         resp += "Sec-WebSocket-Protocol: " + chosen + "\r\n";
     resp += "\r\n";
     raw_out(c, resp);
-    c.ws_in.erase(0, end + 4);
     c.ws_open = true;
     c.told_broker = true;
-    m_broker->connected(c.id, {peer_text(c.peer), c.ssl ? peer_common_name(c.ssl) : std::string(), c.ssl != nullptr,
+    // Behind a proxy on this machine every client would be 127.0.0.1, which no wrong password is counted against.
+    std::string peer = forwarded_peer(c.peer, head);
+    if (peer.empty())
+        peer = peer_text(c.peer);
+    c.ws_in.erase(0, end + 4);
+    m_broker->connected(c.id, {std::move(peer), c.ssl ? peer_common_name(c.ssl) : std::string(), c.ssl != nullptr,
                                true});
     ws_frames(c);
 }

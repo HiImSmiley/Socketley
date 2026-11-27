@@ -595,6 +595,8 @@ void mqtt_run::filter_removed(const std::string& filter)
 {
     if (!sharded() || m_peers.empty())
         return;
+    // A group nobody here is in any more has no turn to keep, and its name was a client's to choose.
+    m_group_turn.erase(filter);
     // A session given up lately still takes this filter's messages here, to hand them on.
     if (m_moved_refs.contains(filter))
     {
