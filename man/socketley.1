@@ -579,6 +579,8 @@ sets the daemon's identity in the cluster.
 .B \-\-cluster
 enables cluster discovery in the given shared directory (see
 .BR "CLUSTER MODE" ).
+A node's file there is read to 4 MiB at most, and the file of a node that
+wrote none for an hour is removed.
 The name can be changed at any time. If cluster mode is active, the daemon
 republishes its cluster file under the new name.
 .RS
@@ -1141,6 +1143,15 @@ patterns, or a mix. With
 .BR * ,
 shows stats for all runtimes.
 .IP
+The figures are asked of the runtime's worker processes when the command is
+given, so what a client changed a moment before is in the answer; the same
+holds for
+.BR "ps \-\-json" .
+A worker that does not answer within a tenth of a second is read from what it
+last published, and the answer then holds
+.BI figures_age_ms: n\fR,
+the milliseconds since it did.
+.IP
 The
 .B cpus
 field describes how the runtime's I/O is running, not what it has done.
@@ -1398,6 +1409,9 @@ them out.
 .B login
 prints an address and a code to approve there.
 It then waits until a browser signed in as that person approves the code.
+An idp is reached over https; an address given as http:// is taken only for
+this machine, and so are the endpoints the idp names, since the code and the
+tokens would cross the network in the clear.
 The approval page names the application that is asking and what approving it
 grants.
 For a client marked
