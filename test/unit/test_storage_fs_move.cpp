@@ -100,14 +100,15 @@ TEST_CASE("the drive's write of a file S3 put is the same file: its id and gener
     REQUIRE(r.commit(*st2) == fs::fs_err::ok);
     CHECK(r.stat("e.txt").generation == before.generation);
     CHECK(r.key_of_id(before.file_id, before.generation) == std::pair{fs::fs_err::ok, std::string("e.txt")});
-    // An S3 PUT over it replaces it, the drive's writes notwithstanding: another generation.
+    // An S3 PUT over it overwrites it, as another client's overwrite does: the same file, its handles reach it.
     next_ms(r);
     REQUIRE(r.put("e.txt", "replaced") == st::ok);
-    CHECK(r.stat("e.txt").generation != before.generation);
-    CHECK(r.key_of_id(before.file_id, before.generation).first == fs::fs_err::not_found);
+    CHECK(r.stat("e.txt").file_id == before.file_id);
+    CHECK(r.stat("e.txt").generation == before.generation);
+    CHECK(r.key_of_id(before.file_id, before.generation) == std::pair{fs::fs_err::ok, std::string("e.txt")});
 }
 
-TEST_CASE("an S3 PUT over a file the drive made replaces it: the drive's id goes, and a handle of it finds nothing")
+TEST_CASE("an S3 PUT over a file the drive made overwrites it: the drive's id and generation stay, and its handle finds it")
 {
     drive_rig r;
     make(r, "m.txt", "made by the drive");
@@ -116,9 +117,14 @@ TEST_CASE("an S3 PUT over a file the drive made replaces it: the drive's id goes
     next_ms(r);
     REQUIRE(r.put("m.txt", "put over S3") == st::ok);
     const fs::node put = r.stat("m.txt");
-    CHECK(put.file_id == default_file_id(r.s.bucket, "m.txt"));
+    CHECK(put.file_id == made.file_id);
+    CHECK(put.generation == made.generation);
+    CHECK(r.key_of_id(made.file_id, made.generation) == std::pair{fs::fs_err::ok, std::string("m.txt")});
+    // Deleted first, it is gone: the put after it is another file, which the old handle misses.
+    REQUIRE(r.remove("m.txt") == st::ok);
+    next_ms(r);
+    REQUIRE(r.put("m.txt", "made again over S3") == st::ok);
     CHECK(r.key_of_id(made.file_id, made.generation).first == fs::fs_err::not_found);
-    CHECK(r.key_of_id(made.file_id, fs::any_generation).first == fs::fs_err::not_found);
 }
 
 TEST_CASE("a folder renamed is listed whole, under its old name or its new one, while its keys move")

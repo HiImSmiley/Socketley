@@ -3027,3 +3027,35 @@ TEST_CASE("a bucket configuration holding a NUL is refused, since what is writte
                           "</LifecycleConfiguration>",
                           c, err));
 }
+
+TEST_CASE("an S3 PUT over a file keeps its id and generation wherever it lands, and one after a delete does not")
+{
+    tmpdir d;
+    cluster c(d.path, 4);
+    REQUIRE(c.make_bucket(0, "bkt") == st::ok);
+    const std::string key = "held.txt";
+    const uint32_t owner = object_owner("bkt", key, 4);
+    const uint32_t other = (owner + 1) % 4;
+    // A file a drive wrote: its id and generation in its header (share_P76 8.2.1).
+    object_meta drive;
+    set_file_id(drive, 0x1234abcd5678ef01ull, 7);
+    REQUIRE(c.put(owner, "bkt", key, "the drive's", false, drive).status == st::ok);
+    const auto identity = [&](uint32_t s)
+    {
+        std::string body;
+        object_meta m;
+        REQUIRE(c.get(s, "bkt", key, body, &m) == st::ok);
+        return std::pair{file_id_of(m, "bkt", key), file_generation(m)};
+    };
+    const std::pair<uint64_t, uint32_t> kept{0x1234abcd5678ef01ull, 7};
+    // Put over it by the owner, and by a shard that asks the owner what is there.
+    REQUIRE(c.put(owner, "bkt", key, "over S3, on the owner").status == st::ok);
+    CHECK(identity(owner) == kept);
+    REQUIRE(c.put(other, "bkt", key, "over S3, on another shard").status == st::ok);
+    CHECK(identity(owner) == kept);
+    CHECK(identity(other) == kept);
+    // Deleted first: the put after it is another file.
+    REQUIRE(c.del(owner, "bkt", key) == st::ok);
+    REQUIRE(c.put(other, "bkt", key, "made again").status == st::ok);
+    CHECK(identity(owner).first == default_file_id("bkt", key));
+}
