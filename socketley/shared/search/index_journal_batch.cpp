@@ -15,12 +15,39 @@ namespace
 // Version 2 names the task that made the batch after the primary key's flag; a batch that names none is written as 1.
 constexpr uint8_t record_version = 1;
 constexpr uint8_t record_version_task = 2;
+// Version 3 holds no changes but the tasks whose documents they are.
+constexpr uint8_t record_version_tasks = 3;
+// A batch is a thousand tasks at most; a record that names more was not written here.
+constexpr uint32_t record_max_tasks = 65536;
 
 }   // namespace
 
 bool encode_journal_batch(const journal_batch& b, std::string& out, std::string& why)
 {
+    if (!b.tasks.empty())
+    {
+        if ((b.pk && b.pk->size() > journal_max_pk) || b.tasks.size() > record_max_tasks)
+        {
+            why = "a primary key or a list of tasks past what a record holds";
+            return false;
+        }
+        out = encode_journal_tasks(b.pk, b.force_pk, b.tasks);
+        return true;
+    }
     return encode_journal_ops(b.pk, b.force_pk, b.ops, out, why, b.task);
+}
+
+std::string encode_journal_tasks(const std::optional<std::string>& pk, bool force_pk, const std::vector<uint64_t>& tasks)
+{
+    socketley::bytes::writer w;
+    w.u8(record_version_tasks);
+    w.flag(pk.has_value());
+    w.bytes(pk.value_or(std::string()));
+    w.flag(force_pk);
+    w.u32(static_cast<uint32_t>(tasks.size()));
+    for (const uint64_t u : tasks)
+        w.u64(u);
+    return w.take();
 }
 
 bool encode_journal_ops(const std::optional<std::string>& pk, bool force_pk, const std::vector<write_op>& ops,
@@ -75,13 +102,28 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
     std::string pk;
     uint32_t n = 0;
     out.task = 0;
-    if (!r.u8(version) || (version != record_version && version != record_version_task) || !r.flag(has_pk) ||
-        !r.bytes(pk, journal_max_pk) || !r.flag(out.force_pk) || (version == record_version_task && !r.u64(out.task)) ||
-        !r.u32(n))
+    out.tasks.clear();
+    out.pk.reset();
+    if (!r.u8(version) || (version != record_version && version != record_version_task && version != record_version_tasks) ||
+        !r.flag(has_pk) || !r.bytes(pk, journal_max_pk) || !r.flag(out.force_pk) ||
+        (version == record_version_task && !r.u64(out.task)) || !r.u32(n))
         return false;
     if (has_pk)
         out.pk = std::move(pk);
     out.ops.clear();
+    if (version == record_version_tasks)
+    {
+        if (n == 0 || n > record_max_tasks)
+            return false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            uint64_t u = 0;
+            if (!r.u64(u))
+                return false;
+            out.tasks.push_back(u);
+        }
+        return r.left() == 0;
+    }
     for (uint32_t i = 0; i < n; ++i)
     {
         uint8_t k = 0;

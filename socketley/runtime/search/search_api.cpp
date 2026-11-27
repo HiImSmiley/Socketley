@@ -958,7 +958,7 @@ search_run::response search_run::route(request& r)
         if (auto e = auth("search"))
             return fail(*e);
         // Each pass asks who the request is from: the keys may have been read again meanwhile.
-        return pooled(r, "meilisearch", [this, rq = r]() mutable {
+        return pooled(r, "meilisearch", [this](request& rq) {
             who wc;
             if (auto e = authenticate(rq, "search", wc))
                 return refused(*e);
@@ -1244,7 +1244,7 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         if (auto e = may_index(w, uid, true))
             return fail(*e);
-        return pooled(r, "meilisearch", [this, rq = r, uid]() mutable {
+        return pooled(r, "meilisearch", [this, uid](request& rq) {
             who wc;
             if (auto e = authenticate(rq, "search", wc))
                 return refused(*e);
@@ -1259,7 +1259,7 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         if (auto e = may_index(w, uid, true))
             return fail(*e);
-        return pooled(r, "meilisearch", [this, rq = r, uid]() mutable {
+        return pooled(r, "meilisearch", [this, uid](request& rq) {
             who wc;
             if (auto e = authenticate(rq, "search", wc))
                 return refused(*e);
@@ -2449,16 +2449,16 @@ search_run::response search_run::refused(const api_error& e)
     return out;
 }
 
-search_run::response search_run::fetched(request& r, std::string_view api, const std::function<response()>& handler,
+search_run::response search_run::fetched(request& r, std::string_view api, const std::function<response(request&)>& handler,
                                          int round)
 {
     if (!m_query_pool || !m_serving)
-        return handler();
+        return handler(r);
     std::vector<std::function<void()>> reads;
     response first;
     {
         const cache_deferring finding;
-        first = handler();
+        first = handler(r);
         reads = finding.take();
     }
     if (reads.empty() || first.deferred)
@@ -2470,24 +2470,25 @@ search_run::response search_run::fetched(request& r, std::string_view api, const
         for (const auto& read : *todo)
             read();
     };
+    // The request is copied only here, where the answer waits for the pool.
     const auto again = [this, rq = r, api = std::string(api), handler, round]() mutable {
-        return round < 2 ? fetched(rq, api, handler, round + 1) : handler();
+        return round < 2 ? fetched(rq, api, handler, round + 1) : handler(rq);
     };
     if (!off_loop(r, api, fetch, again))
-        return handler();
+        return handler(r);
     response later;
     later.deferred = true;
     return later;
 }
 
-search_run::response search_run::pooled(request& r, std::string_view api, const std::function<response()>& handler)
+search_run::response search_run::pooled(request& r, std::string_view api, const std::function<response(request&)>& handler)
 {
     if (!m_query_pool || !m_serving || m_replay)
-        return handler();
+        return handler(r);
     auto st = std::make_shared<replay_state>();
     st->collecting = true;
     m_replay = st.get();
-    response first = handler();
+    response first = handler(r);
     m_replay = nullptr;
     if (first.deferred || st->jobs.empty())
         return first;
@@ -2501,20 +2502,21 @@ search_run::response search_run::pooled(request& r, std::string_view api, const 
         for (const auto& j : st->jobs)
             j->ran = run_job(*j);
     };
-    const auto again = [this, st, handler]() {
+    const auto again = [this, st, handler](request& rq) {
         m_replay = st.get();
-        response out = handler();
+        response out = handler(rq);
         m_replay = nullptr;
         return out;
     };
-    if (disk && off_loop(r, api, run_all, again))
+    // The request is copied only here, where the answer waits for the pool.
+    if (disk && off_loop(r, api, run_all, [again, rq = r]() mutable { return again(rq); }))
     {
         response out;
         out.deferred = true;
         return out;
     }
     run_all();
-    return again();
+    return again(r);
 }
 
 search_run::response search_run::r_search(request& r, who& w, const std::string& uid)

@@ -250,7 +250,20 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
             continue;
         }
         if (s.sent >= m_replica_mark)
-            break;
+        {
+            // Caught up: the live values, which no task and no copy carries, as they stand now.
+            if (s.live_owed && !s.until)
+            {
+                s.live_owed = false;
+                s.live_left = live_events();
+            }
+            if (s.live_left.empty())
+                break;
+            socketley::http::sse::event(c.out, {}, "live", s.live_left.back());
+            s.live_left.pop_back();
+            wrote = true;
+            continue;
+        }
         const uint64_t u = ++s.sent;
         const auto it = m_task_by_uid.find(u);
         if (it == m_task_by_uid.end() || !replicated_type(*it->second))
@@ -702,7 +715,7 @@ void search_run::take_replicated()
                                    value && value->k == jvalue::kind::string ? std::optional<std::string>(value->s)
                                                                              : std::nullopt});
             }
-            live_everywhere(uid->s, changes);
+            live_after_tasks(uid->s, std::move(changes));
             continue;
         }
         const auto text = [&](const char* k) {
@@ -935,22 +948,74 @@ void search_run::meta_changed()
     }
 }
 
+namespace {
+
+// A `live` event's data: the index and changes [from, to) of `changes`.
+std::string live_event(const std::string& uid, const std::vector<live_change>& changes, size_t from, size_t to)
+{
+    std::string d = "{\"uid\":" + jstr(uid) + ",\"changes\":[";
+    for (size_t i = from; i < to; ++i)
+        d += std::string(i > from ? "," : "") + "{\"key\":" + jstr(changes[i].key) + ",\"field\":" + jstr(changes[i].field) +
+             ",\"value\":" + (changes[i].value ? jstr(*changes[i].value) : std::string("null")) + "}";
+    return d + "]}";
+}
+
+}   // namespace
+
+std::vector<std::string> search_run::live_events() const
+{
+    // A thousand changes an event, so one index's values are no single line of any length.
+    constexpr size_t each = 1000;
+    std::vector<std::string> out;
+    for (const auto& [uid, ix] : m_indexes)
+    {
+        const auto cur = ix->current();
+        if (!cur || cur->settings->roles.live.empty())
+            continue;
+        for (const auto& part : ix->parts)
+        {
+            if (!part)
+                continue;
+            const std::vector<live_change> changes = part->live_snapshot();
+            for (size_t at = 0; at < changes.size(); at += each)
+                out.push_back(live_event(uid, changes, at, std::min(changes.size(), at + each)));
+        }
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+void search_run::live_after_tasks(const std::string& uid, std::vector<live_change> changes)
+{
+    for (size_t at = m_tasks.size(); at > open_from(); --at)
+        if (const task& t = *m_tasks[at - 1]; t.status == "enqueued" || t.status == "processing")
+        {
+            m_task_hooks[t.uid].push_back([this, uid, changes = std::move(changes)](const task&) { live_everywhere(uid, changes); });
+            return;
+        }
+    live_everywhere(uid, changes);
+}
+
 void search_run::tell_replicas_live(const std::string& uid, const std::vector<live_change>& changes)
 {
     if (m_replica_streams.empty() || changes.empty())
         return;
-    std::string d = "{\"uid\":" + jstr(uid) + ",\"changes\":[";
-    for (size_t i = 0; i < changes.size(); ++i)
-        d += std::string(i ? "," : "") + "{\"key\":" + jstr(changes[i].key) + ",\"field\":" + jstr(changes[i].field) +
-             ",\"value\":" + (changes[i].value ? jstr(*changes[i].value) : std::string("null")) + "}";
-    d += "]}";
-    // A stream still copying reads the documents as they were written; the values reach it with their next change.
+    const std::string d = live_event(uid, changes, 0, changes.size());
     for (replica_stream& s : m_replica_streams)
-        if (auto c = s.conn.lock(); c && !c->dead && !s.copying && !s.until)
+    {
+        auto c = s.conn.lock();
+        // A stream still copying or behind is sent every index's values once it has caught up (feed_replica).
+        if (!c || c->dead || s.copying || s.until || s.live_owed)
+            continue;
+        // After the values it is still being sent, which are older than this change.
+        if (!s.live_left.empty())
         {
-            socketley::http::sse::event(c->out, {}, "live", d);
-            m_http.flush(c);
+            s.live_left.insert(s.live_left.begin(), d);
+            continue;
         }
+        socketley::http::sse::event(c->out, {}, "live", d);
+        m_http.flush(c);
+    }
 }
 
 }   // namespace socketley::search

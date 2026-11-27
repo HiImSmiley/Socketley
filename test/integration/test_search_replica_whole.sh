@@ -24,7 +24,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
 daemon_isolate search_replica_whole
 T="$SOCKETLEY_TMPD"
-A=$((SL_PORT_BASE+1984)); B=$((SL_PORT_BASE+1985)); C=$((SL_PORT_BASE+1986))
+A=$((SL_PORT_BASE+1984)); B=$((SL_PORT_BASE+1985)); C=$((SL_PORT_BASE+1986)); D=$((SL_PORT_BASE+1987))
 trap daemon_stop EXIT
 
 echo "=== Integration: a copy holds what its source holds ==="
@@ -68,6 +68,23 @@ count() { api "$1" POST /indexes/people/search --data '{"q":"","filter":"online 
 api "$A" PATCH /indexes/people/x-socketley-live --data '[{"id":"u2","online":true}]' >/dev/null
 got=""; for _ in $(seq 1 60); do got=$(count "$B"); [ "$got" = 1 ] && break; sleep 0.1; done
 same "a live value set on the source is the copy's" "$(count "$A") $got" "1 1"
+
+# ---- the live values as they stand reach a copy that connects after they were set ----
+"$BIN" stop rep >/dev/null 2>&1
+api "$A" PATCH /indexes/people/x-socketley-live --data '[{"id":"u1","online":true}]' >/dev/null
+"$BIN" start rep >/dev/null 2>&1; wait_health "$B"
+got=""; for _ in $(seq 1 60); do got=$(count "$B"); [ "$got" = 2 ] && break; sleep 0.1; done
+same "a copy back after live values were set holds them" "$(count "$A") $got" "2 2"
+"$BIN" create search late -p "$D" --keys "$T/keys" --dir "$T/late" --schema "$T/schema" --replicate "http://127.0.0.1:$A" --replicate-key "$T/replica-key" -s >/dev/null 2>&1 ||
+    bad "create a later replica" "$(tail -3 "$SOCKETLEY_DLOG")"
+wait_health "$D"
+same "a copy made later holds the source's documents" "$(wait_docs "$D" people 2)" "2"
+got=""; for _ in $(seq 1 60); do got=$(count "$D"); [ "$got" = 2 ] && break; sleep 0.1; done
+same "and the live values the source holds, before any of them changes again" "$got" "2"
+api "$A" PATCH /indexes/people/x-socketley-live --data '[{"id":"u1","online":false}]' >/dev/null
+got=""; for _ in $(seq 1 60); do got="$(count "$B") $(count "$D")"; [ "$got" = "1 1" ] && break; sleep 0.1; done
+same "a change after it reaches both copies" "$got" "1 1"
+"$BIN" stop late >/dev/null 2>&1
 
 # ---- away while the source's task log is rewritten and the source starts again ----
 "$BIN" stop rep >/dev/null 2>&1

@@ -61,6 +61,8 @@ constexpr size_t stripe_count = 64;
 // Hits counted by each thread and added to the whole 256 at a time, so a hit writes no line another core reads.
 std::atomic<uint64_t> g_hits{0};
 thread_local uint64_t t_hits = 0;
+thread_local bool t_loop = false;
+std::atomic<uint64_t> g_loop_reads{0};
 
 struct the_cache
 {
@@ -342,6 +344,13 @@ void cache_drop_file(uint64_t file)
 void cache_count_read(size_t bytes)
 {
     cache().read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (t_loop)
+        g_loop_reads.fetch_add(1, std::memory_order_relaxed);
+}
+
+void cache_mark_loop()
+{
+    t_loop = true;
 }
 
 void set_doc_cache_bytes(size_t bytes)
@@ -359,6 +368,7 @@ doc_cache_figures doc_cache_counts()
     doc_cache_figures out;
     out.hits = g_hits.load(std::memory_order_relaxed) + t_hits;
     out.read_bytes = cache().read_bytes.load(std::memory_order_relaxed);
+    out.loop_reads = g_loop_reads.load(std::memory_order_relaxed);
     for (stripe& st : cache().stripes)
     {
         std::lock_guard lock(st.mu);

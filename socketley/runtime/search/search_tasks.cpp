@@ -209,10 +209,12 @@ void search_run::drop_tasks(const std::vector<uint64_t>& gone)
 {
     if (gone.empty())
         return;
+    // A task a journal names stays until its documents are in a segment file: its line is their only copy.
+    const std::unordered_set<uint64_t> held = journal_held();
     for (const uint64_t u : gone)
     {
         const auto it = m_task_by_uid.find(u);
-        if (it == m_task_by_uid.end())
+        if (it == m_task_by_uid.end() || held.contains(u))
             continue;
         // A replica that has not taken a deleted write yet is sent a copy instead.
         if (replicated_type(*it->second))
@@ -264,11 +266,44 @@ void search_run::trim_tasks()
     drop_tasks(gone);
 }
 
+void search_run::release_journals(std::vector<std::string> owed)
+{
+    if (owed.empty())
+    {
+        m_busy = false;
+        if (m_compact_after_release)
+        {
+            m_compact_after_release = false;
+            compact_tasks(256);
+        }
+        schedule();
+        return;
+    }
+    const std::string name = std::move(owed.back());
+    owed.pop_back();
+    flush_index(name, true, [this, owed = std::move(owed)]() mutable { release_journals(std::move(owed)); });
+}
+
 void search_run::schedule()
 {
     // Shard 0 alone runs tasks; the others hand it every write.
     if (m_busy || m_stopped || m_shard != 0)
         return;
+    if (m_release_wanted)
+    {
+        m_release_wanted = false;
+        std::vector<std::string> owed;
+        for (const auto& [name, ix] : m_indexes)
+            if (!ix->journal_tasks.empty())
+                owed.push_back(name);
+        if (!owed.empty())
+        {
+            m_busy = true;
+            m_compact_after_release = true;
+            release_journals(std::move(owed));
+            return;
+        }
+    }
     trim_tasks();
     // Cancelations and deletions of tasks go before the rest.
     for (size_t at = open_from(); at < m_tasks.size(); ++at)
@@ -276,6 +311,22 @@ void search_run::schedule()
         task& t = *m_tasks[at];
         if (t.status != "enqueued" || t.held || (t.type != "taskCancelation" && t.type != "taskDeletion"))
             continue;
+        // A deletion of tasks first has every journal that names tasks written to a segment file, which lets them go;
+        // then the tasks run on and come back to it.
+        if (t.type == "taskDeletion" && !t.released)
+        {
+            t.released = true;
+            std::vector<std::string> owed;
+            for (const auto& [name, ix] : m_indexes)
+                if (!ix->journal_tasks.empty())
+                    owed.push_back(name);
+            if (!owed.empty())
+            {
+                m_busy = true;
+                release_journals(std::move(owed));
+                return;
+            }
+        }
         t.batch = m_next_batch++;
         t.started_ns = now_ns();
         m_batches[*t.batch] = batch_record{*t.batch, {t.uid}, t.started_ns, 0, {}};
@@ -328,9 +379,10 @@ void search_run::schedule()
         const bool del = t.type == "taskDeletion";
         if (del)
         {
+            const std::unordered_set<uint64_t> held = journal_held();
             std::vector<uint64_t> gone;
             for (const auto& o : m_tasks)
-                if (matches(*o) && o->status != "enqueued" && o->status != "processing")
+                if (matches(*o) && o->status != "enqueued" && o->status != "processing" && !held.contains(o->uid))
                     gone.push_back(o->uid);
             drop_tasks(gone);
             done = gone.size();
@@ -825,6 +877,10 @@ void search_run::run_batch(std::vector<task*> batch)
     std::string filter_text;
     std::string rename_to;
     uint64_t indexed = 0;
+    // The batch is the documents of its tasks as tasks.log holds them, so the journal names the tasks and does not hold
+    // the documents a second time: where a task's line is on the disk before its run (--fsync always) and no script
+    // changed a document on its way in.
+    bool by_tasks = false;
     if (head.internal)
     {
         ops = std::move(head.ops);
@@ -833,6 +889,7 @@ void search_run::run_batch(std::vector<task*> batch)
     else if (head.type == "documentAdditionOrUpdate")
     {
         const bool scripted = m_script.wants_index();
+        by_tasks = !scripted && m_owner.fsync_mode() == socketley::persist::sync_mode::always;
         // The tasks from `n` on go back to the queue, and the batch is the ones before.
         const auto shorten = [&](size_t n) {
             for (size_t k = n; k < batch.size(); ++k)
@@ -1157,6 +1214,34 @@ void search_run::run_batch(std::vector<task*> batch)
                 m_lane.submit(0, compute, std::move(again));
             return;
         }
+        // An index in partitions has no journal to name the task in, and each partition takes its share on its own
+        // shard: the changes are kept whole first, so a run after a crash goes on with them and not with the function.
+        if (head.edition->error.empty() && !head.edition->saved && !ix->journal)
+        {
+            auto record = std::make_shared<std::string>();
+            if (!encode_journal_ops(pk, false, head.edition->ops, *record, why, head.uid))
+            {
+                head.edition.reset();
+                fail_all(batch, api_fail("payload_too_large", "The edition makes " + why + ", which an index keeps no record of."));
+                return;
+            }
+            auto good = std::make_shared<bool>(false);
+            const std::string path = index_dir(uid) + "/edition.todo";
+            m_lane.submit(0, [path, record, good] { *good = replace_file(path, *record, durability::data_and_dir); },
+                          [this, good, fail_all, b = std::move(batch)]() mutable {
+                if (m_stopped)
+                    return;
+                if (!*good)
+                {
+                    b.front()->edition.reset();
+                    fail_all(b, api_fail("io_error", "the edition's changes could not be kept before they were made"));
+                    return;
+                }
+                b.front()->edition->saved = true;
+                run_batch(std::move(b));
+            });
+            return;
+        }
         const auto made = std::move(head.edition);
         head.edition.reset();
         if (!made->error.empty())
@@ -1248,7 +1333,20 @@ void search_run::run_batch(std::vector<task*> batch)
         std::string record, why;
         // An edition's record names its task: run again after a crash it would edit what it already edited.
         const uint64_t names_task = head.type == "documentEdition" ? head.uid : 0;
-        const bool too_large = !encode_journal_ops(pk_hint, false, ops, record, why, names_task);
+        std::vector<uint64_t> named;
+        // What the journal refuses to hold, a primary key or a document past its bounds, it refuses here as before: a
+        // task sent no more than a document may be holds no document that is more.
+        by_tasks = by_tasks && (!pk_hint || pk_hint->size() <= journal_max_pk);
+        for (const task* t : batch)
+            by_tasks = by_tasks && !t->internal && !t->body.empty() && t->body.size() <= journal_max_text &&
+                       t->type == "documentAdditionOrUpdate";
+        if (by_tasks)
+        {
+            for (const task* t : batch)
+                named.push_back(t->uid);
+            record = encode_journal_tasks(pk_hint, false, named);
+        }
+        const bool too_large = !by_tasks && !encode_journal_ops(pk_hint, false, ops, record, why, names_task);
         if (too_large)
         {
             fail_all(batch, api_fail("payload_too_large", "The batch holds " + why + ", which an index keeps no record of."));
@@ -1280,6 +1378,11 @@ void search_run::run_batch(std::vector<task*> batch)
             return;
         }
         ix->applied_task = std::max(ix->applied_task, names_task);
+        if (!named.empty())
+        {
+            auto& held = ix->journal_tasks[ix->journal->generation()];
+            held.insert(held.end(), named.begin(), named.end());
+        }
         index* lib = ix->parts[0].get();
         auto built = std::make_shared<built_batch>();
         auto b = std::make_shared<std::vector<task*>>(batch);

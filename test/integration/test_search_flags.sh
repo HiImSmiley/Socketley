@@ -88,6 +88,9 @@ same "a private one does not" "$(curl -s -o /dev/null -w '%{http_code}' "http://
 
 same "a page of another origin is refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' -H "Authorization: Bearer $SKEY" "http://127.0.0.1:$P/indexes")" "403"
 same "a preflight of the named origin is answered" "$(curl -s -D - -o /dev/null -X OPTIONS -H 'Origin: https://app.example.com' -H 'Access-Control-Request-Method: POST' "http://127.0.0.1:$P/indexes/movies/search" | tr -d '\r' | awk 'NR==1 {print $2} tolower($1)=="access-control-allow-origin:" {print $2}' | tr '\n' ' ')" "200 https://app.example.com "
+# What --origins says of one origin is kept for its next request, and is no answer to another origin's.
+same "the other origin right after it is still refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' -H "Authorization: Bearer $SKEY" "http://127.0.0.1:$P/indexes")" "403"
+same "and the named one after that is answered as itself, twice" "$(for _ in 1 2; do curl -s -D - -o /dev/null -H 'Origin: https://app.example.com' -H "Authorization: Bearer $SKEY" "http://127.0.0.1:$P/indexes" | tr -d '\r' | awk 'NR==1 {print $2} tolower($1)=="access-control-allow-origin:" {print $2}' | tr '\n' ' '; done)" "200 https://app.example.com 200 https://app.example.com "
 
 # This machine's own address is the entrance and never barred; a client behind it is named by X-Forwarded-For.
 for _ in $(seq 1 12); do curl -s -o /dev/null -H 'X-Forwarded-For: 203.0.113.9' -H 'Authorization: Bearer wrongwrongwrongwrong' "http://127.0.0.1:$P/indexes"; done
@@ -106,4 +109,4 @@ same "a Typesense path --apis leaves out is not found" "$(curl -s -o /dev/null -
 same "a Meilisearch path answers Meilisearch" "$(curl -s "http://127.0.0.1:$P/version" -H "Authorization: Bearer $SKEY" | jq_py 'print("pkgVersion" in d)')" "True"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 21 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 23 ] || exit 1

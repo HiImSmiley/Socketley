@@ -4,12 +4,14 @@
 #include "../../shared/search/block_cache.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "search_instance.h"
 #include "search_json.h"
 #include "search_shards.h"
 #include "../../shared/ipc/shard_fanout.h"
 #include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/logging.h"
 
 namespace socketley::search
@@ -246,7 +248,8 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
             ix->tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
         }
         // Every shard reads the partitions again before the task is answered, so a search after it finds what it did.
-        refresh_everywhere(uid, [this, b, deleted, done_all]() {
+        refresh_everywhere(uid, [this, b, uid, deleted, done_all]() {
+            const auto end = [this, b, deleted, done_all]() {
             for (task* t : *b)
             {
                 std::string d = t->details;
@@ -265,6 +268,17 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
                 finish(*t, d, {});
             }
             done_all(*b);
+            };
+            // An edition is named beside the index once every partition holds it, before its task is said done: a
+            // start that finds the task unfinished ends it and does not edit again.
+            api_index* ix = find_index(uid);
+            if (b->front()->type != "documentEdition" || !ix)
+                return end();
+            ix->applied_task = std::max(ix->applied_task, b->front()->uid);
+            m_lane.submit(0, [dir = index_dir(uid), task = ix->applied_task] {
+                replace_file(dir + "/applied-task", std::to_string(task) + "\n", durability::data_and_dir);
+                if (::unlink((dir + "/edition.todo").c_str()) < 0) {}
+            }, end);
         });
     });
 }

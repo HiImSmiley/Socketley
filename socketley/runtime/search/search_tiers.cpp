@@ -240,7 +240,8 @@ bool search_run::freeze(const std::string& uid)
     api_index* ix = find_index(uid);
     if (!ix)
         return false;
-    if (!archived_whole(*ix))
+    // Not while its journal names tasks: read back from the archive later, their lines may be gone.
+    if (!archived_whole(*ix) || !ix->journal_tasks.empty())
     {
         // Copied first, at the next tick, quiet or not.
         m_freeze_wanted.insert(uid);

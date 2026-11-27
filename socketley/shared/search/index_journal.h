@@ -34,6 +34,9 @@ struct journal_batch
     // The task that made the batch, where its writer names one (a write whose rerun would not give the same): a start
     // that finds the record knows the task is done.  0 for none.
     uint64_t task{0};
+    // A batch that is the documents of tasks its writer keeps elsewhere, named here and not written twice: the replay
+    // is given no ops and makes them from the tasks.
+    std::vector<uint64_t> tasks;
 };
 
 // What a record may hold, which the reader checks and the writer keeps to, so no record written is one a start refuses.
@@ -45,6 +48,8 @@ bool encode_journal_batch(const journal_batch& b, std::string& out, std::string&
 // The same of ops the caller holds, so a batch is encoded without a copy of its documents.
 bool encode_journal_ops(const std::optional<std::string>& pk, bool force_pk, const std::vector<write_op>& ops,
                         std::string& out, std::string& why, uint64_t task = 0);
+// A record that names the tasks whose documents the batch is.
+std::string encode_journal_tasks(const std::optional<std::string>& pk, bool force_pk, const std::vector<uint64_t>& tasks);
 bool decode_journal_batch(std::string_view in, journal_batch& out);
 
 class index_journal

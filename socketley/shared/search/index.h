@@ -372,6 +372,9 @@ public:
     // Live fields' values set (x-socketley-live), the documents found by their keys: one new state in the slot every
     // view shares, the view itself left as it is.  How many changes found their document and field.
     size_t set_live(const std::vector<live_change>& changes);
+    // The live values as they stand, as the changes that set them on an index that holds the same documents: each
+    // field emptied first, then each document's value.  None from a reader, which keeps no keys.
+    std::vector<live_change> live_snapshot() const;
     std::shared_ptr<const live_state> live() const { return m_live->load(); }
     // A reader's view brought up to the manifest on disk where it changed; false with `why` where it could not be
     // read (a segment merged away between the manifest and its read), the view then as it was.

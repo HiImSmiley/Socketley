@@ -1064,6 +1064,32 @@ size_t index::set_live(const std::vector<live_change>& changes)
     return n;
 }
 
+std::vector<live_change> index::live_snapshot() const
+{
+    std::vector<live_change> out;
+    const auto now = m_live->load();
+    if (!now || m_opts.reader)
+        return out;
+    // Each document's values found by its ordinal, then named by its key in one pass over the keys.
+    std::unordered_map<ordinal, std::vector<std::pair<const std::string*, const std::string*>>> held;
+    for (const auto& [field, fv] : now->fields)
+    {
+        out.push_back({std::string(), field, std::nullopt});
+        for (size_t i = 0; i < fv->originals.size() && i < fv->string_docs.size(); ++i)
+            fv->string_docs[i].each([&](uint32_t o) {
+                held[o].emplace_back(&field, &fv->originals[i]);
+                return true;
+            });
+    }
+    if (held.empty())
+        return out;
+    for (const auto& [key, o] : m_keys)
+        if (const auto it = held.find(o); it != held.end())
+            for (const auto& [field, value] : it->second)
+                out.push_back({key, *field, *value});
+    return out;
+}
+
 std::unique_ptr<index> index::create(const options& opts, std::optional<std::string> primary_key, std::string& why)
 {
     std::unique_ptr<index> ix(new index(opts));

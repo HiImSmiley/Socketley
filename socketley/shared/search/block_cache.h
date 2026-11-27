@@ -78,7 +78,11 @@ struct doc_cache_figures
 {
     uint64_t hits{0}, misses{0}, read_bytes{0};
     uint64_t passed{0};   // entries read and not kept, past a budget
+    uint64_t loop_reads{0};   // reads of a file made on the thread cache_mark_loop() named
 };
+// Names the calling thread the one that serves requests, whose reads of a file are counted apart: each held every
+// request for as long as the disk took.
+void cache_mark_loop();
 doc_cache_figures doc_cache_counts();
 
 // The bytes [at, at + len) of file `fd`; false where they cannot all be read.

@@ -2907,6 +2907,39 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         if (!es_bulk_lines(r.body, default_index, lines, err))
             return es_fail(r, err);
     }
+    // Each line asks what its document's stamp is, which is in the stored document: the ones in files are read on the
+    // pool first and the bulk runs again on what is then in memory, as a request that only reads does (fetched): a
+    // round reads what the one before it led to (a segment's key table, its page, the document's block), until none
+    // is left or six were made.
+    if (r.prefetched < 6 && m_query_pool && m_serving)
+    {
+        std::vector<std::function<void()>> reads;
+        {
+            const cache_deferring finding;
+            for (const es_bulk_line& line : lines)
+                if (!line.id.empty() && !line.index.empty() && !may_index(w, line.index, false))
+                    es_state(line.index, es_key(line.id));
+            reads = finding.take();
+        }
+        if (!reads.empty())
+        {
+            auto todo = std::make_shared<std::vector<std::function<void()>>>(std::move(reads));
+            const auto fetch = [todo] {
+                const cache_budget budget(cache_budget::query());
+                for (const auto& read : *todo)
+                    read();
+            };
+            if (off_loop(r, "elasticsearch", fetch, [this, rq = r]() mutable {
+                    ++rq.prefetched;
+                    return route_es(rq);
+                }))
+            {
+                response later;
+                later.deferred = true;
+                return later;
+            }
+        }
+    }
     for (es_bulk_line& line : lines)
     {
         item it;

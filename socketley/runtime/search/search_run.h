@@ -9,9 +9,11 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -89,6 +91,9 @@ struct api_index
     // The last task whose journal record named it (a document edition), from the journal and, past a flush, from
     // <dir>/applied-task: a start finishes such a task it finds unfinished rather than running it again.
     uint64_t applied_task{0};
+    // The tasks the journal's records name instead of holding their documents, by the generation that names them: each
+    // keeps what it was sent, in memory and in tasks.log, until that generation is in a segment file.
+    std::map<uint64_t, std::vector<uint64_t>> journal_tasks;
     int64_t last_write_ns{0};
     // The settings as Meilisearch renders them, and as the library reads them.
     std::string settings_json;
@@ -141,7 +146,11 @@ struct task
         std::vector<write_op> ops;
         uint64_t edited{0}, deleted{0};
         std::string error;
+        // Kept in <index>/edition.todo, where an index without a journal keeps them until every partition took them.
+        bool saved{false};
     };
+    // A deletion of tasks that had the journals naming some of them written to segment files first.
+    bool released{false};
     std::shared_ptr<edited_docs> edition;
 };
 
@@ -178,7 +187,26 @@ private:
         std::string last_event_id;        // a task stream's resumption
         bool local{false};                // from this machine or the entrance, where Basic may go in the clear
         std::optional<std::string> typesense_key;   // X-TYPESENSE-API-KEY, where the request carried one
+        uint8_t prefetched{0};            // an ES bulk: the rounds of reads the pool has made for its lines' documents
+        // Emptied for the next request, its strings keeping their room; a body's room is let go past a megabyte.
+        void reset()
+        {
+            for (std::string* s : {&method, &path, &query, &content_type, &authorization, &origin, &forwarded_for, &acrh,
+                                   &accept, &last_event_id})
+                s->clear();
+            if (body.capacity() > (1u << 20))
+                std::string().swap(body);
+            body.clear();
+            parts.clear();
+            include_metadata = preflight = trusted = local = false;
+            prefetched = 0;
+            typesense_key.reset();
+        }
     };
+    // The request serve() reads into, kept so a request's strings are not made anew each time; m_request_held while a
+    // serve is using it, so one begun inside another reads into its own.
+    request m_request;
+    bool m_request_held{false};
     struct response
     {
         int status{200};
@@ -344,7 +372,8 @@ private:
     // on the query pool (8.3.6): once on the loop with each search only prepared, the prepared ones run on the pool,
     // then again on the loop with each search's result taken in the order it was asked.  A handler that searches
     // nothing on disk is answered by its first run, or by a second one with its searches run here.
-    response pooled(request& r, std::string_view api, const std::function<response()>& handler);
+    // The handler is given the request it reads: the one being served, or the copy kept for a run after the pool's.
+    response pooled(request& r, std::string_view api, const std::function<response(request&)>& handler);
     static response refused(const api_error& e);
     // The searches one request may carry (/multi-search, _msearch; Typesense's limit_multi_searches is its own 50).
     static constexpr size_t max_multi_searches = 100;
@@ -354,7 +383,7 @@ private:
     // A handler that only reads, run first with every read that misses the cache put off: those are read on the query
     // pool and the handler runs again on what is then in memory, up to three rounds (8.3.6: plan, fetch, evaluate).
     // A handler that misses nothing is answered by its first run.
-    response fetched(request& r, std::string_view api, const std::function<response()>& handler, int round = 0);
+    response fetched(request& r, std::string_view api, const std::function<response(request&)>& handler, int round = 0);
     struct replay_state
     {
         bool collecting{false};
@@ -584,6 +613,9 @@ private:
         uint64_t id{0};
         bool reading{false};
         std::string ready;
+        // The live values of every index, owed once the stream has caught up, and the events of them still to send.
+        bool live_owed{true};
+        std::vector<std::string> live_left;
     };
     std::vector<replica_stream> m_replica_streams;
     uint64_t m_replica_next{0};
@@ -594,6 +626,10 @@ private:
     void feed_replicas();
     void mark_replicas();
     bool feed_replica(replica_stream& s, socketley::http::server_conn& c);
+    // Every index's live values as `live` events, the last to send first.
+    std::vector<std::string> live_events() const;
+    // A replica sets live values once every task it took before them is done, as their documents come by task.
+    void live_after_tasks(const std::string& uid, std::vector<live_change> changes);
     void ping_replicas();
     static bool replicated_type(const task& t);
     // The replica's side: a thread following the source's stream, handing its events to the loop.
@@ -946,7 +982,23 @@ private:
     bool answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
                            const std::string& origin);
     // A task's line of tasks.log as it stands: what it sent only while it is still to run.
-    std::string task_line(const task& t) const;
+    // `with_work` keeps what a finished task was sent in its line, for one a journal names.
+    std::string task_line(const task& t, bool with_work = false) const;
+    // The tasks some index's journal names, which keep what they were sent whatever else lets it go.
+    std::unordered_set<uint64_t> journal_held() const;
+    // The task a journal's record names: among the tasks, or among those a start has read and not yet settled.
+    const task* journal_task(uint64_t uid) const;
+    // The changes a journal's record of tasks stands for, made from what each was sent as its run made them; false
+    // with the task that is missing or holds no documents.
+    bool ops_of_tasks(const std::vector<uint64_t>& uids, std::vector<write_op>& ops, uint64_t& missing) const;
+    // tasks.log read into m_read_tasks, before the indexes open: a journal's records may name its tasks.
+    // Each index of `owed` written to a segment file, one after the other, then the tasks run on.
+    void release_journals(std::vector<std::string> owed);
+    // A rewrite of tasks.log kept what journals name: they are flushed when no batch runs, then the log is written again.
+    bool m_release_wanted{false}, m_compact_after_release{false};
+    void read_tasks();
+    std::map<uint64_t, std::unique_ptr<task>> m_read_tasks;
+    bool m_tasks_read{false};
     // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
     // a replica may still be sent; one behind them is sent a copy.
     void compact_tasks(size_t keep);
@@ -966,6 +1018,14 @@ private:
     bool m_start_dirty{false};
     void save_meta();
     void save_keys();
+    // The newest keys.json not yet written, and whether a job on the lane is writing: one job writes until none is newer.
+    struct keys_write
+    {
+        std::mutex mu;
+        std::optional<std::string> next;
+        bool running{false};
+    };
+    std::shared_ptr<keys_write> m_keys_write{std::make_shared<keys_write>()};
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
     bool load_api_keys();
     int64_t m_keys_json_mtime{-1}, m_keys_json_checked{-1};
@@ -1123,7 +1183,13 @@ private:
     // nothing by index, merges, the time of searches and of tasks, and each index's bytes on disk as last walked.
     struct figures
     {
-        std::map<std::string, uint64_t, std::less<>> ops, apis, codes, no_hits;
+        // By name in the order the stats print them, and by status: counted for every request, so no map is searched.
+        static constexpr std::array<std::string_view, 7> op_names{"facet", "get", "multi", "other", "search", "settings", "write"};
+        static constexpr std::array<std::string_view, 4> api_names{"elasticsearch", "lua", "meilisearch", "typesense"};
+        std::array<uint64_t, 7> ops{};
+        std::array<uint64_t, 4> apis{};
+        std::array<uint64_t, 600> codes{};
+        std::map<std::string, uint64_t, std::less<>> no_hits;
         uint64_t merges{0}, merge_bytes{0}, keys_refused{0}, live_changes{0};
         latency_histogram search_time, task_time;
         std::map<std::string, uint64_t, std::less<>> disk;
@@ -1131,6 +1197,12 @@ private:
     figures m_fig;
     // A request answered: its operation, API and status counted, a search's time observed.
     void count_request(const request& r, std::string_view api, int status, int64_t started_ns);
+    // What --origins says of the origin a request named, kept for the next request of the same page: it is asked once
+    // to admit the request and once to head its answer.
+    const socketley::http::cors::answer& cors_for(std::string_view origin);
+    std::string m_cors_origin;
+    socketley::http::cors::answer m_cors_answer;
+    bool m_cors_known{false};
     // The callbacks of --lua.
     search_lua m_script{m_owner};
     // The asker as on_search is told of it.

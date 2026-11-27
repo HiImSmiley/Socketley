@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <dirent.h>
+#include <set>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -156,7 +157,10 @@ void search_run::flush_index(const std::string& uid, bool now, std::function<voi
                 LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + (*out)->error).c_str());
             // The generations before this one are in a segment file now, or held nothing a segment lacks.
             if (!*out || (*out)->ok)
+            {
                 still->journal->drop_before(gen);
+                still->journal_tasks.erase(still->journal_tasks.begin(), still->journal_tasks.lower_bound(gen));
+            }
             lib->collect();
         }
         then();
@@ -165,17 +169,32 @@ void search_run::flush_index(const std::string& uid, bool now, std::function<voi
 
 bool search_run::attach_journal(api_index& a, std::string& why)
 {
+    // Read for an index in partitions too, whose editions name their task here and not in a journal (edition.todo).
+    if (std::string kept; read_whole_file(index_dir(a.uid) + "/applied-task", kept))
+        std::from_chars(kept.data(), kept.data() + kept.size(), a.applied_task);
     if (m_nshards > 1 || a.partitions != 1 || a.parts.empty() || !a.parts[0] || !a.writes[0])
         return true;
     index* lib = a.parts[0].get();
     a.journal = std::make_unique<index_journal>();
     // Where answers do not wait for the disk, neither does an append's sync.
     a.journal->set_lazy(m_owner.fsync_mode() != socketley::persist::sync_mode::always);
-    if (std::string kept; read_whole_file(index_dir(a.uid) + "/applied-task", kept))
-        std::from_chars(kept.data(), kept.data() + kept.size(), a.applied_task);
     bool bad = false;
+    std::vector<uint64_t> named;
     const bool opened = a.journal->open(index_dir(a.uid), lib->journal_from(), &m_io, &m_loop, [&](journal_batch& b) {
         a.applied_task = std::max(a.applied_task, b.task);
+        // A record of tasks: their documents, made again from what each was sent.
+        if (!b.tasks.empty())
+        {
+            uint64_t missing = 0;
+            if (!ops_of_tasks(b.tasks, b.ops, missing))
+            {
+                // The task's line did not reach the disk before the crash, so nobody was told of the task.
+                LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + a.uid + ": its journal names task " +
+                          std::to_string(missing) + ", which tasks.log does not hold; that batch is not made again").c_str());
+                return;
+            }
+            named.insert(named.end(), b.tasks.begin(), b.tasks.end());
+        }
         // Each batch made again as it was first made, a filter read from its text into the parts it was then.
         std::vector<write_op> ops;
         for (write_op& op : b.ops)
@@ -214,7 +233,58 @@ bool search_run::attach_journal(api_index& a, std::string& why)
     }, why);
     if (opened && bad)
         why = "a batch of the journal could not be made again";
+    if (opened && !named.empty())
+        a.journal_tasks[a.journal->generation()] = std::move(named);
     return opened && !bad;
+}
+
+bool task_documents(const task& t, std::vector<jvalue>& docs, bool& update, bool& skip, api_error& err);
+
+std::unordered_set<uint64_t> search_run::journal_held() const
+{
+    std::unordered_set<uint64_t> held;
+    for (const auto& [uid, ix] : m_indexes)
+        for (const auto& [gen, uids] : ix->journal_tasks)
+            held.insert(uids.begin(), uids.end());
+    return held;
+}
+
+const task* search_run::journal_task(uint64_t uid) const
+{
+    if (const auto it = m_task_by_uid.find(uid); it != m_task_by_uid.end())
+        return it->second;
+    const auto it = m_read_tasks.find(uid);
+    return it == m_read_tasks.end() ? nullptr : it->second.get();
+}
+
+bool search_run::ops_of_tasks(const std::vector<uint64_t>& uids, std::vector<write_op>& ops, uint64_t& missing) const
+{
+    ops.clear();
+    for (const uint64_t u : uids)
+    {
+        const task* t = journal_task(u);
+        std::vector<jvalue> docs;
+        bool update = false, skip = false;
+        api_error err;
+        if (!t || t->type != "documentAdditionOrUpdate" || t->body.empty() || !task_documents(*t, docs, update, skip, err))
+        {
+            missing = u;
+            return false;
+        }
+        // As run_batch makes them of a task no script reads: `_acl` kept only from a writer that may set it.
+        const bool may_acl = std::string_view(t->body).substr(0, t->body.find('\n')).find(" acl") != std::string_view::npos;
+        for (jvalue& d : docs)
+        {
+            if (!may_acl)
+                std::erase_if(d.members, [](const auto& m) { return m.first == "_acl"; });
+            write_op op;
+            op.k = update ? write_op::kind::update : write_op::kind::replace;
+            op.only_existing = skip;
+            op.doc = std::move(d);
+            ops.push_back(std::move(op));
+        }
+    }
+    return true;
 }
 
 void search_run::take_settings(api_index& a)
@@ -428,9 +498,13 @@ std::vector<std::string> search_run::path_parts(const std::string& path)
 bool search_run::start(std::string& why)
 {
     m_dir = m_owner.data_dir();
+    cache_mark_loop();
     m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
     m_shard = m_owner.get_shard_index();
     make_dirs(m_dir + "/indexes");
+    // Before any index opens: a journal's record may name tasks, whose documents are in tasks.log.
+    if (m_shard == 0)
+        read_tasks();
 #if defined(__GLIBC__)
     // A search makes tables of a few MB (per document of the index, per term) and lets them go at its end.  Served
     // by mmap each is faulted in and zeroed page by page and unmapped again, which takes the process's memory lock
@@ -444,6 +518,7 @@ bool search_run::start(std::string& why)
 #endif
     m_origins_text = std::string(m_owner.get_origins());
     m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
+    m_cors_known = false;
     m_origins_read = true;
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
@@ -689,6 +764,7 @@ void search_run::on_loop_turn()
     {
         m_origins_text = std::string(m_owner.get_origins());
         m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
+        m_cors_known = false;
         m_origins_read = true;
     }
     m_http.on_loop_turn();
@@ -1077,12 +1153,15 @@ std::string search_run::stats() const
         line("scrub_errors", "", m_scrub_errors);
         line("scrub_repaired", "", m_scrub_repaired);
     }
-    for (const auto& [k, v] : m_fig.ops)
-        line("op_", k, v);
-    for (const auto& [k, v] : m_fig.apis)
-        line("api_", k, v);
-    for (const auto& [k, v] : m_fig.codes)
-        line("code_", k, v);
+    for (size_t i = 0; i < m_fig.ops.size(); ++i)
+        if (m_fig.ops[i])
+            line("op_", figures::op_names[i], m_fig.ops[i]);
+    for (size_t i = 0; i < m_fig.apis.size(); ++i)
+        if (m_fig.apis[i])
+            line("api_", figures::api_names[i], m_fig.apis[i]);
+    for (size_t i = 0; i < m_fig.codes.size(); ++i)
+        if (m_fig.codes[i])
+            line("code_", std::to_string(i), m_fig.codes[i]);
     for (const auto& [k, v] : m_fig.no_hits)
         line("no_hits_", k, v);
     if (m_embed)
@@ -1123,6 +1202,7 @@ std::string search_run::stats() const
     line("cache_bytes", "", doc_cache_held());
     line("fetch_bytes", "", cache.read_bytes);
     line("cache_passed", "", cache.passed);
+    line("cache_loop_reads", "", cache.loop_reads);
     m_fig.search_time.put(out, "search_latency");
     m_fig.task_time.put(out, "task_latency");
     return out;
@@ -1225,9 +1305,33 @@ const std::string& search_run::key_of(const api_key& k) const
 
 void search_run::save_keys()
 {
-    const std::string out = keys_json();
     const std::string path = m_dir + "/keys.json";
-    m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+    // The lane also builds every batch, so a write of the file as it was sixty keys ago is not queued before one.
+    bool start = false;
+    {
+        std::lock_guard lock(m_keys_write->mu);
+        m_keys_write->next = keys_json();
+        start = !m_keys_write->running;
+        m_keys_write->running = true;
+    }
+    if (start)
+        m_lane.submit(0, [path, w = m_keys_write] {
+            for (;;)
+            {
+                std::string out;
+                {
+                    std::lock_guard lock(w->mu);
+                    if (!w->next)
+                    {
+                        w->running = false;
+                        return;
+                    }
+                    out = std::move(*w->next);
+                    w->next.reset();
+                }
+                replace_file(path, out, durability::data_and_dir);
+            }
+        }, [] {});
     // In a cluster the leader's change goes to every node through the log.
     if (m_cluster)
         cluster_keys_changed();
@@ -1790,12 +1894,33 @@ std::optional<api_error> search_run::may_index(const who& w, const std::string& 
 
 // ---- HTTP ----
 
+const socketley::http::cors::answer& search_run::cors_for(std::string_view origin)
+{
+    if (!m_cors_known || m_cors_origin != origin)
+    {
+        m_cors_answer = socketley::http::cors::decide(m_origins, origin, false);
+        m_cors_origin.assign(origin);
+        m_cors_known = true;
+    }
+    return m_cors_answer;
+}
+
 void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, std::string_view origin)
 {
     if (r.status >= 400)
         ++m_owner.m_stat_refused;
     std::string& o = c->out;
-    o += "HTTP/1.1 " + std::to_string(r.status) + " " + socketley::http::status_text(r.status) + "\r\n";
+    // Appended piece by piece: a head is written for every answer, and none of it needs a string of its own.
+    const auto number = [&o](uint64_t n) {
+        char digits[20];
+        const auto end = std::to_chars(digits, digits + sizeof digits, n).ptr;
+        o.append(digits, static_cast<size_t>(end - digits));
+    };
+    o += "HTTP/1.1 ";
+    number(static_cast<uint64_t>(r.status));
+    o += ' ';
+    o += socketley::http::status_text(r.status);
+    o += "\r\n";
     if (!r.body.empty() && r.extra.find("Content-Type:") == std::string::npos)
         o += "Content-Type: application/json\r\n";
     // An answer goes out in the coding its client takes (meilisearch-go with WithContentEncoding reads every one in it).
@@ -1803,11 +1928,16 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     const std::string coded = coding.empty() || r.body.empty() ? std::string() : socketley::http::encode_body(coding, r.body);
     const std::string& body = coded.empty() ? r.body : coded;
     if (!coded.empty())
-        o += "Content-Encoding: " + std::string(coding) + "\r\n";
-    o += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    o += "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Accept-Encoding\r\n";
+    {
+        o += "Content-Encoding: ";
+        o += coding;
+        o += "\r\n";
+    }
+    o += "Content-Length: ";
+    number(body.size());
+    o += "\r\nVary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Accept-Encoding\r\n";
     if (!origin.empty())
-        if (const auto a = socketley::http::cors::decide(m_origins, origin, false); a.allowed)
+        if (const auto& a = cors_for(origin); a.allowed)
             o += a.headers;
     o += r.extra;
     if (!c->keep_alive)
@@ -1819,23 +1949,23 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
 void search_run::count_request(const request& r, std::string_view api, int status, int64_t started_ns)
 {
     const auto& p = r.parts;
-    const char* op = p.empty()                                   ? "other"
-                     : p[0] == "multi-search"                    ? "multi"
-                     : p.size() == 3 && p[2] == "search"         ? "search"
-                     : p.size() == 3 && p[2] == "facet-search"   ? "facet"
-                     : p.size() >= 3 && p[2] == "settings"       ? "settings"
-                     : r.method == "GET" || r.method == "HEAD"   ? "get"
-                                                                 : "write";
-    const auto bump = [](auto& m, std::string_view k) {
-        if (auto it = m.find(k); it != m.end())
-            ++it->second;
-        else
-            m.emplace(std::string(k), 1);
-    };
-    bump(m_fig.ops, op);
-    bump(m_fig.apis, r.trusted ? std::string_view("lua") : api);
-    bump(m_fig.codes, std::to_string(status));
-    if (const std::string_view o = op; started_ns && (o == "search" || o == "multi" || o == "facet"))
+    // As figures::op_names orders them.
+    enum { facet, get, multi, other, search, settings, write };
+    const int op = p.empty()                                   ? other
+                   : p[0] == "multi-search"                    ? multi
+                   : p.size() == 3 && p[2] == "search"         ? search
+                   : p.size() == 3 && p[2] == "facet-search"   ? facet
+                   : p.size() >= 3 && p[2] == "settings"       ? settings
+                   : r.method == "GET" || r.method == "HEAD"   ? get
+                                                               : write;
+    ++m_fig.ops[static_cast<size_t>(op)];
+    const std::string_view said = r.trusted ? std::string_view("lua") : api;
+    for (size_t i = 0; i < figures::api_names.size(); ++i)
+        if (figures::api_names[i] == said)
+            ++m_fig.apis[i];
+    if (status >= 0 && static_cast<size_t>(status) < m_fig.codes.size())
+        ++m_fig.codes[static_cast<size_t>(status)];
+    if (started_ns && (op == search || op == multi || op == facet))
         m_fig.search_time.observe(static_cast<uint64_t>(started_ns), static_cast<uint64_t>(mono_ns()));
 }
 
@@ -1864,11 +1994,21 @@ std::string_view search_run::api_of(const request& r, bool typesense_key)
 
 void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 {
+    request own;
+    const bool kept = !m_request_held;
+    request& r = kept ? m_request : own;
+    struct holding
+    {
+        bool& held;
+        bool mine;
+        ~holding() { held = held && !mine; }
+    } hold{m_request_held, kept};
+    m_request_held = true;
     while (socketley::http::conn_server::takes_more(*c))
     {
         socketley::http::request_view v;
         int refusal = 400;
-        request r;
+        r.reset();
         bool meta = false;
         bool acrm = false;
         bool typesense_key = false;
@@ -1905,9 +2045,9 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             else if (header_name_equals(f, "accept-encoding", 15))
                 accepted.append(accepted.empty() ? "" : ", ").append(value);
         }, [&] {
-            r.method = std::string(v.method);
-            r.path = std::string(v.path);
-            r.query = std::string(v.query);
+            r.method.assign(v.method);
+            r.path.assign(v.path);
+            r.query.assign(v.query);
             return admits_head(c, r, typesense_key, ts_key);
         }, &dechunked);
         if (got == 0)
@@ -1926,11 +2066,14 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             answer(c, bad, {});
             break;
         }
-        r.method = std::string(v.method);
-        r.path = std::string(v.path);
-        r.query = std::string(v.query);
+        r.method.assign(v.method);
+        r.path.assign(v.path);
+        r.query.assign(v.query);
         // A chunked body (reqwest's and .NET's HttpClient's way to send one) was opened by take_request.
-        r.body = v.chunked ? std::move(dechunked) : std::string(c->in.view(v.head_len, v.body_len));
+        if (v.chunked)
+            r.body = std::move(dechunked);
+        else
+            r.body.assign(c->in.view(v.head_len, v.body_len));
         r.include_metadata = meta;
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
@@ -1962,7 +2105,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             }
         }
         // A page of an origin --origins does not name is refused, its preflight as well.
-        if (!r.origin.empty() && !socketley::http::cors::decide(m_origins, r.origin, false).allowed)
+        if (!r.origin.empty() && !cors_for(r.origin).allowed)
         {
             response no;
             no.status = 403;
@@ -2056,9 +2199,19 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         // The API the request speaks: one --apis leaves out is not found, one named but not answered yet is 501.
         if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
         {
-            const std::string list = "," + std::string(m_owner.get_apis()) + ",";
+            // Whether --apis names it, read off the list as it is.
+            const auto named = [list = m_owner.get_apis()](std::string_view name) {
+                for (size_t at = 0; at <= list.size();)
+                {
+                    const size_t comma = std::min(list.find(',', at), list.size());
+                    if (list.substr(at, comma - at) == name)
+                        return true;
+                    at = comma + 1;
+                }
+                return false;
+            };
             // Typesense's clients (plan 7.3), shard 0 answering them as it answers every write.
-            if (api == "typesense" && list.find(",typesense,") != std::string::npos)
+            if (api == "typesense" && named("typesense"))
             {
                 if (m_nshards > 1 && m_shard != 0)
                 {
@@ -2074,12 +2227,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                                             (r.method == "POST" && tp.size() == 1 && tp[0] == "multi_search");
                 const response out =
                     ts_search_path ? pooled(r, "typesense",
-                                            [this, rq = r, key = std::string(ts_key)]() mutable {
+                                            [this, key = std::string(ts_key)](request& rq) {
                                                 return route_typesense(rq, key);
                                             })
                                    : r.method == "GET" && tp.size() == 4 && tp[0] == "collections" && tp[2] == "documents"
                                        ? fetched(r, "typesense",
-                                                 [this, rq = r, key = std::string(ts_key)]() mutable {
+                                                 [this, key = std::string(ts_key)](request& rq) {
                                                      return route_typesense(rq, key);
                                                  })
                                        : route_typesense(r, ts_key);
@@ -2100,7 +2253,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 continue;
             }
             // Elasticsearch's clients on the same port (plan 7.5); with shards, shard 0 answers them.
-            if (api == "elasticsearch" && list.find(",elasticsearch,") != std::string::npos)
+            if (api == "elasticsearch" && named("elasticsearch"))
             {
                 // Decided by the shard that holds the connection, and sent along where shard 0 answers.
                 r.local = socketley::is_entrance_hop(c->peer) && r.forwarded_for.empty();
@@ -2117,7 +2270,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 };
                 const bool es_reads = names("_mget") || (r.method == "GET" && (names("_doc") || names("_source")));
                 const response out =
-                    es_reads ? fetched(r, "elasticsearch", [this, rq = r]() mutable { return route_es(rq); }) : route_es(r);
+                    es_reads ? fetched(r, "elasticsearch", [this](request& rq) { return route_es(rq); }) : route_es(r);
                 m_serving.reset();
                 if (out.deferred)
                 {
@@ -2135,7 +2288,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 continue;
             }
             response other;
-            other.status = list.find("," + std::string(api) + ",") == std::string::npos ? 404 : 501;
+            other.status = !named(api) ? 404 : 501;
             if (other.status == 501)
                 other.body = api_fail("not_implemented", "The " + std::string(api) +
                                                              " API is not answered by this version of socketley.")
@@ -2170,7 +2323,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         // A document read, or a page of them, finds out first which blocks it needs and has the pool read them.
         const bool doc_reads = r.parts.size() >= 3 && r.parts[0] == "indexes" && r.parts[2] == "documents" &&
                                (r.method == "GET" || (r.method == "POST" && r.parts.size() == 4 && r.parts[3] == "fetch"));
-        const response out = doc_reads ? fetched(r, "meilisearch", [this, rq = r]() mutable { return route(rq); })
+        const response out = doc_reads ? fetched(r, "meilisearch", [this](request& rq) { return route(rq); })
                                        : route(r);
         m_serving.reset();
         // A search on the query pool answers when it is done; nothing more is read off the connection meanwhile.
@@ -2303,11 +2456,11 @@ void search_run::task_done(const task& t)
 
 // ---- tasks: the log ----
 
-std::string search_run::task_line(const task& t) const
+std::string search_run::task_line(const task& t, bool with_work) const
 {
     std::string line = "{\"task\":" + task_json(t) + ",\"enq\":\"" + std::to_string(t.enqueued_ns) + "\",\"sta\":\"" +
                        std::to_string(t.started_ns) + "\",\"fin\":\"" + std::to_string(t.finished_ns) + "\"";
-    if (t.status == "enqueued" || t.status == "processing")
+    if (t.status == "enqueued" || t.status == "processing" || with_work)
     {
         line += ",\"work\":{\"body\":" + jstr(t.body) + ",\"pk\":" + (t.primary_key ? jstr(*t.primary_key) : "null") +
                 ",\"received\":" + std::to_string(t.received) + "}";
@@ -2357,10 +2510,14 @@ void search_run::compact_tasks(size_t keep)
         return;
     size_t kept = 0;
     uint64_t kept_bytes = 0;
+    const std::unordered_set<uint64_t> held = journal_held();
     for (auto it = m_tasks.rbegin(); it != m_tasks.rend(); ++it)
     {
         task& t = **it;
         if (t.status == "enqueued" || t.status == "processing" || t.body.empty())
+            continue;
+        // What a journal names is the only copy of its documents until a segment file holds them.
+        if (held.contains(t.uid))
             continue;
         if (kept < keep && kept_bytes + t.body.size() <= kept_bodies_bytes)
         {
@@ -2380,9 +2537,12 @@ void search_run::compact_tasks(size_t keep)
             floor = std::max(floor, t->uid);
     std::string all = "{\"floor\":\"" + std::to_string(floor) + "\"}\n";
     for (const auto& t : m_tasks)
-        all += task_line(*t);
+        all += task_line(*t, held.contains(t->uid));
     m_log_lines = m_log_base = m_tasks.size();
     m_held_bytes = kept_bytes;
+    // What the journals name stayed in the log: their indexes are written to segment files once no batch runs, and the
+    // log is written again without it (schedule), so a rewrite lets go of every finished task's documents as before.
+    m_release_wanted = m_release_wanted || !held.empty();
     // On the lane after every line before it: the new file put in place, then opened onto the same descriptor, so
     // lines queued after this go into it.
     const int fd = m_log_fd;
@@ -2403,12 +2563,15 @@ void search_run::compact_tasks(size_t keep)
     }, [] {});
 }
 
-void search_run::load_tasks()
+void search_run::read_tasks()
 {
+    if (m_tasks_read)
+        return;
+    m_tasks_read = true;
     std::string text;
     if (!read_whole_file(m_dir + "/tasks.log", text))
         return;
-    std::map<uint64_t, std::unique_ptr<task>> by;
+    std::map<uint64_t, std::unique_ptr<task>>& by = m_read_tasks;
     size_t at = 0;
     while (at < text.size())
     {
@@ -2501,6 +2664,14 @@ void search_run::load_tasks()
         at = nl + 1;
         ++m_log_lines;
     }
+}
+
+void search_run::load_tasks()
+{
+    read_tasks();
+    std::map<uint64_t, std::unique_ptr<task>> by = std::move(m_read_tasks);
+    m_read_tasks.clear();
+    std::set<std::string> kept_editions;
     for (auto& [uid, t] : by)
     {
         // A task the last run did not finish is done again from its start.
@@ -2522,11 +2693,31 @@ void search_run::load_tasks()
                 m_start_finished.push_back(uid);
             }
         }
+        // An edition of an index in partitions that had made its changes goes on with those: some partitions hold them.
+        if (t->status == "enqueued" && t->type == "documentEdition")
+            if (std::string kept; read_whole_file(index_dir(t->index_uid) + "/edition.todo", kept))
+            {
+                journal_batch b;
+                if (decode_journal_batch(kept, b) && b.task == t->uid)
+                {
+                    auto made = std::make_shared<task::edited_docs>();
+                    for (const write_op& op : b.ops)
+                        ++(op.k == write_op::kind::remove ? made->deleted : made->edited);
+                    made->ops = std::move(b.ops);
+                    made->saved = true;
+                    t->edition = std::move(made);
+                    kept_editions.insert(t->index_uid);
+                }
+            }
         if (t->status != "enqueued")
             m_held_bytes += t->body.size();
         m_task_by_uid[uid] = t.get();
         m_tasks.push_back(std::move(t));
     }
+    // One whose task has ended, or is gone, names changes nothing waits for.
+    for (const auto& [name, ix] : m_indexes)
+        if (!kept_editions.contains(name))
+            if (const std::string path = index_dir(name) + "/edition.todo"; ::unlink(path.c_str()) < 0) {}
     tasks_moved();
 }
 
