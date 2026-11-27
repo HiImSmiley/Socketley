@@ -5106,8 +5106,13 @@ void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string 
         m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, w, s, key, attributes, attrs = fs.attrs, cb](st r, std::string)
         {
             const fs::fs_err e = r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r);
+            // A file's attributes and times are in its folder's listing: the folder's leases are broken, but for the
+            // changer's own (smbtorture smb2.dirlease.setdos, setbtime, ...).
             if (e == fs::fs_err::ok)
+            {
                 m_run.fs_attrs_changed(s.bucket, key);
+                m_run.fs_folder_touched(s.bucket, key, w.parent_lease);
+            }
             if (attributes && s.audit)
             {
                 char hex[11];
@@ -5165,10 +5170,14 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
     ch.what  = header_change::kind::meta;
     ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value_of_filetime(written_ft, written_sub);
     ch.who   = m_run.origin_of(*c);
-    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, bucket = s.bucket, key, live, cb](st r, std::string)
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
+                                [this, bucket = s.bucket, key, live, cb, parent = w.parent_lease](st r, std::string)
     {
         if (r == st::ok)
+        {
             m_run.fs_attrs_changed(bucket, key);
+            m_run.fs_folder_touched(bucket, key, parent);
+        }
         // A file made here and not committed yet has no object for the header: its staging holds the time.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);
@@ -5209,6 +5218,8 @@ void storage_backing::set_times(const fs::who& w, const fs::share& s, std::strin
     m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
         [this, w, s, key, t, live, cb](st r, std::string)
     {
+        if (r == st::ok)
+            m_run.fs_folder_touched(s.bucket, key, w.parent_lease);
         // A file made here and not committed yet has no object for the header: its staging holds the times.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);

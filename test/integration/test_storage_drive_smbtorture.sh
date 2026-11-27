@@ -35,7 +35,8 @@ EXPECTED="$HERE/smbtorture_expected.txt"
 [ -f "$EXPECTED" ] || { echo "  FAIL [list]: $EXPECTED is not there"; exit 1; }
 SUITES="${SMBTORTURE_SUITES:-smb2.connect smb2.read smb2.rw smb2.create smb2.dir smb2.lock smb2.lease smb2.oplock
     smb2.notify smb2.compound smb2.credits smb2.session smb2.ioctl smb2.streams smb2.rename smb2.sharemode
-    smb2.delete-on-close-perms smb2.getinfo smb2.setinfo smb2.timestamps smb2.twrp smb2.maxfid smb2.dosmode}"
+    smb2.delete-on-close-perms smb2.getinfo smb2.setinfo smb2.timestamps smb2.twrp smb2.maxfid smb2.dosmode
+    smb2.durable-open smb2.durable-v2-open smb2.dirlease}"
 SECS="${SMBTORTURE_SUITE_SECS:-900}"
 daemon_isolate smbtorture
 trap daemon_stop EXIT

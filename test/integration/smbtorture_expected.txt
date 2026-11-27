@@ -57,3 +57,26 @@ smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): 
 smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it
 smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
+smb2.durable-open.reopen2-lease	open (share-h2, 2026-11-27): durable_open.c:1069: status was NT_STATUS_OBJECT_NAME_NOT_FOUND, expected NT_STATUS_OK: durable_open.c:1069
+smb2.durable-open.reopen2-lease-v2	open (share-h2, 2026-11-27): durable_open.c:1306: status was NT_STATUS_OBJECT_NAME_NOT_FOUND, expected NT_STATUS_OK: durable_open.c:1306
+smb2.durable-open.delete_on_close1	open (share-h2, 2026-11-27): durable_open.c:1855: (&io2)->out.create_action was 1 (0x1), expected 2 (0x2): durable_open.c:1855
+smb2.durable-open.delete_on_close2	open (share-h2, 2026-11-27): durable_open.c:1934: status was NT_STATUS_OBJECT_NAME_NOT_FOUND, expected NT_STATUS_OK: durable_open.c:1934
+smb2.durable-open.lock-noW-lease	open (share-h2, 2026-11-27): durable_open.c:2550: status was NT_STATUS_OK, expected NT_STATUS_OBJECT_NAME_NOT_FOUND: durable_open.c:2550
+smb2.durable-open.alloc-size	open (share-h2, 2026-11-27): durable_open.c:2820: (&io)->out.alloc_size was 0 (0x0), expected 4096 (0x1000): durable_open.c:2820
+smb2.durable-v2-open.lock-noW-lease	open (share-h2, 2026-11-27): durable_v2_open.c:2058: status was NT_STATUS_OK, expected NT_STATUS_OBJECT_NAME_NOT_FOUND: durable_v2_open.c:2058
+smb2.durable-v2-open.nonstat-and-lease	open (share-h2, 2026-11-27): durable_v2_open.c:2295: (&io)->out.lease_response_v2.lease_state was 7 (0x7), expected 3 (0x3): durable_v2_open.c:2295
+smb2.dirlease.v2_request	open (share-h2, 2026-11-27): (lease.c:1953): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.seteof	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.setdos	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.setbtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.setmtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.setctime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.setatime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.rename	open (share-h2, 2026-11-27): lease.c:6778: Expression `ret' failed: samedir-wrong-parent-leaskey failed
+smb2.dirlease.rename_dst_parent	open (share-h2, 2026-11-27): lease.c:6845: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: smb2_setinfo_file
+smb2.dirlease.overwrite	open (share-h2, 2026-11-27): lease.c:7033: Expression `n != -1' failed: smb2_deltree failed
+smb2.dirlease.hardlink	open (share-h2, 2026-11-27): lease.c:7280: Expression `ret' failed: samedir-correct-parent-leaskey failed
+smb2.dirlease.unlink_same_set_and_close	open (share-h2, 2026-11-27): (lease.c:7390): wrong value for (&lease_break_info.lease_break_ack)->out.lease.lease_key.data[1] got 0x.. - should be 0x..
+smb2.dirlease.unlink_different_set_and_close	open (share-h2, 2026-11-27): (lease.c:7544): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0x..
+smb2.dirlease.unlink_same_initial_and_close	open (share-h2, 2026-11-27): (lease.c:7653): wrong value for lease_break_info.count got 0x2 - should be 0x1
+smb2.dirlease.unlink_different_initial_and_close	open (share-h2, 2026-11-27): (lease.c:7797): wrong value for (uintptr_t)lease_break_info.lease_transport got 0x0 - should be 0x..

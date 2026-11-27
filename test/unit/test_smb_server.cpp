@@ -2105,7 +2105,7 @@ TEST_CASE("directory leases: a folder's v2 lease granted; another client's chang
     a.store.wake();
     for (const auto& [k, to] : breaks_in(a.sent))
         CHECK_MESSAGE(k != dir_key, "a's own change broke its folder lease to ", to);
-    // Another client's new file there: a's folder lease loses its read caching.
+    // Another client's new file there: a's folder lease is broken to none, as Windows breaks it (smb2.dirlease).
     file_id theirs;
     REQUIRE(b.create("docs\\theirs.txt", disp_create, 0, theirs) == status::success);
     a.sent.clear();
@@ -2116,7 +2116,7 @@ TEST_CASE("directory leases: a folder's v2 lease granted; another client's chang
         if (k == dir_key)
         {
             broken = true;
-            CHECK(to == H);
+            CHECK(to == 0);
         }
     CHECK(broken);
 }

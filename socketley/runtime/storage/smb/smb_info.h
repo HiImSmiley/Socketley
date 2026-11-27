@@ -42,6 +42,8 @@ struct info_entry
     // FileAttributeTagInformation carry it.
     uint32_t    reparse_tag{0};
     uint32_t    access{0};
+    // The byte offset its client keeps on the handle (FilePositionInformation).
+    uint64_t    position{0};
     // The POSIX extensions' view (class 100, the POSIX create context): permission bits and the owner's ids, shown as
     // the Unix SIDs S-1-22-1-<uid> and S-1-22-2-<gid>.
     uint32_t    posix_mode{0};

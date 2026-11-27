@@ -369,6 +369,8 @@ private:
         // The client set the last write time on this handle, or said not to move it (-1, MS-FSCC 2.4.7): the
         // handle's writes leave it, until -2.
         bool       write_time_fixed{false};
+        // What FilePositionInformation set on the handle, given back as set (the server reads at no position).
+        uint64_t   position{0};
         // The file's time before a write through a handle that fixed it, which the write leaves it at.
         int64_t    held_ft{0};
         uint8_t    held_sub{0};

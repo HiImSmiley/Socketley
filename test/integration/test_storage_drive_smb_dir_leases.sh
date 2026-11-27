@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration test: a folder's lease over SMB (MS-SMB2 3.3.4.7) as Windows 11 Explorer holds one -- a change in the
-# folder breaks it to H (the listing is to be read again), except a change the holder made itself through an open
+# folder breaks it to none (the listing is to be read again, as Windows breaks it), except a change the holder made itself through an open
 # that names the folder's lease as its ParentLeaseKey; the same change without that key, or by another client, breaks
 # it. smbprotocol drives the client, with the lease breaks taken off the connection beside its answers.
 #
@@ -148,6 +148,6 @@ v() { sed -n "s/^$1 //p" "$T/leases.out"; }
 grep -q Traceback "$T/leases.out" && sed 's/^/    /' "$T/leases.out" | tail -8
 check "a folder's lease is granted, R and H" "$(v granted)" 3
 check "the holder's own file under its ParentLeaseKey breaks nothing" "$(v own)" none
-check "the same without the key breaks the lease to H" "$(v plain)" "3->2 ack=1"
-check "and another client's file does" "$(v other)" "3->2 ack=1"
+check "the same without the key breaks the lease to none" "$(v plain)" "3->0 ack=1"
+check "and another client's file does" "$(v other)" "3->0 ack=1"
 drive_done

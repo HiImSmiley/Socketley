@@ -197,7 +197,7 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
         case fi_internal:    put64(out, e.file_id); break;
         case fi_ea:          put32(out, 0); break;
         case fi_access:      put32(out, e.access); break;
-        case fi_position:    put64(out, 0); break;
+        case fi_position:    put64(out, e.position); break;
         case fi_mode:        put32(out, 0); break;
         case fi_alignment:   put32(out, 0); break;
         case fi_name:        name(); break;
@@ -209,7 +209,7 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
             put64(out, e.file_id);
             put32(out, 0);
             put32(out, e.access);
-            put64(out, 0);
+            put64(out, e.position);
             put32(out, 0);
             put32(out, 0);
             name();

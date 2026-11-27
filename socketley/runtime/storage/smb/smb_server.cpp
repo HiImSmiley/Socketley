@@ -523,6 +523,7 @@ info_entry connection::entry_of(const open& o) const
     if (!o.directory)
         e.basics.allocation = std::max(e.basics.allocation, o.allocation);
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
+    e.position       = o.position;
     e.directory      = o.directory;
     // The mode says what its user may do, as the listing's does -- not what this open asked for (a stat opens to read).
     const fs::share* osh = share_of(o);
@@ -869,9 +870,27 @@ bool connection::signed_by_holder(uint64_t sid, std::string_view msg) const
 // instance (a lease break finds nobody to tell): its entry goes and it is let go of as its time running out would.
 void connection::sink_parked(const std::shared_ptr<open>& o, const std::shared_ptr<durable_table>& table)
 {
-    if (!o || !o->handle || o->app_id.empty())
+    if (!o || !o->handle)
         return;
     std::weak_ptr<durable_table> weak = table;
+    // A break to an open whose client is away cannot be acknowledged: the open is over, and its reconnect finds none
+    // (MS-SMB2 3.3.4.6/3.3.4.7; smbtorture smb2.durable-open.open2-lease, durable-v2-open.purge-disconnected-*).
+    // A persistent one is kept through it, as it is kept through its server's restart: only a forced break ends it.
+    o->handle->on_break([weak, id = o->id.persistent, kept = o->persistent](const fs::lease_break& b)
+    {
+        auto t = weak.lock();
+        if (!t || (kept && !b.forced))
+            return;
+        const auto it = t->parked.find(id);
+        if (it == t->parked.end())
+            return;
+        auto release = std::move(it->second.release);
+        t->parked.erase(it);
+        if (release)
+            release();
+    });
+    if (o->app_id.empty())
+        return;
     // Asked to commit what it wrote (before another client's open of its instance is answered): its staging made the
     // file now, as its release would.
     std::weak_ptr<open> wo = o;
@@ -890,19 +909,6 @@ void connection::sink_parked(const std::shared_ptr<open>& o, const std::shared_p
         }
         p->dirty = false;
         p->staging->commit([done](fs::fs_err) { done(); });
-    });
-    o->handle->on_break([weak, id = o->id.persistent](const fs::lease_break& b)
-    {
-        auto t = weak.lock();
-        if (!b.forced || !t)
-            return;
-        const auto it = t->parked.find(id);
-        if (it == t->parked.end())
-            return;
-        auto release = std::move(it->second.release);
-        t->parked.erase(it);
-        if (release)
-            release();
     });
 }
 
@@ -1864,7 +1870,10 @@ void connection::park_or_let_go(open& o, uint64_t now)
 {
     // A durable open waits for its client to come back, for its time; then it is let go of as here.
     const fs::share* sh = share_of(o);
-    if (o.durable && !o.delete_on_close && sh && m_cfg.durable &&
+    // One that holds byte-range locks under a lease without write caching is not kept: its client cannot have
+    // them back as they were (smbtorture smb2.durable-open.lock-noW-lease).
+    const bool locked_no_w = o.leased && !(o.cached & fs::cache_write) && !o.held.empty();
+    if (o.durable && !o.delete_on_close && !locked_no_w && sh && m_cfg.durable &&
         m_cfg.durable->parked.size() < durable_table::max_parked)
     {
         durable_table::entry e;
@@ -2110,11 +2119,14 @@ void connection::dispatch_one(const std::shared_ptr<work>& w, const header& h, s
         const holding_after hold(*this);
         end_waiting(hold, [sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
         end_waiting(hold, [sid](const waiting& p) { return p.req.session_id == sid; }, status::range_not_locked);
-        std::erase_if(m_opens, [this, sid](auto& p)
+        // A durable open waits for its client's reconnect from another session, as at a connection's end
+        // (smbtorture smb2.durable-open.reopen4).
+        const uint64_t now = m_now() / 10000 - 11644473600000ull;
+        std::erase_if(m_opens, [this, sid, now](auto& p)
         {
             if (p.second.session != sid)
                 return false;
-            let_go(p.second);
+            park_or_let_go(p.second, now);
             unindex_lease(p.second);
             return true;
         });
@@ -2865,16 +2877,57 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
         }
     if (!asked)
         return false;
+    // A reconnect of either version beside a durable request, or beside the other version's, is no request
+    // (MS-SMB2 3.3.5.9.7 and 3.3.5.9.12; smbtorture smb2.durable-v2-open.create-blob).
+    const auto has = [&q](std::string_view n)
+    {
+        return std::any_of(q.contexts.begin(), q.contexts.end(), [n](const create_context& c) { return c.name == n; });
+    };
+    if (v2 ? has("DHnQ") || has("DHnC") || has("DH2Q") : has("DH2Q") || has("DH2C"))
+    {
+        r(status::invalid_parameter, {});
+        return true;
+    }
     session& s = m_sessions.at(sid);
     const auto it = m_cfg.durable ? m_cfg.durable->parked.find(persistent) : decltype(m_cfg.durable->parked)::iterator{};
     // MS-SMB2 3.3.5.9.7/12: only the same user takes it back, and a v2 open only with its CreateGuid.
     if (!m_cfg.durable || it == m_cfg.durable->parked.end() || it->second.user != s.who.user ||
-        (v2 && it->second.create_guid != guid) || (!v2 && !it->second.create_guid.empty()))
+        (v2 && it->second.create_guid != guid))
     {
         r(status::object_name_not_found, {});
         return true;
     }
     auto parked = std::static_pointer_cast<open>(it->second.open);
+    // A leased open is its client's: taken back by the same ClientGuid alone (MS-SMB2 3.3.5.9.7, smbtorture
+    // smb2.durable-open.reopen1a-lease).
+    if (parked->leased &&
+        parked->client_guid != std::string(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16))
+    {
+        r(status::object_name_not_found, {});
+        return true;
+    }
+    // A leased one also by its lease and under its name: none, another key or another file is not found
+    // (MS-SMB2 3.3.5.9.7; smbtorture smb2.durable-open.reopen2-lease).
+    if (parked->leased)
+    {
+        bool same_lease = false;
+        for (const create_context& c : q.contexts)
+            if (lease_ctx l; c.name == "RqLs" && parse_lease_ctx(c.data, l))
+                same_lease = l.key == parked->lease.key;
+        std::string path, stream, key, a, b;
+        const tree& t = s.trees.at(tid);
+        const bool same_name = fs::windows_path(q.name, path, stream) == fs::fs_err::ok &&
+                               fs::path_to_key(path, '/', t.share.prefix, false, key) == fs::fs_err::ok &&
+                               stream == parked->stream &&
+                               (key == parked->key || (!t.share.case_sensitive && unicode::fold(key, a) &&
+                                                       unicode::fold(parked->key, b) && a == b));
+        // Its lease under another name is a request that cannot be (INVALID_PARAMETER), unlike an oplock's.
+        if (!same_lease || !same_name)
+        {
+            r(same_lease ? status::invalid_parameter : status::object_name_not_found, {});
+            return true;
+        }
+    }
     m_cfg.durable->parked.erase(it);
     open o = std::move(*parked);
     if (o.persistent)
@@ -2884,7 +2937,8 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     o.id.volatile_id = m_next_open++;
     create_resp a;
     a.action = action_opened;
-    a.basics = basics_of(o.n);
+    // The file as the open has it, its uncommitted writes too (smbtorture smb2.durable-open.read-only).
+    a.basics = entry_of(o).basics;
     a.id = o.id;
     if (o.leased)
     {
@@ -3226,6 +3280,10 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         open_pipe(w, sid, tid, q, std::move(r));
         return;
     }
+    // A durable reconnect is its context alone: every other field of the CREATE is ignored (MS-SMB2 3.3.5.9.7;
+    // smbtorture smb2.durable-open.reopen2).
+    if (create_replay(w, h, sid, q, r) || durable_reconnect(w, sid, tid, q, r))
+        return;
     // Rights no object has: bits 9-15 and 21-23 undefined, 26-27 reserved, and ACCESS_SYSTEM_SECURITY, which is a
     // privilege no client of the drive holds.
     if (q.desired_access & 0x0DE0FE00u)
@@ -3293,8 +3351,6 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         r(status::invalid_parameter, {});
         return;
     }
-    if (create_replay(w, h, sid, q, r) || durable_reconnect(w, sid, tid, q, r))
-        return;
     // A file opened by its id: its key looked up first, then the CREATE as if the client had named it, opening only
     // what is there (MS-SMB2 3.3.5.9: no file is made by id).
     if (q.file_id)
@@ -3647,6 +3703,7 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
                     o.leased = leased;
                     o.oplock = oplock && got.lease_state;
                     o.lease = asked;
+                    o.lease.epoch = got.epoch;
                     o.lease_v2 = asked.v2;
                     o.cached = got.lease_state;
                     o.client_guid.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
@@ -4427,6 +4484,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             o.leased = leased;
             o.oplock = oplock && got.lease_state;
             o.lease = asked;
+            o.lease.epoch = got.epoch;
             o.lease_v2 = asked.v2;
             o.posix = posix_asked(q);
             if (o.posix)
@@ -5052,6 +5110,12 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
     msg += o->oplock ? build_oplock_break(oplock_of_cached(b.to), o->id)
                      : build_lease_break(o->lease.key, o->lease_v2 ? b.epoch : 0, b.ack ? lease_break_ack_required : 0,
                                          b.from, b.to);
+    // The lease's epoch as its client knows it now, which a durable reconnect answers (smbtorture
+    // smb2.durable-v2-open.*-lease).
+    if (!o->oplock)
+        for (auto& [v, x] : m_opens)
+            if (x.leased && x.lease.key == o->lease.key)
+                x.lease.epoch = b.epoch;
     // A session that seals has everything to its client sealed (MS-SMB2 3.3.4.1.4), with its own key here.
     const auto s = m_sessions.find(o->session);
     const bool sealed = s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals);
@@ -7085,6 +7149,15 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             (*next)();
             return;
         }
+        case fi_position:
+            if (q.buffer.size() < 8)
+            {
+                r(status::info_length_mismatch, {});
+                return;
+            }
+            o->position = le64(q.buffer, 0);
+            r(status::success, build_set_info());
+            return;
         case fi_allocation:
             // Kept as the open's reservation, which its queries answer (no space is held); it breaks what other
             // clients cache as a change of size does (MS-FSA 2.1.4.12; smbtorture smb2.oplock.batch12).

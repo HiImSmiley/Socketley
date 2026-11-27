@@ -853,12 +853,13 @@ std::vector<lease_break> handle_table::child_changed(std::string_view folder, in
         // The changer's own directory lease (its ParentLeaseKey) sees what it did itself.
         if (l.level_only || !(l.state & cache_read) || (!spared.empty() && l.key == spared))
             continue;
+        // A directory's lease is broken to none by a change under it, as Windows breaks it (smbtorture smb2.dirlease).
         if (l.breaking)
         {
-            l.then_to = (l.then_to == ~0u ? l.breaking_to : l.then_to) & cache_handle;
+            l.then_to = 0;
             continue;
         }
-        break_to(l, l.state & cache_handle, now_ms, out);
+        break_to(l, 0, now_ms, out);
     }
     return out;
 }
