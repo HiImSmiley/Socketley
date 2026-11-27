@@ -725,7 +725,9 @@ private:
             if (!worker_proto::decode_chan_reply(payload, p))
                 return;
 
-            m_owed.erase(p.ticket);
+            // Only a request this link carried, whatever ticket the far side names.
+            if (m_owed.erase(p.ticket) == 0)
+                return;
             if (m_channel)
                 m_channel->complete_deferred(
                     p.ticket, static_cast<request_status>(p.status), p.payload);

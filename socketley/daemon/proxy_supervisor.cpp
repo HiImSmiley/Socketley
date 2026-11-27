@@ -1499,9 +1499,10 @@ void proxy_supervisor::ingest()
                 if (r.ticket & direct_ticket_bit)
                     break;
 
-                if (m_channel)
-                    m_channel->complete_deferred(
-                        r.ticket, static_cast<request_status>(r.status), r.payload);
+                if (m_channel &&
+                    !m_channel->complete_deferred_from(this, r.ticket, static_cast<request_status>(r.status),
+                                                       r.payload))
+                    LOG_DEBUG((who() + "an answer named a request this worker was not asked; dropped").c_str());
                 break;
             }
 

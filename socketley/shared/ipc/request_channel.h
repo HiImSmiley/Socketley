@@ -200,6 +200,11 @@ public:
     void complete_deferred(uint64_t ticket, request_status st,
                            std::string_view reply);
 
+    // The same for an answer that came from another process, taken only from the sink the ticket was given to:
+    // tickets are counted up, and a worker could otherwise answer what another runtime was asked.
+    bool complete_deferred_from(const request_sink* by, uint64_t ticket, request_status st,
+                                std::string_view reply);
+
     // The longest answer a parked ticket's way back can carry, 0 once it is not parked.
     size_t reply_room(uint64_t ticket) const;
     // The longest payload a request to `target` can carry the way it would go now.

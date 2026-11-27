@@ -732,6 +732,63 @@ TEST_CASE("a request over a link to another runtime is served as that runtime, w
     loop.shutdown_ring();
 }
 
+TEST_CASE("an answer from another process completes only a request its sink or its link was given")
+{
+    event_loop loop;
+    REQUIRE(loop.init());
+    request_channel ch;
+    ch.attach(loop);
+
+    // Two runtimes in workers of their own, as the daemon holds them, and a request for each.
+    deferred_sink cache, other;
+    recording_origin origin;
+    ch.register_sink("cache", &cache);
+    ch.register_sink("other", &other);
+    REQUIRE(ch.post(&origin, 1, "cache", "GET secret", request_class::client));
+    REQUIRE(ch.post(&origin, 2, "other", "PING", request_class::client));
+    pump(loop);
+    REQUIRE(cache.tickets.size() == 1);
+    REQUIRE(other.tickets.size() == 1);
+
+    // The other runtime's worker answers the cache's ticket, which it can count its way to.
+    CHECK_FALSE(ch.complete_deferred_from(&other, cache.tickets[0], request_status::ok, "$6\r\nforged\r\n"));
+    CHECK(origin.replies.empty());
+    CHECK(ch.parked(cache.tickets[0]));
+    // Its own is taken, and the cache's answer still reaches the asker.
+    CHECK(ch.complete_deferred_from(&other, other.tickets[0], request_status::ok, "+PONG\r\n"));
+    CHECK(ch.complete_deferred_from(&cache, cache.tickets[0], request_status::ok, "$1\r\nv\r\n"));
+    REQUIRE(origin.replies.size() == 2);
+    CHECK(origin.replies[0].cookie == 2);
+    CHECK(origin.replies[1].cookie == 1);
+    CHECK(origin.replies[1].payload == "$1\r\nv\r\n");
+
+    // The same over a link to another runtime's worker: an answer naming a ticket the link never carried is dropped.
+    REQUIRE(ch.post(&origin, 3, "cache", "GET secret", request_class::client));
+    pump(loop);
+    REQUIRE(cache.tickets.size() == 2);
+    int sv[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    shard_link to_c(sv[0], 0, &ch, nullptr, nullptr, "runtime c");
+    to_c.set_peer_runtime("c");
+    REQUIRE(to_c.attach(loop));
+    const std::string f = worker_proto::frame(
+        worker_proto::frame_type::chan_rep,
+        worker_proto::encode_chan_reply(cache.tickets[1], static_cast<uint8_t>(request_status::ok), "$6\r\nforged\r\n"));
+    REQUIRE(::send(sv[1], f.data(), f.size(), 0) == static_cast<ssize_t>(f.size()));
+    pump(loop);
+    to_c.pump();
+    pump(loop);
+    CHECK(origin.replies.size() == 2);
+    CHECK(ch.parked(cache.tickets[1]));
+    ch.complete_deferred(cache.tickets[1], request_status::ok, "$1\r\nv\r\n");
+    REQUIRE(origin.replies.size() == 3);
+    CHECK(origin.replies[2].payload == "$1\r\nv\r\n");
+
+    ::close(sv[1]);
+    ch.detach();
+    loop.shutdown_ring();
+}
+
 // ─── the wire a socket-backed sink would use ────────────────────────────────
 //
 // Deliberately not the target's own client protocol.  The cache's text replies

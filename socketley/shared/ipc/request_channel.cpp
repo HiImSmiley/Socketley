@@ -377,6 +377,16 @@ void request_channel::complete_deferred(uint64_t ticket, request_status st,
         p.origin->on_request_reply(p.cookie, st, reply);
 }
 
+bool request_channel::complete_deferred_from(const request_sink* by, uint64_t ticket, request_status st,
+                                             std::string_view reply)
+{
+    const auto it = m_parked.find(ticket);
+    if (it == m_parked.end() || it->second.sink != by)
+        return false;
+    complete_deferred(ticket, st, reply);
+    return true;
+}
+
 size_t request_channel::reply_room(uint64_t ticket) const
 {
     const auto it = m_parked.find(ticket);
