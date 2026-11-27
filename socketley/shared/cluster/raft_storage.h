@@ -123,6 +123,8 @@ private:
     std::string m_buf;
     std::string m_snap_buf;
     std::string m_tmp_path, m_snap_path;
+    // <pid>-<n>: this WAL's own in its snapshots' temporary names.
+    std::string m_tmp_tag;
     int         m_tmp_fd   = -1;
     int         m_next_fd  = -1;
     uint64_t    m_next_seq = 0;

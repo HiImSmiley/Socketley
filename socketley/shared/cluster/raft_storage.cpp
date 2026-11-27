@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -393,7 +394,8 @@ bool list_dir(const std::string& dir, listing& out, std::string& err)
         uint64_t seq = 0;
         index_t i = 0;
         term_t t = 0;
-        if (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0)
+        // <snapshot>.tmp, and <snapshot>.tmp.<pid>-<n> as each WAL names its own.
+        if ((n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0) || n.find(".tmp.") != std::string::npos)
             out.temporaries.push_back(n);
         else if (parse_segment_name(n, seq))
             out.segments.push_back(seq);
@@ -583,6 +585,8 @@ wal::~wal()
 
 bool wal::open(event_loop& loop, const std::string& dir, const recovery& rec, std::string& err)
 {
+    static std::atomic<uint64_t> instances{0};
+    m_tmp_tag = std::to_string(::getpid()) + "-" + std::to_string(++instances);
     m_loop = &loop;
     m_dir  = dir;
     m_dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -664,7 +668,9 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     m_snap_buf.clear();
     append_snapshot(m_snap_buf, s);
     m_snap_path = m_dir + "/" + snapshot_name(s.index, s.term);
-    m_tmp_path  = m_snap_path + ".tmp";
+    // A name of this WAL's own: a WAL stopped with its rotation on the ring and the directory opened again at once
+    // leave two chains running, and with one name the old one's rename took the new one's temporary.
+    m_tmp_path  = m_snap_path + ".tmp." + m_tmp_tag;
     m_next_seq  = m_seq + 1;
 
     append_base(m_buf, s.index, s.term);
