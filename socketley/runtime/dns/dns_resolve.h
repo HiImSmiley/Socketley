@@ -161,6 +161,8 @@ public:
         uint64_t dns64{0};
         // .local questions answered from the link (--mdns).
         uint64_t mdns{0};
+        // .local questions answered SERVFAIL because as many lookups as a resolver makes at once were out.
+        uint64_t mdns_busy{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -339,6 +341,20 @@ private:
     static bool is_local_name(std::string_view wire);
     void mdns_resolve(const query_view& q, const std::string& kept, const sockaddr_storage& peer, transport via,
                       later_fn later);
+    // A client waiting for a .local name, and the lookups out on the link by name and type: one a name however many
+    // ask for it, and no more than mdns_lookups at once, since each waits a second on a thread of its own.
+    struct mdns_waiter
+    {
+        query_view q;
+        std::string kept;
+        sockaddr_storage peer;
+        transport via;
+        later_fn later;
+        int64_t asked;
+    };
+    static constexpr size_t mdns_lookups = 16, mdns_waiters = 64;
+    std::unordered_map<std::string, std::vector<mdns_waiter>> m_mdns_out;
+    void mdns_answer(mdns_waiter& w, const std::vector<socketley::mdns::record>* recs);
     // ─── Clients by MAC ───
     // The kernel's neighbour tables (ARP, NDP), read every 10 s while the policy names a MAC, so a client line
     // `client aa:bb:cc:dd:ee:ff kids` finds the device whatever address its lease gave it: address bytes -> MAC.

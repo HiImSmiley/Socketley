@@ -1849,56 +1849,81 @@ void resolve_role::follow_services()
 void resolve_role::mdns_resolve(const query_view& q, const std::string& kept, const sockaddr_storage& peer,
                                 transport via, later_fn later)
 {
+    std::string key(q.name());
+    bytes::append_be16(key, q.qtype);
+    mdns_waiter w{q, kept, peer, via, std::move(later), now_ms()};
+    if (const auto out = m_mdns_out.find(key); out != m_mdns_out.end())
+    {
+        if (out->second.size() >= mdns_waiters)
+            mdns_answer(w, nullptr);
+        else
+            out->second.push_back(std::move(w));
+        return;
+    }
+    if (m_mdns_out.size() >= mdns_lookups)
+    {
+        mdns_answer(w, nullptr);
+        return;
+    }
+    m_mdns_out[key].push_back(std::move(w));
     // One-shot (RFC 6762 5.1), off the loop: it waits up to a second for the link.
     auto recs = std::make_shared<std::vector<socketley::mdns::record>>();
-    const std::string name(q.name());
-    const uint16_t qtype = q.qtype;
     off_loop(
-        [recs, name, qtype](bool&) {
+        [recs, name = std::string(q.name()), qtype = q.qtype](bool&) {
             socketley::mdns::one_shot(name, qtype, 1000, *recs);
             return std::string();
         },
-        [this, recs, q, kept, peer, via, later = std::move(later), asked = now_ms()](std::string) {
-            if (m_stopped)
+        [this, recs, key](std::string) {
+            auto waiting = m_mdns_out.extract(key);
+            if (m_stopped || waiting.empty())
                 return;
-            const bool tcp = is_stream(via);
-            std::vector<uint8_t> out(tcp ? max_message : 4096);
-            std::memcpy(out.data(), kept.data(), q.question_end);
-            finish_header(q, out.data(), recs->empty() ? rcode::NXDOMAIN : rcode::NOERROR, false);
-            size_t at = q.question_end;
-            uint16_t count = 0;
-            for (const auto& r : *recs)
-            {
-                const bool same = r.owner == q.name();
-                const size_t need = (same ? 2 : r.owner.size()) + 10 + r.rdata.size();
-                if (at + need > out.size())
-                    break;
-                if (same)
-                {
-                    wr16(out.data() + at, 0xC00C);
-                    at += 2;
-                }
-                else
-                {
-                    std::memcpy(out.data() + at, r.owner.data(), r.owner.size());
-                    at += r.owner.size();
-                }
-                wr16(out.data() + at, r.type);
-                wr16(out.data() + at + 2, rclass::IN);
-                wr32(out.data() + at + 4, r.ttl);
-                wr16(out.data() + at + 8, static_cast<uint16_t>(r.rdata.size()));
-                std::memcpy(out.data() + at + 10, r.rdata.data(), r.rdata.size());
-                at += 10 + r.rdata.size();
-                ++count;
-            }
-            wr16(out.data() + 6, count);
-            wr16(out.data() + 8, 0);
-            const size_t n = finish_answer(q, out.data(), at, out.size(), tcp, ede::none, {});
-            ++m_c.mdns;
-            if (m_log && n >= 4)
-                log_line(q, peer, via, out[3] & 0x0F, "mdns", now_ms() - asked);
-            later(out.data(), n);
+            for (mdns_waiter& x : waiting.mapped())
+                mdns_answer(x, recs.get());
         });
+}
+
+void resolve_role::mdns_answer(mdns_waiter& w, const std::vector<socketley::mdns::record>* recs)
+{
+    const query_view& q = w.q;
+    const bool tcp = is_stream(w.via);
+    std::vector<uint8_t> out(tcp ? max_message : 4096);
+    std::memcpy(out.data(), w.kept.data(), q.question_end);
+    // No lookup made for it: the link was not asked, so nothing is said of the name.
+    finish_header(q, out.data(), !recs ? rcode::SERVFAIL : recs->empty() ? rcode::NXDOMAIN : rcode::NOERROR, false);
+    size_t at = q.question_end;
+    uint16_t count = 0;
+    for (size_t i = 0; recs && i < recs->size(); ++i)
+    {
+        const auto& r = (*recs)[i];
+        const bool same = r.owner == q.name();
+        const size_t need = (same ? 2 : r.owner.size()) + 10 + r.rdata.size();
+        if (at + need > out.size())
+            break;
+        if (same)
+        {
+            wr16(out.data() + at, 0xC00C);
+            at += 2;
+        }
+        else
+        {
+            std::memcpy(out.data() + at, r.owner.data(), r.owner.size());
+            at += r.owner.size();
+        }
+        wr16(out.data() + at, r.type);
+        wr16(out.data() + at + 2, rclass::IN);
+        wr32(out.data() + at + 4, r.ttl);
+        wr16(out.data() + at + 8, static_cast<uint16_t>(r.rdata.size()));
+        std::memcpy(out.data() + at + 10, r.rdata.data(), r.rdata.size());
+        at += 10 + r.rdata.size();
+        ++count;
+    }
+    wr16(out.data() + 6, count);
+    wr16(out.data() + 8, 0);
+    const size_t n = finish_answer(q, out.data(), at, out.size(), tcp, ede::none, {});
+    ++(recs ? m_c.mdns : m_c.mdns_busy);
+    if (m_log && n >= 4)
+        log_line(q, w.peer, w.via, out[3] & 0x0F, recs ? "mdns" : "mdns-busy", now_ms() - w.asked);
+    w.later(out.data(), n);
 }
 
 void resolve_role::follow_neighbours()
@@ -3489,6 +3514,7 @@ std::string resolve_role::stats_lines() const
         << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
         << "dns64_synthesized:" << m_c.dns64 << "\n"
         << "mdns_answers:" << m_c.mdns << "\n"
+        << "mdns_busy:" << m_c.mdns_busy << "\n"
         << "mdns_questions:" << (m_mdns ? m_mdns->counted().questions.load() : 0) << "\n"
         << "mdns_announcements:" << (m_mdns ? m_mdns->counted().announcements.load() : 0) << "\n"
         << "mdns_refused_ttl:" << (m_mdns ? m_mdns->counted().refused_ttl.load() : 0) << "\n"
