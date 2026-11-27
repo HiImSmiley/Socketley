@@ -261,6 +261,20 @@ public:
         return ok;
     }
 
+    // What was appended since the file held `size` bytes taken out again, written or still held, so a change its
+    // owner refused is in no later flush; false where the file could not be cut back.
+    bool rewind(uint64_t size)
+    {
+        m_pending.clear();
+        m_given_up = false;
+        if (m_fd < 0 || size >= m_size)
+            return true;
+        if (::ftruncate(m_fd, static_cast<off_t>(size)) != 0)
+            return false;
+        m_size = size;
+        return true;
+    }
+
     // flush() and then the disk's own promise, for a record that must outlive a dead machine.
     bool sync()
     {
@@ -305,6 +319,8 @@ public:
     size_t pending_bytes() const { return m_pending.size(); }
     // What the journal holds, on disk and buffered, head included.
     uint64_t bytes() const       { return m_size + m_pending.size(); }
+    // What its file holds, without what is buffered.
+    uint64_t written() const     { return m_size; }
 
     ~mutation_journal() { close(); }
 

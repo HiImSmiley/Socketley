@@ -117,10 +117,15 @@ bool durable_journal::commit_many(const std::vector<std::string>& records, const
         why = "the disk refused a change, so nothing more is taken until a restart";
         return false;
     }
+    const uint64_t before = m_journal.written();
     for (const auto& r : records)
         m_journal.append(r);
     if (!m_journal.flush())
     {
+        // A change refused is in no later flush and no replay: what of it reached the file is cut off again, and
+        // where that fails the journal takes no more.
+        if (!m_journal.rewind(before))
+            m_broken = true;
         why = "the change could not be written to the disk";
         return false;
     }
