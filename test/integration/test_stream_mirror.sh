@@ -53,8 +53,14 @@ for p in range(3):
     for i in range(20):
         errs.append(k.produce(c, "orders", p, k.batch([(b"k%d" % i, b"plain %d %d" % (p, i), [(b"h", b"v")])]))[1])
     errs.append(k.produce(c, "orders", p, k.batch([(None, b"zipped %d" % j, []) for j in range(10)], codec=1))[1])
-    errs.append(k.produce(c, "orders", p, k.batch([(None, b"lz4 %d" % j, []) for j in range(10)], codec=3))[1])
+    # lz4 where this Python has the module (lib_kafka.batch gives None without it: a suite's namespace hides a
+    # user's site-packages, and a batch of None was sent as null records and refused, CORRUPT_MESSAGE).
+    z = k.batch([(None, b"lz4 %d" % j, []) for j in range(10)], codec=3)
+    if z is not None:
+        errs.append(k.produce(c, "orders", p, z)[1])
 check("the source takes plain, gzip and lz4 batches on three partitions", all(e == 0 for e in errs), errs)
+if z is None:
+    print("SKIP: python module lz4 is not installed, no lz4 batch is mirrored")
 print("end")
 PY
 )
