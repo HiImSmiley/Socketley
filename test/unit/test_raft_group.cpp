@@ -173,6 +173,15 @@ struct cluster
         }
     }
 
+    // Whether a member's WAL has a chain on the ring.
+    bool writing()
+    {
+        for (auto& [id, x] : m)
+            if (x.up() && x.g->wal_for_test().busy())
+                return true;
+        return false;
+    }
+
     // Until nothing is on the wire and no write is in flight (a bounded number of rounds).
     void settle()
     {
@@ -181,8 +190,12 @@ struct cluster
             loop.poll_completions(0);
             if (wire.empty())
             {
-                // One more short wait for an fsync still running, then done when nothing came of it.
+                // A write or fsync still running is waited out, a millisecond at a time (two seconds at most): a
+                // round is not time, and on a disk whose fsync takes milliseconds (ext4) a round that went on
+                // without it ticked the members into elections while their votes were still being written.
                 loop.poll_completions(1);
+                for (int w = 0; w < 2000 && wire.empty() && writing(); ++w)
+                    loop.poll_completions(1);
                 if (wire.empty())
                     return;
             }
