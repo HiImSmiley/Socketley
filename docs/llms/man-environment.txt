@@ -58,6 +58,12 @@ A test hook that makes a stream drop every second answer to a produce to a topic
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_MAIL_STS_MAX`
+
+The most MTA-STS policies a mail runtime keeps, one for each domain it sent mail to that publishes one. A policy is kept for as long as it says, a year at most, and whoever is answered or bounced to chooses the domain; past this many the policies that ran out go, then the one that runs out soonest, which is fetched again when mail goes to its domain. Default 1024; at least 1.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_SYNC_MAX_LISTED`
 
 The most objects one listing of the storage may name for a sync runtime's folder. A sync holds the whole listing until it has decided what to bring, so a storage that lists more than this is not followed: the runtime notes it, brings and removes nothing, and asks again later. Default 4000000; at least 1.

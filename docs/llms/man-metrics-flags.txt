@@ -65,7 +65,7 @@ The most series the runtime holds at once. Default: 200000. A new series past th
 
 ### `--query-timeout duration`
 
-How long one query of the API may run, from 1s to 2m. Default: 5s. A query runs on the runtime's loop, which also scrapes, takes remote_write and evaluates the rules, so a longer one would hold all of those for as long. One that runs out is answered 503 with **errorType** timeout**,** as Prometheus answers one past its query timeout; that includes the regexes of its selectors over the label values, and **/api/v1/series** and **/api/v1/labels**. Rules have 5 seconds each, whatever this says.
+How long one query of the API may run, from 1s to 2m. Default: 5s. A query has two milliseconds of the runtime's loop, which also scrapes, takes remote_write and evaluates the rules. One that needs more goes on in slices of that length on a thread of its own, which runs only while the loop waits for it, and the other requests are answered between two slices; such a query reads its series on one core, and up to sixteen are evaluated at a time (**503** past that). A selector's regexes over the label values are one slice however long they take, which is what this bound is still for. One that runs out is answered 503 with **errorType** timeout**,** as Prometheus answers one past its query timeout; that includes the regexes of its selectors over the label values, and **/api/v1/series** and **/api/v1/labels**. Rules have 5 seconds each, whatever this says.
 
 ### `--durable`
 
