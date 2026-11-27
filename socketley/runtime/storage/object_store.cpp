@@ -1492,7 +1492,7 @@ std::string object_store::fold_key(std::string_view key)
     return f;
 }
 
-std::string object_store::key_of_id(std::string_view bucket_name, uint64_t fid)
+std::string object_store::key_of_id(std::string_view bucket_name, uint64_t fid, const uint32_t* gen)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || !fid)
@@ -1505,7 +1505,12 @@ std::string object_store::key_of_id(std::string_view bucket_name, uint64_t fid)
         b->by_id_built = true;
     }
     const auto it = b->by_id.find(fid);
-    return it == b->by_id.end() ? std::string() : it->second;
+    if (it == b->by_id.end())
+        return {};
+    if (gen)
+        if (const auto o = b->objects.find(it->second); o == b->objects.end() || file_generation(o->second) != *gen)
+            return {};
+    return it->second;
 }
 
 std::vector<std::string> object_store::folded_keys(std::string_view bucket_name, std::string_view folded)
@@ -3861,7 +3866,7 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
     // file renamed, the id it had.
     clear_version_extra(cs->meta);
     if (!same_file)
-        erase_if(cs->meta.extra, [](const auto& e) { return e.first == file_id_extra; });
+        erase_if(cs->meta.extra, [](const auto& e) { return e.first == file_id_extra || e.first == file_gen_extra; });
     ++db->active_ops;
     ++m_inflight;
 

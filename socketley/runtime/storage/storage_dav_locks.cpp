@@ -441,7 +441,9 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
                 reply(false, {});
                 return;
             }
-            reply(true, m_store.key_of_id(bucket, fid));
+            uint32_t gen = 0;
+            const bool checked = r.left() >= 4 && r.u32(gen);
+            reply(true, m_store.key_of_id(bucket, fid, checked ? &gen : nullptr));
             return;
         }
         // A name looked up ignoring case: this shard's keys of the bucket with that folding.

@@ -123,7 +123,7 @@ public:
     }
 
     // A file by the id node_of gives it: the key it is under now.
-    void key_of_id(const who&, const share&, uint64_t fid, std::function<void(fs_err, std::string)> cb) override
+    void key_of_id(const who&, const share&, uint64_t fid, uint32_t, std::function<void(fs_err, std::string)> cb) override
     {
         for (const auto& [key, bytes] : objects)
             if (!key.empty() && key.back() != '/' && std::hash<std::string>{}(key) == fid)

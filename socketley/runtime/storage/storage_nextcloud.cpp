@@ -541,7 +541,7 @@ void storage_run::nc_find_id(const std::shared_ptr<conn>& c, uint64_t fid,
         }
         fs::share s;
         s.bucket = (*names)[i];
-        backing->key_of_id(fs::who{}, s, fid, [names, i, cb, self = weak_step.lock()](fs::fs_err e, std::string key)
+        backing->key_of_id(fs::who{}, s, fid, fs::any_generation, [names, i, cb, self = weak_step.lock()](fs::fs_err e, std::string key)
         {
             if (e == fs::fs_err::ok && !key.empty())
                 cb((*names)[i], std::move(key));

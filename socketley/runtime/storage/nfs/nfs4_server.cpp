@@ -506,7 +506,8 @@ std::string connection::gss_reply(const compound& c, std::string_view body)
 
 std::string connection::encode_fh(const fh& f) const
 {
-    // kind (0 pseudo-root, 1 folder by key, 2 file by id), the share's id, then the key or the file id; an HMAC over it.
+    // kind (0 pseudo-root, 1 folder by key, 2 file by id), the share's id, then the key or the file id and its
+    // generation; an HMAC over it.
     xdr::writer w;
     std::string body;
     if (f.pseudo_root)
@@ -518,7 +519,11 @@ std::string connection::encode_fh(const fh& f) const
         if (f.directory)
             body += f.key.substr(std::min(f.share.prefix.size(), f.key.size()));
         else
+        {
             bytes::append_be64(body, f.file_id ? f.file_id : fs::default_file_id(f.share.bucket, f.key));
+            if (f.generation != fs::any_generation)
+                bytes::append_be32(body, f.generation);
+        }
     }
     std::string mac = crypto::hmac_sha256(m_cfg.fh_key, body);
     mac.resize(16);
@@ -560,9 +565,12 @@ bool connection::decode_fh(std::string_view b, fh& out)
         out.key = out.share.prefix + std::string(body.substr(9));
         return true;
     }
-    if (body.size() != 17)
+    // A handle given before generations were (17 bytes) finds the file by its id alone.
+    if (body.size() != 17 && body.size() != 21)
         return false;
     out.file_id = bytes::load_be64(body.data() + 9);
+    if (body.size() == 21)
+        out.generation = bytes::load_be32(body.data() + 17);
     return true;
 }
 
@@ -1549,37 +1557,71 @@ void connection::do_putfh(const std::shared_ptr<compound>& c)
         done(c, op_putfh, ok);
         return;
     }
-    // A file by its id: its key now (a rename keeps the id), which the index knows.
+    // A file by its id: its key now (a rename keeps the id), which the index knows -- and none for a file made again
+    // under the id (deleted, and put again under its name), which is another file than the handle's.
     auto alive = m_alive;
-    m_store.key_of_id(who_for(f.share), f.share, f.file_id, [this, alive, c, f](fs::fs_err e, std::string key) mutable
+    m_store.key_of_id(who_for(f.share), f.share, f.file_id, f.generation, [this, alive, c, f](fs::fs_err e,
+                                                                                              std::string key) mutable
     {
         if (!*alive)
             return;
-        if (e != fs::fs_err::ok)
+        if (e == fs::fs_err::ok)
         {
-            // Removed while this client holds it open (a RENAME over it, RFC 8881 18.26.3): its CLOSE still ends the
-            // open (pynfs RNM21), by the key it was opened at; its staging's commit then finds the key changed and
-            // leaves what the RENAME put there.
-            const auto s = m_st.sessions.find(c->session);
-            if (s != m_st.sessions.end())
-                for (const auto& [o, st] : m_st.states)
-                    if (st.client == s->second.client && !st.deleg && st.lock_of.empty() && st.file_id == f.file_id &&
-                        st.share.name == f.share.name)
-                    {
-                        f.key = st.key;
-                        f.gone = true;
-                        c->cur = f;
-                        c->has_cur = true;
-                        done(c, op_putfh, ok);
-                        return;
-                    }
+            f.key = std::move(key);
+            c->cur = f;
+            c->has_cur = true;
+            done(c, op_putfh, ok);
+            return;
+        }
+        // Removed while this client holds it open (a RENAME over it, RFC 8881 18.26.3): its CLOSE still ends the
+        // open (pynfs RNM21), by the key it was opened at; its staging's commit then finds the key changed and leaves
+        // what the RENAME put there.
+        const auto s = m_st.sessions.find(c->session);
+        const state_table::open_state* held = nullptr;
+        if (s != m_st.sessions.end())
+            for (const auto& [o, st] : m_st.states)
+                if (st.client == s->second.client && !st.deleg && st.lock_of.empty() && st.file_id == f.file_id &&
+                    st.share.name == f.share.name)
+                {
+                    held = &st;
+                    break;
+                }
+        if (!held)
+        {
             done(c, op_putfh, stale);
             return;
         }
-        f.key = std::move(key);
-        c->cur = f;
-        c->has_cur = true;
-        done(c, op_putfh, ok);
+        auto gone = [this, c, f](std::string at) mutable
+        {
+            f.key = std::move(at);
+            f.gone = true;
+            c->cur = f;
+            c->has_cur = true;
+            done(c, op_putfh, ok);
+        };
+        // Put again under its key (an S3 PUT replaces it), or renamed over, while this client writes it: still the
+        // file its open writes, whose commit then goes beside the other's as a conflict copy -- nothing it wrote is
+        // lost to a stale handle. An open that only reads it holds a file that is gone.
+        if (!held->staging)
+        {
+            gone(held->key);
+            return;
+        }
+        // Replaced, not removed: a file is there under the key the open writes.
+        m_store.stat(who_for(f.share), f.share, held->key, [this, alive, c, f, at = held->key, gone](fs::node n) mutable
+        {
+            if (!*alive)
+                return;
+            if (n.err != fs::fs_err::ok)
+            {
+                gone(at);
+                return;
+            }
+            f.key = at;
+            c->cur = f;
+            c->has_cur = true;
+            done(c, op_putfh, ok);
+        });
     });
 }
 
@@ -1689,6 +1731,7 @@ void connection::do_lookup(const std::shared_ptr<compound>& c, bool parent)
         f.directory = n.directory;
         f.key = n.directory ? key + "/" : key;
         f.file_id = n.file_id;
+        f.generation = n.generation;
         c->cur = f;
         done(c, op_lookup, ok);
     });
@@ -2133,6 +2176,7 @@ void connection::do_readdir(const std::shared_ptr<compound>& c)
                     it.f.directory = x.n.directory;
                     it.f.key = dir.key + x.name + (x.n.directory ? "/" : "");
                     it.f.file_id = x.n.file_id;
+                    it.f.generation = x.n.generation;
                     it.name = std::move(x.name);
                     it.n = std::move(x.n);
                     d->items.push_back(std::move(it));
@@ -2449,6 +2493,7 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 f.share = share;
                 f.key = key;
                 f.file_id = node.file_id ? node.file_id : fs::default_file_id(share.bucket, key);
+                f.generation = node.generation;
                 // The owner's open of this file already there: the same stateid, its seqid one on, what it may do and
                 // deny the sum of both (RFC 8881 18.16.3). A client keeps one state per owner and file, and one
                 // given beside it is a state it does not know it holds, which its CLOSE never ends.

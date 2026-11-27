@@ -399,6 +399,13 @@ Three more come with the fleet:
   `never`) is read up to its last whole record: the zeros at its end were read as empty records, and a search
   runtime refused the whole index, writes synced long before the cut included. The cache, db, idp, sync and the
   outbox read their journals the same way.
+- Network drives: an NFS file handle and an SMB open name one file and never another. A file deleted
+  and made again under its name, or replaced by an S3 PUT, is another file: an NFS client holding it
+  gets ESTALE and finds the new one at its next open (one that is writing it commits beside it as a
+  conflict copy), and an SMB open keeps reading the bytes it opened, or is FILE_CLOSED where it held
+  none. Before, the old handle read the new file. A file a drive makes has an id of its own, so one
+  made under the name another was renamed from is another file too; a drive's writes keep the
+  file's id and generation, a sealed bucket's commits included (they lost the id before).
 - Network drives keep a file's creation, access and change times as Windows FILETIMEs, each with a
   bit of its own for whether it is set: 1970 and 1601 are times, not "none", and a time before 1677
   or past 2262 (which ns since 1970 do not hold) is kept as it came; the write time past 2262 too

@@ -1212,8 +1212,9 @@ public:
         uint64_t store_bytes{0}, store_limit{0};
     };
     space_report space_of(std::string_view bucket) const;
-    // This shard's key of `bucket` whose file has the id `fid`, empty for none.
-    std::string key_of_id(std::string_view bucket, uint64_t fid);
+    // This shard's key of `bucket` whose file has the id `fid`, empty for none -- and for one of another generation
+    // (file_generation) than `*gen`, a file made again under the id, when `gen` is given.
+    std::string key_of_id(std::string_view bucket, uint64_t fid, const uint32_t* gen = nullptr);
     // The changes this shard made under `folder` of `bucket` since it started ("" the root, else ending in '/').
     uint64_t folder_change_count(std::string_view bucket, std::string_view folder);
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.

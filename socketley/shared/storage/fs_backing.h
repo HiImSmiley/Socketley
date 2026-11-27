@@ -147,6 +147,9 @@ inline bool ext_denied(const share& s, std::string_view key)
 }
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.
+// A key_of_id that asks for no particular generation of the file.
+inline constexpr uint32_t any_generation = 0;
+
 struct node
 {
     fs_err      err{fs_err::not_found};
@@ -162,6 +165,9 @@ struct node
     std::string etag;
     // Stable while the object is the same one, which a protocol's file id is made from.
     uint64_t    file_id{0};
+    // What tells this file from another one later known by file_id (a file deleted and made again under its name,
+    // whose id is its name's): kept in an NFS filehandle beside the id, never 0 where the backing gives one.
+    uint32_t    generation{0};
     // What the file layer keeps beside the bytes (the header's fs part): Windows attributes, when any were set, and
     // the creation, last access and change times as FILETIMEs, each kept where its bit in times_set (time_created ..)
     // is (the last write is mtime_ms).
@@ -731,10 +737,13 @@ public:
         cb(0);
     }
     // The key of the file with the id `fid` in the share (node::file_id), not_found when none is there or it lies
-    // outside the share: what a protocol that names files by id (SMB FILE_OPEN_BY_FILE_ID, NFS handles) opens.
-    virtual void key_of_id(const who& w, const share& s, uint64_t fid, std::function<void(fs_err, std::string key)> cb)
+    // outside the share: what a protocol that names files by id (SMB FILE_OPEN_BY_FILE_ID, NFS handles) opens. With a
+    // `gen` (node::generation; any_generation for none), not_found too for a file of another generation: one made
+    // again under the id since the caller knew it, which its handle must not reach.
+    virtual void key_of_id(const who& w, const share& s, uint64_t fid, uint32_t gen,
+                           std::function<void(fs_err, std::string key)> cb)
     {
-        (void)w, (void)s, (void)fid;
+        (void)w, (void)s, (void)fid, (void)gen;
         cb(fs_err::not_supported, {});
     }
     // The key a name that is not there under `key` stands for when case is ignored (share::case_sensitive off): the

@@ -781,17 +781,47 @@ uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_v
     return recorded_file_id(m, id) ? id : default_file_id(bucket, key);
 }
 
-void set_file_id(object_meta& m, uint64_t id)
+uint32_t file_generation(const object_meta& m)
+{
+    if (const std::string* v = extra_of(m, file_gen_extra); v && v->size() == 8)
+        if (uint32_t g = 0; std::from_chars(v->data(), v->data() + 8, g, 16).ptr == v->data() + 8 && g)
+            return g;
+    // splitmix64's finalizer over the commit's moment: two puts a millisecond apart are two generations.
+    uint64_t z = static_cast<uint64_t>(m.mtime_ms) + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    const uint32_t g = static_cast<uint32_t>(z ^ (z >> 32));
+    return g ? g : 1;
+}
+
+void set_file_id(object_meta& m, uint64_t id, uint32_t gen)
 {
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(id));
+    char ghex[9];
+    std::snprintf(ghex, sizeof ghex, "%08x", gen ? gen : 1u);
+    bool has_id = false, has_gen = false;
     for (auto& [n, v] : m.extra)
         if (n == file_id_extra)
         {
             v.assign(hex, 16);
-            return;
+            has_id = true;
         }
-    m.extra.emplace_back(std::string(file_id_extra), std::string(hex, 16));
+        else if (n == file_gen_extra)
+        {
+            v.assign(ghex, 8);
+            has_gen = true;
+        }
+    if (!has_id)
+        m.extra.emplace_back(std::string(file_id_extra), std::string(hex, 16));
+    if (!has_gen)
+        m.extra.emplace_back(std::string(file_gen_extra), std::string(ghex, 8));
+}
+
+void set_file_id(object_meta& m, uint64_t id)
+{
+    set_file_id(m, id, file_generation(m));
 }
 
 namespace

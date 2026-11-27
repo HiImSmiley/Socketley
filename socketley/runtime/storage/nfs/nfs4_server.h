@@ -223,6 +223,9 @@ private:
         std::string key;        // the file's or the folder's key ("" the share's root folder)
         bool        directory{false};
         uint64_t    file_id{0};
+        // The file's generation (fs::node::generation), part of a file's handle: a file made again under the id is
+        // another, and the handle of the one before stale. fs::any_generation in a handle written without one.
+        uint32_t    generation{fs::any_generation};
         // A file removed while the client holds it open (a RENAME over it): the handle ends what is held of it --
         // CLOSE, LOCKU, DELEGRETURN -- and is stale to everything else. Never part of the filehandle's bytes.
         bool        gone{false};

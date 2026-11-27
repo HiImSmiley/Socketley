@@ -43,6 +43,7 @@
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/hex.h"
+#include "../../shared/util/random_id.h"
 #include "../idp/idp_run.h"
 #include "../../shared/storage/fs_locks.h"
 #include "../../shared/storage/fs_names.h"
@@ -167,6 +168,7 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     n.version_ms = m.mtime_ms;
     n.etag     = m.etag();
     n.file_id  = file_id_of(m, bucket, key);
+    n.generation = file_generation(m);
     if (decoded_header::fs_fields fs; fs_fields_of(m, fs))
     {
         n.has_attrs   = fs.has_attrs;
@@ -333,6 +335,16 @@ public:
     // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
     // Whether the key had a file when this staging began, for the audit.
     void set_existed(bool e) { m_existed = e; }
+    // The file this staging writes is the one `below` is, its id and generation kept through the commit, or a new one
+    // where none is there: an id of its own, never its name's -- a file made again under a name, or under one another
+    // file was renamed from, is another file than the one before, which a handle of that one must not reach (8.2.1).
+    void take_identity(const object_meta* below)
+    {
+        if (below)
+            set_file_id(m_base, file_id_of(*below, m_bucket, m_key), file_generation(*below));
+        else
+            set_file_id(m_base, random_u64(), 1);
+    }
     // The size of the object an open to overwrite replaces, which it never reads.
     void set_replaced(uint64_t n) { m_replaced_size = n; }
     void set_share(const fs::who& w, const fs::share& s)
@@ -1399,7 +1411,12 @@ public:
     {
         ++m_run.m_c.drive_commits_stream;
         s3_error err;
-        auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
+        // The put is the file again: its id and generation go with it, or its handles were stale after the commit.
+        object_meta id;
+        for (const auto& e : m_base.extra)
+            if (e.first == file_id_extra || e.first == file_gen_extra)
+                id.extra.push_back(e);
+        auto op = m_run.begin_own_put(m_bucket, m_key, std::move(id), m_size, err, false);
         if (!op)
         {
             cb(fs::fs_err::io);
@@ -1447,6 +1464,7 @@ public:
             }
             if (o.status == st::no_such_key)
             {
+                take_identity(nullptr);
                 cb(fs::fs_err::ok);
                 return;
             }
@@ -1479,8 +1497,7 @@ public:
                 m_under_meta = o.meta;
                 born(o.fs, o.meta);
                 m_under_fs = encode_fs_part(o.fs);
-                if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
-                    set_file_id(m_base, fid);
+                take_identity(&o.meta);
                 set_fs_extra(m_base, o.fs);
                 load_decoded(is_tiered(o.meta) ? -1 : o.fd, o.data_off, o.meta, cb);
                 if (is_tiered(o.meta) && o.fd >= 0)
@@ -1494,8 +1511,7 @@ public:
             m_under_meta = o.meta;
             born(o.fs, o.meta);
             m_under_fs = encode_fs_part(o.fs);
-            if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
-                set_file_id(m_base, fid);
+            take_identity(&o.meta);
             set_fs_extra(m_base, o.fs);
             m_prior_known = false;
             m_size = o.meta.size;
@@ -3135,6 +3151,13 @@ public:
 
     static bool plain(const object_meta& m) { return !is_encrypted(m) && !is_compressed(m) && !is_tiered(m); }
 
+    // Whether `m`, the key's object now, is another file than the one this handle pinned: of another generation
+    // (file_generation), which a commit of any open of the file keeps and a file made again under the key does not.
+    bool another_file(const object_meta& m) const
+    {
+        return (m_fd >= 0 || m_borrowed || m_coded) && file_generation(m) != file_generation(m_meta);
+    }
+
     // The object file as it was opened, when it is one the drive reads as it lies. When the file is the one this
     // shard's staging of the key holds, the handle reads through the staging and keeps no descriptor of its own (one
     // more for every open of a file a client writes, otherwise).
@@ -3207,6 +3230,17 @@ public:
                 read_held(off, len, dst, cb);
                 return;
             }
+            // Another file under the key (deleted and made again, or put over S3): never this handle's. What it holds
+            // of its own file is read, as when the key is gone; with nothing held, the handle is stale (SMB's
+            // FILE_CLOSED), not the other file's.
+            if (another_file(m))
+            {
+                if (m_fd >= 0 || m_borrowed)
+                    read_held(off, len, dst, cb);
+                else
+                    cb(fs::fs_err::stale, 0);
+                return;
+            }
             // Another client wrote the key since: its bytes are the file's now.
             m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, dst, cb](open_result o)
             {
@@ -3263,6 +3297,14 @@ public:
             if (!there || ((m_fd >= 0 || m_borrowed) && same_version(m, m_meta)))
             {
                 pinned_view(off, len, cb, clamp);
+                return;
+            }
+            if (another_file(m))
+            {
+                if (m_fd >= 0 || m_borrowed)
+                    pinned_view(off, len, cb, clamp);
+                else
+                    cb(fs::fs_err::stale, nullptr);
                 return;
             }
             m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb, clamp](open_result o)
@@ -5631,11 +5673,12 @@ void storage_backing::folder_change(const fs::who& w, const fs::share& s, std::s
     }, give);
 }
 
-void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,
+void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t fid, uint32_t gen,
                                 std::function<void(fs::fs_err, std::string)> cb)
 {
     (void)w;
-    auto found = std::make_shared<std::string>(m_run.m_store.key_of_id(s.bucket, fid));
+    auto found = std::make_shared<std::string>(
+        m_run.m_store.key_of_id(s.bucket, fid, gen != fs::any_generation ? &gen : nullptr));
     const auto give = [s, cb, found]()
     {
         if (found->empty() || !found->starts_with(s.prefix))
@@ -5651,6 +5694,8 @@ void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t f
     bytes::writer q;
     q.bytes(s.bucket);
     q.u64(fid);
+    if (gen != fs::any_generation)
+        q.u32(gen);
     m_run.node().fs_each("i" + q.take(), [found](uint32_t, bool ok, std::string_view reply)
     {
         if (ok && found->empty() && !reply.empty())
@@ -6328,9 +6373,9 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
         object_meta base;
         m_run.replication_mark(s.bucket, key, base, false, false);
         reserve_checksum(base, default_checksum_algo);
-        // The file layer changes the object: its id is written down now (8.2.1), the key's until the object below it
-        // says another (a file renamed before), at one width so the header's room does not depend on which.
-        set_file_id(base, default_file_id(s.bucket, key));
+        // The file layer changes the object: its id and generation are written down now (8.2.1), the object's below
+        // it or a new file's (take_identity), at one width so the header's room does not depend on which.
+        set_file_id(base, default_file_id(s.bucket, key), 1);
         const bool in_place = !m_run.m_store.bucket_encrypts(s.bucket);
         const bool versioned = m_run.m_store.bucket_versioning(s.bucket) != versioning::off;
         // Room for what the commit adds: the parts' size and, in a versioned bucket, the version it is given.
@@ -6382,15 +6427,17 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
                     made();
             });
         };
-        // Whether the key had a file, which the audit tells a create from a write by, and, for a share's quota, how
-        // large the one an overwrite replaces is; asked only where either is wanted.
+        // Whether the key had a file: the file this one is (its id and generation; a staging that keeps the bytes takes
+        // them as it reads them), which the audit tells a create from a write by, and, for a share's quota, how large the
+        // one an overwrite replaces is.
         const bool replaces = s.quota_bytes && !keep;
-        if (!s.audit && !replaces)
+        if (keep && !s.audit)
         {
             go();
             return;
         }
-        m_run.m_store.stat_object(s.bucket, key, [alive, stg, go, audit = s.audit, replaces](st r, const object_meta& m)
+        m_run.m_store.stat_object(s.bucket, key, [alive, stg, go, keep, audit = s.audit, replaces](st r,
+                                                                                                 const object_meta& m)
         {
             if (alive.expired() || !*alive.lock())
                 return;
@@ -6399,6 +6446,8 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
                 stg->set_existed(there);
             if (replaces && there)
                 stg->set_replaced(m.size);
+            if (!keep)
+                stg->take_identity(there ? &m : nullptr);
             go();
         });
     });
@@ -7093,7 +7142,7 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
                                 meta.extra.push_back({k, v});
                         set_tags_extra(meta, tags_of(o.meta));
                         // The same file: its id (recorded, or the one its old name gives), under which its streams lie.
-                        set_file_id(meta, file_id_of(o.meta, s.bucket, from));
+                        set_file_id(meta, file_id_of(o.meta, s.bucket, from), file_generation(o.meta));
                         set_fs_extra(meta, o.fs);
                         meta.extra.emplace_back(std::string(moved_from_extra), from);
                         m_run.m_store.copy(s.bucket, from, std::string(), s.bucket, to, std::move(meta),

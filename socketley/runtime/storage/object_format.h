@@ -335,7 +335,16 @@ uint64_t default_file_id(std::string_view bucket, std::string_view key);
 bool recorded_file_id(const object_meta& m, uint64_t& id);
 // The id a file is known by: the recorded one, else the default of its key.
 uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key);
-// Records `id` in `m` (in place of any other), at a fixed width, so a header's length does not depend on it.
+// The generation the file layer keeps beside a file's id (8.2.1), 8 hex digits: what tells the file from another one
+// later known by the same id -- an S3 object put again under a name it was deleted from, whose default id is the
+// same -- so a handle of the one before (an NFS filehandle) is stale and never the new file's. Recorded with the id,
+// and so the same through every commit and rename; never shown as a header.
+inline constexpr std::string_view file_gen_extra = "x-socketley-fgen";
+// The generation `m` records, else one of the moment it was committed (never 0): a put of the key again is another.
+uint32_t file_generation(const object_meta& m);
+// Records `id` and `gen` in `m` (in place of any others), at a fixed width, so a header's length does not depend on
+// them; without `gen`, the generation `m` has now, so a file's id written down keeps the generation it was known by.
+void set_file_id(object_meta& m, uint64_t id, uint32_t gen);
 void set_file_id(object_meta& m, uint64_t id);
 
 // A file's modify time as its client set it (robocopy, rsync -t, cp -p, scp -p, a Nextcloud client), kept as the user

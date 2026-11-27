@@ -3374,7 +3374,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         }
         auto alive = m_alive;
         const uint64_t fid = q.file_id;
-        m_store.key_of_id(s.who, t.share, fid, [this, alive, w, h, sid, tid, q, r](fs::fs_err e, std::string key) mutable
+        m_store.key_of_id(s.who, t.share, fid, fs::any_generation, [this, alive, w, h, sid, tid, q, r](fs::fs_err e, std::string key) mutable
         {
             if (!*alive)
                 return;
@@ -3407,7 +3407,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         {
             auto alive = m_alive;
             const fs::share share = t.share;
-            m_store.key_of_id(s.who, share, le64(c.data, 8), [this, alive, w, h, sid, tid, q, share, r](
+            m_store.key_of_id(s.who, share, le64(c.data, 8), fs::any_generation, [this, alive, w, h, sid, tid, q, share, r](
                                                                   fs::fs_err e, std::string key) mutable
             {
                 if (!*alive)
