@@ -972,7 +972,7 @@ TEST_CASE("a stream's internal verbs are taken from its own shards and nodes and
                              verb::shard_load, verb::lease, verb::relay, verb::txn_allow, verb::txn_marker,
                              verb::txn_group_marker, verb::txn_topic, verb::internal_topic, verb::share_state_read,
                              verb::share_state_write, verb::share_reset, verb::txn_add, verb::replica_sizes,
-                             verb::node_sizes};
+                             verb::node_sizes, verb::streams_purge};
     for (const verb v : internal)
     {
         CAPTURE(static_cast<int>(v));
