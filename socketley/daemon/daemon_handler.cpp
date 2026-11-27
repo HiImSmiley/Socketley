@@ -27,7 +27,8 @@
 #include "../runtime/idp/idp_ssh_certs.h"
 #include "../runtime/tunnel/tunnel_instance.h"
 #include "../runtime/tunnel/tunnel_registry.h"
-#include "../runtime/proxy/proxy_auth.h"
+#include "../shared/http/request_auth.h"
+#include "../shared/net/mesh_whois.h"
 #include "../runtime/db/db_instance.h"
 #include "../runtime/metrics/metrics_instance.h"
 #include "../runtime/mcp/mcp_instance.h"
@@ -219,7 +220,7 @@ static std::string instance_tls_refusal(const runtime_instance* inst)
                               inst->get_tls(), inst->is_udp(), inst->get_cert_path(),
                               inst->get_key_path(), inst->get_ca_path(),
                               mesh_ca, mesh_cert, mesh_key,
-                              inst->get_replication_target());
+                              socketley::net::outside_mesh(inst->get_replication_target()));
 }
 
 // Why this runtime's shard count cannot be honoured, asked of the instance,
@@ -2933,7 +2934,7 @@ int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
                 << ",\"listen\":\""
                 << (listen_path.empty() ? std::string()
                                         : "unix:" + socketley::json::escape(listen_path))
-                << "\",\"bind\":\"" << socketley::json::escape(instance->get_bind_address())
+                << "\",\"bind\":\"" << socketley::json::escape(instance->get_bind_spec())
                 << "\",\"status\":\"" << state_str
                 << "\",\"restarts\":" << instance->restart_count()
                 << ",\"connections\":" << instance->reported_connection_count()
@@ -3171,7 +3172,7 @@ int daemon_handler::cmd_ps(ipc_connection* conn, const parsed_args& pa)
                 << ",\"listen\":\""
                 << (listen_path.empty() ? std::string()
                                         : "unix:" + socketley::json::escape(listen_path))
-                << "\",\"bind\":\"" << socketley::json::escape(instance->get_bind_address())
+                << "\",\"bind\":\"" << socketley::json::escape(instance->get_bind_spec())
                 << "\",\"status\":\"" << state_json(instance->get_state())
                 << "\",\"uptime\":\""
                 << (running ? format_uptime(instance->get_start_time()) : std::string())
@@ -6180,7 +6181,7 @@ int daemon_handler::cmd_tunnel(ipc_connection* conn, const parsed_args& pa)
         }
         for (const tn::service& s : a.services)
             for (const std::string_view method : tn::auth_methods(s.auth))
-                if (const std::string bad = proxy_auth::spec_error(method); !bad.empty())
+                if (const std::string bad = request_auth::spec_error(method); !bad.empty())
                 {
                     conn->write_buf = "--http " + s.name + ": " + bad + "\n";
                     return 1;
@@ -7202,7 +7203,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
     }
     before.shards     = instance->get_shards();
     before.listen     = std::string(instance->get_listen_path());
-    before.bind       = std::string(instance->get_bind_address());
+    before.bind       = std::string(instance->get_bind_spec());
     before.port       = instance->get_port();
     before.max_conns  = instance->get_max_connections();
     before.idle_timeout      = instance->get_idle_timeout();
@@ -7471,7 +7472,8 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     static constexpr uint32_t live_flags[] = {fnv1a("--acl"), fnv1a("--key-expiry"),
                                                               fnv1a("--device-approval"), fnv1a("--mtu"),
                                                               fnv1a("--no-dns"), fnv1a("--hostname"), fnv1a("--tags"),
-                                                              fnv1a("--exit-node")};
+                                                              fnv1a("--exit-node"), fnv1a("--forward"),
+                                                              fnv1a("--exit-node-lan")};
                     if (std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags) &&
                         refused_at_start("a mesh runtime", pa.args[i]))
                         return 1;
@@ -8008,7 +8010,7 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
     // The --auth judged as the flag judges it, so a typo is told here and not by every request refused.
     if (cfg.has("auth") && !cfg.proxy_auth.empty())
     {
-        if (const std::string bad = proxy_auth::spec_error(cfg.proxy_auth); !bad.empty())
+        if (const std::string bad = request_auth::spec_error(cfg.proxy_auth); !bad.empty())
         {
             conn->write_buf = bad + "\n";
             return 1;
@@ -8061,7 +8063,7 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
     if (const std::string msg = tls_config_refusal(type,
                                                    eff_tls, eff_udp, eff_cert, eff_key,
                                                    eff_ca, eff_mca, eff_mcrt, eff_mkey,
-                                                   eff_repl);
+                                                   socketley::net::outside_mesh(eff_repl));
         !msg.empty())
     {
         conn->write_buf = msg;
@@ -8204,7 +8206,7 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
             conn->write_buf = "cannot change the listen socket while running\n";
             return 1;
         }
-        if (cfg.has("bind") && cfg.bind_address != std::string(instance->get_bind_address()))
+        if (cfg.has("bind") && cfg.bind_address != std::string(instance->get_bind_spec()))
         {
             conn->write_buf = "cannot change the bind address while running\n";
             return 1;

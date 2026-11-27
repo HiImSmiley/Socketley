@@ -80,5 +80,9 @@ netlink::message del_rule(uint32_t table, uint32_t priority, const ip_block& to)
 // everything needs, its own encrypted packets, which carry the mark, going the way they went before.
 netlink::message add_unmarked_rule(uint32_t table, uint32_t priority, uint32_t mark, uint8_t family);
 netlink::message del_unmarked_rule(uint32_t table, uint32_t priority, uint32_t mark, uint8_t family);
+// A rule that asks the main table first for every route in it but its default: the machine's own networks keep their
+// own way beside an interface that takes everything else.
+netlink::message add_main_but_default_rule(uint32_t priority, uint8_t family);
+netlink::message del_main_but_default_rule(uint32_t priority, uint8_t family);
 
 }   // namespace socketley::rtnl

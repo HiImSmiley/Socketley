@@ -19,7 +19,7 @@
 #include <vector>
 #include "../shared/util/transparent_string.h"
 
-class proxy_auth;
+class request_auth;
 class runtime_instance;
 class runtime_manager;
 
@@ -90,7 +90,7 @@ private:
 
     mutable socketley::idp::session_verifier m_idp;
     std::string m_key;
-    std::unique_ptr<proxy_auth> m_auth;
+    std::unique_ptr<request_auth> m_auth;
 
     // The sessions signed in by the credentials file, by id: the access key and a MAC of the secret they were made with.
     struct open_session

@@ -120,6 +120,8 @@ private:
     void tend_sessions(int64_t now);
     bool relay_linked(uint32_t id) const;
     std::string verb_relays(std::vector<std::string_view>& args, bool& ok);
+    std::string verb_dns_record(std::vector<std::string_view>& args, bool& ok);
+    std::string verb_service(std::vector<std::string_view>& args, bool& ok);
     bool save(std::string& why);
     // Every link sent the netmap it should have now.
     void send_netmaps();
@@ -221,6 +223,7 @@ private:
     int64_t m_last_holds{0};
     int64_t m_last_ephemeral{0};
     int64_t m_last_expiry_look{0};
+    std::string m_forward_sent;
     // When each ephemeral node was last linked, and how long one may be gone.
     std::unordered_map<uint32_t, int64_t> m_seen;
     int64_t ephemeral_s{30 * 60};

@@ -21,6 +21,7 @@
 
 #include "../../shared/crypto/key_file.h"
 #include "../../shared/crypto/nacl_box.h"
+#include "../../shared/net/conntrack.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/stun_codec.h"
 #include "../../shared/net/rtnl.h"
@@ -121,7 +122,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 }   // namespace
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_netfilter(loop, this),
+    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_flows(loop, this), m_netfilter(loop, this),
       m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this), m_io(loop, this), m_portmap(m_udp, &loop, &m_io, &m_resolver)
 {
 }
@@ -129,6 +130,84 @@ node_run::node_run(mesh_instance& owner, event_loop& loop)
 node_run::~node_run()
 {
     m_loop.deregister_owner(this);
+}
+
+void node_run::flow_ended(const netlink::header& h)
+{
+    ct::flow f;
+    if (!ct::parse_destroy(h, f) || !m_self.v4.family)
+        return;
+    // Only what this node began towards the network or took from it: one end is this node's own mesh address.
+    const auto mine = [&](const ip_block& a) {
+        const ip_block& self = a.family == AF_INET ? m_self.v4 : m_self.v6;
+        return self.family == a.family && std::memcmp(self.addr, a.addr, a.family == AF_INET ? 4 : 16) == 0;
+    };
+    const bool out = mine(f.src), in = mine(f.dst);
+    if (out == in)
+        return;
+    const ip_block& other = out ? f.dst : f.src;
+    std::string who = block_text(other, false);
+    for (const peer_info& p : m_map.peers)
+        for (const ip_block* a : {&p.v4, &p.v6})
+            if (a->family == other.family && std::memcmp(a->addr, other.addr, other.family == AF_INET ? 4 : 16) == 0)
+                who = p.name;
+    const std::string proto = f.proto == 6 ? "tcp" : f.proto == 17 ? "udp" : f.proto == 1 || f.proto == 58 ? "icmp" : std::to_string(f.proto);
+    // By peer, direction, protocol and the port asked for; at most a few thousand of them a period.
+    const std::string key = who + "\t" + (out ? "out" : "in") + "\t" + proto + "\t" + std::to_string(f.dport);
+    if (m_flow_sums.size() >= 4096 && !m_flow_sums.contains(key))
+        return;
+    flow_sum& s = m_flow_sums[key];
+    ++s.connections;
+    s.sent += out ? f.bytes_out : f.bytes_in;
+    s.received += out ? f.bytes_in : f.bytes_out;
+    ++m_flows_seen;
+}
+
+void node_run::say_flows(int64_t now)
+{
+    m_flows_said = now;
+    for (const auto& [key, s] : m_flow_sums)
+    {
+        std::string_view rest = key;
+        std::string_view parts[4];
+        for (auto& p : parts)
+        {
+            const size_t tab = rest.find('\t');
+            p = rest.substr(0, tab);
+            rest.remove_prefix(tab == std::string_view::npos ? rest.size() : tab + 1);
+        }
+        // One line each, in the log a metrics runtime keeps beside every other runtime's.
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": flow {\"peer\":\"" + std::string(parts[0]) + "\",\"direction\":\"" +
+                  std::string(parts[1]) + "\",\"proto\":\"" + std::string(parts[2]) + "\",\"port\":" + std::string(parts[3]) +
+                  ",\"connections\":" + std::to_string(s.connections) + ",\"bytes_sent\":" + std::to_string(s.sent) +
+                  ",\"bytes_received\":" + std::to_string(s.received) + ",\"seconds\":" + std::to_string(m_flow_period_s) + "}").c_str());
+    }
+    m_flow_sums.clear();
+}
+
+void node_run::rekey()
+{
+    // A new WireGuard key in place of the one that is about to end: kept first, then set on the interface, then said
+    // to the coordination with a new link, which gives it to the peers for the old one.
+    m_rekey_at = 0;
+    const std::string path = m_dir + "/node.key";
+    noise::keypair fresh;
+    std::string why;
+    if (::rename(path.c_str(), (path + ".old").c_str()) != 0 || !load_pair(path, "the node's WireGuard key", fresh, why))
+    {
+        if (::rename((path + ".old").c_str(), path.c_str()) != 0) {}
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no new key could be made before this one ends: " +
+                  (why.empty() ? std::string(std::strerror(errno)) : why)).c_str());
+        return;
+    }
+    ::unlink((path + ".old").c_str());
+    m_node = fresh;
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a new WireGuard key, before the old one ends").c_str());
+    reconcile();
+    // Said at once, with no wait before the link is made again.
+    m_redial_now = true;
+    if (m_dial)
+        m_dial->close();
 }
 
 bool node_run::save_control(std::string& why)
@@ -162,7 +241,7 @@ bool node_run::start(std::string& why)
     m_priority = 5300 + (h % 100);
 
     // A node that joined before dials the coordination it pinned then; one that has not, the one its credential names.
-    if (!load_pin(m_dir, m_owner.get_join(), m_owner.get_to(), m_pin, why))
+    if (!load_pin(m_dir, m_owner.joins_with(), m_owner.joins_to(), m_pin, why))
         return false;
 
     // The network as it was when this node last heard of it, so a worker that comes back adopts the interface with the
@@ -189,6 +268,34 @@ bool node_run::start(std::string& why)
                 m_addresses_changed = true;
         };
     m_table_name = "socketley_mesh_" + std::string(m_owner.get_name());
+    if (m_owner.get_flow_logs())
+    {
+        // The kernel counts a connection's bytes only where it is told to; set, and left set as forwarding is.
+        if (const int fd = ::open("/proc/sys/net/netfilter/nf_conntrack_acct", O_WRONLY | O_CLOEXEC); fd >= 0)
+        {
+            if (::write(fd, "1", 1) != 1) {}
+            ::close(fd);
+        }
+        std::string no_flows;
+        if (m_flows.open(NETLINK_NETFILTER, no_flows) && m_flows.subscribe(ct::destroy_group(), no_flows))
+            m_flows.notified = [this](const netlink::header& h) { flow_ended(h); };
+        else
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": --flow-logs: the kernel's connection events are not " +
+                      "to be had: " + no_flows).c_str());
+        if (const auto v = settings::number<uint32_t>("SOCKETLEY_MESH_FLOW_S"))
+            m_flow_period_s = *v;
+        // A table that filters nothing and asks for the connection state, so the kernel tracks what the interface
+        // carries also where no policy asks already.
+        size_t track_ack = 0;
+        m_netfilter.ask_batch(nft::replace_tracking(m_table_name + "_flows", m_ifname, track_ack), track_ack,
+                              [this](int err, const std::string& text) {
+                                  if (err < 0)
+                                      LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": --flow-logs: connections " +
+                                                "are not tracked, so none is logged: " + std::strerror(-err) +
+                                                (text.empty() ? std::string() : " (" + text + ")")).c_str());
+                              });
+        m_flows_said = wall::now_sec();
+    }
     m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
     if (!m_dial->target(m_pin.to, why))
         return false;
@@ -206,6 +313,14 @@ bool node_run::start(std::string& why)
     // What this node itself sends to peers' addresses carries the table's number as its mark, as its WireGuard
     // packets do, so a rule for everything else leaves them their way.
     m_raw.set_mark(m_table);
+    m_dns.learned = [this](const ip_block& a) {
+        const std::string text = block_text(a);
+        if (m_app_found.size() < 256 && std::find(m_app_told.begin(), m_app_told.end(), text) == m_app_told.end())
+        {
+            m_app_told.push_back(text);
+            m_app_found.push_back(a);
+        }
+    };
     // A disco key of this start only, so one stolen from an earlier run steers no path.
     if (!noise::generate(m_disco))
     {
@@ -273,6 +388,7 @@ void node_run::stop()
     m_dns.stop();
     m_portmap.close();
     m_watch.close();
+    m_flows.close();
     m_resolvectl_queue.clear();
     if (m_child)
         m_child->stop(0);
@@ -284,6 +400,11 @@ void node_run::stop()
         {
             size_t nat_ack = 0;
             m_netfilter.ask_batch(nft::delete_table(m_table_name + "_nat", nat_ack), nat_ack, nullptr);
+        }
+        if (m_owner.get_flow_logs())
+        {
+            size_t track_ack = 0;
+            m_netfilter.ask_batch(nft::delete_table(m_table_name + "_flows", track_ack), track_ack, nullptr);
         }
         size_t ack = 0;
         std::vector<netlink::message> parts = nft::delete_table(m_table_name, ack);
@@ -318,7 +439,7 @@ bool node_run::drained() const
         if (!c->done())
             return false;
     return m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() &&
-           m_netfilter.drained() && (!m_child || m_child->done()) && m_watch.drained();
+           m_netfilter.drained() && (!m_child || m_child->done()) && m_watch.drained() && m_flows.drained();
 }
 
 void node_run::on_loop_turn()
@@ -345,7 +466,7 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     }
     if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) ||
-        m_watch.on_cqe(req, cqe))
+        m_watch.on_cqe(req, cqe) || m_flows.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
         return;
@@ -415,15 +536,29 @@ void node_run::tick()
     tend_dns();
     tend_relays();
     tend_udp_ways();
+    // What a connector's apps resolved to since the last tick, said to the coordination in one message.
+    if (!m_app_found.empty() && m_link && m_state == state::running)
+    {
+        m_link->send(kind::app_addresses, encode(m_app_found));
+        m_app_found.clear();
+        flush();
+        if (m_app_told.size() > 2048)
+            m_app_told.erase(m_app_told.begin(), m_app_told.begin() + 1024);
+    }
     m_portmap.tick(wall::now_ms());
     // An edit's --hostname or --tags: the node says them to the coordination with a new link.
     if (m_link && m_state == state::running &&
         (m_owner.get_hostname() != m_asked_name || m_owner.get_tags() != m_asked_tags) && m_dial)
         m_dial->close();
+    if (m_owner.get_flow_logs() && now - m_flows_said >= m_flow_period_s)
+        say_flows(now);
+    if (m_rekey_at && now >= m_rekey_at && m_link && m_state == state::running && !m_passing)
+        rekey();
     // An edit's --exit-node, taken with the next pass.
-    if (m_exit_seen != m_owner.get_exit_node() && !m_passing)
+    if ((m_exit_seen != m_owner.get_exit_node() || m_exit_lan_seen != m_owner.get_exit_node_lan()) && !m_passing)
     {
         m_exit_seen = std::string(m_owner.get_exit_node());
+        m_exit_lan_seen = m_owner.get_exit_node_lan();
         reconcile();
     }
     // An edit's --mtu, set on the interface that is there.
@@ -536,11 +671,23 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
     }
     m_hs.reset();
     if (!replace_file(m_dir + "/welcome", encode(w), durability::none, nullptr, 0600)) {}
+    // Its addresses for the runtimes of this machine that bind them (--bind mesh:<node>), kept over its stops.
+    if (w.v4.family && !replace_file(m_dir + "/addresses", net::render_addresses(w.v4, w.v6), durability::none, nullptr, 0644)) {}
     m_link = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), *this);
     m_link->last_heard = wall::now_sec();
     m_backoff.reset();
     // The coordination is told this node's home again with each link.
     m_home_said = ~0u;
+    // A new key some time in the last tenth of this one's life, not the same moment for every node.
+    m_rekey_at = 0;
+    if (w.expires && w.key_life >= 10)
+    {
+        uint32_t roll = 0;
+        if (!random_bytes(&roll, sizeof roll)) {}
+        // In the first half of that tenth, so the link that says the new key stands well before the old one ends.
+        const uint64_t tenth = w.key_life / 10;
+        m_rekey_at = static_cast<int64_t>(w.expires) - static_cast<int64_t>(tenth) + static_cast<int64_t>(roll % (tenth / 2 + 1));
+    }
     const bool first = !m_pin.credential.empty();
     m_self = w;
     if (w.st == status::pending)
@@ -634,7 +781,8 @@ void node_run::gone(std::string_view why)
     if (m_state == state::connecting)
         m_why = std::string(why);
     // The peers stay in the kernel, and so do the shims; only the relay waits for the link.
-    m_next_dial_ms = wall::now_ms() + m_backoff.next();
+    m_next_dial_ms = m_redial_now ? 0 : wall::now_ms() + m_backoff.next();
+    m_redial_now = false;
 }
 
 void node_run::goaway(link& l, std::string_view why)
@@ -726,6 +874,13 @@ void node_run::message(link& l, kind k, std::string& body)
     m_have_map = true;
     write_whois();
     m_dns.names(m_map, m_self);
+    m_dns.rules(m_map.forward);
+    m_dns.apps(m_map);
+    // A connector carries its apps' packets on, under its own address, as a router does.
+    const bool connector = std::any_of(m_map.apps.begin(), m_map.apps.end(), [](const netmap::app& a) { return a.self; });
+    if (connector && !m_connector)
+        set_forwarding();
+    m_connector = connector;
     tend_dns();
     // Each peer's candidates as the netmap says now; a way already found stays while it answers.
     std::unordered_map<uint32_t, path_state> paths;
@@ -840,6 +995,10 @@ void node_run::exit_rules(bool on)
     const uint32_t after = m_priority + 100;
     if (!on)
     {
+        if (m_exit_lan_on)
+            for (const uint8_t family : {AF_INET, AF_INET6})
+                m_route.ask(rtnl::del_main_but_default_rule(after - 1, family), nullptr, nullptr);
+        m_exit_lan_on = false;
         for (const uint8_t family : {AF_INET, AF_INET6})
             m_route.ask(rtnl::del_unmarked_rule(m_table, after, m_table, family), nullptr, nullptr);
         m_route.ask(rtnl::del_route(m_table, all4, m_ifindex), nullptr, nullptr);
@@ -852,6 +1011,13 @@ void node_run::exit_rules(bool on)
         m_route.ask(rtnl::add_rule(RT_TABLE_MAIN, m_priority, m_exit_coord), nullptr, nullptr);
     m_route.ask(rtnl::add_route(m_table, all4, m_ifindex, v4), nullptr, nullptr);
     m_route.ask(rtnl::add_route(m_table, all6, m_ifindex, v6), nullptr, nullptr);
+    // --exit-node-lan: the machine's own networks first, by every route of the main table but its default.
+    if (m_owner.get_exit_node_lan())
+    {
+        for (const uint8_t family : {AF_INET, AF_INET6})
+            m_route.ask(rtnl::add_main_but_default_rule(after - 1, family), nullptr, nullptr);
+        m_exit_lan_on = true;
+    }
     for (const uint8_t family : {AF_INET, AF_INET6})
         m_route.ask(rtnl::add_unmarked_rule(m_table, after, m_table, family), nullptr, nullptr);
     // A strict reverse-path filter drops the exit node's encrypted packets, whose answers would leave by the interface.
@@ -1082,6 +1248,25 @@ void node_run::pass_step()
                 m_route.ask(rtnl::add_rule(m_table, m_priority, r), nullptr, nullptr);
             }
             m_routes_now = m_routes_wanted;
+            // The services this node hosts answer on addresses of their own, which the interface holds beside the
+            // node's; one of a service that went is taken off it.
+            {
+                std::vector<ip_block> wanted_addrs;
+                for (const netmap::service& s : m_map.services)
+                    for (ip_block a : {s.v4, s.v6})
+                        if (a.family)
+                        {
+                            a.bits = a.family == AF_INET ? 32 : 128;
+                            wanted_addrs.push_back(a);
+                        }
+                for (const ip_block& a : m_service_addrs)
+                    if (!has(wanted_addrs, a))
+                        m_route.ask(rtnl::del_address(m_ifindex, a), nullptr, nullptr);
+                for (const ip_block& a : wanted_addrs)
+                    if (!has(m_service_addrs, a))
+                        m_route.ask(rtnl::add_address(m_ifindex, a), nullptr, nullptr);
+                m_service_addrs = std::move(wanted_addrs);
+            }
             // Everything through the exit node, but the link to the coordination, which is how this node learns
             // where the exit node is.
             {
@@ -1098,7 +1283,8 @@ void node_run::pass_step()
                         std::memcpy(coord.addr, &reinterpret_cast<const sockaddr_in6&>(far).sin6_addr, 16);
                 }
                 const bool want = exit_peer() != nullptr && coord.family != 0;
-                if (want != m_exit_on || (want && block_text(coord) != block_text(m_exit_coord)))
+                if (want != m_exit_on || (want && block_text(coord) != block_text(m_exit_coord)) ||
+                    (want && m_owner.get_exit_node_lan() != m_exit_lan_on))
                 {
                     if (m_exit_on)
                         exit_rules(false);
@@ -1146,7 +1332,7 @@ void node_run::pass_step()
             // A router gives what it carries into its LAN its own address there, unless told the LAN routes back.
             const bool member_exit = std::any_of(m_map.peers.begin(), m_map.peers.end(),
                                                  [](const peer_info& p) { return p.member && p.exit; });
-            if (((!m_advertised.empty() && !m_owner.get_no_snat()) || member_exit) && !m_nat_set)
+            if (((!m_advertised.empty() && !m_owner.get_no_snat()) || member_exit || m_connector) && !m_nat_set)
             {
                 m_nat_set = true;
                 size_t nat_ack = 0;
@@ -1167,6 +1353,11 @@ void node_run::pass_step()
                 for (const peer_info& p : m_map.peers)
                     if (p.member && members.size() < 256)
                         members.push_back({p.v4, p.v6, filter_wanted(p.id)});
+            // A service this node hosts is held the same way: what goes to its address is asked of its own sets.
+            if (want)
+                for (const netmap::service& s : m_map.services)
+                    if (members.size() < 256)
+                        members.push_back({s.v4, s.v6, filter_wanted(s.id)});
             // What the table is to hold, as text, so a netmap that changes nothing of it changes nothing in the kernel.
             std::string key;
             const auto add = [&](const std::vector<nft::allow>& v) {
@@ -1180,27 +1371,65 @@ void node_run::pass_step()
                 key += "|" + block_text(f.v4) + " " + block_text(f.v6) + ":";
                 add(f.allowed);
             }
-            for (const peer_info& p : m_map.peers)
-                if (p.member)
-                    for (const ip_block& r : p.routes)
-                        key += "~" + block_text(r);
+            // What this node carries on to the ranges behind it, a range the rules name a part of each: by port.
+            std::vector<nft::routed> routes;
+            if (want)
+                for (const inbound_rule& r : m_map.inbound)
+                {
+                    if (!r.dst.family)
+                        continue;
+                    auto it = std::find_if(routes.begin(), routes.end(),
+                                           [&](const nft::routed& x) { return block_text(x.prefix) == block_text(r.dst); });
+                    if (it == routes.end())
+                    {
+                        if (routes.size() >= 256)
+                            continue;
+                        routes.push_back({r.dst, {}});
+                        it = routes.end() - 1;
+                    }
+                    if (r.proto == 0)
+                        for (const uint8_t p : {uint8_t{6}, uint8_t{17}, uint8_t{132}})
+                            it->allowed.push_back({r.src, p, r.lo, r.hi});
+                    else
+                        it->allowed.push_back({r.src, r.proto, r.lo, r.hi});
+                    it->allowed.push_back({r.src, static_cast<uint8_t>(r.src.family == AF_INET ? 1 : 58), 0, 65535});
+                }
+            // An address two ranges of the rules hold is asked of the narrower one alone, so that one's set holds what
+            // every range around it lets through as well.
+            {
+                const auto holds = [](const ip_block& wide, const ip_block& narrow) {
+                    if (wide.family != narrow.family || narrow.bits <= wide.bits)
+                        return false;
+                    for (int i = 0; i < wide.bits; ++i)
+                        if ((wide.addr[i / 8] ^ narrow.addr[i / 8]) & (0x80 >> (i % 8)))
+                            return false;
+                    return true;
+                };
+                const std::vector<nft::routed> as_ruled = routes;
+                for (nft::routed& narrow : routes)
+                    for (const nft::routed& wide : as_ruled)
+                        if (holds(wide.prefix, narrow.prefix))
+                            narrow.allowed.insert(narrow.allowed.end(), wide.allowed.begin(), wide.allowed.end());
+            }
+            for (const nft::routed& r : routes)
+            {
+                key += "~" + block_text(r.prefix) + ":";
+                add(r.allowed);
+            }
             if (!m_filter_unknown && want == m_filter_set && (!want || key == m_filter_key))
                 return next(0, {});
             size_t ack = 0;
-            // What this node carries beyond the network: its own prefixes, and those behind its members.
-            std::vector<ip_block> routed = m_advertised;
-            for (const peer_info& p : m_map.peers)
-                if (p.member)
-                    routed.insert(routed.end(), p.routes.begin(), p.routes.end());
             ip_block self4 = m_self.v4, self6 = m_self.v6;
             self4.bits = 32;
             self6.bits = 128;
             std::vector<netlink::message> parts =
-                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6, routed)
+                want ? nft::replace_table(m_table_name, m_ifname, wanted, ack, members, self4, self6, routes)
                      : nft::delete_table(m_table_name, ack);
             size_t rules = wanted.size();
             for (const nft::forwarded& f : members)
                 rules += f.allowed.size();
+            for (const nft::routed& r : routes)
+                rules += r.allowed.size();
             m_netfilter.ask_batch(std::move(parts), ack,
                                   [this, next, want, rules, key = std::move(key)](int err, const std::string& text) mutable {
                                       if (err < 0)
@@ -1278,12 +1507,12 @@ void node_run::write_whois()
         if (a.family)
             t.by_address[std::string(reinterpret_cast<const char*>(a.addr), a.family == AF_INET ? 4 : 16)] = id;
     };
-    const net::mesh_identity self{m_self.name, std::string(), std::string(m_owner.get_tags()), false};
+    const net::mesh_identity self{m_self.name, std::string(), std::string(m_owner.get_tags()), false, std::string()};
     put(m_self.v4, self);
     put(m_self.v6, self);
     for (const peer_info& p : m_map.peers)
     {
-        const net::mesh_identity id{p.name, p.user, p.tags, p.member};
+        const net::mesh_identity id{p.name, p.user, p.tags, p.member, p.groups};
         put(p.v4, id);
         put(p.v6, id);
     }
@@ -1297,7 +1526,7 @@ std::vector<nft::allow> node_run::filter_wanted(uint32_t member) const
     std::vector<nft::allow> out;
     for (const inbound_rule& r : m_map.inbound)
     {
-        if (r.member != member)
+        if (r.member != member || r.dst.family)
             continue;
         // A rule that names no protocol is TCP, UDP and SCTP on its ports, and a ping from any source a rule lets in.
         if (r.proto == 0)
@@ -1449,9 +1678,19 @@ void node_run::tend_dns()
         }
     }
     // --no-dns given to a node that had told resolved: what it was told is taken back.
+    // The interface answers the network's own names, each zone the coordination names a server for, and, where it
+    // names one for every other name, all of them: then the interface is the machine's way for names.
+    std::vector<std::string> domains{m_dns.suffix_text()};
+    for (const std::string& z : m_dns.zones())
+        domains.push_back("~" + z);
+    if (m_dns.takes_all())
+        domains.push_back("~.");
+    std::string all;
+    for (const std::string& d : domains)
+        all += " " + d;
     const std::string key = m_owner.get_no_dns() ? "revert " + tool + " " + m_ifname
                                                  : tool + " " + m_ifname + " " + m_dns_on + " " +
-                                                       block_text(m_self.v6, false) + " " + m_dns.suffix_text();
+                                                       block_text(m_self.v6, false) + all;
     if (key == m_resolved_for || key == m_resolvectl_key || wall::now_sec() < m_resolved_retry)
         return;
     // The interface's server and its domain, a routing and search domain, and no default route for other names.
@@ -1459,9 +1698,13 @@ void node_run::tend_dns()
     if (m_owner.get_no_dns())
         m_resolvectl_queue = {{tool, "revert", m_ifname}};
     else
+    {
+        std::vector<std::string> domain{tool, "domain", m_ifname};
+        domain.insert(domain.end(), domains.begin(), domains.end());
         m_resolvectl_queue = {{tool, "dns", m_ifname, m_dns_on, block_text(m_self.v6, false)},
-                              {tool, "domain", m_ifname, m_dns.suffix_text()},
-                              {tool, "default-route", m_ifname, "false"}};
+                              std::move(domain),
+                              {tool, "default-route", m_ifname, m_dns.takes_all() ? "true" : "false"}};
+    }
     m_resolved = "being told";
     resolvectl_next();
 }
@@ -1991,7 +2234,7 @@ std::string node_run::stats() const
            "\npeers_direct:" + std::to_string(direct) + "\npeers_relayed:" + std::to_string(relayed) +
            "\nnetmaps:" + std::to_string(m_c.netmaps) + "\nnetlink_errors:" + std::to_string(m_c.netlink_errors) +
            "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
-           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nportmap:" + m_portmap.text() + "\nportmaps:" + std::to_string(m_portmap.mapped().empty() ? 0 : 1) +
+           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nflows:" + std::to_string(m_flows_seen) + "\nportmap:" + m_portmap.text() + "\nportmaps:" + std::to_string(m_portmap.mapped().empty() ? 0 : 1) +
            "\nhome_relay:" + home_text() + "\nudp_ways:" + std::to_string(m_udp_ways.size()) + "\nrelays:" +
            std::to_string(m_map.relays.size()) +
            "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
@@ -2006,7 +2249,8 @@ std::string node_run::stats() const
            "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
            std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
            std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
-           "\ndns_tcp:" + std::to_string(m_dns.c.tcp) +
+           "\ndns_tcp:" + std::to_string(m_dns.c.tcp) + "\ndns_forward:" +
+           (m_dns.rules_text().empty() ? std::string("-") : m_dns.rules_text()) +
            "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" +
            std::to_string(m_advertised.size() - (m_owner.get_advertise_exit_node() ? 2 : 0)) + "\nexit_node:" + exit_text() +
            "\nroutes_taken:" + std::to_string(m_routes_now.size()) + "\n" + peer_lines();

@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <netinet/in.h>
 #include <string_view>
 #include <array>
 #include <atomic>
@@ -94,9 +95,19 @@ public:
     void set_listen_path(std::string_view path);
     std::string_view get_listen_path() const;
 
-    // The IPv4 address a port listener binds, as `-p address:port` names it, empty for every address.
+    // The IPv4 address a port listener binds, as `-p address:port` names it, empty for every address. Given as
+    // mesh:<node>, it is that mesh node's own address in its network, read from the node's state each time it is
+    // asked for; get_bind_spec() is the value as it was given.
     void set_bind_address(std::string_view address);
     std::string_view get_bind_address() const;
+    std::string_view get_bind_spec() const;
+    bool bind_is_mesh() const;
+    // The node's IPv6 address beside its IPv4 one, for a listener that binds both; false where it has none.
+    bool bind_mesh_v6(in6_addr& out) const;
+    // A listening socket made ready for --bind mesh:<node>: bound though the node's interface is not there yet.
+    void prepare_bind(int fd) const;
+    // Why --bind mesh:<node> cannot be had, empty when it can or the bind is no such.
+    std::string bind_refusal() const;
     // The address bind() is given in network order, INADDR_ANY for none.
     uint32_t bind_in_addr() const;
 
@@ -1079,6 +1090,8 @@ private:
     std::atomic<uint16_t> m_port{0};
     std::string m_listen_path;
     std::string m_bind_address;
+    // What mesh:<node> stood for when it was last asked.
+    mutable std::string m_bind_resolved;
     std::string m_companion_path;
     std::vector<std::string> m_companion_paths;
     bool m_test_mode = false;

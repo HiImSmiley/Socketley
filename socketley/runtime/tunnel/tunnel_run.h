@@ -29,7 +29,7 @@
 #include "../../shared/util/transparent_string.h"
 
 class tunnel_instance;
-class proxy_auth;
+class request_auth;
 
 namespace socketley::idp
 {
@@ -150,7 +150,7 @@ public:
     const std::string agent;
     const service svc;
     // What a protected HTTP service asks of each request, any one of them enough; none lets every visitor through.
-    std::vector<std::unique_ptr<proxy_auth>> auth;
+    std::vector<std::unique_ptr<request_auth>> auth;
     http::conn_server srv;
 
     std::shared_ptr<http::server_conn> make_conn() override;

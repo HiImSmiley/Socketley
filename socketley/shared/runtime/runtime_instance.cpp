@@ -4,6 +4,7 @@
 #include "process_identity.h"
 #include "stats_text.h"
 #include "../net/dns_cache_reads.h"
+#include "../net/mesh_whois.h"
 #include "../ipc/worker_env.h"
 #include "../lua/lua_suspend.h"
 #include "../util/logging.h"
@@ -193,6 +194,12 @@ bool runtime_instance::start(event_loop& loop)
         store_state(runtime_failed);
         return false;
     }
+    if (const std::string msg = bind_refusal(); !msg.empty())
+    {
+        LOG_ERROR(msg.c_str());
+        store_state(runtime_failed);
+        return false;
+    }
 
     // The limits only where the daemon forks the workers: a worker's own tree is never opened.
     if (m_out_of_process || m_external)
@@ -297,7 +304,7 @@ bool runtime_instance::start(event_loop& loop)
                                                    get_tls(), is_udp(), get_cert_path(),
                                                    get_key_path(), get_ca_path(),
                                                    mesh_ca, mesh_cert, mesh_key,
-                                                   get_replication_target());
+                                                   socketley::net::outside_mesh(get_replication_target()));
         !msg.empty())
     {
         LOG_ERROR(msg.c_str());
@@ -507,9 +514,60 @@ void runtime_instance::set_bind_address(std::string_view address)
     m_bind_address = address;
 }
 
-std::string_view runtime_instance::get_bind_address() const
+std::string_view runtime_instance::get_bind_spec() const
 {
     return m_bind_address;
+}
+
+bool runtime_instance::bind_is_mesh() const
+{
+    return m_bind_address.starts_with("mesh:");
+}
+
+std::string_view runtime_instance::get_bind_address() const
+{
+    if (!bind_is_mesh())
+        return m_bind_address;
+    // The node's address as its state says it now; a node that never registered leaves the value as given, which no
+    // listener binds.
+    socketley::ip_block v4, v6;
+    if (!socketley::net::node_addresses(std::string_view(m_bind_address).substr(5), v4, v6))
+        return m_bind_address;
+    char buf[INET_ADDRSTRLEN] = {};
+    ::inet_ntop(AF_INET, v4.addr, buf, sizeof buf);
+    m_bind_resolved = buf;
+    return m_bind_resolved;
+}
+
+bool runtime_instance::bind_mesh_v6(in6_addr& out) const
+{
+    socketley::ip_block v4, v6;
+    if (!bind_is_mesh() || !socketley::net::node_addresses(std::string_view(m_bind_address).substr(5), v4, v6) || !v6.family)
+        return false;
+    std::memcpy(&out, v6.addr, 16);
+    return true;
+}
+
+void runtime_instance::prepare_bind(int fd) const
+{
+    if (!bind_is_mesh())
+        return;
+    // The address is the node's interface's, which may come up after this runtime: bound all the same.
+    const int one = 1;
+    if (::setsockopt(fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof one) < 0) {}
+}
+
+std::string runtime_instance::bind_refusal() const
+{
+    if (!bind_is_mesh())
+        return {};
+    socketley::ip_block v4, v6;
+    const std::string node = m_bind_address.substr(5);
+    if (socketley::net::node_addresses(node, v4, v6))
+        return {};
+    return std::string(get_name()) + ": --bind mesh:" + node + " is the address of the mesh node \"" + node +
+           "\" of this machine, and no node of that name has joined a network yet: create it with --mode node and let "
+           "it join, then start this runtime\n";
 }
 
 uint32_t runtime_instance::bind_in_addr() const
@@ -518,7 +576,7 @@ uint32_t runtime_instance::bind_in_addr() const
         return htonl(INADDR_ANY);
     in_addr a{};
     // One that does not parse, from a state file edited by hand, fails the bind rather than opening every address.
-    return ::inet_pton(AF_INET, m_bind_address.c_str(), &a) == 1 ? a.s_addr : htonl(INADDR_NONE);
+    return ::inet_pton(AF_INET, std::string(get_bind_address()).c_str(), &a) == 1 ? a.s_addr : htonl(INADDR_NONE);
 }
 
 void runtime_instance::set_companion_path(std::string_view path)

@@ -16,6 +16,7 @@
 #   * the link to the coordination sent into the tunnel, which the node needs to learn where the exit node is
 #   * IPv6 left to leak past the exit node: no rule for it
 #   * an edit of --exit-node needing a restart, or one to none leaving the rules behind
+#   * --exit-node-lan changing nothing, or letting more than the machine's own networks past the exit node
 #   * rules left in the kernel when the node stops
 #   * a static member that cannot send everything through its hub: no 0.0.0.0/0 in its configuration
 #   * autoApprovers' exitNode not read: a tagged node's offer waiting for an admin
@@ -172,6 +173,14 @@ check "and the rules for it are gone" '! inl ip rule | grep -q fwmark && ! inl i
 out=$(lcli edit laptop --exit-node home 2>&1); rc=$?
 until_seen 198.51.100.7 192.168.60.2; r=$?
 check "an edit back takes it again" '[ "$rc" -eq 0 ] && [ $r -eq 0 ]' "rc $rc: $out; the site saw $(seen 198.51.100.7); $(exit_of)"
+
+# ─── the network the laptop stands in, kept beside the exit node ───
+out=$(lcli edit laptop --exit-node-lan 2>&1); rc=$?
+lan=""
+for _ in $(seq 1 60); do [ "$(seen 192.168.50.1)" = 192.168.50.2 ] && lan=1 && break; sleep 0.1; done
+check "--exit-node-lan, taken by an edit: the network the laptop stands in is reached directly again" '[ "$rc" -eq 0 ] && [ -n "$lan" ]' \
+    "rc $rc: $out; the gateway saw $(seen 192.168.50.1); $(inl ip rule 2>&1 | tr '\n' ';')"
+check "while everything else still leaves through the exit node" '[ "$(seen 198.51.100.7)" = 192.168.60.2 ]' "$(seen 198.51.100.7)"
 
 # ─── an admin takes the approval back ───
 "$BIN" net routes home --reject all >/dev/null 2>&1

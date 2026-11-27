@@ -825,7 +825,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
     cfg.ca_path = instance->get_ca_path();
     cfg.target = instance->get_target();
     cfg.listen_path = instance->get_listen_path();
-    cfg.bind_address = instance->get_bind_address();
+    cfg.bind_address = instance->get_bind_spec();
     cfg.cache_name = instance->get_cache_name();
     cfg.group = instance->get_group();
     cfg.owner = instance->get_owner();
@@ -1063,6 +1063,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_tags = std::string(ms->get_tags());
             cfg.mesh_hub = std::string(ms->get_hub());
             cfg.mesh_acl = std::string(ms->get_acl());
+            cfg.mesh_forward = std::string(ms->get_forward());
             cfg.mesh_stun = ms->get_stun();
             cfg.mesh_no_dns = ms->get_no_dns();
             cfg.mesh_notify_targets = std::string(ms->get_notify_targets());
@@ -1071,6 +1072,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_no_snat = ms->get_no_snat();
             cfg.mesh_advertise_exit_node = ms->get_advertise_exit_node();
             cfg.mesh_exit_node = std::string(ms->get_exit_node());
+            cfg.mesh_exit_node_lan = ms->get_exit_node_lan();
+            cfg.mesh_flow_logs = ms->get_flow_logs();
             cfg.mesh_region = std::string(ms->get_region());
             cfg.mesh_udp_relay = std::string(ms->get_udp_relay());
             break;
@@ -1159,6 +1162,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mqtt_acl = std::string(mq->get_acl());
             cfg.mqtt_routes = std::string(mq->get_routes());
             cfg.mqtt_anonymous = mq->get_anonymous();
+            cfg.mqtt_auth = std::string(mq->get_auth());
             cfg.mqtt_ws_port = mq->get_ws_port();
             cfg.origins = std::string(mq->get_origins());
             cfg.mqtt_max_packet = mq->get_max_packet();
@@ -1809,6 +1813,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("hub", cfg.mesh_hub);
             if (!cfg.mesh_acl.empty())
                 append_str_field("acl", cfg.mesh_acl);
+            if (!cfg.mesh_forward.empty())
+                append_str_field("forward", cfg.mesh_forward);
             if (cfg.mesh_stun >= 0)
                 append_int_field("stun", cfg.mesh_stun);
             if (cfg.mesh_no_dns)
@@ -1825,6 +1831,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("advertise_exit_node", true);
             if (!cfg.mesh_exit_node.empty())
                 append_str_field("exit_node", cfg.mesh_exit_node);
+            if (cfg.mesh_exit_node_lan)
+                append_bool_field("exit_node_lan", true);
+            if (cfg.mesh_flow_logs)
+                append_bool_field("flow_logs", true);
             if (!cfg.mesh_region.empty())
                 append_str_field("region", cfg.mesh_region);
             if (!cfg.mesh_udp_relay.empty())
@@ -1946,6 +1956,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         case runtime_mqtt:
             if (!cfg.mqtt_users.empty())
                 append_str_field("users", cfg.mqtt_users);
+            if (!cfg.mqtt_auth.empty())
+                append_str_field("auth", cfg.mqtt_auth);
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2423,6 +2435,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_tags = json_get_string(d, "tags");
             cfg.mesh_hub = json_get_string(d, "hub");
             cfg.mesh_acl = json_get_string(d, "acl");
+            cfg.mesh_forward = json_get_string(d, "forward");
             cfg.mesh_stun = json_get_int(d, "stun", -1);
             cfg.mesh_no_dns = json_get_bool(d, "no_dns");
             cfg.mesh_notify_targets = json_get_string(d, "notify_targets");
@@ -2431,6 +2444,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_no_snat = json_get_bool(d, "no_snat");
             cfg.mesh_advertise_exit_node = json_get_bool(d, "advertise_exit_node");
             cfg.mesh_exit_node = json_get_string(d, "exit_node");
+            cfg.mesh_exit_node_lan = json_get_bool(d, "exit_node_lan");
+            cfg.mesh_flow_logs = json_get_bool(d, "flow_logs");
             cfg.mesh_region = json_get_string(d, "region");
             cfg.mesh_udp_relay = json_get_string(d, "udp_relay");
             break;
@@ -2513,6 +2528,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mqtt_acl = json_get_string(d, "acl");
             cfg.mqtt_routes = json_get_string(d, "routes");
             cfg.mqtt_anonymous = json_get_bool(d, "anonymous");
+            cfg.mqtt_auth = json_get_string(d, "auth");
             cfg.mqtt_ws_port = json_get_uint16(d, "ws_port");
             cfg.origins = json_get_string(d, "origins");
             cfg.mqtt_max_packet = json_get_uint32(d, "max_packet", 256u << 10);

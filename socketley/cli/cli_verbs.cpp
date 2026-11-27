@@ -152,6 +152,8 @@ constexpr verb verbs[] = {
     {"mesh", "audit", "mesh", shape::name_verb_rest, {}, "audit [--since <duration>]"},
     {"mesh", "routes", "mesh", shape::name_verb_rest, {}, "routes [<node> --approve|--reject <prefixes or all>]"},
     {"mesh", "relays", "mesh", shape::name_verb_rest, {}, "relays [remove <relay>]"},
+    {"mesh", "service", "mesh", shape::name_verb_rest, {}, "service list | add <name> --host <node> --port <port> [--tags <tags>] | del <name>"},
+    {"mesh", "dns-record", "mesh", shape::name_verb_rest, {}, "dns-record list | add <name> <address> | del <name> [<address>]"},
     {"mesh", "approve", "mesh", shape::name_verb_rest, {}, "approve <node>"},
     {"mesh", "expire", "mesh", shape::name_verb_rest, {}, "expire <node>"},
     {"mesh", "forget", "mesh", shape::name_verb_rest, {}, "forget <node>"},

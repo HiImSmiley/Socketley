@@ -526,8 +526,10 @@ std::string tls_config_refusal(runtime_type type,
         return "--replicate: a cache's replication link is not encrypted -- it "
                "dials its leader in cleartext and would stream this cache's "
                "whole dataset off a port --tls says is encrypted.  Refusing "
-               "rather than encrypting one half: drop --replicate, or drop "
-               "--tls and be honestly cleartext\n";
+               "rather than encrypting one half: drop --replicate, drop "
+               "--tls and be honestly cleartext, or name the leader by its "
+               "address in a mesh a node of this machine runs, which encrypts "
+               "the link itself\n";
 
     if (type != runtime_proxy)
         return {};

@@ -416,6 +416,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_hub(cfg.mesh_hub);
     if (asked("acl", !cfg.mesh_acl.empty()))
         ms.set_acl(cfg.mesh_acl);
+    if (asked("forward", !cfg.mesh_forward.empty()))
+        ms.set_forward(cfg.mesh_forward);
     if (asked("stun", cfg.mesh_stun >= 0))
         ms.set_stun(cfg.mesh_stun);
     if (asked("no_dns", cfg.mesh_no_dns))
@@ -432,6 +434,10 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_advertise_exit_node(cfg.mesh_advertise_exit_node);
     if (asked("exit_node", !cfg.mesh_exit_node.empty()))
         ms.set_exit_node(cfg.mesh_exit_node);
+    if (asked("exit_node_lan", cfg.mesh_exit_node_lan))
+        ms.set_exit_node_lan(cfg.mesh_exit_node_lan);
+    if (asked("flow_logs", cfg.mesh_flow_logs))
+        ms.set_flow_logs(cfg.mesh_flow_logs);
     if (asked("region", !cfg.mesh_region.empty()))
         ms.set_region(cfg.mesh_region);
     if (asked("udp_relay", !cfg.mesh_udp_relay.empty()))
@@ -662,6 +668,8 @@ void apply_mqtt_config(mqtt_instance& mq, const runtime_config& cfg, bool by_pre
         mq.set_routes(cfg.mqtt_routes);
     if (asked("anonymous", cfg.mqtt_anonymous))
         mq.set_anonymous(cfg.mqtt_anonymous);
+    if (asked("auth", !cfg.mqtt_auth.empty()))
+        mq.set_auth(cfg.mqtt_auth);
     if (asked("ws_port", cfg.mqtt_ws_port != 0))
         mq.set_ws_port(cfg.mqtt_ws_port);
     if (asked("origins", !cfg.origins.empty()))
@@ -884,6 +892,7 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
     {
         auto& ms = static_cast<mesh_instance&>(rt);
         ms.set_acl(cfg.mesh_acl);
+        ms.set_forward(cfg.mesh_forward);
         ms.set_key_expiry(cfg.mesh_key_expiry);
         ms.set_device_approval(cfg.mesh_device_approval);
         if (cfg.mesh_mtu)
@@ -895,6 +904,7 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         // The node everything leaves through, chosen or let go while the node runs.
         if (!cfg.mesh_advertise_exit_node)
             ms.set_exit_node(cfg.mesh_exit_node);
+        ms.set_exit_node_lan(cfg.mesh_exit_node_lan);
     }
 
     // A storage quota is read at each put, so it moves under a serving runtime.

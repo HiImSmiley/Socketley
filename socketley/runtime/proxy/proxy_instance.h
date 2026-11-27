@@ -30,7 +30,7 @@
 #include "../../shared/util/invariants.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/util/transparent_string.h"
-#include "proxy_auth.h"
+#include "../../shared/http/request_auth.h"
 
 namespace socketley::quic { class relay; }
 
@@ -390,6 +390,8 @@ struct alignas(64) proxy_client_connection
     std::string auth_user;
     std::string auth_name;
     std::string auth_email;
+    // For --auth mesh:<node>: the node the request came from, its user and its tags.
+    std::string mesh_node, mesh_user, mesh_tags;
     // What --auth let this exchange through by, asked again while it lasts; empty when nothing was asked.
     std::string auth_proof;
 
@@ -790,7 +792,7 @@ public:
     void set_mesh_client_cert(std::string_view path);
     void set_mesh_client_key(std::string_view path);
 
-    // --auth: who may send a request through, as proxy_auth.h reads it; empty for anybody.
+    // --auth: who may send a request through, as request_auth.h reads it; empty for anybody.
     void set_auth(std::string_view spec) { m_auth_spec = spec; }
     std::string_view get_auth() const { return m_auth_spec; }
     // --redirect-https: every request answered with a redirect to the same name and path over HTTPS on this port,
@@ -1505,7 +1507,7 @@ private:
     // The Alt-Svc value every answer over TCP carries, empty when no UDP socket is open.
     std::string m_alt_svc;
     std::string m_auth_spec;
-    proxy_auth m_auth;
+    request_auth m_auth;
     uint16_t m_https_redirect{0};
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_exact;
     // The `doh` lines of the table, the connections to the mailboxes, and the requests waiting on one by their ticket.

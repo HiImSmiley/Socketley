@@ -12,6 +12,7 @@
 //   ask      a stream message from a node: a peer it finds no direct way to, for which it asks a session of a UDP relay
 //   offer    a stream message from the coordination to a node: the session, which is a port of a relay
 //   sessions a stream message from the coordination to a relay: the UDP sessions it carries, whole each time
+//   app      a stream message from a node that is an app connector: addresses a name of its app resolved to
 //
 // A stream message is a u32 length, a u8 kind and the TLV body; a field is a u16 number, a u32 length and the bytes,
 // all big-endian.  Numbers are fixed width, nested fields hold TLV of their own.
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../../shared/crypto/noise_primitives.h"
@@ -42,6 +44,9 @@ enum class kind : uint8_t
     relay_ask = 5,
     relay_session = 6,
     sessions = 7,
+    app_addresses = 8,
+    // Raft between the coordinations of one network: one message of shared/cluster/raft_codec.
+    raft = 9,
 };
 
 enum class status : uint8_t
@@ -70,6 +75,10 @@ struct hello
     // What its operator set anew since it was last taken: its name (1), its tags (2). A node the coordination knows
     // keeps the name and tags it has, whatever its hello says, but for these.
     uint8_t sets{0};
+    // A coordination's hello to another of the same network: one that joins says where it is reached (url), one that
+    // is a replica already says which (replica).
+    bool control{false};
+    uint32_t replica{0};
     // A relay's hello, not a node's: the region it stands in and the address nodes reach it at.
     bool relay{false};
     std::string region;
@@ -93,6 +102,14 @@ struct welcome
     std::string network;
     // The UDP port the coordination answers STUN on, at the address the node's link reached; 0 for none.
     uint16_t stun{0};
+    // When this node's key ends, in seconds since the epoch, and how long a key holds in all; 0 for one that never
+    // ends. A node makes a new key in the last tenth of that time.
+    uint64_t expires{0};
+    uint64_t key_life{0};
+    // To a coordination that joins as a replica: the network's key, which every replica answers with, and the
+    // replicas there are, each `<id> <url>`, its own among them under `id`.
+    noise::key secret{};
+    std::vector<std::string> replicas;
 };
 
 struct peer_info
@@ -120,6 +137,8 @@ struct peer_info
     bool exit{false};
     // The relay it listens at, by its id; 0 for the coordination's own.
     uint32_t home{0};
+    // The groups its user is in, as mesh_whois.h writes them.
+    std::string groups;
 };
 
 // A relay of the network: where nodes reach it, and the key it must prove it holds.
@@ -176,6 +195,8 @@ struct inbound_rule
     uint16_t hi{65535};
     // The static member of this node, a hub, that the rule is for, by its id; 0 for the node itself.
     uint32_t member{0};
+    // For a router: the addresses behind it the rule lets through to; no family for a rule about the node or a member.
+    ip_block dst{};
 };
 
 struct netmap
@@ -189,6 +210,30 @@ struct netmap
     std::vector<inbound_rule> inbound;
     // The relays that are linked to the coordination now.
     std::vector<relay_info> relays;
+    // Where names that are not the network's go, as the coordination's --forward says it.
+    std::string forward;
+    // Every coordination of the network, where there is more than one: a node whose own is gone dials the next.
+    std::vector<std::string> controls;
+    // Names of the network that are no member's, each with an address an admin gave it.
+    std::vector<std::pair<std::string, ip_block>> records;
+    // The services this node hosts, each with addresses of its own that the node holds beside its own.
+    struct service
+    {
+        uint32_t id{0};
+        ip_block v4;
+        ip_block v6;
+        uint16_t port{0};
+    };
+    std::vector<service> services;
+    // An app whose names are reached through connector nodes: the names, `*.` before one for every name under it,
+    // the connectors by their mesh addresses, and whether this node is one of them.
+    struct app
+    {
+        std::vector<std::string> domains;
+        std::vector<ip_block> connectors;
+        bool self{false};
+    };
+    std::vector<app> apps;
 };
 
 struct report
@@ -208,6 +253,8 @@ std::string encode(const std::vector<udp_session>& s);
 std::string encode(const session_offer& o);
 // The peer a node asks a UDP session for, by its id.
 std::string encode_ask(uint32_t peer);
+// The addresses an app connector learnt.
+std::string encode(const std::vector<ip_block>& addresses);
 
 // Each false for bytes that are not one, a field of the wrong length included; unknown fields are skipped.
 bool decode(std::string_view b, hello& out);
@@ -219,6 +266,7 @@ bool decode_home(std::string_view b, uint32_t& relay);
 bool decode(std::string_view b, std::vector<udp_session>& out);
 bool decode(std::string_view b, session_offer& out);
 bool decode_ask(std::string_view b, uint32_t& peer);
+bool decode(std::string_view b, std::vector<ip_block>& addresses);
 
 // A stream message: the length, the kind and the body.
 std::string frame(kind k, std::string_view body);

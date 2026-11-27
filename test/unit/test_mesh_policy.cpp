@@ -210,3 +210,95 @@ TEST_CASE("autoApprovers.routes: a route inside a named prefix is in use at once
     CHECK(p.auto_approves(route("10.1.0.0/16"), "", "tag:dc", ids()));
     CHECK_FALSE(p.auto_approves(route("fd00::/64"), "", "tag:router", ids()));
 }
+
+TEST_CASE("what a router lets through to a range behind it: the rules that name its addresses, by source and port")
+{
+    const auto route = [](const char* t) {
+        ip_block b;
+        REQUIRE(ip_block::parse(t, b));
+        return b;
+    };
+    // Whether `src` may reach `dst`:`port` over TCP through a router of `prefix`.
+    const auto through = [&](const policy& p, const char* prefix, const char* src, const char* dst, uint16_t port) {
+        const ip_block s = ip(src), d = route(dst);
+        for (const allowance& a : p.routed(route(prefix), devices(), ids()))
+        {
+            if (a.src.family != s.family || std::memcmp(a.src.addr, s.addr, 4) != 0 || !a.dst.family || a.dst.bits > d.bits)
+                continue;
+            bool within = true;
+            for (int i = 0; i < a.dst.bits && within; ++i)
+                within = !((a.dst.addr[i / 8] ^ d.addr[i / 8]) & (0x80 >> (i % 8)));
+            if (within && (a.ports.proto == 6 || a.ports.proto == 0) && port >= a.ports.lo && port <= a.ports.hi)
+                return true;
+        }
+        return false;
+    };
+    policy p;
+    std::string why;
+    REQUIRE_MESSAGE(p.parse(R"({
+        "groups": {"group:family": ["alice@", "bob@"]},
+        "hosts": {"printer": "192.168.10.9", "office": "192.168.10.0/24"},
+        "acls": [
+            {"action": "accept", "src": ["group:family"], "dst": ["office:22"]},
+            {"action": "accept", "src": ["bob@"], "dst": ["printer:631"]},
+            {"action": "accept", "src": ["tag:nas"], "dst": ["192.168.0.0/16:443"]},
+            {"action": "accept", "src": ["carol@"], "dst": ["autogroup:internet:80,443"]},
+            {"action": "accept", "src": ["dave@"], "dst": ["tag:nas:22"]},
+        ],
+    })", why), why);
+    // A rule for the whole range, for one host of it, and for a range that holds it.
+    CHECK(through(p, "192.168.10.0/24", "100.71.0.2", "192.168.10.50/32", 22));
+    CHECK(through(p, "192.168.10.0/24", "100.71.0.3", "192.168.10.50/32", 22));
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.2", "192.168.10.50/32", 80));
+    CHECK(through(p, "192.168.10.0/24", "100.71.0.3", "192.168.10.9/32", 631));
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.3", "192.168.10.8/32", 631));
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.2", "192.168.10.9/32", 631));
+    CHECK(through(p, "192.168.10.0/24", "100.71.0.1", "192.168.10.50/32", 443));
+    // Nobody else, and a rule about a device is no rule about a range behind it.
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.4", "192.168.10.50/32", 22));
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.5", "192.168.10.50/32", 22));
+    // A range the rules name nothing of.
+    CHECK(p.routed(route("10.20.0.0/16"), devices(), ids()).empty());
+    // The internet is an exit node's range alone, and a range's rules hold through it too.
+    CHECK(through(p, "0.0.0.0/0", "100.71.0.4", "93.184.216.34/32", 443));
+    CHECK_FALSE(through(p, "0.0.0.0/0", "100.71.0.4", "93.184.216.34/32", 22));
+    CHECK_FALSE(through(p, "0.0.0.0/0", "100.71.0.2", "93.184.216.34/32", 443));
+    CHECK_FALSE(through(p, "192.168.10.0/24", "100.71.0.4", "192.168.10.50/32", 443));
+    CHECK(through(p, "0.0.0.0/0", "100.71.0.2", "192.168.10.50/32", 22));
+    // `*` as a destination is every range a router carries.
+    policy all;
+    REQUIRE(all.parse(R"({"acls": [{"action": "accept", "src": ["alice@"], "dst": ["*:*"]}]})", why));
+    CHECK(through(all, "192.168.10.0/24", "100.71.0.2", "192.168.10.50/32", 9000));
+    CHECK(through(all, "0.0.0.0/0", "100.71.0.2", "93.184.216.34/32", 9000));
+    CHECK_FALSE(through(all, "192.168.10.0/24", "100.71.0.3", "192.168.10.50/32", 9000));
+}
+
+TEST_CASE("app connectors are read from nodeAttrs in Tailscale's shape, and a rule for the internet holds for an app's address")
+{
+    policy p;
+    std::string why;
+    CHECK(p.apps().empty());
+    REQUIRE_MESSAGE(p.parse(R"({
+        "tagOwners": {"tag:connector": []},
+        "acls": [{"action": "accept", "src": ["alice@"], "dst": ["autogroup:internet:443"]}],
+        "nodeAttrs": [
+            {"target": ["*"], "app": {"tailscale.com/app-connectors": [
+                {"name": "crm", "connectors": ["tag:connector"], "domains": ["crm.example.com", "*.crm.example.com"]},
+                {"name": "empty", "connectors": [], "domains": ["x.example"]},
+            ]}},
+            {"target": ["tag:other"], "attr": ["funnel"]},
+        ],
+    })", why), why);
+    const std::vector<policy::app> apps = p.apps();
+    REQUIRE(apps.size() == 1);
+    CHECK(apps[0].name == "crm");
+    CHECK(apps[0].connectors == std::vector<std::string>{"tag:connector"});
+    CHECK(apps[0].domains == std::vector<std::string>{"crm.example.com", "*.crm.example.com"});
+    // An address a connector found is the internet's: alice's rule for the internet lets her through to it, and not
+    // through to a range that is a router's own.
+    ip_block app_addr = ip("93.184.216.34"), lan;
+    REQUIRE(ip_block::parse("192.168.10.0/24", lan));
+    CHECK_FALSE(p.routed(app_addr, devices(), ids(), true).empty());
+    CHECK(p.routed(app_addr, devices(), ids(), false).empty());
+    CHECK(p.routed(lan, devices(), ids(), false).empty());
+}

@@ -5,6 +5,7 @@
 #include "runtime/mesh/mesh_wire.h"
 #include "shared/net/mesh_whois.h"
 #include "shared/persist/replaced_file.h"
+#include "shared/util/zstd_frame.h"
 
 #include <arpa/inet.h>
 #include <cstdlib>
@@ -396,9 +397,9 @@ TEST_CASE("whois: a table read back is the table written, blanks for empty field
 {
     net::whois_table t;
     t.ranges = {block("100.64.0.0/10"), block("fd7a:115c:a1e0::/48")};
-    t.by_address[addr_key("100.64.0.1")] = {"laptop", "alice", "", false};
-    t.by_address[addr_key("fd7a:115c:a1e0::1")] = {"laptop", "alice", "", false};
-    t.by_address[addr_key("100.64.0.9")] = {"nas", "", "tag:server,tag:backup", true};
+    t.by_address[addr_key("100.64.0.1")] = {"laptop", "alice", "", false, {}};
+    t.by_address[addr_key("fd7a:115c:a1e0::1")] = {"laptop", "alice", "", false, {}};
+    t.by_address[addr_key("100.64.0.9")] = {"nas", "", "tag:server,tag:backup", true, {}};
     const std::string text = net::render_whois(t);
     CHECK(text.starts_with("socketley-mesh-whois 1\nrange 100.64.0.0/10\nrange fd7a:115c:a1e0::/48\n"));
     CHECK(text.find("100.64.0.9 nas - tag:server,tag:backup member\n") != std::string::npos);
@@ -416,7 +417,7 @@ TEST_CASE("whois: a table read back is the table written, blanks for empty field
 TEST_CASE("whois: a file that is not one is refused, naming its line")
 {
     net::whois_table t;
-    t.by_address[addr_key("10.0.0.1")] = {"kept", "", "", false};
+    t.by_address[addr_key("10.0.0.1")] = {"kept", "", "", false, {}};
     std::string why;
     CHECK_FALSE(net::parse_whois("socketley-mesh-whois 2\n", t, why));
     CHECK(why == "not a whois file of this build");
@@ -442,7 +443,7 @@ TEST_CASE("whois: a reader looks an address up, an IPv4 peer of an IPv6 socket t
 
     net::whois_table t;
     t.ranges = {block("100.64.0.0/10")};
-    t.by_address[addr_key("100.64.0.7")] = {"web", "bob", "", false};
+    t.by_address[addr_key("100.64.0.7")] = {"web", "bob", "", false, {}};
     REQUIRE(socketley::replace_file(path, net::render_whois(t), socketley::durability::none, nullptr));
     net::mesh_whois w("n1");
     std::string why;
@@ -733,4 +734,95 @@ TEST_CASE("the registry keeps a relay, and a member that sends everything throug
     CHECK(back.render() == r.render());
     // A relay's name is taken for nodes and members too.
     CHECK(back.free_name("r1") == "r1-2");
+}
+
+TEST_CASE("whois: a person's groups are kept in the file, and a selector names who an identity is")
+{
+    net::whois_table t;
+    t.ranges.push_back(block("100.64.0.0/16"));
+    t.by_address[addr_key("100.64.0.1")] = {"laptop", "alice", "", false, "group:ops,autogroup:admin"};
+    t.by_address[addr_key("100.64.0.9")] = {"nas", "", "tag:server,tag:backup", true, {}};
+    t.by_address[addr_key("100.64.0.4")] = {"phone", "bob", "", true, "group:guests"};
+    net::whois_table back;
+    std::string why;
+    REQUIRE_MESSAGE(net::parse_whois(net::render_whois(t), back, why), why);
+    const net::mesh_identity& alice = back.by_address.at(addr_key("100.64.0.1"));
+    const net::mesh_identity& nas = back.by_address.at(addr_key("100.64.0.9"));
+    const net::mesh_identity& bob = back.by_address.at(addr_key("100.64.0.4"));
+    CHECK(alice.groups == "group:ops,autogroup:admin");
+    CHECK(nas.groups.empty());
+    CHECK(nas.member);
+    CHECK(bob.member);
+    CHECK(bob.groups == "group:guests");
+    // No selector is anyone; a tag is a tagged node's; a group, a user and autogroup:member a person's alone.
+    CHECK(alice.is(""));
+    CHECK(nas.is("*"));
+    CHECK(nas.is("tag:server"));
+    CHECK(nas.is("tag:backup"));
+    CHECK_FALSE(nas.is("tag:serve"));
+    CHECK(nas.is("autogroup:tagged"));
+    CHECK_FALSE(alice.is("autogroup:tagged"));
+    CHECK_FALSE(alice.is("tag:server"));
+    CHECK(alice.is("group:ops"));
+    CHECK_FALSE(alice.is("group:op"));
+    CHECK_FALSE(bob.is("group:ops"));
+    CHECK(alice.is("autogroup:admin"));
+    CHECK_FALSE(bob.is("autogroup:admin"));
+    CHECK(alice.is("autogroup:member"));
+    CHECK_FALSE(nas.is("autogroup:member"));
+    CHECK(alice.is("alice@"));
+    CHECK(alice.is("alice"));
+    CHECK_FALSE(alice.is("bob@"));
+    CHECK_FALSE(nas.is("alice@"));
+    CHECK_FALSE(nas.is("group:ops"));
+    // A word after the tags that is neither the groups nor "member", or "member" before the groups, is no line.
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a - - extra\n", back, why));
+    CHECK_FALSE(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a - - member groups=group:x\n", back, why));
+    CHECK(net::parse_whois("socketley-mesh-whois 1\n100.64.0.1 a - - groups=group:x member\n", back, why));
+}
+
+TEST_CASE("a zstd frame of raw blocks is what a zstd decoder gives back as the bytes")
+{
+    // Sizes around nothing, one block's edge and several blocks.
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{300}, size_t{131072}, size_t{131073}, size_t{400000}})
+    {
+        std::string bytes(n, '\0');
+        for (size_t i = 0; i < n; ++i)
+            bytes[i] = static_cast<char>((i * 131 + (i >> 9)) & 0xff);
+        std::string frame;
+        zstd_raw_frame(frame, bytes);
+        REQUIRE(frame.size() == 13 + n + 3 * (n == 0 ? 1 : (n + 131071) / 131072));
+        CHECK(std::string_view(frame).substr(0, 5) == std::string_view("\x28\xb5\x2f\xfd\xe0", 5));
+        // The last block alone says it is the last, and the blocks' sizes add up to the content's.
+        size_t at = 13, total = 0;
+        bool last = false;
+        while (at + 3 <= frame.size() && !last)
+        {
+            const uint32_t head = static_cast<uint8_t>(frame[at]) | (static_cast<uint8_t>(frame[at + 1]) << 8) |
+                                  (static_cast<uint32_t>(static_cast<uint8_t>(frame[at + 2])) << 16);
+            last = head & 1;
+            CHECK(((head >> 1) & 3) == 0);
+            total += head >> 3;
+            at += 3 + (head >> 3);
+        }
+        CHECK(last);
+        CHECK(total == n);
+        CHECK(at == frame.size());
+        if (std::system("command -v zstd >/dev/null 2>&1") != 0)
+            continue;
+        char name[] = "/tmp/socketley-zstd-XXXXXX";
+        const int fd = mkstemp(name);
+        REQUIRE(fd >= 0);
+        REQUIRE(write(fd, frame.data(), frame.size()) == static_cast<ssize_t>(frame.size()));
+        close(fd);
+        FILE* p = popen(("zstd -dc < " + std::string(name) + " 2>/dev/null").c_str(), "r");
+        REQUIRE(p != nullptr);
+        std::string back;
+        char buf[65536];
+        for (size_t got; (got = fread(buf, 1, sizeof buf, p)) > 0;)
+            back.append(buf, got);
+        CHECK(pclose(p) == 0);
+        CHECK(back == bytes);
+        unlink(name);
+    }
 }

@@ -32,6 +32,14 @@ struct forwarded
     std::vector<allow> allowed;
 };
 
+// A range of addresses the interface carries on to, behind a router or, for the range that is everything, beyond an
+// exit node, and what is let through to it.
+struct routed
+{
+    ip_block prefix;
+    std::vector<allow> allowed;
+};
+
 // The prerouting priority the chain takes: after conntrack (-200), before DNAT (-100), so it sees the address and
 // port a member asked for, before Docker turns them into a container's.
 inline constexpr int32_t chain_priority = -150;
@@ -42,13 +50,21 @@ inline constexpr int32_t chain_priority = -150;
 //
 // A hub gives its `members` and its own addresses: what goes to a member is let through by the member's sets alone,
 // and what a member sends to another node is let through to it, which holds its own rules.
+//
+// A router gives the ranges behind it, each with what is let through to it: a range's set is looked at for what goes
+// to its addresses and nothing else is, the narrowest range first; what goes to the node itself is then asked of the
+// node's own sets by its own addresses, so a source let in at the node is not thereby let through it.
 std::vector<netlink::message> replace_table(std::string_view table, std::string_view ifname,
                                             const std::vector<allow>& allowed, size_t& ack,
                                             const std::vector<forwarded>& members = {}, const ip_block& self4 = {},
-                                            const ip_block& self6 = {}, const std::vector<ip_block>& routed = {});
+                                            const ip_block& self6 = {}, const std::vector<routed>& routes = {});
 // The transaction that makes `table` hold one chain on postrouting that gives what came in over `ifname` and leaves by
 // another interface the address of that interface (masquerade): a subnet router's, whose LAN knows no way back.
 std::vector<netlink::message> replace_nat(std::string_view table, std::string_view ifname, size_t& ack);
+// The transaction that makes `table` hold one chain on prerouting whose one rule looks at the connection state of what
+// comes in over `ifname` and lets it on: nothing is filtered, but the kernel tracks connections once a rule asks for
+// their state, which is what a node that logs its flows needs where no policy asks already.
+std::vector<netlink::message> replace_tracking(std::string_view table, std::string_view ifname, size_t& ack);
 // The transaction that removes `table` where it is, and is no error where it is not.
 std::vector<netlink::message> delete_table(std::string_view table, size_t& ack);
 

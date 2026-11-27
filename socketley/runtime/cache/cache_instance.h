@@ -229,6 +229,11 @@ struct client_connection
     // it never have to wait on the ring.
     SSL* ssl{nullptr};
     tls_conn_state tls_state{tls_conn_none};
+    // A connection from an address of a mesh that runs on this machine, on a TLS listener: its first byte says
+    // whether it speaks TLS, and one that does not carries a follower's replication and nothing else.
+    bool mesh_peer{false};
+    bool mesh_plain{false};
+    bool first_read_seen{false};
     // The peer's close_notify, remembered rather than acted on, because the
     // read that carries it can carry the last command ahead of it.
     bool tls_peer_closed{false};
@@ -1293,6 +1298,7 @@ private:
     // with nothing blocking, and a close_notify lands in tls_peer_closed so
     // the command it arrived with still gets an answer.
     void tls_feed(client_connection* conn, const char* data, size_t len);
+    void mesh_first_read(client_connection* conn, const char* data, size_t len);
 
     // Queued plaintext to one write submission of ciphertext, the only way a
     // byte leaves a TLS connection, where true with nothing submitted is

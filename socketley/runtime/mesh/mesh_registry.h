@@ -93,6 +93,28 @@ struct route_record
     uint32_t node{0};
     ip_block prefix;
     bool approved{false};
+    // An address an app connector resolved a name of its app to: its hello does not offer it, and it stays.
+    bool app{false};
+};
+
+// A service with an address and a name of its own, on a port of the node that hosts it: what a rule names instead of
+// the whole node.
+struct service_record
+{
+    uint32_t id{0};
+    std::string name;
+    uint32_t host{0};
+    uint16_t port{0};
+    ip_block v4;
+    ip_block v6;
+    std::string tags;
+};
+
+// A name of the network an admin gave an address that is no member's: a printer behind a router.
+struct name_record
+{
+    std::string name;
+    ip_block addr;
 };
 
 // A relay of its own that joined the coordination: where nodes reach it and the key it proves.
@@ -104,6 +126,13 @@ struct relay_record
     std::string region;
     std::string url;
     int64_t created{0};
+};
+
+// A coordination of the network, where there is more than one: its number in their Raft group and where it is reached.
+struct replica_record
+{
+    uint32_t id{0};
+    std::string url;
 };
 
 struct released_address
@@ -127,6 +156,9 @@ public:
     std::vector<join_token> joins;
     std::vector<released_address> released;
     std::vector<relay_record> relays;
+    std::vector<name_record> names;
+    std::vector<service_record> services;
+    std::vector<replica_record> replicas;
 
     // A network of its own: a random /16 in 100.64.0.0/10 without Tailscale's 100.100/16 and ChromeOS' 100.115/16,
     // and a random /64 in fd7a:115c:a1e0::/48; or the ranges `prefixes` names.  False with `why`.
@@ -140,6 +172,7 @@ public:
     bool address_free(const ip_block& a, uint32_t except_id) const;
 
     node_record* node_by_id(uint32_t id);
+    const node_record* node_by_id(uint32_t id) const { return const_cast<registry*>(this)->node_by_id(id); }
     node_record* node_by_machine(const noise::key& machine);
     node_record* node_by_name(std::string_view name);
     relay_record* relay_by_machine(const noise::key& machine);
@@ -180,12 +213,20 @@ public:
     // A registry just made, written whole as the first snapshot, its journal begun.
     bool create(const std::string& dir, const registry& r, std::string& why);
     // What changed in `r` since the last save, in the journal and on the disk before this returns.
-    bool save(const registry& r, std::string& why);
+    // `record`, where given, is the change as lines taken away (-) and added (+), a newline after each; empty for none.
+    bool save(const registry& r, std::string& why, std::string* record = nullptr);
+    // The registry's lines as last saved: what a snapshot of it is.
+    std::string text() const;
+    // `lines` with a change's record laid over them, in place; the same record twice leaves the same lines.
+    static void lay(std::vector<std::string>& lines, std::string_view record);
+    static std::vector<std::string> lines_in(std::string_view text);
+    // The registry `lines` are, its nodes and members in the order they joined; false with `why`, `out` untouched.
+    static bool read(const std::vector<std::string>& lines, registry& out, std::string& why);
+    static std::string text_of(const std::vector<std::string>& lines);
     uint64_t journal_records() const { return m_journal.records(); }
 
 private:
     bool begin(const std::string& dir, uint64_t records, std::string& why);
-    std::string text() const;
 
     durable_journal m_journal;
     // The registry's lines as last saved, the version line apart, sorted.

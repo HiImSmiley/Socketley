@@ -286,11 +286,14 @@ struct runtime_config
     int32_t mesh_stun = -1;
     bool mesh_no_dns = false;
     std::string mesh_notify_targets;
+    std::string mesh_forward;
     std::string mesh_advertise_routes;
     bool mesh_accept_routes = false;
     bool mesh_no_snat = false;
     bool mesh_advertise_exit_node = false;
     std::string mesh_exit_node;
+    bool mesh_exit_node_lan = false;
+    bool mesh_flow_logs = false;
     std::string mesh_region;
     std::string mesh_udp_relay;
 
@@ -394,6 +397,7 @@ struct runtime_config
     std::string mqtt_acl;
     std::string mqtt_routes;
     bool mqtt_anonymous = false;
+    std::string mqtt_auth;
     uint16_t mqtt_ws_port = 0;
     uint32_t mqtt_max_packet = 256u << 10;
     uint32_t mqtt_session_expiry = 86400;

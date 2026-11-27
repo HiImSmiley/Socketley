@@ -1,6 +1,8 @@
 #include "nft.h"
 
 #include <algorithm>
+
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <tuple>
@@ -295,17 +297,36 @@ void elements(std::vector<message>& out, std::string_view table, const char* set
     }
 }
 
-// The packet's family, and then its destination when `dst` is given: the tests a rule for one member begins with.
+// The packet's family, and then its destination when `dst` is given, an address or a range: the tests a rule for one
+// member or one range behind a router begins with.
 void family_and_dst(message& m, bool v6, const ip_block* dst)
 {
     const uint8_t family = v6 ? NFPROTO_IPV6 : NFPROTO_IPV4;
     meta(m, NFT_META_NFPROTO, NFT_REG_1);
     cmp(m, NFT_REG_1, NFT_CMP_EQ, &family, 1);
-    if (dst)
+    if (!dst)
+        return;
+    const uint32_t n = v6 ? 16 : 4;
+    // The range that is everything needs no test past the family.
+    if (dst->bits == 0)
+        return;
+    payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, n, NFT_REG_1);
+    if (dst->bits < static_cast<int>(n * 8))
     {
-        payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, v6 ? 16 : 4, NFT_REG_1);
-        cmp(m, NFT_REG_1, NFT_CMP_EQ, dst->addr, v6 ? 16 : 4);
+        uint8_t mask[16] = {}, zero[16] = {};
+        for (int b = 0; b < dst->bits; ++b)
+            mask[b / 8] |= static_cast<uint8_t>(0x80 >> (b % 8));
+        expr(m, "bitwise", [&] {
+            be32(m, NFTA_BITWISE_SREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_DREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_LEN, n);
+            data_value(m, NFTA_BITWISE_MASK, mask, n);
+            data_value(m, NFTA_BITWISE_XOR, zero, n);
+        });
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, first_of(*dst).addr, n);
+        return;
     }
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, dst->addr, n);
 }
 
 void lookup_rule(std::vector<message>& out, std::string_view table, std::string_view ifname, bool v6,
@@ -364,7 +385,7 @@ void accept_from(std::vector<message>& out, std::string_view table, std::string_
 
 std::vector<message> replace_table(std::string_view table, std::string_view ifname, const std::vector<allow>& allowed,
                                    size_t& ack, const std::vector<forwarded>& members, const ip_block& self4,
-                                   const ip_block& self6, const std::vector<ip_block>& routed)
+                                   const ip_block& self6, const std::vector<routed>& routes)
 {
     std::vector<message> out;
     out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
@@ -397,6 +418,17 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
         out.push_back(set_msg(table, n6.c_str(), id6, true));
         elements(out, table, n4.c_str(), id4, disjoint(members[i].allowed, AF_INET));
         elements(out, table, n6.c_str(), id6, disjoint(members[i].allowed, AF_INET6));
+    }
+    // A set a range behind this node, named by its place: r0, r1...
+    for (size_t i = 0; i < routes.size(); ++i)
+    {
+        const bool v6 = routes[i].prefix.family == AF_INET6;
+        if (routes[i].prefix.family != AF_INET && !v6)
+            continue;
+        const std::string name = "r" + std::to_string(i);
+        const uint32_t id = static_cast<uint32_t>(3 + 2 * members.size() + i);
+        out.push_back(set_msg(table, name.c_str(), id, v6));
+        elements(out, table, name.c_str(), id, disjoint(routes[i].allowed, routes[i].prefix.family));
     }
     {
         // iifname "<if>" ct state established,related accept
@@ -435,8 +467,31 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
             drop_to(out, table, ifname, true, members[i].v6);
         }
     }
-    lookup_rule(out, table, ifname, false, "allow4", set4_id);
-    lookup_rule(out, table, ifname, true, "allow6", set6_id);
+    // The ranges behind this node, the narrowest first, so an address is asked of the range that names it most
+    // closely; the range that is everything waits until the node's own sets and its members' have had their say.
+    std::vector<size_t> order;
+    for (size_t i = 0; i < routes.size(); ++i)
+        if (routes[i].prefix.family == AF_INET || routes[i].prefix.family == AF_INET6)
+            order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return routes[x].prefix.bits > routes[y].prefix.bits; });
+    const uint32_t first_route_id = static_cast<uint32_t>(3 + 2 * members.size());
+    const auto route_rules = [&](bool everything) {
+        for (const size_t i : order)
+        {
+            const routed& r = routes[i];
+            if ((r.prefix.bits == 0) != everything)
+                continue;
+            const bool v6 = r.prefix.family == AF_INET6;
+            lookup_rule(out, table, ifname, v6, "r" + std::to_string(i), first_route_id + static_cast<uint32_t>(i), &r.prefix);
+            if (!everything)
+                drop_to(out, table, ifname, v6, r.prefix);
+        }
+    };
+    route_rules(false);
+    // With ranges behind it, the node's own sets answer for its own addresses alone.
+    const bool own_only = !order.empty() && self4.family == AF_INET;
+    lookup_rule(out, table, ifname, false, "allow4", set4_id, own_only ? &self4 : nullptr);
+    lookup_rule(out, table, ifname, true, "allow6", set6_id, own_only && self6.family == AF_INET6 ? &self6 : nullptr);
     for (const forwarded& f : members)
     {
         if (f.v4.family == AF_INET && self4.family == AF_INET)
@@ -444,31 +499,7 @@ std::vector<message> replace_table(std::string_view table, std::string_view ifna
         if (f.v6.family == AF_INET6 && self6.family == AF_INET6)
             accept_from(out, table, ifname, true, f.v6, self6);
     }
-    // A router carries what goes to the prefixes behind it, whose own devices are theirs to guard.
-    for (const ip_block& r : routed)
-    {
-        const bool v6 = r.family == AF_INET6;
-        const size_t n = v6 ? 16 : 4;
-        uint8_t mask[16] = {}, zero[16] = {};
-        for (int b = 0; b < r.bits; ++b)
-            mask[b / 8] |= static_cast<uint8_t>(0x80 >> (b % 8));
-        message m = rule_msg(table);
-        const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
-        from_interface(m, ifname);
-        family_and_dst(m, v6, nullptr);
-        payload(m, NFT_PAYLOAD_NETWORK_HEADER, v6 ? 24 : 16, static_cast<uint32_t>(n), NFT_REG_1);
-        expr(m, "bitwise", [&] {
-            be32(m, NFTA_BITWISE_SREG, NFT_REG_1);
-            be32(m, NFTA_BITWISE_DREG, NFT_REG_1);
-            be32(m, NFTA_BITWISE_LEN, static_cast<uint32_t>(n));
-            data_value(m, NFTA_BITWISE_MASK, mask, n);
-            data_value(m, NFTA_BITWISE_XOR, zero, n);
-        });
-        cmp(m, NFT_REG_1, NFT_CMP_EQ, first_of(r).addr, n);
-        verdict(m, NF_ACCEPT);
-        m.nest_end(exprs);
-        out.push_back(std::move(m));
-    }
+    route_rules(true);
     {
         // iifname "<if>" drop
         message m = rule_msg(table);
@@ -513,6 +544,52 @@ std::vector<message> replace_nat(std::string_view table, std::string_view ifname
         meta(m, NFT_META_OIFNAME, NFT_REG_1);
         cmp(m, NFT_REG_1, NFT_CMP_NEQ, name, sizeof name);
         expr(m, "masq", [] {});
+        m.nest_end(exprs);
+        out.push_back(std::move(m));
+    }
+    ack = out.size() - 1;
+    out.push_back(batch(NFNL_MSG_BATCH_END));
+    return out;
+}
+
+std::vector<message> replace_tracking(std::string_view table, std::string_view ifname, size_t& ack)
+{
+    std::vector<message> out;
+    out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    out.push_back(table_msg(NFT_MSG_DELTABLE, 0, table));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    {
+        message c = command(NFT_MSG_NEWCHAIN, NLM_F_CREATE);
+        c.attr_str(NFTA_CHAIN_TABLE, table);
+        c.attr_str(NFTA_CHAIN_NAME, "in");
+        const size_t hook = c.nest_begin(NFTA_CHAIN_HOOK);
+        be32(c, NFTA_HOOK_HOOKNUM, NF_INET_PRE_ROUTING);
+        be32(c, NFTA_HOOK_PRIORITY, 0);
+        c.nest_end(hook);
+        c.attr_str(NFTA_CHAIN_TYPE, "filter");
+        be32(c, NFTA_CHAIN_POLICY, NF_ACCEPT);
+        out.push_back(std::move(c));
+    }
+    {
+        // iifname "<if>" ct state established,related accept
+        message m = rule_msg(table);
+        const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+        from_interface(m, ifname);
+        expr(m, "ct", [&] {
+            be32(m, NFTA_CT_KEY, NFT_CT_STATE);
+            be32(m, NFTA_CT_DREG, NFT_REG_1);
+        });
+        const uint32_t mask = NF_CT_STATE_BIT(IP_CT_ESTABLISHED) | NF_CT_STATE_BIT(IP_CT_RELATED), zero = 0;
+        expr(m, "bitwise", [&] {
+            be32(m, NFTA_BITWISE_SREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_DREG, NFT_REG_1);
+            be32(m, NFTA_BITWISE_LEN, 4);
+            data_value(m, NFTA_BITWISE_MASK, &mask, 4);
+            data_value(m, NFTA_BITWISE_XOR, &zero, 4);
+        });
+        cmp(m, NFT_REG_1, NFT_CMP_NEQ, &zero, 4);
+        verdict(m, NF_ACCEPT);
         m.nest_end(exprs);
         out.push_back(std::move(m));
     }

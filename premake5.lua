@@ -6627,7 +6627,8 @@ project "test_portmap"
     }
 
     files { "test/unit/test_portmap.cpp", "socketley/shared/net/portmap_natpmp.cpp",
-            "socketley/shared/net/portmap_pcp.cpp" }
+            "socketley/shared/net/portmap_pcp.cpp", "socketley/shared/net/portmap_upnp.cpp",
+            "socketley/shared/net/ssdp.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -6696,7 +6697,8 @@ project "test_mesh"
     files { "test/unit/test_mesh.cpp", "socketley/runtime/mesh/mesh_wire.cpp", "socketley/runtime/mesh/mesh_registry.cpp",
             "socketley/shared/util/base64.cpp", "socketley/shared/net/mesh_whois.cpp", "socketley/shared/persist/paths.cpp",
             "socketley/shared/persist/durable_journal.cpp", "socketley/shared/util/crc.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp" }
+            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
+            "socketley/shared/util/zstd_frame.cpp" }
     links { "crypto", "dl", "uring:static" }
 
     filter "configurations:Debug"

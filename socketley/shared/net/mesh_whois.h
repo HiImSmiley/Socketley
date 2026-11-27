@@ -7,7 +7,7 @@
 //
 //   socketley-mesh-whois 1
 //   range <prefix>                                  the network's ranges, IPv4 and IPv6
-//   <address> <name> <user|-> <tags|-> [member]     one line per address
+//   <address> <name> <user|-> <tags|-> [groups=<a>,<b>] [member]     one line per address
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -27,6 +27,13 @@ struct mesh_identity
     std::string user;
     std::string tags;
     bool member{false};
+    // The groups its user is in as the coordination knows them, a comma between each: group:<name> of the policy or
+    // the idp, and autogroup:admin.
+    std::string groups;
+
+    // Whether this identity is one `selector` names, as a policy names its sources: tag:<name>, group:<name>,
+    // autogroup:admin, autogroup:member, autogroup:tagged, a user as alice@ or alice, or with none anyone.
+    bool is(std::string_view selector) const;
 };
 
 struct whois_table
@@ -41,6 +48,23 @@ std::string render_whois(const whois_table& t);
 bool parse_whois(std::string_view text, whois_table& out, std::string& why);
 // <state>/mesh/<node>/whois.
 std::string whois_path(std::string_view node_runtime);
+
+// A node's own mesh addresses, which it keeps in <state>/mesh/<node>/addresses from its first registration on, over
+// its stops and the machine's starts: what a runtime with --bind mesh:<node> binds, whether the node runs yet or not.
+std::string addresses_path(std::string_view node_runtime);
+std::string render_addresses(const ip_block& v4, const ip_block& v6);
+// False where the node never registered, or the file does not read.
+bool node_addresses(std::string_view node_runtime, ip_block& v4, ip_block& v6);
+
+// Whether an address is in the range of a mesh node that runs on this machine now, whichever node: what is sent
+// there leaves through WireGuard, encrypted and from a peer whose address is its identity. Read from the nodes' whois
+// files, which each keeps while it runs, at most once a second.
+bool on_running_mesh(const sockaddr* a);
+// The same for `host`, an address as text; a name is none.
+bool on_running_mesh(std::string_view host);
+// A cache's replication target as its TLS rule is to see it: none where the leader is reached over a running mesh,
+// since that leg is encrypted by the mesh, else the target as given.
+std::string_view outside_mesh(std::string_view host_port);
 
 class mesh_whois
 {

@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include "../../shared/dns/forward.h"
 #include "../../shared/dns/message.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/net/endpoint.h"
@@ -357,15 +358,11 @@ void stub_dns::serve(uint64_t id, tcp_client& cl, std::string_view msg)
 
 void stub_dns::forward_tcp(uint64_t id, tcp_client& cl, std::string_view msg)
 {
-    if (!m_pool)
-        m_pool = std::make_unique<dns::upstream_pool>(
-            m_loop, m_handler, [this](uint64_t ticket, std::string_view answer) { tcp_answered(ticket, answer); });
-    if (!m_forwarders.empty() && m_tcp_pending.size() < most_pending)
+    dns::query_view v;
+    dns::server to;
+    if (dns::read_query(reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), v) == dns::query_verdict::ok &&
+        server_for(v.name(), to) && m_tcp_pending.size() < most_pending)
     {
-        dns::server to;
-        to.addr = m_forwarders[m_next % m_forwarders.size()];
-        to.len = len_of(to.addr);
-        to.kind = dns::upstream_kind::plain;
         std::string q(msg);
         // Under an ID of its own, as over UDP; one that is out on the connection already is drawn again.
         for (int tries = 0; tries < 4; ++tries)
@@ -375,7 +372,7 @@ void stub_dns::forward_tcp(uint64_t id, tcp_client& cl, std::string_view msg)
                 break;
             dns::wr16(reinterpret_cast<uint8_t*>(q.data()), own);
             const uint64_t ticket = m_next++;
-            if (!m_pool->send(ticket, to, reinterpret_cast<const uint8_t*>(q.data()), q.size()))
+            if (!pool().send(ticket, to, reinterpret_cast<const uint8_t*>(q.data()), q.size()))
                 continue;
             tcp_pending& p = m_tcp_pending[ticket];
             p.client = id;
@@ -397,6 +394,30 @@ void stub_dns::tcp_answered(uint64_t ticket, std::string_view msg)
         return;
     const tcp_pending p = std::move(it->second);
     m_tcp_pending.erase(it);
+    if (p.listen)
+    {
+        // A UDP client's: the answer as a datagram, cut to its question with TC where it is more than the client takes.
+        dns::query_view v;
+        if (msg.size() < dns::header_len ||
+            dns::read_query(reinterpret_cast<const uint8_t*>(p.query.data()), p.query.size(), v) != dns::query_verdict::ok)
+        {
+            ++c.forward_failed;
+            return;
+        }
+        std::string back(msg);
+        if (back.size() > std::max<size_t>(512, v.udp_size) && v.question_end <= back.size())
+        {
+            back.resize(v.question_end);
+            back[2] = static_cast<char>(back[2] | 0x02);
+            for (size_t i = 6; i < 12; ++i)
+                back[i] = 0;
+        }
+        dns::wr16(reinterpret_cast<uint8_t*>(back.data()), p.client_id);
+        if (::sendto(p.listen->fd, back.data(), back.size(), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&p.from),
+                     len_of(p.from)) > 0)
+            ++c.forwarded;
+        return;
+    }
     const auto cit = m_clients.find(p.client);
     if (cit == m_clients.end())
         return;
@@ -411,6 +432,7 @@ void stub_dns::tcp_answered(uint64_t ticket, std::string_view msg)
     }
     std::string back(msg);
     dns::wr16(reinterpret_cast<uint8_t*>(back.data()), p.client_id);
+    harvest(back);
     send(cl, back);
     ++c.forwarded;
 }
@@ -515,6 +537,152 @@ void stub_dns::names(const netmap& m, const welcome& self)
     add(self.name, self.v4, self.v6);
     for (const peer_info& p : m.peers)
         add(p.name, p.v4, p.v6);
+    // The names an admin gave addresses that are no member's.
+    for (const auto& [name, addr] : m.records)
+        add(name, addr.family == AF_INET ? addr : ip_block{}, addr.family == AF_INET6 ? addr : ip_block{});
+}
+
+void stub_dns::rules(std::string_view forward)
+{
+    if (forward == m_rules_text)
+        return;
+    std::vector<dns::forward_rule> parsed;
+    std::string why;
+    if (!forward.empty() && !dns::parse_forward(forward, 53, parsed, why))
+        return;
+    m_rules = std::move(parsed);
+    m_rules_text = std::string(forward);
+    m_zone_texts.clear();
+    m_takes_all = false;
+    for (const dns::forward_rule& r : m_rules)
+    {
+        if (r.zone.size() <= 1)
+            m_takes_all = true;
+        else
+        {
+            std::string text = dns::to_text(r.zone);
+            if (text.size() > 1 && text.back() == '.')
+                text.pop_back();
+            if (std::find(m_zone_texts.begin(), m_zone_texts.end(), text) == m_zone_texts.end())
+                m_zone_texts.push_back(std::move(text));
+        }
+    }
+}
+
+void stub_dns::apps(const netmap& m)
+{
+    m_app_names.clear();
+    for (const netmap::app& a : m.apps)
+        for (const std::string& d : a.domains)
+        {
+            app_name n;
+            std::string_view text = d;
+            n.under = text.starts_with("*.");
+            if (n.under)
+                text.remove_prefix(2);
+            if (text.empty() || !dns::host_to_wire(std::string(text), n.zone) || m_app_names.size() >= 1024)
+                continue;
+            n.self = a.self;
+            if (!a.self)
+            {
+                if (a.connectors.empty())
+                    continue;
+                socklen_t len = 0;
+                n.via = storage_of(a.connectors[m_next % a.connectors.size()], 53, len);
+            }
+            m_app_names.push_back(std::move(n));
+        }
+}
+
+const stub_dns::app_name* stub_dns::app_of(std::string_view name) const
+{
+    for (const app_name& a : m_app_names)
+        if (name == a.zone || (a.under && name.size() > a.zone.size() && dns::is_subdomain(name, a.zone)))
+            return &a;
+    return nullptr;
+}
+
+void stub_dns::harvest(std::string_view answer)
+{
+    // The question's name, then each answer's: only A and AAAA of a question about one of this connector's apps.
+    const auto* p = reinterpret_cast<const uint8_t*>(answer.data());
+    const size_t n = answer.size();
+    if (!learned || n < dns::header_len || dns::rd16(p + 4) != 1)
+        return;
+    std::string qname;
+    size_t at = dns::header_len;
+    while (at < n && p[at] != 0)
+    {
+        const size_t len = p[at];
+        if (len > dns::max_label || at + 1 + len >= n)
+            return;
+        qname += static_cast<char>(len);
+        for (size_t i = 0; i < len; ++i)
+            qname += static_cast<char>(dns::lower(p[at + 1 + i]));
+        at += 1 + len;
+    }
+    qname += '\0';
+    at += 1 + 4;
+    const app_name* app = app_of(qname);
+    if (!app || !app->self)
+        return;
+    for (uint16_t left = dns::rd16(p + 6); left > 0 && at < n; --left)
+    {
+        // The record's name: labels to a zero, or a pointer, which ends it.
+        while (at < n && p[at] != 0 && (p[at] & 0xc0) != 0xc0)
+            at += 1 + p[at];
+        at += at < n && (p[at] & 0xc0) == 0xc0 ? 2 : 1;
+        if (at + 10 > n)
+            return;
+        const uint16_t type = dns::rd16(p + at), rdlen = dns::rd16(p + at + 8);
+        at += 10;
+        if (at + rdlen > n)
+            return;
+        ip_block a;
+        if ((type == dns::type::A && rdlen == 4) || (type == dns::type::AAAA && rdlen == 16))
+        {
+            a.family = type == dns::type::A ? AF_INET : AF_INET6;
+            a.bits = type == dns::type::A ? 32 : 128;
+            std::memcpy(a.addr, p + at, rdlen);
+            learned(a);
+        }
+        at += rdlen;
+    }
+}
+
+bool stub_dns::server_for(std::string_view name, dns::server& out)
+{
+    // An app's name is asked of its connector, which resolves it where the app's addresses are the right ones.
+    if (const app_name* app = app_of(name); app && !app->self)
+    {
+        out = dns::server{};
+        out.addr = app->via;
+        out.len = len_of(app->via);
+        return true;
+    }
+    const dns::forward_rule* best = nullptr;
+    for (const dns::forward_rule& r : m_rules)
+        if (!r.to.empty() && (r.zone.size() <= 1 || dns::is_subdomain(name, r.zone)) && (!best || r.zone.size() > best->zone.size()))
+            best = &r;
+    if (best)
+    {
+        out = best->to[m_next % best->to.size()];
+        return true;
+    }
+    if (m_forwarders.empty())
+        return false;
+    out = dns::server{};
+    out.addr = m_forwarders[m_next % m_forwarders.size()];
+    out.len = len_of(out.addr);
+    return true;
+}
+
+dns::upstream_pool& stub_dns::pool()
+{
+    if (!m_pool)
+        m_pool = std::make_unique<dns::upstream_pool>(
+            m_loop, m_handler, [this](uint64_t ticket, std::string_view answer) { tcp_answered(ticket, answer); });
+    return *m_pool;
 }
 
 void stub_dns::query(net::udp_port& from, std::string_view bytes)
@@ -609,12 +777,45 @@ size_t stub_dns::answer(std::string_view bytes, uint8_t* buf, size_t cap, bool& 
 
 void stub_dns::forward(net::udp_port& from, std::string_view bytes)
 {
-    if (m_forwarders.empty() || m_pending.size() >= most_pending || bytes.size() < dns::header_len)
+    dns::query_view v;
+    dns::server chosen;
+    if (m_pending.size() >= most_pending || bytes.size() < dns::header_len ||
+        dns::read_query(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), v) != dns::query_verdict::ok ||
+        !server_for(v.name(), chosen))
     {
         ++c.forward_failed;
         return;
     }
-    const sockaddr_storage& to = m_forwarders[m_next % m_forwarders.size()];
+    if (chosen.kind != dns::upstream_kind::plain)
+    {
+        // A server asked over TLS or HTTPS: the question goes on the pool's connection, the answer back as a datagram.
+        if (m_tcp_pending.size() >= most_pending)
+        {
+            ++c.forward_failed;
+            return;
+        }
+        std::string q(bytes);
+        for (int tries = 0; tries < 4; ++tries)
+        {
+            uint16_t own = 0;
+            if (!random_bytes(&own, sizeof own))
+                break;
+            dns::wr16(reinterpret_cast<uint8_t*>(q.data()), own);
+            const uint64_t ticket = m_next++;
+            if (!pool().send(ticket, chosen, reinterpret_cast<const uint8_t*>(q.data()), q.size()))
+                continue;
+            tcp_pending& p = m_tcp_pending[ticket];
+            p.client_id = dns::rd16(reinterpret_cast<const uint8_t*>(bytes.data()));
+            p.asked_ms = wall::now_ms();
+            p.query = std::string(bytes);
+            p.listen = &from;
+            p.from = from.from;
+            return;
+        }
+        ++c.forward_failed;
+        return;
+    }
+    const sockaddr_storage& to = chosen.addr;
     std::string why;
     auto io = net::open_udp(to, len_of(to), true, 4096, why);
     uint16_t id = 0;
@@ -641,6 +842,7 @@ void stub_dns::forward(net::udp_port& from, std::string_view bytes)
             return;
         std::string back(answer);
         dns::wr16(reinterpret_cast<uint8_t*>(back.data()), it->second.client_id);
+        harvest(back);
         if (::sendto(it->second.listen->fd, back.data(), back.size(), MSG_DONTWAIT,
                      reinterpret_cast<const sockaddr*>(&it->second.client), len_of(it->second.client)) > 0)
             ++c.forwarded;
@@ -677,7 +879,7 @@ void stub_dns::tick(int64_t now_ms)
         {
             ++c.forward_failed;
             m_pool->cancel(it->first);
-            if (const auto cit = m_clients.find(it->second.client); cit != m_clients.end())
+            if (const auto cit = m_clients.find(it->second.client); !it->second.listen && cit != m_clients.end())
             {
                 if (cit->second->asked)
                     --cit->second->asked;

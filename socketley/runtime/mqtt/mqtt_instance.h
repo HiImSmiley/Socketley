@@ -40,6 +40,10 @@ public:
     std::string_view get_routes() const { return m_routes; }
     void set_anonymous(bool on) { m_anonymous = on; }
     bool get_anonymous() const { return m_anonymous; }
+    // --auth mesh:<node>[/<selector>]: a client that gives no password is who its address is in that mesh node's
+    // network, its user or, for a tagged node, its name.
+    void set_auth(std::string_view spec) { m_auth = std::string(spec); }
+    std::string_view get_auth() const { return m_auth; }
     // The port browsers reach it on over WebSocket, 0 for none.
     void set_ws_port(uint16_t p) { m_ws_port = p; }
     uint16_t get_ws_port() const { return m_ws_port; }
@@ -92,6 +96,7 @@ public:
 
 private:
     std::string m_users;
+    std::string m_auth;
     std::string m_idp;
     std::string m_idp_audience;
     std::string m_acl;

@@ -152,5 +152,18 @@ check "a rejected route is taken out of the node's table, and its rule with it" 
 check "the audit log holds the offer, the approval and the rejection" \
     '"$BIN" home audit | grep -q "route.offer" && "$BIN" home audit | grep -q "route.approve" && "$BIN" home audit | grep -q "route.reject"' "$("$BIN" home audit 2>&1 | grep route)"
 
+# ─── the network's names for the LAN's devices ───
+# A resolver on the router that answers its LAN, with the mesh's members among its names (--recursion lan,mesh): a
+# device that runs nothing of the mesh asks its router for a member by name.
+if command -v dig >/dev/null 2>&1; then
+    cli1 create dns names -p 53 --bind 192.168.10.1 --recursion lan,mesh --shards 1 -s >/dev/null 2>&1
+    got=""
+    for _ in $(seq 1 100); do got=$(inl dig +time=1 +tries=1 +short @192.168.10.1 laptop.home.internal 2>/dev/null); [ "$got" = "$AL" ] && break; sleep 0.2; done
+    check "a device of the LAN asks the router's resolver for a member's name and is given its mesh address" '[ "$got" = "$AL" ]' \
+        "got '$got', want $AL; $(grep -i "names\|dns" "$T1/daemon.log" | tail -3)"
+    st=$(inl dig +time=2 +tries=1 @192.168.10.1 nosuch.home.internal 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
+    check "and a name no member has is said not to be" '[ "$st" = NXDOMAIN ]' "$st"
+fi
+
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

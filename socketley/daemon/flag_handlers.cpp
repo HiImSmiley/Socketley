@@ -101,14 +101,29 @@ static bool refuse_client_flag_elsewhere(const runtime_instance* instance,
 // the common create and edit parsers dispatch to it.
 static int parse_listen_flag(runtime_instance* rt, const parsed_args& pa, size_t& i);
 
-// `--bind address`, the IPv4 address the port is bound on alone, 0.0.0.0 for every address again.
+// `--bind address`, the IPv4 address the port is bound on alone, 0.0.0.0 for every address again; or mesh:<node>, the
+// address a mesh node of this machine has in its network.
 static int apply_bind_address(runtime_instance* instance, std::string_view address)
 {
     in_addr a{};
     const std::string text(address);
+    if (address.starts_with("mesh:"))
+    {
+        const std::string_view node = address.substr(5);
+        if (node.empty() || instance->get_type() == runtime_mesh ||
+            node.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string_view::npos ||
+            node.find("..") != std::string_view::npos)
+        {
+            flag_out() << "invalid listen address \"" << text << "\": mesh:<node> names a mesh node of this machine, "
+                       << "and is another runtime's to bind, not a mesh runtime's own\n";
+            return 1;
+        }
+        instance->set_bind_address(text);
+        return 0;
+    }
     if (::inet_pton(AF_INET, text.c_str(), &a) != 1)
     {
-        flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1\n";
+        flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1, or mesh:<node>\n";
         return 1;
     }
     // A metrics runtime keeps 0.0.0.0 as given, since its API unset is loopback alone.
@@ -1231,7 +1246,7 @@ static int parse_proxy_gate_flag(proxy_instance* proxy, const parsed_args& pa, s
                 proxy->set_auth("");
                 return 0;
             }
-            if (const std::string why = proxy_auth::spec_error(spec); !why.empty())
+            if (const std::string why = request_auth::spec_error(spec); !why.empty())
             {
                 flag_out() << why << "\n";
                 return 1;
@@ -2577,6 +2592,12 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
                         [&](std::string_view v) { ms->set_udp_relay(v); });
         case fnv1a("--region"):
             return text("--region", "where the relay stands, such as fra", [&](std::string_view v) { ms->set_region(v); });
+        case fnv1a("--flow-logs"):
+            ms->set_flow_logs(true);
+            return 0;
+        case fnv1a("--exit-node-lan"):
+            ms->set_exit_node_lan(true);
+            return 0;
         case fnv1a("--advertise-exit-node"):
             ms->set_advertise_exit_node(true);
             return 0;
@@ -2614,6 +2635,19 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--hub"):
             return text("--hub", "the host:port static members reach this node at",
                         [&](std::string_view v) { ms->set_hub(v); });
+        // Where the nodes' stubs send names that are not the network's: the resolver's own value format.
+        case fnv1a("--forward"):
+        {
+            std::vector<socketley::dns::forward_rule> rules;
+            std::string why;
+            if (next.empty() || !socketley::dns::parse_forward(next, 53, rules, why))
+            {
+                flag_out() << (why.empty() ? std::string("--forward requires [zone=]host[:port], comma-separated") : why) << "\n";
+                return 1;
+            }
+            ms->set_forward(pa.args[++i]);
+            return 0;
+        }
         // Who may reach which device, a Tailscale policy file read again when it changes.
         case fnv1a("--acl"):
             if (next.empty() || next.front() != '/')
@@ -3791,6 +3825,15 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
                         &mqtt_instance::set_routes);
         case fnv1a("--anonymous"):
             mq->set_anonymous(true);
+            return 0;
+        // Who a client's address is in a mesh node's network, taken as its user.
+        case fnv1a("--auth"):
+            if (next.empty() || next.starts_with("--"))
+            {
+                flag_out() << "--auth requires mesh:<node>[/<selector>]\n";
+                return 1;
+            }
+            mq->set_auth(pa.args[++i]);
             return 0;
         // A second port, for browsers, speaking MQTT inside WebSocket.
         case fnv1a("--ws"):

@@ -16,7 +16,7 @@
 #include <unistd.h>
 
 #include "../../shared/http/session_verifier.h"
-#include "../proxy/proxy_auth.h"
+#include "../../shared/http/request_auth.h"
 #include "../../shared/crypto/enrollment.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/http/request_head.h"
@@ -244,7 +244,7 @@ leg_hooks::leg_hooks(tunnel_run& r, std::string a, service sv)
     if (svc.http)
         for (const std::string_view method : auth_methods(svc.auth))
         {
-            auth.push_back(std::make_unique<proxy_auth>());
+            auth.push_back(std::make_unique<request_auth>());
             auth.back()->configure(method, r.m_owner.get_name());
         }
 }
@@ -1090,7 +1090,7 @@ void tunnel_run::reload_agents()
             std::string bad;
             for (const std::string_view method : s.http ? auth_methods(s.auth) : std::vector<std::string_view>{})
                 if (bad.empty())
-                    bad = proxy_auth::spec_error(method);
+                    bad = request_auth::spec_error(method);
             if (!bad.empty())
             {
                 LOG_WARN(("tunnel " + std::string(m_owner.get_name()) + ": the service " + s.name + " of " + a.name +
@@ -1212,7 +1212,7 @@ void tunnel_run::join_by_person(const std::shared_ptr<http::server_conn>& c, std
         if (s.http && s.auth.empty())
             s.auth = "idp:" + std::string(m_owner.get_idp());
         for (const std::string_view method : s.http ? auth_methods(s.auth) : std::vector<std::string_view>{})
-            if (const std::string bad = proxy_auth::spec_error(method); !bad.empty())
+            if (const std::string bad = request_auth::spec_error(method); !bad.empty())
             {
                 refuse_front(c, 400, s.name + ": " + bad);
                 return;
@@ -1470,7 +1470,7 @@ std::string tunnel_run::begin_share(const std::string& sub, const std::string& w
             name.clear();
     }
     service sv{true, false, name, 0, {}, open ? std::string() : "idp:" + std::string(m_owner.get_idp())};
-    std::string err = name.empty() ? "no free name was found" : open ? std::string() : proxy_auth::spec_error(sv.auth);
+    std::string err = name.empty() ? "no free name was found" : open ? std::string() : request_auth::spec_error(sv.auth);
     const std::string sock = name.empty() ? std::string() : service_socket(m_owner.get_name(), name);
     if (err.empty())
         err = service_socket_refusal(m_owner.get_name(), sock);
@@ -1625,11 +1625,11 @@ void tunnel_run::gate(leg_hooks& h, const std::shared_ptr<leg>& g)
         const std::string_view host = http_request_field(head, "host", host_fields);
         // The entrance on this machine is the only one that reaches a service's socket, and it is believed; refused
         // by every method, a browser is sent to sign in where one of them would send it.
-        proxy_auth::request_verdict v;
+        request_auth::request_verdict v;
         v.pass = h.auth.empty();
         for (const auto& a : h.auth)
         {
-            proxy_auth::request_verdict one = a->decide(head, "127.0.0.1", false, line.substr(0, sp1),
+            request_auth::request_verdict one = a->decide(head, "127.0.0.1", false, line.substr(0, sp1),
                                                         target.substr(0, target.find('?')),
                                                         host_fields == 1 ? host : std::string_view());
             if (one.pass || v.status.empty() || one.status.starts_with("302"))

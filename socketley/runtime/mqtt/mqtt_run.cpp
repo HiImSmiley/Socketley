@@ -223,6 +223,15 @@ bool mqtt_run::start(std::string& why)
         m_idp->configure(m_owner.get_idp(), m_owner.get_idp_audience());
     }
     m_users.set_path(std::string(m_owner.get_users()));
+    if (const std::string_view auth = m_owner.get_auth(); auth.starts_with("mesh:"))
+    {
+        const std::string_view rest = auth.substr(5);
+        const size_t slash = rest.find('/');
+        m_mesh = std::make_unique<socketley::net::mesh_whois>(rest.substr(0, slash));
+        m_mesh_selector = slash == std::string_view::npos ? std::string() : std::string(rest.substr(slash + 1));
+        std::string unread;
+        if (!m_mesh->refresh(unread)) {}
+    }
     m_acl.set_path(std::string(m_owner.get_acl()));
     m_routes = std::make_unique<route_table>();
     if (const std::string path(m_owner.get_routes()); !path.empty())
@@ -331,6 +340,7 @@ bool mqtt_run::open_listener(listener& l, uint16_t port, bool ws, std::string& w
     a.sin_family      = AF_INET;
     a.sin_addr.s_addr = m_owner.bind_in_addr();
     a.sin_port        = htons(port);
+    m_owner.prepare_bind(l.fd);
     if (::bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
@@ -1340,6 +1350,9 @@ void mqtt_run::refresh_files()
     why.clear();
     if (!m_acl.refresh([](acl_rules& t, std::string_view text, std::string& w) { return t.parse(text, w); }, why))
         LOG_WARN(("mqtt " + std::string(m_owner.get_name()) + ": " + why + "; the rules read before are kept").c_str());
+    why.clear();
+    if (m_mesh && !m_mesh->refresh(why) && !why.empty())
+        LOG_WARN(("mqtt " + std::string(m_owner.get_name()) + ": --auth mesh: " + why + "; who was who before is kept").c_str());
 }
 
 // ── The snapshot ────────────────────────────────────────────────────────────
@@ -1519,6 +1532,18 @@ void mqtt_run::authenticate(const auth_ask& ask, std::function<void(auth_answer)
         missed();
         finish(false, reason::bad_user_or_password, {});
         return;
+    }
+    // No password: over a mesh, the client is who its address is there -- its user, or a tagged node's own name.
+    if (m_mesh)
+    {
+        socketley::ip_block at;
+        const socketley::net::mesh_identity* who =
+            socketley::ip_block::parse(ask.peer.substr(0, ask.peer.rfind(':')), at) ? m_mesh->lookup(at) : nullptr;
+        if (who && who->is(m_mesh_selector))
+        {
+            finish(true, reason::success, who->user.empty() ? who->name : who->user);
+            return;
+        }
     }
     if (m_owner.get_anonymous())
     {

@@ -93,7 +93,7 @@ constexpr std::string_view reserved_keys[] = {
     "domain", "bind", "acme", "acme-email", "acme_email", "acme_domains", "upstream", "master-pw", "send-to",
     "http-cache", "tls_offloaded", "mesh_wired", "companion_path",
     "prefixes", "key_expiry", "device_approval", "interface", "mtu", "tags", "hub", "stun", "no_dns", "advertise_routes", "accept_routes", "no_snat",
-    "advertise_exit_node", "exit_node", "region", "udp_relay",
+    "advertise_exit_node", "exit_node", "exit_node_lan", "flow_logs", "region", "udp_relay",
     // The stream's.
     "users", "acl", "dir", "keep", "fsync", "fsync_interval", "max_bytes", "max_packet", "web", "routes", "anonymous", "keys", "idp", "idp_audience", "origins", "group_delay", "dns",
     "tier_cache", "nats", "client_metrics", "scrub", "amqp",

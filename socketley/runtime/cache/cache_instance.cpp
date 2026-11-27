@@ -1,3 +1,4 @@
+#include "../../shared/net/mesh_whois.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
 #include "cache_instance.h"
@@ -344,6 +345,9 @@ void cache_instance::pool_release(std::unique_ptr<client_connection> conn)
     }
     conn->tls_state = tls_conn_none;
     conn->tls_peer_closed = false;
+    conn->mesh_peer = false;
+    conn->mesh_plain = false;
+    conn->first_read_seen = false;
     conn->tls_kernel = false;
 
     // A struct only goes back into the pool once the ring is finished with it,
@@ -512,6 +516,7 @@ bool cache_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     addr.sin_addr.s_addr = bind_in_addr();
     addr.sin_port = htons(port);
 
+    prepare_bind(fd);
     if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
     {
         LOG_ERROR(("cache: port " + std::to_string(port) + " could not be bound: " +
@@ -693,7 +698,13 @@ bool cache_instance::setup(event_loop& loop)
         // The configuration gate has already refused --replicate here on every
         // path, and this is the belt to that braces, because setup() is what
         // actually dials the leader.
-        if (m_repl_role == repl_follower && !m_replicate_target.empty())
+        // A leader named by its address in a mesh a node of this machine runs is the exception: that link is
+        // WireGuard's, encrypted and from a peer whose address is its identity.
+        const bool over_mesh = socketley::net::outside_mesh(m_replicate_target).empty();
+        if (m_repl_role == repl_follower && !m_replicate_target.empty() && over_mesh)
+            LOG_INFO(("cache \"" + std::string(get_name()) + "\": the replication link to " + m_replicate_target +
+                      " goes through the mesh, which encrypts it").c_str());
+        if (m_repl_role == repl_follower && !m_replicate_target.empty() && !over_mesh)
         {
             LOG_ERROR("cache: --tls encrypts this cache's own listener, and the "
                       "replication link to its leader is dialled in cleartext -- "
@@ -1805,6 +1816,12 @@ bool cache_instance::adopt_client(int client_fd, bool from_cluster, bool from_un
             m_kernel_tls = false;
         ptr->tls_state = tls_conn_handshake;
         ptr->handshake_since = std::chrono::steady_clock::now();
+        // A follower of a mesh's dials without TLS, WireGuard being its encryption; whether this is one is seen at
+        // its first byte.
+        sockaddr_storage from{};
+        socklen_t from_len = sizeof from;
+        ptr->mesh_peer = !from_unix && ::getpeername(client_fd, reinterpret_cast<sockaddr*>(&from), &from_len) == 0 &&
+                         socketley::net::on_running_mesh(reinterpret_cast<const sockaddr*>(&from));
     }
 
     // Initialize rate limiting
@@ -2082,6 +2099,35 @@ void cache_instance::rearm_cluster_accept()
 {
     rearm_accept_on(m_cluster_listen_fd, m_cluster_accept.get(),
                     m_cluster_multishot_active);
+}
+
+// The first bytes of a connection a mesh's address made to a TLS listener: a TLS record begins a handshake (22); what
+// does not is a follower's `replicate`, which the mesh encrypts, and the connection goes on without a session.
+void cache_instance::mesh_first_read(client_connection* conn, const char* data, size_t len)
+{
+    if (SOCKETLEY_LIKELY(!conn->mesh_peer) || conn->first_read_seen || len == 0)
+        return;
+    conn->first_read_seen = true;
+    if (!conn->ssl || static_cast<uint8_t>(data[0]) == 22)
+        return;
+    tls_context::free_ssl(conn->ssl);
+    conn->ssl = nullptr;
+    conn->tls_state = tls_conn_none;
+    conn->mesh_plain = true;
+    LOG_INFO(("cache \"" + std::string(get_name()) + "\": a connection from a mesh address speaks no TLS; only a "
+              "follower's replicate is taken on it").c_str());
+}
+
+// Whether `line`'s command is `replicate`, whatever its case.
+static bool is_replicate(std::string_view line)
+{
+    static constexpr std::string_view word = "replicate";
+    if (line.size() < word.size())
+        return false;
+    for (size_t i = 0; i < word.size(); ++i)
+        if ((line[i] | 0x20) != word[i])
+            return false;
+    return line.size() == word.size() || line[word.size()] == ' ' || line[word.size()] == '\r';
 }
 
 // Ciphertext in and plaintext into conn->partial, one call per read
@@ -2728,6 +2774,7 @@ void cache_instance::handle_read(struct io_uring_cqe* cqe, io_request* req)
         // and what stays here is where the bytes go -- with the buffer
         // returned inside the helper whatever the session made of it.
         m_loop->for_each_cqe_buf(BUF_GROUP_ID, cqe, [&](char* p, uint32_t n) {
+            mesh_first_read(conn, p, n);
             if (SOCKETLEY_UNLIKELY(conn->ssl != nullptr))
                 tls_feed(conn, p, static_cast<size_t>(n));
             else
@@ -2736,7 +2783,7 @@ void cache_instance::handle_read(struct io_uring_cqe* cqe, io_request* req)
         SKL_TRACE_ADD(conn, bytes_read, cqe->res);
         SKL_TRACE_ADD(conn, reads, 1);
     }
-    else if (SOCKETLEY_UNLIKELY(conn->ssl != nullptr))
+    else if (mesh_first_read(conn, conn->read_buf.get(), static_cast<size_t>(cqe->res)); SOCKETLEY_UNLIKELY(conn->ssl != nullptr))
     {
         tls_feed(conn, conn->read_buf.get(), static_cast<size_t>(cqe->res));
         SKL_TRACE_ADD(conn, bytes_read, cqe->res);
@@ -6194,6 +6241,13 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
 {
     if (SOCKETLEY_UNLIKELY(line.empty()))
         return;
+    // What the mesh let in without TLS on this TLS listener is a follower, and asks for the stream alone.
+    if (SOCKETLEY_UNLIKELY(conn->mesh_plain) && !is_replicate(line))
+    {
+        conn->response_buf.append("error: this cache speaks TLS; without it only a follower's replicate is taken, over a mesh\n");
+        conn->quit_after_flush = true;
+        return;
+    }
 
     // A fenced replica answers no client at all, reads included, since a partitioned one is the stale copy.
     if (SOCKETLEY_UNLIKELY(m_fenced) && conn->fd >= 0)
@@ -9888,6 +9942,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     m_store.settle_tables();
     if (SOCKETLEY_UNLIKELY(argc == 0))
         return;
+    if (SOCKETLEY_UNLIKELY(conn->mesh_plain) && !is_replicate(args[0]))
+    {
+        resp::encode_error_code_into(conn->response_buf,
+            "ERR this cache speaks TLS; without it only a follower's replicate is taken, over a mesh");
+        conn->quit_after_flush = true;
+        return;
+    }
 
     if (SOCKETLEY_UNLIKELY(m_fenced) && conn->fd >= 0)
     {
@@ -14023,7 +14084,9 @@ void cache_instance::handle_replicate_request(client_connection* conn, std::stri
     // decide because promotion happens when a client asks -- and follower_conn
     // writes raw bytes around the record layer, which would put the whole
     // dataset in the clear.
-    if (m_tls)
+    // A follower that came over a mesh without TLS is the one case where it does not: WireGuard encrypts that
+    // connection, and its address is a member's.
+    if (m_tls && !conn->mesh_plain)
     {
         conn->response_buf.append(
             "error: this cache terminates TLS on its listener and replication is "
@@ -14031,6 +14094,8 @@ void cache_instance::handle_replicate_request(client_connection* conn, std::stri
             "cleartext\n", 143);
         return;
     }
+    if (m_tls)
+        LOG_INFO(("cache \"" + std::string(get_name()) + "\": a follower replicates over the mesh, which encrypts the link").c_str());
 
     // A replica of a cluster cache is a source only while it is the primary and holds its lease, so a follower that
     // dialled it a moment too early, or a fenced primary, is told so and dials again.

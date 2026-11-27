@@ -1,11 +1,15 @@
 #include "metrics_scrape.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+
+#include <arpa/inet.h>
 
 #include "metrics_query.h"
 #include "metrics_time.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/net/mesh_whois.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -49,9 +53,12 @@ bool same(const target_config& a, const target_config& b)
 
 }   // namespace
 
-bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why)
+bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why,
+                   bool* mesh_lines)
 {
     out.clear();
+    if (mesh_lines)
+        *mesh_lines = false;
     for (const auto& line : socketley::split_target_lines(text))
     {
         const auto refuse = [&](std::string w) {
@@ -68,7 +75,31 @@ bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<
             if (o.name == t.name)
                 return refuse("the target " + t.name + " is named twice");
         t.url.assign(line.fields[1]);
-        if (std::string bad; !socketley::parse_http_url(t.url, t.where, bad))
+        // mesh:<node>/<selector>:<port>[/path]: read whole here, its members found once the line's options are.
+        std::string mesh_node, mesh_selector, mesh_tail;
+        if (t.url.starts_with("mesh:"))
+        {
+            const std::string_view rest = std::string_view(t.url).substr(5);
+            const size_t slash = rest.find('/');
+            if (slash == std::string_view::npos || slash == 0)
+                return refuse(t.url + ": a mesh target is mesh:<node>/<selector>:<port>[/path]");
+            mesh_node = std::string(rest.substr(0, slash));
+            std::string_view sel = rest.substr(slash + 1);
+            const size_t path = sel.find('/');
+            const std::string_view tail_path = path == std::string_view::npos ? std::string_view("/metrics") : sel.substr(path);
+            sel = sel.substr(0, path);
+            const size_t colon = sel.rfind(':');
+            uint32_t port = 0;
+            if (colon == std::string_view::npos || colon + 1 == sel.size() ||
+                std::from_chars(sel.data() + colon + 1, sel.data() + sel.size(), port).ptr != sel.data() + sel.size() ||
+                port == 0 || port > 65535 || colon == 0 || mesh_node.find("..") != std::string::npos)
+                return refuse(t.url + ": a mesh target is mesh:<node>/<selector>:<port>[/path]");
+            mesh_selector = std::string(sel.substr(0, colon));
+            mesh_tail = ":" + std::to_string(port) + std::string(tail_path);
+            if (mesh_lines)
+                *mesh_lines = true;
+        }
+        else if (std::string bad; !socketley::parse_http_url(t.url, t.where, bad))
             return refuse(t.url + ": " + bad);
         t.every_ms = default_every_ms;
         for (size_t i = 2; i < line.fields.size(); ++i)
@@ -110,6 +141,39 @@ bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<
         for (size_t i = 1; i < t.labels.size(); ++i)
             if (t.labels[i].name == t.labels[i - 1].name)
                 return refuse("the label " + t.labels[i].name + " is given twice");
+        if (!mesh_node.empty())
+        {
+            // Every member the selector names, as the node's whois says them now; a node that is not running names none.
+            std::string whois, unread;
+            socketley::net::whois_table table;
+            if (!socketley::read_file(socketley::net::whois_path(mesh_node), whois, {.missing_ok = true}, nullptr) ||
+                whois.empty() || !socketley::net::parse_whois(whois, table, unread))
+                continue;
+            std::vector<std::pair<std::string, std::string>> members;
+            for (const auto& [key, id] : table.by_address)
+                if (key.size() == 4 && id.is(mesh_selector) && !id.name.empty())
+                {
+                    char buf[INET_ADDRSTRLEN] = {};
+                    ::inet_ntop(AF_INET, key.data(), buf, sizeof buf);
+                    members.emplace_back(id.name, buf);
+                }
+            std::sort(members.begin(), members.end());
+            for (const auto& [member, address] : members)
+            {
+                target_config one = t;
+                one.name = t.name + "-" + member;
+                one.url = "http://" + address + mesh_tail;
+                std::string bad;
+                if (!socketley::valid_target_name(one.name) || !socketley::parse_http_url(one.url, one.where, bad) ||
+                    std::any_of(out.begin(), out.end(), [&](const target_config& o) { return o.name == one.name; }))
+                    continue;
+                if (std::none_of(one.labels.begin(), one.labels.end(), [](const label& l) { return l.name == "node"; }))
+                    one.labels.push_back({"node", member});
+                std::sort(one.labels.begin(), one.labels.end(), [](const label& a, const label& b) { return a.name < b.name; });
+                out.push_back(std::move(one));
+            }
+            continue;
+        }
         out.push_back(std::move(t));
     }
     return true;
@@ -188,7 +252,7 @@ bool scraper::configure(std::string path, int64_t default_every_ms, std::string&
     if (!socketley::read_file(m_path, text, {.missing_ok = false, .max_bytes = 1u << 20}, &why))
         return false;
     std::vector<target_config> cfgs;
-    if (!parse_targets(text, default_every_ms, cfgs, why))
+    if (!parse_targets(text, default_every_ms, cfgs, why, &m_mesh_lines))
     {
         why = m_path + ": " + why;
         return false;
@@ -254,12 +318,18 @@ void scraper::refresh(int64_t default_every_ms)
     if (m_path.empty())
         return;
     const auto st = socketley::file_stamp::of(m_path);
-    if (m_stamp && *m_stamp == st)
+    // A file that names a mesh's members is read again every half minute too: who they are changes without it.
+    const int64_t now_ms = wall::now_ms_coarse();
+    const bool members_due = m_mesh_lines && now_ms - m_mesh_looked_ms >= 30'000;
+    if (m_stamp && *m_stamp == st && !members_due)
         return;
+    m_mesh_looked_ms = now_ms;
+    const size_t before = m_targets.size();
+    const bool quiet = m_stamp && *m_stamp == st;
     std::string why;
     if (!configure(m_path, default_every_ms, why))
         LOG_ERROR(("metrics " + m_owner + ": " + why + "; the targets before are kept").c_str());
-    else
+    else if (!quiet || m_targets.size() != before)
         LOG_INFO(("metrics " + m_owner + ": " + std::to_string(m_targets.size()) + " target(s) from " + m_path).c_str());
 }
 

@@ -13,6 +13,10 @@
 #   * an answer the server cut short lost: the stub deaf on TCP 53, or passing nothing on over TCP, so the client that
 #     asks again over TCP, as every resolver does on TC, has no answer; an answer of 3000 bytes cut at a read's size
 #   * a question over TCP left hanging when the server is gone, rather than answered SERVFAIL
+#   * the coordination's --forward not reaching the nodes, or not applied: a zone's names not sent to the zone's
+#     server, a server for every name not asked, resolved not told the zone or that the interface answers all names
+#   * an edit of --forward needing a restart of the coordination or of a node
+#   * a name an admin gave an address not answered, kept after it was taken away, or a member's name overwritten
 #   * resolved not told the interface's server, its domain and no default route, or told on --no-dns
 #   * a resolvectl that fails taken as done: the node saying it was told
 #   * a rename not followed: the new name not answered
@@ -51,10 +55,15 @@ command -v dig >/dev/null 2>&1 || { echo "  SKIP: dig is needed to ask the stub"
 
 daemon_isolate meshdns
 T=$SOCKETLEY_TMPD
-PC=$((SL_PORT_BASE + 1980)); PF=$((SL_PORT_BASE + 1981))
+PC=$((SL_PORT_BASE + 1980)); PF=$((SL_PORT_BASE + 1981)); PF2=$((SL_PORT_BASE + 1982)); PF3=$((SL_PORT_BASE + 1983))
 unset SOCKETLEY_CONFIG
 python3 "$HERE/lib_fake_dns.py" "$PF" 0 tcponly ext.example=192.0.2.5 "big.example=TXT:$(printf 'x%.0s' $(seq 1 3000))" >/dev/null 2>&1 &
 FAKE=$!
+# The server of a zone of the company's, and one for every name, which the coordination names with --forward.
+python3 "$HERE/lib_fake_dns.py" "$PF2" 0 normal host.corp.example=192.0.2.77 >/dev/null 2>&1 &
+FAKE2=$!
+python3 "$HERE/lib_fake_dns.py" "$PF3" 0 normal other.example=192.0.2.88 host.corp.example=192.0.2.99 >/dev/null 2>&1 &
+FAKE3=$!
 printf 'nameserver 127.0.0.1\noptions port:%s\n' "$PF" > "$T/resolv.conf"
 cat > "$T/resolvectl" <<EOF
 #!/bin/sh
@@ -63,11 +72,17 @@ case "\$*" in *sl-b*) exit 1 ;; esac
 exit 0
 EOF
 chmod +x "$T/resolvectl"
-trap 'kill $FAKE 2>/dev/null; daemon_stop' EXIT
+trap 'kill $FAKE $FAKE2 $FAKE3 2>/dev/null; daemon_stop' EXIT
 SOCKETLEY_RESOLV_CONF="$T/resolv.conf" SOCKETLEY_RESOLVECTL="$T/resolvectl" daemon_start "$BIN"
 
-"$BIN" create mesh home --mode control -p "$PC" -s >/dev/null 2>&1
+out=$("$BIN" create mesh bad --mode control -p "$PC" --forward "corp.example=not-an-address" 2>&1); rc=$?
+"$BIN" remove bad >/dev/null 2>&1
+check "--forward that names no server is refused, saying what it takes" '[ "$rc" -ne 0 ] && [[ "$out" == *"--forward requires [zone=]host[:port]"* ]]' "rc $rc: $out"
+"$BIN" create mesh home --mode control -p "$PC" --forward "corp.example=127.0.0.1:$PF2" -s >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn "sport = :$PC" | grep -q LISTEN && break; sleep 0.1; done
+out=$("$BIN" create mesh bad --mode node --to "http://127.0.0.1:$PC" --join k.s.k --forward 9.9.9.9 2>&1); rc=$?
+"$BIN" remove bad >/dev/null 2>&1
+check "--forward at a node is refused: the coordination says where names go" '[ "$rc" -ne 0 ] && [[ "$out" == *"--forward is a coordination"* ]]' "rc $rc: $out"
 K=$("$BIN" home key create --reusable 2>&1)
 "$BIN" create mesh a --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname a -p 41671 -s >/dev/null 2>&1
 "$BIN" create mesh b --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname b -p 41672 -s >/dev/null 2>&1
@@ -104,7 +119,7 @@ check "and the node counts what it was asked over TCP" '[ "${tcp:-0}" -ge 3 ]' "
 told=""
 for _ in $(seq 1 50); do grep -q "default-route sl-a false" "$T/resolvectl.log" 2>/dev/null && told=1 && break; sleep 0.1; done
 check "resolved is given a's server, its domain, and no default route" \
-    '[ -n "$told" ] && grep -qx "dns sl-a $AA .*" "$T/resolvectl.log" && grep -qx "domain sl-a home.internal" "$T/resolvectl.log"' \
+    '[ -n "$told" ] && grep -qx "dns sl-a $AA .*" "$T/resolvectl.log" && grep -qx "domain sl-a home.internal ~corp.example" "$T/resolvectl.log"' \
     "$(cat "$T/resolvectl.log" 2>&1)"
 check "and a says so" '"$BIN" stats a | grep -q "^resolved:told: sl-a answers \*.home.internal"' "$("$BIN" stats a | grep resolved)"
 for _ in $(seq 1 100); do "$BIN" stats b 2>/dev/null | grep -q "^resolved:not told" && break; sleep 0.1; done
@@ -117,6 +132,42 @@ check "and its stub answers all the same" '[ "$(dig +time=2 +tries=1 +short "@$A
 check "mesh status says where names are answered" '"$BIN" mesh status --node a | grep -q "^# dns \*.home.internal answered on $AA"' \
     "$("$BIN" mesh status --node a 2>&1 | head -4)"
 
+# ─── names the coordination names servers for ───
+check "a name of a zone the coordination names a server for goes to that server" '[ "$(q host.corp.example)" = 192.0.2.77 ]' \
+    "$(q host.corp.example); $("$BIN" stats a | grep dns_ | tr '\n' ' ')"
+check "over TCP too" '[ "$(q +tcp host.corp.example)" = 192.0.2.77 ]' "$(q +tcp host.corp.example)"
+check "and the node says the rules it was given" '[ "$("$BIN" stats a | sed -n "s/^dns_forward://p")" = "corp.example=127.0.0.1:$PF2" ]' \
+    "$("$BIN" stats a | grep dns_forward)"
+check "a name of no such zone still goes to the server resolv.conf named" '[ "$(q other.example)" = "" ] && [ "$(q ext.example)" = 192.0.2.5 ]' \
+    "other: $(q other.example); ext: $(q ext.example)"
+# A server with no zone before it is the one for every name; one after a zone's would be that zone's second.
+out=$("$BIN" edit home --forward "127.0.0.1:$PF3,corp.example=127.0.0.1:$PF2" 2>&1); rc=$?
+all=""
+for _ in $(seq 1 80); do [ "$(q other.example)" = 192.0.2.88 ] && all=1 && break; sleep 0.1; done
+check "an edit that names a server for every other name reaches the nodes: other names go there now" '[ "$rc" -eq 0 ] && [ -n "$all" ]' \
+    "rc $rc: $out; $(q other.example); $("$BIN" stats a | grep dns_forward)"
+check "while the zone's names keep going to the zone's server" '[ "$(q host.corp.example)" = 192.0.2.77 ]' "$(q host.corp.example)"
+told=""
+for _ in $(seq 1 50); do grep -qx "default-route sl-a true" "$T/resolvectl.log" 2>/dev/null && told=1 && break; sleep 0.1; done
+check "and resolved is told the interface answers every name" \
+    '[ -n "$told" ] && grep -qx "domain sl-a home.internal ~corp.example ~\." "$T/resolvectl.log"' "$(tail -4 "$T/resolvectl.log" 2>&1)"
+check "c with --no-dns is still left as it is" '! grep -q sl-c "$T/resolvectl.log"' "$(grep sl-c "$T/resolvectl.log")"
+
+# ─── a name an admin gives an address that is no member's ───
+out=$("$BIN" home dns-record add printer 192.168.10.20 2>&1); rc=$?
+"$BIN" home dns-record add printer fd00::20 >/dev/null 2>&1
+until_answer printer.home.internal A 192.168.10.20; r=$?
+check "dns-record add: the name is answered by every node's stub" '[ "$rc" -eq 0 ] && [ $r -eq 0 ] && [ "$(q printer.home.internal AAAA)" = fd00::20 ]' \
+    "rc $rc: $out; $(q printer.home.internal); $(q printer.home.internal AAAA)"
+check "and listed" '[ "$("$BIN" home dns-record list | grep -cP "^printer\t")" = 2 ]' "$("$BIN" home dns-record list 2>&1)"
+out=$("$BIN" home dns-record add a 192.168.10.21 2>&1); rc=$?
+check "a member's name is not given away" '[ "$rc" -ne 0 ] && [[ "$out" == *"is a node"* ]]' "rc $rc: $out"
+"$BIN" home dns-record del printer fd00::20 >/dev/null 2>&1
+"$BIN" home dns-record del printer >/dev/null 2>&1
+gone=""
+for _ in $(seq 1 50); do [ -z "$(q printer.home.internal)" ] && gone=1 && break; sleep 0.1; done
+check "dns-record del: the name is gone again" '[ -n "$gone" ] && [ "$("$BIN" home dns-record list | wc -l)" = 1 ]' "$(q printer.home.internal); $("$BIN" home dns-record list 2>&1)"
+
 u0=$("$BIN" stats home | sed -n 's/^map_updates://p')
 "$BIN" home rename b bee >/dev/null 2>&1
 until_answer bee.home.internal A "$AB"; r=$?
@@ -127,7 +178,7 @@ u1=$("$BIN" stats home | sed -n 's/^map_updates://p')
 check "the rename costs a netmap for the two nodes that see another name, none for the renamed one" '[ $((u1 - u0)) -eq 2 ]' \
     "$u0 -> $u1; $("$BIN" stats home | grep map_)"
 
-kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+kill "$FAKE" "$FAKE3" 2>/dev/null; wait "$FAKE" "$FAKE3" 2>/dev/null
 st=$(dig +time=5 +tries=1 +tcp "@$AA" gone.example 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
 check "with the server gone, a question over TCP is answered SERVFAIL, not left hanging" '[ "$st" = SERVFAIL ]' "$st"
 

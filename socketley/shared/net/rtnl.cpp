@@ -328,6 +328,35 @@ netlink::message unmarked_rule(uint16_t type, uint16_t flags, uint32_t table, ui
 
 }   // namespace
 
+namespace
+{
+
+netlink::message main_but_default(uint16_t type, uint16_t flags, uint32_t priority, uint8_t family)
+{
+    netlink::message m(type, flags);
+    fib_rule_hdr r{};
+    r.family = family;
+    r.table = RT_TABLE_MAIN;
+    r.action = FR_ACT_TO_TBL;
+    m.fixed(r);
+    m.attr_u32(FRA_SUPPRESS_PREFIXLEN, 0);
+    m.attr_u32(FRA_TABLE, RT_TABLE_MAIN);
+    m.attr_u32(FRA_PRIORITY, priority);
+    return m;
+}
+
+}   // namespace
+
+netlink::message add_main_but_default_rule(uint32_t priority, uint8_t family)
+{
+    return main_but_default(RTM_NEWRULE, ask | NLM_F_CREATE | NLM_F_EXCL, priority, family);
+}
+
+netlink::message del_main_but_default_rule(uint32_t priority, uint8_t family)
+{
+    return main_but_default(RTM_DELRULE, ask, priority, family);
+}
+
 netlink::message add_unmarked_rule(uint32_t table, uint32_t priority, uint32_t mark, uint8_t family)
 {
     return unmarked_rule(RTM_NEWRULE, ask | NLM_F_CREATE | NLM_F_EXCL, table, priority, mark, family);

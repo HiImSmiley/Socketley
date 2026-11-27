@@ -147,3 +147,124 @@ TEST_CASE("PCP: a router's answer is read with its nonce, and what is not an ans
     CHECK_FALSE(pcp::unsupported_version(bytes({0, 128, 0, 0, 0, 0, 0, 5})));
     CHECK_FALSE(pcp::unsupported_version(bytes({0, 0})));
 }
+
+#include "shared/net/portmap_upnp.h"
+#include "shared/net/ssdp.h"
+
+#include <string>
+
+TEST_CASE("SSDP: the search names what is looked for, and a gateway's answer is read for where its description is")
+{
+    const std::string q = socketley::ssdp::search(upnp::igd1);
+    CHECK(q.starts_with("M-SEARCH * HTTP/1.1\r\n"));
+    CHECK(q.find("HOST: 239.255.255.250:1900\r\n") != std::string::npos);
+    CHECK(q.find("MAN: \"ssdp:discover\"\r\n") != std::string::npos);
+    CHECK(q.find("ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n") != std::string::npos);
+    CHECK(q.ends_with("\r\n\r\n"));
+
+    // As miniupnpd answers.
+    const std::string a = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+                          "USN: uuid:3d3cec3a-8cf0-11e0-98ee-001a6bd2d07b::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+                          "EXT:\r\nSERVER: OpenWRT/23 UPnP/1.1 MiniUPnPd/2.3.3\r\nLocation: http://192.168.1.1:5000/rootDesc.xml\r\n\r\n";
+    socketley::ssdp::answer r;
+    REQUIRE(socketley::ssdp::parse(a, r));
+    CHECK(r.location == "http://192.168.1.1:5000/rootDesc.xml");
+    CHECK(r.st == "urn:schemas-upnp-org:device:InternetGatewayDevice:1");
+    CHECK(r.usn.starts_with("uuid:3d3cec3a"));
+    // Another host's search, an announcement, an answer with no place to fetch from, one with a blank in it, a giant.
+    CHECK_FALSE(socketley::ssdp::parse(q, r));
+    CHECK_FALSE(socketley::ssdp::parse("NOTIFY * HTTP/1.1\r\nLOCATION: http://192.168.1.1/x\r\n\r\n", r));
+    CHECK_FALSE(socketley::ssdp::parse("HTTP/1.1 200 OK\r\nST: x\r\n\r\n", r));
+    CHECK_FALSE(socketley::ssdp::parse("HTTP/1.1 404 Not Found\r\nLOCATION: http://192.168.1.1/x\r\n\r\n", r));
+    CHECK_FALSE(socketley::ssdp::parse("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1/a b\r\n\r\n", r));
+    CHECK_FALSE(socketley::ssdp::parse("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1/x\r\nX: " + std::string(3000, 'a') + "\r\n\r\n", r));
+    CHECK_FALSE(socketley::ssdp::parse("", r));
+}
+
+namespace
+{
+
+// A gateway's description as miniupnpd and a FRITZ!Box shape it: devices in devices, the port mapping service at the
+// bottom.
+std::string description(const char* base, const char* ppp_control, const char* ip1_control, const char* ip2_control)
+{
+    std::string s = "<?xml version=\"1.0\"?>\n<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><specVersion><major>1</major>"
+                    "<minor>0</minor></specVersion>";
+    if (base)
+        s += std::string("<URLBase>") + base + "</URLBase>";
+    s += "<device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><serviceList><service>"
+         "<serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL>"
+         "</service></serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>"
+         "<deviceList><device><deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType><serviceList>";
+    const auto service = [&](const char* type, const char* control) {
+        if (control)
+            s += std::string("<service><serviceType>urn:schemas-upnp-org:service:") + type + "</serviceType><controlURL>" +
+                 control + "</controlURL><eventSubURL>/evt</eventSubURL></service>";
+    };
+    service("WANPPPConnection:1", ppp_control);
+    service("WANIPConnection:1", ip1_control);
+    service("WANIPConnection:2", ip2_control);
+    s += "</serviceList></device></deviceList></device></deviceList></device></root>";
+    return s;
+}
+
+}   // namespace
+
+TEST_CASE("UPnP: the service that maps ports is found in a gateway's description, the newest it offers")
+{
+    upnp::service s;
+    REQUIRE(upnp::find_service(description(nullptr, nullptr, "/ctl/IPConn", nullptr), s));
+    CHECK(s.type == "urn:schemas-upnp-org:service:WANIPConnection:1");
+    CHECK(s.control == "/ctl/IPConn");
+    CHECK(upnp::control_url("http://192.168.1.1:5000/rootDesc.xml", s) == "http://192.168.1.1:5000/ctl/IPConn");
+    REQUIRE(upnp::find_service(description(nullptr, "/ctl/PPP", "/ctl/IP1", "/ctl/IP2"), s));
+    CHECK(s.type == "urn:schemas-upnp-org:service:WANIPConnection:2");
+    CHECK(s.control == "/ctl/IP2");
+    REQUIRE(upnp::find_service(description(nullptr, "/ctl/PPP", nullptr, nullptr), s));
+    CHECK(s.type == "urn:schemas-upnp-org:service:WANPPPConnection:1");
+    // A base of its own, a control URL written whole, and one with no slash before it.
+    REQUIRE(upnp::find_service(description("http://192.168.1.1:49000", nullptr, "/igdupnp/control/WANIPConn1", nullptr), s));
+    CHECK(upnp::control_url("http://192.168.1.1:5000/desc.xml", s) == "http://192.168.1.1:49000/igdupnp/control/WANIPConn1");
+    REQUIRE(upnp::find_service(description(nullptr, nullptr, "http://192.168.1.1:5555/ctl", nullptr), s));
+    CHECK(upnp::control_url("http://192.168.1.1:5000/desc.xml", s) == "http://192.168.1.1:5555/ctl");
+    REQUIRE(upnp::find_service(description(nullptr, nullptr, "ctl/IPConn", nullptr), s));
+    CHECK(upnp::control_url("http://192.168.1.1:5000/a/desc.xml", s) == "http://192.168.1.1:5000/ctl/IPConn");
+    // A gateway that maps no ports, what is no XML, and a description past its bound.
+    CHECK_FALSE(upnp::find_service(description(nullptr, nullptr, nullptr, nullptr), s));
+    CHECK_FALSE(upnp::find_service("<root><device>", s));
+    CHECK_FALSE(upnp::find_service("not xml at all", s));
+    CHECK_FALSE(upnp::find_service(std::string(upnp::max_description + 1, ' '), s));
+}
+
+TEST_CASE("UPnP: a call is SOAP with its action header, its arguments escaped, and an answer or a fault is read")
+{
+    std::string head, body;
+    upnp::call("192.168.1.1:5000", "/ctl/IPConn", "urn:schemas-upnp-org:service:WANIPConnection:1", "AddPortMapping",
+               {{"NewRemoteHost", ""}, {"NewExternalPort", "41641"}, {"NewPortMappingDescription", "a <mesh> & more"}}, head, body);
+    CHECK(head.starts_with("POST /ctl/IPConn HTTP/1.1\r\nHost: 192.168.1.1:5000\r\n"));
+    CHECK(head.find("SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\n") != std::string::npos);
+    CHECK(head.find("Content-Length: " + std::to_string(body.size()) + "\r\n") != std::string::npos);
+    CHECK(head.ends_with("\r\n\r\n"));
+    CHECK(body.find("<u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">") != std::string::npos);
+    CHECK(body.find("<NewRemoteHost></NewRemoteHost><NewExternalPort>41641</NewExternalPort>") != std::string::npos);
+    CHECK(body.find("<NewPortMappingDescription>a &lt;mesh&gt; &amp; more</NewPortMappingDescription>") != std::string::npos);
+
+    const std::string ok = "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                           "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:GetExternalIPAddressResponse "
+                           "xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewExternalIPAddress>203.0.113.9"
+                           "</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
+    std::string value;
+    REQUIRE(upnp::answer_value(ok, "NewExternalIPAddress", value));
+    CHECK(value == "203.0.113.9");
+    CHECK_FALSE(upnp::answer_value(ok, "NewSomethingElse", value));
+    CHECK(upnp::fault_code(ok) == 0);
+    const std::string fault = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+                              "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError "
+                              "xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>725</errorCode><errorDescription>"
+                              "OnlyPermanentLeasesSupported</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+    CHECK(upnp::fault_code(fault) == upnp::only_permanent_leases);
+    CHECK(upnp::fault_code("<a><errorCode>seven</errorCode></a>") == 0);
+    CHECK(upnp::fault_code("<a><errorCode>-3</errorCode></a>") == 0);
+    CHECK(upnp::fault_code("not xml") == 0);
+    CHECK_FALSE(upnp::answer_value(std::string(upnp::max_answer + 1, ' '), "x", value));
+}

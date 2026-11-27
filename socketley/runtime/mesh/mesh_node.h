@@ -163,6 +163,10 @@ private:
     noise::keypair m_node;
     // The coordination it joined, and the name and tags it last took from this node.
     pin m_pin;
+    // When this node makes itself a new WireGuard key, a moment in the last tenth of its key's time; 0 for never.
+    int64_t m_rekey_at{0};
+    bool m_redial_now{false};
+    void rekey();
     // The name and tags this node's last hello asked with.
     std::string m_asked_name, m_asked_tags;
 
@@ -203,6 +207,21 @@ private:
     netlink::nl_channel m_generic;
     // The machine's links and addresses as they change, so the endpoints are reported again at the next tick.
     netlink::nl_channel m_watch;
+    // --flow-logs: the kernel's word on each connection that ended, summed by whom it was with, and said once a
+    // period.
+    netlink::nl_channel m_flows;
+    struct flow_sum
+    {
+        uint64_t connections{0};
+        uint64_t sent{0};
+        uint64_t received{0};
+    };
+    std::unordered_map<std::string, flow_sum> m_flow_sums;
+    int64_t m_flows_said{0};
+    int64_t m_flow_period_s{60};
+    uint64_t m_flows_seen{0};
+    void flow_ended(const netlink::header& h);
+    void say_flows(int64_t now);
     bool m_addresses_changed{false};
     // nf_tables, where the policy's inbound rules are held: the table's name, what it holds now, and whether it is
     // there; a filter the kernel refused is said once and tried again with the next change.
@@ -214,9 +233,20 @@ private:
     bool m_nat_set{false};
     // The prefixes other nodes route that this node takes: as the netmap says, and as its table holds.
     std::vector<ip_block> m_routes_wanted, m_routes_now;
+    // The addresses of the services this node hosts that its interface holds now.
+    std::vector<ip_block> m_service_addrs;
+    // An app connector's: addresses its apps' names resolved to that the coordination is still to be told, and those
+    // it was told.
+    std::vector<ip_block> m_app_found;
+    std::vector<std::string> m_app_told;
+    bool m_connector{false};
     // Everything sent through an exit node: whether the rules for it are in the kernel, the coordination's address
     // they leave out, and the --exit-node they were last looked at for.
     bool m_exit_on{false};
+    // Whether the rule that keeps the machine's own networks beside the exit node is in the kernel, and the
+    // --exit-node-lan last looked at.
+    bool m_exit_lan_on{false};
+    bool m_exit_lan_seen{false};
     ip_block m_exit_coord;
     std::string m_exit_seen;
     bool m_rp_warned{false};

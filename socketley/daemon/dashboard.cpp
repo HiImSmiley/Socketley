@@ -19,7 +19,7 @@
 
 #include "runtime_schema.h"
 #include "ipc_client.h"
-#include "../runtime/proxy/proxy_auth.h"
+#include "../shared/http/request_auth.h"
 #include "../runtime/storage/storage_ui_kit.h"
 #include "../shared/json/json_doc.h"
 #include "../shared/loop/blocking_write.h"
@@ -227,7 +227,7 @@ server::server(std::string credentials, std::string idp, runtime_manager& manage
         m_key.assign(reinterpret_cast<char*>(k), sizeof k);
     if (!m_credentials.empty())
     {
-        m_auth = std::make_unique<proxy_auth>();
+        m_auth = std::make_unique<request_auth>();
         m_auth->configure("basic:" + m_credentials, "dashboard");
     }
 }
@@ -436,13 +436,13 @@ void server::session(int fd, const request& r)
     int64_t retry = 0;
     const std::string_view authorization = r.header("authorization");
     const auto v = m_auth->check(authorization, r.client(), retry);
-    if (v == proxy_auth::verdict::barred)
+    if (v == request_auth::verdict::barred)
     {
         send(fd, 429, "text/plain; charset=utf-8", "Too many failed sign-ins from this address; try again later.\n",
              "Retry-After: " + std::to_string(retry) + "\r\n");
         return;
     }
-    if (v != proxy_auth::verdict::pass)
+    if (v != request_auth::verdict::pass)
     {
         send(fd, 401, "text/plain; charset=utf-8", "That access key and secret are no admin's.\n");
         return;
@@ -611,7 +611,7 @@ void server::edge(int fd, const request& r)
             i.cert = served_cert(*rt);
             const auto held = rt->config_lock();
             i.acme = !rt->get_acme_domains().empty();
-            const std::string bind(rt->get_bind_address());
+            const std::string bind(rt->get_bind_spec());
             i.address = !rt->get_listen_path().empty() ? "unix:" + std::string(rt->get_listen_path())
                         : (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : bind) + ":" +
                               std::to_string(rt->effective_port());

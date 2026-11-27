@@ -37,6 +37,7 @@
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
+#include "../../shared/dns/forward.h"
 #include "../../shared/dns/upstream_pool.h"
 #include "dns_zone.h"
 #include "../../shared/dns/doq.h"
@@ -62,11 +63,6 @@ inline bool is_stream(transport t) { return t != transport::udp; }
 inline bool is_encrypted(transport t) { return t == transport::dot || t == transport::doh || t == transport::doq; }
 const char* transport_name(transport t);
 
-// --forward's value read: `[zone=]target`, comma-separated, a target without a zone going with the zone before it;
-// a target is host[:port] (a forwarder, asked with RD) or ns://host[:port] (an authoritative server).
-bool parse_forward(std::string_view text, uint16_t default_port, std::vector<forward_rule>& out, std::string& why);
-// host:port, [v6]:port or a bare address, `port` when none is given; literal addresses only.
-bool parse_server_address(std::string_view s, uint16_t port, server& out);
 
 // What a blocked name is answered with (--block-answer).
 struct block_answer

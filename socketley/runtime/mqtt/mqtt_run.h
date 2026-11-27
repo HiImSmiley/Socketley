@@ -22,6 +22,7 @@
 
 #include "mqtt_auth.h"
 #include "mqtt_broker.h"
+#include "../../shared/net/mesh_whois.h"
 #include "mqtt_routes.h"
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/ipc/request_channel.h"
@@ -374,6 +375,9 @@ private:
     uint64_t m_auth_refused{0};
     // Wrong passwords by address: ten within a quarter of an hour bar it for the rest of it.
     socketley::failure_bar m_misses{10, std::chrono::minutes(15)};
+    // --auth mesh:<node>[/<selector>]: who an address is in that node's network, and whom of them it lets in.
+    std::unique_ptr<socketley::net::mesh_whois> m_mesh;
+    std::string m_mesh_selector;
     uint64_t m_tls_failures{0};
     uint64_t m_ws_refused{0};
     // Twice what deliveries stop at and a packet over, so only replies to a peer's own input can pass it.

@@ -58,6 +58,9 @@ struct allowance
 {
     ip_block src;
     port_range ports;
+    // For what a router carries on: the addresses behind it the rule lets its source reach; no family for a rule
+    // about a device itself.
+    ip_block dst{};
 };
 
 class policy
@@ -70,6 +73,23 @@ public:
 
     // What `dst` lets in from the devices `all` and the prefixes the rules name.
     std::vector<allowance> inbound(const device& dst, const std::vector<device>& all, const identities& ids) const;
+    // What a router lets through to `prefix`, a range behind it: the rules whose destination names addresses of it
+    // (a CIDR, a host of the file, `*`), and for the range that is everything, an exit node's, also
+    // autogroup:internet. Each allowance carries the part of the prefix its rule names.
+    // `internet` reads a rule for autogroup:internet as one for the prefix too: an app connector's addresses.
+    std::vector<allowance> routed(const ip_block& prefix, const std::vector<device>& all, const identities& ids,
+                                  bool internet = false) const;
+    // An app connector of nodeAttrs ("tailscale.com/app-connectors", Tailscale's shape): the names whose addresses
+    // are reached through the nodes its selectors name.
+    struct app
+    {
+        std::string name;
+        std::vector<std::string> connectors;
+        std::vector<std::string> domains;
+    };
+    std::vector<app> apps() const;
+    // Whether `d` is one a selector of a rule's sources names.
+    bool names(std::string_view selector, const device& d, const identities& ids) const { return matches(selector, d, ids); }
     // Whether `from` reaches `to` on some protocol and port.
     bool reaches(const device& from, const device& to, const std::vector<device>& all, const identities& ids) const;
 
@@ -81,6 +101,8 @@ public:
 
     // Whether `user` may join (socketley:join), and give a node `tag` (tagOwners); both always without a file.
     bool may_join(std::string_view user, const identities& ids) const;
+    // The groups of the file `user` is in, each as group:<name>.
+    std::vector<std::string> groups_of(std::string_view user, const identities& ids) const;
     bool may_own(std::string_view tag, std::string_view user, const identities& ids) const;
     // Whether autoApprovers.routes lets a node of `user` with `tags` have `route` in use without an admin: a prefix
     // named there that holds the route, one of whose approvers the node is (a tag it has, or its user).

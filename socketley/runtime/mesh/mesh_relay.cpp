@@ -109,7 +109,7 @@ bool relay_run::start(std::string& why)
         return false;
     }
     if (!load_pair(m_dir + "/machine.key", "the relay's machine key", m_machine, why) ||
-        !load_pin(m_dir, m_owner.get_join(), m_owner.get_to(), m_pin, why))
+        !load_pin(m_dir, m_owner.joins_with(), m_owner.joins_to(), m_pin, why))
         return false;
     // The nodes as the coordination last named them, so a relay that starts while it is away still carries for them.
     std::string saved;

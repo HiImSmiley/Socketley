@@ -180,13 +180,18 @@ bool take_str(std::string_view v, std::string& out, size_t max = 255)
 enum hello_field : uint16_t
 {
     h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route, h_sets,
-    h_relay, h_region, h_url, h_udp_first, h_udp_last
+    h_relay, h_region, h_url, h_udp_first, h_udp_last, h_control, h_replica
 };
 enum welcome_field : uint16_t
 {
-    w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun
+    w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun, w_expires, w_key_life,
+    w_secret, w_replica
 };
-enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound, n_relay };
+enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound, n_relay, n_forward, n_record, n_service, n_app, n_control };
+enum record_field : uint16_t { d_name = 1, d_addr };
+enum service_field : uint16_t { v_id = 1, v_v4, v_v6, v_port };
+enum app_field : uint16_t { p_app_domain = 1, p_app_connector, p_app_self };
+enum addresses_field : uint16_t { x_address = 1 };
 enum relay_field : uint16_t { y_id = 1, y_name, y_region, y_url, y_key, y_udp };
 enum sessions_field : uint16_t { s_session = 1 };
 enum session_field : uint16_t { ss_id = 1, ss_port_a, ss_port_b, ss_disco_a, ss_disco_b, ss_expires };
@@ -194,11 +199,11 @@ enum offer_field : uint16_t { f_peer = 1, f_relay, f_port, f_id, f_expires };
 enum members_field : uint16_t { m_member = 1 };
 enum member_field : uint16_t { mm_id = 1, mm_machine, mm_node };
 enum home_field : uint16_t { o_relay = 1 };
-enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi, i_member };
+enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi, i_member, i_dst };
 enum peer_field : uint16_t
 {
     p_id = 1, p_name, p_key, p_v4, p_v6, p_endpoint, p_route, p_hub, p_user, p_tags, p_member, p_online, p_keepalive,
-    p_disco, p_exit, p_home
+    p_disco, p_exit, p_home, p_groups
 };
 
 bool zero(const noise::key& k)
@@ -230,6 +235,11 @@ std::string encode(const hello& h)
         w.block(h_route, r);
     if (h.sets)
         w.u8(h_sets, h.sets);
+    if (h.control)
+    {
+        w.u8(h_control, 1);
+        w.u32(h_replica, h.replica);
+    }
     if (h.relay)
         w.u8(h_relay, 1);
     w.str(h_region, h.region);
@@ -271,6 +281,14 @@ bool decode(std::string_view b, hello& out)
                 out.relay = flag != 0;
                 break;
             }
+            case h_control:
+            {
+                uint8_t flag = 0;
+                ok = take_u8(v, flag);
+                out.control = flag != 0;
+                break;
+            }
+            case h_replica: ok = take_u32(v, out.replica); break;
             case h_region: ok = take_str(v, out.region, 64); break;
             case h_url: ok = take_str(v, out.url, 512); break;
             case h_udp_first: ok = take_u16(v, out.udp_first); break;
@@ -305,6 +323,17 @@ std::string encode(const welcome& w)
     x.str(w_network, w.network);
     if (w.stun)
         x.u16(w_stun, w.stun);
+    if (w.expires)
+    {
+        x.u64(w_expires, w.expires);
+        x.u64(w_key_life, w.key_life);
+    }
+    if (!w.replicas.empty())
+    {
+        x.key(w_secret, w.secret);
+        for (const std::string& r : w.replicas)
+            x.str(w_replica, r);
+    }
     return o;
 }
 
@@ -335,6 +364,16 @@ bool decode(std::string_view b, welcome& out)
             case w_prefix6: ok = take_block(v, out.prefix6) && out.prefix6.family == AF_INET6; break;
             case w_network: ok = take_str(v, out.network); break;
             case w_stun: ok = take_u16(v, out.stun); break;
+            case w_expires: ok = take_u64(v, out.expires); break;
+            case w_key_life: ok = take_u64(v, out.key_life); break;
+            case w_secret: ok = take_key(v, out.secret); break;
+            case w_replica:
+            {
+                std::string r;
+                ok = out.replicas.size() < 16 && take_str(v, r, 600);
+                out.replicas.push_back(std::move(r));
+                break;
+            }
             default: break;
         }
         if (!ok)
@@ -376,6 +415,7 @@ std::string encode(const netmap& m)
             x.u8(p_exit, 1);
         if (p.home)
             x.u32(p_home, p.home);
+        x.str(p_groups, p.groups);
         w.bytes(n_peer, inner);
     }
     for (const relay_info& y : m.relays)
@@ -391,6 +431,39 @@ std::string encode(const netmap& m)
             x.u8(y_udp, 1);
         w.bytes(n_relay, inner);
     }
+    w.str(n_forward, m.forward);
+    for (const std::string& c : m.controls)
+        w.str(n_control, c);
+    for (const netmap::app& a : m.apps)
+    {
+        std::string inner;
+        writer x(inner);
+        for (const std::string& d : a.domains)
+            x.str(p_app_domain, d);
+        for (const ip_block& c : a.connectors)
+            x.block(p_app_connector, c);
+        if (a.self)
+            x.u8(p_app_self, 1);
+        w.bytes(n_app, inner);
+    }
+    for (const netmap::service& s : m.services)
+    {
+        std::string inner;
+        writer x(inner);
+        x.u32(v_id, s.id);
+        x.block(v_v4, s.v4);
+        x.block(v_v6, s.v6);
+        x.u16(v_port, s.port);
+        w.bytes(n_service, inner);
+    }
+    for (const auto& [name, addr] : m.records)
+    {
+        std::string inner;
+        writer x(inner);
+        x.str(d_name, name);
+        x.block(d_addr, addr);
+        w.bytes(n_record, inner);
+    }
     if (m.filtered)
         w.u8(n_filtered, 1);
     for (const inbound_rule& a : m.inbound)
@@ -403,6 +476,7 @@ std::string encode(const netmap& m)
         x.u16(i_hi, a.hi);
         if (a.member)
             x.u32(i_member, a.member);
+        x.block(i_dst, a.dst);
         w.bytes(n_inbound, inner);
     }
     return o;
@@ -467,6 +541,7 @@ bool decode(std::string_view b, netmap& out)
                     case p_disco: ok = take_key(u, p.disco); break;
                     case p_exit: ok = take_u8(u, flag); p.exit = flag != 0; break;
                     case p_home: ok = take_u32(u, p.home); break;
+                    case p_groups: ok = take_str(u, p.groups, 4096); break;
                     default: break;
                 }
                 if (!ok)
@@ -475,6 +550,90 @@ bool decode(std::string_view b, netmap& out)
             if (x.bad() || !key || p.id == 0)
                 return false;
             out.peers.push_back(std::move(p));
+        }
+        else if (f == n_app)
+        {
+            netmap::app a;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            while (x.next(g, u))
+            {
+                bool ok = true;
+                if (g == p_app_domain)
+                {
+                    std::string d;
+                    ok = take_str(u, d) && a.domains.size() < 256;
+                    a.domains.push_back(std::move(d));
+                }
+                else if (g == p_app_connector)
+                {
+                    ip_block c;
+                    ok = take_block(u, c) && a.connectors.size() < 64;
+                    a.connectors.push_back(c);
+                }
+                else if (g == p_app_self)
+                {
+                    uint8_t flag = 0;
+                    ok = take_u8(u, flag);
+                    a.self = flag != 0;
+                }
+                if (!ok)
+                    return false;
+            }
+            if (x.bad() || out.apps.size() >= 64)
+                return false;
+            out.apps.push_back(std::move(a));
+        }
+        else if (f == n_service)
+        {
+            netmap::service s;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            while (x.next(g, u))
+            {
+                bool ok = true;
+                switch (g)
+                {
+                    case v_id: ok = take_u32(u, s.id); break;
+                    case v_v4: ok = take_block(u, s.v4) && s.v4.family == AF_INET; break;
+                    case v_v6: ok = take_block(u, s.v6) && s.v6.family == AF_INET6; break;
+                    case v_port: ok = take_u16(u, s.port); break;
+                    default: break;
+                }
+                if (!ok)
+                    return false;
+            }
+            if (x.bad() || s.id == 0 || out.services.size() >= 256)
+                return false;
+            out.services.push_back(s);
+        }
+        else if (f == n_record)
+        {
+            std::string name;
+            ip_block addr;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            while (x.next(g, u))
+                if ((g == d_name && !take_str(u, name)) || (g == d_addr && !take_block(u, addr)))
+                    return false;
+            if (x.bad() || name.empty() || !addr.family || out.records.size() >= 4096)
+                return false;
+            out.records.emplace_back(std::move(name), addr);
+        }
+        else if (f == n_control)
+        {
+            std::string c;
+            if (out.controls.size() >= 16 || !take_str(v, c, 512))
+                return false;
+            out.controls.push_back(std::move(c));
+        }
+        else if (f == n_forward)
+        {
+            if (!take_str(v, out.forward, 4096))
+                return false;
         }
         else if (f == n_relay)
         {
@@ -533,6 +692,7 @@ bool decode(std::string_view b, netmap& out)
                     case i_lo: ok = take_u16(u, a.lo); break;
                     case i_hi: ok = take_u16(u, a.hi); break;
                     case i_member: ok = take_u32(u, a.member); break;
+                    case i_dst: ok = take_block(u, a.dst); break;
                     default: break;
                 }
                 if (!ok)
@@ -724,6 +884,33 @@ bool decode(std::string_view b, session_offer& out)
             return false;
     }
     return !r.bad() && out.peer != 0;
+}
+
+std::string encode(const std::vector<ip_block>& addresses)
+{
+    std::string o;
+    writer w(o);
+    for (const ip_block& a : addresses)
+        w.block(x_address, a);
+    return o;
+}
+
+bool decode(std::string_view b, std::vector<ip_block>& addresses)
+{
+    addresses.clear();
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        ip_block a;
+        if (f != x_address)
+            continue;
+        if (!take_block(v, a) || addresses.size() >= 256)
+            return false;
+        addresses.push_back(a);
+    }
+    return !r.bad();
 }
 
 std::string encode_ask(uint32_t peer)

@@ -251,6 +251,9 @@ bool registry::address_free(const ip_block& a, uint32_t except_id) const
     for (const member_record& m : members)
         if (m.id != except_id && (same_addr(m.v4, a) || same_addr(m.v6, a)))
             return false;
+    for (const service_record& s : services)
+        if (s.id != except_id && (same_addr(s.v4, a) || same_addr(s.v6, a)))
+            return false;
     return true;
 }
 
@@ -265,6 +268,12 @@ std::string registry::free_name(std::string_view want, uint32_t except_id) const
             if (x.id != except_id && x.name == n)
                 return true;
         for (const relay_record& x : relays)
+            if (x.id != except_id && x.name == n)
+                return true;
+        for (const name_record& x : names)
+            if (x.name == n)
+                return true;
+        for (const service_record& x : services)
             if (x.id != except_id && x.name == n)
                 return true;
         return false;
@@ -404,8 +413,16 @@ std::string registry::render() const
     for (const relay_record& r : relays)
         o += "relay " + std::to_string(r.id) + " " + r.name + " " + key_text(r.machine) + " " + field(r.region) + " " +
              field(r.url) + " " + std::to_string(r.created) + "\n";
+    for (const service_record& s : services)
+        o += "service " + std::to_string(s.id) + " " + s.name + " " + std::to_string(s.host) + " " + std::to_string(s.port) +
+             " " + block_text(s.v4, false) + " " + block_text(s.v6, false) + " " + field(s.tags) + "\n";
+    for (const replica_record& r : replicas)
+        o += "replica " + std::to_string(r.id) + " " + r.url + "\n";
+    for (const name_record& r : names)
+        o += "record " + r.name + " " + block_text(r.addr, false) + "\n";
     for (const route_record& r : routes)
-        o += "route " + std::to_string(r.node) + " " + block_text(r.prefix) + " " + (r.approved ? "approved" : "pending") + "\n";
+        o += "route " + std::to_string(r.node) + " " + block_text(r.prefix) + " " + (r.approved ? "approved" : "pending") +
+             (r.app ? " app" : "") + "\n";
     return o;
 }
 
@@ -540,9 +557,36 @@ bool registry::parse(std::string_view text, std::string& why)
                 return fail("an ephemeral line that cannot be read");
             ephemeral.push_back(id);
         }
-        else if (w[0] == "route" && w.size() == 4)
+        else if (w[0] == "service" && w.size() == 8)
+        {
+            service_record s;
+            if (!num(w[1], s.id) || !num(w[3], s.host) || !num(w[4], s.port) || !addr_of(w[5], AF_INET, s.v4) ||
+                !addr_of(w[6], AF_INET6, s.v6) || s.port == 0)
+                return fail("a service line that cannot be read");
+            s.name = std::string(w[2]);
+            s.tags = std::string(unfield(w[7]));
+            services.push_back(std::move(s));
+        }
+        else if (w[0] == "replica" && w.size() == 3)
+        {
+            replica_record r;
+            r.url = std::string(w[2]);
+            if (!num(w[1], r.id) || r.id == 0 || (!r.url.starts_with("http://") && !r.url.starts_with("https://")))
+                return fail("a replica line that cannot be read");
+            replicas.push_back(std::move(r));
+        }
+        else if (w[0] == "record" && w.size() == 3)
+        {
+            name_record r;
+            r.name = std::string(w[1]);
+            if (!ip_block::parse(w[2], r.addr) || r.addr.bits != (r.addr.family == AF_INET ? 32 : 128) || label_of(r.name) != r.name)
+                return fail("a record line that cannot be read");
+            names.push_back(std::move(r));
+        }
+        else if (w[0] == "route" && (w.size() == 4 || (w.size() == 5 && w[4] == "app")))
         {
             route_record r;
+            r.app = w.size() == 5;
             if (!num(w[1], r.node) || !ip_block::parse(w[2], r.prefix) || (w[3] != "approved" && w[3] != "pending"))
                 return fail("a route line that cannot be read");
             r.approved = w[3] == "approved";
@@ -609,13 +653,55 @@ std::vector<std::string> lines_of(std::string_view text)
 
 }   // namespace
 
-std::string registry_store::text() const
+std::vector<std::string> registry_store::lines_in(std::string_view text)
+{
+    return lines_of(text);
+}
+
+std::string registry_store::text_of(const std::vector<std::string>& lines)
 {
     std::string o(version_line);
     o += '\n';
-    for (const std::string& l : m_lines)
+    for (const std::string& l : lines)
         o += l + "\n";
     return o;
+}
+
+void registry_store::lay(std::vector<std::string>& lines, std::string_view record)
+{
+    while (!record.empty())
+    {
+        const size_t nl = record.find('\n');
+        const std::string_view rec = record.substr(0, nl);
+        record.remove_prefix(nl == std::string_view::npos ? record.size() : nl + 1);
+        if (rec.size() < 2)
+            continue;
+        const std::string line(rec.substr(1));
+        const auto at = std::lower_bound(lines.begin(), lines.end(), line);
+        const bool have = at != lines.end() && *at == line;
+        if (rec[0] == '+' && !have)
+            lines.insert(at, line);
+        else if (rec[0] == '-' && have)
+            lines.erase(at);
+    }
+}
+
+bool registry_store::read(const std::vector<std::string>& lines, registry& out, std::string& why)
+{
+    registry r;
+    if (!r.parse(text_of(lines), why))
+        return false;
+    // The lines are kept sorted as text; the nodes and members are listed in the order they joined.
+    std::sort(r.nodes.begin(), r.nodes.end(), [](const node_record& a, const node_record& b) { return a.id < b.id; });
+    std::sort(r.members.begin(), r.members.end(),
+              [](const member_record& a, const member_record& b) { return a.id < b.id; });
+    out = std::move(r);
+    return true;
+}
+
+std::string registry_store::text() const
+{
+    return text_of(m_lines);
 }
 
 bool registry_store::begin(const std::string& dir, uint64_t records, std::string& why)
@@ -658,26 +744,14 @@ bool registry_store::open(const std::string& dir, registry& out, bool& existed, 
         mutation_journal::replay_stats stats;
         mutation_journal::replay(jpath, [&](std::string_view rec) {
             ++records;
-            if (rec.size() < 2)
-                return;
-            const std::string line(rec.substr(1));
-            const auto at = std::lower_bound(m_lines.begin(), m_lines.end(), line);
-            const bool have = at != m_lines.end() && *at == line;
-            if (rec[0] == '+' && !have)
-                m_lines.insert(at, line);
-            else if (rec[0] == '-' && have)
-                m_lines.erase(at);
+            lay(m_lines, rec);
         }, stats);
     }
-    if (!out.parse(text(), why))
+    if (!read(m_lines, out, why))
     {
         why = jpath + " over " + path + ": " + why;
         return false;
     }
-    // The lines are kept sorted as text; the nodes and members are listed in the order they joined.
-    std::sort(out.nodes.begin(), out.nodes.end(), [](const node_record& a, const node_record& b) { return a.id < b.id; });
-    std::sort(out.members.begin(), out.members.end(),
-              [](const member_record& a, const member_record& b) { return a.id < b.id; });
     return begin(dir, records, why);
 }
 
@@ -692,8 +766,10 @@ bool registry_store::create(const std::string& dir, const registry& r, std::stri
     return begin(dir, 0, why);
 }
 
-bool registry_store::save(const registry& r, std::string& why)
+bool registry_store::save(const registry& r, std::string& why, std::string* record)
 {
+    if (record)
+        record->clear();
     std::vector<std::string> now = lines_of(r.render());
     std::vector<std::string> gone, come, records;
     std::set_difference(m_lines.begin(), m_lines.end(), now.begin(), now.end(), std::back_inserter(gone));
@@ -704,6 +780,9 @@ bool registry_store::save(const registry& r, std::string& why)
         records.push_back("-" + l);
     for (const std::string& l : come)
         records.push_back("+" + l);
+    if (record)
+        for (const std::string& l : records)
+            *record += l + "\n";
     // With no ring given, the journal syncs each commit in itself: on the disk when this returns.
     if (!m_journal.commit_many(records, [&] { m_lines = std::move(now); }, why))
         return false;

@@ -35,7 +35,11 @@ struct target_config
 };
 
 // `name url [every=dur] [timeout=dur] [bearer=file] [label=value ...]` a line, `#` beginning a comment; false with `why`.
-bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why);
+// A url written mesh:<node>/<selector>:<port>[/path] is every member of that mesh node's network the selector names
+// (tag:<name>, a user, autogroup:tagged) at that port, each a target of its own named <name>-<member> with the label
+// node=<member>; `mesh_lines` is then set, since who that is changes without the file changing.
+bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why,
+                   bool* mesh_lines = nullptr);
 
 struct scrape_figures
 {
@@ -95,6 +99,9 @@ private:
     std::string m_owner;
     std::string m_path;
     std::optional<socketley::file_stamp> m_stamp;
+    // The file names members of a mesh, who are looked up again every half minute.
+    bool m_mesh_lines{false};
+    int64_t m_mesh_looked_ms{0};
     std::vector<std::unique_ptr<target>> m_targets;
     text_parser m_parser;
     scrape_figures m_fig;

@@ -1,4 +1,5 @@
 #include "mqtt_instance.h"
+#include "../../shared/http/request_auth.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -49,9 +50,17 @@ std::string mqtt_instance::snapshot_path() const
 
 std::string mqtt_instance::config_refusal() const
 {
-    if (m_users.empty() && m_idp.empty() && get_ca_path().empty() && !m_anonymous)
+    if (m_users.empty() && m_idp.empty() && get_ca_path().empty() && !m_anonymous && m_auth.empty())
         return "mqtt: say who may connect: --users <file>, --idp <runtime>, --ca <file> for client certificates, "
-               "or --anonymous\n";
+               "--auth mesh:<node>, or --anonymous\n";
+    if (!m_auth.empty())
+    {
+        if (!m_auth.starts_with("mesh:"))
+            return "mqtt: --auth takes mesh:<node>[/<selector>], who a client's address is in a mesh node's network; "
+                   "passwords are --users' and tokens --idp's\n";
+        if (const std::string bad = request_auth::spec_error(m_auth); !bad.empty())
+            return "mqtt: " + bad + "\n";
+    }
     if (!get_ca_path().empty() && !get_tls())
         return "mqtt: --ca verifies client certificates, which needs --tls\n";
     if (!get_listen_path().empty())

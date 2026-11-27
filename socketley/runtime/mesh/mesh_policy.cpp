@@ -377,6 +377,16 @@ bool policy::user_in(std::string_view sel, std::string_view user, const identiti
     return s == u || (u.find('@') == std::string_view::npos && s.substr(0, s.find('@')) == u && sel.back() != '@');
 }
 
+std::vector<std::string> policy::groups_of(std::string_view user, const identities& ids) const
+{
+    std::vector<std::string> out;
+    if (m_in_force)
+        for (const auto& [name, members] : m_groups)
+            if (user_in(name, user, ids))
+                out.push_back(name);
+    return out;
+}
+
 bool policy::prefix_of(std::string_view sel, ip_block& out) const
 {
     if (const auto it = m_hosts.find(std::string(sel)); it != m_hosts.end())
@@ -424,7 +434,7 @@ std::vector<allowance> policy::inbound(const device& dst, const std::vector<devi
                     s != "*" && s.find('@') == std::string::npos && prefix_of(s, p))
                 {
                     for (const port_range& pr : t.ports)
-                        out.push_back({p, pr});
+                        out.push_back({p, pr, {}});
                     continue;
                 }
                 for (const device& d : all)
@@ -436,7 +446,79 @@ std::vector<allowance> policy::inbound(const device& dst, const std::vector<devi
                     for (const port_range& pr : t.ports)
                         for (const ip_block* a : {&d.v4, &d.v6})
                             if (a->family)
-                                out.push_back({*a, pr});
+                                out.push_back({*a, pr, {}});
+                }
+            }
+        }
+    return out;
+}
+
+std::vector<policy::app> policy::apps() const
+{
+    std::vector<app> out;
+    if (!m_in_force || m_node_attrs.k != jvalue::kind::array)
+        return out;
+    for (const jvalue& attr : m_node_attrs.items)
+    {
+        const jvalue* held = json::member(attr, "app");
+        const jvalue* list = held ? json::member(*held, "tailscale.com/app-connectors") : nullptr;
+        if (!list || list->k != jvalue::kind::array)
+            continue;
+        for (const jvalue& one : list->items)
+        {
+            app a;
+            if (const jvalue* n = json::member(one, "name"); n && n->k == jvalue::kind::string)
+                a.name = n->s;
+            for (const auto& [key, into] : {std::pair<const char*, std::vector<std::string>*>{"connectors", &a.connectors},
+                                            {"domains", &a.domains}})
+                if (const jvalue* v = json::member(one, key); v && v->k == jvalue::kind::array)
+                    for (const jvalue& s : v->items)
+                        if (s.k == jvalue::kind::string && !s.s.empty() && into->size() < 256)
+                            into->push_back(s.s);
+            if (!a.connectors.empty() && !a.domains.empty() && out.size() < 64)
+                out.push_back(std::move(a));
+        }
+    }
+    return out;
+}
+
+std::vector<allowance> policy::routed(const ip_block& prefix, const std::vector<device>& all, const identities& ids,
+                                      bool internet) const
+{
+    std::vector<allowance> out;
+    for (const rule& r : m_rules)
+        for (const target& t : r.dst)
+        {
+            // The part of the prefix this target names: all of it, or the narrower of the two where one holds the other.
+            ip_block to = prefix, named;
+            if (t.sel == "*" || ((prefix.bits == 0 || internet) && t.sel == "autogroup:internet"))
+                to = prefix;
+            else if (t.sel.starts_with("tag:") || t.sel.starts_with("group:") || t.sel.starts_with("autogroup:") ||
+                     t.sel.find('@') != std::string::npos || !prefix_of(t.sel, named) || named.family != prefix.family)
+                continue;
+            else if (covers(prefix, named))
+                to = named;
+            else if (!covers(named, prefix))
+                continue;
+            for (const std::string& s : r.src)
+            {
+                ip_block p;
+                if (!s.starts_with("tag:") && !s.starts_with("group:") && !s.starts_with("autogroup:") && s != "*" &&
+                    s.find('@') == std::string::npos && prefix_of(s, p))
+                {
+                    if (p.family == to.family)
+                        for (const port_range& pr : t.ports)
+                            out.push_back({p, pr, to});
+                    continue;
+                }
+                for (const device& d : all)
+                {
+                    if (!matches(s, d, ids))
+                        continue;
+                    const ip_block& a = to.family == AF_INET ? d.v4 : d.v6;
+                    if (a.family)
+                        for (const port_range& pr : t.ports)
+                            out.push_back({a, pr, to});
                 }
             }
         }

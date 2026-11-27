@@ -49,9 +49,14 @@ public:
     // The coordination a node dials (--to), https:// or http://, the key it pins coming from its credential.
     void set_to(std::string_view url) { m_to = std::string(url); }
     std::string_view get_to() const { return m_to; }
+    // The flag, or where a node or relay was given none, SOCKETLEY_MESH_TO of the daemon's environment: a container
+    // is told its coordination where it is started, not where its image is made, and the runtime keeps no word of it.
+    std::string_view joins_to() const;
     // The join token or pre-auth key a node joins with once (--join).
     void set_join(std::string_view j) { m_join = std::string(j); }
     std::string_view get_join() const { return m_join; }
+    // The flag, or SOCKETLEY_MESH_JOIN in the same way.
+    std::string_view joins_with() const;
     void set_idp(std::string_view n) { m_idp = std::string(n); }
     std::string_view get_idp() const { return m_idp; }
     void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }
@@ -83,6 +88,10 @@ public:
     // Who a coordination tells of what happens in its network (--notify-targets): a file of webhooks and runtimes.
     void set_notify_targets(std::string_view p) { m_notify_targets = std::string(p); }
     std::string_view get_notify_targets() const { return m_notify_targets; }
+    // Where the network's nodes send names that are not its own (--forward at a coordination), in the resolver's
+    // format: `zone=server` for one zone's names, a server alone for every other name.
+    void set_forward(std::string_view f) { m_forward = std::string(f); }
+    std::string_view get_forward() const { return m_forward; }
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
     std::string_view get_acl() const { return m_acl; }
@@ -107,6 +116,12 @@ public:
     bool get_advertise_exit_node() const { return m_advertise_exit_node; }
     void set_exit_node(std::string_view n) { m_exit_node = std::string(n); }
     std::string_view get_exit_node() const { return m_exit_node; }
+    // With an exit node in use, the network the machine stands in is still reached directly (--exit-node-lan).
+    void set_exit_node_lan(bool on) { m_exit_node_lan = on; }
+    bool get_exit_node_lan() const { return m_exit_node_lan; }
+    // A node writes down who it spoke with over the network, a line a minute for each (--flow-logs).
+    void set_flow_logs(bool on) { m_flow_logs = on; }
+    bool get_flow_logs() const { return m_flow_logs; }
     // A node that leaves the system's DNS as it is (--no-dns): its stub answers on its mesh addresses all the same.
     void set_no_dns(bool on) { m_no_dns = on; }
     bool get_no_dns() const { return m_no_dns; }
@@ -143,6 +158,7 @@ private:
     std::string m_hub;
     std::string m_acl;
     std::string m_notify_targets;
+    std::string m_forward;
     int32_t m_stun{-1};
     bool m_no_dns{false};
     std::string m_advertise_routes;
@@ -150,6 +166,8 @@ private:
     bool m_no_snat{false};
     bool m_advertise_exit_node{false};
     std::string m_exit_node;
+    bool m_exit_node_lan{false};
+    bool m_flow_logs{false};
     std::string m_region;
     std::string m_udp_relay;
 

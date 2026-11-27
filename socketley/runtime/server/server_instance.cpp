@@ -2323,6 +2323,7 @@ bool server_instance::setup_tcp_listener(uint16_t port)
     addr.sin_addr.s_addr = bind_in_addr();
     addr.sin_port = htons(port);
 
+    prepare_bind(m_listen_fd);
     if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
     {
         // ─── Say which port and why ─────────────────────────────────────────
@@ -2559,6 +2560,7 @@ bool server_instance::setup(event_loop& loop)
         addr.sin_addr.s_addr = bind_in_addr();
         addr.sin_port = htons(port);
 
+        prepare_bind(m_udp_fd);
         if (bind(m_udp_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
         {
             LOG_ERROR(("server: UDP port " + std::to_string(port) + " could not be bound: " +

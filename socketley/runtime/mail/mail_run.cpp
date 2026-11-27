@@ -1065,6 +1065,8 @@ bool mail_run::open_listener(listener& l, uint16_t port, port_kind kind, std::st
         a.sin_port = htons(port);
         len = sizeof a;
     }
+    if (!local)
+        m_owner.prepare_bind(l.fd);
     if (::bind(l.fd, reinterpret_cast<sockaddr*>(&st), len) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);

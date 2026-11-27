@@ -50,6 +50,7 @@ bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_
         ::setsockopt(out, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
     if (family == AF_INET6)
         ::setsockopt(out, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    m_rt.prepare_bind(out);
     if (::bind(out, a, len) < 0 || ::listen(out, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + (family == AF_INET6 ? " over IPv6" : "") + " could not be bound: " +
@@ -80,7 +81,18 @@ bool conn_server::listen_tcp(std::string_view bind, uint16_t port, bool shared, 
     if (!b.empty())
     {
         if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) == 1)
-            return bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why);
+        {
+            if (!bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why))
+                return false;
+            // A mesh node's address is two, and its IPv6 one is bound beside it.
+            sockaddr_in6 mesh6{};
+            mesh6.sin6_family = AF_INET6;
+            mesh6.sin6_port = htons(port);
+            if (std::string why6; m_rt.bind_mesh_v6(mesh6.sin6_addr) &&
+                                  !bind_one(AF_INET6, reinterpret_cast<sockaddr*>(&mesh6), sizeof mesh6, port, shared, m_listen6_fd, why6))
+                LOG_WARN((std::string(m_rt.get_name()) + ": " + why6 + "; served over IPv4 alone").c_str());
+            return true;
+        }
         sockaddr_in6 one6{};
         one6.sin6_family = AF_INET6;
         one6.sin6_port = htons(port);

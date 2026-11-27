@@ -343,6 +343,9 @@ void proxy_client_connection::reset(int new_fd)
     auth_user.clear();
     auth_name.clear();
     auth_email.clear();
+    mesh_node.clear();
+    mesh_user.clear();
+    mesh_tags.clear();
     auth_proof.clear();
     last_activity = {};
     parked_backend_fd = -1;
@@ -2282,6 +2285,7 @@ bool proxy_instance::setup(event_loop& loop)
         addr.sin_addr.s_addr = bind_in_addr();
         addr.sin_port = htons(port);
 
+        prepare_bind(m_listen_fd);
         if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
         {
             LOG_ERROR(("proxy: port " + std::to_string(port) + " could not be bound: " +
@@ -5132,13 +5136,19 @@ bool proxy_instance::auth_admits(proxy_client_connection* conn)
 {
     const size_t end = conn->partial.find("\r\n\r\n");
     const std::string_view head(conn->partial.data(), end == std::string::npos ? conn->partial.size() : end + 2);
-    proxy_auth::request_verdict v = m_auth.decide(head, conn->peer_addr, conn->tls(), conn->ex.method,
+    request_auth::request_verdict v = m_auth.decide(head, conn->peer_addr, conn->tls(), conn->ex.method,
                                                   conn->ex.path, conn->ex.host_fields == 1 ? conn->ex.host : "");
     if (m_auth.idp())
     {
         conn->auth_user = std::move(v.sub);
         conn->auth_name = std::move(v.username);
         conn->auth_email = std::move(v.email);
+    }
+    if (m_auth.mesh())
+    {
+        conn->mesh_node = std::move(v.mesh_node);
+        conn->mesh_user = std::move(v.mesh_user);
+        conn->mesh_tags = std::move(v.mesh_tags);
     }
     if (v.pass)
     {
@@ -5342,6 +5352,10 @@ void proxy_instance::rewrite_http_request(proxy_client_connection* conn,
                                   header_name_equals(hdr_line, "x-forwarded-preferred-username", 30) ||
                                   header_name_equals(hdr_line, "x-forwarded-email", 17)))
             skip = true;
+        // And who it is in the mesh: a client's own Mesh-User would be a claim, not this proxy's word.
+        else if (m_auth.mesh() && (header_name_equals(hdr_line, "mesh-user", 9) || header_name_equals(hdr_line, "mesh-node", 9) ||
+                                   header_name_equals(hdr_line, "mesh-tags", 9)))
+            skip = true;
         else
             for (const std::string& named : connection_named)
                 if (header_name_equals(hdr_line, named.c_str(), named.size()))
@@ -5522,6 +5536,24 @@ void proxy_instance::rewrite_http_request(proxy_client_connection* conn,
         {
             result += "X-Forwarded-Email: ";
             result += conn->auth_email;
+            result += "\r\n";
+        }
+    }
+    if (m_auth.mesh() && !conn->mesh_node.empty() && field_safe(conn->mesh_node))
+    {
+        result += "Mesh-Node: ";
+        result += conn->mesh_node;
+        result += "\r\n";
+        if (!conn->mesh_user.empty() && field_safe(conn->mesh_user))
+        {
+            result += "Mesh-User: ";
+            result += conn->mesh_user;
+            result += "\r\n";
+        }
+        if (!conn->mesh_tags.empty() && field_safe(conn->mesh_tags))
+        {
+            result += "Mesh-Tags: ";
+            result += conn->mesh_tags;
             result += "\r\n";
         }
     }

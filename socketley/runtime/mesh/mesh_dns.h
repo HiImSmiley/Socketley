@@ -2,11 +2,13 @@
 // A mesh node's stub DNS, on its own mesh addresses, port 53, UDP and TCP: the names and PTRs of the network's members from
 // the netmap (<name>.<suffix>, the coordination's first --domain or <network>.internal), NXDOMAIN for any other name
 // under the suffix, and every other question passed on as it came, under an ID of its own, to the servers
-// resolv.conf named before this node, the answer handed back as they gave it. An answer cut short over UDP goes back
+// resolv.conf named before this node, the answer handed back as they gave it; or, where the coordination names
+// servers (--forward), to those: a zone's names to that zone's, every other name to the one named for all. An answer cut short over UDP goes back
 // cut (TC), and the question the client then asks over TCP is passed on over TCP, on a connection kept to the server.
 //
 // Not on 100.100.100.100, so two networks on one machine do not contend for one address.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -41,6 +43,17 @@ public:
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
     // The members as the netmap names them, this node among them.
     void names(const netmap& m, const welcome& self);
+    // Where names that are not the network's go, as the coordination's --forward says it; text that does not read
+    // leaves the rules before it.
+    void rules(std::string_view forward);
+    // The zones that have servers of their own, as text, and whether a server is named for every other name.
+    const std::vector<std::string>& zones() const { return m_zone_texts; }
+    bool takes_all() const { return m_takes_all; }
+    const std::string& rules_text() const { return m_rules_text; }
+    // The apps of the netmap: a name of one is asked of its connector's stub, and at a connector what it resolves to
+    // is handed to `learned`.
+    void apps(const netmap& m);
+    std::function<void(const ip_block&)> learned;
     const std::string& suffix() const { return m_suffix; }
     const std::string& suffix_text() const { return m_suffix_text; }
     // Questions passed on that had no answer within three seconds, forgotten.
@@ -86,13 +99,20 @@ private:
         std::string in, out, later;
         char buf[2048];
     };
+    // A question passed on over a connection of the pool: a TCP client's, or with `listen` a UDP client's whose
+    // server is asked over TLS or HTTPS.
     struct tcp_pending
     {
         uint64_t client{0};
         uint16_t client_id{0};
         int64_t asked_ms{0};
         std::string query;
+        net::udp_port* listen{nullptr};
+        sockaddr_storage from{};
     };
+    // The server a name goes to: of the rule whose zone holds it most closely, or of resolv.conf; false for none.
+    bool server_for(std::string_view name, dns::server& out);
+    dns::upstream_pool& pool();
     bool open_tcp(const sockaddr_storage& on, socklen_t len, std::string& why);
     void arm_accept(tcp_listener& l);
     void accepted(tcp_listener& l, int res);
@@ -125,6 +145,23 @@ private:
     std::unordered_map<std::string, std::string> m_reverse;
     std::vector<ip_block> m_own;
     std::vector<sockaddr_storage> m_forwarders;
+    std::vector<dns::forward_rule> m_rules;
+    // An app's name: its wire form, whether names under it are meant, the connector asked, and whether this node is
+    // the connector.
+    struct app_name
+    {
+        std::string zone;
+        bool under{false};
+        sockaddr_storage via{};
+        bool self{false};
+    };
+    std::vector<app_name> m_app_names;
+    const app_name* app_of(std::string_view name) const;
+    // The addresses of an answer to a question about an app's name of this connector's, handed on.
+    void harvest(std::string_view answer);
+    std::vector<std::string> m_zone_texts;
+    std::string m_rules_text;
+    bool m_takes_all{false};
     uint64_t m_next{1};
     std::unordered_map<uint64_t, pending> m_pending;
 };

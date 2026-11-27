@@ -475,6 +475,12 @@ void control_run::tick()
         }
     }
     std::erase_if(m_one_time, [&](const auto& kv) { return kv.second.until <= now; });
+    // An edit's --forward goes to the nodes with the next netmaps.
+    if (m_forward_sent != m_owner.get_forward())
+    {
+        m_forward_sent = std::string(m_owner.get_forward());
+        m_netmap_due = true;
+    }
     if (!m_sessions.empty())
         tend_sessions(now);
     m_front->srv.sweep(now, 30);
@@ -1030,12 +1036,24 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         n->tags = h.tags;
         n->expires = (life == 0 || !n->tags.empty()) ? 0 : now + static_cast<int64_t>(life);
     }
+    // A node the coordination knows that comes with another WireGuard key has made itself a new one: its peers are
+    // given the new key for the old, and the key's time begins anew -- for a person's node only while the sign-in it
+    // joined by still holds at the idp.
+    if (!fresh && n->node != h.node_key && n->expires > now && life != 0)
+    {
+        bool admin = false;
+        if (n->sub.empty() || !m_idp || m_idp->holds(n->sub, n->signed_in_ms, admin))
+        {
+            n->expires = now + static_cast<int64_t>(life);
+            audit("node.rekey", {{"node", n->name}, {"by", n->name}});
+        }
+    }
     n->node = h.node_key;
     n->hub = h.hub;
     // What it offers to route now: a prefix it no longer offers goes, a new one waits for an admin unless its key was
     // made preapproved.
     std::erase_if(m_reg.routes, [&](const route_record& r) {
-        return r.node == n->id && std::none_of(h.routes.begin(), h.routes.end(), [&](const ip_block& x) {
+        return r.node == n->id && !r.app && std::none_of(h.routes.begin(), h.routes.end(), [&](const ip_block& x) {
                    return block_text(x) == block_text(r.prefix);
                });
     });
@@ -1048,7 +1066,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         if (known || (r.bits != 0 && (overlaps(r, m_reg.prefix4) || overlaps(r, m_reg.prefix6))))
             continue;
         const bool by_policy = m_policy.auto_approves(r, n->user, n->tags, who());
-        m_reg.routes.push_back({n->id, r, preapproved || by_policy});
+        m_reg.routes.push_back({n->id, r, preapproved || by_policy, false});
         audit(preapproved || by_policy ? "route.approve" : "route.offer",
               {{"node", n->name}, {"route", block_text(r)}, {"by", by_policy ? "policy" : n->name}});
     }
@@ -1060,6 +1078,8 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     }
     w.st = n->approved ? status::registered : status::pending;
     w.id = n->id;
+    w.expires = n->expires > 0 ? static_cast<uint64_t>(n->expires) : 0;
+    w.key_life = n->expires > 0 ? life : 0;
     w.v4 = n->v4;
     w.v6 = n->v6;
     w.name = n->name;
@@ -1236,6 +1256,45 @@ void control_run::link_gone(link& l)
 void control_run::message(link& l, kind k, std::string& body)
 {
     const node_record* from = m_reg.node_by_id(l.node_id);
+    if (k == kind::app_addresses)
+    {
+        // Addresses a connector's app resolved to become routes through it: only from a node the rules name a
+        // connector, only single addresses outside the network's own range, and no more than it may hold.
+        std::vector<ip_block> addresses;
+        if (!from || !node_live(*from, wall::now_sec()) || !decode(body, addresses))
+            return;
+        const std::vector<device> all = devices();
+        const identities ids = who();
+        const auto me = std::find_if(all.begin(), all.end(), [&](const device& d) { return d.id == from->id; });
+        bool connector = false;
+        for (const policy::app& a : m_policy.apps())
+            for (const std::string& sel : a.connectors)
+                connector = connector || (me != all.end() && m_policy.names(sel, *me, ids));
+        if (!connector)
+            return;
+        size_t held = 0;
+        for (const route_record& r : m_reg.routes)
+            held += r.node == from->id && r.app;
+        bool changed = false;
+        for (ip_block a : addresses)
+        {
+            a.bits = a.family == AF_INET ? 32 : 128;
+            if ((a.family != AF_INET && a.family != AF_INET6) || overlaps(a, m_reg.prefix4) || overlaps(a, m_reg.prefix6) ||
+                held >= 512 ||
+                std::any_of(m_reg.routes.begin(), m_reg.routes.end(), [&](const route_record& r) {
+                    return r.node == from->id && block_text(r.prefix) == block_text(a);
+                }))
+                continue;
+            route_record r{from->id, a, true, true};
+            m_reg.routes.push_back(r);
+            ++held;
+            changed = true;
+        }
+        std::string why;
+        if (changed && save(why))
+            m_netmap_due = true;
+        return;
+    }
     if (k == kind::relay_ask)
     {
         uint32_t peer = 0;
@@ -1319,12 +1378,48 @@ netmap control_run::netmap_for(const node_record& self) const
     {
         m.filtered = true;
         for (const allowance& a : m_policy.inbound(me, all, ids))
-            m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, 0});
+            m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, 0, {}});
         // A static member filters nothing itself: its hub is told what the member lets in, and holds it for it.
         for (const member_record& mem : m_reg.members)
             if (mem.hub == self.id)
                 for (const allowance& a : m_policy.inbound(as_device(mem.id), all, ids))
-                    m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, mem.id});
+                    m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, mem.id, {}});
+        // A connector's stub is asked for its apps' names by every member, whatever else the rules let them reach.
+        bool connector = false;
+        for (const policy::app& a : m_policy.apps())
+            for (const std::string& sel : a.connectors)
+                connector = connector || m_policy.names(sel, me, ids);
+        if (connector)
+            for (const device& d : all)
+                for (const ip_block* a : {&d.v4, &d.v6})
+                    if (a->family && d.id != self.id && m.inbound.size() < 65000)
+                        for (const uint8_t proto : {uint8_t{17}, uint8_t{6}})
+                            m.inbound.push_back({*a, proto, 53, 53, 0, {}});
+        // A service this node hosts lets in on its own address what the rules give the service, on its port alone.
+        for (const service_record& s : m_reg.services)
+            if (s.host == self.id)
+                for (const allowance& a : m_policy.inbound(as_device(s.id), all, ids))
+                    if (a.ports.lo <= s.port && s.port <= a.ports.hi)
+                        m.inbound.push_back({a.src, a.ports.proto, s.port, s.port, s.id, {}});
+        // What this node carries on to the ranges behind it -- the routes it has approved, everything where it is an
+        // exit node, and its members' ranges -- by port, as the rules say for those addresses.
+        std::vector<ip_block> behind;
+        for (const route_record& r : m_reg.routes)
+            if (r.node == self.id && r.approved && !r.app)
+                behind.push_back(r.prefix);
+        for (const member_record& mem : m_reg.members)
+            if (mem.hub == self.id)
+                behind.insert(behind.end(), mem.routes.begin(), mem.routes.end());
+        // An app's addresses are the internet's: a rule for autogroup:internet lets its sources through to them.
+        for (const route_record& r : m_reg.routes)
+            if (r.node == self.id && r.approved && r.app)
+                for (const allowance& a : m_policy.routed(r.prefix, all, ids, true))
+                    if (m.inbound.size() < 65000)
+                        m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, 0, a.dst});
+        for (const ip_block& prefix : behind)
+            for (const allowance& a : m_policy.routed(prefix, all, ids))
+                if (m.inbound.size() < 65000)
+                    m.inbound.push_back({a.src, a.ports.proto, a.ports.lo, a.ports.hi, 0, a.dst});
     }
     m.domain = m_owner.get_domains().empty() ? std::string(m_owner.get_name()) + ".internal"
                                              : first_of(m_owner.get_domains());
@@ -1340,7 +1435,34 @@ netmap control_run::netmap_for(const node_record& self) const
             const device d = as_device(mem.id), other = as_device(n.id);
             return m_policy.reaches(d, other, all, ids) || m_policy.reaches(other, d, all, ids);
         });
-        if (n.id == self.id || !node_live(n, now) || (!visible(n.id) && !hub_of_reached && !for_a_member))
+        // A router is given whoever the rules let reach a range behind it, and they it: the range's packets are
+        // WireGuard's between the two, whether either may reach the other's own ports or not.
+        const auto range_between = [&](const node_record& router, const device& user) {
+            if (!m_policy.in_force())
+                return false;
+            for (const route_record& r : m_reg.routes)
+                if (r.node == router.id && r.approved && !m_policy.routed(r.prefix, std::vector<device>{user}, ids).empty())
+                    return true;
+            return false;
+        };
+        // A host is given whoever may reach a service of it, and they it.
+        const bool via_service = std::any_of(m_reg.services.begin(), m_reg.services.end(), [&](const service_record& s) {
+            if (!m_policy.in_force())
+                return false;
+            return (s.host == n.id && visible(s.id)) ||
+                   (s.host == self.id && m_policy.reaches(as_device(n.id), as_device(s.id), all, ids));
+        });
+        // A connector and the nodes that use its apps are peers: names are asked of it, and their packets go through it.
+        const auto connector_of = [&](uint32_t id) {
+            for (const policy::app& a : m_policy.apps())
+                for (const std::string& sel : a.connectors)
+                    if (m_policy.names(sel, as_device(id), ids))
+                        return true;
+            return false;
+        };
+        const bool via_app = m_policy.in_force() && n.id != self.id && (connector_of(n.id) || connector_of(self.id));
+        const bool via_range = via_service || via_app || (n.id != self.id && (range_between(n, me) || range_between(self, as_device(n.id))));
+        if (n.id == self.id || !node_live(n, now) || (!visible(n.id) && !hub_of_reached && !for_a_member && !via_range))
             continue;
         peer_info p;
         p.id = n.id;
@@ -1351,6 +1473,24 @@ netmap control_run::netmap_for(const node_record& self) const
         p.hub = n.hub;
         p.user = n.user;
         p.tags = n.tags;
+        // The groups of a person's node, for the runtimes that let in by them (--auth mesh:<node>/group:<name>).
+        if (n.tags.empty() && !n.user.empty())
+        {
+            std::vector<std::string> groups = m_policy.groups_of(n.user, ids);
+            bool admin = false;
+            std::vector<std::string> named;
+            if (m_idp && m_idp->groups_of(n.user, admin, named))
+            {
+                for (const std::string& g : named)
+                    if (std::find(groups.begin(), groups.end(), "group:" + g) == groups.end())
+                        groups.push_back("group:" + g);
+                if (admin)
+                    groups.push_back("autogroup:admin");
+            }
+            for (const std::string& g : groups)
+                if (g.find_first_of(", \t\r\n") == std::string::npos && p.groups.size() + g.size() < 4000)
+                    p.groups += (p.groups.empty() ? "" : ",") + g;
+        }
         if (const auto it = m_observed.find(n.id); it != m_observed.end())
             p.endpoints.push_back(it->second);
         if (const auto it = m_endpoints.find(n.id); it != m_endpoints.end())
@@ -1373,6 +1513,13 @@ netmap control_run::netmap_for(const node_record& self) const
                 for (const route_record& r : m_reg.routes)
                     if (r.node == n.id && r.approved && block_text(r.prefix) == prefix)
                         p.routes.push_back(r.prefix);
+        // And the way to the services it hosts, each an address of its own, for a node that may reach the service.
+        for (const service_record& s : m_reg.services)
+            if (s.host == n.id && visible(s.id))
+            {
+                p.routes.push_back(s.v4);
+                p.routes.push_back(s.v6);
+            }
         // A hub is the way to its members for every other node that may reach them.
         for (const member_record& mem : m_reg.members)
             if (mem.hub == n.id && visible(mem.id))
@@ -1401,6 +1548,40 @@ netmap control_run::netmap_for(const node_record& self) const
         p.exit = mem.exit;
         m.peers.push_back(std::move(p));
     }
+    m.forward = std::string(m_owner.get_forward());
+    // The apps of the rules, each with the connectors that are in the network now.
+    for (const policy::app& a : m_policy.apps())
+    {
+        netmap::app out;
+        out.domains = a.domains;
+        for (const device& d : all)
+            for (const std::string& sel : a.connectors)
+                if (m_policy.names(sel, d, ids))
+                {
+                    if (d.id == self.id)
+                        out.self = true;
+                    else if (const node_record* c = m_reg.node_by_id(d.id); c && node_live(*c, now) &&
+                             std::none_of(out.connectors.begin(), out.connectors.end(),
+                                          [&](const ip_block& x) { return block_text(x) == block_text(d.v4); }))
+                        out.connectors.push_back(d.v4);
+                    break;
+                }
+        if (out.self || !out.connectors.empty())
+            m.apps.push_back(std::move(out));
+    }
+    for (const service_record& s : m_reg.services)
+    {
+        if (s.host == self.id)
+            m.services.push_back({s.id, s.v4, s.v6, s.port});
+        // Its name is answered with its own address for every node that may reach it.
+        if (s.host == self.id || visible(s.id))
+        {
+            m.records.emplace_back(s.name, s.v4);
+            m.records.emplace_back(s.name, s.v6);
+        }
+    }
+    for (const name_record& r : m_reg.names)
+        m.records.emplace_back(r.name, r.addr);
     for (const relay_record& r : m_reg.relays)
         if (relay_linked(r.id))
             m.relays.push_back({r.id, r.name, r.region, r.url, r.machine, m_relay_udp.contains(r.id)});
@@ -1617,6 +1798,153 @@ welcome control_run::admit_relay(const hello& h, const noise::key& machine, std:
     w.id = r->id;
     w.name = r->name;
     return w;
+}
+
+std::string control_run::verb_service(std::vector<std::string_view>& a, bool& ok)
+{
+    const auto refuse = [&](std::string why) {
+        ok = false;
+        return why + "\n";
+    };
+    const int64_t now = wall::now_sec();
+    std::string why;
+    // service list | service add <name> --host <node> --port <port> [--tags <tags>] | service del <name>
+    if (a.size() == 2 && a[1] == "list")
+    {
+        std::string out = "NAME\tADDRESS\tHOST\tPORT\tTAGS\n";
+        for (const service_record& s : m_reg.services)
+        {
+            const node_record* host = m_reg.node_by_id(s.host);
+            out += s.name + "\t" + block_text(s.v4, false) + "\t" + (host ? host->name : std::string("-")) + "\t" +
+                   std::to_string(s.port) + "\t" + (s.tags.empty() ? "-" : s.tags) + "\n";
+        }
+        return out;
+    }
+    if (a.size() >= 3 && a[1] == "add")
+    {
+        service_record s;
+        s.name = std::string(a[2]);
+        if (label_of(s.name) != s.name)
+            return refuse("a service's name is lower-case letters, digits and -");
+        if (m_reg.free_name(s.name) != s.name)
+            return refuse("a node, member, relay or service is named " + s.name + " already");
+        std::string_view host_name;
+        for (size_t i = 3; i < a.size(); ++i)
+        {
+            const std::string_view f = a[i];
+            const std::string_view next = i + 1 < a.size() ? a[i + 1] : std::string_view{};
+            uint32_t n = 0;
+            if (f == "--host" && !next.empty())
+                host_name = a[++i];
+            else if (f == "--port" && !next.empty() &&
+                     std::from_chars(next.data(), next.data() + next.size(), n).ptr == next.data() + next.size() && n >= 1 && n <= 65535)
+            {
+                s.port = static_cast<uint16_t>(n);
+                ++i;
+            }
+            else if (f == "--tags" && !next.empty() && tags_ok(next))
+                s.tags = std::string(a[++i]);
+            else
+                return refuse("service add takes --host <node>, --port <port> and --tags <tags>: " + std::string(f));
+        }
+        const node_record* host = m_reg.node_by_name(host_name);
+        if (!host)
+            return refuse(host_name.empty() ? std::string("service add needs --host, the node the service runs on")
+                                            : "no node named " + std::string(host_name));
+        if (!s.port)
+            return refuse("service add needs --port, the port of its host the service answers on");
+        if (!m_reg.allocate(s.v4, s.v6, now))
+            return refuse("the network's range has no address left");
+        s.host = host->id;
+        s.id = m_reg.next_id++;
+        m_reg.services.push_back(s);
+        if (!save(why))
+        {
+            m_reg.services.pop_back();
+            return refuse("the registry could not be written: " + why);
+        }
+        m_netmap_due = true;
+        audit("service.add", {{"service", s.name}, {"host", host->name}, {"address", block_text(s.v4, false)}, {"by", "admin"}});
+        return block_text(s.v4, false) + "\n";
+    }
+    if (a.size() == 3 && a[1] == "del")
+    {
+        const auto it = std::find_if(m_reg.services.begin(), m_reg.services.end(), [&](const service_record& s) { return s.name == a[2]; });
+        if (it == m_reg.services.end())
+            return refuse("no service named " + std::string(a[2]));
+        m_reg.released.push_back({it->v4, now + release_hold_s});
+        m_reg.released.push_back({it->v6, now + release_hold_s});
+        m_reg.services.erase(it);
+        if (!save(why))
+            return refuse("the registry could not be written: " + why);
+        m_netmap_due = true;
+        audit("service.del", {{"service", a[2]}, {"by", "admin"}});
+        return {};
+    }
+    return refuse("service takes list, add <name> --host <node> --port <port> [--tags <tags>], or del <name>");
+}
+
+std::string control_run::verb_dns_record(std::vector<std::string_view>& a, bool& ok)
+{
+    const auto refuse = [&](std::string why) {
+        ok = false;
+        return why + "\n";
+    };
+    // dns-record list | dns-record add <name> <address> | dns-record del <name> [<address>]
+    if (a.size() == 2 && a[1] == "list")
+    {
+        std::string out = "NAME\tADDRESS\n";
+        for (const name_record& r : m_reg.names)
+            out += r.name + "\t" + block_text(r.addr, false) + "\n";
+        return out;
+    }
+    std::string why;
+    if (a.size() == 4 && a[1] == "add")
+    {
+        name_record r;
+        r.name = std::string(a[2]);
+        if (label_of(r.name) != r.name)
+            return refuse("a name is lower-case letters, digits and -, one label under the network's own");
+        if (!ip_block::parse(a[3], r.addr) || r.addr.bits != (r.addr.family == AF_INET ? 32 : 128))
+            return refuse("not an address: " + std::string(a[3]));
+        // A member's name stays the member's; a name may have an address of each family, and the same one once.
+        if (m_reg.node_by_name(r.name) || m_reg.member_by_name(r.name) ||
+            std::any_of(m_reg.relays.begin(), m_reg.relays.end(), [&](const relay_record& x) { return x.name == r.name; }))
+            return refuse(r.name + " is a node's, a member's or a relay's name");
+        if (std::any_of(m_reg.names.begin(), m_reg.names.end(), [&](const name_record& x) {
+                return x.name == r.name && block_text(x.addr) == block_text(r.addr);
+            }))
+            return {};
+        if (m_reg.names.size() >= 4096)
+            return refuse("the network holds 4096 such names, and that is all it takes");
+        m_reg.names.push_back(r);
+        if (!save(why))
+        {
+            m_reg.names.pop_back();
+            return refuse("the registry could not be written: " + why);
+        }
+        m_netmap_due = true;
+        audit("dns.record.add", {{"name", r.name}, {"address", block_text(r.addr, false)}, {"by", "admin"}});
+        return {};
+    }
+    if ((a.size() == 3 || a.size() == 4) && a[1] == "del")
+    {
+        ip_block which;
+        if (a.size() == 4 && !ip_block::parse(a[3], which))
+            return refuse("not an address: " + std::string(a[3]));
+        const size_t before = m_reg.names.size();
+        std::erase_if(m_reg.names, [&](const name_record& x) {
+            return x.name == a[2] && (a.size() == 3 || block_text(x.addr) == block_text(which));
+        });
+        if (m_reg.names.size() == before)
+            return refuse("no such name: " + std::string(a[2]));
+        if (!save(why))
+            return refuse("the registry could not be written: " + why);
+        m_netmap_due = true;
+        audit("dns.record.del", {{"name", a[2]}, {"by", "admin"}});
+        return {};
+    }
+    return refuse("dns-record takes list, add <name> <address>, or del <name> [<address>]");
 }
 
 std::string control_run::verb_relays(std::vector<std::string_view>& a, bool& ok)
@@ -1869,6 +2197,10 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         return verb_routes(a, ok);
     if (v == "relays")
         return verb_relays(a, ok);
+    if (v == "dns-record")
+        return verb_dns_record(a, ok);
+    if (v == "service")
+        return verb_service(a, ok);
     if (v == "show" && a.size() == 2)
         return verb_show(a[1], ok);
     if (v == "key")
@@ -1989,6 +2321,8 @@ void control_run::audit(std::string_view event,
     line += "}";
     m_audit.append(line);
     ++m_audit_events;
+    // And in the log, where a metrics runtime that keeps logs (--logs) has it beside every other runtime's.
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": audit " + line).c_str());
 }
 
 void control_run::notify(std::string_view event,
@@ -2513,6 +2847,9 @@ std::vector<device> control_run::devices() const
         all.push_back({n.id, n.name, n.user, tag_list(n.tags), n.v4, n.v6});
     for (const member_record& m : m_reg.members)
         all.push_back({m.id, m.name, m.user, tag_list(m.tags), m.v4, m.v6});
+    // A service is a device a rule can name by its tags, as a tagged node is.
+    for (const service_record& s : m_reg.services)
+        all.push_back({s.id, s.name, std::string(), tag_list(s.tags), s.v4, s.v6});
     return all;
 }
 

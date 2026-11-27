@@ -4,12 +4,14 @@
 #include "mesh_node.h"
 #include "mesh_relay.h"
 #include "mesh_registry.h"
+#include "../../shared/dns/forward.h"
 
 #include <charconv>
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/wg_config.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 
 mesh_instance::mesh_instance(std::string_view name) : runtime_instance(runtime_mesh, name) {}
@@ -41,6 +43,22 @@ bool tags_ok(std::string_view tags)
 
 }   // namespace
 
+std::string_view mesh_instance::joins_to() const
+{
+    if (!m_to.empty() || m_mode == mode::control)
+        return m_to;
+    const char* e = socketley::settings::text("SOCKETLEY_MESH_TO");
+    return e ? std::string_view(e) : std::string_view();
+}
+
+std::string_view mesh_instance::joins_with() const
+{
+    if (!m_join.empty() || m_mode == mode::control)
+        return m_join;
+    const char* e = socketley::settings::text("SOCKETLEY_MESH_JOIN");
+    return e ? std::string_view(e) : std::string_view();
+}
+
 bool mesh_instance::udp_range(std::string_view text, uint16_t& first, uint16_t& last)
 {
     const size_t dash = text.find('-');
@@ -62,6 +80,15 @@ std::string mesh_instance::config_refusal() const
         return "mesh: --region is a relay's (--mode relay)\n";
     if (m_mode != mode::relay && !m_udp_relay.empty())
         return "mesh: --udp-relay is a relay's (--mode relay)\n";
+    if (m_mode != mode::control && !m_forward.empty())
+        return "mesh: --forward is a coordination's, which tells its nodes where names go (--mode control)\n";
+    if (!m_forward.empty())
+    {
+        std::vector<socketley::dns::forward_rule> rules;
+        std::string why;
+        if (!socketley::dns::parse_forward(m_forward, 53, rules, why))
+            return "mesh: " + why + "\n";
+    }
     uint16_t udp_first = 0, udp_last = 0;
     if (!m_udp_relay.empty() && !udp_range(m_udp_relay, udp_first, udp_last))
         return "mesh: --udp-relay takes the UDP ports sessions are given on as <first>-<last>, from 1024, two ports a "
@@ -72,16 +99,17 @@ std::string mesh_instance::config_refusal() const
             return "mesh: a relay needs -p, the port nodes reach it on\n";
         if (get_domains().empty() && get_bind_address().empty())
             return "mesh: a relay needs --domain, its name at the entrance, or --bind, the address nodes reach it at\n";
-        if (!m_to.starts_with("https://") && !m_to.starts_with("http://"))
+        if (!joins_to().starts_with("https://") && !joins_to().starts_with("http://"))
             return "mesh: a relay needs --to, the coordination's address\n";
         std::string control;
-        if (m_join.empty() &&
+        if (joins_with().empty() &&
             !(socketley::read_file(socketley::mesh::state_dir(get_name()) + "/control", control, {.missing_ok = true},
                                    nullptr) &&
               !control.empty()))
             return "mesh: a relay that has not joined needs --join, a key `socketley <mesh> key create` printed\n";
         if (!m_interface.empty() || !m_tags.empty() || !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns ||
             !m_advertise_routes.empty() || m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() ||
+            m_exit_node_lan || m_flow_logs ||
             !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() || m_device_approval ||
             m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty() || m_stun >= 0 || !m_notify_targets.empty())
             return "mesh: a relay takes --to, --join, --region, --hostname, -p and --domain or --bind; the other flags "
@@ -96,7 +124,7 @@ std::string mesh_instance::config_refusal() const
             return "mesh: a coordination needs -p, the port nodes reach it on behind the entrance\n";
         if (!m_to.empty() || !m_join.empty() || !m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
             !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
-            m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty())
+            m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() || m_exit_node_lan || m_flow_logs)
             return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
                    "--accept-routes, --no-snat, --advertise-exit-node and --exit-node are a node's; this is a "
                    "coordination (--mode node for one)\n";
@@ -119,10 +147,10 @@ std::string mesh_instance::config_refusal() const
     if (!get_congestion().empty())
         return "mesh: a node takes no --congestion; it accepts no TCP connections, and its link is the "
                "coordination's to tune\n";
-    if (!m_to.starts_with("https://") && !m_to.starts_with("http://"))
-        return "mesh: a node needs --to, the coordination's address\n";
+    if (!joins_to().starts_with("https://") && !joins_to().starts_with("http://"))
+        return "mesh: a node needs --to, the coordination's address (or SOCKETLEY_MESH_TO in the daemon's environment)\n";
     std::string control;
-    if (m_join.empty() &&
+    if (joins_with().empty() &&
         !(socketley::read_file(socketley::mesh::state_dir(get_name()) + "/control", control, {.missing_ok = true},
                                nullptr) &&
           !control.empty()))

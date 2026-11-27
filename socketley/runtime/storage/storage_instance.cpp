@@ -287,6 +287,7 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = bind_in_addr();
     addr.sin_port        = htons(port);
+    prepare_bind(fd);
     if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
     {
         LOG_ERROR(("storage: port " + std::to_string(port) + " could not be bound: " +
