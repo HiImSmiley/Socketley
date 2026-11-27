@@ -97,6 +97,8 @@ public:
         uint64_t sent{0}, connects{0}, failed{0};
     };
     const counters& counted() const;
+    // The connections held now.
+    size_t links() const;
     quic::counters quic_counted() const;
 
     struct impl;

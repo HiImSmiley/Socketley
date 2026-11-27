@@ -307,6 +307,9 @@ struct cquery
     std::string in;
 };
 
+// The connections a client keeps to servers at once, as dns_upstream's TCP and TLS ones are bounded.
+constexpr size_t max_links = 256;
+
 struct cconn final : quic::app_conn
 {
     std::string key;
@@ -528,6 +531,22 @@ bool doq_client::send(uint64_t ticket, const sockaddr_storage& to, socklen_t to_
     key += name;
     key += unauthenticated ? '?' : '!';
     auto it = m->links.find(key);
+    // At the bound, the connection longest without a question and with none out gives its place; where every one is
+    // waited on, the question is not asked this way.
+    if (it == m->links.end() && m->links.size() >= max_links)
+    {
+        auto oldest = m->links.end();
+        for (auto l = m->links.begin(); l != m->links.end(); ++l)
+            if (const cconn* c = cl_of(*l->second); c && c->streams.empty() && c->waiting.empty() &&
+                (oldest == m->links.end() || c->last_ms < cl_of(*oldest->second)->last_ms))
+                oldest = l;
+        if (oldest == m->links.end())
+            return false;
+        const std::shared_ptr<quic::conn> out = oldest->second;
+        m->links.erase(oldest);
+        quic::close(*out, doq_no_error);
+        it = m->links.end();
+    }
     if (it == m->links.end() || it->second->dead)
     {
         std::string why;
@@ -618,6 +637,7 @@ void doq_client::stop()
 }
 
 const doq_client::counters& doq_client::counted() const { return m->c; }
+size_t doq_client::links() const { return m->links.size(); }
 quic::counters doq_client::quic_counted() const { return m->ep ? quic::counted(*m->ep) : quic::counters{}; }
 
 }   // namespace socketley::dns
@@ -665,6 +685,7 @@ void doq_client::flush() {}
 void doq_client::tick(int64_t) {}
 void doq_client::stop() {}
 const doq_client::counters& doq_client::counted() const { return m->c; }
+size_t doq_client::links() const { return 0; }
 quic::counters doq_client::quic_counted() const { return {}; }
 
 }   // namespace socketley::dns
