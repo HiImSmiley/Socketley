@@ -169,6 +169,7 @@ constexpr verb verbs[] = {
     {"mesh", "peers", "mesh", shape::name_verb_rest, {}, "peers"},
     {"mesh", "status", "mesh", shape::name_verb_rest, {}, "status"},
     {"mesh", "netcheck", "mesh", shape::name_verb_rest, {}, "netcheck"},
+    {"mesh", "cert", "mesh", shape::name_verb_rest, {}, "cert"},
     {"mesh", "whois", "mesh", shape::name_verb_rest, {}, "whois <address or name>"},
     {"mesh", "ping", "mesh", shape::name_verb_rest, {}, "ping <peer>"},
     {"mesh", "policy", "mesh", shape::name_verb_rest, {},

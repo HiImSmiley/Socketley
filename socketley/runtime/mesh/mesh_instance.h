@@ -116,6 +116,10 @@ public:
     bool get_advertise_exit_node() const { return m_advertise_exit_node; }
     void set_exit_node(std::string_view n) { m_exit_node = std::string(n); }
     std::string_view get_exit_node() const { return m_exit_node; }
+    // Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while
+    // each says it is up, so several nodes offering one address make it an anycast address (--anycast).
+    void set_anycast(std::string_view n) { m_anycast = std::string(n); }
+    std::string_view get_anycast() const { return m_anycast; }
     // With an exit node in use, the network the machine stands in is still reached directly (--exit-node-lan).
     void set_exit_node_lan(bool on) { m_exit_node_lan = on; }
     bool get_exit_node_lan() const { return m_exit_node_lan; }
@@ -168,6 +172,7 @@ private:
     std::string m_exit_node;
     bool m_exit_node_lan{false};
     bool m_flow_logs{false};
+    std::string m_anycast;
     std::string m_region;
     std::string m_udp_relay;
 

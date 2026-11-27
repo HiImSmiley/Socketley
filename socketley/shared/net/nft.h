@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include <netinet/in.h>
+
 #include "ip_block.h"
 #include "netlink_codec.h"
 
@@ -65,6 +67,20 @@ std::vector<netlink::message> replace_nat(std::string_view table, std::string_vi
 // comes in over `ifname` and lets it on: nothing is filtered, but the kernel tracks connections once a rule asks for
 // their state, which is what a node that logs its flows needs where no policy asks already.
 std::vector<netlink::message> replace_tracking(std::string_view table, std::string_view ifname, size_t& ack);
+// A port of the machine a peer behind a NAT that maps each destination its own way is reached through: what WireGuard
+// sends from `wg_port` to `peer` leaves from `local_port`, whose mapping at that NAT is the one the peer found, and
+// what the peer sends to `local_port` reaches `wg_port`.
+struct pin
+{
+    sockaddr_in peer{};
+    uint16_t local_port{0};
+    uint16_t wg_port{0};
+};
+// The transaction that makes `table` hold, for packets marked `mark`, no connection tracking (the probes that open a
+// NAT's mappings leave none behind that a pin's first packet would collide with), and each pin's two rules: source
+// NAT on postrouting, a redirect on prerouting.
+std::vector<netlink::message> replace_pins(std::string_view table, uint32_t mark, const std::vector<pin>& pins, size_t& ack);
+
 // The transaction that removes `table` where it is, and is no error where it is not.
 std::vector<netlink::message> delete_table(std::string_view table, size_t& ack);
 

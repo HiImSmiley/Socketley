@@ -97,6 +97,7 @@ SITE=$!
 seen() {   # seen <address of the site>: the address the laptop's connection came from there
     inl timeout 3 bash -c "exec 3<>/dev/tcp/$1/$PW && head -1 <&3" 2>/dev/null
 }
+until_ok() { local n=$1; shift; for _ in $(seq 1 "$n"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 until_seen() { for _ in $(seq 1 100); do [ "$(seen "$1")" = "$2" ] && return 0; sleep 0.1; done; return 1; }
 
 TL=$(mktemp -d /tmp/socketley-meshexit-l-XXXXXX); TH=$(mktemp -d /tmp/socketley-meshexit-h-XXXXXX)
@@ -154,6 +155,13 @@ check "the exit node itself says what it offers" '[ "$(hcli stats home | sed -n 
 # ─── approved: everything goes through it ───
 out=$("$BIN" net routes home --approve all 2>&1); rc=$?
 check "an admin approves it" '[ "$rc" -eq 0 ] && "$BIN" net routes | grep -qP "^home\t0\.0\.0\.0/0\tapproved\texit$"' "rc $rc: $out; $("$BIN" net routes 2>&1)"
+# A machine whose reverse-path filter is strict drops the exit node's packets that come back; the node says so, and
+# the operator does what it says (some distributions, and fresh namespaces on their kernels, start strict).
+if [ "$(inl sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)" = 1 ]; then
+    check "a strict reverse-path filter is said, with what to do" \
+        'until_ok 50 "grep -q \"rp_filter is 1 (strict)\" \"\$TL/daemon.log\""' "$(grep -i rp_filter "$TL/daemon.log" | tail -2)"
+    inl sysctl -qw net.ipv4.conf.all.rp_filter=2
+fi
 until_seen 198.51.100.7 192.168.60.2; r=$?
 check "the site now sees the laptop come from the exit node's address" '[ $r -eq 0 ] && [ "$(exit_of)" = home ]' \
     "the site saw $(seen 198.51.100.7); $(exit_of); $(inl ip rule 2>&1 | tr '\n' ';'); $(inl ip route show table all 2>&1 | grep -c sl-) routes; $(inh nft list ruleset 2>&1 | grep -c masquerade) masquerade"

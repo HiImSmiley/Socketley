@@ -7473,7 +7473,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                                                               fnv1a("--device-approval"), fnv1a("--mtu"),
                                                               fnv1a("--no-dns"), fnv1a("--hostname"), fnv1a("--tags"),
                                                               fnv1a("--exit-node"), fnv1a("--forward"),
-                                                              fnv1a("--exit-node-lan")};
+                                                              fnv1a("--exit-node-lan"), fnv1a("--anycast")};
                     if (std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags) &&
                         refused_at_start("a mesh runtime", pa.args[i]))
                         return 1;

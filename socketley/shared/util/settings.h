@@ -146,6 +146,8 @@ inline constexpr setting table[] = {
      "the coordination a mesh node or relay created with no --to dials"},
     {"SOCKETLEY_MESH_JOIN", kind::text, audience::tuning, 0, 0, "none",
      "the key a mesh node or relay created with no --join joins with"},
+    {"SOCKETLEY_MESH_PROBE_TTL", kind::number, audience::tuning, 1, 64, "3",
+     "how many hops a mesh node's birthday pings go: past its own NAT, short of the peer's"},
     {"SOCKETLEY_MESH_FLOW_S", kind::number, audience::test, 1, 3600, "60",
      "seconds of a mesh node's flows that one flow log line sums"},
     {"SOCKETLEY_MESH_DERP_PLAIN", kind::flag, audience::test, 0, 0, "off",

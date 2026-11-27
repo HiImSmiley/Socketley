@@ -1074,6 +1074,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_exit_node = std::string(ms->get_exit_node());
             cfg.mesh_exit_node_lan = ms->get_exit_node_lan();
             cfg.mesh_flow_logs = ms->get_flow_logs();
+            cfg.mesh_anycast = std::string(ms->get_anycast());
             cfg.mesh_region = std::string(ms->get_region());
             cfg.mesh_udp_relay = std::string(ms->get_udp_relay());
             break;
@@ -1835,6 +1836,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("exit_node_lan", true);
             if (cfg.mesh_flow_logs)
                 append_bool_field("flow_logs", true);
+            if (!cfg.mesh_anycast.empty())
+                append_str_field("anycast", cfg.mesh_anycast);
             if (!cfg.mesh_region.empty())
                 append_str_field("region", cfg.mesh_region);
             if (!cfg.mesh_udp_relay.empty())
@@ -2446,6 +2449,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_exit_node = json_get_string(d, "exit_node");
             cfg.mesh_exit_node_lan = json_get_bool(d, "exit_node_lan");
             cfg.mesh_flow_logs = json_get_bool(d, "flow_logs");
+            cfg.mesh_anycast = json_get_string(d, "anycast");
             cfg.mesh_region = json_get_string(d, "region");
             cfg.mesh_udp_relay = json_get_string(d, "udp_relay");
             break;

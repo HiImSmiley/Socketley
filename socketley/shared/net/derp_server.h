@@ -54,6 +54,7 @@ private:
     bool m_ready{false};
     bool m_preferred{false};
     bool m_acks_pings{false};
+    bool m_broken{false};
 };
 
 }   // namespace socketley::derp

@@ -22,6 +22,7 @@
 
 class event_loop;
 namespace socketley::raft::wire { struct frame; }
+namespace socketley::net { class mesh_whois; }
 
 // Everything `socketley daemon --raft-*` can say, judged before a host exists.
 struct raft_host_config
@@ -51,6 +52,10 @@ struct raft_host_config
     uint64_t    scale_down_ms  = 0;
     // What --spread zone spreads a runtime over: this node's rack, site or provider.
     std::string zone;
+
+    // `--raft-listen mesh:<node>:<port>`: Raft is on the addresses of this machine's mesh node, the peers are members
+    // of its network, and WireGuard is what authenticates and encrypts the links. Set from `listen` at start.
+    std::string mesh;
 
     bool enabled() const { return !listen.empty(); }
 };
@@ -157,6 +162,15 @@ private:
     using clock = std::chrono::steady_clock;
 
     bool load_identity(std::string& err);
+    // `mesh:<node>:<port>` made the node's address and the port; false with `err` where the node never registered.
+    bool resolve_mesh(std::string& err);
+    // Whether `a` is a member of the mesh network Raft runs over; true where it runs over none.
+    bool mesh_peer(const sockaddr* a);
+    // `mesh:<peer>:<port>` of --raft-join, as the network's names say it now; empty while the node does not know it.
+    std::string join_target();
+    std::unique_ptr<socketley::net::mesh_whois> m_whois;
+    bool m_join_unknown_said{false};
+    uint64_t m_mesh_strangers{0};
     bool bind_listener(std::string& err);
     void arm_accept();
     void arm_tick();

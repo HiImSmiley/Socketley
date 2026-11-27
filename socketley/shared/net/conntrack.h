@@ -31,4 +31,9 @@ struct flow
 // The connection a destroy event names; false for any other message, or one that names no two addresses.
 bool parse_destroy(const netlink::header& h, flow& out);
 
+// The request that makes the kernel forget the IPv4 UDP connection from `src`:`sport` to `dst`:`dport`, as that side
+// began it, so the next packet of it is a new one that NAT rules see; asking for an ACK, which says ENOENT where the
+// kernel holds none.
+netlink::message forget_udp4(const in_addr& src, uint16_t sport, const in_addr& dst, uint16_t dport);
+
 }   // namespace socketley::ct

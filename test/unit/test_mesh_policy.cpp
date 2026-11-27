@@ -302,3 +302,137 @@ TEST_CASE("app connectors are read from nodeAttrs in Tailscale's shape, and a ru
     CHECK(p.routed(app_addr, devices(), ids(), false).empty());
     CHECK(p.routed(lan, devices(), ids(), false).empty());
 }
+
+// Decisions of Headscale's own tests (hscontrol/policy/policy_test.go, TestReduceNodes, v0.26.1): which peers a node
+// is given. A node sees a peer that may reach it or that it may reach; the rules are written as Headscale's filter
+// rules were, by address, and the answer has to be the same.
+TEST_CASE("which peers a node sees is what Headscale's tests say it is")
+{
+    const std::vector<device> three = {dev(1, "joe", "joe", {}, "100.64.0.1"), dev(2, "marc", "marc", {}, "100.64.0.2"),
+                                       dev(3, "mickael", "mickael", {}, "100.64.0.3")};
+    // The peers `self` sees under `rules`, by id.
+    const auto peers = [&](const char* rules, uint32_t self) {
+        policy p;
+        std::string why;
+        REQUIRE_MESSAGE(p.parse(rules, why), why);
+        const device& me = three[self - 1];
+        std::vector<uint32_t> out;
+        for (const device& d : three)
+            if (d.id != self && (p.reaches(me, d, three, ids()) || p.reaches(d, me, three, ids())))
+                out.push_back(d.id);
+        return out;
+    };
+    using v = std::vector<uint32_t>;
+    // "all hosts can talk to each other"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["100.64.0.1","100.64.0.2","100.64.0.3"],"dst":["*:*"]}]})", 1) == v{2, 3});
+    // "One host can talk to another, but not all hosts"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["100.64.0.1","100.64.0.2","100.64.0.3"],"dst":["100.64.0.2:*"]}]})", 1) == v{2});
+    // "host cannot directly talk to destination, but return path is authorized"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["100.64.0.3"],"dst":["100.64.0.2:*"]}]})", 2) == v{3});
+    // "rules allows all hosts to reach one destination"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["*"],"dst":["100.64.0.2:*"]}]})", 1) == v{2});
+    // "rules allows all hosts to reach one destination, destination can reach all hosts"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["*"],"dst":["100.64.0.2:*"]}]})", 2) == v{1, 3});
+    // "rule allows all hosts to reach all destinations"
+    CHECK(peers(R"({"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]})", 2) == v{1, 3});
+    // "without rule all communications are forbidden"
+    CHECK(peers(R"({"acls":[]})", 2).empty());
+}
+
+TEST_CASE("a subnet router is seen by a node the rules let reach its range, as in Headscale's tests")
+{
+    const auto block = [](const char* t) {
+        ip_block b;
+        REQUIRE(ip_block::parse(t, b));
+        return b;
+    };
+    const std::vector<device> two = {dev(1, "user1", "user1", {}, "100.64.0.1"), dev(2, "router", "router", {}, "100.64.0.2")};
+    // Whether `src` may reach something of `prefix`, the range the router carries.
+    const auto through = [&](const char* rules, const char* prefix, const char* src) {
+        policy p;
+        std::string why;
+        REQUIRE_MESSAGE(p.parse(rules, why), why);
+        const ip_block s = ip(src);
+        for (const allowance& a : p.routed(block(prefix), two, ids()))
+            if (a.src.family == s.family && std::memcmp(a.src.addr, s.addr, 4) == 0)
+                return true;
+        return false;
+    };
+    // "subnet-router-with-only-route": a rule for the range alone makes the router a peer of its source.
+    CHECK(through(R"({"acls":[{"action":"accept","src":["100.64.0.1/32"],"dst":["10.33.0.0/16:*"]}]})", "10.33.0.0/16",
+                  "100.64.0.1"));
+    // "subnet-router-with-only-route-smaller-mask-2181": a rule for one address inside the range counts as well.
+    CHECK(through(R"({"acls":[{"action":"accept","src":["100.64.0.2/32"],"dst":["10.99.0.2/32:*"]}]})", "10.99.0.0/16",
+                  "100.64.0.2"));
+    // And a rule for another range is none of this router's.
+    CHECK_FALSE(through(R"({"acls":[{"action":"accept","src":["100.64.0.1/32"],"dst":["10.34.0.0/16:*"]}]})", "10.33.0.0/16",
+                        "100.64.0.1"));
+}
+
+// Decisions of Headscale's own tests (hscontrol/policy/route_approval_test.go, v0.26.1): whether autoApprovers let a
+// node's route in without an admin. user1 is in group:admin, user2 in group:netadmin and group:restricted; user3's
+// node is tagged tag:router, and one of user2's tag:router and tag:server.
+TEST_CASE("autoApprovers approve what Headscale's tests say they approve")
+{
+    struct row
+    {
+        const char* name;
+        const char* user;
+        const char* tags;
+        const char* route;
+        const char* approvers;
+        bool approved;
+    };
+    const row rows[] = {
+        {"allow-all-routes-for-admin-user", "user1", "", "192.168.1.0/24", R"({ "routes": { "192.168.0.0/16": ["group:admin"] } })", true},
+        {"deny-route-that-doesnt-match-autoApprovers", "user1", "", "10.0.0.0/24", R"({ "routes": { "192.168.0.0/16": ["group:admin"] } })", false},
+        {"user-not-in-group", "user2", "", "192.168.1.0/24", R"({ "routes": { "192.168.0.0/16": ["group:admin"] } })", false},
+        {"tagged-node-can-approve", "user3", "tag:router", "10.0.0.0/8", R"({ "routes": { "10.0.0.0/8": ["tag:router"] } })", true},
+        {"multiple-routes-in-policy", "user1", "", "172.16.10.0/24", R"({ "routes": { "192.168.0.0/16": ["group:admin"], "172.16.0.0/12": ["group:admin"], "10.0.0.0/8": ["tag:router"] } })", true},
+        {"match-specific-route-within-range", "user1", "", "192.168.5.0/24", R"({ "routes": { "192.168.0.0/16": ["group:admin"] } })", true},
+        {"ip-address-within-range", "user1", "", "192.168.1.5/32", R"({ "routes": { "192.168.1.0/24": ["group:admin"], "192.168.1.128/25": ["group:admin"] } })", true},
+        {"all-IPv4-routes-(0.0.0.0/0)-approval", "user1", "", "0.0.0.0/0", R"({ "routes": { "0.0.0.0/0": ["group:admin"] } })", false},
+        {"all-IPv4-routes-exitnode-approval", "user1", "", "0.0.0.0/0", R"({ "exitNode": ["group:admin"] })", true},
+        {"all-IPv6-routes-exitnode-approval", "user1", "", "::/0", R"({ "exitNode": ["group:admin"] })", true},
+        {"specific-IPv4-route-with-exitnode-only-approval", "user1", "", "192.168.1.0/24", R"({ "exitNode": ["group:admin"] })", false},
+        {"specific-IPv6-route-with-exitnode-only-approval", "user1", "", "fd00::/8", R"({ "exitNode": ["group:admin"] })", false},
+        {"specific-IPv4-route-with-all-routes-policy", "user1", "", "10.0.0.0/8", R"({ "routes": { "0.0.0.0/0": ["group:admin"] } })", true},
+        {"all-IPv6-routes-(::0/0)-approval", "user1", "", "::/0", R"({ "routes": { "::/0": ["group:admin"] } })", false},
+        {"specific-IPv6-route-with-all-routes-policy", "user1", "", "fd00::/8", R"({ "routes": { "::/0": ["group:admin"] } })", true},
+        {"IPv6-route-with-IPv4-all-routes-policy", "user1", "", "fd00::/8", R"({ "routes": { "0.0.0.0/0": ["group:admin"] } })", false},
+        {"IPv4-route-with-IPv6-all-routes-policy", "user1", "", "10.0.0.0/8", R"({ "routes": { "::/0": ["group:admin"] } })", false},
+        {"both-IPv4-and-IPv6-all-routes-policy", "user1", "", "192.168.1.0/24", R"({ "routes": { "0.0.0.0/0": ["group:admin"], "::/0": ["group:admin"] } })", true},
+        {"ip-address-with-all-routes-policy", "user1", "", "192.168.101.5/32", R"({ "routes": { "0.0.0.0/0": ["group:admin"] } })", true},
+        {"specific-IPv6-host-route-with-all-routes-policy", "user1", "", "2001:db8::1/128", R"({ "routes": { "::/0": ["group:admin"] } })", true},
+        {"multiple-groups-allowed-to-approve-same-route", "user1", "", "192.168.1.0/24", R"({ "routes": { "192.168.1.0/24": ["group:admin", "group:netadmin"] } })", true},
+        {"overlapping-routes-with-different-groups", "user1", "", "192.168.1.0/24", R"({ "routes": { "192.168.0.0/16": ["group:restricted"], "192.168.1.0/24": ["group:admin"] } })", true},
+        {"unique-local-IPv6-address-with-all-routes-policy", "user1", "", "fc00::/7", R"({ "routes": { "::/0": ["group:admin"] } })", true},
+        {"exact-prefix-match-in-policy", "user1", "", "203.0.113.0/24", R"({ "routes": { "203.0.113.0/24": ["group:admin"] } })", true},
+        {"narrower-range-than-policy", "user1", "", "203.0.113.0/26", R"({ "routes": { "203.0.113.0/24": ["group:admin"] } })", true},
+        {"wider-range-than-policy-should-fail", "user1", "", "203.0.113.0/23", R"({ "routes": { "203.0.113.0/24": ["group:admin"] } })", false},
+        {"adjacent-route-to-policy-route-should-fail", "user1", "", "203.0.114.0/24", R"({ "routes": { "203.0.113.0/24": ["group:admin"] } })", false},
+        {"combined-routes-and-exitnode-approvers-specific-route", "user1", "", "192.168.1.0/24", R"({ "exitNode": ["group:admin"], "routes": { "192.168.1.0/24": ["group:admin"] } })", true},
+        {"partly-overlapping-route-with-policy-should-fail", "user1", "", "203.0.113.128/23", R"({ "routes": { "203.0.113.0/24": ["group:admin"] } })", false},
+        {"multiple-routes-with-aggregatable-ranges", "user1", "", "10.0.0.0/8", R"({ "routes": { "10.0.0.0/9": ["group:admin"], "10.128.0.0/9": ["group:admin"] } })", false},
+        {"non-standard-IPv6-notation", "user1", "", "2001:db8::1/128", R"({ "routes": { "2001:db8::/32": ["group:admin"] } })", true},
+        {"node-with-multiple-tags-all-required", "user2", "tag:router,tag:server", "10.10.0.0/16", R"({ "routes": { "10.10.0.0/16": ["tag:router", "tag:server"] } })", true},
+        {"node-with-multiple-tags-one-matching-is-sufficient", "user2", "tag:router,tag:server", "10.10.0.0/16", R"({ "routes": { "10.10.0.0/16": ["tag:router", "group:admin"] } })", true},
+        {"node-with-multiple-tags-missing-required-tag", "user2", "tag:router,tag:server", "10.10.0.0/16", R"({ "routes": { "10.10.0.0/16": ["tag:othertag"] } })", false},
+        {"node-with-tag-and-group-membership", "user1", "", "10.20.0.0/16", R"({ "routes": { "10.20.0.0/16": ["group:admin", "tag:router"] } })", true},
+        {"small-subnet-with-exitnode-only-approval", "user1", "", "192.168.1.1/32", R"({ "exitNode": ["group:admin"] })", false},
+    };
+    for (const row& r : rows)
+    {
+        CAPTURE(r.name);
+        policy p;
+        std::string why;
+        const std::string text = std::string(R"({"groups": {"group:admin": ["user1@"], "group:netadmin": ["user2@"],
+            "group:restricted": ["user2@"]}, "tagOwners": {"tag:router": ["user3@"], "tag:server": ["user2@"]},
+            "acls": [{"action": "accept", "src": ["group:admin"], "dst": ["*:*"]}], "autoApprovers": )") +
+                                 r.approvers + "}";
+        REQUIRE_MESSAGE(p.parse(text, why), why);
+        ip_block route;
+        REQUIRE(ip_block::parse(r.route, route));
+        CHECK(p.auto_approves(route, r.user, r.tags, ids()) == r.approved);
+    }
+}

@@ -4,6 +4,7 @@
 // over the coordination's relay.
 #include <cstdint>
 #include <memory>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -235,6 +236,14 @@ private:
     std::string m_filter_key;
     // The prefixes this node offers to route, and whether its source NAT for them is set.
     std::vector<ip_block> m_advertised;
+    // --anycast: the addresses of this daemon's resolvers that say they are up, offered beside m_advertised, and
+    // when they were last looked at; what each named runtime lacked, said once.
+    std::vector<ip_block> m_anycast_up;
+    int64_t m_anycast_looked{0};
+    std::string m_anycast_said;
+    // The name the coordination last sent a certificate for, or why it sent none.
+    std::string m_cert_state;
+    void look_anycast(int64_t now);
     bool m_nat_set{false};
     // The prefixes other nodes route that this node takes: as the netmap says, and as its table holds.
     std::vector<ip_block> m_routes_wanted, m_routes_now;
@@ -347,6 +356,9 @@ private:
         int64_t tried_since{0};
         // When the peer's last call-me-maybe was answered with pings, so one a second is.
         int64_t last_called_ms{0};
+        // When this node last tried the birthday method on the peer, which a NAT that maps each destination its own
+        // way needs.
+        int64_t birthday_last{0};
         struct sent
         {
             disco::txid tx{};
@@ -358,6 +370,38 @@ private:
     noise::keypair m_disco;
     net::raw_udp m_raw;
     bool m_disco_ok{false};
+    // The birthday method (hard NAT): probe_ports ports of this machine, from m_probe_lo on, that pings leave from to
+    // open as many mappings at this side's NAT toward a peer, unmarked by conntrack; probes_sent pings from the
+    // WireGuard port to random ports of the peer's public address, one of which may meet one of the peer's own. A ping
+    // or a pong that makes it through pins the port: WireGuard's datagrams to that peer leave from it (nft::pin).
+    static constexpr uint16_t probe_ports = 256;
+    static constexpr uint16_t probes_sent = 1024;
+    net::raw_udp m_probe;
+    bool m_probe_open{false};
+    uint16_t m_probe_lo{0};
+    uint32_t m_probe_mark{0};
+    int m_probe_ttl{3};
+    struct birthday_tx
+    {
+        uint32_t peer{0};
+        sockaddr_storage to{};
+        uint16_t from_port{0};
+        int64_t at{0};
+    };
+    std::unordered_map<std::string, birthday_tx> m_birthday_tx;
+    // The probes still to send, 256 a second: a burst of 1500 overflows the raw socket and the queues on the way.
+    std::deque<birthday_tx> m_birthday_queue;
+    static constexpr size_t probes_a_second = 256;
+    void send_probes(int64_t now);
+    std::vector<nft::pin> m_pins;
+    std::unordered_map<uint32_t, size_t> m_pinned;
+    void birthday(uint32_t peer, path_state& ps, int64_t now);
+    bool open_probes();
+    void install_pins();
+    // A disco packet heard on one of the probe ports: a ping answered from it, a pong of a probe taken as the way.
+    void on_probe(uint16_t port, const sockaddr_storage& from, std::string_view packet);
+    // `way` made the peer's direct way, through `port` of this machine where a NAT is pinned (0 for WireGuard's own).
+    void found_way(uint32_t peer, const sockaddr_storage& way, uint16_t port);
     std::unordered_map<uint32_t, path_state> m_paths;
     // Each peer's box key, made once from its disco key when a netmap names it.
     std::unordered_map<uint32_t, std::pair<noise::key, noise::key>> m_box_keys;
@@ -373,6 +417,7 @@ private:
 
     struct counters
     {
+        uint64_t anycast_changes{0}, certs{0}, birthdays{0}, birthday_found{0}, probes_refused{0}, probes_heard{0};
         uint64_t netmaps{0}, netlink_errors{0}, passes{0}, filter_changes{0}, filter_errors{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
             disco_pongs{0}, directs_found{0}, directs_lost{0}, stun_asked{0}, stun_answered{0};
     } m_c;

@@ -1,6 +1,7 @@
 #include "raw_udp.h"
 
 #include <cerrno>
+#include <algorithm>
 #include <cstring>
 
 #include <unistd.h>
@@ -18,14 +19,16 @@ constexpr size_t recv_bytes = 2048;
 
 }   // namespace
 
-std::vector<sock_filter> raw_udp_filter(uint16_t port, std::string_view magic, bool v6)
+std::vector<sock_filter> raw_udp_filter(uint16_t port, std::string_view magic, bool v6, uint16_t port_hi)
 {
+    if (port_hi < port)
+        port_hi = port;
     magic = magic.substr(0, 8);
     // X is where the UDP header begins: past the IPv4 header's length, or 0 where the socket hands over no IP header.
     // A datagram whose payload does not begin with the magic is let through if it is STUN, its cookie at byte 4;
     // every other one is dropped by the last.
     std::vector<sock_filter> p;
-    const size_t stun_at = 3 + 2 * magic.size() + 1;
+    const size_t stun_at = 4 + 2 * magic.size() + 1;
     const size_t drop_at = stun_at + 3;
     const auto to = [&](size_t target) { return static_cast<uint8_t>(target - p.size() - 1); };
     if (v6)
@@ -33,7 +36,8 @@ std::vector<sock_filter> raw_udp_filter(uint16_t port, std::string_view magic, b
     else
         p.push_back(BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0));
     p.push_back(BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2));
-    p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, port, 0, to(drop_at)));
+    p.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, port, 0, to(drop_at)));
+    p.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, port_hi, to(drop_at), 0));
     for (size_t i = 0; i < magic.size(); ++i)
     {
         p.push_back(BPF_STMT(BPF_LD | BPF_B | BPF_IND, static_cast<uint32_t>(udp_header + i)));
@@ -67,7 +71,7 @@ bool raw_udp::open_side(side& s, std::string_view magic, std::string& why)
         why = std::string("no raw socket (CAP_NET_RAW): ") + std::strerror(errno);
         return false;
     }
-    std::vector<sock_filter> code = raw_udp_filter(m_port, magic, s.v6);
+    std::vector<sock_filter> code = raw_udp_filter(m_port, magic, s.v6, m_port_hi);
     sock_fprog prog{static_cast<unsigned short>(code.size()), code.data()};
     // UDP over IPv6 must carry a checksum, which the kernel writes at byte 6 of what is sent.
     const int at = 6;
@@ -87,7 +91,13 @@ bool raw_udp::open_side(side& s, std::string_view magic, std::string& why)
 
 bool raw_udp::open(uint16_t port, std::string_view magic, std::string& why)
 {
+    return open_range(port, port, magic, why);
+}
+
+bool raw_udp::open_range(uint16_t port, uint16_t port_hi, std::string_view magic, std::string& why)
+{
     m_port = port;
+    m_port_hi = port_hi;
     std::string no6;
     const bool v4 = open_side(m_v4, magic, why);
     const bool v6 = open_side(m_v6, magic, no6);
@@ -124,7 +134,7 @@ bool raw_udp::on_cqe(io_request* req, struct io_uring_cqe* cqe)
     }
     // A raw IPv4 socket reads the IP header first, an IPv6 one the UDP header; the payload follows.
     const int res = cqe->res;
-    if (res > 0 && !(s.msg.msg_flags & MSG_TRUNC) && got)
+    if (res > 0 && !(s.msg.msg_flags & MSG_TRUNC) && (got || got_at))
     {
         const auto* p = reinterpret_cast<const uint8_t*>(s.buf.data());
         const size_t ihl = s.v6 ? 0 : static_cast<size_t>(p[0] & 0x0f) * 4;
@@ -135,7 +145,11 @@ bool raw_udp::on_cqe(io_request* req, struct io_uring_cqe* cqe)
                 std::memcpy(&reinterpret_cast<sockaddr_in6&>(from).sin6_port, p, 2);
             else
                 std::memcpy(&reinterpret_cast<sockaddr_in&>(from).sin_port, p + ihl, 2);
-            got(from, std::string_view(s.buf.data() + ihl + udp_header, static_cast<size_t>(res) - ihl - udp_header));
+            const std::string_view payload(s.buf.data() + ihl + udp_header, static_cast<size_t>(res) - ihl - udp_header);
+            if (got_at)
+                got_at(static_cast<uint16_t>(p[ihl + 2] << 8 | p[ihl + 3]), from, payload);
+            else
+                got(from, payload);
         }
     }
     arm(s);
@@ -144,13 +158,20 @@ bool raw_udp::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 
 bool raw_udp::send(const sockaddr_storage& to, std::string_view payload)
 {
+    return send_from(m_port, to, payload);
+}
+
+bool raw_udp::send_from(uint16_t port, const sockaddr_storage& to, std::string_view payload, int ttl)
+{
+    if (port < m_port || port > std::max(m_port, m_port_hi))
+        return false;
     side& s = to.ss_family == AF_INET6 ? m_v6 : m_v4;
     if (!is_open() || s.fd < 0 || payload.size() > 1400)
         return false;
     char buf[udp_header + 1400];
     const uint16_t len = static_cast<uint16_t>(udp_header + payload.size());
-    buf[0] = static_cast<char>(m_port >> 8);
-    buf[1] = static_cast<char>(m_port & 0xff);
+    buf[0] = static_cast<char>(port >> 8);
+    buf[1] = static_cast<char>(port & 0xff);
     sockaddr_storage dst = to;
     socklen_t dlen = sizeof(sockaddr_in);
     if (to.ss_family == AF_INET6)
@@ -170,7 +191,16 @@ bool raw_udp::send(const sockaddr_storage& to, std::string_view payload)
     buf[6] = 0;
     buf[7] = 0;
     std::memcpy(buf + udp_header, payload.data(), payload.size());
-    return ::sendto(s.fd, buf, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&dst), dlen) == len;
+    if (ttl <= 0 || to.ss_family != AF_INET)
+        return ::sendto(s.fd, buf, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&dst), dlen) == len;
+    // The socket's own TTL for this one datagram, and back after: what else it sends goes the whole way.
+    int was = 64;
+    socklen_t was_len = sizeof was;
+    if (::getsockopt(s.fd, IPPROTO_IP, IP_TTL, &was, &was_len) != 0 || ::setsockopt(s.fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) != 0)
+        return false;
+    const bool sent = ::sendto(s.fd, buf, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&dst), dlen) == len;
+    if (::setsockopt(s.fd, IPPROTO_IP, IP_TTL, &was, sizeof was) != 0) {}
+    return sent;
 }
 
 void raw_udp::close_side(side& s)
@@ -188,6 +218,7 @@ void raw_udp::close()
         return;
     m_closing = true;
     got = nullptr;
+    got_at = nullptr;
     for (side* s : {&m_v4, &m_v6})
     {
         if (s->pending)

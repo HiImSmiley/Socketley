@@ -236,3 +236,18 @@ TEST_CASE("a frame of a later version is passed over, and many frames in one rea
     REQUIRE(se.packets.size() == 100);
     CHECK(se.packets[99].second == "packet 99");
 }
+
+TEST_CASE("a server session that refused a frame takes nothing after it")
+{
+    const noise::keypair server = pair();
+    server_side ev;
+    derp::server_session s(server, ev);
+    std::string out;
+    s.begin(out);
+    // A frame of a type nothing knows before the client said who it is: refused, and so is what follows.
+    const std::string unknown = std::string("c\0\0\0\x05", 5) + "later";
+    CHECK_FALSE(s.feed(unknown, out));
+    CHECK_FALSE(s.feed(unknown, out));
+    CHECK_FALSE(s.feed({}, out));
+    CHECK_FALSE(s.ready());
+}

@@ -47,6 +47,9 @@ enum class kind : uint8_t
     app_addresses = 8,
     // Raft between the coordinations of one network: one message of shared/cluster/raft_codec.
     raft = 9,
+    // A node asks for an HTTPS certificate for its name (no body); the coordination answers with member_cert.
+    cert_ask = 10,
+    member_cert = 11,
 };
 
 enum class status : uint8_t
@@ -255,6 +258,17 @@ std::string encode(const session_offer& o);
 std::string encode_ask(uint32_t peer);
 // The addresses an app connector learnt.
 std::string encode(const std::vector<ip_block>& addresses);
+
+// A member's certificate for its name, or why there is none (yet).
+struct member_cert
+{
+    std::string name;
+    std::string cert;
+    std::string key;
+    std::string refusal;
+};
+std::string encode(const member_cert& c);
+bool decode(std::string_view b, member_cert& out);
 
 // Each false for bytes that are not one, a field of the wrong length included; unknown fields are skipped.
 bool decode(std::string_view b, hello& out);

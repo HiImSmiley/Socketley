@@ -39,6 +39,9 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/text_list.h"
+#include "../../shared/util/number_parse.h"
+#include "../../shared/json/json_doc.h"
+#include "../../shared/persist/paths.h"
 #include "../../shared/util/version.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -123,7 +126,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_watch(loop, this), m_flows(loop, this), m_netfilter(loop, this),
-      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this), m_io(loop, this), m_portmap(m_udp, &loop, &m_io, &m_resolver)
+      m_raw(loop, this), m_probe(loop, this), m_udp(loop, *this), m_dns(loop, m_udp, this), m_io(loop, this), m_portmap(m_udp, &loop, &m_io, &m_resolver)
 {
 }
 
@@ -393,6 +396,7 @@ void node_run::stop()
     if (m_child)
         m_child->stop(0);
     m_raw.close();
+    m_probe.close();
     // The filter table goes with the node; the channel closes once the kernel has answered.
     if (m_netfilter.is_open())
     {
@@ -405,6 +409,11 @@ void node_run::stop()
         {
             size_t track_ack = 0;
             m_netfilter.ask_batch(nft::delete_table(m_table_name + "_flows", track_ack), track_ack, nullptr);
+        }
+        if (m_probe_open)
+        {
+            size_t pin_ack = 0;
+            m_netfilter.ask_batch(nft::delete_table(m_table_name + "_pins", pin_ack), pin_ack, nullptr);
         }
         size_t ack = 0;
         std::vector<netlink::message> parts = nft::delete_table(m_table_name, ack);
@@ -438,7 +447,7 @@ bool node_run::drained() const
     for (const auto& c : m_children_done)
         if (!c->done())
             return false;
-    return m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() &&
+    return m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_probe.drained() &&
            m_netfilter.drained() && (!m_child || m_child->done()) && m_watch.drained() && m_flows.drained();
 }
 
@@ -465,7 +474,7 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
-    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) ||
+    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) || m_probe.on_cqe(req, cqe) ||
         m_watch.on_cqe(req, cqe) || m_flows.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
@@ -510,6 +519,8 @@ void node_run::tick()
     }
     else if (m_dial && m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
         dial();
+    if (!m_owner.get_anycast().empty() || !m_anycast_up.empty())
+        look_anycast(now);
     if (!m_passing && !m_reading && m_ifindex && now - m_last_read >= read_every_s)
         read_device();
     if (m_state == state::running && m_disco_ok && m_self.stun && now - m_stun_asked >= 25)
@@ -643,6 +654,7 @@ void node_run::dial()
     if (m_asked_tags != m_pin.tags)
         h.sets |= 2;
     h.routes = m_advertised;
+    h.routes.insert(h.routes.end(), m_anycast_up.begin(), m_anycast_up.end());
     h.wg_port = m_port;
     h.disco_key = m_disco.pub;
     std::string msg1;
@@ -846,6 +858,31 @@ void node_run::message(link& l, kind k, std::string& body)
     // Only the coordination says what the network is; a relay's link carries packets.
     if (&l != m_link.get())
         return;
+    if (k == kind::member_cert)
+    {
+        member_cert c;
+        if (!decode(body, c))
+            return;
+        if (!c.refusal.empty())
+        {
+            m_cert_state = c.refusal;
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no certificate: " + c.refusal).c_str());
+            return;
+        }
+        std::string why;
+        // The key first, so a runtime that sees the new certificate finds its key beside it.
+        if (!replace_file(m_dir + "/key.pem", c.key, durability::data, &why, 0600) ||
+            !replace_file(m_dir + "/cert.pem", c.cert, durability::data, &why, 0644))
+        {
+            m_cert_state = "the certificate could not be kept: " + why;
+            LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": " + m_cert_state).c_str());
+            return;
+        }
+        m_cert_state = c.name;
+        ++m_c.certs;
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a certificate for " + c.name + " in " + m_dir + "/cert.pem").c_str());
+        return;
+    }
     if (k == kind::relay_session)
     {
         session_offer o;
@@ -2247,6 +2284,76 @@ std::string node_run::peer_lines() const
     return out;
 }
 
+void node_run::look_anycast(int64_t now)
+{
+    if (now - m_anycast_looked < 2)
+        return;
+    m_anycast_looked = now;
+    const auto root = socketley_paths::resolve().state_dir;
+    std::vector<ip_block> up;
+    std::string said;
+    for (std::string_view list = m_owner.get_anycast(); !list.empty();)
+    {
+        const std::string name(trim_blanks(take_item(list)));
+        if (name.empty())
+            continue;
+        // The address is the runtime's --bind as its daemon keeps it; the health is what its --health last wrote.
+        std::string state, health;
+        json::jvalue d;
+        ip_block a;
+        if (!read_file((root / (name + ".json")).string(), state, {.missing_ok = true, .max_bytes = 1 << 20}, nullptr) ||
+            state.empty() || !json::json_reader(state).document(d))
+        {
+            said += name + " is no runtime of this daemon; ";
+            continue;
+        }
+        if (!ip_block::parse(json::string_of(d, "bind"), a) || a.bits != (a.family == AF_INET ? 32 : 128))
+        {
+            said += name + " has no --bind address to offer; ";
+            continue;
+        }
+        if (!read_file((root / "dns" / (name + ".resolver") / "health").string(), health, {.missing_ok = true}, nullptr) ||
+            health.empty())
+        {
+            said += name + " writes no health (--health); ";
+            continue;
+        }
+        int64_t checked = 0;
+        if (const size_t at = health.find("\nchecked "); at != std::string::npos)
+            parse_whole(std::string_view(health).substr(at + 9, health.find('\n', at + 9) - at - 9), checked);
+        // A health file nobody wrote for a minute is a resolver that stopped without a word: down as well.
+        if (health.starts_with("up") && now - checked <= 60)
+            up.push_back(a);
+    }
+    if (said != m_anycast_said)
+    {
+        m_anycast_said = said;
+        if (!said.empty())
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": --anycast: " + said.substr(0, said.size() - 2)).c_str());
+    }
+    std::vector<std::string> was, now_up;
+    for (const ip_block& b : m_anycast_up)
+        was.push_back(block_text(b));
+    for (const ip_block& b : up)
+        now_up.push_back(block_text(b));
+    if (was == now_up)
+        return;
+    for (const std::string& b : now_up)
+        if (std::find(was.begin(), was.end(), b) == was.end())
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": anycast " + b + " offered, its resolver is up").c_str());
+    for (const std::string& b : was)
+        if (std::find(now_up.begin(), now_up.end(), b) == now_up.end())
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": anycast " + b + " withdrawn, its resolver is down").c_str());
+    m_anycast_up = std::move(up);
+    ++m_c.anycast_changes;
+    // The offer goes to the coordination with the next hello, which the node makes at once.
+    if (m_link && m_dial)
+    {
+        m_redial_now = true;
+        m_dial->close();
+    }
+}
+
 std::string node_run::stats() const
 {
     size_t relayed = 0, direct = 0;
@@ -2287,6 +2394,17 @@ std::string node_run::stats() const
            (m_dns.rules_text().empty() ? std::string("-") : m_dns.rules_text()) +
            "\nresolved:" + m_resolved + "\nnat:" + nat_text() + "\nroutes_offered:" +
            std::to_string(m_advertised.size() - (m_owner.get_advertise_exit_node() ? 2 : 0)) + "\nexit_node:" + exit_text() +
+           "\nanycast:" + [&] {
+               std::string a;
+               for (const ip_block& b : m_anycast_up)
+                   a += (a.empty() ? "" : ",") + block_text(b);
+               return a.empty() ? std::string("-") : a;
+           }() + "\nanycast_changes:" + std::to_string(m_c.anycast_changes) +
+           "\ncert:" + (m_cert_state.empty() ? std::string("-") : m_cert_state) + "\ncerts:" + std::to_string(m_c.certs) +
+           "\nbirthdays:" + std::to_string(m_c.birthdays) + "\nbirthday_found:" + std::to_string(m_c.birthday_found) +
+           "\nprobes_refused:" + std::to_string(m_c.probes_refused) +
+           "\nprobes_heard:" + std::to_string(m_c.probes_heard) +
+           "\npins:" + std::to_string(m_pins.size()) +
            "\nroutes_taken:" + std::to_string(m_routes_now.size()) + "\n" + peer_lines();
 }
 
@@ -2418,6 +2536,23 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                    (k ? endpoint_text(k->endpoint) : std::string("-")) + "\t" +
                    (k && k->last_handshake_s ? std::to_string(now - k->last_handshake_s) + "s" : std::string("-")) +
                    "\t" + std::to_string(k ? k->rx : 0) + "\t" + std::to_string(k ? k->tx : 0) + "\n";
+        }
+    }
+    else if (v == "cert")
+    {
+        // The coordination proves the name to a CA over DNS-01 and sends what it issued; a runtime of this machine
+        // serves it with --cert and --key on the paths said here.
+        if (!m_link || m_state != state::running)
+        {
+            ok = false;
+            out = "the node is not linked to its coordination: " + (m_why.empty() ? std::string("not yet") : m_why) + "\n";
+        }
+        else
+        {
+            m_link->send(kind::cert_ask, {});
+            flush();
+            out = "asked for " + m_self.name + "." + m_map.domain + "; it lands in " + m_dir + "/cert.pem with its key in " +
+                  m_dir + "/key.pem, and is renewed there\n";
         }
     }
     else
@@ -2574,9 +2709,218 @@ void node_run::disco_tick()
             }
             send_disco(id, nullptr, call);
         }
+        // Fifteen seconds of pings and calls with no way found: one side's NAT may map each destination its own way,
+        // which the birthday method gets through where the other side's does not; once a minute at most.
+        if (!ps.confirmed && ps.tried_since && now - ps.tried_since >= 15 && now - ps.birthday_last >= 60)
+            birthday(id, ps, now);
     }
+    if (!m_birthday_queue.empty())
+        send_probes(now);
+    std::erase_if(m_birthday_tx, [&](const auto& kv) { return now - kv.second.at > 30; });
     if (changed)
         reconcile();
+}
+
+namespace
+{
+
+// An address a NAT's outside may have: none of the private, shared, loopback or link-local ranges.
+bool beyond_lan(const sockaddr_storage& a)
+{
+    if (a.ss_family != AF_INET)
+        return false;
+    const uint32_t v = ntohl(reinterpret_cast<const sockaddr_in&>(a).sin_addr.s_addr);
+    return !((v >> 24) == 10 || (v >> 20) == (172u << 4 | 1) || (v >> 16) == (192u << 8 | 168) || (v >> 24) == 127 ||
+             (v >> 16) == (169u << 8 | 254) || (v >> 22) == (100u << 2 | 1));
+}
+
+}   // namespace
+
+bool node_run::open_probes()
+{
+    if (m_probe_open)
+        return true;
+    // Ports of their own for each node of the machine, high and seldom taken: an ephemeral range's last stretch.
+    m_probe_lo = static_cast<uint16_t>(61000 + (m_port % 16) * probe_ports);
+    m_probe_mark = 0x00530000u | m_table;
+    if (const auto t = settings::number<int>("SOCKETLEY_MESH_PROBE_TTL"))
+        m_probe_ttl = *t;
+    m_probe.set_mark(m_probe_mark);
+    std::string why;
+    if (!m_probe.open_range(m_probe_lo, static_cast<uint16_t>(m_probe_lo + probe_ports - 1), disco::magic, why))
+    {
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no birthday probes: " + why).c_str());
+        return false;
+    }
+    m_probe.got_at = [this](uint16_t port, const sockaddr_storage& from, std::string_view packet) {
+        on_probe(port, from, packet);
+    };
+    m_probe_open = true;
+    install_pins();
+    return true;
+}
+
+void node_run::install_pins()
+{
+    if (!m_netfilter.is_open() || !m_probe_open)
+        return;
+    size_t ack = 0;
+    m_netfilter.ask_batch(nft::replace_pins(m_table_name + "_pins", m_probe_mark, m_pins, ack), ack,
+                          [this](int err, const std::string& why) {
+                              if (err)
+                                  LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the pins were refused: " + why).c_str());
+                          });
+}
+
+void node_run::birthday(uint32_t peer, path_state& ps, int64_t now)
+{
+    std::vector<sockaddr_storage> outside;
+    for (const sockaddr_storage& c : ps.candidates)
+        if (beyond_lan(c) && outside.size() < 2)
+            outside.push_back(c);
+    if (outside.empty() || !open_probes())
+        return;
+    ps.birthday_last = now;
+    ++m_c.birthdays;
+    const auto send_one = [&](uint16_t from_port, const sockaddr_storage& to) {
+        if (m_birthday_queue.size() < 4 * (probe_ports + probes_sent))
+            m_birthday_queue.push_back({peer, to, from_port, now});
+    };
+    // This side's NAT, if it is the one that maps each destination its own way: a mapping toward the peer's
+    // endpoint from each probe port, one of which the peer's probes may hit.
+    for (const sockaddr_storage& to : outside)
+        for (uint16_t i = 0; i < probe_ports; ++i)
+            send_one(static_cast<uint16_t>(m_probe_lo + i), to);
+    // The peer's NAT, if it is that one: probes from WireGuard's own port to random ports of its outside address.
+    uint16_t rnd[probes_sent];
+    if (!random_bytes(rnd, sizeof rnd))
+        return;
+    for (uint16_t i = 0; i < probes_sent; ++i)
+    {
+        sockaddr_storage to = outside[i % outside.size()];
+        reinterpret_cast<sockaddr_in&>(to).sin_port = htons(static_cast<uint16_t>(1024 + rnd[i] % (65536 - 1024)));
+        send_one(0, to);
+    }
+    for (const peer_info& p : m_map.peers)
+        if (p.id == peer)
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": no direct way to " + p.name + " in 15 s; " +
+                      std::to_string(probe_ports * outside.size()) + " mappings opened toward it and " +
+                      std::to_string(probes_sent) + " probes sent at its NAT").c_str());
+}
+
+void node_run::send_probes(int64_t now)
+{
+    disco::message ping;
+    ping.t = disco::type::ping;
+    ping.node_key = m_node.pub;
+    for (size_t n = 0; n < probes_a_second && !m_birthday_queue.empty(); ++n)
+    {
+        const birthday_tx b = m_birthday_queue.front();
+        m_birthday_queue.pop_front();
+        const auto k = m_box_keys.find(b.peer);
+        std::string packet;
+        if (k == m_box_keys.end() || !random_bytes(ping.tx.data(), ping.tx.size()) ||
+            !disco::seal_with(m_disco.pub, k->second.second, ping, packet))
+            continue;
+        // A mapping's ping goes only as far as this side's NAT, so the far NAT never sees it: one that did would hold
+        // a flow for the very address a probe of the peer's has to leave from, and send that probe from another port.
+        if (b.from_port ? m_probe.send_from(b.from_port, b.to, packet, m_probe_ttl) : m_raw.send(b.to, packet))
+            m_birthday_tx[std::string(reinterpret_cast<const char*>(ping.tx.data()), ping.tx.size())] = {b.peer, b.to, b.from_port, now};
+        else
+            ++m_c.probes_refused;
+    }
+}
+
+void node_run::found_way(uint32_t peer, const sockaddr_storage& way, uint16_t port)
+{
+    // The first way a round finds is the one both sides keep: a later hit of the same round would move this side's
+    // pin while the far side stays on the first mapping.
+    if (const auto it = m_paths.find(peer); it != m_paths.end() && it->second.confirmed)
+        return;
+    if (port)
+    {
+        nft::pin p;
+        std::memcpy(&p.peer, &way, sizeof p.peer);
+        p.local_port = port;
+        p.wg_port = m_port;
+        if (const auto at = m_pinned.find(peer); at != m_pinned.end())
+            m_pins[at->second] = p;
+        else if (m_pins.size() < 32)
+        {
+            m_pinned[peer] = m_pins.size();
+            m_pins.push_back(p);
+        }
+        install_pins();
+        // Two connections the kernel tracks without NAT would hold WireGuard's datagrams off the pin: the disco
+        // pings from WireGuard's port to the peer, and the probe of the peer's that came in on the pinned port.
+        // Forgotten, the next datagram each way is new and the pin's rules take it. They are tracked at the
+        // machine's own address, one of those it reports; one they are not at is answered ENOENT.
+        if (m_netfilter.is_open())
+            for (const std::string& e : m_reported)
+                if (sockaddr_storage a{}; literal(e, a) && a.ss_family == AF_INET)
+                {
+                    const in_addr self = reinterpret_cast<const sockaddr_in&>(a).sin_addr;
+                    m_netfilter.ask(ct::forget_udp4(self, m_port, p.peer.sin_addr, ntohs(p.peer.sin_port)), nullptr, nullptr);
+                    m_netfilter.ask(ct::forget_udp4(p.peer.sin_addr, ntohs(p.peer.sin_port), self, port), nullptr, nullptr);
+                }
+    }
+    path_state& ps = m_paths[peer];
+    if (ps.confirmed && std::memcmp(&ps.way, &way, sizeof way) == 0)
+        return;
+    const bool was = ps.confirmed;
+    ps.confirmed = true;
+    ps.unanswered = 0;
+    ps.way = way;
+    ps.tried_since = 0;
+    for (const peer_info& x : m_map.peers)
+        if (x.id == peer)
+        {
+            if (!was)
+            {
+                ++m_c.directs_found;
+                hook_event(m_owner, "on_mesh_peer", x.name, "direct");
+            }
+            ++m_c.birthday_found;
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a direct way to " + x.name + " through its NAT at " +
+                      endpoint_text(way) + (port ? ", pinned to port " + std::to_string(port) : std::string()) +
+                      " (birthday method)").c_str());
+        }
+    reconcile();
+}
+
+void node_run::on_probe(uint16_t port, const sockaddr_storage& from, std::string_view packet)
+{
+    ++m_c.probes_heard;
+    noise::key sender{};
+    disco::message m;
+    if (!disco::sender_of(packet, sender))
+        return;
+    const peer_info* p = peer_by_disco(sender);
+    const auto k = p ? m_box_keys.find(p->id) : m_box_keys.end();
+    if (!p || k == m_box_keys.end() || k->second.first != sender || !disco::open_with(k->second.second, packet, m))
+        return;
+    const uint32_t id = p->id;
+    if (m.t == disco::type::ping)
+    {
+        // The peer's probe met a mapping this side opened: answered from the same port, which is the way.
+        disco::message pong;
+        pong.t = disco::type::pong;
+        pong.tx = m.tx;
+        std::memcpy(&pong.src, &from, sizeof from);
+        std::string out;
+        if (disco::seal_with(m_disco.pub, k->second.second, pong, out))
+            m_probe.send_from(port, from, out);
+        found_way(id, from, port);
+        return;
+    }
+    if (m.t == disco::type::pong)
+    {
+        const auto it = m_birthday_tx.find(std::string(reinterpret_cast<const char*>(m.tx.data()), m.tx.size()));
+        if (it == m_birthday_tx.end() || it->second.peer != id || it->second.from_port != port)
+            return;
+        m_birthday_tx.erase(it);
+        found_way(id, from, port);
+    }
 }
 
 void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
@@ -2609,6 +2953,14 @@ void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
             if (it == m_paths.end())
                 break;
             path_state& ps = it->second;
+            // A probe of the birthday method that met the peer's mapping: the address it answered from is the way.
+            if (const auto b = m_birthday_tx.find(std::string(reinterpret_cast<const char*>(m.tx.data()), m.tx.size()));
+                from && b != m_birthday_tx.end() && b->second.peer == id && b->second.from_port == 0)
+            {
+                m_birthday_tx.erase(b);
+                found_way(id, *from, 0);
+                break;
+            }
             const auto sent = std::find_if(ps.pending.begin(), ps.pending.end(),
                                            [&](const path_state::sent& s) { return s.tx == m.tx; });
             // A `ping` verb's answer, the first pong of any way it went.

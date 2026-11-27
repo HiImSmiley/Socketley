@@ -307,7 +307,8 @@ if [ -n "$WPID" ]; then
     reaches 30 "$AA" "$AB"; r=$?
     check "and the network carries packets after it" '[ $r -eq 0 ]' \
         "$("$BIN" a peers 2>&1); $(wg show sl-a 2>&1)"
-    check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg show sl-a dump | tail -n +2 | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
+    # wireguard-tools is what reads them out; a machine without it is not asked.
+    command -v wg >/dev/null && check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg show sl-a dump | tail -n +2 | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
         "$peers_before / $(wg show sl-a dump 2>&1 | tail -n +2 | awk '{print $1, $4}')"
     touch "$TMPB/go"
     wait "$HELD" 2>/dev/null

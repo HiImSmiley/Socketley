@@ -15,14 +15,17 @@ void server_session::begin(std::string& out)
 
 bool server_session::feed(std::string_view in, std::string& out)
 {
-    if (!m_reader.feed(in))
-        return false;
+    // A session that refused a frame stays refused, so nothing after it is taken while its connection closes.
+    if (m_broken || !m_reader.feed(in))
+        return m_broken = true, false;
     frame t{};
     std::string_view p;
     while (m_reader.next(t, p))
         if (!frame_in(t, p, out))
-            return false;
-    return !m_reader.bad();
+            return m_broken = true, false;
+    if (m_reader.bad())
+        m_broken = true;
+    return !m_broken;
 }
 
 bool server_session::frame_in(frame t, std::string_view p, std::string& out)

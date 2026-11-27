@@ -192,6 +192,7 @@ enum record_field : uint16_t { d_name = 1, d_addr };
 enum service_field : uint16_t { v_id = 1, v_v4, v_v6, v_port };
 enum app_field : uint16_t { p_app_domain = 1, p_app_connector, p_app_self };
 enum addresses_field : uint16_t { x_address = 1 };
+enum cert_field : uint16_t { c_name = 1, c_cert, c_key, c_refusal };
 enum relay_field : uint16_t { y_id = 1, y_name, y_region, y_url, y_key, y_udp };
 enum sessions_field : uint16_t { s_session = 1 };
 enum session_field : uint16_t { ss_id = 1, ss_port_a, ss_port_b, ss_disco_a, ss_disco_b, ss_expires };
@@ -911,6 +912,40 @@ bool decode(std::string_view b, std::vector<ip_block>& addresses)
         addresses.push_back(a);
     }
     return !r.bad();
+}
+
+std::string encode(const member_cert& c)
+{
+    std::string o;
+    writer w(o);
+    w.str(c_name, c.name);
+    w.str(c_cert, c.cert);
+    w.str(c_key, c.key);
+    w.str(c_refusal, c.refusal);
+    return o;
+}
+
+bool decode(std::string_view b, member_cert& out)
+{
+    out = member_cert{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        // A chain and its key are a few kilobytes; anything past 64 KiB is no certificate.
+        if (v.size() > 64 * 1024)
+            return false;
+        if (f == c_name)
+            out.name = std::string(v);
+        else if (f == c_cert)
+            out.cert = std::string(v);
+        else if (f == c_key)
+            out.key = std::string(v);
+        else if (f == c_refusal)
+            out.refusal = std::string(v);
+    }
+    return !r.bad() && (out.refusal.empty() ? !out.name.empty() && !out.cert.empty() && !out.key.empty() : true);
 }
 
 std::string encode_ask(uint32_t peer)

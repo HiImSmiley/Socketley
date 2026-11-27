@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
+#include <netinet/in.h>
 
 namespace socketley::ct
 {
@@ -114,6 +115,27 @@ bool parse_destroy(const netlink::header& h, flow& out)
             counters(a.value, out.packets_in, out.bytes_in);
     }
     return !as.bad() && named;
+}
+
+netlink::message forget_udp4(const in_addr& src, uint16_t sport, const in_addr& dst, uint16_t dport)
+{
+    netlink::message m(static_cast<uint16_t>((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE), NLM_F_REQUEST | NLM_F_ACK);
+    nfgenmsg g{};
+    g.nfgen_family = AF_INET;
+    g.version = NFNETLINK_V0;
+    m.fixed(g);
+    const size_t tuple = m.nest_begin(CTA_TUPLE_ORIG);
+    const size_t ip = m.nest_begin(CTA_TUPLE_IP);
+    m.attr(CTA_IP_V4_SRC, &src, 4);
+    m.attr(CTA_IP_V4_DST, &dst, 4);
+    m.nest_end(ip);
+    const size_t proto = m.nest_begin(CTA_TUPLE_PROTO);
+    m.attr_u8(CTA_PROTO_NUM, IPPROTO_UDP);
+    m.attr_u16(CTA_PROTO_SRC_PORT, htons(sport));
+    m.attr_u16(CTA_PROTO_DST_PORT, htons(dport));
+    m.nest_end(proto);
+    m.nest_end(tuple);
+    return m;
 }
 
 }   // namespace socketley::ct

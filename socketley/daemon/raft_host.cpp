@@ -4,6 +4,8 @@
 #include "../shared/util/byte_codec.h"
 #include "../shared/net/dial_address.h"
 #include "../shared/net/endpoint.h"
+#include "../shared/net/ip_block.h"
+#include "../shared/net/mesh_whois.h"
 #include "../shared/loop/event_loop.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/util/logging.h"
@@ -229,6 +231,39 @@ std::string raft_config_refusal(const raft_host_config& c)
 
     sockaddr_storage sa{};
     socklen_t len = 0;
+    if (c.listen.starts_with("mesh:"))
+    {
+        // The node's address is known once the state directory is, so only the form is judged here.
+        const std::string_view rest = std::string_view(c.listen).substr(5);
+        const size_t colon = rest.rfind(':');
+        uint16_t port = 0;
+        if (colon == std::string_view::npos || colon == 0 ||
+            std::from_chars(rest.data() + colon + 1, rest.data() + rest.size(), port).ptr != rest.data() + rest.size() ||
+            port == 0)
+            return "--raft-listen mesh:<node>:<port> names a mesh node of this daemon and the port Raft takes on its "
+                   "address\n";
+        if (!c.advertise.empty())
+            return "--raft-listen mesh: advertises the node's own address; --raft-advertise has nothing to add\n";
+        if (c.insecure)
+            return "--raft-listen mesh: runs Raft inside the network, which WireGuard encrypts; --raft-insecure has "
+                   "nothing to turn off\n";
+        if (!c.join.empty() && c.join.starts_with("mesh:") && c.join.rfind(':') <= 5)
+            return "--raft-join mesh:<peer>:<port> names a peer of the network and its Raft port\n";
+        if (!c.join.empty() && !c.join.starts_with("mesh:") && !parse_numeric(c.join, sa, len))
+            return "--raft-join " + c.join + ": not a numeric ip:port, nor mesh:<peer>:<port>\n";
+        if (c.init && !c.join.empty())
+            return "--raft-init founds a new cluster and --raft-join joins an existing one: give one of them\n";
+        if (c.name.size() > wire::max_label || !wire::plain_label(c.name))
+            return "--raft-name: at most 255 bytes, and no control character\n";
+        if (c.zone.size() > 64 || c.zone != socketley::cluster::node_label(c.zone))
+            return "--raft-zone takes a name of letters, digits, '-', '_' and '.', at most 64\n";
+        if (c.cert.empty() != c.key.empty() || c.cert.empty() != c.ca.empty())
+            return "--raft-cert, --raft-key and --raft-ca go together, for mutual TLS inside the network as well\n";
+        return {};
+    }
+    if (c.join.starts_with("mesh:"))
+        return "--raft-join mesh: names a peer of a mesh network, which Raft runs over with --raft-listen "
+               "mesh:<node>:<port>\n";
     if (!parse_numeric(c.listen, sa, len))
         return "--raft-listen " + c.listen + ": not a numeric ip:port (a peer address travels through the log "
                "and is dialled without a DNS lookup)\n";
@@ -272,14 +307,76 @@ void raft_host::on_link_dead(link* l)
 
 raft_host::raft_host(raft_host_config cfg) : m_cfg(std::move(cfg))
 {
+    if (m_cfg.listen.starts_with("mesh:"))
+        return;
     if (m_cfg.advertise.empty())
         m_cfg.advertise = m_cfg.listen;
     if (m_cfg.name.empty())
         m_cfg.name = m_cfg.advertise;
 }
 
+bool raft_host::resolve_mesh(std::string& err)
+{
+    const std::string_view rest = std::string_view(m_cfg.listen).substr(5);
+    const size_t colon = rest.rfind(':');
+    m_cfg.mesh = std::string(rest.substr(0, colon));
+    socketley::ip_block v4, v6;
+    if (!socketley::net::node_addresses(m_cfg.mesh, v4, v6) || !v4.family)
+    {
+        err = "--raft-listen mesh:" + m_cfg.mesh + ": no mesh node of that name has joined a network on this machine; "
+              "create it, let it join, then start the daemon with Raft on it\n";
+        return false;
+    }
+    m_cfg.listen = block_text(v4, false) + ":" + std::string(rest.substr(colon + 1));
+    m_cfg.advertise = m_cfg.listen;
+    if (m_cfg.name.empty())
+        m_cfg.name = m_cfg.mesh;
+    m_whois = std::make_unique<socketley::net::mesh_whois>(m_cfg.mesh);
+    return true;
+}
+
+bool raft_host::mesh_peer(const sockaddr* a)
+{
+    if (!m_whois)
+        return true;
+    std::string why;
+    if (!m_whois->refresh(why) && !why.empty())
+        warn("the mesh node's whois does not read: " + why);
+    const socketley::net::mesh_identity* who = m_whois->lookup(a);
+    // A static member is a phone or a router behind its hub, never another daemon.
+    return who && !who->member;
+}
+
+std::string raft_host::join_target()
+{
+    if (!m_cfg.join.starts_with("mesh:"))
+        return m_cfg.join;
+    const std::string_view rest = std::string_view(m_cfg.join).substr(5);
+    const size_t colon = rest.rfind(':');
+    const std::string_view peer = rest.substr(0, colon);
+    std::string why;
+    if (m_whois)
+        m_whois->refresh(why);
+    if (m_whois)
+        for (const auto& [bytes, who] : m_whois->table().by_address)
+            if (who.name == peer && !who.member && bytes.size() == 4)
+            {
+                char buf[INET_ADDRSTRLEN];
+                if (::inet_ntop(AF_INET, bytes.data(), buf, sizeof buf))
+                    return std::string(buf) + ":" + std::string(rest.substr(colon + 1));
+            }
+    if (!m_join_unknown_said)
+    {
+        m_join_unknown_said = true;
+        info("--raft-join " + m_cfg.join + ": the mesh node does not know a peer " + std::string(peer) +
+             " yet; asked again each tick");
+    }
+    return {};
+}
+
 raft_host::~raft_host()
 {
+    // m_whois is freed here, where its type is whole.
     if (m_listen_fd >= 0)
         ::close(m_listen_fd);
 }
@@ -318,6 +415,11 @@ bool raft_host::start(event_loop& loop, std::string& err)
 {
     m_loop = &loop;
 
+    if (m_cfg.listen.starts_with("mesh:") && !resolve_mesh(err))
+        return false;
+    // Inside a mesh network the links are cleartext to Raft, WireGuard's to the network, unless TLS is asked as well.
+    if (!m_cfg.mesh.empty() && m_cfg.cert.empty())
+        m_cfg.insecure = true;
     if (!m_cfg.insecure)
     {
         if (!m_server_tls.init_server(m_cfg.cert, m_cfg.key, m_cfg.ca)
@@ -422,6 +524,12 @@ bool raft_host::bind_listener(std::string& err)
         err = "cannot listen on " + m_cfg.listen + ": " + std::strerror(errno) + "\n";
         return false;
     }
+    // The mesh node may bring its interface up after the daemon starts Raft; its address is bound before it is there.
+    if (!m_cfg.mesh.empty() && ::setsockopt(m_listen_fd, IPPROTO_IP, IP_FREEBIND, &on, sizeof on) != 0)
+    {
+        err = "cannot listen on " + m_cfg.listen + " before the mesh node is up: " + std::strerror(errno) + "\n";
+        return false;
+    }
     // A node killed and started again at once finds its port still held by the old process's ring, which the kernel
     // tears down after the process is gone, so a port in use is tried again for a few seconds.
     int rc = -1;
@@ -503,6 +611,18 @@ void raft_host::on_accept(int res)
     if (res >= 0 && m_in.size() >= max_inbound)
     {
         // Peers are a handful of nodes, so this many that have said who they are is somebody else holding the port.
+        ::close(res);
+    }
+    else if (res >= 0 && !m_cfg.mesh.empty() &&
+             [&] {
+                 sockaddr_storage from{};
+                 socklen_t flen = sizeof from;
+                 return ::getpeername(res, reinterpret_cast<sockaddr*>(&from), &flen) != 0 ||
+                        !mesh_peer(reinterpret_cast<const sockaddr*>(&from));
+             }())
+    {
+        // Over a mesh network a peer is a node of it: anyone else reaching the port is turned away before a byte.
+        ++m_mesh_strangers;
         ::close(res);
     }
     else if (res >= 0)
@@ -888,6 +1008,9 @@ raft_host::link* raft_host::outbound(raft::node_id id)
     l->name     = mb->name;
     if (!parse_numeric(mb->addr, l->sa, l->salen))
         return nullptr;
+    // Over a mesh network a member is dialled only where the network says a node is.
+    if (!m_cfg.mesh.empty() && !mesh_peer(reinterpret_cast<const sockaddr*>(&l->sa)))
+        return nullptr;
     l->fd = ::socket(l->sa.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (l->fd < 0)
         return nullptr;
@@ -1198,9 +1321,10 @@ void raft_host::try_join()
         auto l = std::make_unique<link>();
         l->owner    = this;
         l->outbound = true;
-        l->addr     = m_cfg.join;
+        const std::string target = join_target();
+        l->addr     = target;
         std::string host;
-        if (!parse_numeric(m_cfg.join, l->sa, l->salen, &host))
+        if (target.empty() || !parse_numeric(target, l->sa, l->salen, &host))
             return;
         // The target's id is not known yet, so its certificate is held to the address that was dialled.
         l->name = host;
@@ -2021,6 +2145,9 @@ std::string raft_host::status(int& exit_code) const
     }
     line("voters", v.empty() ? "none" : v);
     line("learners", l.empty() ? "none" : l);
+    if (!m_cfg.mesh.empty())
+        line("mesh", m_cfg.mesh + (m_tls ? ", with mutual TLS inside it" : "") + "; " + std::to_string(m_mesh_strangers) +
+                         " connection(s) from outside the network turned away");
 
     const auto now = clock::now();
     const auto window = std::chrono::milliseconds(static_cast<uint64_t>(m_cfg.election_ticks) * m_cfg.tick_ms);

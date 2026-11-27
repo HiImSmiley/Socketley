@@ -5,6 +5,7 @@
 #include "mesh_control_conn.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <charconv>
 #include <cstring>
 
@@ -14,6 +15,7 @@
 #include "../../shared/crypto/enrollment.h"
 #include "../../shared/crypto/noise_handshake.h"
 #include "../../shared/crypto/key_file.h"
+#include "../../shared/crypto/cert_keeper.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/peer_address.h"
@@ -306,6 +308,26 @@ bool control_run::begin(std::string& why)
         return false;
     if (m_replica_id && !open_replicas(m_replica_id, voters, why))
         return false;
+    // Certificates asked for before are kept renewed: each directory under certs/ whose node is still there.
+    if (!m_owner.get_domains().empty())
+    {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(m_dir + "/certs", ec))
+        {
+            uint32_t id = 0;
+            std::string name;
+            if (!parse_whole(e.path().filename().string(), id) ||
+                !read_file(e.path().string() + "/name", name, {.missing_ok = true}, nullptr) || name.empty())
+                continue;
+            name = std::string(trim_blanks(name));
+            const node_record* n = m_reg.node_by_id(id);
+            std::string ignored;
+            if (n && name == n->name + "." + first_of(m_owner.get_domains()) &&
+                cert_keeper::prepare_acme({name}, {}, e.path().string() + "/cert.pem", e.path().string() + "/key.pem",
+                                          false, ignored, {first_of(m_owner.get_domains())}))
+                m_certs[id] = {name, {}};
+        }
+    }
     arm_tick();
     return true;
 }
@@ -748,6 +770,65 @@ void control_run::upgrade_control(const std::shared_ptr<http::server_conn>& c, n
         flush(*f.l);
 }
 
+void control_run::cert_asked(const node_record& n)
+{
+    const auto refuse = [&](std::string why) {
+        member_cert c;
+        c.refusal = std::move(why);
+        if (const auto it = m_links.find(n.id); it != m_links.end())
+            if (const auto conn = it->second.lock(); conn && static_cast<front_conn&>(*conn).l)
+            {
+                static_cast<front_conn&>(*conn).l->send(kind::member_cert, encode(c));
+                flush(*static_cast<front_conn&>(*conn).l);
+            }
+    };
+    if (m_owner.get_domains().empty())
+        return refuse("the coordination has no --domain, the public zone a member's name is proven in");
+    const std::string zone = first_of(m_owner.get_domains());
+    const std::string name = n.name + "." + zone;
+    const std::string dir = m_dir + "/certs/" + std::to_string(n.id);
+    std::string why;
+    if (!private_dir(m_dir + "/certs", true) || !private_dir(dir, true) ||
+        !replace_file(dir + "/name", name + "\n", durability::data, &why, 0600))
+        return refuse("the certificate's directory could not be made: " + why);
+    // Over DNS-01 always: a member's name has no public address an HTTP-01 check could reach.
+    if (!cert_keeper::prepare_acme({name}, {}, dir + "/cert.pem", dir + "/key.pem", false, why, {zone}))
+        return refuse(why);
+    m_certs[n.id] = {name, {}};
+    audit("cert.ask", {{"node", n.name}, {"name", name}, {"by", n.name}});
+    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a certificate for " + name + " asked of the CA, its "
+              "DNS-01 answer published by this daemon's dns runtime for " + zone).c_str());
+}
+
+void control_run::send_certs(int64_t now)
+{
+    if (m_certs.empty() || now - m_last_cert_look < 5)
+        return;
+    m_last_cert_look = now;
+    for (auto& [id, want] : m_certs)
+    {
+        const std::string dir = m_dir + "/certs/" + std::to_string(id);
+        const file_stamp stamp = file_stamp::of(dir + "/cert.pem");
+        cert_keeper::cert_facts facts;
+        // The stand-in the CA's certificate replaces is nobody's to have.
+        if (stamp == want.sent || !cert_keeper::read_cert(dir + "/cert.pem", facts) || facts.self_signed)
+            continue;
+        const auto it = m_links.find(id);
+        const auto conn = it == m_links.end() ? nullptr : it->second.lock();
+        if (!conn || !static_cast<front_conn&>(*conn).l)
+            continue;
+        member_cert c;
+        c.name = want.name;
+        if (!read_file(dir + "/cert.pem", c.cert, {.max_bytes = 64 * 1024}, nullptr) ||
+            !read_file(dir + "/key.pem", c.key, {.max_bytes = 64 * 1024}, nullptr))
+            continue;
+        link& l = *static_cast<front_conn&>(*conn).l;
+        l.send(kind::member_cert, encode(c));
+        flush(l);
+        want.sent = stamp;
+    }
+}
+
 std::string control_run::verb_replicas(std::vector<std::string_view>& a, bool& ok)
 {
     const auto refuse = [&](std::string why) {
@@ -1065,6 +1146,7 @@ void control_run::tick()
     }
     if (!m_sessions.empty())
         tend_sessions(now);
+    send_certs(now);
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
     // A person's node ends with the sign-in it joined by: signed out everywhere, disabled, reset or removed at the
@@ -1887,6 +1969,12 @@ void control_run::message(link& l, kind k, std::string& body)
     if (k == kind::raft || !serving())
         return;
     const node_record* from = m_reg.node_by_id(l.node_id);
+    if (k == kind::cert_ask)
+    {
+        if (from && node_live(*from, wall::now_sec()))
+            cert_asked(*from);
+        return;
+    }
     if (k == kind::app_addresses)
     {
         // Addresses a connector's app resolved to become routes through it: only from a node the rules name a

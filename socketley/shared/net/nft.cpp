@@ -13,6 +13,7 @@
 #include <linux/netfilter/nf_conntrack_common.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nf_nat.h>
 
 namespace socketley::nft
 {
@@ -546,6 +547,123 @@ std::vector<message> replace_nat(std::string_view table, std::string_view ifname
         expr(m, "masq", [] {});
         m.nest_end(exprs);
         out.push_back(std::move(m));
+    }
+    ack = out.size() - 1;
+    out.push_back(batch(NFNL_MSG_BATCH_END));
+    return out;
+}
+
+namespace
+{
+
+message chain_msg(std::string_view table, const char* name, uint32_t hook, int32_t priority, const char* type)
+{
+    message c = command(NFT_MSG_NEWCHAIN, NLM_F_CREATE);
+    c.attr_str(NFTA_CHAIN_TABLE, table);
+    c.attr_str(NFTA_CHAIN_NAME, name);
+    const size_t h = c.nest_begin(NFTA_CHAIN_HOOK);
+    be32(c, NFTA_HOOK_HOOKNUM, hook);
+    be32(c, NFTA_HOOK_PRIORITY, static_cast<uint32_t>(priority));
+    c.nest_end(h);
+    c.attr_str(NFTA_CHAIN_TYPE, type);
+    be32(c, NFTA_CHAIN_POLICY, NF_ACCEPT);
+    return c;
+}
+
+message rule_in(std::string_view table, const char* chain)
+{
+    message m = command(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND);
+    m.attr_str(NFTA_RULE_TABLE, table);
+    m.attr_str(NFTA_RULE_CHAIN, chain);
+    return m;
+}
+
+// IPv4 UDP whose `addr_at` (12 the source, 16 the destination) is `addr`, and whose ports are those given, 0 for any.
+void udp4_match(message& m, uint32_t addr_at, const in_addr& addr, uint16_t sport, uint16_t dport)
+{
+    const uint8_t v4 = NFPROTO_IPV4, udp = IPPROTO_UDP;
+    meta(m, NFT_META_NFPROTO, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, &v4, 1);
+    meta(m, NFT_META_L4PROTO, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, &udp, 1);
+    payload(m, NFT_PAYLOAD_NETWORK_HEADER, addr_at, 4, NFT_REG_1);
+    cmp(m, NFT_REG_1, NFT_CMP_EQ, &addr, 4);
+    if (sport)
+    {
+        const uint16_t be = htons(sport);
+        payload(m, NFT_PAYLOAD_TRANSPORT_HEADER, 0, 2, NFT_REG_1);
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, &be, 2);
+    }
+    if (dport)
+    {
+        const uint16_t be = htons(dport);
+        payload(m, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2, NFT_REG_1);
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, &be, 2);
+    }
+}
+
+void port_into(message& m, uint16_t port)
+{
+    const uint16_t be = htons(port);
+    expr(m, "immediate", [&] {
+        be32(m, NFTA_IMMEDIATE_DREG, NFT_REG_1);
+        data_value(m, NFTA_IMMEDIATE_DATA, &be, 2);
+    });
+}
+
+}   // namespace
+
+std::vector<message> replace_pins(std::string_view table, uint32_t mark, const std::vector<pin>& pins, size_t& ack)
+{
+    std::vector<message> out;
+    out.push_back(batch(NFNL_MSG_BATCH_BEGIN));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    out.push_back(table_msg(NFT_MSG_DELTABLE, 0, table));
+    out.push_back(table_msg(NFT_MSG_NEWTABLE, NLM_F_CREATE, table));
+    // Before conntrack sees what is sent (raw, -300).
+    out.push_back(chain_msg(table, "probes", NF_INET_LOCAL_OUT, -300, "filter"));
+    out.push_back(chain_msg(table, "pin_out", NF_INET_POST_ROUTING, 100, "nat"));
+    out.push_back(chain_msg(table, "pin_in", NF_INET_PRE_ROUTING, -100, "nat"));
+    {
+        // meta mark <mark> notrack
+        message m = rule_in(table, "probes");
+        const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+        meta(m, NFT_META_MARK, NFT_REG_1);
+        cmp(m, NFT_REG_1, NFT_CMP_EQ, &mark, 4);
+        expr(m, "notrack", [] {});
+        m.nest_end(exprs);
+        out.push_back(std::move(m));
+    }
+    for (const pin& p : pins)
+    {
+        {
+            // ip daddr <peer> udp sport <wg> udp dport <peer port> snat to :<local>
+            message m = rule_in(table, "pin_out");
+            const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+            udp4_match(m, 16, p.peer.sin_addr, p.wg_port, ntohs(p.peer.sin_port));
+            port_into(m, p.local_port);
+            expr(m, "nat", [&] {
+                be32(m, NFTA_NAT_TYPE, NFT_NAT_SNAT);
+                be32(m, NFTA_NAT_FAMILY, NFPROTO_IPV4);
+                be32(m, NFTA_NAT_REG_PROTO_MIN, NFT_REG_1);
+                be32(m, NFTA_NAT_FLAGS, NF_NAT_RANGE_PROTO_SPECIFIED);
+            });
+            m.nest_end(exprs);
+            out.push_back(std::move(m));
+        }
+        {
+            // ip saddr <peer> udp sport <peer port> udp dport <local> redirect to :<wg>
+            message m = rule_in(table, "pin_in");
+            const size_t exprs = m.nest_begin(NFTA_RULE_EXPRESSIONS);
+            udp4_match(m, 12, p.peer.sin_addr, ntohs(p.peer.sin_port), p.local_port);
+            port_into(m, p.wg_port);
+            expr(m, "redir", [&] {
+                be32(m, NFTA_REDIR_REG_PROTO_MIN, NFT_REG_1);
+                be32(m, NFTA_REDIR_FLAGS, NF_NAT_RANGE_PROTO_SPECIFIED);
+            });
+            m.nest_end(exprs);
+            out.push_back(std::move(m));
+        }
     }
     ack = out.size() - 1;
     out.push_back(batch(NFNL_MSG_BATCH_END));

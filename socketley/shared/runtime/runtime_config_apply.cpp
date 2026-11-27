@@ -436,6 +436,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_exit_node(cfg.mesh_exit_node);
     if (asked("exit_node_lan", cfg.mesh_exit_node_lan))
         ms.set_exit_node_lan(cfg.mesh_exit_node_lan);
+    if (asked("anycast", !cfg.mesh_anycast.empty()))
+        ms.set_anycast(cfg.mesh_anycast);
     if (asked("flow_logs", cfg.mesh_flow_logs))
         ms.set_flow_logs(cfg.mesh_flow_logs);
     if (asked("region", !cfg.mesh_region.empty()))
@@ -905,6 +907,8 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         if (!cfg.mesh_advertise_exit_node)
             ms.set_exit_node(cfg.mesh_exit_node);
         ms.set_exit_node_lan(cfg.mesh_exit_node_lan);
+        // What a node offers as anycast is looked at each time its runtimes' health is.
+        ms.set_anycast(cfg.mesh_anycast);
     }
 
     // A storage quota is read at each put, so it moves under a serving runtime.

@@ -189,6 +189,18 @@ private:
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_replica_links;
     // The relay each Tailscale client said is its home, by node.
     std::unordered_map<uint32_t, uint32_t> m_ts_home;
+    // Members' HTTPS certificates (`<node> cert`): the name each was asked for, issued over DNS-01 into
+    // <state>/certs/<id>/ and renewed there, and the file as last sent to the node.
+    struct member_cert_want
+    {
+        std::string name;
+        file_stamp sent;
+    };
+    std::unordered_map<uint32_t, member_cert_want> m_certs;
+    int64_t m_last_cert_look{0};
+    void cert_asked(const node_record& n);
+    // A node whose certificate the CA issued or renewed since it was last sent is sent it.
+    void send_certs(int64_t now);
     // The registry's lines and the policy as the replicas' log holds them, and whether the log has said either.
     std::vector<std::string> m_committed;
     std::string m_committed_policy;
