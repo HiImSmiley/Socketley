@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Twenty-eight refusals are new, and a setup that relied on what they refuse needs a change:
+Twenty-nine refusals are new, and a setup that relied on what they refuse needs a change:
 
 - a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
   `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
@@ -36,6 +36,8 @@ Twenty-eight refusals are new, and a setup that relied on what they refuse needs
   client locked is answered `423 Locked`, where the lock was granted and ignored;
 - the web interface, `?zip`, a drive's folder COPY and the media pages refuse an
   object that only its own ACL would let a user read, unless they can read that ACL;
+- a credential whose secret is shorter than 20 characters does not sign in over SMB, and the log says so once:
+  NTLM's proof gives such a password away to whoever records one sign-in;
 - a storage runtime's SMB port closes a connection from an address on the Internet
   before it negotiates; only this machine, private networks and carrier or mesh
   addresses (100.64.0.0/10) are served;
