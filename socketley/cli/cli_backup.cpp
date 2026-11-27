@@ -671,6 +671,37 @@ int cli_restore(int argc, char** argv)
     // Outside the state and config, what the archive says root owns is written as the daemon's user's instead.
     struct stat state_owner{};
     if (::stat(state.c_str(), &state_owner) != 0) {}
+    // As root for a daemon that is not, an archive fills what the daemon's user owns and what this restore made: a
+    // directory that was there and is root's is the system's -- cloud-init's scripts, another service's programs --
+    // whatever a manifest calls a root.
+    const bool guard = root_user && state_owner.st_uid != 0;
+    std::set<std::string> made;
+    const auto make_dirs = [&](const fs::path& d) {
+        std::vector<fs::path> fresh;
+        struct stat ds{};
+        for (fs::path p = d; ::lstat(p.c_str(), &ds) != 0 && p != p.parent_path(); p = p.parent_path())
+            fresh.push_back(p);
+        fs::create_directories(d, ec);
+        for (const fs::path& p : fresh)
+            made.insert(clean(p).string());
+    };
+    const auto mount_point = [](const fs::path& d) {
+        struct stat a{}, b{};
+        return ::stat(d.c_str(), &a) == 0 && ::stat(d.parent_path().c_str(), &b) == 0 && a.st_dev != b.st_dev;
+    };
+    // Why `target` is not this archive's to write as root, or empty: asked of the deepest directory already there.
+    const auto roots_own = [&](const fs::path& target, char type, const fs::path& root) -> std::string {
+        fs::path there = type == '5' ? target : target.parent_path();
+        struct stat ds{};
+        while (::lstat(there.c_str(), &ds) != 0 && there != there.parent_path())
+            there = there.parent_path();
+        if (ds.st_uid != 0 || made.count(clean(there).string()))
+            return {};
+        if (under(there, root))
+            return "in a directory of root's that was there before";
+        // A root not there yet is made in a top-level data directory or on a disk of its own, not inside what is root's.
+        return too_broad(clean(there)) || mount_point(there) ? std::string() : "to be made in a directory of root's";
+    };
     uint64_t files = 0, bytes = 0;
     // A directory takes its recorded mode once everything under it is written, deepest first.
     std::vector<std::pair<fs::path, mode_t>> dir_modes;
@@ -733,6 +764,12 @@ int cli_restore(int argc, char** argv)
             std::cout << "restore: " << target.string() << " lies behind a symlink, which an archive may not write through\n";
             return 2;
         }
+        if (guard && !local(target))
+            if (const std::string no = roots_own(target, e.type, root_of); !no.empty())
+            {
+                say_left(target, no);
+                continue;
+            }
         uid_t uid = e.uid;
         gid_t gid = e.gid;
         if (const passwd* pw = e.uname.empty() ? nullptr : ::getpwnam(e.uname.c_str()))
@@ -750,13 +787,13 @@ int cli_restore(int argc, char** argv)
         const mode_t mode = static_cast<mode_t>(e.mode) & 01777;
         if (e.type == '5')
         {
-            fs::create_directories(target, ec);
+            make_dirs(target);
             if (::chmod(target.c_str(), mode | 0700) != 0) {}
             if (root_user && ::lchown(target.c_str(), uid, gid) != 0) {}
             dir_modes.emplace_back(target, mode);
             continue;
         }
-        fs::create_directories(target.parent_path(), ec);
+        make_dirs(target.parent_path());
         if (e.type == '2')
         {
             fs::remove(target, ec);
