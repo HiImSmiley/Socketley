@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Eight refusals are new, and a setup that relied on what they refuse needs a change:
+Nine refusals are new, and a setup that relied on what they refuse needs a change:
+
+- `create`, `edit` and `import` refuse a flag, a value or a field with a control character in it (a line break, a
+  carriage return, an escape) and name it; an mcp runtime's `--instructions` keeps its line breaks. A proxy's
+  `--health-path` with a space in it is refused as well;
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
@@ -63,6 +67,23 @@ file holding one keeps the lines read before it, as any refused file does.
 - `FT.SEARCH ... SORTBY` the name a KNN gives its distance sorts by nearness (DESC the other way); it fell back to
   the order the hashes were indexed in.
 
+- No command holds the daemon for the length of a task or a topic: `search-drop`, `search-repair` and
+  `search-repartition` start their task and the command line asks after it (`search-task`), where the daemon waited
+  for it, up to an hour for a repartition, and answered nothing else meanwhile; a stream's `replay`, `dlq` and
+  `consume` answer 2000 records a command and the command line asks again from there.
+- `socketley export <dir>` writes `config.lua` and each runtime's file for their owner alone (0600): they hold what
+  `show` prints, a storage's secret key and a server's master password among it, and were written as the umask left
+  them.
+- The dashboard's log line of a command hides what follows `--join` (an agent's invitation, a mesh node's key) and a
+  stream account's password (`stream <name> user set <account> <password>`), as it hid a master password.
+- `restart <name> <flags>` takes a value with a space in it whole: it was split at the space, and a second word that
+  began with a dash was read as a flag.
+- A FIFO in the cluster directory no longer holds a daemon in cluster mode, or `socketley cluster ls`: both read
+  regular files only, the command line to 4 MiB as the daemon does.
+- `socketley daemon --cluster "<dir>"` and `--name` take a value with a space in it whole, where the daemon joined the
+  directory its first word named.
+- `socketley <stream> check` makes no room for a SaslHandshake answer before it has judged its length, and
+  `socketley update --deb <file>` installs a file named without a slash.
 - A runtime's commands (`mqtt-sessions`, a stream's, a mail's or an idp's verbs, `db-query`) are taken again after
   one of them ran into its bound: the worker's slot stayed taken, and every later one was answered "busy with
   another command; ask again" until the worker was started anew.
