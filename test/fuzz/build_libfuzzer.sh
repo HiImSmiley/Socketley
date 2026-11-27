@@ -432,8 +432,16 @@ want fuzz_nfs4 && build fuzz_nfs4 "$ROOT/test/fuzz/fuzz_nfs4.cpp" -I"$ROOT/test/
     "$ROOT/socketley/shared/crypto/krb5_gss.cpp" "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" -lcrypto
 # The SSH targets: the bundled OpenSSL 3.5, whose ML-KEM the transport offers.
 SSH_OSSL=(-I"$ROOT/thirdparty/openssl/include" -L"$ROOT/thirdparty/openssl/lib" -l:libcrypto.a -ldl -lpthread)
-want fuzz_ssh && build fuzz_ssh "$ROOT/test/fuzz/fuzz_ssh.cpp" \
+want fuzz_ssh && build fuzz_ssh "$ROOT/test/fuzz/fuzz_ssh.cpp" -I"$ROOT/test/unit" \
     "$ROOT/socketley/shared/net/ssh_transport.cpp" \
+    "$ROOT/socketley/shared/net/ssh_auth.cpp" \
+    "$ROOT/socketley/shared/net/ssh_connection.cpp" \
+    "$ROOT/socketley/shared/crypto/ssh_cert.cpp" \
+    "$ROOT/socketley/shared/crypto/ssh_verify.cpp" \
+    "$ROOT/socketley/shared/crypto/ed25519.cpp" \
+    "$ROOT/socketley/shared/crypto/key_file.cpp" \
+    "$ROOT/socketley/shared/crypto/jws.cpp" \
+    "$ROOT/socketley/shared/util/base64.cpp" \
     "$ROOT/socketley/shared/crypto/ssh_cipher.cpp" \
     "$ROOT/socketley/shared/crypto/noise_primitives.cpp" \
     "$ROOT/socketley/shared/util/deflate.cpp" \
