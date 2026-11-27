@@ -69,7 +69,7 @@ for _ in $(seq 1 50); do [ "$(hooked '"action":"remove"')" -ge 1 ] && break; sle
 check "the share file's audit target is given each line, a create among them" "$(hooked '"action":"create".*"key":"a.txt"')" 1
 check "and the rename and the removal" "$(( $(hooked '"action":"rename"') + $(hooked '"action":"remove"') ))" 2
 check "a line names its user and protocol" \
-    "$(grep "\"user\":\"$KB\"" "$T/hook-$HOOK.log" | grep -q '"protocol":"smb"' && echo yes)" yes
+    "$(grep "\"user\":\"ben\"" "$T/hook-$HOOK.log" | grep "\"principal\":\"$KB\"" | grep -q '"protocol":"smb"' && echo yes)" yes
 check "a target the share file does not name is given none" "$(grep -c '"action"' "$T/hook-$OTHER.log" 2>/dev/null || echo 0)" 0
 
 # The bucket's access log: its lines delivered as objects under the prefix, each operation DRIVE.<PROTOCOL>.<ACTION>.
@@ -81,6 +81,7 @@ check "the bucket's access log has the drive's actions" "$(logged | grep -oE 'DR
 
 # The verb's filters.
 check "audit --action gives that action alone" "$("$BIN" draudit audit --action rename --json | grep -vc '"action":"rename"')" 0
-check "audit --user gives that user alone" "$("$BIN" draudit audit --user "$KB" --json | grep -vc "\"user\":\"$KB\"")" 0
+check "audit --user gives that user alone, by its id or by the key it signed in with" \
+    "$("$BIN" draudit audit --user ben --json | grep -vc '"user":"ben"') $("$BIN" draudit audit --user "$KB" --json | grep -vc '"user":"ben"') $("$BIN" draudit audit --user ben --json | grep -c '"user":"ben"' | sed 's/^[1-9][0-9]*$/some/')" "0 0 some"
 check "and the table has a head" "$("$BIN" draudit audit 5 | head -1 | grep -c 'TIME (UTC)')" 1
 drive_done

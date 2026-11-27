@@ -165,7 +165,7 @@ aud() { python3 -c '
 import json, sys
 want = dict(a.split("=", 1) for a in sys.argv[2:])
 print(sum(1 for l in open(sys.argv[1]) if all(str(json.loads(l).get(k)) == v for k, v in want.items())))' "$T/audit" "$@"; }
-check "a sign-in, with user, protocol and address" "$([ "$(aud action=signin user="$KA" protocol=smb)" -ge 1 ] && echo yes)" yes
+check "a sign-in, with user, protocol and address" "$([ "$(aud action=signin user=ann principal="$KA" protocol=smb)" -ge 1 ] && echo yes)" yes
 check "a refused one" "$([ "$(aud action=signin_refused)" -ge 1 ] && echo yes)" yes
 check "the rename, with its target" "$(aud action=rename key=x.txt to=y.txt)" 1
 check "the remove" "$(aud action=remove key=y.txt)" 1

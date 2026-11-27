@@ -33,8 +33,18 @@ constexpr size_t   av_clean_kept = 8192;
 
 // ─── The audit ──────────────────────────────────────────────────────────────
 
-void storage_run::audit(const fs::who& w, fs::audit_record r)
+void storage_run::audit(const fs::who& told, fs::audit_record r)
 {
+    // One name for a person whatever the protocol: the user's id. SMB and NFS name a session by the access key it
+    // signed in with, which is kept as the line's principal.
+    fs::who w = told;
+    if (m_auth && !w.guest && w.account.empty() && !w.user.empty())
+        if (const auth_verdict v = m_auth->authorize_key(w.user); v.allowed && v.user)
+        {
+            if (w.principal.empty())
+                w.principal = w.user;
+            w.user = v.user->id;
+        }
     r.ms = static_cast<int64_t>(m_store.now_ms());
     ++m_c.audit_lines;
     m_audit_queue += fs::audit_line(w, r);
@@ -539,7 +549,8 @@ std::string storage_run::audit_join(const std::vector<std::string>& words, const
             json::json_reader rd(r.line);
             if (!rd.document(r.v) || r.v.k != json::jvalue::kind::object)
                 continue;
-            if ((!user.empty() && json::string_of(r.v, "user") != user) ||
+            // By the user's id, or by the access key or principal a session of it signed in with.
+            if ((!user.empty() && json::string_of(r.v, "user") != user && json::string_of(r.v, "principal") != user) ||
                 (!action.empty() && json::string_of(r.v, "action") != action))
                 continue;
             r.ms = json::int_of(r.v, "ms");

@@ -71,7 +71,7 @@ smb "$BEN" still SMB3_11 "put $T/a.txt quiet.txt; rm quiet.txt" >/dev/null
 smb "$BEN" ablage SMB3_11 "put $T/a.txt a.txt; rename a.txt c.txt; get c.txt $T/got.txt; rm c.txt" >/dev/null
 sleep 1
 check "a file made is audited as create, with its user and protocol" \
-    "$(audit | grep '"action":"create"' | grep '"key":"ablage/a.txt"' | grep -c "\"user\":\"$KB\".*\"protocol\":\"smb\"")" 1
+    "$(audit | grep '"action":"create"' | grep '"key":"ablage/a.txt"' | grep -c "\"user\":\"ben\".*\"principal\":\"$KB\".*\"protocol\":\"smb\"")" 1
 check "its rename and its removal" \
     "$(audit | grep -cE '"action":"(rename|remove)".*"key":"ablage/(a|c)\.txt"')" 2
 check "no-audit writes nothing of its share" "$(audit | grep -c 'still/quiet')" 0

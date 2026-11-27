@@ -730,6 +730,16 @@ Three more come with the fleet:
   client is gone. An archive that unpacks to more than the storage's disk has
   free, beside the archives being unpacked, is answered 507 before a file of it
   is written.
+- **A file whose write failed is not committed with a hole in it**: a drive's
+  write that the disk refused (`STATUS_DISK_FULL`) was counted as written, and
+  the close after it committed the file with whatever lay there, zeros or half
+  a write, in place of the bytes it had. The close is answered with the error
+  and the file stays as it was.
+- **The drives' audit names a person one way**: a session was named by the
+  user's id over FTP, SFTP and WebDAV and by the access key it signed in with
+  over SMB and NFS, so `audit --user` found half of what a person did. Every
+  line names the user's id; the key is the line's `principal`, and
+  `audit --user` takes either.
 
 ### Security
 - **A Sieve script's answers and notices go from the user's own address**: `vacation :from` and `notify :from` took
