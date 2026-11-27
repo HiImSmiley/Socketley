@@ -918,3 +918,30 @@ TEST_CASE("two opens that both found a name free: the first entered has it, a se
     REQUIRE(t.admit("b/other.txt", 4, open_if, 0, fourth, br) == fs_err::ok);
     CHECK_FALSE(fourth.existed);
 }
+
+TEST_CASE("beside byte-range locks a lease of reads alone is granted nothing, one of reads and handles is "
+          "(smbtorture smb2.lease.lease-epoch, lock2)")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    std::string key;
+    REQUIRE(t.admit("b/k", 1, asking(use_read | use_write, use_all, "L1", R | W | H), 0, got, br) == fs_err::ok);
+    REQUIRE(got.lease_state == (R | W | H));
+    REQUIRE(t.lock(1, {{0, 1, true}}, key) == fs_err::ok);
+    // Another client asks RWH: the first lease is told to give up its writes, and once it has, the second is granted
+    // RH. Before, nothing was granted.
+    open_got second;
+    REQUIRE(t.admit("b/k", 2, asking(use_read | use_write, use_all, "L2", R | W | H), 0, second, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == (R | H));
+    std::vector<lease_break> acked;
+    REQUIRE(t.ack(1, "L1", R | H, key, 0, acked) == fs_err::ok);
+    br.clear();
+    REQUIRE(t.admit("b/k", 2, asking(use_read | use_write, use_all, "L2", R | W | H), 0, second, br) == fs_err::ok);
+    CHECK(second.lease_state == (R | H));
+    // Reads alone are cached of no file with byte-range locks.
+    open_got third;
+    REQUIRE(t.admit("b/k", 3, asking(use_read, use_all, "L3", R), 0, third, br) == fs_err::ok);
+    CHECK(third.lease_state == 0);
+}

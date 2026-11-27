@@ -724,9 +724,10 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
                 else if (!ask.lease.level_only && l.level_only && held != 0)
                     g = grantable(g & ~cache_handle);
             }
-        // Nothing is cached of a file another open holds byte-range locks of (the new open holds none yet), as Windows
-        // grants it (smbtorture smb2.lease.lease-epoch).
-        if (!ranges_of(k).empty())
+        // Reads alone are not cached of a file an open holds byte-range locks of (MS-FSA 2.1.5.17: a level II or R
+        // request beside byte-range locks is not granted; smbtorture smb2.lease.lease-epoch); a lease that caches
+        // handles too is granted beside them, without writes where another open is (smb2.lease.lock2, lock3).
+        if (!ranges_of(k).empty() && !(g & cache_handle))
             g = 0;
         // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4),
         // unless it made or replaced the file (smb2.oplock.batch9, batch13).

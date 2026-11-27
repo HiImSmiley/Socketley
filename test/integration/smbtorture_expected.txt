@@ -32,8 +32,6 @@ smb2.ioctl.sparse_qar_truncated	two data ranges looked for, one answered: while 
 smb2.ioctl.sparse_punch	a punched hole still allocated: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
 smb2.ioctl.sparse_qar_ob1	a range not clipped at the hole after it: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
 smb2.ioctl.bug14769	FSCTL_SMBTORTURE_FSP_ASYNC_SLEEP is Samba's own test control, which no other server has
-smb2.lease.lock2	smbtorture 4.24's, not in 4.23.13 (open, stream-h1, 2026-11-26): an RH lease asked of a file another open holds byte-range locks of, which the drive grants none of (lease.c:3613, after smb2.lease.lease-epoch's rule)
-smb2.lease.lock3	smbtorture 4.24's, not in 4.23.13 (open, stream-h1, 2026-11-26): the same with the lock's open on another connection (lease.c:3708)
 smb2.oplock.batch22b	the case blocks its own transport with iptables (torture/smb2/block.c), which needs root; the suite runs as a user, so block_ok fails before the drive is asked anything
 smb2.oplock.batch26	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request), so an oplock would be one nothing breaks
 smb2.read.position	Windows answers 0 (smbtorture's own `windows` setting); the drive does as Windows
