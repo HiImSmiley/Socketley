@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <unistd.h>
@@ -180,6 +181,64 @@ TEST_CASE("a record that does not read with whole ones after it is damage: nothi
         std::fseek(f, 0, SEEK_END);
         CHECK(std::ftell(f) == size);
         std::fclose(f);
+    }
+}
+
+TEST_CASE("a block of zeros with whole records behind it is a power cut's hole: cut there, the records behind it counted")
+{
+    // The hole as blocks of the file (records lie across its edges), and as nothing but zeros from one record's start
+    // to another's.
+    for (const bool on_records : {false, true})
+    {
+        CAPTURE(on_records);
+        const tmp_file tf(temp_path());
+        const std::string& p = tf.path;
+        std::vector<uint64_t> starts;
+        uint64_t end = 0;
+        {
+            mutation_journal j;
+            REQUIRE(j.open_append(p, "owner"));
+            for (int i = 0; i < 60; ++i)
+            {
+                starts.push_back(j.bytes());
+                j.append("set key-" + std::to_string(i) + " " + std::string(300, 'v'));
+            }
+            REQUIRE(j.flush());
+            end = j.bytes();
+        }
+        REQUIRE(end > 3 * 4096);
+        uint64_t from = 4096, to = 8192;
+        if (on_records)
+        {
+            // From the last record that begins before the second block to the first that begins after the third.
+            from = *std::prev(std::upper_bound(starts.begin(), starts.end(), uint64_t{4096}));
+            to = *std::lower_bound(starts.begin(), starts.end(), uint64_t{3 * 4096});
+        }
+        FILE* f = std::fopen(p.c_str(), "r+b");
+        REQUIRE(f);
+        std::fseek(f, static_cast<long>(from), SEEK_SET);
+        const std::string zeros(to - from, '\0');
+        std::fwrite(zeros.data(), 1, zeros.size(), f);
+        std::fclose(f);
+        // Cut where the first record the hole touches begins; whole behind it are those that begin at or after `to`.
+        const uint64_t cut = *std::prev(std::upper_bound(starts.begin(), starts.end(), from));
+        const auto kept = static_cast<size_t>(std::lower_bound(starts.begin(), starts.end(), cut) - starts.begin());
+        const auto behind = static_cast<uint64_t>(starts.end() - std::lower_bound(starts.begin(), starts.end(), to));
+
+        std::vector<std::string> got;
+        mutation_journal::replay_stats st;
+        REQUIRE(mutation_journal::replay(p, [&](std::string_view r) { got.emplace_back(r); }, st));
+        CHECK(st.hole);
+        CHECK(st.torn);
+        CHECK_FALSE(st.damaged);
+        CHECK(st.hole_at == cut);
+        CHECK(st.dropped_records == behind);
+        CHECK(got.size() == kept);
+        CHECK(mutation_journal::hole_text(p, st).find("cut at byte " + std::to_string(cut)) != std::string::npos);
+
+        mutation_journal j;
+        REQUIRE(j.open_append(p, "owner"));
+        CHECK(j.bytes() == cut);
     }
 }
 

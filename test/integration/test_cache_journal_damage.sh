@@ -11,6 +11,9 @@
 #   refused    with a byte of a record in the middle of the journal changed, the cache does not come back
 #   as it was  the journal is not cut, and the log names it and the byte
 #   by hand    truncated at that byte as the log says, the cache starts with the writes before it
+#   a hole     a whole block of zeros in the middle with whole records behind it, as a power cut leaves that kept a
+#              later write and lost an earlier one, is no damage: the cache starts, the journal is cut at the hole,
+#              and the log names the file, the byte and the records that went with the cut
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -68,6 +71,26 @@ truncate -s "${AT:-$SIZE}" "$DUMP.journal"
 if wait_up; then ok "truncated there, the cache starts"; else bad "truncated there, the cache starts" "$(tail -3 "$SOCKETLEY_DLOG")"; fi
 GOT=$(count_keys)
 if [ "$GOT" -gt 0 ] && [ "$GOT" -lt "$KEYS" ]; then ok "with the writes before the damage ($GOT of $KEYS)"; else bad "with the writes before the damage" "$GOT of $KEYS"; fi
+
+# ── a hole ──────────────────────────────────────────────────────────────────
+# Enough writes for a journal of several blocks, then the third block of the file made zeros.
+for i in $(seq 1 300); do redis-cli -p "$PORT" SET "hk$i" "$(printf 'v%.0s' $(seq 1 100))-$i" >/dev/null 2>&1; done
+sleep 2
+SIZE=$(stat -c %s "$DUMP.journal")
+if [ "$SIZE" -gt 20000 ]; then ok "a journal of several blocks ($SIZE bytes)"; else bad "a journal of several blocks" "$SIZE bytes"; fi
+pids=$("$BIN" stats jd 2>/dev/null | awk -F: '/^pid:/ {print $2}' | tr ',' ' ')
+for p in $pids; do grep -qa socketley "/proc/$p/cmdline" 2>/dev/null && kill -STOP "$p" 2>/dev/null; done
+dd if=/dev/zero of="$DUMP.journal" bs=4096 seek=2 count=1 conv=notrunc 2>/dev/null
+for p in $pids; do kill -9 "$p" 2>/dev/null; done
+sleep 1
+"$BIN" start jd >/dev/null 2>&1
+if wait_up; then ok "the cache starts on a journal with a hole of zeros"; else bad "the cache starts on a journal with a hole of zeros" "$(grep -E 'damaged|zeros' "$SOCKETLEY_DLOG" | tail -1)"; fi
+LINE=$(grep -o "$DUMP.journal holds a block of zeros with [0-9]* whole record(s) behind it.*cut at byte [0-9]*" "$SOCKETLEY_DLOG" | tail -1)
+N=$(echo "$LINE" | sed -n 's/.*zeros with \([0-9]*\) whole.*/\1/p'); CUT=${LINE##* }
+if [ -n "$N" ] && [ "$N" -gt 0 ] && [ -n "$CUT" ] && [ "$CUT" -gt 4096 ] && [ "$CUT" -le 8192 ]; then ok "the log names the journal, the byte ($CUT) and the records behind the hole ($N)"; else bad "the log names the journal, the byte and the records behind the hole" "'$LINE'"; fi
+HAVE=0; for i in $(seq 1 300); do [ -n "$(redis-cli -p "$PORT" GET "hk$i" 2>/dev/null)" ] && HAVE=$((HAVE+1)); done
+if [ "$HAVE" -gt 0 ] && [ "$HAVE" -lt 300 ]; then ok "with the writes before the hole ($HAVE of 300)"; else bad "with the writes before the hole" "$HAVE of 300"; fi
+if [ -n "$(redis-cli -p "$PORT" GET hk300 2>/dev/null)" ]; then bad "and none from behind it" "hk300 is there"; else ok "and none from behind it"; fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]

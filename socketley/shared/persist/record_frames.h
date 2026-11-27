@@ -70,11 +70,12 @@ size_t walk_frames(std::string_view data, size_t off, frame_crc k, frame_limits 
     return at;
 }
 
-// Whether whole frames follow one at `at` that does not read: damage in the middle of a file, where the tail a crash
-// tore has nothing whole after it. Where the bad frame's own header still fits, the next one is looked for where it
-// says; else every place up to 64 MiB on is tried, a frame there counted only when it holds bytes, two headers that
-// fit follow it (or the file's end) and its sum holds, with no more than 256 MiB summed in all.
-inline bool frames_follow(std::string_view data, size_t at, frame_crc k, frame_limits lim = {})
+// Where the first whole frame begins after one at `at` that does not read, npos for none: with one, what lies between
+// is damage or a hole in the middle of a file, where the tail a crash tore has nothing whole after it. Where the bad
+// frame's own header still fits, the next one is looked for where it says; else every place up to 64 MiB on is tried,
+// a frame there counted only when it holds bytes, two headers that fit follow it (or the file's end) and its sum
+// holds, with no more than 256 MiB summed in all.
+inline size_t whole_frame_after(std::string_view data, size_t at, frame_crc k, frame_limits lim = {})
 {
     const auto fits = [&](size_t off, uint32_t& len) {
         if (data.size() < off || data.size() - off < frame_head)
@@ -92,7 +93,7 @@ inline bool frames_follow(std::string_view data, size_t at, frame_crc k, frame_l
     };
     uint32_t len = 0;
     if (fits(at, len) && whole(at + frame_head + len))
-        return true;
+        return at + frame_head + len;
     uint64_t budget = uint64_t{256} << 20;
     const size_t end = std::min(data.size(), at + (size_t{64} << 20));
     for (size_t off = at + 1; off + frame_head <= end; ++off)
@@ -110,11 +111,22 @@ inline bool frames_follow(std::string_view data, size_t at, frame_crc k, frame_l
         if (!chain)
             continue;
         if (len > budget)
-            return false;
+            return std::string_view::npos;
         budget -= len;
         if (whole(off))
-            return true;
+            return off;
     }
+    return std::string_view::npos;
+}
+
+// Whether `data` between `from` and `to` holds a whole block of the file that is nothing but zeros: an extent whose
+// size reached the disk and whose blocks did not, as a power cut leaves that kept a later write and lost an earlier
+// one. A record lies across a block's edge, so what is beside the zeros is the record's cut ends and need not be zeros.
+inline bool zero_block_between(std::string_view data, size_t from, size_t to, size_t block = 4096)
+{
+    for (size_t at = (from + block - 1) / block * block; at + block <= to && at + block <= data.size(); at += block)
+        if (data.find_first_not_of('\0', at) >= at + block)
+            return true;
     return false;
 }
 

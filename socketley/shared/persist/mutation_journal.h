@@ -20,6 +20,7 @@
 
 #include "../loop/blocking_write.h"
 #include "../util/crc.h"
+#include "../util/logging.h"
 #include "record_frames.h"
 #include "../util/byte_codec.h"
 
@@ -52,17 +53,33 @@ public:
         uint64_t records{0};
         uint64_t dropped_bytes{0};  // everything after the last complete record
         bool     torn{false};
-        // A record that does not read with whole ones after it: damage inside the file, at this byte, not a torn tail.
+        // A record that does not read with whole ones after it and no block of zeros between: damage inside the
+        // file, at this byte, which nothing cuts.
         bool     damaged{false};
         uint64_t damaged_at{0};
+        // The same with a block of zeros between, the hole a power cut leaves: cut like a tail, and the whole
+        // records behind it, which had no sync of their own, counted.
+        bool     hole{false};
+        uint64_t hole_at{0};
+        uint64_t dropped_records{0};
     };
+
+    // What is said of a journal cut at a hole: where, and how many records behind it went with the cut.
+    static std::string hole_text(const std::string& path, const replay_stats& st)
+    {
+        return path + " holds a block of zeros with " + std::to_string(st.dropped_records) +
+               " whole record(s) behind it, as a power cut leaves that kept a later write and lost an earlier one; "
+               "it is cut at byte " + std::to_string(st.hole_at) + " and those records are dropped: none of them "
+               "was on the disk before the one that is lost";
+    }
 
     // What a start says when it refuses a damaged journal: where the damage is and how to go on without what follows.
     static std::string damage_text(const std::string& path, uint64_t at)
     {
-        return path + " is damaged at byte " + std::to_string(at) + ": the record there does not read and whole "
-               "records follow it, so it is no tail a crash tore. Nothing starts on it. To go on without everything "
-               "from that byte on: truncate -s " + std::to_string(at) + " " + path;
+        return path + " is damaged at byte " + std::to_string(at) + ": the record there does not read, whole "
+               "records follow it and no block of zeros lies between, so it is neither the tail a crash tore nor the "
+               "hole a power cut leaves. Nothing starts on it. To go on without everything from that byte on: "
+               "truncate -s " + std::to_string(at) + " " + path;
     }
 
     // Read the head and count complete records, filling `owner` with the blob
@@ -94,8 +111,9 @@ public:
 
     // Hand every complete record to `apply` in write order and stop at the
     // first torn or corrupt frame, because everything after it is a tail the
-    // crash already took. False, with out.damaged, where whole records follow
-    // the bad one: that is damage, and what follows it was acknowledged.
+    // crash already took: also behind a block of zeros with whole records
+    // after it (out.hole), which is said in the log. False, with out.damaged,
+    // where whole records follow bytes that are no record and no such hole.
     static bool replay(const std::string& path,
                        const std::function<void(std::string_view)>& apply,
                        replay_stats& out)
@@ -109,6 +127,8 @@ public:
         if (!take_header(data, off, owner))
             return false;
         walk(data, off, &apply, out);
+        if (out.hole)
+            LOG_WARN(hole_text(path, out).c_str());
         return !out.damaged;
     }
 
@@ -207,7 +227,7 @@ public:
             // frame and a record appended behind it could never be read back.
             replay_stats st;
             walk(data, off, nullptr, st);
-            // Damage with whole records behind it is cut by nobody: they were acknowledged.
+            // Damage with whole records behind it is cut by nobody; a power cut's hole is cut like a tail.
             if (st.damaged)
             {
                 m_refusal = damage_text(path, st.damaged_at);
@@ -402,10 +422,13 @@ private:
     {
         // A file whose size reached the disk before its last blocks did (a power cut under --fsync interval or never,
         // seen with dm-flakey) reads zeros there, and zeros frame as records: length 0, and 0 is the CRC32 of nothing.
-        // So an empty frame with nothing but zeros after it is that tail, torn and cut; one with data after it is a
-        // record as it was written.
+        // So an empty frame with nothing but zeros after it is that tail, torn and cut, and one that begins a whole
+        // block of zeros is the hole of a cut that kept a later write; one with data close after it is a record as
+        // it was written.
         const auto zeros_from = [&](size_t at) {
-            return data.find_first_not_of('\0', at) == std::string::npos;
+            const size_t data_at = data.find_first_not_of('\0', at);
+            return data_at == std::string::npos ||
+                   socketley::persist::zero_block_between(data, at - socketley::persist::frame_head, data_at);
         };
         const size_t p = socketley::persist::walk_frames(data, off, socketley::persist::frame_crc::crc32, {},
                                                          [&](std::string_view rec, size_t at) {
@@ -417,10 +440,24 @@ private:
                                                              return true;
                                                          });
         st.dropped_bytes = data.size() - p;
-        st.damaged       = st.dropped_bytes > 0 &&
-                           socketley::persist::frames_follow(data, p, socketley::persist::frame_crc::crc32);
-        st.damaged_at    = st.damaged ? p : 0;
-        st.torn          = st.dropped_bytes > 0 && !st.damaged;
+        // Whole records behind the one that does not read: behind a block of zeros they are what a power cut kept
+        // of writes never synced, and go with the cut; behind anything else the file is damaged, and nothing cuts it.
+        const size_t next = st.dropped_bytes > 0
+                                ? socketley::persist::whole_frame_after(data, p, socketley::persist::frame_crc::crc32)
+                                : std::string::npos;
+        if (next != std::string::npos && socketley::persist::zero_block_between(data, p, next))
+        {
+            st.hole    = true;
+            st.hole_at = p;
+            socketley::persist::walk_frames(data, next, socketley::persist::frame_crc::crc32, {},
+                                            [&](std::string_view, size_t) { return ++st.dropped_records, true; });
+        }
+        else if (next != std::string::npos)
+        {
+            st.damaged    = true;
+            st.damaged_at = p;
+        }
+        st.torn = st.dropped_bytes > 0 && !st.damaged;
     }
 
     int         m_fd{-1};
