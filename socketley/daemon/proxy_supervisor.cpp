@@ -1135,12 +1135,13 @@ void proxy_supervisor::poll()
         return;
 
     char buf[8192];
-    for (;;)
+    for (size_t got = 0; got < max_read_per_poll;)
     {
         const ssize_t n = ::read(m_control_fd, buf, sizeof(buf));
         if (n > 0)
         {
             m_in.append(buf, static_cast<size_t>(n));
+            got += static_cast<size_t>(n);
             continue;
         }
         if (n == 0)
@@ -1371,11 +1372,15 @@ void proxy_supervisor::ingest()
 {
     worker_proto::frame_type type{};
     uint16_t                 ver = 0;
+    std::string_view         view;
     std::string              payload;
     bool                     fatal = false;
 
-    while (worker_proto::take_frame(m_in, type, ver, payload, fatal))
+    // Walked by offset and cut once at the end, since erasing per frame moved the rest of the buffer for each.
+    while (worker_proto::peek_frame(m_in, m_in_at, type, ver, view, fatal))
     {
+        // Copied, since a handler that waits for a worker appends to m_in and moves what view points at.
+        payload.assign(view.data(), view.size());
         // Any frame at all proves the child became a worker, which is the one
         // thing its exit status cannot tell us afterwards.
         m_saw_worker_frame = true;
@@ -1592,7 +1597,13 @@ void proxy_supervisor::ingest()
         LOG_ERROR("proxy supervisor: malformed frame from worker, dropping control socket");
         close_control();
         m_in.clear();
+        m_in_at = 0;
         m_part.clear();
+    }
+    else if (m_in_at > 0)
+    {
+        m_in.erase(0, m_in_at);
+        m_in_at = 0;
     }
 }
 
@@ -1825,6 +1836,7 @@ bool proxy_supervisor::check_liveness()
     }
     close_control();
     m_in.clear();
+    m_in_at = 0;
     m_part.clear();
     if (death_hook())
         death_hook()(this);

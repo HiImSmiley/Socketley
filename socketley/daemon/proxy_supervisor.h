@@ -479,6 +479,10 @@ private:
     bool              m_map_pushed{false};   // the running child asked for the map, or has no socket to ask on
     std::string       m_cluster_view;     // last cluster view, likewise
     std::string       m_in;               // partial frames from the child
+    // How far ingest() has read into m_in, a member because a frame's handler may wait for a worker and come back here.
+    size_t            m_in_at{0};
+    // The most one poll() reads before its frames are handled, so a child that writes without pause holds no turn.
+    static constexpr size_t max_read_per_poll = 256u << 10;
     worker_proto::part_joiner m_part;     // a frame past max_payload, while its pieces come in
 
     // Frames written but not yet taken by the socket, bounded because the
