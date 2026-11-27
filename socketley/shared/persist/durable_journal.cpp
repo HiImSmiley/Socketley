@@ -61,7 +61,7 @@ bool durable_journal::open(uint64_t records, std::string& why)
 {
     if (!m_journal.open_append(journal_path(), m_owner))
     {
-        why = journal_path() + " cannot be opened for writing";
+        why = m_journal.refusal().empty() ? journal_path() + " cannot be opened for writing" : m_journal.refusal();
         return false;
     }
     m_records = records;

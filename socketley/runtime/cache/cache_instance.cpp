@@ -4089,8 +4089,9 @@ bool cache_instance::journal_recover()
 
         if (!ok)
         {
-            LOG_ERROR(("cache: the journal at " + from + " could not be read; "
-                       "refusing to start on part of a tail").c_str());
+            LOG_ERROR(st.damaged ? ("cache: " + mutation_journal::damage_text(from, st.damaged_at)).c_str()
+                                 : ("cache: the journal at " + from + " could not be read; "
+                                    "refusing to start on part of a tail").c_str());
             return false;
         }
 
@@ -4108,7 +4109,8 @@ bool cache_instance::journal_recover()
     // complete record, and a second crash replays both from the same base.
     if (!m_journal.open_append(own, own_head))
     {
-        LOG_ERROR(("cache: could not open the journal at " + own).c_str());
+        LOG_ERROR(m_journal.refusal().empty() ? ("cache: could not open the journal at " + own).c_str()
+                                              : ("cache: " + m_journal.refusal()).c_str());
         return false;
     }
     return true;

@@ -3,6 +3,7 @@
 // journal's, a db segment's, sync's index and metrics' logs. A frame that does not fit what was read, whose length is
 // outside what its file allows, or whose CRC does not hold, is where a crash cut the file: what precedes it counts and
 // nothing after it does.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -67,6 +68,54 @@ size_t walk_frames(std::string_view data, size_t off, frame_crc k, frame_limits 
         at += frame_head + len;
     }
     return at;
+}
+
+// Whether whole frames follow one at `at` that does not read: damage in the middle of a file, where the tail a crash
+// tore has nothing whole after it. Where the bad frame's own header still fits, the next one is looked for where it
+// says; else every place up to 64 MiB on is tried, a frame there counted only when it holds bytes, two headers that
+// fit follow it (or the file's end) and its sum holds, with no more than 256 MiB summed in all.
+inline bool frames_follow(std::string_view data, size_t at, frame_crc k, frame_limits lim = {})
+{
+    const auto fits = [&](size_t off, uint32_t& len) {
+        if (data.size() < off || data.size() - off < frame_head)
+            return false;
+        uint32_t crc = 0;
+        frame_header(data.data() + off, len, crc);
+        return len >= lim.min_len && len <= lim.max_len && data.size() - off - frame_head >= len;
+    };
+    const auto whole = [&](size_t off) {
+        uint32_t len = 0, crc = 0;
+        if (!fits(off, len) || len == 0)
+            return false;
+        frame_header(data.data() + off, len, crc);
+        return frame_sum(k, data.substr(off + frame_head, len)) == crc;
+    };
+    uint32_t len = 0;
+    if (fits(at, len) && whole(at + frame_head + len))
+        return true;
+    uint64_t budget = uint64_t{256} << 20;
+    const size_t end = std::min(data.size(), at + (size_t{64} << 20));
+    for (size_t off = at + 1; off + frame_head <= end; ++off)
+    {
+        if (!fits(off, len) || len == 0)
+            continue;
+        size_t next = off + frame_head + len;
+        bool chain = true;
+        for (int i = 0; i < 2 && chain && next != data.size(); ++i)
+        {
+            uint32_t l = 0;
+            chain = fits(next, l);
+            next += frame_head + l;
+        }
+        if (!chain)
+            continue;
+        if (len > budget)
+            return false;
+        budget -= len;
+        if (whole(off))
+            return true;
+    }
+    return false;
 }
 
 }   // namespace socketley::persist

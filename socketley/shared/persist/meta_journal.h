@@ -68,7 +68,7 @@ public:
         mutation_journal::replay_stats st;
         if (::access(path.c_str(), F_OK) == 0 && !mutation_journal::replay(path, replay, st))
         {
-            why = path + " cannot be replayed";
+            why = st.damaged ? mutation_journal::damage_text(path, st.damaged_at) : path + " cannot be replayed";
             return false;
         }
         m_records = st.records;

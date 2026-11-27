@@ -52,7 +52,18 @@ public:
         uint64_t records{0};
         uint64_t dropped_bytes{0};  // everything after the last complete record
         bool     torn{false};
+        // A record that does not read with whole ones after it: damage inside the file, at this byte, not a torn tail.
+        bool     damaged{false};
+        uint64_t damaged_at{0};
     };
+
+    // What a start says when it refuses a damaged journal: where the damage is and how to go on without what follows.
+    static std::string damage_text(const std::string& path, uint64_t at)
+    {
+        return path + " is damaged at byte " + std::to_string(at) + ": the record there does not read and whole "
+               "records follow it, so it is no tail a crash tore. Nothing starts on it. To go on without everything "
+               "from that byte on: truncate -s " + std::to_string(at) + " " + path;
+    }
 
     // Read the head and count complete records, filling `owner` with the blob
     // the writer stamped, so the caller can tell its own journal from one a
@@ -83,7 +94,8 @@ public:
 
     // Hand every complete record to `apply` in write order and stop at the
     // first torn or corrupt frame, because everything after it is a tail the
-    // crash already took.
+    // crash already took. False, with out.damaged, where whole records follow
+    // the bad one: that is damage, and what follows it was acknowledged.
     static bool replay(const std::string& path,
                        const std::function<void(std::string_view)>& apply,
                        replay_stats& out)
@@ -97,7 +109,7 @@ public:
         if (!take_header(data, off, owner))
             return false;
         walk(data, off, &apply, out);
-        return true;
+        return !out.damaged;
     }
 
     // replay() of a journal another process writes, open at `fd`, with the offset after its last complete record,
@@ -146,6 +158,7 @@ public:
     bool open_append(const std::string& path, std::string_view owner)
     {
         close();
+        m_refusal.clear();
         const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_APPEND, 0600);
         if (fd < 0)
             return false;
@@ -194,6 +207,13 @@ public:
             // frame and a record appended behind it could never be read back.
             replay_stats st;
             walk(data, off, nullptr, st);
+            // Damage with whole records behind it is cut by nobody: they were acknowledged.
+            if (st.damaged)
+            {
+                m_refusal = damage_text(path, st.damaged_at);
+                ::close(fd);
+                return false;
+            }
             if (st.torn &&
                 ::ftruncate(fd, static_cast<off_t>(data.size() - st.dropped_bytes)) != 0)
             {
@@ -314,6 +334,8 @@ public:
     }
 
     bool   is_open() const       { return m_fd >= 0; }
+    // Why the last open_append refused a journal that is damaged, empty where it did not.
+    const std::string& refusal() const { return m_refusal; }
     // The descriptor, for a caller that syncs it off its loop after flush().
     int    fd() const            { return m_fd; }
     size_t pending_bytes() const { return m_pending.size(); }
@@ -395,7 +417,10 @@ private:
                                                              return true;
                                                          });
         st.dropped_bytes = data.size() - p;
-        st.torn          = st.dropped_bytes > 0;
+        st.damaged       = st.dropped_bytes > 0 &&
+                           socketley::persist::frames_follow(data, p, socketley::persist::frame_crc::crc32);
+        st.damaged_at    = st.damaged ? p : 0;
+        st.torn          = st.dropped_bytes > 0 && !st.damaged;
     }
 
     int         m_fd{-1};
@@ -404,4 +429,5 @@ private:
     std::string m_pending;
     // Set when m_pending outgrew max_pending with nothing written; cleared by the next open.
     bool m_given_up{false};
+    std::string m_refusal;
 };

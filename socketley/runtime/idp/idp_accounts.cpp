@@ -307,6 +307,11 @@ bool account_store::open(const std::string& dir, std::string& why)
                 bad = true;
             ++m_journal_records;
         }, st);
+        if (st.damaged)
+        {
+            why = mutation_journal::damage_text(jpath, st.damaged_at);
+            return false;
+        }
         if (bad)
         {
             why = jpath + " holds a record this build cannot read";

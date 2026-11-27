@@ -120,6 +120,11 @@ bool index_journal::open(const std::string& dir, uint64_t from, file_io* io, eve
                 }
                 replay(b);
             }, st);
+        if (st.damaged)
+        {
+            why = mutation_journal::damage_text(file_of(dir, g), st.damaged_at);
+            return false;
+        }
         if (bad)
         {
             why = file_of(dir, g) + " holds a record this build cannot read";

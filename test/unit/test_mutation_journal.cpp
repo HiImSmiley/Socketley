@@ -135,6 +135,100 @@ TEST_CASE("a record whose bytes do not match its checksum still ends the replay"
     CHECK(got[0] == "set a 1");
 }
 
+TEST_CASE("a record that does not read with whole ones after it is damage: nothing is replayed past it, cut, or opened")
+{
+    // Corrupted in a payload (its header still says where the next record is) and in a header (it does not).
+    for (const bool in_header : {false, true})
+    {
+        CAPTURE(in_header);
+        const tmp_file tf(temp_path());
+        const std::string& p = tf.path;
+        size_t second = 0;
+        {
+            mutation_journal j;
+            REQUIRE(j.open_append(p, "owner"));
+            j.append("set a 1");
+            REQUIRE(j.flush());
+            second = static_cast<size_t>(j.bytes());
+            for (int i = 0; i < 6; ++i)
+                j.append("set key-" + std::to_string(i) + " " + std::string(200, 'v'));
+            REQUIRE(j.flush());
+        }
+        FILE* f = std::fopen(p.c_str(), "r+b");
+        REQUIRE(f);
+        // The second record: its length made one no file holds, or a byte of its value another.
+        std::fseek(f, static_cast<long>(second + (in_header ? 2 : 40)), SEEK_SET);
+        std::fputc(in_header ? 0x7f : 'X', f);
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fclose(f);
+
+        std::vector<std::string> got;
+        mutation_journal::replay_stats st;
+        CHECK_FALSE(mutation_journal::replay(p, [&](std::string_view r) { got.emplace_back(r); }, st));
+        CHECK(st.damaged);
+        CHECK(st.damaged_at == second);
+        CHECK_FALSE(st.torn);
+        CHECK(got.size() == 1);
+
+        mutation_journal j;
+        CHECK_FALSE(j.open_append(p, "owner"));
+        CHECK(j.refusal().find("damaged at byte " + std::to_string(second)) != std::string::npos);
+        CHECK(j.refusal().find(p) != std::string::npos);
+        f = std::fopen(p.c_str(), "rb");
+        REQUIRE(f);
+        std::fseek(f, 0, SEEK_END);
+        CHECK(std::ftell(f) == size);
+        std::fclose(f);
+    }
+}
+
+TEST_CASE("a tail a crash tore is still cut, whatever it holds: half a record, bytes of no record, zeros behind them")
+{
+    const std::string junk = [] {
+        std::string s(1u << 20, '\0');
+        uint32_t x = 0x9e3779b9;
+        for (char& c : s)
+        {
+            x = x * 1664525u + 1013904223u;
+            c = static_cast<char>(x >> 24);
+        }
+        return s;
+    }();
+    // Bytes of no record with zeros behind them, as blocks whose size reached the disk before they did.
+    std::string junk_then_zeros(junk, 0, 5000);
+    junk_then_zeros.append(8192, '\0');
+    const std::vector<std::string> tails = {std::string("\x40\x00\x00\x00\xde\xad\xbe\xefjunk", 12), junk, junk_then_zeros};
+    for (const std::string& tail : tails)
+    {
+        CAPTURE(tail.size());
+        const tmp_file tf(temp_path());
+        const std::string& p = tf.path;
+        uint64_t whole = 0;
+        {
+            mutation_journal j;
+            REQUIRE(j.open_append(p, "owner"));
+            j.append("set a 1");
+            j.append("set b 2");
+            REQUIRE(j.flush());
+            whole = j.bytes();
+        }
+        FILE* f = std::fopen(p.c_str(), "ab");
+        REQUIRE(f);
+        std::fwrite(tail.data(), 1, tail.size(), f);
+        std::fclose(f);
+        std::vector<std::string> got;
+        mutation_journal::replay_stats st;
+        REQUIRE(mutation_journal::replay(p, [&](std::string_view r) { got.emplace_back(r); }, st));
+        CHECK(st.torn);
+        CHECK_FALSE(st.damaged);
+        CHECK(got.size() == 2);
+        mutation_journal j;
+        REQUIRE(j.open_append(p, "owner"));
+        CHECK(j.bytes() == whole);
+    }
+}
+
 TEST_CASE("the record checksum is CRC-32 at every length and alignment")
 {
     // The bitwise definition the table form must agree with, so a slip in the eight-byte fold shows here and not as a journal the next build cannot replay.
