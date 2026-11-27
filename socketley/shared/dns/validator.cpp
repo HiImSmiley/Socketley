@@ -290,6 +290,7 @@ verdict validate_rrset(const rrset_view& set, const std::vector<std::string>& si
     bool for_zone = false, supported = false, expired = false, early = false, keyed = false;
     const int owner_labels = rrsig_labels(set.owner);
     std::string data;
+    int looked = 0;
     for (const std::string& s : sigs)
     {
         rrsig_fields f;
@@ -305,6 +306,9 @@ verdict validate_rrset(const rrset_view& set, const std::vector<std::string>& si
             (static_cast<int32_t>(f.expiration - now) < 0 ? expired : early) = true;
             continue;
         }
+        // Each one looked at costs the set's canonical form, whatever key it names: a set's first few are, no more.
+        if (++looked > max_signatures)
+            break;
         // A set expanded from a wildcard was signed as the wildcard: "*" and the labels the signature names.
         std::string owner(set.owner);
         if (f.labels < owner_labels)
@@ -361,6 +365,12 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
     verdict v;
     bool any_supported = false, any_digest = false, no_zone_bit = false;
     const rrset_view set{zone, type::DNSKEY, rclass::IN, &keys};
+    // Each key's tag once: a DS set and a key set that share one tag are a digest for every pair of them, which the
+    // zone's owner writes as large as an answer holds, so each digest is charged to the question as an NSEC3 hash is.
+    std::vector<uint16_t> tags;
+    tags.reserve(keys.size());
+    for (const std::string& k : keys)
+        tags.push_back(k.size() >= 4 ? key_tag(k) : 0);
     for (const std::string& d : ds)
     {
         if (d.size() < 5)
@@ -371,8 +381,18 @@ verdict validate_dnskeys(std::string_view zone, const std::vector<std::string>& 
         if (!digest_supported(static_cast<uint8_t>(d[3])))
             continue;
         any_digest = true;
-        for (const std::string& k : keys)
+        for (size_t ki = 0; ki < keys.size(); ++ki)
         {
+            const std::string& k = keys[ki];
+            if (k.size() < 4 || tags[ki] != rd16(bytes(d)) || k[3] != d[2])
+                continue;
+            if (budget.hashes <= 0)
+            {
+                v.state = security::bogus;
+                v.ede = ede::other;
+                return v;
+            }
+            --budget.hashes;
             if (ds_matches(zone, k, d) != 1)
                 continue;
             dnskey_fields f;

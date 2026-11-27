@@ -986,3 +986,73 @@ TEST_CASE("validator, RFC 6840 4.1: a parent's record of a cut denies the cut's 
     CHECK(nsec3_deny(child, type::MX, false, true, -1, proof(n3_apex), b).proven);
     CHECK_FALSE(nsec3_deny(child, type::DS, false, true, -1, proof(n3_apex), b).proven);
 }
+
+TEST_CASE("validator: a DS set and a key set of one tag cost the question's hashes, not a digest for every pair")
+{
+    // 60 keys that differ and share a tag (a byte up, its neighbour of the same weight down), 60 DS records that name
+    // that tag with digests of nothing: 3,600 pairs, each a digest before the budget.
+    const std::string zone = name_wire("many.example.");
+    std::string base("\x01\x01\x03\x0d", 4);
+    base += std::string(64, '\x40');
+    std::vector<std::string> keys, ds;
+    for (int i = 0; i < 60; ++i)
+    {
+        std::string k = base;
+        const size_t at = 4 + 2 * static_cast<size_t>(i % 30);
+        const int by = 1 + i / 30;
+        k[at] = static_cast<char>(k[at] + by);
+        k[at + 2] = static_cast<char>(k[at + 2] - by);
+        keys.push_back(k);
+    }
+    for (size_t i = 1; i < keys.size(); ++i)
+        REQUIRE(key_tag(keys[i]) == key_tag(keys[0]));
+    const uint16_t tag = key_tag(keys[0]);
+    for (int i = 0; i < 60; ++i)
+    {
+        std::string d;
+        d += static_cast<char>(tag >> 8);
+        d += static_cast<char>(tag);
+        d += '\x0d';
+        d += '\x02';
+        d += std::string(32, static_cast<char>(i));
+        ds.push_back(d);
+    }
+    validation_budget b;
+    b.hashes = 100;
+    const verdict v = validate_dnskeys(zone, keys, {}, ds, when("20040420000000"), b);
+    CHECK(v.state == security::bogus);
+    // The budget was spent and nothing went past it.
+    CHECK(b.hashes == 0);
+    // A set within its budget is judged as before: no key the DS names, so no chain.
+    validation_budget roomy;
+    const verdict w = validate_dnskeys(zone, {keys[0]}, {}, {ds[0]}, when("20040420000000"), roomy);
+    CHECK(w.state == security::bogus);
+    CHECK(w.ede == ede::dnskey_missing);
+    CHECK(roomy.hashes == 1499);
+}
+
+TEST_CASE("validator: of a set's signatures the first eight are looked at")
+{
+    const auto keys = all_of(records(rfc4035_keys), type::DNSKEY);
+    const uint32_t now = when("20040420000000");
+    const auto answer = records(rfc4035_answer);
+    std::vector<std::string> sigs;
+    REQUIRE(check(answer, "x.w.example.", type::MX, keys, "example.", now, &sigs).state == security::secure);
+    REQUIRE(sigs.size() == 1);
+    // Copies of it that name a key the zone has not (the tag is bytes 16 and 17), in front of the one that holds.
+    const auto padded = [&](int junk) {
+        std::vector<std::string> out;
+        for (int i = 0; i < junk; ++i)
+        {
+            std::string s = sigs[0];
+            s[16] = static_cast<char>(s[16] ^ 0x55);
+            s[17] = static_cast<char>(i);
+            out.push_back(s);
+        }
+        out.push_back(sigs[0]);
+        return out;
+    };
+    CHECK(check_with(answer, "x.w.example.", type::MX, padded(7), keys, "example.", now).state == security::secure);
+    CHECK(check_with(answer, "x.w.example.", type::MX, padded(8), keys, "example.", now).state == security::bogus);
+    CHECK(check_with(answer, "x.w.example.", type::MX, padded(500), keys, "example.", now).state == security::bogus);
+}

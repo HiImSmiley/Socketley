@@ -78,6 +78,9 @@ struct validation_budget
     int hashes{1500};
 };
 
+// The RRSIGs of one set that are looked at, in the order given (a zone rolling its algorithm has two to four).
+inline constexpr int max_signatures = 8;
+
 // An RRset in canonical form: owner and the names inside each rdata lower case (expand_rdata gives them so).
 struct rrset_view
 {
