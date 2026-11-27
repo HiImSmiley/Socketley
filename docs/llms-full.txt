@@ -2456,6 +2456,12 @@ A test aid that sets how many milliseconds a mail runtime holds on to a domain t
 
 Inherited by worker processes, which have no command line of their own.
 
+#### `SOCKETLEY_MAIL_LOOKUP_MS`
+
+A test aid that sets how many milliseconds a mail runtime holds a domain's exchangers before it looks them up again. What is known of the domain serves until the new answer is in, and whether DNSSEC signed its exchangers with it. A domain nothing was sent to for twice this time is forgotten. Default: one hour.
+
+Inherited by worker processes, which have no command line of their own.
+
 #### `SOCKETLEY_MAIL_PUSH_CONNECT`
 
 A test aid that sets the *host*:*port* to which every JMAP push is posted. The certificate is still checked for the name in the push URL. A test can thus receive the pushes of a URL it does not own. Default: the URL's own host.
@@ -6553,7 +6559,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (129 entries)
+- [Environment](man-environment.txt) (130 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -17125,6 +17131,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_MAIL_DEAD_DOMAIN_MS`
 
 A test aid that sets how many milliseconds a mail runtime holds on to a domain that cannot take mail. This covers a domain it found not to exist or to take no mail. After this time, the runtime looks the domain up again. Default: ten minutes.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MAIL_LOOKUP_MS`
+
+A test aid that sets how many milliseconds a mail runtime holds a domain's exchangers before it looks them up again. What is known of the domain serves until the new answer is in, and whether DNSSEC signed its exchangers with it. A domain nothing was sent to for twice this time is forgotten. Default: one hour.
 
 Inherited by worker processes, which have no command line of their own.
 

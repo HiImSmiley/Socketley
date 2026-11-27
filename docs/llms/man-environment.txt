@@ -326,6 +326,12 @@ A test aid that sets how many milliseconds a mail runtime holds on to a domain t
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_MAIL_LOOKUP_MS`
+
+A test aid that sets how many milliseconds a mail runtime holds a domain's exchangers before it looks them up again. What is known of the domain serves until the new answer is in, and whether DNSSEC signed its exchangers with it. A domain nothing was sent to for twice this time is forgotten. Default: one hour.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_MAIL_PUSH_CONNECT`
 
 A test aid that sets the *host*:*port* to which every JMAP push is posted. The certificate is still checked for the name in the push URL. A test can thus receive the pushes of a URL it does not own. Default: the URL's own host.
