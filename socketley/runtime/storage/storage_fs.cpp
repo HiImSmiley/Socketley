@@ -530,6 +530,16 @@ public:
         m_under_fs = encode_fs_part(fs);
         set_fs_extra(m_base, fs);
     }
+    // A file with no creation time kept is given the time it has shown so far, its object's modify time, before the
+    // first write through a drive moves that one: the creation time stays (smbtorture smb2.streams.attributes2, "btime
+    // was updated").
+    static void born(decoded_header::fs_fields& fs, const object_meta& m)
+    {
+        if (fs.times_set & fs::time_created)
+            return;
+        fs.created_ft = static_cast<int64_t>(shown_mtime_ft(m, nullptr));
+        fs.times_set |= fs::time_created;
+    }
     // The fs part its commit would write now.
     decoded_header::fs_fields fs_now() const
     {
@@ -1467,6 +1477,7 @@ public:
                     return;
                 }
                 m_under_meta = o.meta;
+                born(o.fs, o.meta);
                 m_under_fs = encode_fs_part(o.fs);
                 if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                     set_file_id(m_base, fid);
@@ -1481,6 +1492,7 @@ public:
             m_under_off = o.data_off;
             m_under_size = o.meta.size;
             m_under_meta = o.meta;
+            born(o.fs, o.meta);
             m_under_fs = encode_fs_part(o.fs);
             if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                 set_file_id(m_base, fid);

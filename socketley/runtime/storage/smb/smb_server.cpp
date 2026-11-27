@@ -608,6 +608,13 @@ void connection::keep_open(open o)
         return;
     ++s->second.opens;
     index_lease(o);
+    // A file with no creation time kept has the time it shows now as it, for as long as this open lasts: its writes
+    // move the last write time alone (smbtorture smb2.streams.attributes2; the staging keeps it for the commit).
+    if (!o.directory && !o.pipe && !(o.n.times_set & fs::time_created))
+    {
+        o.n.created_ft = static_cast<int64_t>(fs::filetime_of_ms(o.n.mtime_ms) + o.n.mtime_sub_ns / 100);
+        o.n.times_set |= fs::time_created;
+    }
     m_opens.emplace(o.id.volatile_id, std::move(o));
 }
 
