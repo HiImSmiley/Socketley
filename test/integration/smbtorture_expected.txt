@@ -4,9 +4,6 @@ smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL p
 smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.invalid2	the drive asks a 3.1.1 client to seal: a sealed frame speaks for its own session alone, so a message in it naming another is ACCESS_DENIED before the session is looked up
 smb2.create.gentest	open (share-lead, 2026-11-24): (create.c:223) Incorrect value for ok_mask 0x00ffcffe - should be 0x00efcf7e
-smb2.create.blob	open (share-lead, 2026-11-24): (create.c:458) Incorrect status NT_STATUS_OK - should be NT_STATUS_INVALID_PARAMETER
-smb2.create.open	open (share-lead, 2026-11-24): (create.c:797) wrong value for field alloc_size  0x100000 - 0x0
-smb2.create.multi	open (share-lead, 2026-11-24): create.c:1061: Expression `0' failed: create.c:1061
 smb2.create.aclfile	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.acldir	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.nulldacl	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
@@ -62,6 +59,6 @@ smb2.compound.compound-padding	open (share-lead, 2026-11-24): (compound.c:1356) 
 smb2.compound.interim2.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
 smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
-smb2.notify.security	open (share-lead, 2026-11-24): notify.c:2864: status was NT_STATUS_CANCELLED, expected NT_STATUS_OK: smb2_notify_recv failed
+smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it
 smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
