@@ -1615,6 +1615,7 @@ void proxy_supervisor::apply_stats(const std::string& payload)
     m_last_stats.f      = s.f;
     m_last_stats.detail = std::move(s.detail);
     m_last_stats.seen   = true;
+    m_figures_at        = std::chrono::steady_clock::now();
 }
 
 // Above lua_deadline::builtin_default_ms and its grace, 12.5 s, deliberately: a

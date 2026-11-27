@@ -477,6 +477,10 @@ private:
     // Drain every worker's control socket so the figures are current, called
     // before the commands that print them.
     void poll_proxy_workers();
+    // The figures of the named runtimes asked of their workers now (worker_proto::figures_request), for a `stats`
+    // or a `ps --json`: every shard is given one shared tenth of a second to publish, and a runtime with a shard
+    // that did not is in `ages` with the milliseconds its copy is old.
+    void fresh_figures(const std::vector<std::string>& names, std::unordered_map<std::string, int64_t>& ages);
 
     // ── Children whose supervisor is gone ───────────────────────────────────
     // A worker signalled but not yet exited, taken over from the supervisor

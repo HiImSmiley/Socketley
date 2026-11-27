@@ -133,6 +133,9 @@ public:
         bool        seen{false};
     };
     const published_stats& last_stats() const { return m_last_stats; }
+    // When this child last published its figures or said they stand as published, which is how old the copy is.
+    std::chrono::steady_clock::time_point figures_at() const { return m_figures_at; }
+    void figures_confirmed() { m_figures_at = std::chrono::steady_clock::now(); }
 
     // This child has just published, which is the only clock in the daemon
     // that ticks when a connection count moves, and what tells the runtime map
@@ -538,6 +541,7 @@ private:
 
     // See published_stats above.
     published_stats m_last_stats;
+    std::chrono::steady_clock::time_point m_figures_at{std::chrono::steady_clock::now()};
 
     // Stamped in ingest(), where every frame passes.
     std::chrono::steady_clock::time_point m_last_frame_at{};

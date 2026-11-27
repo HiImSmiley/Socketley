@@ -2897,6 +2897,24 @@ int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
 // show.
 int daemon_handler::cmd_ps(ipc_connection* conn, const parsed_args& pa)
 {
+    // For --json, whose rows carry the workers' figures: asked of them before the list is held, as in cmd_stats.
+    std::unordered_map<std::string, int64_t> ages;
+    bool wants_figures = false;
+    for (size_t i = 1; i < pa.count; ++i)
+        wants_figures = wants_figures || pa.args[i] == "--json" || pa.args[i] == "-j" ||
+                        (pa.args[i] == "--format" && i + 1 < pa.count && pa.args[i + 1] == "json");
+    if (wants_figures)
+    {
+        std::vector<std::string> running;
+        {
+            std::shared_lock names_lock(m_manager.mutex);
+            for (const auto& [name, instance] : m_manager.list())
+                if (instance->get_state() == runtime_running)
+                    running.emplace_back(name);
+        }
+        fresh_figures(running, ages);
+    }
+
     std::shared_lock lock(m_manager.mutex);
 
     const auto& runtimes = m_manager.list();
@@ -3009,8 +3027,10 @@ int daemon_handler::cmd_ps(ipc_connection* conn, const parsed_args& pa)
                 << ",\"connections\":" << instance->reported_connection_count()
                 << ",\"owner\":\"" << socketley::json::escape(owner)
                 << "\",\"group\":\"" << socketley::json::escape(group)
-                << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false")
-                << stream_json_block(*instance) << "}";
+                << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false");
+            if (const auto age = ages.find(std::string(name)); age != ages.end())
+                out << ",\"figures_age_ms\":" << age->second;
+            out << stream_json_block(*instance) << "}";
         }
         out << "]\n";
         conn->write_buf = out.str();
@@ -8278,10 +8298,10 @@ int daemon_handler::cmd_stats(ipc_connection* conn, const parsed_args& pa)
     int rc = check_empty_names(names, pa, "runtime not found: ", conn);
     if (rc >= 0) return rc;
 
-    // Take whatever the workers have sent since the last tick, so an
-    // out-of-process proxy answers about now rather than about the last health
-    // timer.
-    poll_proxy_workers();
+    // The figures as the workers hold them now, asked for, so what a client changed a moment ago is in the answer;
+    // a worker that does not say in time is read from its last publish, with how old that is.
+    std::unordered_map<std::string, int64_t> ages;
+    fresh_figures(names, ages);
 
     for (const auto& n : names)
     {
@@ -8289,6 +8309,8 @@ int daemon_handler::cmd_stats(ipc_connection* conn, const parsed_args& pa)
         if (inst)
         {
             conn->write_buf += inst->get_stats();
+            if (const auto age = ages.find(n); age != ages.end())
+                conn->write_buf += "figures_age_ms:" + std::to_string(age->second) + "\n";
             if (inst->is_cluster_owned())
                 conn->write_buf += "cluster:replica\n";
 
@@ -9890,6 +9912,60 @@ void daemon_handler::on_worker_publish(proxy_supervisor* from,
     m_publish_origin = from;
     m_manager.dispatch_publish(cache_name, channel, message);
     m_publish_origin = prev;
+}
+
+void daemon_handler::fresh_figures(const std::vector<std::string>& names, std::unordered_map<std::string, int64_t>& ages)
+{
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now() + std::chrono::milliseconds(100);
+    const worker_wait_scope waiting{m_worker_wait_depth};
+    const auto stale = [&](const std::string& name, const proxy_supervisor& sup) {
+        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - sup.figures_at()).count();
+        int64_t& age = ages[name];
+        age = std::max(age, std::max<int64_t>(ms, 1));
+    };
+    struct asked
+    {
+        std::string name;
+        size_t      shard;
+        uint64_t    ticket;
+    };
+    std::vector<asked> out;
+    for (const std::string& name : names)
+    {
+        const auto* inst = m_manager.get(name);
+        const auto it = m_proxy_workers.find(name);
+        if (!inst || inst->get_state() != runtime_running || it == m_proxy_workers.end())
+            continue;
+        for (size_t k = 0; k < it->second.size(); ++k)
+        {
+            proxy_supervisor* sup = it->second[k].get();
+            if (!sup)
+                continue;
+            const uint64_t ticket = proxy_supervisor::direct_ticket_bit | ++m_direct_ticket_seq;
+            // A child a command already waits for, or one that takes no frame, is read from its copy.
+            if (sup->direct_pending() || !sup->send_direct(ticket, worker_proto::figures_request))
+                stale(name, *sup);
+            else
+                out.push_back({name, k, ticket});
+        }
+    }
+    for (const asked& a : out)
+    {
+        // Found again each time: a wait drains the other children, and a drain may retire one.
+        const auto it = m_proxy_workers.find(a.name);
+        if (it == m_proxy_workers.end() || it->second.size() <= a.shard || !it->second[a.shard])
+            continue;
+        proxy_supervisor* sup = it->second[a.shard].get();
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now());
+        uint8_t st = 0;
+        std::string reply;
+        if (sup->await_direct(a.ticket, std::max(left, std::chrono::milliseconds(0)), st, reply))
+            sup->figures_confirmed();
+        else
+            stale(a.name, *sup);
+    }
+    poll_proxy_workers();
 }
 
 void daemon_handler::poll_proxy_workers()

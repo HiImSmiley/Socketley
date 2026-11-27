@@ -21,6 +21,12 @@ namespace worker_proto
 // again with every shard's answer to say the one the CLI prints.
 inline constexpr std::string_view verb_prefix = "\x02skl-verb\n";
 
+// ── The figures, now ────────────────────────────────────────────────────────
+// The daemon's request that a worker publish its figures as they stand before it answers, for a `stats` or a
+// `ps --json` that reads them: a client's change is otherwise in the daemon's copy up to a publish interval later.
+// No runtime sees it; the worker answers it itself, with nothing.
+inline constexpr std::string_view figures_request = "\x02skl-figures\n";
+
 }   // namespace worker_proto
 
 namespace socketley::mqtt
@@ -113,6 +119,7 @@ namespace socketley::call_markers
 inline constexpr std::string_view all[] = {
     socketley::one_command_marker,
     ::worker_proto::verb_prefix,
+    ::worker_proto::figures_request,
     socketley::mqtt::command_prefix,
     socketley::mqtt::shard_prefix,
     socketley::stream::command_prefix,

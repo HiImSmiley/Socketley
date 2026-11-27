@@ -2261,6 +2261,13 @@ private:
             answer_daemon(q.ticket, st, reply);
             return;
         }
+        // The daemon reading the figures for a `stats`: published as they stand, then answered, in that order.
+        if (daemon_asked && q.payload == worker_proto::figures_request)
+        {
+            stats_before_answer();
+            answer_daemon(q.ticket, 0, reply);
+            return;
+        }
         if (m_rt && worker_proto::is_verb(q.payload))
         {
             const request_status took = take_verb(q.ticket, 0, q.payload);
