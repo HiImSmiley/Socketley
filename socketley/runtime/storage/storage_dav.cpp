@@ -1103,7 +1103,7 @@ void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::stri
     ask.shares = fs::use_all;
     ask.overwrite = !remove;
     std::weak_ptr<conn> weak = c;
-    m_fs_backing->open(w, sh, key, ask, [this, weak, was, guarded, then = std::move(then)](fs::fs_err e,
+    m_fs_backing->open(w, sh, key, ask, [this, weak, was, guarded, bucket, key, then = std::move(then)](fs::fs_err e,
                                                                                 std::shared_ptr<fs::handle> h,
                                                                                 fs::open_got)
     {
@@ -1128,6 +1128,21 @@ void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::stri
             app_reply(cc, e == fs::fs_err::access ? 403 : 404,
                       e == fs::fs_err::access ? "The share does not let this file be changed (worm or a denied ending).\n"
                                               : "The share hides that name.\n");
+            return;
+        }
+        // Another client caches writes of it: they are given up first (recall_writes), as for an S3 PUT.
+        if (e == fs::fs_err::breaking)
+        {
+            cc->ph = phase::hook_wait;
+            std::weak_ptr<conn> w2 = cc;
+            recall_writes(bucket, key, fs::break_proto::webdav, [w2, was, then]()
+            {
+                auto c3 = w2.lock();
+                if (!c3 || c3->dead || c3->ph != phase::hook_wait)
+                    return;
+                c3->ph = was;
+                then(c3);
+            });
             return;
         }
         then(cc);

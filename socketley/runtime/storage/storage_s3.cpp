@@ -1317,6 +1317,25 @@ void storage_run::op_put_object(const std::shared_ptr<conn>& c)
         replication_mark(r.bucket, r.key, meta, ask.mode == sse_mode::c, c->replica);
         replica_source(*c, meta);
     }
+    // A drive's client that caches writes of the file gives them up first (its write delegation or lease recalled),
+    // or it keeps what it cached over these bytes; the body waits in the socket meanwhile.
+    if (!c->cluster && writes_cached(r.bucket + '\0' + r.key))
+    {
+        const phase was = c->ph;
+        c->ph = phase::hook_wait;
+        std::weak_ptr<conn> weak = c;
+        const bool sealed = ask.mode != sse_mode::none;
+        recall_writes(r.bucket, r.key, fs::break_proto::s3,
+                      [this, weak, was, meta = std::move(meta), cond, seal, sealed]() mutable
+        {
+            auto cc = weak.lock();
+            if (!cc || cc->dead || cc->ph != phase::hook_wait)
+                return;
+            cc->ph = was;
+            start_put(cc, cc->req.key, std::move(meta), {}, checksum_algo::none, cond, {}, sealed ? &seal : nullptr);
+        });
+        return;
+    }
     start_put(c, r.key, std::move(meta), {}, checksum_algo::none, cond, {},
               ask.mode != sse_mode::none ? &seal : nullptr);
 }

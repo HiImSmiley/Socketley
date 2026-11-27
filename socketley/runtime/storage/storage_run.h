@@ -1320,6 +1320,17 @@ public:
     bool ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const;
     // Whether a write to `key` through lease `mine` has another client's cache to break, as this shard knows them.
     bool leases_stale_on_write(const std::string& key, std::string_view mine) const;
+    // Whether a drive's client caches `key` (bucket '\0' key) so that a write of another must wait for it to give
+    // that up: a SMB lease with W, whose break is acknowledged, and any NFS delegation, which is recalled before a
+    // conflicting write (RFC 8881 10.4.1). A SMB read lease is broken as the write goes on.
+    bool writes_cached(const std::string& key) const;
+    // `then` once no drive's client caches writes of `key` in `bucket` any more: an S3 or WebDAV write over it asks the
+    // open table, which breaks those caches, and waits for their acknowledgement (RFC 8881 10.4.1, MS-SMB2 3.3.4.7)
+    // -- at most recall_wait, as long as a SMB client is given to acknowledge a break. A key nobody caches writes of
+    // costs nothing: the shard's own copy of the table says so.
+    static constexpr std::chrono::seconds recall_wait{35};
+    void recall_writes(const std::string& bucket, const std::string& key, fs::break_proto proto,
+                       std::function<void()> then);
     // A starting shard asks shard 0 for every key's locks and leases; a starting shard 0 tells its siblings there
     // are none.
     void state_sync();

@@ -1137,6 +1137,118 @@ bool storage_run::leases_stale_on_write(const std::string& key, std::string_view
     return it != m_key_state.end() && fs::breaks_on_write(it->second.leases, mine);
 }
 
+bool storage_run::writes_cached(const std::string& key) const
+{
+    const auto it = m_key_state.find(key);
+    if (it == m_key_state.end())
+        return false;
+    for (const fs::lease_entry& l : it->second.leases)
+        if ((l.state & fs::cache_write) || ((l.state & fs::cache_read) && l.key.starts_with("nfs:")))
+            return true;
+    return false;
+}
+
+void storage_run::recall_writes(const std::string& bucket, const std::string& key, fs::break_proto proto,
+                                std::function<void()> then)
+{
+    if (key.empty() || key.back() == '/' || !writes_cached(bucket + '\0' + key))
+    {
+        then();
+        return;
+    }
+    if (!m_fs_backing)
+        m_fs_backing = std::make_shared<storage_backing>(*this);
+    struct recall
+    {
+        std::function<void()> then;
+        std::shared_ptr<std::function<void()>> attempt, watch;
+        bool done{false}, trying{false}, again{false}, waited{false};
+    };
+    auto rc = std::make_shared<recall>();
+    rc->then = std::move(then);
+    const auto finish = [rc]()
+    {
+        if (rc->done)
+            return;
+        rc->done = true;
+        rc->watch.reset();
+        rc->attempt.reset();
+        auto t = std::move(rc->then);
+        t();
+    };
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    rc->attempt = std::make_shared<std::function<void()>>();
+    std::weak_ptr<recall> weak = rc;
+    *rc->attempt = [this, alive, weak, bucket, key, proto, finish]()
+    {
+        auto r = weak.lock();
+        if (!r || r->done)
+            return;
+        if (r->trying)
+        {
+            r->again = true;
+            return;
+        }
+        r->trying = true;
+        fs::who w;
+        w.protocol = proto == fs::break_proto::webdav ? "webdav" : "s3";
+        fs::share sh;
+        sh.name = bucket;
+        sh.bucket = bucket;
+        fs::open_ask ask;
+        ask.uses = fs::use_write;
+        ask.shares = fs::use_all;
+        // The bytes are replaced: the reads cached go too, an NFS read delegation's with them.
+        ask.overwrite = true;
+        ask.waited = r->waited;
+        m_fs_backing->open(w, sh, key, ask, [this, alive, weak, finish, bucket, key](fs::fs_err e,
+                                                                                     std::shared_ptr<fs::handle> h,
+                                                                                     fs::open_got)
+        {
+            // Asked only for the breaks it makes: let go of at once.
+            if (h)
+                h->closing([](bool, bool) {});
+            if (alive.expired() || !*alive.lock())
+                return;
+            auto r2 = weak.lock();
+            if (!r2 || r2->done)
+                return;
+            r2->trying = false;
+            // Done once the table's copy here says nobody caches it any more: a break still going on (breaking) or a
+            // delegation not yet returned is waited for, anything else lets the write go on (S3 keeps no share modes).
+            if (!writes_cached(bucket + '\0' + key))
+            {
+                finish();
+                return;
+            }
+            r2->waited = r2->waited || e == fs::fs_err::breaking;
+            if (!r2->watch)
+            {
+                std::weak_ptr<std::function<void()>> a = r2->attempt;
+                r2->watch = std::make_shared<std::function<void()>>([a]()
+                {
+                    if (const auto fn = a.lock())
+                        (*fn)();
+                });
+                m_state_watchers.push_back(r2->watch);
+            }
+            if (r2->again)
+            {
+                r2->again = false;
+                (*r2->attempt)();
+            }
+        });
+    };
+    // A holder that never acknowledges holds the write no longer than a SMB client may take for a break.
+    m_io.after(std::chrono::duration_cast<std::chrono::nanoseconds>(recall_wait), [alive, rc, finish](int64_t)
+    {
+        if (alive.expired() || !*alive.lock())
+            return;
+        finish();
+    });
+    (*rc->attempt)();
+}
+
 void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
 {
     for (fs::lease_break& b : breaks)

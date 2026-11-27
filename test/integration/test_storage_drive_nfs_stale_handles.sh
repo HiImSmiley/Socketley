@@ -15,6 +15,7 @@
 #   * an S3 PUT over a file the drive wrote taking a new id or generation: its handle stale, where the file is the
 #     same and an SMB client holding it under a lease reads the S3 bytes (test_storage_drive_smb_leases.sh)
 #   * a client writing a file stale once S3 puts it again: its writes lost instead of kept as a conflict copy
+#   * an S3 PUT that does not wait for a write delegation's recall: the client keeps the pages it cached
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -171,9 +172,8 @@ check "a descriptor of e.txt (put over S3) that wrote it over NFS reads what it 
 check "and its handle still opens it" "$(cat "$T/e.handle" 2>/dev/null)" "read written over NFS"
 check "an S3 PUT over e.txt, which the drive wrote, overwrites it: its handle is not stale" \
     "$(sed 's/^read .*/read/' "$T/e.after" 2>/dev/null)" "read"
-# KNOWN RED (BUILT.md 2026-11-27): the client held a write delegation, which the PUT recalls only after it has
-# changed the file; the change attribute comes in the DELEGRETURN's GETATTR, taken while still delegated, and the
-# client keeps its pages. The PUT has to wait for the recall (RFC 8881 10.4.1), which it does not yet.
+# The client held a write delegation: the PUT waits for its recall (recall_writes). A PUT that changed the file first
+# had the new change attribute reach the client in its DELEGRETURN's GETATTR, still delegated, and it kept its pages.
 check "and reads the new bytes" "$(cat "$T/e.after" 2>/dev/null)" "read replaced over S3"
 check "a client writing w.txt while S3 puts it again keeps writing it" "$(cat "$T/w.done" 2>/dev/null)" ok
 wcopy=$(s3 "$ANN" "$U/fotos?list-type=2&prefix=w" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | grep -v '^w.txt$' | head -1)
