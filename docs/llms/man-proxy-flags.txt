@@ -170,7 +170,7 @@ The time between health checks. Default: 5 seconds. A bare number is seconds; th
 
 #### `--health-path path`
 
-The path that HTTP health checks request. Default: **/health**. Used only when **--health-check** is set to **http**.
+The path that HTTP health checks request. It begins with a slash and holds no space. Default: **/health**. Used only when **--health-check** is set to **http**.
 
 #### `--health-threshold n`
 

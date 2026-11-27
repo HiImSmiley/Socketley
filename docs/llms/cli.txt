@@ -72,6 +72,8 @@ socketley daemon --name new-name   # rename while cluster is active
 
 Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
 
+No flag and no value holds a control character: a line break, a carriage return, an escape. **create**, **edit** and **import** refuse one and name the flag or the field, since a value is written into a line of something else: a zone's record, a request, a cookie. An mcp runtime's **--instructions** alone keeps its line breaks.
+
 With **-s** and a **--lua** script, **on_start** runs inside this command. If **on_start** raises an error, the runtime is not taken down. It is created and running, with whatever **on_start** set up before it failed. But the command exits 1 and names the callback and the reason, so a start whose set-up did not run is not reported as a clean one. Fix the script and run **reload-lua** to run it again.
 
 #### `attach type name port [--owner name] [--pid pid]`
@@ -476,6 +478,8 @@ The same as *search* **repair** *index*.
 
 The same as *search* **repartition** *index partitions*.
 
+The three start the index's task and ask after it until it is done, so the daemon answers every other command meanwhile, however long the task takes. Sent to the control socket by hand, each answers **task** *n* at once, and **search-task** *search n* answers **running**, **done** or the task's error.
+
 #### `mail reindex [user]` / `storage reindex`
 
 Makes a mail runtime's search index of every user (or of one), or a storage runtime's name index of every library, again from what it holds, each shard its share, and says how many it took. Each index is taken away and filled anew in the background; until a user's or a library's is full again, its searches are answered as without **--search-builtin**.
@@ -689,6 +693,8 @@ Opens the interactive editor and hot-reloads the runtime's Lua script after the 
 #### `export dir`
 
 Writes this daemon's setup as Lua into *dir*.
+
+A runtime's file holds what **show** prints of it, its **master_pw**, **secret_key** and **join** among it, so **config.lua** and each file under **runtimes/** are written for their owner alone (mode 0600), as a runtime's state file is.
 
 The output is **config.lua**, with an **include** of one file per runtime under **runtimes/**. A dns runtime's zones go under **zones/** and a handler script under **lua/**. The runtimes are ordered so that each one comes before the runtimes that name it. A runtime that another runtime made, such as a dns runtime's entrance, is left out, because that runtime makes it again. The daemon's own settings are carried over from its configuration file.
 
