@@ -5,8 +5,18 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "shared/dns/apple_profile.h"
@@ -14,6 +24,7 @@
 #include "shared/dns/rpz.h"
 #include "shared/dns/tsig.h"
 #include "shared/dns/wire.h"
+#include "shared/dns/zone_probe.h"
 #include "shared/dns/zonemd.h"
 #include "shared/http/doh_json.h"
 #include "shared/util/protobuf_wire.h"
@@ -393,4 +404,145 @@ TEST_CASE("zonemd: a zone's SIMPLE digest as dnspython computes it, the apex ZON
     CHECK(zonemd::digest(origin, zone, zonemd::sha384) !=
           unhex("afbcb84683fd521c0f585207fcd0f746ea1b1bb50a4b38e53e3ff3832dda4b7b44efe038851d60690b668bf67bccc837"));
     CHECK(zonemd::digest(origin, zone, 3).empty());
+}
+
+TEST_CASE("rpz: an owner whose label is no name's is not written into the list")
+{
+    const std::string origin = wire_of("rpz.lab.");
+    const auto rec = [&](std::string owner_wire, std::string rdata) {
+        xfr::record r;
+        r.owner = std::move(owner_wire);
+        r.type = type::CNAME;
+        r.rclass = 1;
+        r.ttl = 60;
+        r.rdata = std::move(rdata);
+        return r;
+    };
+    const std::string nx("\0", 1);
+    // A label with a line end and a rule of its own behind it, one with a dot, one with a modifier's sign.
+    const auto under = [&](std::string_view label) {
+        return std::string(1, static_cast<char>(label.size())) + std::string(label) + origin;
+    };
+    const std::string inject = under("x\n@@||*^$important\n||bank.example"), dotted = under("a.b.example"),
+                      modifier = under("x$dnsrewrite=NOERROR");
+    const std::vector<xfr::record> zone = {rec(inject, nx), rec(dotted, nx), rec(modifier, nx),
+                                           rec(wire_of("fine.example.rpz.lab."), nx)};
+    rpz::counts c;
+    const std::string list = rpz::to_list(origin, zone, c);
+    CHECK(list == "|fine.example^$dnsrewrite=NXDOMAIN\n");
+    CHECK(c.unsupported == 3);
+    CHECK(c.rules == 1);
+}
+
+TEST_CASE("dnstap: a receiver that stops reading holds a bounded queue and not the stop")
+{
+    // A write to a receiver that is gone is an error to read here, not a signal.
+    ::signal(SIGPIPE, SIG_IGN);
+    char dir[] = "/tmp/skl-dnstap-XXXXXX";
+    REQUIRE(::mkdtemp(dir));
+    const std::string path = std::string(dir) + "/tap.sock";
+    const int ls = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    REQUIRE(ls >= 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::memcpy(a.sun_path, path.data(), path.size());
+    REQUIRE(::bind(ls, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    REQUIRE(::listen(ls, 4) == 0);
+    // The receiver: the handshake (READY read, ACCEPT written), then not a byte more.
+    std::atomic<int> conn{-1};
+    std::thread receiver([&] {
+        const int c = ::accept(ls, nullptr, nullptr);
+        if (c < 0)
+            return;
+        char ready[64];
+        if (::read(c, ready, sizeof ready) <= 0) {}
+        const std::string type = "protobuf:dnstap.Dnstap";
+        std::string accept("\0\0\0\0", 4);
+        const uint32_t len = 4 + 4 + 4 + static_cast<uint32_t>(type.size());
+        for (const uint32_t v : {len, uint32_t(1), uint32_t(1), static_cast<uint32_t>(type.size())})
+            for (int s = 24; s >= 0; s -= 8)
+                accept.push_back(static_cast<char>(v >> s));
+        accept += type;
+        if (::write(c, accept.data(), accept.size()) <= 0) {}
+        conn = c;
+    });
+    // Were the stop held, the receiver's end is closed after fifteen seconds so the test ends and says so.
+    std::atomic<bool> stopped{false};
+    std::thread watchdog([&] {
+        for (int i = 0; i < 150 && !stopped; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!stopped && conn >= 0)
+            ::shutdown(conn, SHUT_RDWR);
+    });
+    dnstap_writer w;
+    std::string why;
+    REQUIRE(w.start("unix:" + path, "test", why));
+    sockaddr_storage ss{};
+    ss.ss_family = AF_INET;
+    const std::string big(60000, 'q');
+    // 1,200 frames of 120 kB: 144 MB if each were kept.
+    for (int i = 0; i < 1200; ++i)
+        w.client(true, ss, dnstap_writer::proto::tcp, big, big, 1, 2);
+    CHECK(w.counted().dropped.load() >= 800);
+    const auto begun = std::chrono::steady_clock::now();
+    w.stop();
+    const auto took = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - begun).count();
+    CHECK(took <= 10);
+    stopped = true;
+    watchdog.join();
+    receiver.join();
+    if (conn >= 0)
+        ::close(conn);
+    ::close(ls);
+    ::unlink(path.c_str());
+    ::rmdir(dir);
+}
+
+TEST_CASE("zone probe: datagrams that are no answer do not keep an attempt waiting")
+{
+    // A server that answers every question with a datagram under another ID, five times a second, for fourteen seconds.
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(s >= 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    socklen_t al = sizeof a;
+    REQUIRE(::getsockname(s, reinterpret_cast<sockaddr*>(&a), &al) == 0);
+    std::atomic<bool> stop{false};
+    std::thread noise([&] {
+        sockaddr_in from{};
+        socklen_t fl = sizeof from;
+        char q[512];
+        timeval tv{0, 200000};
+        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        bool known = false;
+        std::string junk;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(14);
+        while (!stop && std::chrono::steady_clock::now() < end)
+        {
+            sockaddr_in f{};
+            socklen_t l = sizeof f;
+            const ssize_t n = ::recvfrom(s, q, sizeof q, 0, reinterpret_cast<sockaddr*>(&f), &l);
+            if (n >= 12)
+            {
+                from = f;
+                fl = l;
+                known = true;
+                junk.assign(q, static_cast<size_t>(n));
+                junk[0] = static_cast<char>(junk[0] ^ 0x5a);
+                junk[2] = static_cast<char>(0x84);
+            }
+            if (known && ::sendto(s, junk.data(), junk.size(), 0, reinterpret_cast<const sockaddr*>(&from), fl) < 0) {}
+        }
+    });
+    const auto begun = std::chrono::steady_clock::now();
+    const std::string got = zone_probe::ask("127.0.0.1", std::to_string(ntohs(a.sin_port)), "probe.example", type::A, false);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count();
+    stop = true;
+    noise.join();
+    ::close(s);
+    CHECK(got.empty());
+    // Three attempts of three seconds; kept waiting, it ends only three seconds after the noise does.
+    CHECK(took < 11500);
 }

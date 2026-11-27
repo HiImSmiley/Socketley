@@ -5432,6 +5432,7 @@ project "test_dns_core"
         "socketley/shared/dns/tsig.cpp",
         "socketley/shared/dns/rpz.cpp",
         "socketley/shared/dns/dnstap.cpp",
+        "socketley/shared/dns/zone_probe.cpp",
         "socketley/shared/dns/apple_profile.cpp",
         "socketley/shared/dns/zonemd.cpp",
         "socketley/shared/dns/canonical.cpp",

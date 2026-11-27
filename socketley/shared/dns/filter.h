@@ -67,6 +67,8 @@ public:
 
     // Past either, a list is refused rather than taken in part.
     static constexpr size_t max_rules = 4u << 20;
+    // A line longer than this is no rule.
+    static constexpr size_t max_line = 4096;
     static constexpr size_t max_image = 64u << 20;
 
     struct rule

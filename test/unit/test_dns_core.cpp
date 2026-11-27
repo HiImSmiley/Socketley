@@ -1499,3 +1499,63 @@ TEST_CASE("tls_hello: the name and the protocols a ClientHello asks for, from it
     other[sni_len_at + 1] = static_cast<char>(0x7f);
     CHECK_FALSE(read_hello(other, h));
 }
+
+TEST_CASE("filter: a list that is not trusted redirects nothing, however its $dnsrewrite is written")
+{
+    filter_builder b;
+    filter_builder::counts c;
+    // One address is dropped and the rule blocks; a second behind it was what the rule kept.
+    const char* list =
+        "||one.example^$dnsrewrite=192.0.2.66\n"
+        "||two.example^$dnsrewrite=192.0.2.66,dnsrewrite=192.0.2.66\n"
+        "||three.example^$dnsrewrite=NOERROR;A;192.0.2.66,dnsrewrite=192.0.2.66\n"
+        "||four.example^$dnsrewrite=NXDOMAIN,dnsrewrite=192.0.2.66\n";
+    REQUIRE(b.add_list(0, list, false, c));
+    const std::string image = b.build();
+    filter_view f;
+    REQUIRE(f.attach(image));
+    using vk = filter_view::verdict_kind;
+    for (const char* name : {"one.example.", "two.example.", "three.example.", "four.example."})
+    {
+        const auto v = ask(f, name);
+        INFO(name);
+        // Blocked or not taken at all, never answered with the list's address.
+        CHECK(v.rewrite.find('.') == std::string_view::npos);
+        CHECK(v.rewrite.find(':') == std::string_view::npos);
+    }
+    CHECK(ask(f, "one.example.").what == vk::blocked);
+    CHECK(ask(f, "four.example.").rewrite == "nxdomain");
+}
+
+TEST_CASE("filter: a line too long for a rule's text is no rule, and the lists around it stand")
+{
+    filter_builder b;
+    filter_builder::counts c;
+    // A rule of 72,000 bytes of types: cut at 65,535 its last one is "HTT", which is no type, and it reads back as
+    // nothing.
+    std::string list = "||before.example^$important\n||long.example^$dnstype=";
+    for (int i = 0; i < 12000; ++i)
+        list += "HTTPS|";
+    list += "HTTPS\n||after.example^$dnstype=A\n";
+    REQUIRE(b.add_list(0, list, false, c));
+    CHECK(c.invalid == 1);
+    const std::string image = b.build();
+    filter_view f;
+    REQUIRE(f.attach(image));
+    CHECK(ask(f, "before.example.").what == filter_view::verdict_kind::blocked);
+}
+
+TEST_CASE("filter: a name server's name is under a rule's on a label's start")
+{
+    filter_builder b;
+    filter_builder::counts c;
+    REQUIRE(b.add_list(0, "@nsdname *.ns.example\n", false, c));
+    const std::string image = b.build();
+    filter_view f;
+    REQUIRE(f.attach(image));
+    using vk = filter_view::verdict_kind;
+    CHECK(f.check_nsdname(wire_of("a.ns.example.")).what == vk::blocked);
+    // One label whose bytes end as the rule's name begins: "x<2>ns" under example.
+    std::string odd("\x04x\x02ns\x07" "example\x00", 14);
+    CHECK(f.check_nsdname(odd).what == vk::none);
+}

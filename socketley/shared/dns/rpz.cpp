@@ -28,6 +28,24 @@ std::string dotted(std::string_view wire)
     return t;
 }
 
+// Whether every label of a wire name is letters, digits, '-' and '_', or the one sign of a wildcard.
+bool plain_labels(std::string_view wire)
+{
+    for (size_t at = 0; at < wire.size() && wire[at];)
+    {
+        const uint8_t l = static_cast<uint8_t>(wire[at]);
+        const std::string_view label = wire.substr(at + 1, l);
+        if (label.size() != l)
+            return false;
+        if (label != "*")
+            for (const char ch : label)
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'))
+                    return false;
+        at += 1 + l;
+    }
+    return true;
+}
+
 bool ends_in_label(std::string_view text, std::string_view label)
 {
     return text == label || (text.size() > label.size() && text.ends_with(label) &&
@@ -123,7 +141,15 @@ std::string to_list(std::string_view origin, const std::vector<xfr::record>& rec
     {
         if (!below(r.owner, origin))
             continue;   // the apex (SOA, NS) and anything outside the zone
-        const std::string rel = dotted(std::string_view(r.owner).substr(0, r.owner.size() - origin.size()));
+        const std::string_view rel_wire = std::string_view(r.owner).substr(0, r.owner.size() - origin.size());
+        // The owner becomes a list's line: a label with a dot, a line end or a rule's own signs in it would be read
+        // there as another name, another line or a modifier the feed never said.
+        if (!plain_labels(rel_wire))
+        {
+            ++c.unsupported;
+            continue;
+        }
+        const std::string rel = dotted(rel_wire);
         // An address or name-server trigger whose owner does not read is not taken.
         if ((ends_in_label(rel, "rpz-ip") || ends_in_label(rel, "rpz-client-ip") || ends_in_label(rel, "rpz-nsip") ||
              ends_in_label(rel, "rpz-nsdname")) &&

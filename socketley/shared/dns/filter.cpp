@@ -410,6 +410,13 @@ verdict_of_text parse_rule(std::string_view r, filter_parsed& p)
     return verdict_of_text::ok;
 }
 
+// Whether a rule's answer is none of its own or an rcode alone, which any list may give; an address is a redirect.
+bool rcode_only(std::string_view rewrite)
+{
+    return rewrite.empty() || rewrite == "nxdomain" || rewrite == "refused" || rewrite == "nodata" || rewrite == "drop" ||
+           rewrite == "tcp-only";
+}
+
 // The pattern of a plain rule as $badfilter compares it.
 std::string badfilter_key(bool allow, std::string_view pattern, std::string_view mods)
 {
@@ -493,6 +500,13 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
             m_rules.resize(before);
             return false;
         }
+        // A rule's text is kept with a 16-bit length: a longer line would be cut, read back as another rule or as none,
+        // and one that does not read back refuses the whole image and every list in it.
+        if (line.size() > max_line)
+        {
+            ++out.invalid;
+            continue;
+        }
         // Adblock and AdGuard: a rule of a name, a '*' pattern or an expression, allowing with @@, with DNS modifiers;
         // a path, element hiding or a browser's modifier is not DNS's.
         const bool exception = line.starts_with("@@");
@@ -517,8 +531,7 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
             }
             const bool allow = exception || allowing;
             // An address is a redirect; an rcode only blocks.
-            if (!trusted && !p.rewrite.empty() && p.rewrite != "nxdomain" && p.rewrite != "refused" &&
-                p.rewrite != "nodata" && p.rewrite != "drop" && p.rewrite != "tcp-only")
+            if (!trusted && !rcode_only(p.rewrite))
             {
                 const size_t mod = r.rfind("dnsrewrite=");
                 ++out.untrusted_rewrites;
@@ -530,7 +543,8 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
                 while (!kept.empty() && (kept.back() == ',' || kept.back() == '$'))
                     kept.pop_back();
                 filter_parsed again;
-                if (parse_rule(kept, again) != verdict_of_text::ok)
+                // What is left may redirect no more than the whole did: a second $dnsrewrite behind the first is one.
+                if (parse_rule(kept, again) != verdict_of_text::ok || !rcode_only(again.rewrite))
                 {
                     ++out.unsupported;
                     continue;
@@ -908,10 +922,9 @@ filter_view::verdict filter_view::check_trigger(const std::vector<uint32_t>& rul
             hit = x.p.block.contains(addr);
         else if (!name.empty())
         {
-            // A name server's name, by the rule's scope.
+            // A name server's name, by the rule's scope, the cut on a label's start.
             const bool is = name == x.p.name;
-            const bool under = !is && name.size() > x.p.name.size() &&
-                               name.substr(name.size() - x.p.name.size()) == x.p.name;
+            const bool under = !is && below_or_is(name, x.p.name);
             hit = x.p.scope == filter_rule::exact ? is
                   : x.p.scope == filter_rule::below ? under
                                                     : (is || under);
