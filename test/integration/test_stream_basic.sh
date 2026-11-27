@@ -343,8 +343,12 @@ grep -q 'compresscodec: gzip .* isvalid: true$' <<<"$out" && grep -q '^| offset:
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 tally < <(wire again)
 
-# A torn end: half a batch appended as a crash would leave it, then a start.
+# A torn end: half a batch appended as a crash would leave it, then a start. The stop answers once the worker is
+# gone: one still closing its logs behind the answer sealed the segment again over what was written into it after the
+# stop, and the start found nothing to cut (in a suite namespace every run).
+wpid=$("$BIN" stats events 2>/dev/null | sed -n 's/^pid://p' | head -1)
 "$BIN" stop events >/dev/null 2>&1
+[ -n "$wpid" ] && ! kill -0 "$wpid" 2>/dev/null && ok || bad "the stream's worker is gone when the stop answers" "pid $wpid still there"
 SEG="$T/data/orders-0/00000000000000000000.log"
 python3 -c 'import sys; open(sys.argv[1],"ab").write(b"\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x40garbage")' "$SEG"
 "$BIN" start events >/dev/null 2>&1 || bad "the stream starts after a torn end" "$(tail -3 "$SOCKETLEY_DLOG")"
