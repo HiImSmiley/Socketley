@@ -86,6 +86,9 @@ struct api_index
     mutable int64_t m_memory_ns{0};
     // With one shard: the batches not yet in a segment file, each answered once its record is synced (8.3.3).
     std::unique_ptr<index_journal> journal;
+    // The last task whose journal record named it (a document edition), from the journal and, past a flush, from
+    // <dir>/applied-task: a start finishes such a task it finds unfinished rather than running it again.
+    uint64_t applied_task{0};
     int64_t last_write_ns{0};
     // The settings as Meilisearch renders them, and as the library reads them.
     std::string settings_json;
@@ -132,6 +135,14 @@ struct task
     // A document write's documents as the door read them, handed to its run so it does not read them again; never
     // kept on disk, and absent after a restart or past the runtime's bound, when the run reads the body.
     std::shared_ptr<std::vector<jvalue>> parsed;
+    // A document edition's changes as its function made them off the loop, taken by the run that goes on with them.
+    struct edited_docs
+    {
+        std::vector<write_op> ops;
+        uint64_t edited{0}, deleted{0};
+        std::string error;
+    };
+    std::shared_ptr<edited_docs> edition;
 };
 
 class search_run : public io_handler, public socketley::http::conn_hooks, public request_origin
@@ -917,6 +928,11 @@ private:
     void finish(task& t, std::string details, std::string error);
     void finish_batch(std::vector<task*>& batch);
     void persist_task(const task& t);
+    // Under --fsync always the answer to a request that enqueued a task goes out once the task's line is on the disk,
+    // so no uid a client was told is given out again after a crash: true when `out` was put off until then.
+    bool m_line_wait{false};
+    bool answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
+                           const std::string& origin);
     // A task's line of tasks.log as it stands: what it sent only while it is still to run.
     std::string task_line(const task& t) const;
     // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
@@ -931,6 +947,11 @@ private:
     void tasks_moved() const { m_open_from = 0; }
     mutable size_t m_open_from{0};
     void load_tasks();
+    // The swap task swap.todo names, which a start ended where a crash left it; the tasks a start found done and
+    // finishes without running; whether indexes.json is written again once the start is through.
+    uint64_t m_swap_done{0};
+    std::vector<uint64_t> m_start_finished;
+    bool m_start_dirty{false};
     void save_meta();
     void save_keys();
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
@@ -1018,6 +1039,9 @@ private:
     socketley::http::conn_server m_http;
     // The lane that writes: segments, manifests, the task log; one thread, so writes stay in order.
     socketley::hash_pool m_lane{1};
+    // The lane of tasks.log and of what is written behind its lines (a replica's place, a node's place in the log): one
+    // thread of its own, so a line and the answer that waits for it never stand behind a segment being built.
+    socketley::hash_pool m_log_lane{1};
     // The searches of large indexes, run off the loop (SOCKETLEY_SEARCH_THREADS); null where there are none.
     std::unique_ptr<socketley::hash_pool> m_query_pool;
     uint32_t m_query_next{0};

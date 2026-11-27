@@ -8,10 +8,13 @@
 #include <cmath>
 #include <set>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "../../shared/json/json_escape.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/random_id.h"
 
 namespace socketley::search
@@ -1923,6 +1926,105 @@ bool index_pattern_covers(const std::string& p, const std::string& uid)
     if (!p.empty() && p.back() == '*')
         return uid.compare(0, p.size() - 1, p, 0, p.size() - 1) == 0;
     return p == uid;
+}
+
+namespace
+{
+
+bool path_there(const std::string& p)
+{
+    struct stat st{};
+    return ::lstat(p.c_str(), &st) == 0;
+}
+
+void sync_directory(const std::string& p)
+{
+    const int fd = ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (::fsync(fd) < 0) {}
+    ::close(fd);
+}
+
+std::string swap_todo_text(uint64_t task, size_t done, const std::vector<swap_pair>& pairs)
+{
+    std::string text = std::to_string(task) + "\n" + std::to_string(done) + "\n";
+    for (const swap_pair& p : pairs)
+        text += p.a + "\t" + p.b + "\t" + (p.rename ? "1" : "0") + "\n";
+    return text;
+}
+
+}   // namespace
+
+void swap_directories(const std::string& dir, uint64_t task, const std::vector<swap_pair>& pairs, size_t done,
+                      bool resume, bool sync)
+{
+    const std::string base = dir + "/indexes/", todo = dir + "/swap.todo";
+    const std::string mark = "/.swap-" + std::to_string(task);
+    const durability how = sync ? durability::data_and_dir : durability::none;
+    if (!resume)
+        replace_file(todo, swap_todo_text(task, done, pairs), how);
+    for (size_t i = done; i < pairs.size(); ++i)
+    {
+        const std::string a = base + pairs[i].a, b = base + pairs[i].b, tmp = a + ".swap";
+        if (pairs[i].rename)
+        {
+            if (path_there(a) && !path_there(b) && ::rename(a.c_str(), b.c_str()) < 0) {}
+        }
+        else if (!(resume && path_there(b + mark)))
+        {
+            if (!path_there(tmp))
+            {
+                // Not begun: the marker first, on the disk before the directory it lies in moves.
+                const int fd = ::open((a + mark).c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+                if (fd >= 0)
+                    ::close(fd);
+                if (sync)
+                    sync_directory(a);
+                if (::rename(a.c_str(), tmp.c_str()) < 0) {}
+            }
+            if (path_there(b) && !path_there(a) && ::rename(b.c_str(), a.c_str()) < 0) {}
+            if (path_there(tmp) && ::rename(tmp.c_str(), b.c_str()) < 0) {}
+        }
+        if (sync)
+            sync_directory(base);
+        // Counted before its marker goes, so no state between reads as a pair not begun.
+        replace_file(todo, swap_todo_text(task, i + 1, pairs), how);
+        if (!pairs[i].rename)
+            ::unlink((b + mark).c_str());
+        resume = false;
+    }
+}
+
+bool read_swap_todo(const std::string& dir, uint64_t& task, size_t& done, std::vector<swap_pair>& pairs)
+{
+    std::string text;
+    if (!read_whole_file(dir + "/swap.todo", text))
+        return false;
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < text.size();)
+    {
+        const size_t nl = text.find('\n', at);
+        if (nl == std::string::npos)
+            return false;
+        lines.push_back(text.substr(at, nl - at));
+        at = nl + 1;
+    }
+    if (lines.size() < 2 || std::from_chars(lines[0].data(), lines[0].data() + lines[0].size(), task).ec != std::errc{} ||
+        std::from_chars(lines[1].data(), lines[1].data() + lines[1].size(), done).ec != std::errc{})
+        return false;
+    pairs.clear();
+    for (size_t i = 2; i < lines.size(); ++i)
+    {
+        const size_t t1 = lines[i].find('\t'), t2 = lines[i].rfind('\t');
+        if (t1 == std::string::npos || t2 == t1)
+            return false;
+        swap_pair p{lines[i].substr(0, t1), lines[i].substr(t1 + 1, t2 - t1 - 1), lines[i].substr(t2 + 1) == "1"};
+        if (!index_dir_name_ok(p.a) || !index_dir_name_ok(p.b))
+            return false;
+        pairs.push_back(std::move(p));
+    }
+    return done <= pairs.size();
 }
 
 bool index_dir_name_ok(std::string_view uid)

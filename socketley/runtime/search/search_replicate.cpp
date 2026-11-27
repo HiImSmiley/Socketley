@@ -519,7 +519,7 @@ void search_run::write_replica_seq(const std::string& source, uint64_t seq, bool
     if (now)
         replace_file(path, text, durability::data_and_dir);
     else
-        m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+        m_log_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
 }
 
 uint64_t search_run::tasks_ended()

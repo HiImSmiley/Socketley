@@ -140,7 +140,13 @@ void search_run::flush_index(const std::string& uid, bool now, std::function<voi
     }
     const uint64_t gen = ix->journal->generation();
     auto out = std::make_shared<std::optional<built_batch>>();
-    m_lane.submit(0, [lib, out, gen] { *out = lib->flush(gen); }, [this, uid, lib, out, gen, then]() {
+    // The task the journal's records named is kept beside the index before the records are let go.
+    const std::string applied = ix->applied_task ? index_dir(uid) + "/applied-task" : std::string();
+    m_lane.submit(0, [lib, out, gen, applied, task = ix->applied_task] {
+        if (!applied.empty())
+            replace_file(applied, std::to_string(task) + "\n", durability::data_and_dir);
+        *out = lib->flush(gen);
+    }, [this, uid, lib, out, gen, then]() {
         api_index* still = find_index(uid);
         if (still && !still->parts.empty() && still->parts[0].get() == lib && still->journal)
         {
@@ -165,8 +171,11 @@ bool search_run::attach_journal(api_index& a, std::string& why)
     a.journal = std::make_unique<index_journal>();
     // Where answers do not wait for the disk, neither does an append's sync.
     a.journal->set_lazy(m_owner.fsync_mode() != socketley::persist::sync_mode::always);
+    if (std::string kept; read_whole_file(index_dir(a.uid) + "/applied-task", kept))
+        std::from_chars(kept.data(), kept.data() + kept.size(), a.applied_task);
     bool bad = false;
     const bool opened = a.journal->open(index_dir(a.uid), lib->journal_from(), &m_io, &m_loop, [&](journal_batch& b) {
+        a.applied_task = std::max(a.applied_task, b.task);
         // Each batch made again as it was first made, a filter read from its text into the parts it was then.
         std::vector<write_op> ops;
         for (write_op& op : b.ops)
@@ -439,14 +448,43 @@ bool search_run::start(std::string& why)
     m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
     load_rules();
     load_features();
+    // A swap the last run did not end is ended first, where it stopped; an index it renamed is opened by its new name.
+    std::map<std::string, std::string> renamed;
+    if (m_shard == 0)
+    {
+        std::vector<swap_pair> pairs;
+        size_t done = 0;
+        uint64_t swap_task = 0;
+        if (read_swap_todo(m_dir, swap_task, done, pairs))
+        {
+            m_swap_done = swap_task;
+            if (done < pairs.size())
+                swap_directories(m_dir, m_swap_done, pairs, done, true,
+                                 m_owner.fsync_mode() != socketley::persist::sync_mode::never);
+            for (const swap_pair& p : pairs)
+                if (p.rename)
+                    renamed[p.a] = p.b;
+        }
+    }
     // The indexes as the last run left them.
     std::string meta;
     if (read_whole_file(m_dir + "/indexes.json", meta))
     {
         jvalue m;
         if (json::json_reader(meta).document(m))
-            for (const auto& [uid, info] : m.members)
+            for (const auto& [name, info] : m.members)
             {
+                // The name the swap gave it, where indexes.json was not written after.
+                std::string uid = name;
+                if (const auto to = renamed.find(name); to != renamed.end() && !value_at(m, to->second))
+                {
+                    struct stat was{};
+                    if (::stat(index_dir(name).c_str(), &was) != 0)
+                    {
+                        uid = to->second;
+                        m_start_dirty = true;
+                    }
+                }
                 auto a = std::make_unique<api_index>();
                 a->uid = uid;
                 if (const jvalue* c = value_at(info, "createdAt"))
@@ -544,6 +582,13 @@ bool search_run::start(std::string& why)
         why = "cannot open the task log in " + m_dir;
         return false;
     }
+    // What the start found done -- a swap ended, an edition its journal holds -- written down as done.
+    for (const uint64_t u : m_start_finished)
+        if (const auto it = m_task_by_uid.find(u); it != m_task_by_uid.end())
+            persist_task(*it->second);
+    m_start_finished.clear();
+    if (m_start_dirty)
+        save_meta();
     if (m_nshards > 1)
         if (auto* mgr = m_owner.get_runtime_manager())
             m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
@@ -557,6 +602,9 @@ bool search_run::start(std::string& why)
         if (!m_query_pool->attach(m_io))
             m_query_pool.reset();
     }
+    m_log_lane.name("search-log");
+    if (!m_log_lane.attach(m_io))
+        m_log_lane.stop();
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
@@ -619,6 +667,8 @@ void search_run::stop()
     // The task lines and index writes already answered for are written before the lane goes, not dropped with it.
     m_lane.stop_after_work();
     m_lane.retire(m_loop);
+    m_log_lane.stop_after_work();
+    m_log_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
     if (m_tick_armed)
@@ -1915,6 +1965,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         r.parts = path_parts(r.path);
+        m_line_wait = false;
         // A message of another node of the cluster.
         if (m_cluster && r.method == "POST" && r.parts.size() == 1 && r.parts[0] == "~raft")
         {
@@ -2002,7 +2053,13 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                     continue;
                 }
                 count_request(r, "typesense", out.status, started);
-                answer(c, out, r.origin);
+                if (out.status == 401)
+                {
+                    m_wrong_keys.missed(from);
+                    ++m_fig.keys_refused;
+                }
+                if (!answer_after_line(c, out, r.origin))
+                    answer(c, out, r.origin);
                 continue;
             }
             // Elasticsearch's clients on the same port (plan 7.5); with shards, shard 0 answers them.
@@ -2035,7 +2092,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                     m_wrong_keys.missed(from);
                     ++m_fig.keys_refused;
                 }
-                answer(c, out, r.origin);
+                if (!answer_after_line(c, out, r.origin))
+                    answer(c, out, r.origin);
                 continue;
             }
             response other;
@@ -2089,7 +2147,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             m_wrong_keys.missed(from);
             ++m_fig.keys_refused;
         }
-        answer(c, out, r.origin);
+        if (!answer_after_line(c, out, r.origin))
+            answer(c, out, r.origin);
     }
 }
 
@@ -2224,7 +2283,9 @@ void search_run::persist_task(const task& t)
     ++m_log_lines;
     const int fd = m_log_fd;
     const bool sync = m_owner.fsync_mode() == socketley::persist::sync_mode::always;
-    m_lane.submit(0, [fd, line, sync] {
+    // The answer that names a task just taken waits for this line (answer_after_line).
+    m_line_wait = m_line_wait || (sync && t.status == "enqueued");
+    m_log_lane.submit(0, [fd, line, sync] {
         if (fd >= 0 && socketley::write_all(fd, line.data(), line.size()) && sync)
             ::fdatasync(fd);
     }, [] {});
@@ -2232,6 +2293,24 @@ void search_run::persist_task(const task& t)
     // many lines as it has tasks, and once the bodies finished tasks hold pass their bound.
     if (m_log_lines > m_log_base + std::max<uint64_t>(4096, m_tasks.size()) || m_held_bytes > held_bodies_limit)
         compact_tasks(256);
+}
+
+bool search_run::answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
+                                   const std::string& origin)
+{
+    if (!m_line_wait)
+        return false;
+    m_line_wait = false;
+    // The lane writes in order: what is queued now runs once the line and its sync are through.
+    c->waiting = true;
+    m_log_lane.submit(0, [] {}, [this, c, out, origin] {
+        c->waiting = false;
+        if (c->dead)
+            return;
+        answer(c, out, origin);
+        m_http.resume(c);
+    });
+    return true;
 }
 
 void search_run::compact_tasks(size_t keep)
@@ -2270,7 +2349,7 @@ void search_run::compact_tasks(size_t keep)
     // lines queued after this go into it.
     const int fd = m_log_fd;
     const std::string path = m_dir + "/tasks.log";
-    m_lane.submit(0, [fd, path, all] {
+    m_log_lane.submit(0, [fd, path, all] {
         std::string why;
         if (!replace_file(path, all, durability::data_and_dir, &why))
         {
@@ -2297,7 +2376,11 @@ void search_run::load_tasks()
     {
         size_t nl = text.find('\n', at);
         if (nl == std::string::npos)
-            break;   // a line torn by a crash is no record
+        {
+            // A line torn by a crash is no record, and is cut off: the next line appended would stick to it.
+            if (::truncate((m_dir + "/tasks.log").c_str(), static_cast<off_t>(at)) < 0) {}
+            break;
+        }
         jvalue rec;
         if (json::json_reader(std::string_view(text).substr(at, nl - at), json::json_policy{64, true, false, false})
                 .document(rec))
@@ -2388,6 +2471,18 @@ void search_run::load_tasks()
             t->status = "enqueued";
             t->batch.reset();
             t->started_ns = 0;
+        }
+        // But for one whose work the disk holds whole and a second run would do again: the swap swap.todo names,
+        // which the start ended, and an edition its index's journal named.
+        if (t->status == "enqueued")
+        {
+            const api_index* ix = t->type == "documentEdition" ? find_index(t->index_uid) : nullptr;
+            if ((t->type == "indexSwap" && m_swap_done && t->uid == m_swap_done) || (ix && ix->applied_task >= t->uid))
+            {
+                t->status = "succeeded";
+                t->started_ns = t->finished_ns = now_ns();
+                m_start_finished.push_back(uid);
+            }
         }
         if (t->status != "enqueued")
             m_held_bytes += t->body.size();

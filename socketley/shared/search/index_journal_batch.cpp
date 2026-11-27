@@ -12,17 +12,19 @@ namespace socketley::search
 namespace
 {
 
+// Version 2 names the task that made the batch after the primary key's flag; a batch that names none is written as 1.
 constexpr uint8_t record_version = 1;
+constexpr uint8_t record_version_task = 2;
 
 }   // namespace
 
 bool encode_journal_batch(const journal_batch& b, std::string& out, std::string& why)
 {
-    return encode_journal_ops(b.pk, b.force_pk, b.ops, out, why);
+    return encode_journal_ops(b.pk, b.force_pk, b.ops, out, why, b.task);
 }
 
 bool encode_journal_ops(const std::optional<std::string>& pk, bool force_pk, const std::vector<write_op>& ops,
-                        std::string& out, std::string& why)
+                        std::string& out, std::string& why, uint64_t task)
 {
     if (pk && pk->size() > journal_max_pk)
     {
@@ -30,10 +32,12 @@ bool encode_journal_ops(const std::optional<std::string>& pk, bool force_pk, con
         return false;
     }
     socketley::bytes::writer w;
-    w.u8(record_version);
+    w.u8(task ? record_version_task : record_version);
     w.flag(pk.has_value());
     w.bytes(pk.value_or(std::string()));
     w.flag(force_pk);
+    if (task)
+        w.u64(task);
     w.u32(static_cast<uint32_t>(ops.size()));
     for (const write_op& op : ops)
     {
@@ -70,7 +74,9 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
     bool has_pk = false;
     std::string pk;
     uint32_t n = 0;
-    if (!r.u8(version) || version != record_version || !r.flag(has_pk) || !r.bytes(pk, journal_max_pk) || !r.flag(out.force_pk) ||
+    out.task = 0;
+    if (!r.u8(version) || (version != record_version && version != record_version_task) || !r.flag(has_pk) ||
+        !r.bytes(pk, journal_max_pk) || !r.flag(out.force_pk) || (version == record_version_task && !r.u64(out.task)) ||
         !r.u32(n))
         return false;
     if (has_pk)

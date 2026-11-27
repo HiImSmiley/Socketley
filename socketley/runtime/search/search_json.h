@@ -55,6 +55,20 @@ bool index_uid_valid(std::string_view uid);
 // Whether `uid` can name an index's directory under <dir>/indexes/: one path component of printable bytes, never
 // `.` or `..`. Each API's own rule is narrower; this is the one the files rely on, checked where a name meets them.
 bool index_dir_name_ok(std::string_view uid);
+// A swap of index directories under `base` that a crash cannot leave half done or run twice.  <dir>/swap.todo names
+// the task, how many of its pairs are done and each pair (a, b, whether b is only a's new name); a pair's marker
+// file goes with a's directory, so found under b it says the pair was exchanged.
+struct swap_pair
+{
+    std::string a, b;
+    bool rename{false};
+};
+// Every pair from `done` on exchanged, each counted in swap.todo once it is; `resume` where a crash may have left
+// the first of them part way.
+void swap_directories(const std::string& dir, uint64_t task, const std::vector<swap_pair>& pairs, size_t done,
+                      bool resume, bool sync);
+// swap.todo as a start finds it: false where there is none, or it does not read.
+bool read_swap_todo(const std::string& dir, uint64_t& task, size_t& done, std::vector<swap_pair>& pairs);
 // Whether a key's index pattern (`*`, `shop-*`, `shop`) covers `uid`.
 bool index_pattern_covers(const std::string& p, const std::string& uid);
 // A directory and everything in it removed.

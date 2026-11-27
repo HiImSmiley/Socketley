@@ -472,7 +472,7 @@ void search_run::write_raft_applied(uint64_t applied, uint64_t applied_uid, bool
     if (now)
         write();
     else
-        m_lane.submit(0, write, [] {});
+        m_log_lane.submit(0, write, [] {});
 }
 
 bool search_run::raft_applied_ready(std::pair<uint64_t, uint64_t>& at)

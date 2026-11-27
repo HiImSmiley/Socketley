@@ -60,7 +60,8 @@ for i in range(100):
     c.getresponse().read()
 PY
 wait_idle "$P"
-size=$(stat -c %s "$LOG")
+# The rewrite is written behind the last task's line, on the log's own thread: waited for, not raced.
+size=0; for _ in $(seq 1 100); do size=$(stat -c %s "$LOG"); [ "$size" -lt $((48 << 20)) ] && break; sleep 0.1; done
 [ "$size" -lt $((48 << 20)) ] && ok "100 MB of writes leave the log under 48 MB ($((size >> 20)) MB)" \
     || bad "100 MB of writes leave the log under 48 MB" "$((size >> 20)) MB"
 

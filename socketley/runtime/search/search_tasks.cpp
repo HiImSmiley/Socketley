@@ -222,7 +222,7 @@ void search_run::drop_tasks(const std::vector<uint64_t>& gone)
         const int fd = m_log_fd;
         const std::string line = "{\"deleted\":\"" + std::to_string(u) + "\"}\n";
         ++m_log_lines;
-        m_lane.submit(0, [fd, line] {
+        m_log_lane.submit(0, [fd, line] {
             if (fd >= 0 && socketley::write_all(fd, line.data(), line.size())) {}
         }, [] {});
     }
@@ -548,14 +548,27 @@ void search_run::run_batch(std::vector<task*> batch)
                 const std::string at = dir + "/indexes/" + p.uid;
                 ::mkdir(at.c_str(), 0700);
                 replace_file(at + "/settings.json", p.settings, durability::data);
+                // Written a few MiB at a time under another name, then given its own: never the whole index in memory.
+                const std::string tmp = at + "/documents.jsonl.tmp";
+                const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
                 std::string docs;
+                bool wrote = fd >= 0;
                 for (const auto& v : p.views)
                     v->live.each([&](uint32_t o) {
                         docs.append(v->doc(o));
                         docs += '\n';
-                        return true;
+                        if (docs.size() >= (4u << 20))
+                        {
+                            wrote = wrote && socketley::write_all(fd, docs.data(), docs.size());
+                            docs.clear();
+                        }
+                        return wrote;
                     });
-                replace_file(at + "/documents.jsonl", docs, durability::data);
+                wrote = wrote && socketley::write_all(fd, docs.data(), docs.size()) && ::fdatasync(fd) == 0;
+                if (fd >= 0)
+                    ::close(fd);
+                if (!wrote || ::rename(tmp.c_str(), (at + "/documents.jsonl").c_str()) < 0)
+                    ::unlink(tmp.c_str());
                 replace_file(at + "/metadata.json", p.meta, durability::data);
             }
         }, [this, b, dump_uid, done_all]() mutable {
@@ -640,21 +653,14 @@ void search_run::run_batch(std::vector<task*> batch)
             m_indexes.erase(a);
             m_indexes.erase(rest.first);
         }
-        const std::string base = m_dir + "/indexes/";
         auto b = std::make_shared<std::vector<task*>>(batch);
-        m_lane.submit(0, [base, todo] {
-            for (const auto& [a, rest] : todo)
-            {
-                if (rest.second)
-                    ::rename((base + a).c_str(), (base + rest.first).c_str());
-                else
-                {
-                    ::rename((base + a).c_str(), (base + a + ".swap").c_str());
-                    ::rename((base + rest.first).c_str(), (base + a).c_str());
-                    ::rename((base + a + ".swap").c_str(), (base + rest.first).c_str());
-                }
-            }
-        }, [this, b, todo, created, done_all]() mutable {
+        std::vector<swap_pair> pairs;
+        for (const auto& [a, rest] : todo)
+            pairs.push_back({a, rest.first, rest.second});
+        const bool sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
+        // Written down before the first directory moves, so a start after a crash ends the swap and runs it no second time.
+        m_lane.submit(0, [dir = m_dir, pairs, sync, uid = head.uid] { swap_directories(dir, uid, pairs, 0, false, sync); },
+                      [this, b, todo, created, done_all]() mutable {
             for (const auto& [a, rest] : todo)
                 for (const std::string& n : {a, rest.first})
                 {
@@ -1045,62 +1051,121 @@ void search_run::run_batch(std::vector<task*> batch)
             }
         }
         const std::optional<std::string> pk = ix->current()->primary_key;
-        uint64_t edited = 0, deleted = 0;
-        std::string error;
-        for (const auto& part : ix->parts)
+        if (!head.edition)
         {
-            if (!part || !error.empty())
-                continue;
-            const auto v = part->current();
-            bitmap docs = v->live;
-            for (const auto& node : fs)
-                docs &= v->filtered(node, m_features["containsFilter"]);
-            docs.each([&](uint32_t o) {
-                jvalue d;
-                if (!json::json_reader(v->doc(o), json::json_policy{json::document_depth, true, false, false}).document(d))
-                    return true;
-                const jvalue* id = pk ? value_at(d, *pk) : nullptr;
-                const std::string key = id ? key_text(*id) : std::string();
-                switch (edit.run(d, ctx && ctx->k == jvalue::kind::object ? *ctx : none, why))
+            // The `_acl` tokens of an asker that is not the master key: it edits what they open, and no `_acl`.
+            std::optional<std::vector<std::string>> held;
+            if (const jvalue* acl = value_at(spec, "acl"); acl && acl->k == jvalue::kind::array)
+            {
+                held.emplace();
+                for (const jvalue& x : acl->items)
+                    held->push_back(x.s);
+            }
+            // The documents the filter and the rights leave, as they stand now; the function runs over them off the
+            // loop -- they may be the whole index -- and this run goes on with what it made.
+            struct part_docs
+            {
+                std::shared_ptr<const view> v;
+                bitmap docs;
+            };
+            auto work = std::make_shared<std::vector<part_docs>>();
+            for (const auto& part : ix->parts)
+            {
+                if (!part)
+                    continue;
+                const auto v = part->current();
+                bitmap docs = v->live;
+                for (const auto& node : fs)
+                    docs &= v->filtered(node, m_features["containsFilter"]);
+                if (held)
+                    docs &= acl_visible(*v, *held);
+                work->push_back({v, std::move(docs)});
+            }
+            auto fn_held = std::make_shared<doc_function>(std::move(edit));
+            auto context = std::make_shared<jvalue>(ctx && ctx->k == jvalue::kind::object ? *ctx : none);
+            auto made = std::make_shared<task::edited_docs>();
+            const bool guarded = held.has_value();
+            const auto compute = [work, fn_held, context, made, pk, guarded] {
+                const cache_budget budget(cache_budget::query());
+                std::string why;
+                for (const part_docs& pd : *work)
                 {
-                case doc_function::outcome::kept: break;
-                case doc_function::outcome::failed:
-                    error = "Error while executing the function on the document `" + key + "`: " + why + ".";
-                    return false;
-                case doc_function::outcome::deleted:
-                {
-                    write_op op;
-                    op.k = write_op::kind::remove;
-                    op.key = key;
-                    ops.push_back(std::move(op));
-                    ++deleted;
-                    break;
+                    if (!made->error.empty())
+                        break;
+                    const auto& v = pd.v;
+                    pd.docs.each([&](uint32_t o) {
+                        jvalue d;
+                        if (!json::json_reader(v->doc(o), json::json_policy{json::document_depth, true, false, false}).document(d))
+                            return true;
+                        const jvalue* id = pk ? value_at(d, *pk) : nullptr;
+                        const std::string key = id ? key_text(*id) : std::string();
+                        std::optional<jvalue> acl_before;
+                        if (guarded)
+                            if (const jvalue* a = value_at(d, "_acl"))
+                                acl_before = *a;
+                        switch (fn_held->run(d, *context, why))
+                        {
+                        case doc_function::outcome::kept: break;
+                        case doc_function::outcome::failed:
+                            made->error = "Error while executing the function on the document `" + key + "`: " + why + ".";
+                            return false;
+                        case doc_function::outcome::deleted:
+                        {
+                            write_op op;
+                            op.k = write_op::kind::remove;
+                            op.key = key;
+                            made->ops.push_back(std::move(op));
+                            ++made->deleted;
+                            break;
+                        }
+                        case doc_function::outcome::edited:
+                        {
+                            const jvalue* now = pk ? value_at(d, *pk) : nullptr;
+                            if (!now || key_text(*now) != key)
+                            {
+                                made->error = "The function changed the primary key of the document `" + key +
+                                              "`; a document edition cannot modify the primary key.";
+                                return false;
+                            }
+                            if (guarded)
+                            {
+                                std::erase_if(d.members, [](const auto& m) { return m.first == "_acl"; });
+                                if (acl_before)
+                                    d.members.emplace_back("_acl", std::move(*acl_before));
+                            }
+                            write_op op;
+                            op.k = write_op::kind::replace;
+                            op.doc = std::move(d);
+                            made->ops.push_back(std::move(op));
+                            ++made->edited;
+                            break;
+                        }
+                        }
+                        return true;
+                    });
                 }
-                case doc_function::outcome::edited:
-                {
-                    const jvalue* now = pk ? value_at(d, *pk) : nullptr;
-                    if (!now || key_text(*now) != key)
-                    {
-                        error = "The function changed the primary key of the document `" + key +
-                                "`; a document edition cannot modify the primary key.";
-                        return false;
-                    }
-                    write_op op;
-                    op.k = write_op::kind::replace;
-                    op.doc = std::move(d);
-                    ops.push_back(std::move(op));
-                    ++edited;
-                    break;
-                }
-                }
-                return true;
-            });
-        }
-        if (!error.empty())
-        {
-            fail_all(batch, api_fail("edit_documents_by_function_error", error));
+            };
+            auto again = [this, made, b = std::move(batch)]() mutable {
+                if (m_stopped)
+                    return;
+                b.front()->edition = std::move(made);
+                run_batch(std::move(b));
+            };
+            if (m_query_pool)
+                m_query_pool->submit(m_query_next++, compute, std::move(again));
+            else
+                m_lane.submit(0, compute, std::move(again));
             return;
         }
+        const auto made = std::move(head.edition);
+        head.edition.reset();
+        if (!made->error.empty())
+        {
+            fail_all(batch, api_fail("edit_documents_by_function_error", made->error));
+            return;
+        }
+        ops = std::move(made->ops);
+        const uint64_t edited = made->edited, deleted = made->deleted;
         pk_hint = pk;
         // Known now, so written now: the pipeline below fills no slot of this type.
         for (const auto& [slot, n] : {std::pair<std::string_view, uint64_t>{"\"editedDocuments\":null", edited},
@@ -1181,7 +1246,9 @@ void search_run::run_batch(std::vector<task*> batch)
         // Encoded before stage() takes the documents, journaled once it staged, so a batch that fails leaves no record
         // a start would apply.
         std::string record, why;
-        const bool too_large = !encode_journal_ops(pk_hint, false, ops, record, why);
+        // An edition's record names its task: run again after a crash it would edit what it already edited.
+        const uint64_t names_task = head.type == "documentEdition" ? head.uid : 0;
+        const bool too_large = !encode_journal_ops(pk_hint, false, ops, record, why, names_task);
         if (too_large)
         {
             fail_all(batch, api_fail("payload_too_large", "The batch holds " + why + ", which an index keeps no record of."));
@@ -1212,6 +1279,7 @@ void search_run::run_batch(std::vector<task*> batch)
             fail_all(batch, api_fail("io_error", why));
             return;
         }
+        ix->applied_task = std::max(ix->applied_task, names_task);
         index* lib = ix->parts[0].get();
         auto built = std::make_shared<built_batch>();
         auto b = std::make_shared<std::vector<task*>>(batch);
