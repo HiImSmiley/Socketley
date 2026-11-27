@@ -219,6 +219,8 @@ constexpr size_t out_window = 4u << 20;
 constexpr size_t max_listing = 100000;
 constexpr int64_t data_wait_secs = 60;
 constexpr int max_failures = 5;
+// A control connection that is not signed in ends after this long: at its start, and after a session of it ended.
+constexpr int64_t signin_secs = 60;
 
 }   // namespace
 
@@ -272,6 +274,8 @@ struct ctl : http::server_conn
     std::string user;
     bool user_given{false};
     bool signed_in{false};
+    // Since when it is not signed in (seconds), which bounds how long it may stay so.
+    int64_t unsigned_since{0};
     fs::who who;
     std::vector<fs::share> shares;
     int64_t shares_at{0};
@@ -386,6 +390,7 @@ struct listener::impl
     void done_waiting(const std::shared_ptr<ctl>& c);
     void run_command(const std::shared_ptr<ctl>& c, const ftp::command& q);
     void sign_in(const std::shared_ptr<ctl>& c, std::string password);
+    void sign_out(ctl& c);
     void auth_tls(const std::shared_ptr<ctl>& c);
     const std::vector<fs::share>& shares_of(ctl& c);
     // Whether a share's files may go over a connection without TLS: a guest's, or one whose `from` placed the client.
@@ -478,6 +483,7 @@ void listener::impl::ctl_accepted(control_side& side, const std::shared_ptr<http
         set_token(c->ssl, c->tok);
     if (on_accept)
         on_accept();
+    c->unsigned_since = socketley::wall::now_sec_coarse();
     say(c, 220, "socketley FTP ready.");
 }
 
@@ -600,10 +606,18 @@ void listener::impl::auth_tls(const std::shared_ptr<ctl>& c)
     // RFC 4217 4: a sign-in before the handshake is forgotten.
     c->user.clear();
     c->user_given = false;
-    c->signed_in = false;
+    sign_out(*c);
     c->shares_at = 0;
     c->prot_p = false;
     c->pbsz = false;
+}
+
+void listener::impl::sign_out(ctl& c)
+{
+    // The minute to sign in begins where a session ends, never anew at each USER of a connection without one.
+    if (c.signed_in)
+        c.unsigned_since = socketley::wall::now_sec_coarse();
+    c.signed_in = false;
 }
 
 void listener::impl::sign_in(const std::shared_ptr<ctl>& c, std::string password)
@@ -817,7 +831,7 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
         }
         c->user = a;
         c->user_given = true;
-        c->signed_in = false;
+        sign_out(*c);
         const std::string l = lower(a);
         say(c, 331, cfg.guests && (l == "anonymous" || l == "ftp") ? "Guest sign-in: any password." : "Password, please.");
         return;
@@ -2278,7 +2292,7 @@ void listener::on_loop_turn()
 
 void listener::sweep(int64_t now, int64_t idle_secs)
 {
-    std::vector<std::shared_ptr<ctl>> late, gone;
+    std::vector<std::shared_ptr<ctl>> late, gone, unsigned_ones;
     for (auto& s : m->controls)
     {
         s->srv.for_each([&](const std::shared_ptr<http::server_conn>& sc)
@@ -2292,6 +2306,9 @@ void listener::sweep(int64_t now, int64_t idle_secs)
             // An idp account signed out or a device revoked ends its sessions.
             if (c->signed_in && !c->who.guest && !m->store.still_signed_in(c->who))
                 gone.push_back(c);
+            // Not signed in within its minute: it held a place of the listener's for as long as it sent a NOOP.
+            if (!c->signed_in && !c->busy && now - c->unsigned_since > signin_secs)
+                unsigned_ones.push_back(c);
         });
         // A transfer under way keeps its control connection from looking idle.
         s->srv.for_each([&](const std::shared_ptr<http::server_conn>& sc)
@@ -2309,6 +2326,12 @@ void listener::sweep(int64_t now, int64_t idle_secs)
         {
             m->say(c, 421, "The account was signed out.");
             m->abort_transfer(c, true);
+            c->srv->close_conn(c);
+        }
+    for (auto& c : unsigned_ones)
+        if (!c->dead)
+        {
+            m->say(c, 421, "Not signed in within a minute.");
             c->srv->close_conn(c);
         }
     m->dialer->srv.sweep(now, idle_secs);
