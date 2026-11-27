@@ -419,8 +419,10 @@ TEST_CASE("resolver: an answer with the question's case lost, a refusal and sile
             l.o.root = {at("10.0.0.9"), at("10.0.0.1")};
             if (k == kind::mismatched)
                 // The question back with every letter's case turned, as a forger who guessed the ID and not the
-                // letters would.
+                // letters would -- over UDP: a forger answers no TCP connection.
                 l.n.servers["10.0.0.9"] = [&](const std::string& q, bool tcp) {
+                    if (tcp)
+                        return std::string();
                     std::string a = l.n.servers["10.0.0.1"](q, tcp);
                     for (size_t i = header_len; i < a.size() && a[i]; ++i)
                         if ((a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z'))
@@ -777,4 +779,62 @@ TEST_CASE("resolver: an NXNS referral -- a hundred server names without glue und
     CHECK(chased.size() <= static_cast<size_t>(l.o.max_ns_lookups));
     CHECK(chased.size() >= 1);
     CHECK(r.busy() == 0);
+}
+
+TEST_CASE("resolver: a name back in other case over UDP is asked over TCP before the server is taken for one that folds case")
+{
+    // What the root's server, which gives every name back in lower case over UDP, does over TCP.
+    enum class tcp_side { keeps, folds, silent };
+    for (const tcp_side side : {tcp_side::keeps, tcp_side::folds, tcp_side::silent})
+    {
+        // A question is in lower case throughout once in 2^letters: tried until one of the root's was not.
+        bool seen = false;
+        for (int attempt = 0; attempt < 40 && !seen; ++attempt)
+        {
+            lab l;
+            l.o.root = {at("10.0.0.9")};
+            bool mixed = false, mixed_tcp = false;
+            const auto fold = [](std::string a) {
+                for (size_t i = header_len; i < a.size() && a[i]; ++i)
+                    if (a[i] >= 'A' && a[i] <= 'Z')
+                        a[i] = static_cast<char>(a[i] | 0x20);
+                return a;
+            };
+            l.n.servers["10.0.0.9"] = [&, side](const std::string& q, bool tcp) {
+                if (fold(q) != q)
+                    (tcp ? mixed_tcp : mixed) = true;
+                if (tcp && side == tcp_side::silent)
+                    return std::string();
+                std::string a = l.n.servers["10.0.0.1"](q, tcp);
+                return !tcp || side == tcp_side::folds ? fold(a) : a;
+            };
+            resolver r(l.n, &l.c, l.o);
+            std::string w;
+            REQUIRE(name_from_text("www.example.lab.", {}, w));
+            bool done = false;
+            resolution got;
+            r.resolve(w, type::A, [&](const resolution& x) { got = x; done = true; }, 1000);
+            int64_t now = 1000;
+            for (int i = 0; i < 80 && !done; ++i)
+            {
+                l.n.run(r, now);
+                now += 100;
+                r.tick(now);
+            }
+            REQUIRE(done);
+            CHECK(addresses(got, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+            // And one over TCP as well, where that side's answer is to differ from it.
+            if (!mixed || (side == tcp_side::folds && !mixed_tcp))
+                continue;
+            seen = true;
+            // The folded UDP answer was not the last word: the server was asked over TCP.
+            CHECK(l.n.tcp >= 1);
+            // Only a server that folds over TCP too, or has none, is noted as one that does not keep case.
+            if (side == tcp_side::keeps)
+                CHECK(r.counted().no_case == 0);
+            else
+                CHECK(r.counted().no_case >= 1);
+        }
+        CHECK(seen);
+    }
 }

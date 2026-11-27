@@ -146,7 +146,7 @@ public:
     struct counters
     {
         uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
-            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0}, machine_zones_read{0},
+            servfail{0}, upstream_sent{0}, upstream_failed{0}, upstream_strays{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0}, machine_zones_read{0},
             lua_calls{0};
         // SVCB answers of Discovery of Designated Resolvers (_dns.resolver.arpa, _dns.<domain>).
         uint64_t ddr{0};

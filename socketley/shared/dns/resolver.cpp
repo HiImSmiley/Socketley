@@ -810,7 +810,8 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
             m_infra.dot_result(to.addr, j.sent_quic, false, now_ms);
         release(ticket);
         j.ticket = 0;
-        next(j, now_ms);
+        if (!case_fallback(j, now_ms))
+            next(j, now_ms);
         return false;
     }
     return true;
@@ -882,7 +883,8 @@ void resolver::failed(uint64_t ticket, int64_t now_ms)
         ++m_c.dot_failed;
         m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, j->sent_quic, false, now_ms);
     }
-    next(*j, now_ms);
+    if (!case_fallback(*j, now_ms))
+        next(*j, now_ms);
     wake(now_ms);
 }
 
@@ -931,8 +933,32 @@ void resolver::wake_one(const std::string& zone)
         m_slot_wait.erase(w);
 }
 
+bool resolver::case_fallback(job& j, int64_t now_ms)
+{
+    const bool asked = j.tcp && j.case_srv == j.srv && j.case_addr == j.addr && j.case_srv < j.servers.size();
+    j.case_srv = j.case_addr = SIZE_MAX;
+    if (!asked)
+        return false;
+    // A server without TCP cannot be told from a forger this way: it is taken for one that folds case, as before, and
+    // asked as the name is -- which a forger off the path cannot bring about, since the TCP question fails for no one
+    // but the server.
+    const size_t srv = j.srv, addr = j.addr;
+    if (j.ticket)
+    {
+        m_io.cancel(j.ticket);
+        release(j.ticket);
+        j.ticket = 0;
+    }
+    m_infra.get(j.servers[srv].addrs[addr].addr, now_ms).no_case = true;
+    ++m_c.no_case;
+    --j.servers[srv].tries[addr];
+    send(j, srv, addr, false, now_ms);
+    return true;
+}
+
 void resolver::attempt_failed(job& j, int64_t now_ms)
 {
+    j.case_srv = j.case_addr = SIZE_MAX;
     if (j.ticket)
     {
         m_io.cancel(j.ticket);
@@ -961,24 +987,32 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
     }
     if (std::memcmp(msg + header_len, j.sent_name.data(), j.sent_name.size()) != 0)
     {
-        // The name back in another case than it was asked: a server that does not keep it is asked again, as it
-        // is, and never in mixed case after (infra.h); any other difference is not this question's answer.
         const auto lower = [](uint8_t c) { return c >= 'A' && c <= 'Z' ? static_cast<uint8_t>(c | 0x20) : c; };
         bool same = true;
         for (size_t i = 0; i < j.sent_name.size() && same; ++i)
             same = lower(msg[header_len + i]) == lower(static_cast<uint8_t>(j.sent_name[i]));
-        if (same && j.sent_case)
+        if (!same || !j.sent_case)
         {
-            m_infra.get(from.addr, now_ms).no_case = true;
-            ++m_c.no_case;
-            --j.servers[j.srv].tries[j.addr];
-            send(j, j.srv, j.addr, j.tcp, now_ms);
+            ++m_c.mismatched;
+            attempt_failed(j, now_ms);
             return;
         }
-        ++m_c.mismatched;
-        attempt_failed(j, now_ms);
-        return;
+        // The name in other case is what a server that does not keep it sends -- and what a forger who has the ID
+        // and the port but not the case sends. Over UDP it is asked again over TCP, which only the server answers;
+        // there it is learnt, and the answer stands.
+        if (!j.tcp && !j.sent_dot)
+        {
+            const size_t srv = j.srv, addr = j.addr;
+            j.case_srv = srv;
+            j.case_addr = addr;
+            --j.servers[srv].tries[addr];
+            send(j, srv, addr, true, now_ms);
+            return;
+        }
+        m_infra.get(from.addr, now_ms).no_case = true;
+        ++m_c.no_case;
     }
+    j.case_srv = j.case_addr = SIZE_MAX;
     // The answer's OPT: its cookie, the upper bits of its rcode.
     bool has_opt = false;
     uint8_t ext_rcode = 0;
@@ -1617,7 +1651,8 @@ void resolver::tick(int64_t now_ms)
                 m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, j->sent_quic, false, now_ms);
             }
         }
-        attempt_failed(*j, now_ms);
+        if (!case_fallback(*j, now_ms))
+            attempt_failed(*j, now_ms);
     }
     wake(now_ms);
 }

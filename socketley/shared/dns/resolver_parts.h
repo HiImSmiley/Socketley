@@ -100,6 +100,8 @@ struct resolver::job
     bool sent_quic{false};
     // A BADCOOKIE was answered by asking the same server again once with its new cookie.
     bool badcookie_retried{false};
+    // The server and address asked again over TCP because its UDP answer gave the name back in other case.
+    size_t case_srv{SIZE_MAX}, case_addr{SIZE_MAX};
     // Waiting for a slot of its zone (resolver_options::max_per_zone), with no question out.
     bool slot_waiting{false};
 

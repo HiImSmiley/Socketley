@@ -295,6 +295,8 @@ private:
     void zone_timed_out(uint64_t ticket);
     void wake_one(const std::string& zone);
     void attempt_failed(job& j, int64_t now_ms);
+    // The TCP question that was to settle a server's letter case failed: true when it was asked again as the name is.
+    bool case_fallback(job& j, int64_t now_ms);
     bool closest_delegation(job& j, uint32_t now_s);
     void remember_delegation(std::string_view zone, const std::vector<rr>& ns, const std::vector<rr>& glue,
                              uint32_t now_s);

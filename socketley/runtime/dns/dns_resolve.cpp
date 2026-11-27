@@ -280,6 +280,8 @@ struct resolve_role::exchange
     bool tcp{false};
     bool cancelled{false};
     bool connected{false};
+    // The ID a UDP question went out under.
+    uint16_t qid{0};
     io_request req{};
     msghdr msg{};
     iovec iov{};
@@ -3230,6 +3232,7 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
     x->ticket = ticket;
     x->sent_ns = turn_clock::now_ns();
     x->tcp = tcp;
+    x->qid = len >= 2 ? rd16(query) : 0;
     x->fd = ::socket(to.addr.ss_family, (tcp ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (x->fd < 0)
         return false;
@@ -3410,6 +3413,15 @@ bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
     const int res = cqe->res;
     if (x.cancelled || m_stopped || !x.tcp)
     {
+        // A datagram that is no answer under this question's ID is what a forger who found the port sends: passed
+        // over and the socket read again, so it cannot end the question while the real answer is on its way.
+        if (!x.tcp && !x.cancelled && !m_stopped && res >= 0 &&
+            (res < static_cast<int>(header_len) || rd16(x.buf) != x.qid || !(x.buf[2] & 0x80)))
+        {
+            ++m_c.upstream_strays;
+            if (m_loop.submit_recvmsg(x.fd, &x.msg, &x.req))
+                return true;
+        }
         finish_exchange(x, x.tcp ? -1 : res);
         return true;
     }
@@ -3490,6 +3502,7 @@ std::string resolve_role::stats_lines() const
         << "resolver_servfail:" << m_c.servfail << "\n"
         << "upstream_queries:" << rc.queries << "\n"
         << "upstream_failed:" << m_c.upstream_failed << "\n"
+        << "upstream_strays:" << m_c.upstream_strays << "\n"
         << "upstream_timeouts:" << rc.timeouts << "\n"
         << "upstream_tcp:" << rc.tcp << "\n"
         << "upstream_tcp_connects:" << (m_up ? m_up->counted().tcp_connects : 0) << "\n"
@@ -3497,6 +3510,7 @@ std::string resolve_role::stats_lines() const
         << "upstream_dot_sent:" << (m_up ? m_up->counted().dot_sent : 0) << "\n"
         << "upstream_doh_sent:" << (m_up ? m_up->counted().doh_sent : 0) << "\n"
         << "upstream_doq_sent:" << (m_doq_up ? m_doq_up->counted().sent : 0) << "\n"
+        << "upstream_doq_links:" << (m_doq_up ? m_doq_up->links() : 0) << "\n"
         << "upstream_h3_sent:" << (m_h3_up ? m_h3_up->counted().sent : 0) << "\n"
         << "upstream_quic_connects:" << (m_doq_up ? m_doq_up->counted().connects : 0) + (m_h3_up ? m_h3_up->counted().connects : 0) << "\n"
         << "upstream_tls_connects:" << (m_up ? m_up->counted().connects : 0) << "\n"
