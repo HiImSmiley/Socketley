@@ -718,6 +718,8 @@ The daemon must be stopped first. When it is started again, it brings every runt
 
 Some paths are left where they are and named, for **tar** to take out by hand. These are the paths the manifest names under */etc*, */usr*, */root*, */boot*, */run*, */var/spool* and the like, or among a home's hidden files. This machine's state and configuration directories are not among them. No file is restored setuid or setgid. Outside the state and configuration directories, a file that the archive says root owns is owned by the daemon's user.
 
+Run as root for a daemon that runs as another user, a restore writes outside the state and configuration directories only where the directory belongs to the daemon's user or the restore made it itself: a directory that was there and is root's is left, and named. A place the manifest names that is not there yet is made in a top-level data directory (*/srv*, */var/lib*, */opt*, */mnt* and the like) or on a file system of its own; inside any other directory of root's it is left, until that directory is given to the daemon's user.
+
 ```
 systemctl stop socketley
 socketley restore /var/backups/socketley-2026-10-25.tar.gz
