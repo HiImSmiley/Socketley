@@ -17,6 +17,12 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - `create`, `edit` and `import` refuse a flag, a value or a field with a control character in it (a line break, a
   carriage return, an escape) and name it; an mcp runtime's `--instructions` keeps its line breaks. A proxy's
   `--health-path` with a space in it is refused as well;
+- `import` holds a field to what its flag is held to: a proxy's `health_path` begins with `/` and holds no space, a
+  proxy's or a web runtime's `index` is a file name, a web runtime's `fallback` holds no `..`, a mail runtime's
+  `dkim_selector` is lower-case letters, digits and hyphens; a document that says otherwise is refused and names
+  the field, where it was taken;
+- a daemon given a `--raft-name` with a control character in it does not start, and a Raft member takes no peer whose
+  name or address holds one: the name is written into every member's log and `cluster placement`;
 - a search runtime takes at most 100 searches in one `/multi-search` or `_msearch` request and 50 in a Typesense
   `multi_search` (Typesense's own `limit_multi_searches`); a request with more is answered `400`;
 - the Elasticsearch API's `GET /` asks for a key where the runtime has keys, as `/version` of the Meilisearch API
@@ -209,6 +215,34 @@ file holding one keeps the lines read before it, as any refused file does.
 - A search runtime's ES writes are seen by the next request before their task is published: a second `_create` of
   an id is a conflict, `if_seq_no` holds, a GET by id finds what was just put, and `_update` the document just
   created. `_delete_by_query` deletes documents the Meilisearch API wrote, where it reported them deleted.
+- Documents sent to a search index are written to the disk once: with `--fsync always` and no `on_index` script the
+  index's journal names the tasks whose documents a batch is, where it held every document a second time beside
+  `tasks.log`, written out of its tree on the loop and synced again. A start makes such a batch again from the tasks'
+  lines, which keep what they were sent (through a rewrite of `tasks.log`, and a `DELETE /tasks`, which first has the
+  journals written to segment files) until a segment file holds the documents.
+- An Elasticsearch `_bulk` reads the documents its lines name from their files on the query pool before it runs: each
+  line read a block on the loop, one after the other, and no search and no `/health` was answered meanwhile. `stats`
+  shows as `cache_loop_reads` the file reads the answering thread made itself.
+- Making API keys in a row no longer holds back the documents sent after them: every `POST /keys` queued a rewrite of
+  `keys.json`, with its syncs, on the lane that builds every batch, so the first indexing after sixty keys took four
+  seconds where it takes one. The file is written once for the keys as they stand.
+- `documents/edit` on an index in partitions (`--shards`) is done once whenever its workers are killed: the changes
+  the function made are kept beside the index before any partition takes them, and a start goes on with those, where
+  it ran the function again over documents some partitions had already edited.
+- A search copy (`--replicate`) that connects after live values were set holds them: it is sent every index's live
+  values once it has caught up, where it learned each value only with its next change; and a copy sets a live value
+  after the documents that came before it, not before them.
+- A stream's `--acl` rule that names a host is judged by the client's address when the request is answered at the
+  controller's node: a request another node handed there went without it, so an `allow` for one address refused its
+  own client and a `deny` for one address denied nothing.
+- A cluster cache replica's order from its daemon stands from when the daemon sent it: counted from when the worker
+  read it, an order that lay unread while the worker was busy gave it the whole lease again, after the daemon's own
+  had run out and another replica could be promoted.
+- `socketley export` writes a mail runtime's smarthost password as it writes every other secret, where it wrote the
+  `***` that `show` prints and the setup made a runtime whose password was `***`; `show --secrets` prints it, and the
+  dashboard does not.
+- `socketley tunnel share` and `tunnel connect` print what an edge says (a share's name, its reason for ending one)
+  without the control characters in it, and a share name that is no host name ends the command.
 
 - `sdk/socketley-config --libs` links Snowball's stemmers where the engine was built with them: a program built
   against the SDK from a tree with `thirdparty/libstemmer` failed to link on `sb_stemmer_new`.

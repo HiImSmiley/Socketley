@@ -413,8 +413,10 @@ cli_commands() {
     echo -e "  ${CYAN}socketley reload-lua *${NC}"
     echo ""
 
-    echo -e "${BOLD}show <name|pattern>...${NC}"
+    echo -e "${BOLD}show <name|pattern>... [--secrets]${NC}"
     echo "  Print runtime JSON configuration. Glob patterns supported"
+    echo "  A mail runtime's smarthost password is printed as ***; --secrets prints"
+    echo "  it as it is, which is what 'socketley export' writes into a setup."
     echo -e "  ${CYAN}socketley show myserver${NC}"
     echo -e "  ${CYAN}socketley show cache*${NC}   # all cache runtimes"
     echo -e "  ${CYAN}socketley show *${NC}        # all runtimes"

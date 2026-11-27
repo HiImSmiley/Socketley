@@ -74,6 +74,7 @@ socketley \- run and supervise network runtimes (servers, proxies, caches, S3 st
 .B socketley
 .B show
 .IR name | pattern ...
+.RB [ \-\-secrets ]
 .br
 .B socketley
 .B edit
@@ -19063,7 +19064,11 @@ shows each shard's share as
 and how often a document was found there and not as
 .B cache_hits
 and
-.BR cache_misses .
+.BR cache_misses ,
+and as
+.B cache_loop_reads
+how many reads of a file the thread that answers requests made itself, each of
+which held every request for as long as the disk took.
 .TP
 .BI "\-\-replicate " url
 The http or https address of the database this one copies, as its entrance
@@ -19729,6 +19734,12 @@ prints a
 .B \-\-relay
 password as ***.
 Importing that printed output keeps the existing password unchanged.
+.B show \-\-secrets
+prints the password as it is, and
+.B socketley export
+writes it so into the runtime's file, which only its owner reads, as it
+writes every other secret: the setup it wrote makes the same runtime on
+another machine.
 .PP
 .nf
 socketley create mail m \-p 25 \-\-dns ns \-\-no\-reply \-s
@@ -30662,6 +30673,8 @@ is a wildcard.
 This node's name in the membership, which its certificate must also carry.
 The certificate carries it as a DNS subjectAltName or common name.
 Default: the advertised address.
+A name holds no control character: a daemon given one does not start, and a
+member takes no peer whose name or address holds one.
 A name belongs to one node.
 The leader refuses a node that joins under the name of a member.
 It also refuses a name that reads the same as a member's once
