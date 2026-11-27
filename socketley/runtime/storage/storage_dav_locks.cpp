@@ -199,15 +199,24 @@ void storage_run::state_sync()
 {
     std::weak_ptr<bool> alive = m_store.alive_token();
     m_state_syncing = true;
-    // Shard 0 that started knows no lock, so none its siblings were told of before holds any more.
+    // Shard 0 that started knows no lock, so none its siblings were told of before holds any more. It says so at its
+    // first tick, when clients may have opens and leases of it already, which their siblings were told of and the
+    // wipe took away: a write landing on a sibling, or an S3 PUT on the key's owner, broke none of those leases
+    // (test_storage_drive_multiproto_live, 7 of 10 red in the first second after a start). What the table holds is
+    // told again after the wipe, which every sibling applied first.
     if (m_store.shard() == 0)
     {
         m_node.fs_each(std::string(1, 'W'), [](uint32_t, bool, std::string_view) {}, [this, alive]()
         {
             if (alive.expired() || !*alive.lock())
                 return;
-            m_state_syncing = false;
-            m_state_synced  = true;
+            state_told(m_handles.locked_keys(), [this, alive]()
+            {
+                if (alive.expired() || !*alive.lock())
+                    return;
+                m_state_syncing = false;
+                m_state_synced  = true;
+            });
         });
         return;
     }
