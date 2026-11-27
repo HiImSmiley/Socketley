@@ -10,7 +10,8 @@
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #  delegation      a daemon that stays in its scope's root (no controllers for
-#                  its runtimes), or says nothing about why it has none
+#                  its runtimes); one without a delegated cgroup that speaks of
+#                  it to runtimes setting no limit
 #  placement       a worker forked outside rt-<name>/, or into it only later
 #  limits          memory.max, memory.high or cpu.max not what the flags say
 #  --cpu 0.5       a busy runtime using more than half a core per second, and
@@ -61,9 +62,12 @@ for i in $(seq 1 100); do grep -q "daemon started" "$T/plain.log" && break; slee
 if grep -q "cgroups: each runtime runs in a cgroup of its own" "$T/plain.log"; then
     echo "  NOTE: this shell's own cgroup is delegated and holds only the daemon; the refusal is not seen here"
 else
-    check 'grep -q "cgroups: --memory and --cpu are refused, since" "$T/plain.log"' "a daemon without a delegated cgroup did not say why it has none"
+    # Nothing is refused to a runtime that sets no limit, so nothing is said of it: not at the start, not at its create.
+    HOME=$T/home SOCKETLEY_SOCKET=$T/plain.sock "$BIN" create server unlimited -p $((P+8)) > /dev/null 2>&1 || true
+    check '! grep -qE "cgroups?:|delegated" "$T/plain.log"' "a daemon whose runtimes set no --memory or --cpu speaks of cgroups: $(grep -E 'cgroups?:|delegated' "$T/plain.log" | head -2)"
     out=$(HOME=$T/home SOCKETLEY_SOCKET=$T/plain.sock "$BIN" create server nolim -p $((P+9)) --memory 64M 2>&1 || true)
     check 'grep -q "need a cgroup delegated to the daemon" <<<"$out"' "--memory without a delegated cgroup was not refused with its reason: $out"
+    check 'grep -q "runtime nolim: --memory and --cpu need a cgroup delegated to the daemon" "$T/plain.log"' "the refusal is not in the daemon's log under the runtime that set --memory"
 fi
 kill -9 $PLAIN 2>/dev/null || true; wait $PLAIN 2>/dev/null || true
 daemon_sweep "$T/plain.sock"
