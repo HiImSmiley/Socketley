@@ -3972,15 +3972,15 @@ TLS handshake has the same 10 seconds. A request that misses it is answered
 .B "408 Request Timeout"
 and its connection closed, which the runtime notices within a few seconds of the
 deadline.
-One address holds at most a sixteenth of the runtime's connections (of
+One address has at most a sixteenth of the runtime's connections (of
 .B \-\-max\-connections
-where it is given, of the runtime's own default otherwise) and never fewer than
-sixteen; an IPv6 address counts as its /64, and a further connection from that
-address is closed as it is accepted. Connections from this machine (127.0.0.0/8
-and ::1), which is where the entrance connects from, are not counted, so a
-reverse proxy on another machine needs a
-.B \-\-max\-connections
-of sixteen times the connections it keeps.
+where it is given, of the runtime's own default otherwise), and never fewer than
+64, waiting to finish their first request's head; an IPv6 address counts as its
+/64, and a further connection from that address is closed as it is accepted.
+A connection that has sent a whole head counts for nothing from then on, so the
+clients behind one proxy or one NAT keep as many connections alive as the
+runtime has room for. Connections from this machine (127.0.0.0/8 and ::1),
+which is where the entrance connects from, are never counted.
 The requests that are not whole yet hold 256 MiB together in one worker (for a
 search runtime four of its largest bodies where that is more); past it the
 connection whose request arrives slowest is closed.
@@ -3988,10 +3988,15 @@ Where
 .B \-\-keys
 or
 .B \-\-idp
-guards a db, mcp or metrics runtime, a request is refused by its head: a wrong
-or missing credential is answered
-.B 401
-before the body is read, and the connection closed.
+guards a db, mcp, metrics or search runtime, a request is refused by its head:
+a wrong or missing credential is answered before the body is read, as it would
+be after it
+.RB ( 401 ,
+or a search runtime's
+.B 403
+for a key it does not know), and the connection closed. A search runtime asks
+there only whether it knows the credential, in whichever of its APIs the request
+speaks; what the credential may do is decided once the body is read, as before.
 .TP
 .BI "\-\-read\-buffer " "size"
 The most data the runtime accumulates from one connection before it refuses
