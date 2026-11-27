@@ -22,6 +22,8 @@ struct read_options
     size_t max_bytes{SIZE_MAX};
     // Refused when the name is a symbolic link.
     bool no_follow{false};
+    // Refused unless it is a regular file, and never waited for: a FIFO at the name would hold the reader until somebody writes.
+    bool regular_only{false};
 };
 
 // The whole of `path` in `out`; false with `why` ("<path>: <reason>") when it cannot be read whole.
@@ -34,9 +36,15 @@ inline bool read_file(const std::string& path, std::string& out, const read_opti
         out.clear();
         return false;
     };
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (o.no_follow ? O_NOFOLLOW : 0));
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (o.no_follow ? O_NOFOLLOW : 0) |
+                                            (o.regular_only ? O_NONBLOCK | O_NOCTTY : 0));
     if (fd < 0)
         return errno == ENOENT && o.missing_ok ? true : refuse(std::strerror(errno));
+    if (struct stat st{}; o.regular_only && (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)))
+    {
+        ::close(fd);
+        return refuse("not a regular file");
+    }
     char buf[65536];
     for (;;)
     {

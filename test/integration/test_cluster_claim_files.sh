@@ -10,6 +10,7 @@
 #   bounded    a file larger than a node's state may be (4 MiB) is not read, and said
 #   gone       a node's file nobody wrote for an hour is removed, and so is what a crash left an hour ago
 #   kept       a file written a moment ago stays, a temporary too
+#   fifo       a FIFO at a node's name holds neither the daemon's scan nor `socketley cluster ls` (audit full-4d 6)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -38,6 +39,8 @@ python3 -c "
 import sys
 open(sys.argv[1], 'w').write('{\"daemon\":\"big\",\"host\":\"elsewhere\",\"heartbeat\":' + sys.argv[2] + ',\"pad\":\"' + 'x' * (5 << 20) + '\"}')" "$C/big.json" "$now"
 
+mkfifo "$C/ghost.json"
+
 daemon_start "$BIN"
 "$BIN" daemon --name here --cluster "$C" >/dev/null 2>&1 || { echo "  FATAL: no cluster mode: $(tail -2 "$SOCKETLEY_DLOG")"; exit 2; }
 for _ in $(seq 1 60); do [ ! -e "$C/dead.json" ] && grep -q "larger than a node's state" "$SOCKETLEY_DLOG" && break; sleep 0.1; done
@@ -48,6 +51,13 @@ expect "a node's file written now stays" "$(there "$C/other.json")" "there"
 expect "and a temporary of now" "$(there "$C/other.json.4243.1.tmp")" "there"
 expect "a file of 5 MiB is not read, and said" "$(grep -c "$C/big.json is larger than a node's state may be" "$SOCKETLEY_DLOG")" "1"
 expect "and stays where it is" "$(there "$C/big.json")" "there"
+
+# A FIFO opened for reading waits for a writer: the daemon's scan stood in open(), and with it every command.
+sleep 3
+expect "with a FIFO in the directory the daemon still answers" "$(timeout 8 "$BIN" ls >/dev/null 2>&1; echo $?)" "0"
+listed=$(timeout 8 "$BIN" cluster ls 2>&1; echo "rc=$?")
+case "$listed" in *other*rc=0) ok "and the cluster is listed, the FIFO passed over" ;; *) bad "and the cluster is listed" "${listed:0:200}" ;; esac
+expect "a file past a node's size is passed over by the CLI too" "$(printf '%s' "$listed" | grep -c '^big\|[[:space:]]big[[:space:]]')" "0"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]

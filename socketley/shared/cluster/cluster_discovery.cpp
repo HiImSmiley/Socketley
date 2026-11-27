@@ -77,7 +77,7 @@ bool cluster_discovery::read_claim_file(const std::string& path,
 {
     std::string text;
     socketley::json::jvalue doc;
-    if (!socketley::read_file(path, text, {.max_bytes = CLAIM_MAX_BYTES}) || !socketley::json::json_reader(text).document(doc))
+    if (!socketley::read_file(path, text, {.max_bytes = CLAIM_MAX_BYTES, .regular_only = true}) || !socketley::json::json_reader(text).document(doc))
         return false;
 
     heartbeat = socketley::json::int_of(doc, "heartbeat");
@@ -394,7 +394,7 @@ void cluster_discovery::scan()
             m_remote_daemons.erase(daemon_name);
             continue;
         }
-        if (!socketley::read_file(full_path, content, {.max_bytes = CLAIM_MAX_BYTES}))
+        if (!socketley::read_file(full_path, content, {.max_bytes = CLAIM_MAX_BYTES, .regular_only = true}))
             continue;
 
         remote_daemon rd;

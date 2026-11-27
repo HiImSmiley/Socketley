@@ -4,6 +4,7 @@
 #include "../shared/cluster/cluster_discovery.h"
 #include "../shared/cluster/cluster_state.h"
 #include "../shared/json/json_doc.h"
+#include "../shared/persist/read_file.h"
 #include "../shared/runtime/stats_text.h"
 
 #include <iostream>
@@ -22,6 +23,9 @@ namespace {
 
 using socketley::json::int_of;
 using socketley::json::string_of;
+
+// What a daemon's file in the cluster directory may be, as the daemon's own scan bounds it.
+constexpr size_t cluster_file_max = size_t{4} << 20;
 
 struct cluster_daemon
 {
@@ -59,14 +63,11 @@ std::vector<cluster_daemon> load_cluster_dir(const std::string& dir)
         if (fname.size() < 6 || fname.substr(fname.size() - 5) != ".json")
             continue;
 
+        // As the daemon reads them: a regular file of at most a claim's size, since other machines write this directory.
         std::string path = dir + "/" + std::string(fname);
-        std::ifstream f(path);
-        if (!f.is_open())
+        std::string content;
+        if (!socketley::read_file(path, content, {.max_bytes = cluster_file_max, .regular_only = true}))
             continue;
-
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string content = ss.str();
 
         socketley::json::jvalue doc;
         if (!socketley::json::json_reader(content).document(doc))
@@ -247,16 +248,14 @@ static int cluster_show(const std::string& dir, std::string_view daemon_name)
     }
 
     std::string path = dir + "/" + std::string(daemon_name) + ".json";
-    std::ifstream f(path);
-    if (!f.is_open())
+    std::string content;
+    if (!socketley::read_file(path, content, {.max_bytes = cluster_file_max, .regular_only = true}))
     {
         std::cerr << "daemon not found: " << daemon_name << "\n";
         return 1;
     }
 
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::cout << ss.str() << "\n";
+    std::cout << content << "\n";
     return 0;
 }
 
