@@ -13,6 +13,8 @@
 #   * the ELR (KIP-966): d stopped (the ISR two, at min.insync), then b (the ISR one, b eligible), a killed, b and d
 #     resumed: b leads, not d, which missed records, and every acknowledged record is there
 #   * a leader killed under load (entry 61): a follower of the in-sync set leads, no acknowledged record lost
+#   * OffsetForLeaderEpoch after the elections: answered at the partition's epoch (past 0) with that epoch's end, as a
+#     consumer validating its position needs it; a follower answers NOT_LEADER_OR_FOLLOWER
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -105,6 +107,16 @@ elif op == "earliest":
 elif op == "delete":
     lw, e = k.delete_records(c, "f", 0, int(args[0]))
     print(e, lw)
+elif op == "epochend":       # OffsetForLeaderEpoch v3 as a consumer validates its position: at which current epoch
+    for cur in range(1, 60):
+        w = k.W()
+        w.i32(-1).count(1).string("f").count(1).i32(0).i32(cur).i32(cur)
+        r = c.call(23, 3, w.b)
+        r.i32()
+        e, _, ep, end = r.array(lambda: (r.string(), r.array(lambda: (r.i16(), r.i32(), r.i32(), r.i64())))[1])[0][0]
+        if e != 74:              # FENCED_LEADER_EPOCH: the partition is past `cur`
+            break
+    print(e, cur, ep, end)
 elif op == "check":          # every acknowledged record at its offset
     want = {}
     for line in open(acked):
@@ -198,6 +210,14 @@ for _ in $(seq 1 120); do L3=$(leader $REST); [ -n "$L3" ] && break; sleep 0.5; 
 [ -n "$L3" ] && ok || bad "a follower leads after the leader was killed under load" "$(row fa; row fb; row fc)"
 read -r nw nm <<<"$(kreq "$(port_of "${L3:-fa}")" check)"
 [ "${nm:-x}" = 0 ] && [ "${nw:-0}" -gt 140 ] && ok || bad "no acknowledged record lost across the kill" "acked ${nw:-?}, missing ${nm:-?}"
+
+# A consumer validates its position after the leader changed (KIP-320): OffsetForLeaderEpoch at the partition's epoch,
+# which is past 0 by now, answers that epoch's end, not UNKNOWN_LEADER_EPOCH for ever.
+read -r oe ocur oep oend <<<"$(kreq "$(port_of "${L3:-fa}")" epochend)"
+[ "${oe:-x}" = 0 ] && [ "${ocur:-0}" -ge 1 ] && [ "${oep:-0}" -ge 1 ] && [ "${oend:-0}" -gt 140 ] && ok \
+    || bad "OffsetForLeaderEpoch at the leader's epoch after two elections" "error ${oe:-?} at epoch ${ocur:-?}: epoch ${oep:-?} ends at ${oend:-?}"
+read -r oe ocur _ <<<"$(kreq "$(port_of "$(for n in $REST; do [ "$n" != "$L3" ] && echo "$n"; done | head -1)")" epochend)"
+[ "${oe:-x}" = 6 ] && ok || bad "OffsetForLeaderEpoch of a follower: NOT_LEADER_OR_FOLLOWER" "error ${oe:-?}"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

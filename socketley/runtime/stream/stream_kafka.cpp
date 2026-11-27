@@ -2525,6 +2525,8 @@ bool stream_run::offset_for_leader_epoch(const std::shared_ptr<kconn>& c, int16_
         auto& tr = resp.topics.emplace_back();
         tr.topic = t.topic;
         const topic_meta* tm = m_topics.find(t.topic);
+        // Kafka asks DESCRIBE of a consumer; a topic the client may not describe is answered as one it may not see.
+        const bool allowed = tm && (c->node_peer || may(*c, acl_op::describe, acl_resource::topic, tm->name));
         for (const auto& pq : t.partitions)
         {
             auto& pr = tr.partitions.emplace_back();
@@ -2532,17 +2534,30 @@ bool stream_run::offset_for_leader_epoch(const std::shared_ptr<kconn>& c, int16_
             pr.leader_epoch = -1;
             pr.end_offset = -1;
             partition* p = tm ? local(tm->name, pq.partition) : nullptr;
-            if (!tm)
+            if (tm && !allowed)
+                pr.error_code = err::topic_authorization_failed;
+            else if (!tm || pq.partition < 0 || static_cast<size_t>(pq.partition) >= tm->owners.size())
                 pr.error_code = err::unknown_topic_or_partition;
-            else if (!p)
+            else if (!p || !p->leader)
                 pr.error_code = err::not_leader_or_follower;
-            else if (pq.current_leader_epoch > 0)
-                pr.error_code = err::unknown_leader_epoch;
+            else if (const int32_t epoch = epoch_of(*tm, static_cast<size_t>(pq.partition));
+                     pq.current_leader_epoch >= 0 && pq.current_leader_epoch != epoch)
+                pr.error_code = pq.current_leader_epoch > epoch ? err::unknown_leader_epoch : err::fenced_leader_epoch;
             else if (pq.leader_epoch >= 0)
             {
-                // One epoch, 0, which runs to the end of the log.
-                pr.leader_epoch = 0;
-                pr.end_offset = p->log->end();
+                // The largest epoch of this log at or below the one asked and where it ends (KIP-320), from the
+                // epochs the log keeps; a log that has none yet is one epoch, 0, to its end.
+                const auto [ep, end] = p->log->end_offset_for_epoch(pq.leader_epoch);
+                if (ep >= 0)
+                {
+                    pr.leader_epoch = ep;
+                    pr.end_offset = end;
+                }
+                else if (p->log->latest_epoch() < 0)
+                {
+                    pr.leader_epoch = 0;
+                    pr.end_offset = p->log->end();
+                }
             }
         }
     }
