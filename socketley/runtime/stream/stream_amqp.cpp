@@ -148,6 +148,12 @@ struct amqp_front::queue
     std::string overflow{"drop-head"};
     std::string dlx, dlrk;
     bool has_dlx{false}, has_dlrk{false}, sac{false};
+    // Who declared it: its dead letters go only where that account may write, as a publish of its own would, so a
+    // queue's x-dead-letter-exchange is no way into a queue its declarer may not write. None for a queue saved before
+    // it was kept, whose dead letters then go nowhere.
+    std::string declarer;
+    bool declarer_admin{false};
+    sockaddr_storage declarer_peer{};
     std::vector<std::weak_ptr<aconsumer>> consumers;
     size_t rr{0};
     bool had_consumer{false};
@@ -772,6 +778,9 @@ bool amqp_front::ensure_queue(const std::shared_ptr<aconn>& c, const std::string
     q->exclusive = exclusive;
     q->auto_delete = false;
     q->owner = exclusive ? c->serial : 0;
+    q->declarer = c->principal;
+    q->declarer_admin = c->admin;
+    q->declarer_peer = c->peer;
     q->last_used_ms = socketley::wall::now_ms_coarse();
     if (q->topic.size() > 249)
     {
@@ -1317,6 +1326,9 @@ void amqp_front::queue_declare(const std::shared_ptr<aconn>& c, achannel& ch, a:
     q->exclusive = exclusive;
     q->owner = exclusive ? c->serial : 0;
     q->auto_delete = auto_delete;
+    q->declarer = c->principal;
+    q->declarer_admin = c->admin;
+    q->declarer_peer = c->peer;
     const std::string type = a::text_of(args, "x-queue-type");
     if (!type.empty() && type != "classic" && type != "quorum" && type != "stream")
         return close_channel(c, ch, a::code::precondition_failed,
@@ -1556,7 +1568,8 @@ void amqp_front::save_definitions(bool now)
         {
             durable_q.insert({q->vhost, q->name});
             o += "q " + b64(q->vhost) + " " + b64(q->name) + " " + (q->auto_delete ? "1" : "0") + " " +
-                 b64(encode_table(q->args)) + "\n";
+                 b64(encode_table(q->args)) + " " + b64(q->declarer) + " " + (q->declarer_admin ? "1" : "0") + " " +
+                 b64(std::string_view(reinterpret_cast<const char*>(&q->declarer_peer), sizeof q->declarer_peer)) + "\n";
         }
     for (const auto& b : m_bindings)
     {
@@ -1608,12 +1621,19 @@ void amqp_front::load_definitions()
             x->alternate = a::text_of(x->args, "alternate-exchange");
             m_exchanges[exchange_key(x->vhost, x->name)] = std::move(x);
         }
-        else if (w[0] == "q" && w.size() == 5)
+        else if (w[0] == "q" && (w.size() == 5 || w.size() == 8))
         {
             auto q = std::make_unique<queue>();
-            std::string args;
+            std::string args, peer;
             if (!unb64(w[1], q->vhost) || !unb64(w[2], q->name) || !unb64(w[4], args) || !decode_table(args, q->args))
                 continue;
+            if (w.size() == 8 && unb64(w[5], q->declarer) && unb64(w[7], peer) && peer.size() == sizeof q->declarer_peer)
+            {
+                q->declarer_admin = w[6] == "1";
+                std::memcpy(&q->declarer_peer, peer.data(), sizeof q->declarer_peer);
+            }
+            else
+                q->declarer.clear();
             q->key = queue_key(q->vhost, q->name);
             q->topic = topic_of(q->vhost, q->name);
             q->auto_delete = w[3] == "1";
@@ -1797,7 +1817,9 @@ void amqp_front::content(const std::shared_ptr<aconn>& c, achannel& ch, uint8_t 
         ch.in.have_header = true;
         ch.in.size = h.body_size;
         ch.in.props = std::string(h.props);
-        ch.in.body.reserve(h.body_size);
+        // A frame's worth, not the size the header says: the rest is reserved as it comes, so a header alone (2047
+        // channels of them on a connection) holds no 16 MiB of the broker's for bytes not sent.
+        ch.in.body.reserve(std::min<uint64_t>(h.body_size, c->frame_max));
     }
     else
     {
@@ -2313,8 +2335,16 @@ void amqp_front::dead_letter(queue& q, partition& p, const std::vector<int64_t>&
         const route_result r = route(q.vhost, q.dlx, rk, pr);
         if (!r.routed)
             continue;
+        // Only into the queues the declarer may write, as its own publish to the exchange would be judged.
+        std::vector<std::string> into;
+        for (const auto& key : r.queues)
+            if (const auto t = m_queues.find(key); t != m_queues.end() && !q.declarer.empty() &&
+                may(q.declarer, q.declarer_admin, q.declarer_peer, acl_op::write, t->second->topic))
+                into.push_back(key);
+        if (into.empty())
+            continue;
         ++dead_lettered;
-        enqueue(r.queues, q.dlx, rk, a::encode_properties(pr), m->body, nullptr);
+        enqueue(into, q.dlx, rk, a::encode_properties(pr), m->body, nullptr);
     }
 }
 
