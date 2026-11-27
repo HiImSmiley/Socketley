@@ -7646,6 +7646,18 @@ fsync.
 The guarantee covers a dead process, not a dead machine: a power cut can also
 lose what the kernel had not yet written back.
 .IP
+A record in the middle of a journal that does not read, with whole records
+after it, is one of two things, and the journal of a cache, an idp, a search
+index or a stream is read the same way.
+Where a whole block of zeros lies between them, a power cut kept a later write
+and lost an earlier one: the journal is cut there like a torn end, and the log
+names the file, the byte and how many records behind the hole went with it;
+none of them was on the disk before the lost one.
+Where anything else lies between them, the file is damaged: the runtime does
+not start on it and cuts nothing, and the log names the file, the byte and the
+.B truncate \-s
+that goes on without what follows.
+.IP
 A journal with records written under a different shard count, or a different
 ownership function, refuses the start.
 The cache does not guess at an order for one key's history across two files.
