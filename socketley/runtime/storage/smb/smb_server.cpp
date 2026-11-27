@@ -3696,8 +3696,8 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
                 auto op = std::make_shared<open>(std::move(o));
                 const fs::share sh = si->second.trees.at(tid).share;
                 m_store.open(si->second.who, sh, key, ask,
-                             [this, alive, w, q, op, action, writes, asked, leased, oplock, r](
-                                 fs::fs_err oe, std::shared_ptr<fs::handle> hd, fs::open_got got)
+                             [this, alive, w, q, op, action, writes, asked, leased, oplock, r, sh,
+                              swho = si->second.who](fs::fs_err oe, std::shared_ptr<fs::handle> hd, fs::open_got got)
                 {
                     if (!*alive)
                     {
@@ -3734,7 +3734,21 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
                         }
                     w->last_id = o.id;
                     route_breaks(o);
+                    const std::string skey = o.key, sname = o.stream;
                     keep_open(std::move(o));
+                    // A stream made is one from its CREATE on, empty until written: its file's stream list names it
+                    // while it is open (smbtorture smb2.streams.names lists three it holds open). Its bytes follow at
+                    // its close as before.
+                    if (action == action_created)
+                    {
+                        m_store.write_stream(swho, sh, skey, sname, {}, false, [this, alive, a, r](fs::fs_err we)
+                        {
+                            if (*alive)
+                                r(we == fs::fs_err::ok ? status::success : status_of(we),
+                                  we == fs::fs_err::ok ? build_create(a) : std::string{});
+                        });
+                        return;
+                    }
                     r(status::success, build_create(a));
                 });
             });
