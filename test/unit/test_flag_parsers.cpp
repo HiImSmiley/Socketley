@@ -310,6 +310,15 @@ TEST_CASE("parse_storage_target: a bucket is required unless the caller says not
     // An address names no default bucket, so it needs one either way.
     CHECK_FALSE(parse_storage_target("10.0.0.5:9000", t, why, false));
     CHECK_FALSE(parse_storage_target("https://files.example/", t, why, false));
+    // A host with no path names no bucket, required or not; its scheme's slash is no bucket's.
+    for (const bool required : {true, false})
+    {
+        INFO("bucket_required " << required);
+        CHECK_FALSE(parse_storage_target("https://s3.example.com", t, why, required));
+        CHECK(why.find("names no bucket") != std::string::npos);
+    }
+    CHECK_FALSE(parse_storage_target("https://", t, why));
+    CHECK(why.find("names no storage") != std::string::npos);
     for (const char* bad : {"files/Photos", "files/ab", "files/a_b", "10.0.0.5:9000/UP", "https://files.example/-x-"})
     {
         INFO(bad);

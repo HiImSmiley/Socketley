@@ -43,9 +43,14 @@ bool parse_storage_target(std::string_view entry, storage_target& out, std::stri
     // An address's bucket is after its last slash; a runtime's after its first.
     const size_t slash = addressed ? entry.rfind('/') : entry.find('/');
     std::string_view where = slash == std::string_view::npos ? entry : entry.substr(0, slash);
-    const std::string_view bucket = slash == std::string_view::npos ? std::string_view{} : entry.substr(slash + 1);
+    std::string_view bucket = slash == std::string_view::npos ? std::string_view{} : entry.substr(slash + 1);
+    // https://host with no path: the last slash is the scheme's, so the host is all there is, and it names no bucket
+    // (only "https://" alone names no storage).
     if (addressed && (where.ends_with(":/") || where.ends_with("://")))
-        where = {};
+    {
+        where = slash + 1 < entry.size() ? entry : std::string_view{};
+        bucket = {};
+    }
     if (where.empty() || (bucket.empty() && (bucket_required || slash != std::string_view::npos || addressed)))
     {
         why = "'" + out.name + "' names no " + (where.empty() ? "storage" : "bucket") + example;
