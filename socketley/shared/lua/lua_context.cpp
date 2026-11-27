@@ -5,6 +5,7 @@
 #include "lua_storage_api.h"
 #include "lua_db_api.h"
 #include "lua_search_api.h"
+#include "lua_mesh_api.h"
 #include "lua_idp_api.h"
 #include "lua_mqtt_api.h"
 #include "lua_stream_api.h"
@@ -1260,6 +1261,8 @@ void lua_context::cancel_timers()
         m_db_client->cancel();
     if (m_search_client)
         m_search_client->cancel();
+    if (m_mesh_client)
+        m_mesh_client->cancel();
     if (m_idp_client)
         m_idp_client->cancel();
     if (m_mqtt_client)
@@ -3261,6 +3264,9 @@ void lua_context::register_bindings(runtime_instance* owner)
     if (!m_search_client)
         m_search_client = std::make_unique<lua_search_client>(*this, *owner);
     m_search_client->install(m_lua, sk);
+    if (!m_mesh_client)
+        m_mesh_client = std::make_unique<lua_mesh_client>(*this, *owner);
+    m_mesh_client->install(m_lua, sk);
     if (!m_idp_client)
         m_idp_client = std::make_unique<lua_idp_client>(*this, *owner);
     m_idp_client->install(m_lua, sk);

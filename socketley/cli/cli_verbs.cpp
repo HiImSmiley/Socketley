@@ -154,6 +154,8 @@ constexpr verb verbs[] = {
     {"mesh", "expire", "mesh", shape::name_verb_rest, {}, "expire <node>"},
     {"mesh", "forget", "mesh", shape::name_verb_rest, {}, "forget <node>"},
     {"mesh", "rename", "mesh", shape::name_verb_rest, {}, "rename <node> <name>"},
+    {"mesh", "tag", "mesh", shape::name_verb_rest, {}, "tag <node> <tags>"},
+    {"mesh", "address", "mesh", shape::name_verb_rest, {}, "address <node> <address>"},
     {"mesh", "key", "mesh", shape::name_verb_rest, {},
      "key create [--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>"},
     {"mesh", "member", "mesh", shape::name_verb_rest, {},

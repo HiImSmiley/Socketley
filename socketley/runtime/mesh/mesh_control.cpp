@@ -1,5 +1,6 @@
 #include "mesh_control.h"
 #include "mesh_instance.h"
+#include "mesh_lua.h"
 
 #include <algorithm>
 #include <charconv>
@@ -842,6 +843,17 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         // A tagged node is a server's and does not expire, as a person's device does.
         r.expires = (life == 0 || !tags.empty()) ? 0 : now + static_cast<int64_t>(life);
         r.approved = !m_owner.get_device_approval() || preapproved;
+        // The script's word on a new machine, where it has one.
+        switch (hook_register(m_owner, r.name, r.user, r.tags, block_text(r.v4, false)))
+        {
+            case admission::allow: r.approved = true; break;
+            case admission::pending: r.approved = false; break;
+            case admission::deny:
+                refusal = "the coordination's script (on_mesh_register) refused this machine";
+                audit("node.join.refused", {{"node", r.name}, {"by", r.user}});
+                return w;
+            case admission::as_configured: break;
+        }
         m_reg.nodes.push_back(r);
         n = &m_reg.nodes.back();
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + n->name + "\" of \"" + n->user + "\" joined as " +
@@ -945,6 +957,8 @@ void control_run::upgrade(const std::shared_ptr<http::server_conn>& c, std::stri
         m_front->srv.close_conn(old);
     }
     m_links[w.id] = c;
+    if (const node_record* on = m_reg.node_by_id(w.id); on && w.st == status::registered)
+        hook_event(m_owner, "on_mesh_node", on->name, "online");
     m_disco[w.id] = h.disco_key;
     // The address the link came from with the node's WireGuard port, IPv4's, since a NAT maps that one.
     ip_block at;
@@ -998,6 +1012,8 @@ void control_run::link_gone(link& l)
         {
             m_links.erase(it);
             m_netmap_due = true;
+            if (const node_record* off = m_reg.node_by_id(l.node_id); off && !m_stopped)
+                hook_event(m_owner, "on_mesh_node", off->name, "offline");
         }
     }
 }
@@ -1340,6 +1356,57 @@ std::string control_run::verb(std::vector<std::string_view>& a, bool& ok)
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + std::string(a[1]) + "\" " +
                   (v == "approve" ? "approved" : v == "expire" ? "expired" : "removed")).c_str());
         audit(v == "approve" ? "node.approve" : v == "expire" ? "node.expire" : "node.forget", {{"node", a[1]}, {"by", "admin"}});
+        hook_event(m_owner, "on_mesh_node", a[1], v == "approve" ? "approved" : v == "expire" ? "expired" : "removed");
+        return {};
+    }
+    if (v == "tag" && a.size() == 3)
+    {
+        // tag <node> <tags>: the tags an admin gives a node, `-` for none; a tagged node is a server's and its key
+        // does not run out, an untagged one a person's whose does.
+        node_record* n = m_reg.node_by_name(a[1]);
+        if (!n)
+            return refuse("no node named " + std::string(a[1]));
+        const std::string tags = a[2] == "-" ? std::string() : std::string(a[2]);
+        if (!tags.empty() && !tags_ok(tags))
+            return refuse("tag takes tag:<name>, a comma between each, or - for none");
+        const std::string before = n->tags;
+        n->tags = tags;
+        const uint64_t life = m_owner.get_key_expiry();
+        n->expires = (life == 0 || !tags.empty()) ? 0 : wall::now_sec() + static_cast<int64_t>(life);
+        if (!save(why))
+            return refuse("the registry could not be written: " + why);
+        m_netmap_due = true;
+        audit("node.tag", {{"node", a[1]}, {"tags", tags.empty() ? "-" : tags}, {"before", before}, {"by", "admin"}});
+        return {};
+    }
+    if (v == "address" && a.size() == 3)
+    {
+        // address <node> <address>: an address of the network's range an admin chose, IPv4 or IPv6, nobody else's.
+        node_record* n = m_reg.node_by_name(a[1]);
+        ip_block want;
+        if (!n)
+            return refuse("no node named " + std::string(a[1]));
+        if (!ip_block::parse(a[2], want) || want.bits != (want.family == AF_INET ? 32 : 128))
+            return refuse("address takes one address of the network's range");
+        if (!m_reg.address_free(want, n->id))
+            return refuse(std::string(a[2]) + " is outside the network's range or another's");
+        (want.family == AF_INET ? n->v4 : n->v6) = want;
+        if (!save(why))
+            return refuse("the registry could not be written: " + why);
+        // Its link ends, so it comes back with a welcome that names the new address.
+        if (const auto it = m_links.find(n->id); it != m_links.end())
+            if (const auto c = it->second.lock())
+            {
+                if (auto& l = static_cast<front_conn&>(*c).l)
+                {
+                    l->goaway("its address changed");
+                    flush(*l);
+                }
+                c->keep_alive = false;
+                m_front->srv.close_conn(c);
+            }
+        m_netmap_due = true;
+        audit("node.address", {{"node", a[1]}, {"address", a[2]}, {"by", "admin"}});
         return {};
     }
     if (v == "rename" && a.size() == 3)
@@ -1809,10 +1876,13 @@ void control_run::load_policy()
         if (said != m_policy_error)
             LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the policy " + said +
                       (m_policy.in_force() ? "; the rules before it stay in force" : "")).c_str());
+        if (said != m_policy_error)
+            hook_policy(m_owner, false, said);
         m_policy_error = said;
         return;
     }
     m_policy_error.clear();
+    hook_policy(m_owner, true, {});
     LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the policy " + path + " is in force").c_str());
 }
 
@@ -1841,7 +1911,11 @@ std::string control_run::verb_policy(std::vector<std::string_view>& a, bool& ok)
             return refuse("this coordination reads its rules from --acl " + std::string(m_owner.get_acl()) +
                           "; change that file, or edit the runtime without --acl");
         if (!take_policy(text, why))
+        {
+            hook_policy(m_owner, false, why);
             return refuse(why);
+        }
+        hook_policy(m_owner, true, {});
         if (!replace_file(m_dir + "/policy.hujson", text, durability::data_and_dir, &why, 0600))
             return refuse("the policy is in force but could not be kept: " + why);
         m_policy_from = m_dir + "/policy.hujson";

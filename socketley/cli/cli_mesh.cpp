@@ -189,7 +189,7 @@ int cli_mesh(int argc, char** argv)
         return node_verb(argc, argv);
     std::cout << "usage: socketley mesh join <coordination address> [...], socketley mesh login [<node>], socketley mesh "
                  "status|whois <address>|ping "
-                 "<peer> [--node <runtime>], or socketley <mesh> <verb> for a mesh runtime: nodes, approve, expire, "
-                 "forget, rename, key, member, peers, policy, status, whois\n";
+                 "<peer> [--node <runtime>], or socketley <mesh> <verb> for a mesh runtime: nodes, show, approve, "
+                 "expire, forget, rename, tag, address, key, member, policy, audit, peers, status, whois\n";
     return 1;
 }

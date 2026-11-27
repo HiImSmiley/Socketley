@@ -1,5 +1,6 @@
 #include "mesh_node.h"
 #include "mesh_instance.h"
+#include "mesh_lua.h"
 #include "mesh_registry.h"
 
 #include <algorithm>
@@ -650,6 +651,13 @@ void node_run::message(link&, kind k, std::string& body)
     }
     ++m_c.netmaps;
     if (!replace_file(m_dir + "/netmap", body, durability::none, nullptr, 0600)) {}
+    // A peer that came or went, by its name, for the script.
+    for (const peer_info& now : m.peers)
+        if (std::none_of(m_map.peers.begin(), m_map.peers.end(), [&](const peer_info& x) { return x.id == now.id; }))
+            hook_event(m_owner, "on_mesh_peer", now.name, "up");
+    for (const peer_info& was : m_map.peers)
+        if (std::none_of(m.peers.begin(), m.peers.end(), [&](const peer_info& x) { return x.id == was.id; }))
+            hook_event(m_owner, "on_mesh_peer", was.name, "down");
     m_map = std::move(m);
     m_have_map = true;
     write_whois();
@@ -1650,6 +1658,9 @@ void node_run::disco_tick()
             ps.unanswered = 0;
             ++m_c.directs_lost;
             changed = true;
+            for (const peer_info& x : m_map.peers)
+                if (x.id == id)
+                    hook_event(m_owner, "on_mesh_peer", x.name, "relayed");
         }
         disco::message ping;
         ping.t = disco::type::ping;
@@ -1748,7 +1759,10 @@ void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
             {
                 ps.unanswered = 0;
                 if (!ps.confirmed)
+                {
                     ++m_c.directs_found;
+                    hook_event(m_owner, "on_mesh_peer", p->name, "direct");
+                }
                 ps.confirmed = true;
                 ps.way = way;
                 ps.rtt_us = rtt;
