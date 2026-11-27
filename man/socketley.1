@@ -23269,7 +23269,7 @@ orders     db://shop/orders/%k
 sensors.*  cache://live/stream/%t              from=earliest
 alerts     mqtt://broker/alerts/%k
 audit      stream://archive/audit
-products   search://find/products
+orders     search://find/orders                from=earliest
 chat       server://chat                       attempts=3
 .fi
 .PP
@@ -23287,9 +23287,10 @@ JSON (its value and key as JSON, text or base64, its headers), signed as Standar
 Webhooks with
 .BR secret= ;
 a db rule writes the value when it is a JSON object, else the record; a search
-rule indexes the value, a JSON object, as a document of the index whose id is
-the record's key, and a tombstone deletes that document; a stream rule carries
-the key and headers. Each rule reads each partition the shard
+rule indexes it as one document, its key the id where the value has none, and
+counts it delivered only once the index holds it, a failed task sending it to
+the dead letters; a tombstone deletes the document of the record's key. A stream
+rule carries the key and headers. Each rule reads each partition the shard
 leads one record at a time, from its end, or its start with
 .BR from=earliest ,
 so a partition's order holds, and where it stands is kept in

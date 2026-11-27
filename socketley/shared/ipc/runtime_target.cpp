@@ -217,12 +217,11 @@ bool parse_runtime_target(std::string_view url, const target_rules& rules, runti
     }
     if (scheme == "search" && takes(target_kind::search))
     {
-        // search://<runtime>/<index>: each record a document of the index, a tombstone its deletion.
-        const std::string_view index = take_item(path, '/');
-        if (index.empty() || !path.empty() || index.find_first_of(" \t%") != std::string_view::npos)
+        // An index of a search runtime, each message one document of it (a stream's tombstone its deletion).
+        if (path.empty() || path.find_first_of("/ \t?#") != std::string_view::npos)
             return refuse(form("a search target is search://<runtime>/<index>"));
         out.kind = target_kind::search;
-        out.name = std::string(index);
+        out.name = std::string(path);
         return true;
     }
     if (scheme == "mail" && takes(target_kind::mail))
