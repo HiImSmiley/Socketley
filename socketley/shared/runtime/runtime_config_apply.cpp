@@ -879,6 +879,9 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         if (cfg.mesh_mtu)
             ms.set_mtu(cfg.mesh_mtu);
         ms.set_no_dns(cfg.mesh_no_dns);
+        // A node says a new name or new tags to its coordination with its next link, which it makes at once.
+        ms.set_hostname(cfg.mesh_hostname);
+        ms.set_tags(cfg.mesh_tags);
     }
 
     // A storage quota is read at each put, so it moves under a serving runtime.

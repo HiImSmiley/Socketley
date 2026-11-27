@@ -7,6 +7,7 @@
 #   * the whois file stale: a node that joins, is renamed, tagged or removed not in it within seconds, or left in it
 #   * a file other users read: not 0600
 #   * socketley.mesh answering text a script must parse: nodes and peers not rows by column, whois not a table
+#   * a node's edited name or tags not said to its coordination, or said again at every link over an admin's rename
 #   * what happens in the network not told to --notify-targets: a device that waits, rules refused
 #   * any runtime's script changing a network it names: approve or member_add taken from a server's script
 #   * the coordination's hooks not asked or not told: on_mesh_register's true, false and pending, on_mesh_node,
@@ -220,6 +221,16 @@ check "a node's on_mesh_peer is told of a peer that came" '[ $r -eq 0 ]' "$(grep
 "$BIN" create mesh c --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname cee -p 41697 --no-dns -s >/dev/null 2>&1
 running c running
 in_file " cee "
+
+# ─── a node's own edit of its name and tags, with no policy in force ───
+"$BIN" edit c --hostname sea --tags tag:edited >/dev/null 2>&1
+in_file " sea - tag:edited"; r=$?
+check "a node's edit of --hostname and --tags reaches the coordination and the other nodes' files" '[ $r -eq 0 ] && "$BIN" home nodes | grep -qP "\tsea\t.*\ttag:edited"' \
+    "$("$BIN" home nodes 2>&1); $(cat "$W")"
+"$BIN" home rename sea cee >/dev/null 2>&1
+"$BIN" stop c >/dev/null 2>&1; "$BIN" start c >/dev/null 2>&1
+running c running
+check "a name an admin gave afterwards stays over the node's restart" '"$BIN" home nodes | grep -qP "\tcee\t" && ! "$BIN" home nodes | grep -qP "\tsea\t"' "$("$BIN" home nodes 2>&1)"
 
 # ─── a node that goes ───
 "$BIN" home forget cee >/dev/null 2>&1

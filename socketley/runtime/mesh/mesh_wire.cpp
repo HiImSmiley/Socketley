@@ -179,7 +179,7 @@ bool take_str(std::string_view v, std::string& out, size_t max = 255)
 
 enum hello_field : uint16_t
 {
-    h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route
+    h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key, h_route, h_sets
 };
 enum welcome_field : uint16_t
 {
@@ -220,6 +220,8 @@ std::string encode(const hello& h)
         w.key(h_disco_key, h.disco_key);
     for (const ip_block& r : h.routes)
         w.block(h_route, r);
+    if (h.sets)
+        w.u8(h_sets, h.sets);
     return o;
 }
 
@@ -244,6 +246,7 @@ bool decode(std::string_view b, hello& out)
             case h_hub: ok = take_str(v, out.hub); break;
             case h_wg_port: ok = take_u16(v, out.wg_port); break;
             case h_disco_key: ok = take_key(v, out.disco_key); break;
+            case h_sets: ok = take_u8(v, out.sets); break;
             case h_route:
             {
                 ip_block r;

@@ -166,7 +166,8 @@ node_run::~node_run()
 bool node_run::save_control(std::string& why)
 {
     return replace_file(m_dir + "/control",
-                        "to " + m_to + "\nkey " + key_text(m_control) + "\n" + (m_spent.empty() ? "" : "spent " + m_spent + "\n"),
+                        "to " + m_to + "\nkey " + key_text(m_control) + "\n" + (m_spent.empty() ? "" : "spent " + m_spent + "\n") +
+                            "name " + m_said_name + "\ntags " + m_said_tags + "\n",
                         durability::data_and_dir, &why, 0600);
 }
 
@@ -214,6 +215,10 @@ bool node_run::start(std::string& why)
             }
             else if (line.starts_with("spent "))
                 m_spent = std::string(line.substr(6));
+            else if (line.starts_with("name "))
+                m_said_name = std::string(line.substr(5));
+            else if (line.starts_with("tags "))
+                m_said_tags = std::string(line.substr(5));
         }
     }
     const std::string_view cred = m_owner.get_join();
@@ -459,6 +464,10 @@ void node_run::tick()
     }
     m_dns.tick(wall::now_ms());
     tend_dns();
+    // An edit's --hostname or --tags: the node says them to the coordination with a new link.
+    if (m_link && m_state == state::running &&
+        (m_owner.get_hostname() != m_asked_name || m_owner.get_tags() != m_asked_tags) && m_dial)
+        m_dial->close();
     // An edit's --mtu, set on the interface that is there.
     if (m_ifindex && m_mtu_set && m_mtu_set != m_owner.get_mtu() && !m_passing)
         reconcile();
@@ -533,6 +542,13 @@ void node_run::dial()
         h.os = std::string(u.sysname) + " " + u.release;
     h.tags = std::string(m_owner.get_tags());
     h.hub = std::string(m_owner.get_hub());
+    // A name or tags an edit set since the coordination last took this node's: asked for anew.
+    m_asked_name = std::string(m_owner.get_hostname());
+    m_asked_tags = std::string(m_owner.get_tags());
+    if (!m_asked_name.empty() && m_asked_name != m_said_name)
+        h.sets |= 1;
+    if (m_asked_tags != m_said_tags)
+        h.sets |= 2;
     h.routes = m_advertised;
     h.wg_port = m_port;
     h.disco_key = m_disco.pub;
@@ -590,6 +606,14 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
                 ", a mesh node of this machine: one of the two networks needs other --prefixes";
         LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": " + m_why).c_str());
         ::unlink((m_dir + "/whois").c_str());
+    }
+    // What the coordination has taken of this node's name and tags, so only an edit of them is asked for again.
+    if (w.st != status::refused && (m_said_name != m_asked_name || m_said_tags != m_asked_tags))
+    {
+        m_said_name = m_asked_name;
+        m_said_tags = m_asked_tags;
+        std::string kept;
+        if (!first && !save_control(kept)) {}
     }
     // The credential is spent; from here the machine key is what the coordination knows this node by.
     if (first)

@@ -865,6 +865,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     w.prefix6 = m_reg.prefix6;
     const int64_t now = wall::now_sec();
     node_record* n = m_reg.node_by_machine(machine);
+    const bool fresh = n == nullptr;
     // What a node says of itself goes into the registry and into members' configurations: a hub that is a host:port
     // and nothing else, and a WireGuard key no other node, member or this coordination holds.
     if (!h.hub.empty() && !wg::is_endpoint(h.hub))
@@ -1022,6 +1023,35 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     {
         refusal = "the node's key expired; sign in again with `socketley mesh login`";
         return w;
+    }
+    // A node the coordination knows asks for another name or other tags only where its operator set them anew.
+    if (!fresh && (h.sets & 1) && !h.hostname.empty() && label_of(h.hostname) != n->name)
+    {
+        const std::string before = n->name;
+        n->name = m_reg.free_name(h.hostname, n->id);
+        audit("node.rename", {{"node", before}, {"to", n->name}, {"by", before}});
+    }
+    if (!fresh && (h.sets & 2) && h.tags != n->tags)
+    {
+        if (!h.tags.empty() && !tags_ok(h.tags))
+        {
+            refusal = "the tags are not tag:<name>, a comma between each";
+            return w;
+        }
+        for (std::string_view list = h.tags; !list.empty();)
+        {
+            const std::string_view t = trim_blanks(take_item(list));
+            if (t.empty() || ("," + n->tags + ",").find("," + std::string(t) + ",") != std::string::npos)
+                continue;
+            if (!m_policy.may_own(t, n->user, who()))
+            {
+                refusal = "the policy's tagOwners do not let \"" + n->user + "\" give a node " + std::string(t);
+                return w;
+            }
+        }
+        audit("node.tag", {{"node", n->name}, {"tags", h.tags.empty() ? "-" : h.tags}, {"before", n->tags}, {"by", n->name}});
+        n->tags = h.tags;
+        n->expires = (life == 0 || !n->tags.empty()) ? 0 : now + static_cast<int64_t>(life);
     }
     n->node = h.node_key;
     n->hub = h.hub;

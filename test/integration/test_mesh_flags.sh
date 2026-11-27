@@ -11,7 +11,7 @@
 #   * a flag lost when the daemon starts again
 #   * --test making the runtime it only checks
 #   * an ephemeral key's node kept for ever, forgotten while it runs, or its address held back from the next run
-#   * an edit of --key-expiry, --device-approval, --acl, --mtu or --no-dns needing a restart, or one of another flag
+#   * an edit of --key-expiry, --device-approval, --acl, --mtu, --no-dns, --hostname or --tags needing a restart, or one of another flag
 #     taken by a running runtime that would not act on it
 set -u
 
@@ -154,8 +154,21 @@ mtu=""
 for _ in $(seq 1 50); do ip link show sl-flags | grep -q "mtu 1400" && mtu=1 && break; sleep 0.1; done
 check "--mtu is taken by a running node: its interface has it" '[ "$rc" -eq 0 ] && [ -n "$mtu" ]' "rc $rc: $out; $(ip link show sl-flags 2>&1 | head -1)"
 check "with the worker it had" '[ "$(pid_of n)" = "$NP" ]' "$NP -> $(pid_of n)"
-out=$("$BIN" edit n --hostname other 2>&1); rc=$?
-check "--hostname is not" '[ "$rc" -ne 0 ] && [[ "$out" == *"changes a mesh runtime when it starts"* ]]' "rc $rc: $out"
+out=$("$BIN" edit n --hostname renamed 2>&1); rc=$?
+named=""
+for _ in $(seq 1 100); do "$BIN" home nodes | grep -qP "\trenamed\t" && named=1 && break; sleep 0.1; done
+check "--hostname is taken by a running node: the coordination knows it by the new name" '[ "$rc" -eq 0 ] && [ -n "$named" ] && ! "$BIN" home nodes | grep -qP "\tflagged\t"' \
+    "rc $rc: $out; $("$BIN" home nodes 2>&1)"
+check "with the worker it had" '[ "$(pid_of n)" = "$NP" ]' "$NP -> $(pid_of n)"
+out=$("$BIN" edit n --tags tag:lab,tag:nobody 2>&1); rc=$?
+why=""
+for _ in $(seq 1 100); do why=$("$BIN" n peers 2>/dev/null | head -1); [[ "$why" == *"tagOwners do not let"* ]] && break; sleep 0.1; done
+check "--tags is taken too: a tag the rules give nobody is refused by the coordination, which says so" '[ "$rc" -eq 0 ] && [[ "$why" == *"tagOwners do not let"*"tag:nobody"* ]]' "rc $rc: $out; $why"
+"$BIN" edit n --tags tag:lab >/dev/null 2>&1
+running n; r=$?
+check "and the tags it had let it back in" '[ $r -eq 0 ]' "$("$BIN" n peers 2>&1 | head -1)"
+out=$("$BIN" edit n --interface sl-other 2>&1); rc=$?
+check "--interface is not: the edit says a restart takes it" '[ "$rc" -ne 0 ] && [[ "$out" == *"changes a mesh runtime when it starts"* ]]' "rc $rc: $out"
 # A node that told resolved, given --no-dns: what it told is taken back.
 K3=$("$BIN" home key create --preapproved 2>&1)
 "$BIN" create mesh m3 --mode node --to "http://127.0.0.1:$PC" --join "$K3" --hostname third -p 41683 -s >/dev/null 2>&1

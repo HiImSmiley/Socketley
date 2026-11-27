@@ -7466,10 +7466,11 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                 {
                     // A mesh runtime reads its settings when it starts, as a tunnel does, but those its run looks at
                     // each time it needs them: the rules' file, how long a key holds and whether a device waits for
-                    // an admin at a coordination; the interface's MTU and whether resolved is told at a node.
+                    // an admin at a coordination; the interface's MTU, whether resolved is told, and the name and tags
+                    // it asks the coordination for at a node.
                     static constexpr uint32_t live_flags[] = {fnv1a("--acl"), fnv1a("--key-expiry"),
                                                               fnv1a("--device-approval"), fnv1a("--mtu"),
-                                                              fnv1a("--no-dns")};
+                                                              fnv1a("--no-dns"), fnv1a("--hostname"), fnv1a("--tags")};
                     if (std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags) &&
                         refused_at_start("a mesh runtime", pa.args[i]))
                         return 1;

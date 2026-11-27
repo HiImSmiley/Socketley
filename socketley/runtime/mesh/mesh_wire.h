@@ -56,6 +56,9 @@ struct hello
     noise::key disco_key{};
     // The prefixes behind it that it offers to route (--advertise-routes).
     std::vector<ip_block> routes;
+    // What its operator set anew since it was last taken: its name (1), its tags (2). A node the coordination knows
+    // keeps the name and tags it has, whatever its hello says, but for these.
+    uint8_t sets{0};
 };
 
 struct welcome
