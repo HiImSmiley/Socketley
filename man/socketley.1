@@ -599,6 +599,15 @@ is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail
 .I name
 is a unique identifier for the runtime.
 .IP
+No flag and no value holds a control character: a line break, a carriage
+return, an escape.
+.BR create ", " edit " and " import
+refuse one and name the flag or the field, since a value is written into a line
+of something else: a zone's record, a request, a cookie.
+An mcp runtime's
+.B \-\-instructions
+alone keeps its line breaks.
+.IP
 With
 .B \-s
 and a
@@ -1795,6 +1804,17 @@ The same as
 .BI "search\-repartition " "search index partitions"
 The same as
 \fIsearch\fB repartition \fIindex partitions\fR.
+.IP
+The three start the index's task and ask after it until it is done, so the
+daemon answers every other command meanwhile, however long the task takes.
+Sent to the control socket by hand, each answers
+.BI "task " n
+at once, and
+.BI "search\-task " "search n"
+answers
+.BR running ,
+.B done
+or the task's error.
 .TP
 .IB mail " reindex \fR[\fIuser\fR]"
 .TQ
@@ -2586,6 +2606,19 @@ Alias:
 .BI "export " dir
 Writes this daemon's setup as Lua into
 .IR dir .
+.IP
+A runtime's file holds what
+.B show
+prints of it, its
+.BR master_pw ,
+.B secret_key
+and
+.B join
+among it, so
+.B config.lua
+and each file under
+.B runtimes/
+are written for their owner alone (mode 0600), as a runtime's state file is.
 .IP
 The output is
 .BR config.lua ,
@@ -6974,6 +7007,7 @@ are accepted
 .TP
 .BI "\-\-health\-path " "path"
 The path that HTTP health checks request.
+It begins with a slash and holds no space.
 Default:
 .BR /health .
 Used only when
@@ -23926,6 +23960,13 @@ stops before it.
 .B \-\-group
 starts at the group's committed offsets and commits what was printed, refused
 while Kafka clients are members of it.
+One command to the daemon answers at most 2000 records or 4 MiB; for a larger
+.B \-\-count
+the command line asks again from where the last answer ended, as it does with
+.BR \-\-follow .
+.BR replay " and " dlq
+copy and list in rounds of 2000 records the same way, so no command holds the
+daemon for the length of a topic.
 .B \-\-print
 puts the partition and offset, the time, the key and the headers before each
 raw value, tab\-separated.
