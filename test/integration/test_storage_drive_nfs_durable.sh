@@ -88,10 +88,6 @@ mount_nfs() {
 }
 mount_nfs
 stat_sum() { "$BIN" stats nfsdur 2>&1 | awk -F: -v k="$1" '$1 == k {n += $2} END {print n + 0}'; }
-# A worker publishes its stats every 250 ms (worker_proto::stats_interval_ms): a counter is waited for, up to 5 s.
-stat_past() {   # stat_past KEY N: yes once KEY's sum passes N
-    for _ in $(seq 1 50); do [ "$(stat_sum "$1")" -gt "$2" ] && { echo yes; return; }; sleep 0.1; done
-}
 etag_of() { s3 "$ANN" -I "$U/fotos/$1" | tr -d '\r"' | awk -F': ' 'tolower($1) == "etag" {print $2}'; }
 
 # Writes and an fsync (the client's COMMIT) of a file held open by a process that waits for `go` to close it.
@@ -124,9 +120,9 @@ s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/a.bin.want" "$U/fotos/a.bin"
 j0=$(stat_sum share_durable_journaled); h0=$(stat_sum share_durable_held)
 hold_written a.bin
 # The client's fsync is a COMMIT, or its small writes FILE_SYNC each: one append or more, no version.
-check "the COMMIT made the bytes durable in a journal, no version" "$(stat_past share_durable_journaled "$j0")" yes
+check "the COMMIT made the bytes durable in a journal, no version" "$([ "$(stat_sum share_durable_journaled)" -gt "$j0" ] && echo yes)" yes
 check "S3 reads the new bytes while the file is open" "$(s3 "$ANN" "$U/fotos/a.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/a.bin.want")"
-check "having waited for their version" "$(stat_past share_durable_held "$h0")" yes
+check "having waited for their version" "$([ "$(stat_sum share_durable_held)" -gt "$h0" ] && echo yes)" yes
 check "and HEAD gives the drive's ETag of them" "$(etag_of a.bin)" "$(drive_etag "$T/a.bin.want")"
 smb "$ANN" fotos SMB3 "get a.bin $T/a.smb" >/dev/null
 check "SMB reads them too" "$(sha "$T/a.smb")" "$(sha "$T/a.bin.want")"

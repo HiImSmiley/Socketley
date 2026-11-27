@@ -121,13 +121,7 @@ PY
     PYPID=$!
     for _ in $(seq 1 300); do [ -e "$T/ready" ] && break; sleep 0.1; done
     # Summed: stats gives a block for each of the runtime's workers.
-    # A worker publishes its stats every 250 ms (worker_proto::stats_interval_ms): at N = 5 they are waited for, up
-    # to 5 s, until they count the flushes.
-    for _ in $(seq 1 50); do
-        in_place=$("$BIN" stats crashlz 2>&1 | awk -F: '$1 == "share_commits_in_place" {n += $2} END {print n + 0}')
-        [ "$N" != 5 ] || [ "${in_place:-0}" -ge 2 ] && break
-        sleep 0.1
-    done
+    in_place=$("$BIN" stats crashlz 2>&1 | awk -F: '$1 == "share_commits_in_place" {n += $2} END {print n + 0}')
     # The other commit ways, named where the flushes were not commits in place.
     ways=$("$BIN" stats crashlz 2>&1 | awk -F: '$1 ~ /^share_(commits|rename)_/ && $2 + 0 > 0 {printf "%s=%d ", $1, $2}')
     power_off
