@@ -12,7 +12,7 @@
 namespace socketley::stream::node_frame
 {
 
-// The greeting's parts: the speaking node's name, its nonce and the HMAC over both names and the nonce.
+// The greeting's parts: the speaking node's name, its nonce and the HMAC over both names, the nonce and the challenge.
 constexpr size_t nonce_size = 16, mac_size = 32;
 struct greeting
 {

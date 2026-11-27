@@ -274,6 +274,11 @@ void stream_cluster::on_cqe(struct io_uring_cqe* cqe)
             socket_tuning::keepalive_dead_peer(l->fd);
             l->token = m_loop.register_owner(l.get());
             link* raw = l.get();
+            // This link's challenge, which its greeting must sign: one recorded from another link answers none.
+            std::string challenge(node_frame::nonce_size, '\0');
+            socketley::random_bytes(challenge.data(), challenge.size());
+            l->queue = ipc_frame::encode("C" + challenge);
+            m_challenge[raw] = std::move(challenge);
             m_in.push_back(std::move(l));
             raw->begin();
         }
@@ -305,7 +310,8 @@ void stream_cluster::dial(const cluster_node& n)
     if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
     socket_tuning::keepalive_dead_peer(l->fd);
     l->token = m_loop.register_owner(l.get());
-    l->queue = ipc_frame::encode("H" + greeting(n.name));
+    // It greets once the node it called has sent its challenge, so it reads.
+    l->answered = true;
     l->conn_req = io_request{l.get(), nullptr, l->fd, 0, op_connect};
     link* raw = l.get();
     if (!m_loop.submit_connect(l->fd, reinterpret_cast<sockaddr*>(&l->sa), l->salen, &l->conn_req))
@@ -340,20 +346,28 @@ stream_cluster::link* stream_cluster::to_node(uint32_t number)
 
 void stream_cluster::send(link& l, char tag, std::string_view body)
 {
-    if (l.queue.size() + body.size() > outbound_cap)
-        return;
     std::string payload(1, tag);
     payload.append(body);
+    // Before its greeting a link sends nothing else: what is meant for it waits and follows the greeting.
+    if (l.outbound && !l.hello_seen)
+    {
+        std::string& held = m_held[&l];
+        if (held.size() + body.size() <= outbound_cap)
+            held += ipc_frame::encode(payload);
+        return;
+    }
+    if (l.queue.size() + body.size() > outbound_cap)
+        return;
     l.queue += ipc_frame::encode(payload);
     l.flush();
 }
 
-std::string stream_cluster::greeting(const std::string& to) const
+std::string stream_cluster::greeting(const std::string& to, std::string_view challenge) const
 {
-    std::string nonce(16, '\0');
+    std::string nonce(node_frame::nonce_size, '\0');
     socketley::random_bytes(nonce.data(), nonce.size());
-    const std::string mac =
-        socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + m_self->name + "|" + to + "|" + nonce);
+    const std::string mac = socketley::crypto::hmac_sha256(
+        m_nodes.secret, "socketley-stream-node|" + m_self->name + "|" + to + "|" + nonce + "|" + std::string(challenge));
     return node_frame::encode_greeting(m_self->name, nonce, mac);
 }
 
@@ -368,8 +382,12 @@ bool stream_cluster::check_greeting(link& l, std::string_view body)
     if (!n || n->number == m_self->number || m_run.node_removed(n->number))
         return false;
     const std::string_view nonce = g.nonce, mac = g.mac;
-    const std::string want =
-        socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + name + "|" + m_self->name + "|" + std::string(nonce));
+    const auto challenge = m_challenge.find(&l);
+    if (challenge == m_challenge.end())
+        return false;
+    const std::string want = socketley::crypto::hmac_sha256(
+        m_nodes.secret,
+        "socketley-stream-node|" + name + "|" + m_self->name + "|" + std::string(nonce) + "|" + challenge->second);
     if (!socketley::crypto::secure_equal(want, mac))
     {
         LOG_WARN(("stream " + std::string(m_run.m_owner.get_name()) + ": a link said it is node " + name +
@@ -388,6 +406,21 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
         return false;
     const char tag = payload.front();
     const std::string_view body = payload.substr(1);
+    if (l.outbound)
+    {
+        // The called node's challenge, once: signed into the greeting, and what waited for the link goes after it.
+        if (tag != 'C' || l.hello_seen || body.size() != node_frame::nonce_size)
+            return false;
+        l.hello_seen = true;
+        l.queue = ipc_frame::encode("H" + greeting(l.name, body));
+        if (auto held = m_held.find(&l); held != m_held.end())
+        {
+            l.queue += held->second;
+            m_held.erase(held);
+        }
+        l.flush();
+        return true;
+    }
     if (!l.hello_seen)
         return tag == 'H' && check_greeting(l, body);
     switch (tag)
@@ -477,6 +510,8 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
 
 void stream_cluster::on_link_dead(link* l)
 {
+    m_challenge.erase(l);
+    m_held.erase(l);
     for (auto it = m_in.begin(); it != m_in.end(); ++it)
         if (it->get() == l)
         {

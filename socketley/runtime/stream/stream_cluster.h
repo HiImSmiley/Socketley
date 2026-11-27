@@ -6,11 +6,13 @@
 //
 // The node link: TLS when the nodes file gives the node a ca= (this node's --cert and --key presented), otherwise
 // cleartext, which only an address that is not public may use (loopback, a private network, a mesh address). Every link
-// opens with a greeting signed with the file's key: HMAC-SHA256 over the speaking and the spoken-to node's names and a
-// fresh nonce, so a node that does not hold the key is nobody, and the key never crosses.
+// opens with the called node's challenge and the caller's greeting signed with the file's key: HMAC-SHA256 over the
+// speaking and the spoken-to node's names, a fresh nonce and that challenge, so a node that does not hold the key is
+// nobody, the key never crosses, and a greeting read off one link opens no other.
 //
 // Frames, each a tag and its body inside the daemon's IPC framing:
-//   'H' name '\0' nonce(16) mac(32)    the greeting, first on every link
+//   'C' nonce(16)                      the called node's challenge, the first and only frame it sends on a link
+//   'H' name '\0' nonce(16) mac(32)    the greeting, the caller's first frame, after the challenge
 //   'R' <raft wire message>            Raft between the controller's members
 //   'P' u64 cookie, record             a record for the controller, sent to its leader by a node that is not
 //   'p' u64 cookie, u8 ok              its answer, once the record is committed (or it is refused)
@@ -135,7 +137,10 @@ private:
     void arm_accept();
     void send(link& l, char tag, std::string_view body);
     link* to_node(uint32_t number);
-    std::string greeting(const std::string& to) const;
+    std::string greeting(const std::string& to, std::string_view challenge) const;
+    // The challenge each inbound link was sent, and what an outbound one is to send once it has greeted.
+    std::map<const link*, std::string> m_challenge;
+    std::map<const link*, std::string> m_held;
     bool check_greeting(link& l, std::string_view body);
     void on_raft_send(const raft::message& m);
     void applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed);
