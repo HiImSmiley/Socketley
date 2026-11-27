@@ -5518,8 +5518,16 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
                 break;
             if (!old.empty() && !name.empty())
             {
-                got.emplace_back(action_renamed_old, old);
-                got.emplace_back(action_renamed_new, name);
+                // Within one folder the old name and the new; between two a removal there and an arrival here, as
+                // Windows tells a tree's watch (smbtorture smb2.notify.rec).
+                const auto parent = [](const std::string& n)
+                {
+                    const size_t slash = n.rfind('/');
+                    return slash == std::string::npos ? std::string{} : n.substr(0, slash);
+                };
+                const bool moved = parent(old) != parent(name);
+                got.emplace_back(moved ? action_removed : action_renamed_old, old);
+                got.emplace_back(moved ? action_added : action_renamed_new, name);
             }
             else if (!name.empty())
                 got.emplace_back(action_added, name);
