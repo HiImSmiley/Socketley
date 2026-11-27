@@ -1402,7 +1402,7 @@ sudo socketley daemon --fast-lo trust &  # only if no local reader splices
 
 #### `daemon --name name [--cluster dir]`
 
-Configure the running daemon for cluster mode. These flags are sent as IPC commands to the daemon that is already running (the daemon is started automatically if it is not running). **--name** sets the daemon's identity in the cluster. **--cluster** enables cluster discovery in the given shared directory (see **CLUSTER MODE**). The name can be changed at any time. If cluster mode is active, the daemon republishes its cluster file under the new name.
+Configure the running daemon for cluster mode. These flags are sent as IPC commands to the daemon that is already running (the daemon is started automatically if it is not running). **--name** sets the daemon's identity in the cluster. **--cluster** enables cluster discovery in the given shared directory (see **CLUSTER MODE**). A node's file there is read to 4 MiB at most, and the file of a node that wrote none for an hour is removed. The name can be changed at any time. If cluster mode is active, the daemon republishes its cluster file under the new name.
 
 ```
 socketley daemon --name node1 --cluster /shared/cluster
@@ -1621,6 +1621,8 @@ With it, **socketley send** *name message* is answered as by the program, with i
 
 Display runtime statistics, including total connections, messages processed, bytes in/out, and type-specific counters. Accepts multiple names, glob patterns, or a mix. With *, shows stats for all runtimes.
 
+The figures are asked of the runtime's worker processes when the command is given, so what a client changed a moment before is in the answer; the same holds for **ps --json**. A worker that does not answer within a tenth of a second is read from what it last published, and the answer then holds **figures_age_ms:***n*, the milliseconds since it did.
+
 The **cpus** field describes how the runtime's I/O is running, not what it has done. It is read from the ring itself rather than from the requested setting, because a cpuset can refuse the pinning, and nobody can debug a runtime whose real CPU set cannot be read back. These fields need a note:
 
 #### `cpus`
@@ -1679,7 +1681,7 @@ socketley auth user import ui
 
 #### `login idp [--client id]` / `logout idp`
 
-Sign a person in to an **idp** runtime, on this machine or another, with the device grant (RFC 8628), or sign them out. **login** prints an address and a code to approve there. It then waits until a browser signed in as that person approves the code. The approval page names the application that is asking and what approving it grants. For a client marked **ssh** under **--ssh-ca**, the page says that the client gets SSH certificates (as root for an admin), and asks for the password again, or for the code if the second step is on. **login** keeps the tokens in *~/.config/socketley/tokens/* (0600). From there, **ssh-cert** and **tunnel** act as that person, and refresh the access token when it expires. The client is **socketley** unless **--client** names another. The provider allows the grant only to a client marked **device** in its **--clients**. **logout** forgets the tokens. A refused or expired code makes the command exit 1.
+Sign a person in to an **idp** runtime, on this machine or another, with the device grant (RFC 8628), or sign them out. **login** prints an address and a code to approve there. It then waits until a browser signed in as that person approves the code. An idp is reached over https; an address given as http:// is taken only for this machine, and so are the endpoints the idp names, since the code and the tokens would cross the network in the clear. The approval page names the application that is asking and what approving it grants. For a client marked **ssh** under **--ssh-ca**, the page says that the client gets SSH certificates (as root for an admin), and asks for the password again, or for the code if the second step is on. **login** keeps the tokens in *~/.config/socketley/tokens/* (0600). From there, **ssh-cert** and **tunnel** act as that person, and refresh the access token when it expires. The client is **socketley** unless **--client** names another. The provider allows the grant only to a client marked **device** in its **--clients**. **logout** forgets the tokens. A refused or expired code makes the command exit 1.
 
 ```
 socketley login auth.example.com
@@ -6667,7 +6669,7 @@ sudo socketley daemon --fast-lo trust &  # only if no local reader splices
 
 ### `daemon --name name [--cluster dir]`
 
-Configure the running daemon for cluster mode. These flags are sent as IPC commands to the daemon that is already running (the daemon is started automatically if it is not running). **--name** sets the daemon's identity in the cluster. **--cluster** enables cluster discovery in the given shared directory (see **CLUSTER MODE**). The name can be changed at any time. If cluster mode is active, the daemon republishes its cluster file under the new name.
+Configure the running daemon for cluster mode. These flags are sent as IPC commands to the daemon that is already running (the daemon is started automatically if it is not running). **--name** sets the daemon's identity in the cluster. **--cluster** enables cluster discovery in the given shared directory (see **CLUSTER MODE**). A node's file there is read to 4 MiB at most, and the file of a node that wrote none for an hour is removed. The name can be changed at any time. If cluster mode is active, the daemon republishes its cluster file under the new name.
 
 ```
 socketley daemon --name node1 --cluster /shared/cluster
@@ -6886,6 +6888,8 @@ With it, **socketley send** *name message* is answered as by the program, with i
 
 Display runtime statistics, including total connections, messages processed, bytes in/out, and type-specific counters. Accepts multiple names, glob patterns, or a mix. With *, shows stats for all runtimes.
 
+The figures are asked of the runtime's worker processes when the command is given, so what a client changed a moment before is in the answer; the same holds for **ps --json**. A worker that does not answer within a tenth of a second is read from what it last published, and the answer then holds **figures_age_ms:***n*, the milliseconds since it did.
+
 The **cpus** field describes how the runtime's I/O is running, not what it has done. It is read from the ring itself rather than from the requested setting, because a cpuset can refuse the pinning, and nobody can debug a runtime whose real CPU set cannot be read back. These fields need a note:
 
 ### `cpus`
@@ -6944,7 +6948,7 @@ socketley auth user import ui
 
 ### `login idp [--client id]` / `logout idp`
 
-Sign a person in to an **idp** runtime, on this machine or another, with the device grant (RFC 8628), or sign them out. **login** prints an address and a code to approve there. It then waits until a browser signed in as that person approves the code. The approval page names the application that is asking and what approving it grants. For a client marked **ssh** under **--ssh-ca**, the page says that the client gets SSH certificates (as root for an admin), and asks for the password again, or for the code if the second step is on. **login** keeps the tokens in *~/.config/socketley/tokens/* (0600). From there, **ssh-cert** and **tunnel** act as that person, and refresh the access token when it expires. The client is **socketley** unless **--client** names another. The provider allows the grant only to a client marked **device** in its **--clients**. **logout** forgets the tokens. A refused or expired code makes the command exit 1.
+Sign a person in to an **idp** runtime, on this machine or another, with the device grant (RFC 8628), or sign them out. **login** prints an address and a code to approve there. It then waits until a browser signed in as that person approves the code. An idp is reached over https; an address given as http:// is taken only for this machine, and so are the endpoints the idp names, since the code and the tokens would cross the network in the clear. The approval page names the application that is asking and what approving it grants. For a client marked **ssh** under **--ssh-ca**, the page says that the client gets SSH certificates (as root for an admin), and asks for the password again, or for the code if the second step is on. **login** keeps the tokens in *~/.config/socketley/tokens/* (0600). From there, **ssh-cert** and **tunnel** act as that person, and refresh the access token when it expires. The client is **socketley** unless **--client** names another. The provider allows the grant only to a client marked **device** in its **--clients**. **logout** forgets the tokens. A refused or expired code makes the command exit 1.
 
 ```
 socketley login auth.example.com
