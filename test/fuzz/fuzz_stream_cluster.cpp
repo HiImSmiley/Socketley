@@ -231,7 +231,7 @@ void frame(std::string_view in)
         {
             nf::kafka_ask k;
             if (nf::decode_kafka_ask(body, k))
-                FUZZ_CHECK(nf::encode_kafka_ask(k.cookie, k.principal, k.admin, k.frame) == body, "a Kafka ask reads two ways");
+                FUZZ_CHECK(nf::encode_kafka_ask(k.cookie, k.principal, k.admin, k.address, k.frame) == body, "a Kafka ask reads two ways");
             break;
         }
         case 4:

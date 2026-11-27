@@ -981,7 +981,9 @@ private:
     // Shard 0's node link and controller, in a cluster.
     std::unique_ptr<stream_cluster> m_cluster;
     // A client's request another node's shard 0 handed this one (the controller's node), its answer to `done`.
-    void serve_for_node(std::string principal, bool admin, std::string frame, std::function<void(bool, std::string_view)> done);
+    // `peer` is the client's address there, which an --acl rule naming a host is judged by.
+    void serve_for_node(std::string principal, bool admin, const sockaddr_storage& peer, std::string frame,
+                        std::function<void(bool, std::string_view)> done);
     // A stream command run here for another node, its answer to `done`.
     void run_verb_local(std::string payload, std::function<void(bool, std::string_view)> done);
     // A frame of the replication between nodes; false ends the link.

@@ -434,13 +434,14 @@ bool stream_run::start(std::string& why)
     return true;
 }
 
-void stream_run::serve_for_node(std::string principal, bool admin, std::string frame,
+void stream_run::serve_for_node(std::string principal, bool admin, const sockaddr_storage& peer, std::string frame,
                                 std::function<void(bool, std::string_view)> done)
 {
     auto c = std::make_shared<kconn>();
     c->authed = true;
     c->forwarded = true;
     c->from_node = true;
+    c->peer = peer;
     c->principal = std::move(principal);
     split_groups(c->principal, c->groups);
     c->admin = admin;

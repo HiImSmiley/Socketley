@@ -4,8 +4,11 @@
 // A body that does not read whole -- short, a length past its end, bytes over -- is refused.
 #include <charconv>
 #include <cstdint>
+#include <cstring>
+#include <netinet/in.h>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 
 #include "../../shared/util/byte_codec.h"
 
@@ -71,21 +74,25 @@ inline bool decode_verdict(std::string_view body, uint64_t& cookie, bool& ok)
     return r.u64(cookie) && r.flag(ok) && r.left() == 0;
 }
 
-// 'K': a client's Kafka request, its principal and whether it administers, run at the controller's node.
+// 'K': a client's Kafka request, its principal, whether it administers and the address it came from (4 or 16 bytes,
+// none when it has none), run at the controller's node.
 struct kafka_ask
 {
     uint64_t cookie{0};
     std::string principal;
     bool admin{false};
+    std::string address;
     std::string frame;
 };
 
-inline std::string encode_kafka_ask(uint64_t cookie, std::string_view principal, bool admin, std::string_view frame)
+inline std::string encode_kafka_ask(uint64_t cookie, std::string_view principal, bool admin, std::string_view address,
+                                    std::string_view frame)
 {
     socketley::bytes::writer w;
     w.u64(cookie);
     w.bytes(principal);
     w.flag(admin);
+    w.bytes(address);
     w.bytes(frame);
     return w.take();
 }
@@ -93,8 +100,37 @@ inline std::string encode_kafka_ask(uint64_t cookie, std::string_view principal,
 inline bool decode_kafka_ask(std::string_view body, kafka_ask& k)
 {
     socketley::bytes::reader r(body);
-    return r.u64(k.cookie) && r.bytes(k.principal, principal_cap) && r.flag(k.admin) && r.bytes(k.frame, payload_cap) &&
+    return r.u64(k.cookie) && r.bytes(k.principal, principal_cap) && r.flag(k.admin) && r.bytes(k.address, 16) &&
+           (k.address.empty() || k.address.size() == 4 || k.address.size() == 16) && r.bytes(k.frame, payload_cap) &&
            r.left() == 0;
+}
+
+// A client's address as 'K' carries it, and back: an --acl rule that names a host is judged at the controller's node.
+inline std::string address_bytes(const sockaddr_storage& peer)
+{
+    if (peer.ss_family == AF_INET)
+        return std::string(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4);
+    if (peer.ss_family == AF_INET6)
+        return std::string(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16);
+    return {};
+}
+
+inline sockaddr_storage address_of(std::string_view bytes)
+{
+    sockaddr_storage out{};
+    if (bytes.size() == 4)
+    {
+        auto& v4 = reinterpret_cast<sockaddr_in&>(out);
+        v4.sin_family = AF_INET;
+        std::memcpy(&v4.sin_addr, bytes.data(), 4);
+    }
+    else if (bytes.size() == 16)
+    {
+        auto& v6 = reinterpret_cast<sockaddr_in6&>(out);
+        v6.sin6_family = AF_INET6;
+        std::memcpy(&v6.sin6_addr, bytes.data(), 16);
+    }
+    return out;
 }
 
 // 'B' "<node> <sent ms>", 'b' "<sent ms> <0|1 fenced> [<commit>]", 'S' "<node>": the heartbeat, its answer (with the
