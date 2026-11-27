@@ -293,6 +293,41 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+- **A Sieve script's answers and notices go from the user's own address**: `vacation :from` and `notify :from` took
+  any address that could be read, and the runtime sent the answer or the notice from it and signed it as its domain's,
+  so any account could write as any other of the runtime's addresses, to whomever a notice's `mailto:` named. A
+  `:from` now stands only where it is an address of the user's (their own, one at each `--mail-domain`, an alias that
+  comes to them); otherwise the mail goes from their own address and the log says so.
+- **DANE holds while a domain's exchangers are asked again**: a mail runtime asks a domain's MX records again after
+  an hour, and until the answer came it took the domain as unsigned and connected to the exchangers it still knew
+  without asking for their TLSA records, so whoever stands between and breaks every checked connection was sent the
+  waiting mail at the next question, unchecked or in the clear. What is known of a domain now counts until the new
+  answer is in. A question no nameserver answers, about a domain DNSSEC had signed, is no longer passed to the
+  system's resolver, whose answer nothing vouches for: the exchangers known serve and are asked again in a minute.
+- **A line of IMAP commands is answered in its order**: a `FETCH` or `SEARCH` that names `THREADID`, the first of a
+  session, gave the line back while it read the conversations, so the commands behind it ran first and it ran in
+  whatever they left; with a second `FETCH` waiting and an `UNSELECT` behind it the worker, which every account
+  shares, fell. It holds the session now as any command that waits does.
+- **One IMAP `FETCH` holds no more than the connection takes**: a message's answer was made whole before any of it
+  was sent, a `BINARY[...]` part decoded again for every item that named it and copied into the line, so one command
+  of 256 items for a part of 18 MB made a line of 4.7 GB in the worker. A part is decoded once a message, large
+  literals go out as they are held, and the line waits for the connection piece by piece.
+- **Bounds on what one mail account may make the runtime keep and spend**: a user's folders take at most 1000 ACL
+  entries (`SETACL` past that is answered `NO [LIMIT]`); `NOTIFY` takes at most 64 filters and 1000 mailbox names;
+  a keyword is an IMAP atom whoever sets it, so one JMAP or an imapsieve script gave with a line end or a parenthesis
+  is not kept, where it was written as it was into the index and into every `FLAGS` answer; a Sieve `:is`, `:value`
+  or `:count` comparison is charged by the bytes it reads, where 64 KiB against 64 KiB cost one of a script's million
+  steps; `fileinto` into a name with `*` or `%` files into INBOX, as into any name no folder can have; and a route to
+  a domain nothing was sent to for two hours is forgotten, where one stayed for every domain ever written to.
+- **A mail folder's name has a length**: a level of 255 bytes and 512 in all. IMAP's `CREATE` and `RENAME` and JMAP's
+  `Mailbox/set` took a name of any length, megabytes as a literal, which is written with every index line of the
+  folder's messages and kept in the worker every account shares; a longer one is refused.
+- **A mail runtime keeps at most 1024 MTA-STS policies** (`SOCKETLEY_MAIL_STS_MAX`): one was kept for every domain
+  mail went to, for as long as the policy asked, and whoever is answered or bounced to chooses the domain. Past the
+  bound the policies that ran out go, then the one soonest to.
+- **A metrics runtime holds a Kafka client's telemetry to a scraped line's bounds**: a series a stream passed on from
+  a client's OTLP push was stored with as many labels of any length as the push carried; it now has at most 64
+  labels, names of 256 bytes and 64 KiB in all, as a `remote_write` series has, and one past that is counted refused.
 - **An mqtt rule to a stream writes only its own record headers**: a `stream://` rule put the topic and the client id
   into the record's headers as lines, and MQTT allows a line feed in both: a publisher with a topic such as
   `sensor/a<LF>mqtt.client=admin` added a header of its own making, `mqtt.client` and `ce_source` among them. A line
@@ -1154,6 +1189,12 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- **A metrics query that goes on in slices reads on every core again, and writes its answer beside the loop**: such
+  a query read its series on one core, so a dashboard's range over 10,000 series and more took half as long again as
+  before it went in slices; its helpers now read with it inside each slice and rest while the loop has its turn. Its
+  answer, 800 MB of JSON for 100,000 series of an hour, was written on the loop and is written on the query's thread.
+- **`EXPUNGE`, `MOVE` and a folder's deletion look each message up by halving**: each was looked for in the list of
+  UIDs from its start, 5 * 10^9 comparisons on the loop for 100,000 messages.
 - **A metrics runtime answers its other clients while a costly query is evaluated**: a query was evaluated on the
   loop from its first series to its last, so a second client's query and its `remote_write` waited for as long (757 ms
   beside a query of one second). A query has two milliseconds of the loop and goes on in slices on a thread of its
@@ -1313,15 +1354,6 @@ what they refuse needs a change:
 
 ### Security
 
-- **A mail folder's name has a length**: a level of 255 bytes and 512 in all. IMAP's `CREATE` and `RENAME` and JMAP's
-  `Mailbox/set` took a name of any length, megabytes as a literal, which is written with every index line of the
-  folder's messages and kept in the worker every account shares; a longer one is refused.
-- **A mail runtime keeps at most 1024 MTA-STS policies** (`SOCKETLEY_MAIL_STS_MAX`): one was kept for every domain
-  mail went to, for as long as the policy asked, and whoever is answered or bounced to chooses the domain. Past the
-  bound the policies that ran out go, then the one soonest to.
-- **A metrics runtime holds a Kafka client's telemetry to a scraped line's bounds**: a series a stream passed on from
-  a client's OTLP push was stored with as many labels of any length as the push carried; it now has at most 64
-  labels, names of 256 bytes and 64 KiB in all, as a `remote_write` series has, and one past that is counted refused.
 - **What a client sends costs what it touches.** Sieve (`:contains`, `:regex`,
   `:matches`, duplicate IDs), IMAP SEARCH and FETCH, JMAP requests, DAV
   REPORTs, MQTT subscriptions and retained messages, cache commands (LREM,
