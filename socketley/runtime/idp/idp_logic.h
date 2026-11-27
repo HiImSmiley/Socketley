@@ -109,8 +109,16 @@ bool return_allowed(std::string_view url, std::string_view issuer, std::string_v
 // else its Referer; true when it names none, as a client that is no browser sends neither.
 // Whether a request over the daemon's channel is one this provider takes from `from`, the runtime the channel says
 // asks ("" the daemon, for `socketley idp-user`): a shard's call from a shard of this provider alone, and of the
-// commands another runtime only what it asks for its users (lookup, verify, ntlm, find-users, find-groups).
+// commands another runtime only what it asks for its users (lookup, verify, ntlm, find-users, find-groups, and a
+// storage's drives' ssh, kerberos and krb) and ssh-host, held to foreign_host_refusal.
 bool channel_request_allowed(std::string_view own_name, std::string_view from, std::string_view payload);
+// Why a host certificate asked by another runtime (ssh-host, a storage's SFTP key) for `names` is not signed, empty when
+// it is: every name is one of that runtime's own --domain names (`asker_domains`, as the daemon keeps its
+// configuration, never what the request says), and is this provider's --domain or below it, or below its
+// --cookie-domain, the parent the sign-in is shared under. One runtime thereby gets no certificate for a host of
+// another.
+std::string foreign_host_refusal(std::string_view names, std::string_view asker_domains, std::string_view idp_domains,
+                                 std::string_view cookie_domain);
 
 bool form_origin_allowed(std::string_view origin, std::string_view issuer, std::string_view cookie_domain);
 

@@ -10745,7 +10745,16 @@ The host keys are made at the first start in
 .B \-\-idp
 and
 .B \-\-domain
-the idp signs a host certificate for the first domain, renewed before it ends.
+the idp signs a host certificate for its domains, renewed before it ends. The idp
+signs another runtime's host only for names of that runtime's own
+.B \-\-domain
+(as the daemon keeps it, not as the request says) that are the idp's
+.B \-\-domain
+or below it, or below its
+.BR \-\-cookie\-domain :
+an idp at auth.example.com signs files.example.com only with
+.BR "\-\-cookie\-domain example.com" ,
+and one storage gets no certificate for another's name.
 Strict key exchange (no Terrapin), ML-KEM-768 with X25519, X25519;
 chacha20-poly1305, AES-GCM, AES-CTR with ETM MACs; no SHA-1 and no ssh-rsa.
 The NIST curves are not offered (no ecdh-sha2-nistp256/384, no ECDSA host key): a

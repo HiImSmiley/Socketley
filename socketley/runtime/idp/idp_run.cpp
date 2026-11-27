@@ -4337,6 +4337,19 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
             answer_command(ticket, "error: idp-user ssh-host takes a public key line, names and 1 to 3650 days");
             return;
         }
+        // Asked by another runtime (a storage for its SFTP key, by the route the request came: never by what it says):
+        // only for its own --domain names, under this provider's domain or the parent its sign-in is shared under.
+        if (const std::string& from = request_channel::serving().from; !from.empty() && from != m_owner.get_name())
+            if (const std::string why = socketley::idp::foreign_host_refusal(args[2], m_owner.domains_of(from),
+                                                                              m_owner.get_domains(),
+                                                                              m_owner.get_cookie_domain());
+                !why.empty())
+            {
+                LOG_WARN(("idp " + std::string(m_owner.get_name()) + ": no host certificate for " + from + ": " +
+                          why.substr(7)).c_str());
+                answer_command(ticket, why);
+                return;
+            }
         const std::string out = ssh_host_cert(args[1], args[2], days);
         answer_command(ticket, out.starts_with("error: ") ? out : out + "\n");
         return;

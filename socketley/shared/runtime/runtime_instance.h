@@ -345,6 +345,9 @@ public:
     // answers for. A storage runtime keeps its own, which also names its buckets' virtual hosts.
     void set_domains(std::string_view comma_list) { m_domains = comma_list; }
     std::string_view get_domains() const { return m_domains; }
+    // The names it is reached by, whichever flag keeps them (a storage's own --domain): what an idp may sign a host
+    // certificate of it for (the daemon's runtime map).
+    virtual std::string_view own_domains() const { return m_domains; }
     std::string_view get_acme_email() const { return m_acme_email; }
 
     // get_stats() and get_connection_count() read this instance's live

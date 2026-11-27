@@ -98,6 +98,7 @@ public:
     // The comma-separated domains under which a Host of `<bucket>.<domain>` addresses a bucket; empty is path style only.
     void set_domain(std::string_view d) { m_domain = std::string(d); }
     std::string_view get_domain() const { return m_domain; }
+    std::string_view own_domains() const override { return m_domain; }
     // The comma-separated domains under which a Host of `<bucket>.<domain>` is that bucket's website.
     void set_website_domain(std::string_view d) { m_website_domain = std::string(d); }
     std::string_view get_website_domain() const { return m_website_domain; }

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Twenty-seven refusals are new, and a setup that relied on what they refuse needs a change:
+Twenty-eight refusals are new, and a setup that relied on what they refuse needs a change:
 
 - a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
   `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
@@ -98,6 +98,9 @@ Twenty-seven refusals are new, and a setup that relied on what they refuse needs
   `no-recycle_name`, `no-audit` for what is on without them; `= on`, `= off`, `= yes`,
   `= no`, `= true` and `= false` are refused with the line and the word to write,
   and so is `= off` for `worm`, `recycle` and `bind_user` (leave the line out);
+- an idp signs a host certificate another runtime asks for (a storage's SFTP host key) only for names of that
+  runtime's own `--domain`, each the idp's `--domain` or below it, or below its `--cookie-domain`: an idp at
+  auth.example.com signs files.example.com only with `--cookie-domain example.com`, and the refusal says so;
 - over SFTP the NIST curves are no longer offered: no `ecdh-sha2-nistp256/384`
   key exchange and no ECDSA P-256 host key (ML-KEM-768 with X25519, X25519, and
   Ed25519 and RSA host keys remain). A client that speaks only the NIST curves is

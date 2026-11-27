@@ -1049,14 +1049,18 @@ TEST_CASE("a shard's call is taken from this provider's shards alone, and of ano
     CHECK_FALSE(channel_request_allowed("auth", "files", cross));
     CHECK_FALSE(channel_request_allowed("auth", "", cross));
     // `socketley idp-user` comes from the daemon, and a shard passes it on under this provider's name.
-    for (const char* action : {"add", "passwd", "set", "disable", "remove", "list", "show", "ssh-host", "app-password"})
+    for (const char* action : {"add", "passwd", "set", "disable", "remove", "list", "show", "app-password"})
     {
         CHECK(channel_request_allowed("auth", "", command(action)));
         CHECK(channel_request_allowed("auth", "auth", command(action)));
         CHECK_FALSE(channel_request_allowed("auth", "files", command(action)));
     }
-    for (const char* action : {"lookup", "verify", "ntlm", "find-users", "find-groups"})
+    // ssh-host too, which the provider then holds to the runtime's own names (foreign_host_refusal, below).
+    for (const char* action : {"lookup", "verify", "ntlm", "find-users", "find-groups", "ssh", "kerberos", "krb", "ssh-host"})
         CHECK(channel_request_allowed("auth", "files", command(action)));
+    // A name that only begins as one of a storage's questions is not it.
+    CHECK_FALSE(channel_request_allowed("auth", "files", command("krbtgt")));
+    CHECK_FALSE(channel_request_allowed("auth", "files", command("ssh-hosts")));
     // An action that only begins as one a runtime may ask is not that one.
     CHECK_FALSE(channel_request_allowed("auth", "files", command("lookup-and-set")));
     CHECK_FALSE(channel_request_allowed("auth", "files", std::string(socketley::idp::command_marker)));
@@ -1080,4 +1084,31 @@ TEST_CASE("an account's standing carries its username beside its groups, and a f
     CHECK(t["id-a"].ended == std::vector<std::string>{"0a1b"});
     CHECK(t["id-b"].username.empty());
     CHECK(shapes_standing("username"));
+}
+
+TEST_CASE("a host certificate another runtime asks for names only its own --domain, under the provider's domain or its cookie's")
+{
+    using socketley::idp::foreign_host_refusal;
+    // The provider at auth.example.com, its sign-in shared under example.com; the storage asking is files.example.com.
+    const std::string_view idp = "auth.example.com", cookie = "example.com", files = "files.example.com";
+    // Its own name, below the parent the sign-in is shared under: signed.
+    CHECK(foreign_host_refusal("files.example.com", files, idp, cookie).empty());
+    CHECK(foreign_host_refusal("FILES.example.com", files, idp, cookie).empty());
+    // Another runtime's host, or the provider's own, is not its to have: refused, whatever domain holds it.
+    CHECK(foreign_host_refusal("mail.example.com", files, idp, cookie).starts_with("error: "));
+    CHECK(foreign_host_refusal("auth.example.com", files, idp, cookie).starts_with("error: "));
+    CHECK(foreign_host_refusal("files.example.com,mail.example.com", files, idp, cookie).starts_with("error: "));
+    // Its own name outside the provider's domain and cookie domain: refused.
+    CHECK(foreign_host_refusal("files.example.org", "files.example.com,files.example.org", idp, cookie)
+              .starts_with("error: "));
+    // Without a --cookie-domain only the provider's --domain bounds it, and the refusal says what would open it.
+    const std::string no_cookie = foreign_host_refusal("files.example.com", files, idp, "");
+    CHECK(no_cookie.starts_with("error: "));
+    CHECK(no_cookie.find("--cookie-domain") != std::string::npos);
+    CHECK(foreign_host_refusal("files.auth.example.com", "files.auth.example.com", idp, "").empty());
+    // A runtime with no --domain is given nothing, nor is a request naming no host.
+    CHECK(foreign_host_refusal("files.example.com", "", idp, cookie).starts_with("error: "));
+    CHECK(foreign_host_refusal(" , ", files, idp, cookie).starts_with("error: "));
+    // A name that only ends as the domain does is not below it.
+    CHECK(foreign_host_refusal("badexample.com", "badexample.com", idp, cookie).starts_with("error: "));
 }

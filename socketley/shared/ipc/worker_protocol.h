@@ -929,6 +929,7 @@ struct runtime_wire
     uint64_t    connections{0};
     std::string owner;      // empty when the runtime has no parent
     std::string group;      // empty when the runtime is in no group
+    std::string domains;    // its --domain names, comma-separated, as the daemon keeps them (an idp's ssh-host)
 
     bool operator==(const runtime_wire&) const = default;
 };
@@ -946,6 +947,7 @@ inline std::string encode_runtime_map(const std::vector<runtime_wire>& rts)
         socketley::bytes::append64(out, r.connections);
         put_str(out, r.owner);
         put_str(out, r.group);
+        put_str(out, r.domains);
     }
     return out;
 }
@@ -960,6 +962,7 @@ inline bool decode_runtime_row(reader& r, runtime_wire& e)
     e.connections = r.u64();
     e.owner       = std::string(r.str());
     e.group       = std::string(r.str());
+    e.domains     = std::string(r.str());
     return r.ok;
 }
 

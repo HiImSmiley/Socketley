@@ -117,6 +117,23 @@ bool idp_instance::serve_deferred(uint64_t ticket, std::string_view, std::string
     return true;
 }
 
+void idp_instance::on_runtime_map(std::string_view payload)
+{
+    std::vector<worker_proto::runtime_wire> rts;
+    if (!worker_proto::decode_runtime_map(payload, rts))
+        return;
+    m_runtime_domains.clear();
+    for (auto& r : rts)
+        if (!r.domains.empty())
+            m_runtime_domains.emplace(std::move(r.name), std::move(r.domains));
+}
+
+std::string idp_instance::domains_of(std::string_view runtime) const
+{
+    const auto it = m_runtime_domains.find(std::string(runtime));
+    return it == m_runtime_domains.end() ? std::string() : it->second;
+}
+
 size_t idp_instance::get_connection_count() const
 {
     return m_run ? m_run->conn_count() : 0;

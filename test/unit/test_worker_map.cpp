@@ -66,6 +66,8 @@ TEST_CASE("runtime map survives the wire unchanged")
     // width in a protocol before.
     in.push_back(wire("a name", "proxy", 3 /*failed*/, 65535,
                       5'000'000'000ULL, "a parent", "a group"));
+    // A runtime's --domain names, which an idp holds a host certificate another runtime asks for to.
+    in[1].domains = "files.example.com,files.example.org";
 
     const std::string payload = worker_proto::encode_runtime_map(in);
 
@@ -81,6 +83,7 @@ TEST_CASE("runtime map survives the wire unchanged")
         CHECK(out[i].connections == in[i].connections);
         CHECK(out[i].owner       == in[i].owner);
         CHECK(out[i].group       == in[i].group);
+        CHECK(out[i].domains     == in[i].domains);
     }
 }
 

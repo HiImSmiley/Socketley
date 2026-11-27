@@ -9318,6 +9318,7 @@ void daemon_handler::refresh_runtime_map()
             w.connections = static_cast<uint64_t>(inst->reported_connection_count());
             w.owner       = std::string(inst->get_owner());
             w.group       = std::string(inst->get_group());
+            w.domains     = std::string(inst->own_domains());
             rts.push_back(std::move(w));
         }
     }

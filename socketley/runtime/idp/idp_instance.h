@@ -6,6 +6,7 @@
 // other name; the issuer is the https address the entrance answers on.
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <string_view>
 #include <vector>
 
@@ -65,6 +66,12 @@ public:
     void set_kerberos_port(uint16_t p) { m_kerberos_port = p; }
     uint16_t get_kerberos_port() const { return m_kerberos_port; }
 
+    // The --domain names of every runtime, by name, from the daemon's runtime map: what a host certificate another
+    // runtime asks for may name (idp::foreign_host_refusal).
+    bool wants_runtime_map() const override { return true; }
+    void on_runtime_map(std::string_view payload) override;
+    std::string domains_of(std::string_view runtime) const;
+
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
     bool setup(event_loop& loop) override;
@@ -85,6 +92,7 @@ private:
     std::string m_clients;
     std::string m_issuer;
     std::string m_cookie_domain;
+    std::unordered_map<std::string, std::string> m_runtime_domains;
     std::string m_resources;
     uint32_t m_ssh_ca_hours{0};
     bool m_search_builtin{false};

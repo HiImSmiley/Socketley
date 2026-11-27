@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test: the drive's SSH host keys and the host certificate its idp signs -- OpenSSH's client, trusting
 # only the idp's authority (@cert-authority in known_hosts, StrictHostKeyChecking=yes), signs in to a drive of
-# --domain files.test on every one of its shards; the host keys are the same on each and kept over a restart.
+# --domain files.drive.test on every one of its shards; the host keys are the same on each and kept over a restart.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -30,23 +30,25 @@ T="$SOCKETLEY_TMPD"
 PI=$((SL_PORT_BASE + 1985)); PF=$((SL_PORT_BASE + 1986)); P1=$((SL_PORT_BASE + 1987)); U="http://127.0.0.1:$P1"
 I="http://127.0.0.1:$PI"
 printf 'cli - device ssh\n' > "$T/clients"
-"$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "$I" --ssh-ca 8 -s >/dev/null 2>&1 ||
+# The sign-in shared under drive.test (--cookie-domain): a runtime of it, as files.drive.test is, may ask for its own host
+# certificate (an idp signs another runtime's names only below its --domain or that parent).
+"$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "$I" --cookie-domain drive.test --ssh-ca 8 -s >/dev/null 2>&1 ||
     { echo "  FAIL [idp]: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$I/jwks")" = 200 ] && break; sleep 0.1; done
 CA=$("$BIN" idp-ssh auth ca)
 ssh-keygen -q -t ed25519 -N '' -f "$T/id" -C ann@test
 printf '[ann]\n%s:%s\nssh_key = %s\n' "$KA" "$SA" "$(cat "$T/id.pub")" > "$T/creds"
-"$BIN" create storage drsftphost -p "$P1" --dir "$T/d" --credentials "$T/creds" --idp auth --domain files.test \
+"$BIN" create storage drsftphost -p "$P1" --dir "$T/d" --credentials "$T/creds" --idp auth --domain files.drive.test \
     --shards 4 --sftp "127.0.0.1:$PF" -s > "$T/create.out" 2>&1 || { echo "  FAIL [create]: $(cat "$T/create.out")"; exit 1; }
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PF") 2>/dev/null && break; sleep 0.1; done
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 
 # Only the authority is known: a host key without its certificate is refused.
-echo "@cert-authority files.test $CA" > "$T/known_ca"
+echo "@cert-authority files.drive.test $CA" > "$T/known_ca"
 by_ca() {
     echo 'ls -1 /' | sftp -q -P "$PF" -i "$T/id" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
         -o UserKnownHostsFile="$T/known_ca" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
-        -o HostKeyAlias=files.test -b - ann@127.0.0.1 2>&1 | grep -cx '/fotos'
+        -o HostKeyAlias=files.drive.test -b - ann@127.0.0.1 2>&1 | grep -cx '/fotos'
 }
 # The shards ask the idp at their start; the answer is there within a moment.
 for _ in $(seq 1 50); do [ "$(by_ca)" = 1 ] && break; sleep 0.2; done
@@ -61,7 +63,7 @@ named() {
         -o UserKnownHostsFile="$T/known_any" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
         -o HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com -o HostKeyAlias="$1" -b - ann@127.0.0.1 2>&1 | grep -cx '/fotos'
 }
-check "the certificate names the drive's domain, and no other host" "$(named files.test) $(named other.test)" "1 0"
+check "the certificate names the drive's domain, and no other host" "$(named files.drive.test) $(named other.drive.test)" "1 0"
 
 # One host key of each kind, the same whichever shard answers.
 keys() { for _ in $(seq 1 12); do ssh-keyscan -p "$PF" -t "$1" 127.0.0.1 2>/dev/null | grep -v '^#' | cut -d' ' -f2-; done | sort | uniq | wc -l; }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <functional>
 
 #include <openssl/bn.h>
 #include <openssl/crypto.h>
@@ -529,7 +530,62 @@ bool channel_request_allowed(std::string_view own_name, std::string_view from, s
         return true;
     payload.remove_prefix(command_marker.size());
     const std::string_view action = payload.substr(0, payload.find('\n'));
-    return action == "lookup" || action == "verify" || action == "ntlm" || action == "find-users" || action == "find-groups";
+    // A storage's network drives ask for their users too: a password over SFTP (ssh), a Kerberos sign-in's account
+    // (kerberos) and its KDC proxy's request (krb), each answered of an account as verify is. And a host certificate
+    // for the runtime's own SFTP key (ssh-host), which the provider gives only for names that runtime holds
+    // (foreign_host_refusal).
+    return action == "lookup" || action == "verify" || action == "ntlm" || action == "find-users" ||
+           action == "find-groups" || action == "ssh" || action == "kerberos" || action == "krb" || action == "ssh-host";
+}
+
+namespace
+{
+bool same_name(std::string_view a, std::string_view b)
+{
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+}
+// `name` is `domain` or a name below it.
+bool at_or_under(std::string_view name, std::string_view domain)
+{
+    if (domain.empty())
+        return false;
+    if (same_name(name, domain))
+        return true;
+    return name.size() > domain.size() + 1 && name[name.size() - domain.size() - 1] == '.' &&
+           same_name(name.substr(name.size() - domain.size()), domain);
+}
+bool any_of_list(std::string_view list, const std::function<bool(std::string_view)>& pred)
+{
+    while (!list.empty())
+        if (const std::string_view one = socketley::trim_blanks(socketley::take_item(list)); !one.empty() && pred(one))
+            return true;
+    return false;
+}
+}   // namespace
+
+std::string foreign_host_refusal(std::string_view names, std::string_view asker_domains, std::string_view idp_domains,
+                                 std::string_view cookie_domain)
+{
+    std::string_view rest = names;
+    bool any = false;
+    while (!rest.empty())
+    {
+        const std::string_view n = socketley::trim_blanks(socketley::take_item(rest));
+        if (n.empty())
+            continue;
+        any = true;
+        if (!any_of_list(asker_domains, [n](std::string_view d) { return same_name(n, d); }))
+            return "error: a host certificate for another runtime names only its own --domain, and " + std::string(n) +
+                   " is none of " + (asker_domains.empty() ? std::string("its (it has none)") : std::string(asker_domains));
+        if (!any_of_list(idp_domains, [n](std::string_view d) { return at_or_under(n, d); }) &&
+            !at_or_under(n, cookie_domain))
+            return "error: " + std::string(n) + " is not under this provider's --domain" +
+                   (cookie_domain.empty() ? std::string(" (a --cookie-domain lets the names below the parent domain have one)")
+                                          : std::string(" nor its --cookie-domain ") + std::string(cookie_domain));
+    }
+    return any ? std::string() : std::string("error: a host certificate names at least one host");
 }
 
 bool form_origin_allowed(std::string_view origin, std::string_view issuer, std::string_view cookie_domain)
