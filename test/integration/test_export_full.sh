@@ -11,7 +11,8 @@
 #   * compressing on several threads that loses or reorders a piece, which one thread would not
 #   * an archive written through a link someone left at the name beside it
 #   * the setup's secrets readable in the export's scratch, or left there by one cut short
-#   * a runtime's data left out: its buckets, its accounts, its mailboxes, its documents, its keys, a stream's log
+#   * a runtime's data left out: its buckets, its accounts, its mailboxes, its documents, its keys, a stream's log,
+#     a mesh coordination's key, range and registry
 #   * a stream's segments taken while it let one go or compacted (its checkpoint --hold not asked), or any
 #     acknowledged record missing after the restore
 #   * a restore over a running daemon, over runtimes already there, or of a file that is no such archive
@@ -36,7 +37,7 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 
 daemon_isolate export_full
 T="$SOCKETLEY_TMPD"
-P=$((SL_PORT_BASE+1960)); IM=$((P+1)); PI=$((P+2)); PS=$((P+3)); PD=$((P+4)); PC=$((P+5)); NS=$((P+6)); PE=$((P+7))
+P=$((SL_PORT_BASE+1960)); IM=$((P+1)); PI=$((P+2)); PS=$((P+3)); PD=$((P+4)); PC=$((P+5)); NS=$((P+6)); PE=$((P+7)); PN=$((P+8))
 trap daemon_stop EXIT
 
 echo "=== Integration: export --full and restore ==="
@@ -54,6 +55,13 @@ for p in "$PI/jwks" "$PS/" "$PD/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
+# A mesh coordination: its key, its range, a pre-auth key and a member, the last two in its registry's journal.
+"$BIN" create mesh net --mode control -p "$PN" --stun 0 -s >/dev/null 2>&1
+for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PN/.mesh/info")" = 200 ] && break; sleep 0.1; done
+"$BIN" net key create --reusable --tags tag:kept >/dev/null 2>&1
+MESH_INFO=$(curl -s "http://127.0.0.1:$PN/.mesh/info")
+MESH_KEYS=$("$BIN" net key list 2>&1 | awk 'NR>1{print $1, $2, $5}')
+MESH_RANGE=$("$BIN" stats net 2>/dev/null | grep '^prefix')
 "$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imap "$IM" -s >/dev/null 2>&1
 ready_tcp 127.0.0.1 "$IM" || bad "the IMAP port listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$PC" >/dev/null 2>&1
@@ -252,9 +260,9 @@ out=$("$BIN" restore "$T/fast.tar.gz" 2>&1); rc=$?
 case "$out" in "restored "*" files, "*"start the daemon"*) [ "$rc" -eq 0 ] && ok "restore puts it all back" || bad "restore" "rc $rc: $out" ;; *) bad "restore" "rc $rc: $out" ;; esac
 
 daemon_start "$BIN"
-for _ in $(seq 1 100); do [ "$("$BIN" ls 2>/dev/null | grep -c ' Up ')" -ge 7 ] && break; sleep 0.2; done
+for _ in $(seq 1 100); do [ "$("$BIN" ls 2>/dev/null | grep -c ' Up ')" -ge 8 ] && break; sleep 0.2; done
 up=$("$BIN" ls 2>/dev/null | grep -c ' Up ')
-[ "$up" -ge 7 ] && ok "every runtime comes back running" || bad "the runtimes after a restore" "$("$BIN" ls 2>&1)"
+[ "$up" -ge 8 ] && ok "every runtime comes back running" || bad "the runtimes after a restore" "$("$BIN" ls 2>&1)"
 for p in "$PS/" "$PD/"; do for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done; done
 ready_tcp 127.0.0.1 "$IM" >/dev/null 2>&1; ready_tcp 127.0.0.1 "$PC" >/dev/null 2>&1
 [ "$(curl -s "http://127.0.0.1:$PS/files/hello.txt")" = "kept across machines" ] && ok "the storage's object is back" \
@@ -298,6 +306,12 @@ PY
 if ! command -v dig >/dev/null 2>&1; then echo "  SKIP: dig is not installed"
 elif [ "$(dig +short +time=2 +tries=1 -p "$NS" @127.0.0.1 example.test SOA 2>/dev/null | wc -l)" -ge 1 ]; then ok "the dns zone is served again"
 else bad "the dns zone" "no SOA"; fi
+
+for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PN/.mesh/info")" = 200 ] && break; sleep 0.1; done
+[ -n "$MESH_INFO" ] && [ "$(curl -s "http://127.0.0.1:$PN/.mesh/info")" = "$MESH_INFO" ] && [ "$("$BIN" stats net 2>/dev/null | grep '^prefix')" = "$MESH_RANGE" ] \
+    && ok "the mesh coordination is back with its key and its range" || bad "the mesh coordination's key and range" "$(curl -s "http://127.0.0.1:$PN/.mesh/info") / $MESH_INFO"
+[ "$("$BIN" net key list 2>&1 | awk 'NR>1{print $1, $2, $5}')" = "$MESH_KEYS" ] && grep -q 'tag:kept' <<<"$MESH_KEYS" && ok "and with the pre-auth key its registry's journal held" \
+    || bad "the mesh's pre-auth key" "$("$BIN" net key list 2>&1) / $MESH_KEYS"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

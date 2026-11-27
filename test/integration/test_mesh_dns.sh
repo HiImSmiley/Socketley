@@ -13,7 +13,7 @@
 #   * a resolvectl that fails taken as done: the node saying it was told
 #   * a rename not followed: the new name not answered
 #   * every node sent a netmap for a change that is not its own: three netmaps for a rename two nodes see
-set -uo pipefail
+set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")

@@ -408,7 +408,7 @@ bool registry::parse(std::string_view text, std::string& why)
                 return fail("a network line that cannot be read");
             network = true;
         }
-        else if (w[0] == "node" && w.size() == 13)
+        else if (w[0] == "node" && (w.size() == 13 || w.size() == 15))
         {
             node_record n;
             if (!num(w[1], n.id) || !key_of_text(w[4], n.machine) || !key_of_text(w[5], n.node) ||
@@ -420,6 +420,12 @@ bool registry::parse(std::string_view text, std::string& why)
             n.approved = w[10] == "approved";
             n.tags = std::string(unfield(w[11]));
             n.hub = std::string(unfield(w[12]));
+            if (w.size() == 15)
+            {
+                n.sub = std::string(unfield(w[13]));
+                if (!num(w[14], n.signed_in_ms))
+                    return fail("a node line that cannot be read");
+            }
             nodes.push_back(std::move(n));
         }
         else if (w[0] == "member" && w.size() == 11)
@@ -433,7 +439,7 @@ bool registry::parse(std::string_view text, std::string& why)
             m.tags = std::string(unfield(w[10]));
             members.push_back(std::move(m));
         }
-        else if (w[0] == "key" && w.size() == 9)
+        else if (w[0] == "key" && (w.size() == 9 || (w.size() == 10 && w[9] == "1")))
         {
             preauth_key k;
             k.id = std::string(w[1]);
@@ -457,6 +463,12 @@ bool registry::parse(std::string_view text, std::string& why)
             j.user = std::string(unfield(w[3]));
             if (!num(w[4], j.expires) || j.hash.size() != 64)
                 return fail("a join line that cannot be read");
+            if (w.size() == 7)
+            {
+                j.sub = std::string(unfield(w[5]));
+                if (!num(w[6], j.signed_in_ms))
+                    return fail("a join line that cannot be read");
+            }
             joins.push_back(std::move(j));
         }
         else if (w[0] == "released" && w.size() == 3)

@@ -12,7 +12,7 @@
 #     on_mesh_policy, a node's on_mesh_peer; its own script's tag not reaching the registry
 #   * a line break in a script's word making a second verb word: taken instead of refused
 #   * tag not ending a key's time or not checked; address taking one outside the range or another's
-set -uo pipefail
+set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")

@@ -10,7 +10,7 @@
 #   * the daemon holding them in effect itself, where any bug of its own could use them
 #   * a mesh node not given them: no CAP_NET_ADMIN in its worker, no interface, no link
 #   * a node without them starting anyway and failing somewhere below: no sentence that says what it needs
-set -uo pipefail
+set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")

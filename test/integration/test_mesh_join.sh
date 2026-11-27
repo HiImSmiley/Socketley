@@ -11,6 +11,7 @@
 #   * a pre-auth key that lets in a second machine though it was made for one
 #   * --device-approval not holding a node: pending, with no peers, until `approve`; then running with the network
 #   * expire not ending a node: its state needs-login, and the other node drops it from its peers
+#   * a person's node outliving her sign-in: signed out everywhere at the idp and still in the network
 #   * what was done to the network left unsaid: no line of the audit log for a join, an expiry, a key or a policy
 #   * a node whose key expired needing a new join: `mesh login` signs the person in again, the node keeps its address
 set -uo pipefail
@@ -168,6 +169,21 @@ check "mesh login signs the person in again" '[ "$rc" -eq 0 ]' "rc $rc: $(cat "$
 running one running; r=$?; check "and the node links again" '[ $r -eq 0 ]' "$("$BIN" one peers 2>&1 | head -1)"
 check "with the address it had" '[ "$("$BIN" one peers | head -1 | awk "{print \$6}")" = "$A1" ]' "$A1 / $("$BIN" one peers 2>&1 | head -1)"
 check "and the coordination counts it online, not expired" '"$BIN" home nodes | grep -P "\tlaptop\t.*\talice\tonline" >/dev/null' "$("$BIN" home nodes 2>&1)"
+
+# ─── a person signed out everywhere at the idp ───
+"$BIN" idp-user auth logout alice >/dev/null 2>&1
+for _ in $(seq 1 200); do "$BIN" one peers 2>/dev/null | head -1 | grep -q " needs-login " && break; sleep 0.1; done
+check "the idp signing a person out everywhere ends her node's key within seconds" '"$BIN" one peers | head -1 | grep -q " needs-login "' \
+    "$("$BIN" one peers 2>&1 | head -1); $("$BIN" home nodes 2>&1)"
+check "the audit log says it was the idp's doing" '"$BIN" home audit | grep -q "\"event\":\"node.expire\",\"node\":\"laptop\",\"by\":\"idp\""' "$("$BIN" home audit 2>&1 | tail -3)"
+check "a server's node, let in by a tagged key, stays" '"$BIN" two peers | head -1 | grep -q " running "' "$("$BIN" two peers 2>&1 | head -1)"
+XDG_CONFIG_HOME="$T/fresh2" "$BIN" mesh login one > "$T/login2.out" 2>&1 &
+LOGIN=$!
+allow_code "$T/login2.out" alice alicepassword1
+for _ in $(seq 1 150); do kill -0 "$LOGIN" 2>/dev/null || break; sleep 0.1; done
+wait "$LOGIN"
+running one running; r=$?
+check "and she signs the node in again" '[ $r -eq 0 ]' "$(cat "$T/login2.out"); $("$BIN" one peers 2>&1 | head -1)"
 
 # ─── the audit log ───
 au=$("$BIN" home audit 2>&1)

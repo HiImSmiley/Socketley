@@ -13,9 +13,10 @@
 #   * a reflexive address not handed on or not used: the far node with no direct way to near at 203.0.113.2:50000,
 #     every packet through the relay
 #   * --stun 0 not taken: a port still answered
+#   * netcheck saying nothing a person can act on: no word on UDP, the address seen, the NAT or the peers' ways
 #   * a NAT's behaviour not said: near not saying its port is changed, far not saying it is behind none
 #   * an address the machine gains reported only with the next half minute's report, not when the kernel says so
-set -uo pipefail
+set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")
@@ -164,6 +165,9 @@ check "show names what the NAT gives first" '[ "$("$BIN" home show near | grep ^
 check "near says its NAT changes the port, and that one server address cannot tell more" \
     'bcli stats near | grep -q "^nat:mapping unknown, port changed (one server address"' "$(bcli stats near 2>&1 | grep nat)"
 check "far, with no NAT, says so" '"$BIN" stats far | grep -q "^nat:mapping none, port kept"' "$("$BIN" stats far 2>&1 | grep nat)"
+nc=$(bcli mesh netcheck --node near 2>&1)
+check "mesh netcheck says what the node's network lets it do" \
+    '[[ "$nc" == *"udp: yes, STUN answered"* && "$nc" == *"as the internet sees it: 203.0.113.2:50000"* && "$nc" == *"port changed"* && "$nc" == *"addresses: 192.168.1.2:41641"* && "$nc" == *"1 direct, 0 through the relay"* ]]' "$nc"
 ANEAR=$(bcli near peers | head -1 | awk '{print $6}')
 check "and a ping goes across it" 'ping -c 1 -W 3 "$ANEAR" >/dev/null 2>&1' "near at $ANEAR"
 

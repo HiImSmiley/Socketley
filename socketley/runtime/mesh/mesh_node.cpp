@@ -322,6 +322,8 @@ void node_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    // Its interface goes with it, and so does what said whose its addresses are.
+    ::unlink((m_dir + "/whois").c_str());
     for (const verb_ping& vp : m_verb_pings)
         answer(vp.ticket, false, "the node stopped\n");
     m_verb_pings.clear();
@@ -570,6 +572,16 @@ void node_run::upgraded(std::string_view head, std::string_view rest)
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": " + (first ? "joined " : "linked to ") + w.network +
                   " as " + w.name + " " + block_text(w.v4, false)).c_str());
     }
+    // Two networks of one machine may not share addresses: the routes and rules of one would take the other's packets.
+    m_range_taken = range_taken_by();
+    if (!m_range_taken.empty() && m_state == state::running)
+    {
+        m_state = state::refused;
+        m_why = "its range " + block_text(w.prefix4) + " or " + block_text(w.prefix6) + " overlaps that of " + m_range_taken +
+                ", a mesh node of this machine: one of the two networks needs other --prefixes";
+        LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": " + m_why).c_str());
+        ::unlink((m_dir + "/whois").c_str());
+    }
     // The credential is spent; from here the machine key is what the coordination knows this node by.
     if (first)
     {
@@ -710,6 +722,16 @@ void node_run::message(link&, kind k, std::string& body)
                 ps.candidates.size() < 8)
                 ps.candidates.push_back(a);
         }
+        // IPv6 first, which needs no hole; then an address of a LAN, which is the short way where both are on it.
+        const auto rank = [](const sockaddr_storage& a) {
+            if (a.ss_family == AF_INET6)
+                return 0;
+            const uint32_t h = ntohl(reinterpret_cast<const sockaddr_in&>(a).sin_addr.s_addr);
+            const bool lan = (h >> 24) == 10 || (h >> 20) == 0xAC1 || (h >> 16) == 0xC0A8;
+            return lan ? 1 : 2;
+        };
+        std::stable_sort(ps.candidates.begin(), ps.candidates.end(),
+                         [&](const sockaddr_storage& a, const sockaddr_storage& b) { return rank(a) < rank(b); });
         paths.emplace(p.id, std::move(ps));
     }
     m_paths = std::move(paths);
@@ -915,7 +937,7 @@ void node_run::pass_step()
             return;
         case 4:
         {
-            if (!m_self.v4.family)
+            if (!m_self.v4.family || !m_range_taken.empty())
             {
                 // Not registered yet: only the key and port go in, so a peer adopted from before keeps working.
                 m_step = 7;
@@ -1069,8 +1091,44 @@ void node_run::pass_step()
     }
 }
 
+std::string node_run::range_taken_by() const
+{
+    // The other mesh nodes of this machine say their ranges in their whois files, beside this node's own.
+    const auto overlap = [](const ip_block& a, const ip_block& b) {
+        if (!a.family || a.family != b.family)
+            return false;
+        const int bits = std::min<int>(a.bits, b.bits);
+        for (int i = 0; i < bits; ++i)
+            if ((a.addr[i / 8] ^ b.addr[i / 8]) & (0x80 >> (i % 8)))
+                return false;
+        return true;
+    };
+    std::error_code ec;
+    const std::filesystem::path all = std::filesystem::path(m_dir).parent_path();
+    for (const auto& e : std::filesystem::directory_iterator(all, ec))
+    {
+        const std::string other = e.path().filename().string();
+        std::string text, why;
+        net::whois_table t;
+        if (other == m_owner.get_name() || !read_file((e.path() / "whois").string(), text, {.missing_ok = true}, nullptr) ||
+            text.empty() || !net::parse_whois(text, t, why))
+            continue;
+        // A second node of this same network, by the coordination's key both pin, shares its range by right.
+        std::string control;
+        if (read_file((e.path() / "control").string(), control, {.missing_ok = true}, nullptr) &&
+            control.find("key " + key_text(m_control) + "\n") != std::string::npos)
+            continue;
+        for (const ip_block& r : t.ranges)
+            if (overlap(r, m_self.prefix4) || overlap(r, m_self.prefix6))
+                return other;
+    }
+    return {};
+}
+
 void node_run::write_whois()
 {
+    if (!m_range_taken.empty())
+        return;
     // Who each address of the network is, for the runtimes of this daemon that take connections over it; the whole
     // file once a netmap, however many peers changed, and readable by this user's runtimes alone.
     net::whois_table t;
@@ -1528,6 +1586,31 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
             return;
         ok = false;
         out = why + "\n";
+    }
+    else if (v == "netcheck")
+    {
+        // What this node's network lets it do, from what it has measured already: STUN's answer, the pongs of its
+        // peers, its sockets and its link.
+        size_t direct = 0, relayed = 0;
+        for (const wg::peer_state& p : m_device.peers)
+        {
+            const bool loop = p.endpoint.ss_family == AF_INET &&
+                              reinterpret_cast<const sockaddr_in&>(p.endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+            direct += p.endpoint.ss_family && !loop;
+            relayed += loop;
+        }
+        std::string local;
+        for (const std::string& e : m_local)
+            local += (local.empty() ? "" : ", ") + e;
+        out = "coordination: " + m_to + (m_link ? ", linked" : ", not linked") + "\n" +
+              "udp: " + (!m_disco_ok ? std::string("no raw socket, so no direct ways are looked for (CAP_NET_RAW)")
+                         : !m_self.stun ? std::string("the coordination answers no STUN (--stun 0), so only what peers see is known")
+                         : m_c.stun_answered ? std::string("yes, STUN answered")
+                                             : std::string("no STUN answer yet: UDP to the coordination may be blocked")) +
+              "\nipv6: " + (m_raw.has_v6() ? "yes" : "no") + "\naddresses: " + (local.empty() ? "none" : local) +
+              "\nas the internet sees it: " + (m_reflexive.empty() ? std::string("unknown") : m_reflexive) + "\nnat: " +
+              nat_text() + "\npeers: " + std::to_string(direct) + " direct, " + std::to_string(relayed) +
+              " through the relay\nfirewall: " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n";
     }
     else if (v == "whois")
     {

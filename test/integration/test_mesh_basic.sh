@@ -16,6 +16,8 @@
 #   * a one-time key taken twice: the second node to use it is refused, and says so
 #   * a node's peers not in /metrics by name: no bytes, path or handshake age for the peer pinged
 #   * disco over IPv4 alone: with IPv4 closed to a peer's WireGuard port, no direct way to it over IPv6
+#   * a worker's death ending what the network carried: a TCP connection open across it broken, or the interface's
+#     peers changed by the worker that took it over
 #   * a node that dies taking the network with it: kill -9 of its worker leaves the interface and its peers, and the
 #     worker that comes back takes it over with no peer changed; a ping goes through after
 #   * a stranger trying handshakes without end: past ten refusals its address is answered 429 before any key work,
@@ -270,6 +272,29 @@ running bcli b; r=$?; check "a node from another address links during the flood"
 # ─── a worker that dies leaves the network, and its successor takes it over ───
 before=$(ip -o link show sl-a 2>/dev/null | awk '{print $1}')
 WPID=$("$BIN" stats a 2>/dev/null | sed -n 's/^pid://p')
+# A TCP connection over the network, open before the worker dies and written to after its successor is there.
+inb python3 -c '
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((sys.argv[1], 7100)); s.listen(1)
+c, _ = s.accept()
+while True:
+    x = c.recv(65536)
+    if not x: break
+    c.sendall(x)' "$AB" &
+ECHO2=$!
+sleep 0.3
+rm -f "$TMPB/go" "$TMPB/held"
+python3 - "$AB" "$TMPB" > "$TMPB/held.out" 2>&1 <<'PY' &
+import os, socket, sys, time
+s = socket.create_connection((sys.argv[1], 7100), timeout=20); s.settimeout(40)
+s.sendall(b"before"); assert s.recv(16) == b"before"
+open(sys.argv[2] + "/held", "w").close()
+while not os.path.exists(sys.argv[2] + "/go"): time.sleep(0.1)
+s.sendall(b"after the worker"); print("same" if s.recv(64) == b"after the worker" else "differs")
+PY
+HELD=$!
+for _ in $(seq 1 100); do [ -e "$TMPB/held" ] && break; sleep 0.1; done
+peers_before=$(wg show sl-a dump 2>/dev/null | tail -n +2 | awk '{print $1, $4}' | sort)
 if [ -n "$WPID" ]; then
     kill -9 "$WPID"
     sleep 0.3
@@ -281,6 +306,12 @@ if [ -n "$WPID" ]; then
     reaches 30 "$AA" "$AB"; r=$?
     check "and the network carries packets after it" '[ $r -eq 0 ]' \
         "$("$BIN" a peers 2>&1); $(wg show sl-a 2>&1)"
+    check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg show sl-a dump | tail -n +2 | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
+        "$peers_before / $(wg show sl-a dump 2>&1 | tail -n +2 | awk '{print $1, $4}')"
+    touch "$TMPB/go"
+    wait "$HELD" 2>/dev/null
+    check "a TCP connection open before the worker died carries data after" '[ "$(cat "$TMPB/held.out")" = same ]' "$(cat "$TMPB/held.out")"
+    kill "$ECHO2" 2>/dev/null
 else
     bad "the node's worker is found" "stats names no pid for a"
 fi

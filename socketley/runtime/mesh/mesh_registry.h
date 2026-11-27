@@ -39,6 +39,10 @@ struct node_record
     bool approved{true};
     std::string tags;
     std::string hub;
+    // The idp account and the moment of the sign-in it joined by, for a person's node: its key ends with that
+    // sign-in (signed out everywhere, disabled, removed). Empty for a node a pre-auth key let in.
+    std::string sub;
+    int64_t signed_in_ms{0};
 };
 
 struct member_record

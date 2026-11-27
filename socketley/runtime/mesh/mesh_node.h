@@ -200,6 +200,9 @@ private:
     void observed(const sockaddr_storage& server, const sockaddr_storage& mapped);
     std::vector<nat::observation> m_nat_seen;
     std::string nat_text() const;
+    // The other mesh node of this machine whose network's range overlaps this one's, empty for none.
+    std::string range_taken_by() const;
+    std::string m_range_taken;
     std::string peer_lines() const;
     // The stub on this node's addresses, and systemd-resolved told of it: the interface's DNS server and domain.
     void tend_dns();

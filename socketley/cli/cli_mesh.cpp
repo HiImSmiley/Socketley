@@ -184,11 +184,12 @@ int cli_mesh(int argc, char** argv)
         return join_main(argc, argv);
     if (argc >= 3 && std::string_view(argv[2]) == "login")
         return login_main(argc, argv);
-    if (argc >= 3 && (std::string_view(argv[2]) == "status" || std::string_view(argv[2]) == "whois" ||
+    if (argc >= 3 && (std::string_view(argv[2]) == "status" || std::string_view(argv[2]) == "netcheck" ||
+                      std::string_view(argv[2]) == "whois" ||
                       std::string_view(argv[2]) == "ping"))
         return node_verb(argc, argv);
     std::cout << "usage: socketley mesh join <coordination address> [...], socketley mesh login [<node>], socketley mesh "
-                 "status|whois <address>|ping "
+                 "status|netcheck|whois <address>|ping "
                  "<peer> [--node <runtime>], or socketley <mesh> <verb> for a mesh runtime: nodes, show, approve, "
                  "expire, forget, rename, tag, address, key, member, policy, audit, peers, status, whois\n";
     return 1;

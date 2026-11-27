@@ -29,6 +29,7 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/qr_code.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -786,6 +787,12 @@ void control_run::join(const std::shared_ptr<http::server_conn>& c, std::string_
         return;
     }
     j.expires = wall::now_sec() + one_time_s;
+    // An account's sign-in, not a service's token: the node it makes ends with it.
+    if (!who.service)
+    {
+        j.sub = who.sub;
+        j.signed_in_ms = who.issued_ms;
+    }
     if (secret.empty() || j.hash.empty())
     {
         answer(c, 500, "text/plain", "no randomness for a token\n");
@@ -854,6 +861,8 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
                 return w;
             }
             user = it->user;
+            sub = it->sub;
+            signed_in_ms = it->signed_in_ms;
             m_reg.joins.erase(it);
         }
         else
@@ -926,6 +935,12 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         // A tagged node is a server's and does not expire, as a person's device does.
         r.expires = (life == 0 || !tags.empty()) ? 0 : now + static_cast<int64_t>(life);
         r.approved = !m_owner.get_device_approval() || preapproved;
+        // A tagged node is a server's, whoever signed it in; an untagged one is its person's.
+        if (tags.empty())
+        {
+            r.sub = sub;
+            r.signed_in_ms = signed_in_ms;
+        }
         // The script's word on a new machine, where it has one.
         switch (hook_register(m_owner, r.name, r.user, r.tags, block_text(r.v4, false)))
         {
@@ -950,6 +965,12 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
     {
         // A known machine that signs in again keeps its address and name, its key's time starting anew.
         n->expires = (life == 0 || !n->tags.empty()) ? 0 : now + static_cast<int64_t>(life);
+        // The sign-in it holds by from now on.
+        if (!sub.empty() && n->tags.empty())
+        {
+            n->sub = sub;
+            n->signed_in_ms = signed_in_ms;
+        }
         audit("node.login", {{"node", n->name}, {"by", user}});
     }
     else if (n->expires && n->expires <= now)
