@@ -8,184 +8,86 @@
 //         payloads, each a 16-bit length and its bytes, sealed under the new keys and fed: what the transport does
 //         with messages past NEWKEYS (a second KEXINIT, SERVICE_REQUEST, IGNORE, DEBUG, DISCONNECT, an upper layer's).
 //
+//   3 of 4  (the low two bits both set) as odd, and the messages the transport hands up go on as the SFTP port's
+//         do: to the sign-in (ssh_auth) over a backing with one user of a password, one of any key and an authority,
+//         and once signed in to the channels (ssh_connection), whose program echoes what it is sent.
+//
 // Properties checked, beyond "did it crash":
 //   * a transport that said the connection ends takes nothing more (feed stays false);
 //   * the made exchange is established, its session id 32 bytes, and stays so for as long as the input is taken;
-//   * what the transport hands up (next) is a message of 50 or more, never one of its own.
+//   * what the transport hands up (next) is a message of 50 or more, never one of its own;
+//   * nobody is signed in whose input did not hold the one password (no key here can sign), a sign-in that says the
+//     connection ends has closed the transport, and there are never more than ten channels.
 //
-// WHAT THIS TARGET DOES NOT COVER: the sign-in above it (ssh_auth), the channels (fuzz_sftp drives an SFTP session),
-// and the other exchanges and ciphers beside the one made here.
+// WHAT THIS TARGET DOES NOT COVER: the programs of a channel (fuzz_sftp drives an SFTP session), and the other
+// exchanges and ciphers beside the one made here.
 
 #include "fuzz_common.h"
+#include "../unit/ssh_test_client.h"
 #include "shared/crypto/noise_primitives.h"
 #include "shared/crypto/ssh_cipher.h"
+#include "shared/net/ssh_auth.h"
+#include "shared/net/ssh_connection.h"
 #include "shared/net/ssh_transport.h"
 #include "shared/net/ssh_wire.h"
 
 #include <openssl/evp.h>
 
 #include <cstring>
+#include <functional>
 #include <string>
+#include <vector>
 
 using namespace socketley;
 using namespace socketley::ssh;
 
+using namespace socketley::ssh::test;
+
 namespace
 {
 
-struct host
+// The users of the full-stack mode: "pw" is the password of every name but answered late for all but "now", any key
+// is "key"'s (no input can sign with one), the host key is the one authority, and "code" is asked a second factor.
+struct fuzz_users final : auth_backing
 {
-    EVP_PKEY* key{nullptr};
-    std::string blob;
+    std::vector<std::function<void()>> late;
+    bool user_key(std::string_view user, std::string_view) override { return user == "key"; }
+    std::vector<std::string> user_cas() override { return {fixed_host().blob}; }
+    void check_password(std::string_view user, std::string_view password, std::function<void(bool)> cb) override
+    {
+        const bool ok = password == "pw";
+        if (user == "now")
+            cb(ok);
+        else
+            late.push_back([cb, ok] { cb(ok); });
+    }
+    bool wants_code(std::string_view user) override { return user == "code"; }
+    void check_password_code(std::string_view, std::string_view password, std::string_view code,
+                             std::function<void(bool)> cb) override
+    {
+        const bool ok = password == "pw" && code == "123456";
+        late.push_back([cb, ok] { cb(ok); });
+    }
 };
 
-const host& fixed_host()
+// A channel's program that sends back what it is sent, busy after a chunk that ends in an odd byte, gone at a 'q'.
+struct echo final : channel_app
 {
-    static host h = []
+    explicit echo(channel_out& o) : out(o) {}
+    channel_out& out;
+    bool odd{false};
+    void data(std::string_view bytes) override
     {
-        host out;
-        EVP_PKEY_CTX* c = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr);
-        if (c && EVP_PKEY_keygen_init(c) > 0)
-            EVP_PKEY_keygen(c, &out.key);
-        EVP_PKEY_CTX_free(c);
-        unsigned char pub[32];
-        size_t n = sizeof pub;
-        if (out.key && EVP_PKEY_get_raw_public_key(out.key, pub, &n) == 1)
-        {
-            wire_writer w;
-            w.string("ssh-ed25519");
-            w.string(std::string_view(reinterpret_cast<const char*>(pub), n));
-            out.blob = w.take();
-        }
-        return out;
-    }();
-    return h;
-}
-
-std::string sha256(std::string_view in)
-{
-    unsigned char md[32];
-    unsigned int n = 0;
-    EVP_Digest(in.data(), in.size(), md, &n, EVP_sha256(), nullptr);
-    return std::string(reinterpret_cast<const char*>(md), n);
-}
-
-// A packet before the first NEWKEYS: its length, padding length, payload and at least four bytes of padding, to 8.
-std::string clear_packet(std::string_view payload)
-{
-    size_t pad = 8 - (5 + payload.size()) % 8;
-    if (pad < 4)
-        pad += 8;
-    wire_writer w;
-    w.u32(static_cast<uint32_t>(1 + payload.size() + pad));
-    w.byte(static_cast<uint8_t>(pad));
-    w.raw(payload);
-    w.raw(std::string(pad, '\0'));
-    return w.take();
-}
-
-// The payloads of the clear packets at the front of `out`, taken off it; stops at a packet not whole yet.
-bool take_clear(std::string& out, std::string& payload)
-{
-    if (out.size() < 5)
-        return false;
-    const uint32_t len = (uint32_t{static_cast<uint8_t>(out[0])} << 24) | (uint32_t{static_cast<uint8_t>(out[1])} << 16) |
-                         (uint32_t{static_cast<uint8_t>(out[2])} << 8) | static_cast<uint8_t>(out[3]);
-    if (len < 1 || len > transport::max_packet || out.size() < 4 + len)
-        return false;
-    const uint8_t pad = static_cast<uint8_t>(out[4]);
-    if (pad + 1u > len)
-        return false;
-    payload.assign(out, 5, len - 1 - pad);
-    out.erase(0, 4 + len);
-    return true;
-}
-
-std::string kexinit()
-{
-    wire_writer w;
-    w.byte(msg_kexinit);
-    w.raw(std::string(16, 'c'));
-    w.string("curve25519-sha256,kex-strict-c-v00@openssh.com");
-    w.string("ssh-ed25519");
-    w.string("chacha20-poly1305@openssh.com");
-    w.string("chacha20-poly1305@openssh.com");
-    w.string("hmac-sha2-256-etm@openssh.com");
-    w.string("hmac-sha2-256-etm@openssh.com");
-    w.string("none");
-    w.string("none");
-    w.string("");
-    w.string("");
-    w.boolean(false);
-    w.u32(0);
-    return w.take();
-}
-
-std::string derive(const std::string& k, const std::string& h, char letter, size_t len)
-{
-    std::string out = sha256(k + h + letter + h);
-    while (out.size() < len)
-        out += sha256(k + h + out);
-    out.resize(len);
-    return out;
-}
-
-// The exchange made right; the client's sealer for what follows, null where the server did not follow.
-std::unique_ptr<packet_cipher> exchange(transport& t)
-{
-    const std::string ident_c = "SSH-2.0-fuzz";
-    const std::string kex_c = kexinit();
-    noise::keypair x;
-    if (!noise::generate(x))
-        return nullptr;
-    const std::string q_c(reinterpret_cast<const char*>(x.pub.data()), 32);
-    wire_writer init;
-    init.byte(msg_kex_ecdh_init);
-    init.string(q_c);
-    if (!t.feed(ident_c + "\r\n" + clear_packet(kex_c) + clear_packet(init.out()), 0))
-        return nullptr;
-    // The server's identification line, its KEXINIT and its reply.
-    std::string& out = t.out();
-    const size_t eol = out.find("\r\n");
-    if (eol == std::string::npos)
-        return nullptr;
-    const std::string ident_s = out.substr(0, eol);
-    out.erase(0, eol + 2);
-    std::string kex_s, reply;
-    if (!take_clear(out, kex_s) || !take_clear(out, reply) || reply.empty() ||
-        static_cast<uint8_t>(reply[0]) != msg_kex_ecdh_init + 1)
-        return nullptr;
-    wire_reader r(std::string_view(reply).substr(1));
-    const std::string_view blob = r.string(4096), q_s = r.string(4096);
-    if (!r.ok() || q_s.size() != 32)
-        return nullptr;
-    noise::key peer{}, ss{};
-    std::memcpy(peer.data(), q_s.data(), 32);
-    if (!noise::dh(x.priv, peer, ss))
-        return nullptr;
-    wire_writer kw;
-    kw.mpint(std::string_view(reinterpret_cast<const char*>(ss.data()), 32));
-    const std::string k = kw.take();
-    wire_writer hw;
-    hw.string(ident_c);
-    hw.string(ident_s);
-    hw.string(kex_c);
-    hw.string(kex_s);
-    hw.string(blob);
-    hw.string(q_c);
-    hw.string(q_s);
-    hw.raw(k);
-    const std::string h = sha256(hw.out());
-    // The server's NEWKEYS, then the client's, after which the client seals as the exchange derived.
-    wire_writer nk;
-    nk.byte(msg_newkeys);
-    if (!t.feed(clear_packet(nk.out()), 0))
-        return nullptr;
-    out.clear();
-    const std::string cipher = "chacha20-poly1305@openssh.com";
-    return packet_cipher::make(cipher, "", derive(k, h, 'C', cipher_key_len(cipher)),
-                               derive(k, h, 'A', cipher_iv_len(cipher)), {}, true);
-}
+        out.send(bytes);
+        if (!bytes.empty() && bytes[0] == 'e')
+            out.send_stderr(bytes);
+        odd = !bytes.empty() && (static_cast<uint8_t>(bytes.back()) & 1);
+        if (!bytes.empty() && bytes[0] == 'q')
+            out.exit(static_cast<uint8_t>(bytes.back()));
+    }
+    bool busy() const override { return odd; }
+    void drained() override { odd = false; }
+};
 
 }   // namespace
 
@@ -230,6 +132,52 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (!seal)
         return 0;
     FUZZ_CHECK(t.established() && t.session_id().size() == 32, "a key exchange made right is not established");
+    const bool stack = (data[0] & 3) == 3;
+    fuzz_users users;
+    sockaddr_storage peer{};
+    peer.ss_family = AF_INET;
+    userauth auth(t, users, peer);
+    std::unique_ptr<connection_layer> channels;
+    // The messages handed up taken as sftp_listener takes them, and the checks that were waiting answered after.
+    const auto serve = [&]
+    {
+        for (int round = 0; round < 2; ++round)
+        {
+            while (!t.closed() && !auth.busy() && t.next(payload, seq))
+            {
+                FUZZ_CHECK(!payload.empty() && static_cast<uint8_t>(payload[0]) >= 50,
+                           "the transport handed up a message of its own");
+                if (static_cast<uint8_t>(payload[0]) < msg_global_request)
+                {
+                    if (!auth.take(payload, 1700000000))
+                    {
+                        FUZZ_CHECK(t.closed(), "a sign-in that ended the connection left the transport open");
+                        break;
+                    }
+                    if (auth.done() && !channels)
+                        channels = std::make_unique<connection_layer>(
+                            t, [](std::string_view, std::string_view, channel_out& o) -> std::unique_ptr<channel_app>
+                            { return std::make_unique<echo>(o); });
+                    continue;
+                }
+                if (!channels)
+                {
+                    t.disconnect(disconnect_protocol_error, "not signed in");
+                    break;
+                }
+                if (!channels->take(payload))
+                    break;
+                FUZZ_CHECK(channels->channels() <= 10, "more than ten channels");
+            }
+            std::vector<std::function<void()>> late;
+            late.swap(users.late);
+            for (auto& fn : late)
+                fn();
+            if (channels)
+                channels->pump();
+        }
+        t.out().clear();
+    };
     // Strict exchange: the sequence numbers began again at 0 with NEWKEYS.
     uint32_t sent = 0;
     for (size_t at = 0; at + 2 <= in.size() && alive;)
@@ -244,8 +192,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         if (!seal->seal(sent++, p, wire))
             break;
         alive = t.feed(wire, static_cast<int64_t>(at));
-        drain();
+        if (stack)
+            serve();
+        else
+            drain();
     }
+    if (stack && auth.done())
+        FUZZ_CHECK(in.find(std::string_view("\0\0\0\2pw", 6)) != std::string_view::npos,
+                   "signed in without the password");
     if (!alive)
         FUZZ_CHECK(!t.feed("x", 0), "a transport that ended took more");
     return 0;

@@ -71,6 +71,9 @@ check "the RSA key has 3072 bits" "$(ssh-keyscan -p "$PF" -t rsa 127.0.0.1 2>/de
 check "the key files are the owner's alone" "$(stat -c %a "$T/d/.ssh/host_ed25519" "$T/d/.ssh/host_rsa" | tr '\n' ' ')" "600 600 "
 "$BIN" stop drsftphost >/dev/null 2>&1; "$BIN" start drsftphost >/dev/null 2>&1
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PF") 2>/dev/null && break; sleep 0.1; done
-ssh-keyscan -p "$PF" -t ed25519 127.0.0.1 2>/dev/null | grep -v '^#' | cut -d' ' -f2- > "$T/scan2"
+for _ in $(seq 1 20); do
+    ssh-keyscan -p "$PF" -t ed25519 127.0.0.1 2>/dev/null | grep -v '^#' | cut -d' ' -f2- > "$T/scan2"
+    [ -s "$T/scan2" ] && break; sleep 0.3
+done
 check "and the same after a restart" "$([ -s "$T/scan1" ] && cmp -s "$T/scan1" "$T/scan2" && echo same)" same
 drive_done

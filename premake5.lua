@@ -3460,13 +3460,21 @@ project "fuzz_ssh"
     language "C++"
     cppdialect "C++latest"
 
-    includedirs { "socketley", "test/fuzz" }
+    includedirs { "socketley", "test/fuzz", "test/unit" }
 
     files {
         "test/fuzz/fuzz_ssh.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/shared/net/ssh_transport.cpp",
+        "socketley/shared/net/ssh_auth.cpp",
+        "socketley/shared/net/ssh_connection.cpp",
+        "socketley/shared/crypto/ssh_cert.cpp",
+        "socketley/shared/crypto/ssh_verify.cpp",
+        "socketley/shared/crypto/ed25519.cpp",
+        "socketley/shared/crypto/key_file.cpp",
+        "socketley/shared/crypto/jws.cpp",
+        "socketley/shared/util/base64.cpp",
         "socketley/shared/crypto/ssh_cipher.cpp",
         "socketley/shared/crypto/noise_primitives.cpp",
         "socketley/shared/util/deflate.cpp",
@@ -5232,6 +5240,39 @@ project "test_nfs4_server"
     }
 
     files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/file_send.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp", "socketley/shared/crypto/krb5_gss.cpp", "socketley/shared/crypto/krb5_crypto.cpp" }
+    links(tls_libs())
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_ssh_stack"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files { "test/unit/test_ssh_stack.cpp", "test/unit/ssh_test_client.h", "socketley/runtime/storage/sftp/sftp_server.cpp", "socketley/shared/net/ssh_transport.cpp", "socketley/shared/net/ssh_auth.cpp", "socketley/shared/net/ssh_connection.cpp", "socketley/shared/crypto/ssh_cipher.cpp", "socketley/shared/crypto/ssh_cert.cpp", "socketley/shared/crypto/ssh_verify.cpp", "socketley/shared/crypto/ed25519.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/crypto/jws.cpp", "socketley/shared/util/base64.cpp", "socketley/shared/crypto/noise_primitives.cpp", "socketley/shared/util/deflate.cpp", "socketley/shared/util/inflate.cpp", "socketley/shared/util/crc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
