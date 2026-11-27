@@ -5801,6 +5801,20 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
 {
     if (!key.empty() && key.back() == '/')
         key.pop_back();
+    // A name under a folder being renamed is found once the rename is over, where it is then; one asked while a
+    // rename of it was told is asked again.
+    if (m_run.after_tree_rename(s.bucket, key, false, [this, w, s, key, cb]() { stat(w, s, key, cb); }))
+        return;
+    cb = [this, w, s, key, since = m_run.m_tree_told_count, alive = std::weak_ptr<bool>(m_run.m_store.alive_token()),
+          cb = std::move(cb)](fs::node n)
+    {
+        if (!alive.expired() && *alive.lock() && m_run.tree_crossed(since, s.bucket, key, false))
+        {
+            stat(w, s, key, cb);
+            return;
+        }
+        cb(std::move(n));
+    };
     // A name the share's veto hides is not there.
     if (fs::vetoed(s, key))
     {
@@ -5923,6 +5937,23 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
 void storage_backing::list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
                            std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb)
 {
+    // A folder being renamed, or the one it is in, is listed once the rename is over: each name once, never half of
+    // the old folder and half of the new.
+    if (m_run.after_tree_rename(s.bucket, folder, true, [this, w, s, folder, cursor, max, cb]()
+                                { list(w, s, folder, cursor, max, cb); }))
+        return;
+    cb = [this, w, s, folder, cursor, max, since = m_run.m_tree_told_count,
+          alive = std::weak_ptr<bool>(m_run.m_store.alive_token()), cb = std::move(cb)](fs::fs_err e,
+                                                                                       std::vector<fs::entry> v,
+                                                                                       std::string next)
+    {
+        if (!alive.expired() && *alive.lock() && m_run.tree_crossed(since, s.bucket, folder, true))
+        {
+            list(w, s, folder, cursor, max, cb);
+            return;
+        }
+        cb(e, std::move(v), std::move(next));
+    };
     auto c = judge(w, s);
     if (!m_run.app_lists(c, s.bucket, folder, true))
     {
@@ -6628,6 +6659,129 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
     });
 }
 
+// ─── Folders being renamed ──────────────────────────────────────────────────
+
+namespace
+{
+// The folder `f` (ending in '/') lies in: "" for one at the bucket's root.
+std::string folder_above(const std::string& f)
+{
+    if (f.size() < 2)
+        return {};
+    const size_t at = f.rfind('/', f.size() - 2);
+    return at == std::string::npos ? std::string() : f.substr(0, at + 1);
+}
+// How long a rename's word keeps listings waiting, counted from the last word of it: past it a listing goes on (a
+// shard that died mid-rename) and may see both halves, as S3 does. A rename under way says so again this often, so
+// one of a million files is waited for as one of ten is. And how many renames told are kept to judge a listing that
+// ran across one by.
+constexpr int64_t tree_rename_hold_ms = 120000;
+constexpr int64_t tree_rename_again_ms = 30000;
+constexpr size_t  tree_told_kept      = 64;
+}   // namespace
+
+bool storage_run::tree_covers(const tree_rename& t, const std::string& bucket, const std::string& path, bool listing)
+{
+    if (t.bucket != bucket)
+        return false;
+    for (const std::string* f : {&t.from, &t.to})
+        if (path.starts_with(*f) || (listing ? path == folder_above(*f) : path + '/' == *f))
+            return true;
+    return false;
+}
+
+bool storage_run::after_tree_rename(const std::string& bucket, const std::string& path, bool listing,
+                                    std::function<void()> again)
+{
+    for (const tree_rename& t : m_tree_renames)
+        if (tree_covers(t, bucket, path, listing))
+        {
+            m_tree_waiters.push_back(std::move(again));
+            return true;
+        }
+    return false;
+}
+
+bool storage_run::tree_crossed(uint64_t since, const std::string& bucket, const std::string& path, bool listing) const
+{
+    if (since == m_tree_told_count)
+        return false;
+    for (const tree_rename& t : m_tree_told)
+        if (t.told > since && tree_covers(t, bucket, path, listing))
+            return true;
+    // Told longer ago than the renames kept: made again to be sure.
+    return m_tree_told.empty() || m_tree_told.front().told > since + 1;
+}
+
+void storage_run::tree_rename_told(std::string bucket, std::string from, std::string to)
+{
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    // Told again while it runs: it is still under way, and has its time again.
+    for (tree_rename& r : m_tree_renames)
+        if (r.bucket == bucket && r.from == from && r.to == to)
+        {
+            r.until_ms = now + tree_rename_hold_ms;
+            return;
+        }
+    tree_rename t{std::move(bucket), std::move(from), std::move(to), ++m_tree_told_count, now + tree_rename_hold_ms};
+    m_tree_told.push_back(t);
+    while (m_tree_told.size() > tree_told_kept)
+        m_tree_told.pop_front();
+    m_tree_renames.push_back(t);
+    tree_rename_watch(t.told, tree_rename_hold_ms);
+}
+
+void storage_run::tree_rename_watch(uint64_t told, int64_t wait_ms)
+{
+    // A rename that neither says it is over nor that it still runs (its shard gone) holds its folders' listings no
+    // longer than its time; counted and logged, as a listing may then show part of both folders.
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    if (!m_io.after(std::chrono::milliseconds(wait_ms), [this, alive, told](int64_t)
+        {
+            if (alive.expired() || !*alive.lock())
+                return;
+            const auto it = std::find_if(m_tree_renames.begin(), m_tree_renames.end(),
+                                         [told](const tree_rename& r) { return r.told == told; });
+            if (it == m_tree_renames.end())
+                return;
+            const int64_t now = static_cast<int64_t>(m_store.now_ms());
+            if (it->until_ms > now)
+            {
+                tree_rename_watch(told, it->until_ms - now);
+                return;
+            }
+            ++m_c.drive_moves_dir_unheld;
+            LOG_WARN(("storage: the rename of the folder \"" + it->from + "\" in bucket " + it->bucket +
+                      " gave no sign for two minutes; its listings go on, and may show part of both folders").c_str());
+            const tree_rename gone = *it;
+            tree_rename_over(gone.bucket, gone.from, gone.to);
+        }))
+        LOG_WARN("storage: no timer for a folder's rename; its listings wait for its end alone");
+}
+
+void storage_run::tree_rename_over(const std::string& bucket, const std::string& from, const std::string& to)
+{
+    std::erase_if(m_tree_renames, [&](const tree_rename& t) { return t.bucket == bucket && t.from == from && t.to == to; });
+    // Each runs again, and waits again where another rename still covers it.
+    for (auto& w : std::exchange(m_tree_waiters, {}))
+        w();
+}
+
+void storage_run::tree_rename_tell(const std::string& bucket, const std::string& from, const std::string& to,
+                                   bool begun, std::function<void()> ready)
+{
+    bytes::writer w;
+    w.bytes(bucket);
+    w.bytes(from);
+    w.bytes(to);
+    const std::string body = std::string(begun ? "r" : "u") + w.take();
+    if (begun)
+        tree_rename_told(bucket, from, to);
+    else
+        tree_rename_over(bucket, from, to);
+    m_node.fs_each(body, [](uint32_t, bool, std::string_view) {}, std::move(ready));
+}
+
 // A folder's rename: every key under it, its marker too, renamed in the store, a page of its listing at a time and
 // tree_move_inflight of them at once. All of it or none of it: every key is judged before the first is renamed, and a
 // rename that fails after that renames back what went before it.
@@ -6637,7 +6791,6 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
 // 16 at a time made a folder of 10,000 files 7.9 s over SMB, 128 makes it 0.37 s (share_P76 W7, Z5 wants under one);
 // each in flight holds its header's 64 KiB while it is read.
 constexpr size_t tree_move_inflight = 128;
-
 struct tree_move
 {
     std::shared_ptr<conn>   c;
@@ -6655,6 +6808,10 @@ struct tree_move
     bool                    undo_last{false}, stuck{false};
     // Where the rename is written down from its first key to its answer, which a start after a crash ends it by.
     std::string             journal;
+    // Every shard knows of it (tree_rename_tell): listings and stats of the two folders wait for its end.
+    bool                    told{false};
+    // When the shards were last told it runs, which they are again while it does (tree_rename_again_ms).
+    int64_t                 told_ms{0};
     std::function<void(fs::fs_err)> cb;
     // The client's answer itself, which cb gives once the table has let go of the folders.
     std::function<void(fs::fs_err)> client;
@@ -6829,7 +6986,11 @@ void storage_backing::resume_tree_moves()
         t->found = t->moved = true;
         t->now = undoing ? tree_move::step::undoing : tree_move::step::moving;
         t->err = undoing ? fs::fs_err::io : fs::fs_err::ok;
-        t->cb = [](fs::fs_err) {};
+        // Ended as one a client asked for is: the shards' listings of the two folders wait until it is.
+        t->cb = [this, bucket = t->s.bucket, from = t->from, to = t->to](fs::fs_err)
+        {
+            m_run.tree_rename_tell(bucket, from, to, false, []() {});
+        };
         // Once the siblings answer a listing: one that fails now is a shard not up yet, tried again at the next tick.
         list_query probe;
         probe.prefix = t->from;
@@ -6846,7 +7007,9 @@ void storage_backing::resume_tree_moves()
             }
             LOG_INFO(("storage: the rename of " + t->s.bucket + "/" + t->from + " to " + t->to +
                       ", under way when the runtime last ended, is " + (undoing ? "taken back" : "ended")).c_str());
-            list_tree(t, {});
+            t->told = true;
+            t->told_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+            m_run.tree_rename_tell(t->s.bucket, t->from, t->to, true, [this, t]() { list_tree(t, {}); });
         });
     }
 }
@@ -6868,6 +7031,11 @@ void storage_backing::finish_tree(tree_move& t, fs::fs_err listed)
 
 void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 {
+    if (const int64_t now = static_cast<int64_t>(m_run.m_store.now_ms()); t->told && now - t->told_ms >= tree_rename_again_ms)
+    {
+        t->told_ms = now;
+        m_run.tree_rename_tell(t->s.bucket, t->from, t->to, true, []() {});
+    }
     const bool undoing = t->now == tree_move::step::undoing;
     // The renaming stops at the first key that fails; the way back goes on past one.
     const auto failed = [&t, undoing] { return !undoing && t->err != fs::fs_err::ok; };
@@ -6993,13 +7161,23 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         t->from = from;
         t->to = to;
         t->client = std::move(cb);
-        // However it ends once begun, the table lets go of the two folders before the client hears.
-        t->cb = [this, s, from, to, client = t->client](fs::fs_err e)
+        // However it ends once begun, the table lets go of the two folders before the client hears, and every shard
+        // lists them again.
+        std::weak_ptr<tree_move> weak = t;
+        t->cb = [this, s, from, to, client = t->client, weak](fs::fs_err e)
         {
-            bytes::writer m;
-            m.bytes(s.bucket + '\0' + from);
-            m.bytes(s.bucket + '\0' + to);
-            m_run.handle_op("E" + m.take(), [e, client](fs::fs_err) { client(e); });
+            const auto release = [this, s, from, to, client, e]()
+            {
+                bytes::writer m;
+                m.bytes(s.bucket + '\0' + from);
+                m.bytes(s.bucket + '\0' + to);
+                m_run.handle_op("E" + m.take(), [e, client](fs::fs_err) { client(e); });
+            };
+            const auto tm = weak.lock();
+            if (tm && tm->told)
+                m_run.tree_rename_tell(s.bucket, from, to, false, release);
+            else
+                release();
         };
         // No folder is renamed while a file under it is open (shard 0's 'T', MS-FSA 2.1.5.15.12), and none onto a
         // folder that is there already, empty or not: Windows refuses both.
@@ -7039,7 +7217,9 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                         t->cb(fs::fs_err::exists);
                         return;
                     }
-                    list_tree(t, {});
+                    t->told = true;
+                    t->told_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+                    m_run.tree_rename_tell(t->s.bucket, t->from, t->to, true, [this, t]() { list_tree(t, {}); });
                 });
             });
         });
@@ -7769,6 +7949,7 @@ std::string storage_run::drive_stats()
     line("share_worm_refused", m_c.worm_refused);
     line("share_moves_file", m_c.drive_moves_file);
     line("share_moves_dir", m_c.drive_moves_dir);
+    line("share_moves_dir_unheld", m_c.drive_moves_dir_unheld);
     line("share_moves_clone", t.copies_cloned);
     line("share_moves_ranged", t.copies_ranged);
     line("share_moves_pumped", t.copies_pumped);

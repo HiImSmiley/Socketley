@@ -16596,7 +16596,10 @@ PUT, is another file. An NFS client holding it gets ESTALE (and finds the new on
 by its name at its next open), unless it is writing it, whose commit then goes
 beside the new one as a conflict copy; an SMB open keeps reading the bytes it
 pinned, or is closed (STATUS_FILE_CLOSED) where it pinned none, as of a sealed
-object. A drive client's writes keep the file what it is. A client is forgotten
+object. A drive client's writes keep the file what it is. A folder renamed over
+any drive is renamed at once to the drives' listings: one that comes while its
+files move waits until they have, so it shows each file once, under the old
+folder or the new one (S3 lists both halves meanwhile). A client is forgotten
 after two leases (90 seconds each) without a request, its opens committed and
 closed. The clients a runtime knew are kept in
 .IR <dir>/.fs/nfs-clients.<shard> ,

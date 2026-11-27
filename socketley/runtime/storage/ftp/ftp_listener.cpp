@@ -154,7 +154,8 @@ int reply_of(fs::fs_err e)
         case fs::fs_err::busy:
         case fs::fs_err::delete_pending: return 450;
         case fs::fs_err::name_invalid:
-        case fs::fs_err::too_long:      return 553;
+        case fs::fs_err::too_long:
+        case fs::fs_err::cross_share:   return 553;
         case fs::fs_err::no_space:
         case fs::fs_err::quota:
         case fs::fs_err::too_large:     return 552;
@@ -1288,7 +1289,7 @@ void listener::impl::run_command(const std::shared_ptr<ctl>& c, const ftp::comma
         }
         if (lower(to.share.name) != lower(from.share.name))
         {
-            say(c, 553, "Not across shares.");
+            say(c, reply_of(fs::fs_err::cross_share), text_of(fs::fs_err::cross_share));
             return;
         }
         c->busy = true;

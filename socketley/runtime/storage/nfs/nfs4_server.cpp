@@ -285,6 +285,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::no_space:      return nospc;
         case fs::fs_err::quota:         return dquot;
         case fs::fs_err::stale:         return stale;
+        case fs::fs_err::cross_share:   return xdev;
         case fs::fs_err::busy:          return delay;
         case fs::fs_err::read_only:     return rofs;
         case fs::fs_err::too_large:     return fbig;
@@ -3207,7 +3208,7 @@ void connection::do_rename(const std::shared_ptr<compound>& c)
     }
     if (c->saved.share.name != c->cur.share.name)
     {
-        done(c, op_rename, xdev);
+        done(c, op_rename, status_of(fs::fs_err::cross_share));
         return;
     }
     std::string fk, tk;
@@ -4545,7 +4546,7 @@ void connection::do_copy(const std::shared_ptr<compound>& c, bool clone)
     }
     if (c->cur.share.name != c->saved.share.name)
     {
-        done(c, opnum, xdev);
+        done(c, opnum, status_of(fs::fs_err::cross_share));
         return;
     }
     const std::string dst_open = open_of(dst_sid);

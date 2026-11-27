@@ -150,6 +150,9 @@ struct storage_counters
     uint64_t drive_durable_journaled{0};
     uint64_t drive_moves_file{0};
     uint64_t drive_moves_dir{0};
+    // Folder renames whose listings stopped waiting for them past their time: where a listing may have seen both
+    // halves.
+    uint64_t drive_moves_dir_unheld{0};
     // Objects streamed to clamd after they were written (--clamav), by what it said; files waiting past the queue.
     uint64_t av_clean{0};
     uint64_t av_found{0};
@@ -2233,6 +2236,44 @@ private:
     };
     std::unordered_map<std::string, drive_version> m_drive_versions;
     std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;
+
+    // ── Folders being renamed (8.2.3: atomic to the file protocols) ─────────
+    // A folder's rename moves its keys one by one; a listing of either folder or of the one they are in, or a stat
+    // of a name under them, waits until it is over, so a READDIR or QUERY_DIRECTORY sees each name once -- under the
+    // old folder or the new one, never half of each. Every shard is told of the rename before its first key moves; a
+    // listing or stat that was under way when it was told is made again once the rename is over, since what it read
+    // may be of both halves. S3 lists both halves meanwhile.
+    struct tree_rename
+    {
+        std::string bucket, from, to;
+        uint64_t    told{0};
+        // When it is taken as over without its end being told: 120 s past the last word of it (its shard says it
+        // again every 30 s while its keys move).
+        int64_t     until_ms{0};
+    };
+    std::vector<tree_rename> m_tree_renames;
+    // The renames told here, the last of them, by the count each was told at: what a listing that ran across one is
+    // judged by after it answered.
+    std::deque<tree_rename> m_tree_told;
+    uint64_t m_tree_told_count{0};
+    // The listings and stats that wait for a rename to end, run again (and waiting again for another) when one does.
+    std::vector<std::function<void()>> m_tree_waiters;
+    // Whether a listing of `path` (a folder, "" or ending in '/') or a stat of it (a key) is covered by the rename.
+    static bool tree_covers(const tree_rename& t, const std::string& bucket, const std::string& path, bool listing);
+    // `again` once the renames `path` waits for are over (and false, nothing kept, when there are none).
+    bool after_tree_rename(const std::string& bucket, const std::string& path, bool listing,
+                           std::function<void()> again);
+    // A listing or stat begun at `since` (m_tree_told_count then): whether a rename covering it was told meanwhile,
+    // so that it is made again.
+    bool tree_crossed(uint64_t since, const std::string& bucket, const std::string& path, bool listing) const;
+    // A rename of `from` to `to` in `bucket` known here, until tree_rename_over or past its time; told again, it
+    // has that much time again.
+    void tree_rename_told(std::string bucket, std::string from, std::string to);
+    void tree_rename_watch(uint64_t told, int64_t wait_ms);
+    void tree_rename_over(const std::string& bucket, const std::string& from, const std::string& to);
+    // Every shard told of a rename, or of its end: `ready` once all are.
+    void tree_rename_tell(const std::string& bucket, const std::string& from, const std::string& to, bool begun,
+                          std::function<void()> ready);
     std::vector<std::weak_ptr<std::function<void()>>> m_state_watchers;
     bool        m_state_wake_due{false};
     bool        m_state_synced{false};

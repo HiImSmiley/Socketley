@@ -430,7 +430,26 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, w.take());
             return;
         }
-        // A file looked up by its id: this shard's key with it, empty for none.
+        // A folder's rename begins (its listings here wait, and one under way is made again) or ends.
+        case 'r':
+        case 'u':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket, from, to;
+            if (!r.bytes(bucket, 255) || !r.bytes(from, 4096) || !r.bytes(to, 4096))
+            {
+                reply(false, {});
+                return;
+            }
+            if (body[0] == 'u')
+                tree_rename_over(bucket, from, to);
+            else
+                tree_rename_told(std::move(bucket), std::move(from), std::move(to));
+            reply(true, {});
+            return;
+        }
+        // A file looked up by its id: this shard's key with it, empty for none -- or for another generation than the
+        // one after the id, where one is.
         case 'i':
         {
             bytes::reader r(body.substr(1));

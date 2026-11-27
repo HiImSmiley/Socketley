@@ -406,6 +406,10 @@ Three more come with the fleet:
   none. Before, the old handle read the new file. A file a drive makes has an id of its own, so one
   made under the name another was renamed from is another file too; a drive's writes keep the
   file's id and generation, a sealed bucket's commits included (they lost the id before).
+- Network drives: a folder renamed is renamed at once to the drives' listings. A READDIR or
+  QUERY_DIRECTORY that comes while its files move waits until they have and shows each file once,
+  where it showed both folders half full; S3 lists both halves meanwhile. A rename into another
+  share is refused as one (NFS4ERR_XDEV, SFTP's and FTP's own answer) in one place.
 - Network drives keep a file's creation, access and change times as Windows FILETIMEs, each with a
   bit of its own for whether it is set: 1970 and 1601 are times, not "none", and a time before 1677
   or past 2262 (which ns since 1970 do not hold) is kept as it came; the write time past 2262 too

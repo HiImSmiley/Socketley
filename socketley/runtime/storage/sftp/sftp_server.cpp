@@ -1052,7 +1052,7 @@ void session::do_rename(const req_ptr& q, bool replace)
     }
     if (a.share.name != b.share.name)
     {
-        status(q, fx_failure, "Not in the same share");
+        status_of(q, fs::fs_err::cross_share);
         return;
     }
     if (a.share.read_only)
