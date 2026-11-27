@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Nine refusals are new, and a setup that relied on what they refuse needs a change:
+Ten refusals are new, and a setup that relied on what they refuse needs a change:
 
 - `create`, `edit` and `import` refuse a flag, a value or a field with a control character in it (a line break, a
   carriage return, an escape) and name it; an mcp runtime's `--instructions` keeps its line breaks. A proxy's
@@ -20,6 +20,10 @@ Nine refusals are new, and a setup that relied on what they refuse needs a chang
 - a storage runtime's SMB port closes a connection from an address on the Internet
   before it negotiates; only this machine, private networks and carrier or mesh
   addresses (100.64.0.0/10) are served;
+- an mqtt broker's WebSocket port (`--ws`) answers `403` to a web page of another site: a browser names the page
+  that opens the socket, and only a page of the broker's own host or of an origin `--origins` lists may open it,
+  as a server's WebSocket is held. A web application served from another host than the broker needs
+  `--origins https://<that host>`; a client that is no browser sends no origin and connects as before;
 - a broker's `--persistent on` is refused: `--persistent` alone keeps its snapshot
   under the state directory, and `--persistent /path` names a file of its own
   (in a setup's Lua, `persistent = true` and `persistent = "/path"`);
@@ -67,6 +71,11 @@ file holding one keeps the lines read before it, as any refused file does.
 - `FT.SEARCH ... SORTBY` the name a KNN gives its distance sorts by nearness (DESC the other way); it fell back to
   the order the hashes were indexed in.
 
+- A worker that dies while a command waits for it (`reload-lua`, a start, a runtime's verb) has its routes
+  forgotten like one the health check finds dead: a server's clients routed to the dead process were left talking
+  to nobody, each line dropped without a word until they reconnected, and the server they had been routed to kept
+  them as connected for good, its `on_disconnect` never called. The command waiting for the dead worker ends with
+  it, where the daemon went on waiting for its replacement and answered nothing else for up to 15 seconds.
 - No command holds the daemon for the length of a task or a topic: `search-drop`, `search-repair` and
   `search-repartition` start their task and the command line asks after it (`search-task`), where the daemon waited
   for it, up to an hour for a repartition, and answered nothing else meanwhile; a stream's `replay`, `dlq` and
