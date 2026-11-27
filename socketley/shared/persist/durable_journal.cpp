@@ -283,8 +283,9 @@ void durable_journal::compact_async()
     compact_step(job, 0);
 }
 
-// One step a completion: the snapshot written beside, synced, renamed and its directory synced; the fresh journal
-// with the tail, synced, renamed and the directory synced; and, on the loop, the fresh journal taken.
+// One step a completion: the snapshot written beside and synced, the old journal synced, the snapshot renamed and its
+// directory synced; the fresh journal with the tail, synced, renamed and the directory synced; and, on the loop, the
+// fresh journal taken.
 void durable_journal::compact_step(const std::shared_ptr<compaction>& job, int step)
 {
     // A journal closed meanwhile: what the compaction holds open goes, and nothing else of it is done.
@@ -352,6 +353,11 @@ void durable_journal::compact_step(const std::shared_ptr<compaction>& job, int s
         case 3:
             m_loop->close_fd(job->fd);
             job->fd = -1;
+            // The snapshot holds what commits made while it was walked; none of it takes the snapshot's name before
+            // the journal that holds those commits is on the disk, or a crash would keep a change its commit lost.
+            queued = m_io->sync(m_journal.fd(), true, next(8));
+            break;
+        case 8:
             queued = m_io->renameat(AT_FDCWD, snap + ".new", AT_FDCWD, snap, next(4));
             break;
         case 4:
