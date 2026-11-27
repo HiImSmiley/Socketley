@@ -3,6 +3,8 @@
 #include "mesh_registry.h"
 
 #include <algorithm>
+#include <sys/wait.h>
+#include <filesystem>
 #include <cerrno>
 #include <chrono>
 #include <charconv>
@@ -21,6 +23,7 @@
 #include "../../shared/net/stun_codec.h"
 #include "../../shared/net/rtnl.h"
 #include "../../shared/util/capabilities.h"
+#include "../../shared/util/settings.h"
 
 #include <linux/capability.h>
 #include "../../shared/persist/private_dir.h"
@@ -149,7 +152,7 @@ bool literal(std::string_view hp, sockaddr_storage& out)
 
 node_run::node_run(mesh_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_netfilter(loop, this),
-      m_raw(loop, this), m_udp(loop, *this)
+      m_raw(loop, this), m_udp(loop, *this), m_dns(loop, m_udp)
 {
 }
 
@@ -312,6 +315,10 @@ void node_run::stop()
     for (auto& [id, s] : m_shims)
         m_udp.retire(std::move(s.io));
     m_shims.clear();
+    m_dns.close();
+    m_resolvectl_queue.clear();
+    if (m_child)
+        m_child->stop(0);
     m_raw.close();
     // The filter table goes with the node; the channel closes once the kernel has answered.
     if (m_netfilter.is_open())
@@ -341,7 +348,11 @@ void node_run::stop()
 
 bool node_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_netfilter.drained();
+    for (const auto& c : m_children_done)
+        if (!c->done())
+            return false;
+    return m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_netfilter.drained() &&
+           (!m_child || m_child->done());
 }
 
 void node_run::on_loop_turn()
@@ -408,6 +419,8 @@ void node_run::tick()
         disco_tick();
     if (!m_looking && m_netfilter.is_open() && now - m_last_firewall_look >= 60)
         look_for_firewalls();
+    m_dns.tick(wall::now_ms());
+    tend_dns();
     for (auto vp = m_verb_pings.begin(); vp != m_verb_pings.end();)
         if (mono_us() - vp->sent_us > 3'000'000)
         {
@@ -623,6 +636,8 @@ void node_run::message(link&, kind k, std::string& body)
     m_map = std::move(m);
     m_have_map = true;
     write_whois();
+    m_dns.names(m_map, m_self);
+    tend_dns();
     // Each peer's candidates as the netmap says now; a way already found stays while it answers.
     std::unordered_map<uint32_t, path_state> paths;
     for (const peer_info& p : m_map.peers)
@@ -1054,6 +1069,123 @@ void node_run::report_endpoints()
                 });
 }
 
+// ─── names ───────────────────────────────────────────────────────────────────
+
+void node_run::tend_dns()
+{
+    if (m_stopped)
+        return;
+    for (auto it = m_children_done.begin(); it != m_children_done.end();)
+        it = (*it)->done() ? m_children_done.erase(it) : it + 1;
+    if (m_child)
+        m_child->tick();
+    // The stub on this node's own addresses, once its interface holds them, and again when they change.
+    const std::string on = m_self.v4.family ? block_text(m_self.v4, false) : std::string();
+    if (!on.empty() && m_ifindex && on != m_dns_on && wall::now_sec() >= m_dns_retry)
+    {
+        std::string why;
+        ip_block v4 = m_self.v4, v6 = m_self.v6;
+        v4.bits = 32;
+        v6.bits = 128;
+        if (m_dns.open(v4, v6, why))
+        {
+            m_dns_on = on;
+            if (m_have_map)
+                m_dns.names(m_map, m_self);
+        }
+        else
+        {
+            m_dns_retry = wall::now_sec() + 5;
+            // Said once in five minutes, as it is tried again every five seconds.
+            if (wall::now_sec() - m_dns_warned >= 300)
+            {
+                m_dns_warned = wall::now_sec();
+                LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no names answered: " + why).c_str());
+            }
+        }
+    }
+    if (!m_dns.is_open() || m_dns.suffix_text().empty() || m_child)
+        return;
+    if (m_owner.get_no_dns())
+    {
+        m_resolved = "left as it is (--no-dns)";
+        return;
+    }
+    // resolvectl where systemd-resolved runs, or the one a test names.
+    std::string tool = settings::text("SOCKETLEY_RESOLVECTL") ? settings::text("SOCKETLEY_RESOLVECTL") : "";
+    if (tool.empty())
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists("/run/systemd/resolve/io.systemd.Resolve", ec))
+        {
+            m_resolved = "not running; ask the stub at " + m_dns_on + " directly";
+            return;
+        }
+        for (const char* p : {"/usr/bin/resolvectl", "/bin/resolvectl"})
+            if (::access(p, X_OK) == 0 && tool.empty())
+                tool = p;
+        if (tool.empty())
+        {
+            m_resolved = "running, without resolvectl to tell it";
+            return;
+        }
+    }
+    const std::string key = tool + " " + m_ifname + " " + m_dns_on + " " + block_text(m_self.v6, false) + " " +
+                            m_dns.suffix_text();
+    if (key == m_resolved_for || key == m_resolvectl_key || wall::now_sec() < m_resolved_retry)
+        return;
+    // The interface's server and its domain, a routing and search domain, and no default route for other names.
+    m_resolvectl_key = key;
+    m_resolvectl_queue = {{tool, "dns", m_ifname, m_dns_on, block_text(m_self.v6, false)},
+                          {tool, "domain", m_ifname, m_dns.suffix_text()},
+                          {tool, "default-route", m_ifname, "false"}};
+    m_resolved = "being told";
+    resolvectl_next();
+}
+
+void node_run::resolvectl_next()
+{
+    if (m_resolvectl_queue.empty())
+    {
+        m_resolved = "told: " + m_ifname + " answers *." + m_dns.suffix_text();
+        m_resolved_for = m_resolvectl_key;
+        m_resolvectl_key.clear();
+        return;
+    }
+    proc::plan p;
+    p.argv = std::move(m_resolvectl_queue.front());
+    m_resolvectl_queue.erase(m_resolvectl_queue.begin());
+    p.path = p.argv.front();
+    p.argv.front() = "resolvectl";
+    p.env = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"};
+    const std::string what = p.argv.size() > 1 ? p.argv[1] : std::string();
+    std::string why;
+    m_child = proc::child::start(m_loop, p, why);
+    if (!m_child)
+    {
+        m_resolved = "not told: " + why;
+        m_resolvectl_queue.clear();
+        m_resolvectl_key.clear();
+        return;
+    }
+    m_child->on_exit = [this, what](int status) {
+        // Freed once the ring has let go of it, never here.
+        m_children_done.push_back(std::move(m_child));
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        {
+            m_resolved = "not told: resolvectl " + what + " exited " +
+                         (WIFEXITED(status) ? std::to_string(WEXITSTATUS(status)) : std::string("on a signal"));
+            m_resolvectl_queue.clear();
+            // Tried again a minute on.
+            m_resolvectl_key.clear();
+            m_resolved_retry = wall::now_sec() + 60;
+            return;
+        }
+        if (!m_stopped)
+            resolvectl_next();
+    };
+}
+
 // ─── STUN ────────────────────────────────────────────────────────────────────
 
 void node_run::ask_stun()
@@ -1190,7 +1322,11 @@ std::string node_run::stats() const
            "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
            "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\nstun_asked:" + std::to_string(m_c.stun_asked) +
            "\nstun_answered:" + std::to_string(m_c.stun_answered) +
-           "\nreflexive:" + (m_reflexive.empty() ? std::string("none") : m_reflexive) + "\n";
+           "\nreflexive:" + (m_reflexive.empty() ? std::string("none") : m_reflexive) +
+           "\ndns:" + (m_dns.is_open() ? m_dns_on : std::string("off")) + "\ndns_answered:" +
+           std::to_string(m_dns.c.answered) + "\ndns_nxdomain:" + std::to_string(m_dns.c.nxdomain) + "\ndns_forwarded:" +
+           std::to_string(m_dns.c.forwarded) + "\ndns_forward_failed:" + std::to_string(m_dns.c.forward_failed) +
+           "\nresolved:" + m_resolved + "\n";
 }
 
 void node_run::call(uint64_t ticket, std::string_view verb_and_args)
@@ -1260,7 +1396,9 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                    (m_filter_set ? "held (" + std::to_string(m_filter_now.size()) + " rules in nftables)"
                     : m_have_map && m_map.filtered ? "NOT held: " + m_filter_error
                                                    : std::string("none, every peer let in")) +
-                   "\n# firewall " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n";
+                   "\n# firewall " + (m_firewall.empty() ? std::string("none in the way") : m_firewall) + "\n# dns " +
+                   (m_dns.is_open() ? "*." + m_dns.suffix_text() + " answered on " + m_dns_on : std::string("not yet answered")) +
+                   ", systemd-resolved " + m_resolved + "\n";
         }
         out += "NAME\tADDRESS\tPATH\tENDPOINT\tHANDSHAKE\tRX\tTX\n";
         for (const peer_info& p : m_map.peers)

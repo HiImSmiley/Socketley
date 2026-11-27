@@ -1064,6 +1064,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_hub = std::string(ms->get_hub());
             cfg.mesh_acl = std::string(ms->get_acl());
             cfg.mesh_stun = ms->get_stun();
+            cfg.mesh_no_dns = ms->get_no_dns();
             break;
         }
         case runtime_stream:
@@ -1802,6 +1803,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("acl", cfg.mesh_acl);
             if (cfg.mesh_stun >= 0)
                 append_int_field("stun", cfg.mesh_stun);
+            if (cfg.mesh_no_dns)
+                append_bool_field("no_dns", true);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -2394,6 +2397,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mesh_hub = json_get_string(d, "hub");
             cfg.mesh_acl = json_get_string(d, "acl");
             cfg.mesh_stun = json_get_int(d, "stun", -1);
+            cfg.mesh_no_dns = json_get_bool(d, "no_dns");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

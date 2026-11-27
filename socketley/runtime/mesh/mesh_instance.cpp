@@ -45,9 +45,9 @@ std::string mesh_instance::config_refusal() const
         if (!get_port())
             return "mesh: a coordination needs -p, the port nodes reach it on behind the entrance\n";
         if (!m_to.empty() || !m_join.empty() || !m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
-            !m_hub.empty() || m_mtu != socketley::mesh::default_mtu)
-            return "mesh: --to, --join, --hostname, --interface, --mtu, --tags and --hub are a node's; this is a "
-                   "coordination (--mode node for one)\n";
+            !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns)
+            return "mesh: --to, --join, --hostname, --interface, --mtu, --tags, --hub and --no-dns are a node's; this "
+                   "is a coordination (--mode node for one)\n";
         if (!m_prefixes.empty())
         {
             socketley::mesh::registry r;

@@ -416,6 +416,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_acl(cfg.mesh_acl);
     if (asked("stun", cfg.mesh_stun >= 0))
         ms.set_stun(cfg.mesh_stun);
+    if (asked("no_dns", cfg.mesh_no_dns))
+        ms.set_no_dns(cfg.mesh_no_dns);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)

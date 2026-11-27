@@ -115,8 +115,14 @@ AM=$(sed -n 's/^Address = \([0-9.]*\)\/32.*/\1/p' "$T/phone/wgm.conf")
 check "wg setconf takes what wg-quick strip makes of it" \
     'ip link add wgs type wireguard && wg setconf wgs <(wgq strip "$T/phone/wgm.conf") && ip link del wgs' \
     "$(wgq strip "$T/phone/wgm.conf" 2>&1)"
+check "its DNS is the hub's stub, searched under the network's suffix" 'grep -qx "DNS = $AH, home.internal" "$T/phone/wgm.conf"' \
+    "$(grep DNS "$T/phone/wgm.conf")"
 chmod 600 "$T/phone/wgm.conf"
-inm bash "$WGQ" up "$T/phone/wgm.conf" >"$T/phone/up.out" 2>&1
+# wg-quick gives a DNS line to resolvconf, here one that writes down what it is given, not the machine's.
+mkdir -p "$T/bin"
+printf '#!/bin/sh\necho "$*" >> "%s/resolvconf.log"; cat >> "%s/resolvconf.log"\n' "$T" "$T" > "$T/bin/resolvconf"
+chmod +x "$T/bin/resolvconf"
+inm env PATH="$T/bin:$PATH" bash "$WGQ" up "$T/phone/wgm.conf" >"$T/phone/up.out" 2>&1
 check "wg-quick brings the member up" 'inm wg show wgm >/dev/null 2>&1' "$(cat "$T/phone/up.out")"
 hubpeer() { for _ in $(seq 1 100); do "$BIN" h peers 2>/dev/null | grep -q "$AM.*member" && return 0; sleep 0.1; done; return 1; }
 hubpeer; r=$?; check "the hub's netmap holds the member" '[ $r -eq 0 ]' "$("$BIN" h peers 2>&1)"

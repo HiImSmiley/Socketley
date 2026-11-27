@@ -284,6 +284,7 @@ struct runtime_config
     std::string mesh_hub;
     std::string mesh_acl;
     int32_t mesh_stun = -1;
+    bool mesh_no_dns = false;
 
     // Db
     std::string db_schema;

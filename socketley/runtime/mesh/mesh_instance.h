@@ -81,6 +81,9 @@ public:
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
     std::string_view get_acl() const { return m_acl; }
+    // A node that leaves the system's DNS as it is (--no-dns): its stub answers on its mesh addresses all the same.
+    void set_no_dns(bool on) { m_no_dns = on; }
+    bool get_no_dns() const { return m_no_dns; }
     // The UDP port a coordination answers STUN on (--stun), 0 for none; -1 until given, the default's.
     void set_stun(int32_t p) { m_stun = p; }
     int32_t get_stun() const { return m_stun; }
@@ -114,6 +117,7 @@ private:
     std::string m_hub;
     std::string m_acl;
     int32_t m_stun{-1};
+    bool m_no_dns{false};
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

@@ -13,10 +13,12 @@
 #include <sys/socket.h>
 
 #include "mesh_disco.h"
+#include "mesh_dns.h"
 #include "mesh_link.h"
 #include "mesh_run.h"
 #include "mesh_wire.h"
 #include "../../shared/crypto/noise_handshake.h"
+#include "../../shared/loop/child_process.h"
 #include "../../shared/net/mesh_whois.h"
 #include "../../shared/net/nft.h"
 #include "../../shared/net/nl_channel.h"
@@ -181,6 +183,19 @@ private:
     uint8_t m_stun_tx[12]{};
     int64_t m_stun_asked{0};
     std::string m_reflexive;
+    // The stub on this node's addresses, and systemd-resolved told of it: the interface's DNS server and domain.
+    void tend_dns();
+    void resolvectl_next();
+    std::string m_dns_on;
+    int64_t m_dns_retry{0};
+    int64_t m_dns_warned{0};
+    int64_t m_resolved_retry{0};
+    std::string m_resolved{"waiting"};
+    std::string m_resolved_for;
+    std::vector<std::vector<std::string>> m_resolvectl_queue;
+    std::string m_resolvectl_key;
+    std::unique_ptr<proc::child> m_child;
+    std::vector<std::unique_ptr<proc::child>> m_children_done;
     bool m_deleting{false};
 
     struct path_state
@@ -211,6 +226,7 @@ private:
 
     std::unordered_map<uint32_t, shim> m_shims;
     net::udp_ports m_udp;
+    stub_dns m_dns;
 
     struct counters
     {

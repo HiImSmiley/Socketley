@@ -2556,6 +2556,9 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--interface"):
             return text("--interface", "the name of the node's WireGuard interface",
                         [&](std::string_view v) { ms->set_interface(v); });
+        case fnv1a("--no-dns"):
+            ms->set_no_dns(true);
+            return 0;
         case fnv1a("--stun"):
         {
             uint32_t port = 0;

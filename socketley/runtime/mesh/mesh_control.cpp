@@ -1448,6 +1448,9 @@ std::string control_run::member_config(const member_record& m, std::string_view 
     c.private_key = std::string(private_key);
     c.addresses = {m.v4, m.v6};
     c.mtu = static_cast<uint16_t>(default_mtu);
+    // The hub's stub answers the network's names, which are searched under its suffix.
+    c.dns = {block_text(hub->v4, false), m_owner.get_domains().empty() ? std::string(m_owner.get_name()) + ".internal"
+                                                                       : first_of(m_owner.get_domains())};
     wg::config_peer p;
     p.public_key = key_text(hub->node);
     p.allowed = {m_reg.prefix4, m_reg.prefix6};
