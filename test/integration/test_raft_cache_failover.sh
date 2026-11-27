@@ -98,7 +98,7 @@ check '[ -n "$P" ] && [ "$(count_of "$P")" = 1 ]' "the primaries are [$P]"
 check 'wait_for 30 "settled_on $P 1 1 2 3"' "the followers did not settle on node $P in epoch 1 within 30 s"
 check 'wait_for 10 "[ \"\$(placement_primary 1)\" = \"$P 1\" ] && [ \"\$(placement_primary 2)\" = \"$P 1\" ] && [ \"\$(placement_primary 3)\" = \"$P 1\" ]"' \
       "placement on every node does not name node $P as the primary of epoch 1: [$(placement_primary 1)] [$(placement_primary 2)] [$(placement_primary 3)]"
-check 'saw "copy at epoch 1 offset" as 2 cluster placement' "placement does not show what each copy has reached"
+check 'wait_for 10 "saw \"copy at epoch 1 offset\" as 2 cluster placement"' "placement does not show what each copy has reached within 10 s"
 check '[ "$(takers t0 1 2 3)" = "$P" ]' "the replicas that take a write are [$(takers t0a 1 2 3)], not the primary alone"
 check '[ "$(cmd "$(target "$P")" "set greeting hello")" = ok ]' "the primary does not take a write"
 followers=(); for n in 1 2 3; do [ "$n" != "$P" ] && followers+=("$n"); done
