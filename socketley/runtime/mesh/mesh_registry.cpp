@@ -320,6 +320,8 @@ bool registry::remove_node(std::string_view name, int64_t now)
     for (member_record& m : members)
         if (m.hub == it->id)
             m.hub = 0;
+    std::erase_if(routes, [&](const route_record& r) { return r.node == it->id; });
+    std::erase(ephemeral, it->id);
     nodes.erase(it);
     return true;
 }
@@ -350,18 +352,24 @@ std::string registry::render() const
         o += "node " + std::to_string(n.id) + " " + n.name + " " + field(n.user) + " " + key_text(n.machine) + " " +
              key_text(n.node) + " " + block_text(n.v4, false) + " " + block_text(n.v6, false) + " " +
              std::to_string(n.created) + " " + std::to_string(n.expires) + " " + (n.approved ? "approved" : "pending") +
-             " " + field(n.tags) + " " + field(n.hub) + "\n";
+             " " + field(n.tags) + " " + field(n.hub) + (n.sub.empty() ? std::string() : " " + field(n.sub) + " " + std::to_string(n.signed_in_ms)) + "\n";
     for (const member_record& m : members)
         o += "member " + std::to_string(m.id) + " " + m.name + " " + field(m.user) + " " + key_text(m.pub) + " " +
              block_text(m.v4, false) + " " + block_text(m.v6, false) + " " + std::to_string(m.hub) + " " +
              std::to_string(m.keepalive) + " " + std::to_string(m.created) + " " + field(m.tags) + "\n";
     for (const preauth_key& k : keys)
         o += "key " + k.id + " " + k.hash + " " + (k.reusable ? "1" : "0") + " " + std::to_string(k.expires) + " " +
-             field(k.tags) + " " + field(k.user) + " " + (k.used ? "1" : "0") + " " + (k.preapproved ? "1" : "0") + "\n";
+             field(k.tags) + " " + field(k.user) + " " + (k.used ? "1" : "0") + " " + (k.preapproved ? "1" : "0") +
+             (k.ephemeral ? " 1" : "") + "\n";
     for (const join_token& j : joins)
-        o += "join " + j.id + " " + j.hash + " " + field(j.user) + " " + std::to_string(j.expires) + "\n";
+        o += "join " + j.id + " " + j.hash + " " + field(j.user) + " " + std::to_string(j.expires) +
+             (j.sub.empty() ? std::string() : " " + field(j.sub) + " " + std::to_string(j.signed_in_ms)) + "\n";
     for (const released_address& r : released)
         o += "released " + block_text(r.addr, false) + " " + std::to_string(r.until) + "\n";
+    for (const uint32_t id : ephemeral)
+        o += "ephemeral " + std::to_string(id) + "\n";
+    for (const route_record& r : routes)
+        o += "route " + std::to_string(r.node) + " " + block_text(r.prefix) + " " + (r.approved ? "approved" : "pending") + "\n";
     return o;
 }
 
@@ -438,9 +446,10 @@ bool registry::parse(std::string_view text, std::string& why)
             k.user = std::string(unfield(w[6]));
             k.used = w[7] == "1";
             k.preapproved = w[8] == "1";
+            k.ephemeral = w.size() == 10;
             keys.push_back(std::move(k));
         }
-        else if (w[0] == "join" && w.size() == 5)
+        else if (w[0] == "join" && (w.size() == 5 || w.size() == 7))
         {
             join_token j;
             j.id = std::string(w[1]);
@@ -456,6 +465,21 @@ bool registry::parse(std::string_view text, std::string& why)
             if (!ip_block::parse(w[1], r.addr) || !num(w[2], r.until))
                 return fail("a released line that cannot be read");
             released.push_back(r);
+        }
+        else if (w[0] == "ephemeral" && w.size() == 2)
+        {
+            uint32_t id = 0;
+            if (!num(w[1], id))
+                return fail("an ephemeral line that cannot be read");
+            ephemeral.push_back(id);
+        }
+        else if (w[0] == "route" && w.size() == 4)
+        {
+            route_record r;
+            if (!num(w[1], r.node) || !ip_block::parse(w[2], r.prefix) || (w[3] != "approved" && w[3] != "pending"))
+                return fail("a route line that cannot be read");
+            r.approved = w[3] == "approved";
+            routes.push_back(r);
         }
         else
             return fail("a line this registry does not know: " + std::string(w[0]));

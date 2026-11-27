@@ -6,6 +6,7 @@
 # What each check would catch:
 #   * a policy a static member cannot hold itself not held by its hub: a port of the member no rule names reached
 #     through the hub, or the member's own packets to another node dropped at the hub
+#   * a rotated member's old key still let in at its hub, or its new configuration not working
 #   * a configuration wg-quick does not take: `wg-quick up` on what `member add` printed, and `wg setconf` on what
 #     `wg-quick strip` makes of it
 #   * the hub not given the member as a peer, or the member not given the hub: a ping from the member's address to the
@@ -122,7 +123,7 @@ check "its DNS is the hub's stub, searched under the network's suffix" 'grep -qx
 chmod 600 "$T/phone/wgm.conf"
 # wg-quick gives a DNS line to resolvconf, here one that writes down what it is given, not the machine's.
 mkdir -p "$T/bin"
-printf '#!/bin/sh\necho "$*" >> "%s/resolvconf.log"; cat >> "%s/resolvconf.log"\n' "$T" "$T" > "$T/bin/resolvconf"
+printf '#!/bin/sh\necho "$*" >> "%s/resolvconf.log"; [ "$1" = -a ] && cat >> "%s/resolvconf.log"; exit 0\n' "$T" "$T" > "$T/bin/resolvconf"
 chmod +x "$T/bin/resolvconf"
 inm env PATH="$T/bin:$PATH" bash "$WGQ" up "$T/phone/wgm.conf" >"$T/phone/up.out" 2>&1
 check "wg-quick brings the member up" 'inm wg show wgm >/dev/null 2>&1' "$(cat "$T/phone/up.out")"
@@ -174,8 +175,8 @@ POLICY
 out=$("$BIN" home policy set "$T/members.hujson" 2>&1)
 check "a policy naming the member is set" '[ "$out" = "the policy is in force" ]' "$out"
 for _ in $(seq 1 100); do [ "$("$BIN" stats h 2>/dev/null | sed -n 's/^filter://p')" = policy ] && break; sleep 0.1; done
-check "the hub holds a pair of sets for its member" 'nft list table inet socketley_mesh_h | grep -q "set m0_4" && nft list table inet socketley_mesh_h | grep -q "ip daddr $AM .*@m0_4 accept"' \
-    "$(nft list table inet socketley_mesh_h 2>&1)"
+tbl=$(nft list table inet socketley_mesh_h 2>&1)
+check "the hub holds a pair of sets for its member" 'grep -q "set m0_4" <<<"$tbl" && grep -q "ip daddr $AM .*@m0_4 accept" <<<"$tbl"' "$tbl"
 check "a node reaches the member's port the policy names, through the hub" 'tcp 20 "$AM" 8080 inc' "$(nft list table inet socketley_mesh_h 2>&1 | tail -20)"
 check "and not the member's other port, which the member could not have refused" '! tcp 2 "$AM" 8081 inc' ""
 check "the member reaches the hub's port the policy names" 'tcp 10 "$AH" 9090 inm' ""
@@ -186,6 +187,25 @@ check "and not that node's other port, which that node refuses" '! tcp 2 "$AC" 7
 for _ in $(seq 1 100); do [ "$("$BIN" stats h 2>/dev/null | sed -n 's/^filter://p')" = open ] && break; sleep 0.1; done
 check "with the policy cleared the member's other port is reached again" 'tcp 20 "$AM" 8081 inc' ""
 kill $SV 2>/dev/null
+
+# ─── a new key for a member, and another hub ───
+OLDPUB=$PUB
+"$BIN" home member rotate phone > "$T/phone/new.conf" 2>&1; rc=$?
+NEWPUB=$(sed -n 's/^PrivateKey = //p' "$T/phone/new.conf" | wg pubkey 2>/dev/null)
+check "member rotate gives a configuration with a new key and the address it had" \
+    '[ "$rc" -eq 0 ] && [ -n "$NEWPUB" ] && [ "$NEWPUB" != "$OLDPUB" ] && grep -q "^Address = $AM/32" "$T/phone/new.conf"' "$(cat "$T/phone/new.conf")"
+gone=""
+for _ in $(seq 1 50); do wg show sl-h peers | grep -qF "$OLDPUB" || { gone=1; break; }; sleep 0.1; done
+check "the hub drops the old key at once and holds the new one" '[ -n "$gone" ] && wg show sl-h peers | grep -qF "$NEWPUB"' "$(wg show sl-h peers 2>&1)"
+check "the old configuration reaches the hub no more" '! inm ping -c 2 -W 1 "$AH" >/dev/null 2>&1' ""
+inm env PATH="$T/bin:$PATH" bash "$WGQ" down "$T/phone/wgm.conf" >/dev/null 2>&1
+cp "$T/phone/new.conf" "$T/phone/wgm.conf"; chmod 600 "$T/phone/wgm.conf"
+inm env PATH="$T/bin:$PATH" bash "$WGQ" up "$T/phone/wgm.conf" >/dev/null 2>&1
+check "the new one does" 'inm ping -c 3 -W 2 "$AH" >/dev/null 2>&1' "$(inm wg show wgm 2>&1)"
+out=$("$BIN" home member set phone --hub hub 2>&1); rc=$?
+check "member set --hub names the peer the app is to hold" '[ "$rc" -eq 0 ] && grep -qx "Endpoint = 10.9.0.1:41641" <<<"$out" && grep -q "^PublicKey = " <<<"$out"' "rc $rc: $out"
+out=$("$BIN" home member set phone --hub cee 2>&1); rc=$?
+check "a node that is no hub is refused as one" '[ "$rc" -ne 0 ] && [[ "$out" == *"no node named cee is a hub"* ]]' "rc $rc: $out"
 
 # ─── a member whose app made its own key ───
 OWN=$(wg genkey | wg pubkey)

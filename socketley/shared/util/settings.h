@@ -138,6 +138,8 @@ inline constexpr setting table[] = {
      "the URL prefixes a share link's webhook may begin with, comma-separated"},
     {"SOCKETLEY_REPO_PRIVATE_HOSTS", kind::flag, audience::tuning, 0, 0, "off",
      "a storage's users keep repositories fetched from this machine and private networks"},
+    {"SOCKETLEY_MESH_EPHEMERAL_S", kind::number, audience::test, 1, 86400, "1800",
+     "seconds an ephemeral mesh node may be unlinked before its coordination forgets it"},
     {"SOCKETLEY_RESOLVECTL", kind::text, audience::test, 0, 0, "resolvectl, where systemd-resolved runs",
      "the resolvectl a mesh node gives its interface's DNS server and domain to"},
     {"SOCKETLEY_FFMPEG", kind::text, audience::tuning, 0, 0, "the first ffmpeg on PATH",

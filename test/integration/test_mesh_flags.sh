@@ -10,9 +10,10 @@
 #   * a flag of the other mode taken silently, where it would do nothing
 #   * a flag lost when the daemon starts again
 #   * --test making the runtime it only checks
+#   * an ephemeral key's node kept for ever, forgotten while it runs, or its address held back from the next run
 #   * an edit of --key-expiry, --device-approval, --acl, --mtu or --no-dns needing a restart, or one of another flag
 #     taken by a running runtime that would not act on it
-set -uo pipefail
+set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")
@@ -54,6 +55,8 @@ EOF
 chmod +x "$T/resolvectl"
 trap 'daemon_stop' EXIT
 export SOCKETLEY_RESOLVECTL="$T/resolvectl"
+# An ephemeral node is forgotten three seconds after it was last linked here, not thirty minutes.
+export SOCKETLEY_MESH_EPHEMERAL_S=3
 daemon_start "$BIN"
 
 # ─── values that are none, each with its sentence ───
@@ -165,6 +168,23 @@ check "--no-dns is taken by a running node: resolved is given back what it was t
     "rc $rc: $out; $(cat "$T/resolvectl.log" 2>&1 | tr '\n' '|')"
 for _ in $(seq 1 50); do "$BIN" stats m3 | grep -q "^resolved:left as it is" && break; sleep 0.1; done
 check "and the node says resolved is left as it is" '"$BIN" stats m3 | grep -q "^resolved:left as it is"' "$("$BIN" stats m3 | grep resolved)"
+
+# ─── an ephemeral key: a CI run's node, gone after its run ───
+KE=$("$BIN" home key create --ephemeral --preapproved --reusable 2>&1)
+"$BIN" create mesh e1 --mode node --to "http://127.0.0.1:$PC" --join "$KE" --hostname runner -p 41684 --no-dns -s >/dev/null 2>&1
+running e1; r=$?
+AE=$("$BIN" e1 peers 2>/dev/null | head -1 | awk '{print $6}')
+check "a node joins with an ephemeral key" '[ $r -eq 0 ] && "$BIN" home nodes | grep -qP "\trunner\t"' "$("$BIN" e1 peers 2>&1 | head -1)"
+sleep 6
+check "and stays while it is linked, however long" '"$BIN" home nodes | grep -qP "\trunner\t.*\tonline\t"' "$("$BIN" home nodes 2>&1)"
+"$BIN" stop e1 >/dev/null 2>&1; "$BIN" remove e1 >/dev/null 2>&1
+forgot=""
+for _ in $(seq 1 40); do "$BIN" home nodes | grep -qP "\trunner\t" || { forgot=1; break; }; sleep 0.5; done
+check "once its run is over the coordination forgets it" '[ -n "$forgot" ]' "$("$BIN" home nodes 2>&1)"
+"$BIN" create mesh e2 --mode node --to "http://127.0.0.1:$PC" --join "$KE" --hostname runner -p 41684 --no-dns -s >/dev/null 2>&1
+running e2
+check "and the next run has its name and its address at once" '[ -n "$AE" ] && [ "$("$BIN" e2 peers | head -1 | awk "{print \$6}")" = "$AE" ] && "$BIN" home nodes | grep -qP "\trunner\t"' \
+    "$AE / $("$BIN" e2 peers 2>&1 | head -1)"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

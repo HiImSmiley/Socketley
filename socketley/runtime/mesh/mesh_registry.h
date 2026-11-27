@@ -65,6 +65,8 @@ struct preauth_key
     std::string user;
     bool used{false};
     bool preapproved{false};
+    // The nodes it lets in are gone half an hour after they were last linked (CI runs, containers).
+    bool ephemeral{false};
 };
 
 struct join_token
@@ -117,6 +119,10 @@ public:
     bool remove_member(std::string_view name, int64_t now);
     // What has expired forgotten: join tokens, held addresses, used one-time keys.
     void prune(int64_t now);
+
+    std::vector<route_record> routes;
+    // The ids of the nodes an ephemeral key let in.
+    std::vector<uint32_t> ephemeral;
 
     std::string render() const;
     // The registry of `text`; false with `why` naming the line, and for a newer version than this build reads.

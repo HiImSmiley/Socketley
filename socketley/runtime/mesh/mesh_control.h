@@ -175,6 +175,14 @@ private:
     socketley::rate_bucket m_stun_all;
     uint64_t m_stun_answers{0}, m_stun_limited{0};
     bool m_netmap_due{false};
+    int64_t m_last_holds{0};
+    int64_t m_last_ephemeral{0};
+    // When each ephemeral node was last linked, and how long one may be gone.
+    std::unordered_map<uint32_t, int64_t> m_seen;
+    int64_t ephemeral_s{30 * 60};
+    // The router of each approved prefix, by the prefix's text, and when a node's link went.
+    std::unordered_map<std::string, uint32_t> m_route_primary;
+    std::unordered_map<uint32_t, int64_t> m_gone_at;
     // Endpoints a report changed, whose netmaps go with the next tick rather than the next turn.
     bool m_endpoints_due{false};
     uint64_t m_serial{0};

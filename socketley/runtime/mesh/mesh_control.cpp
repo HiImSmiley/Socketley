@@ -208,6 +208,8 @@ bool control_run::start(std::string& why)
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": a new network, " + block_text(m_reg.prefix4) + " and " +
                   block_text(m_reg.prefix6)).c_str());
     }
+    if (const auto v = settings::number<uint32_t>("SOCKETLEY_MESH_EPHEMERAL_S"))
+        ephemeral_s = *v;
     m_audit.set_label("the audit log");
     m_audit.set_path(m_dir + "/audit.log");
     load_policy();
@@ -440,6 +442,68 @@ void control_run::tick()
     std::erase_if(m_one_time, [&](const auto& kv) { return kv.second.until <= now; });
     m_front->srv.sweep(now, 30);
     m_front->srv.trim(now);
+    // A person's node ends with the sign-in it joined by: signed out everywhere, disabled, reset or removed at the
+    // idp. Looked at every five seconds, the idp's standing being a file read when it changes.
+    if (m_idp && now - m_last_holds >= 5)
+    {
+        m_last_holds = now;
+        bool changed = false;
+        for (node_record& n : m_reg.nodes)
+        {
+            bool admin = false;
+            if (n.sub.empty() || (n.expires && n.expires <= now) || m_idp->holds(n.sub, n.signed_in_ms, admin))
+                continue;
+            n.expires = now;
+            changed = true;
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the sign-in of \"" + n.user + "\" no longer holds, and " +
+                      "its node \"" + n.name + "\" waits for a new one").c_str());
+            audit("node.expire", {{"node", n.name}, {"by", "idp"}, {"user", n.user}});
+            hook_event(m_owner, "on_mesh_node", n.name, "expired");
+        }
+        std::string why;
+        if (changed && save(why))
+            m_netmap_due = true;
+    }
+    // An ephemeral node, a CI run's or a container's, is gone half an hour after it was last linked, and its addresses
+    // are another's to have at once: nothing outlives it that could still name them.
+    if (!m_reg.ephemeral.empty() && now - m_last_ephemeral >= 5)
+    {
+        m_last_ephemeral = now;
+        std::vector<std::string> gone;
+        for (const uint32_t id : m_reg.ephemeral)
+        {
+            const auto link = m_links.find(id);
+            if (link != m_links.end() && !link->second.expired())
+                m_seen[id] = now;
+            else if (const node_record* n = m_reg.node_by_id(id); n && now - m_seen.try_emplace(id, now).first->second >= ephemeral_s)
+                gone.push_back(n->name);
+        }
+        for (const std::string& name : gone)
+        {
+            const node_record* n = m_reg.node_by_name(name);
+            const ip_block v4 = n->v4, v6 = n->v6;
+            m_seen.erase(n->id);
+            m_reg.remove_node(name, now);
+            std::erase_if(m_reg.released, [&](const released_address& r) {
+                return block_text(r.addr) == block_text(v4) || block_text(r.addr) == block_text(v6);
+            });
+            audit("node.forget", {{"node", name}, {"by", "ephemeral"}});
+            hook_event(m_owner, "on_mesh_node", name, "removed");
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": ephemeral node \"" + name + "\" is gone").c_str());
+        }
+        std::string why;
+        if (!gone.empty() && save(why))
+            m_netmap_due = true;
+    }
+    // A router gone for fifteen seconds gives its prefixes to the next that offers them.
+    for (auto it = m_gone_at.begin(); it != m_gone_at.end();)
+        if (now - it->second >= 15)
+        {
+            m_netmap_due = true;
+            it = m_gone_at.erase(it);
+        }
+        else
+            ++it;
     if (m_endpoints_due)
         m_netmap_due = true;
     // A link that was owed a netmap while its last one waited for credit gets the one of now, once it took the last.
@@ -749,8 +813,9 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         refusal = "the node key is another's";
         return w;
     }
-    std::string user, tags;
-    bool preapproved = false;
+    std::string user, tags, sub;
+    int64_t signed_in_ms = 0;
+    bool preapproved = false, ephemeral = false;
     bool credited = false;
     if (!h.credential.empty())
     {
@@ -788,6 +853,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
             user = k->user;
             tags = k->tags;
             preapproved = k->preapproved;
+            ephemeral = k->ephemeral;
             k->used = true;
             // A one-time key, spent, is no credential any more and is not listed as one.
             m_reg.prune(now);
@@ -856,6 +922,8 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
         }
         m_reg.nodes.push_back(r);
         n = &m_reg.nodes.back();
+        if (ephemeral)
+            m_reg.ephemeral.push_back(n->id);
         LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": node \"" + n->name + "\" of \"" + n->user + "\" joined as " +
                   block_text(n->v4, false) + (n->approved ? "" : ", waiting to be approved")).c_str());
         audit(n->approved ? "node.join" : "node.join.pending",
@@ -1560,6 +1628,8 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
                 k.reusable = true;
             else if (f == "--preapproved")
                 k.preapproved = true;
+            else if (f == "--ephemeral")
+                k.ephemeral = true;
             else if (f == "--expires" && !next.empty())
             {
                 uint64_t s = 0;
@@ -1625,8 +1695,8 @@ std::string control_run::verb_key(std::vector<std::string_view>& a, bool& ok)
         audit("key.revoke", {{"key", a[2]}, {"by", "admin"}});
         return {};
     }
-    return refuse("key takes create [--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user "
-                  "<name>], list, or revoke <id>");
+    return refuse("key takes create [--reusable] [--preapproved] [--ephemeral] [--expires <duration>] [--tags <tags>] "
+                  "[--user <name>], list, or revoke <id>");
 }
 
 std::string control_run::member_config(const member_record& m, std::string_view private_key, bool& ok) const
@@ -1777,6 +1847,51 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         }
         return out;
     }
+    if (a.size() == 3 && a[1] == "rotate")
+    {
+        // A new key for a member whose device was lost or whose configuration was seen: the old one works no more.
+        member_record* m = m_reg.member_by_name(a[2]);
+        if (!m)
+            return refuse("no member named " + std::string(a[2]));
+        noise::keypair kp;
+        if (!noise::generate(kp))
+            return refuse("no key could be made");
+        const noise::key before = m->pub;
+        m->pub = kp.pub;
+        if (!save(why))
+        {
+            m->pub = before;
+            return refuse("the registry could not be written: " + why);
+        }
+        m_netmap_due = true;
+        std::string private_key = key_text(kp.priv);
+        bool made = true;
+        const std::string config = member_config(*m, private_key, made);
+        noise::wipe(private_key.data(), private_key.size());
+        audit("member.rotate", {{"member", m->name}, {"by", "admin"}});
+        return made ? config : refuse(config);
+    }
+    if (a.size() == 5 && a[1] == "set" && a[3] == "--hub")
+    {
+        // Another hub for a member: its app keeps its key and address, and is given the peer to name instead.
+        member_record* m = m_reg.member_by_name(a[2]);
+        if (!m)
+            return refuse("no member named " + std::string(a[2]));
+        const node_record* hub = m_reg.node_by_name(a[4]);
+        if (!hub || hub->hub.empty() || !node_live(*hub, now))
+            return refuse("no node named " + std::string(a[4]) + " is a hub");
+        const uint32_t before = m->hub;
+        m->hub = hub->id;
+        if (!save(why))
+        {
+            m->hub = before;
+            return refuse("the registry could not be written: " + why);
+        }
+        m_netmap_due = true;
+        audit("member.hub", {{"member", m->name}, {"hub", hub->name}, {"by", "admin"}});
+        return "# " + m->name + " is reached through " + hub->name + " now; in its WireGuard configuration:\n[Peer]\nPublicKey = " +
+               key_text(hub->node) + "\nEndpoint = " + hub->hub + "\n";
+    }
     if (a.size() == 3 && a[1] == "remove")
     {
         if (!m_reg.remove_member(a[2], now))
@@ -1788,7 +1903,8 @@ std::string control_run::verb_member(std::vector<std::string_view>& a, bool& ok)
         return {};
     }
     return refuse("member takes add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] "
-                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>], find <text>, list, or remove <name>");
+                  "[--keepalive <seconds>] [--tags <tags>] [--user <name>], find <text>, list, rotate <name>, set <name> "
+                  "--hub <node>, or remove <name>");
 }
 
 // ─── the access rules ───────────────────────────────────────────────────────
