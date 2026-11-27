@@ -19,7 +19,8 @@
 namespace socketley::net
 {
 
-// The program a raw IPv4 socket filters with: UDP to `port` whose payload's first bytes are `magic` (at most 8).
+// The program a raw IPv4 socket filters with: UDP to `port` whose payload's first bytes are `magic` (at most 8), or
+// that is STUN (the magic cookie at byte 4), which the owner of the port asks its NAT's mapping with.
 std::vector<sock_filter> raw_udp_filter(uint16_t port, std::string_view magic);
 
 class raw_udp

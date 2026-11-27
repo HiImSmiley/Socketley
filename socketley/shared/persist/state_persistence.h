@@ -283,6 +283,7 @@ struct runtime_config
     std::string mesh_tags;
     std::string mesh_hub;
     std::string mesh_acl;
+    int32_t mesh_stun = -1;
 
     // Db
     std::string db_schema;

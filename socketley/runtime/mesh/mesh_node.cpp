@@ -18,6 +18,7 @@
 #include "../../shared/crypto/key_file.h"
 #include "../../shared/crypto/nacl_box.h"
 #include "../../shared/net/endpoint.h"
+#include "../../shared/net/stun_codec.h"
 #include "../../shared/net/rtnl.h"
 #include "../../shared/util/capabilities.h"
 
@@ -268,7 +269,12 @@ bool node_run::start(std::string& why)
     std::string no_disco;
     m_disco_ok = m_raw.open(m_port, disco::magic, no_disco);
     if (m_disco_ok)
-        m_raw.got = [this](const sockaddr_in& from, std::string_view packet) { on_disco(&from, packet); };
+        m_raw.got = [this](const sockaddr_in& from, std::string_view packet) {
+            if (stun::looks_like_stun({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}))
+                on_stun(from, packet);
+            else
+                on_disco(&from, packet);
+        };
     else
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no direct ways are looked for, every peer is reached "
                   "through the relay: " + no_disco).c_str());
@@ -394,6 +400,8 @@ void node_run::tick()
         dial();
     if (!m_passing && !m_reading && m_ifindex && now - m_last_read >= read_every_s)
         read_device();
+    if (m_state == state::running && m_disco_ok && m_self.stun && now - m_stun_asked >= 25)
+        ask_stun();
     if (m_state == state::running && now - m_last_report >= report_every_s)
         report_endpoints();
     if (m_state == state::running && m_disco_ok)
@@ -1032,12 +1040,59 @@ void node_run::report_endpoints()
                         if (r.endpoints.size() >= 16)
                             break;
                     }
+                    // What the NAT gives the WireGuard port first: the one way in a peer beyond it has.
+                    if (!m_reflexive.empty() &&
+                        std::find(r.endpoints.begin(), r.endpoints.end(), m_reflexive) == r.endpoints.end())
+                        r.endpoints.insert(r.endpoints.begin(), m_reflexive);
+                    if (r.endpoints.size() > 16)
+                        r.endpoints.resize(16);
                     if (r.endpoints == m_reported)
                         return;
                     m_reported = r.endpoints;
                     m_link->send(kind::report, encode(r));
                     flush();
                 });
+}
+
+// ─── STUN ────────────────────────────────────────────────────────────────────
+
+void node_run::ask_stun()
+{
+    m_stun_asked = wall::now_sec();
+    sockaddr_storage far{};
+    // Over IPv4 only, which is what the raw socket speaks.
+    if (!m_dial || !m_dial->far_address(far) || far.ss_family != AF_INET)
+        return;
+    m_stun_to = reinterpret_cast<const sockaddr_in&>(far);
+    m_stun_to.sin_port = htons(m_self.stun);
+    stun::txid id;
+    if (!random_bytes(id.b, sizeof id.b))
+        return;
+    std::memcpy(m_stun_tx, id.b, sizeof m_stun_tx);
+    uint8_t req[32];
+    const size_t n = stun::write_binding_request(req, sizeof req, id, true);
+    if (n && m_raw.send(m_stun_to, std::string_view(reinterpret_cast<const char*>(req), n)))
+        ++m_c.stun_asked;
+}
+
+void node_run::on_stun(const sockaddr_in& from, std::string_view packet)
+{
+    stun::message_view m;
+    sockaddr_storage seen{};
+    // Only the answer to this node's last question, from where it was asked.
+    if (from.sin_addr.s_addr != m_stun_to.sin_addr.s_addr || from.sin_port != m_stun_to.sin_port ||
+        stun::read({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}, m) != stun::parse::ok ||
+        m.type != stun::binding_success || m.classic || std::memcmp(m.id.b, m_stun_tx, sizeof m_stun_tx) != 0 ||
+        !stun::mapped_address(m, seen) || seen.ss_family != AF_INET)
+        return;
+    std::memset(m_stun_tx, 0, sizeof m_stun_tx);
+    ++m_c.stun_answered;
+    const std::string mine = endpoint_text(seen);
+    if (mine == m_reflexive)
+        return;
+    m_reflexive = mine;
+    // A new address is reported now, not with the next round.
+    report_endpoints();
 }
 
 // ─── the relay's shims ──────────────────────────────────────────────────────
@@ -1133,7 +1188,9 @@ std::string node_run::stats() const
            "\nfirewall:" + (m_firewall.empty() ? std::string("none") : m_firewall) + "\nlinked:" + (m_link ? "1" : "0") +
            "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
            "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
-           "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\n";
+           "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\nstun_asked:" + std::to_string(m_c.stun_asked) +
+           "\nstun_answered:" + std::to_string(m_c.stun_answered) +
+           "\nreflexive:" + (m_reflexive.empty() ? std::string("none") : m_reflexive) + "\n";
 }
 
 void node_run::call(uint64_t ticket, std::string_view verb_and_args)

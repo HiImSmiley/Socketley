@@ -53,6 +53,8 @@ public:
     bool connecting() const { return !m_srv.empty() && !m_upgraded; }
     bool is_upgraded() const { return m_upgraded; }
     bool idle() const { return m_srv.empty(); }
+    // The address the connection reached; false while there is none.
+    bool far_address(sockaddr_storage& out) const;
     void close();
     // Stops for good: no dial after it, and the connection closed.
     void stop();

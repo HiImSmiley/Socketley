@@ -2556,6 +2556,19 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--interface"):
             return text("--interface", "the name of the node's WireGuard interface",
                         [&](std::string_view v) { ms->set_interface(v); });
+        case fnv1a("--stun"):
+        {
+            uint32_t port = 0;
+            const auto [end, ec] = std::from_chars(next.data(), next.data() + next.size(), port);
+            if (next.empty() || ec != std::errc{} || end != next.data() + next.size() || port > 65535)
+            {
+                flag_out() << "--stun requires the UDP port STUN is answered on, such as 3478, or 0 for none\n";
+                return 1;
+            }
+            ms->set_stun(static_cast<int32_t>(port));
+            ++i;
+            return 0;
+        }
         case fnv1a("--mtu"):
         {
             uint32_t mtu = 0;

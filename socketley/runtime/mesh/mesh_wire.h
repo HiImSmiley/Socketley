@@ -68,6 +68,8 @@ struct welcome
     ip_block prefix4;
     ip_block prefix6;
     std::string network;
+    // The UDP port the coordination answers STUN on, at the address the node's link reached; 0 for none.
+    uint16_t stun{0};
 };
 
 struct peer_info

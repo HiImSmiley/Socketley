@@ -307,6 +307,13 @@ void upgrade_dial::closing(const std::shared_ptr<http::server_conn>&)
         m_ev.gone(why);
 }
 
+bool upgrade_dial::far_address(sockaddr_storage& out) const
+{
+    const auto c = conn();
+    socklen_t len = sizeof out;
+    return c && c->fd >= 0 && ::getpeername(c->fd, reinterpret_cast<sockaddr*>(&out), &len) == 0;
+}
+
 void upgrade_dial::close()
 {
     if (const auto c = conn())

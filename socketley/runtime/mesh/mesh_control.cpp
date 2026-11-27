@@ -15,6 +15,7 @@
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/peer_uid.h"
+#include "../../shared/net/stun_codec.h"
 #include "../../shared/net/wg_config.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/read_file.h"
@@ -32,6 +33,8 @@
 
 #include <openssl/evp.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 
 namespace socketley::mesh
 {
@@ -168,7 +171,7 @@ void control_front::closing(const std::shared_ptr<http::server_conn>& c)
 
 // ─── the run ────────────────────────────────────────────────────────────────
 
-control_run::control_run(mesh_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop) {}
+control_run::control_run(mesh_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop), m_udp(loop, *this) {}
 
 control_run::~control_run()
 {
@@ -216,8 +219,130 @@ bool control_run::start(std::string& why)
     if (!m_front->srv.listen_tcp(m_owner.get_bind_address(), m_owner.get_port(), false, /*loopback=*/true, why))
         return false;
     m_front->srv.start_accepting();
+    if (!open_stun(why))
+        return false;
     arm_tick();
     return true;
+}
+
+bool control_run::open_stun(std::string& why)
+{
+    const int32_t asked = m_owner.get_stun();
+    const uint16_t port = asked < 0 ? default_stun_port : static_cast<uint16_t>(asked);
+    if (port == 0)
+        return true;
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) != 0)
+        list = nullptr;
+    std::string taken;
+    for (const ifaddrs* a = list; a && m_stun.size() < 16; a = a->ifa_next)
+    {
+        // A mesh's own interface is no way to ask what a NAT gives.
+        if (!a->ifa_addr || !(a->ifa_flags & IFF_UP) || std::string_view(a->ifa_name).starts_with("sl-") ||
+            (a->ifa_addr->sa_family != AF_INET && a->ifa_addr->sa_family != AF_INET6))
+            continue;
+        sockaddr_storage on{};
+        socklen_t len = 0;
+        if (a->ifa_addr->sa_family == AF_INET)
+        {
+            std::memcpy(&on, a->ifa_addr, sizeof(sockaddr_in));
+            reinterpret_cast<sockaddr_in&>(on).sin_port = htons(port);
+            len = sizeof(sockaddr_in);
+        }
+        else
+        {
+            std::memcpy(&on, a->ifa_addr, sizeof(sockaddr_in6));
+            auto& in6 = reinterpret_cast<sockaddr_in6&>(on);
+            // A link-local address is no one's way in from beyond the link.
+            if (IN6_IS_ADDR_LINKLOCAL(&in6.sin6_addr))
+                continue;
+            in6.sin6_port = htons(port);
+            len = sizeof(sockaddr_in6);
+        }
+        std::string no;
+        auto p = net::open_udp(on, len, false, 576, no);
+        if (!p)
+        {
+            char host[INET6_ADDRSTRLEN] = {};
+            ::inet_ntop(on.ss_family,
+                        on.ss_family == AF_INET ? static_cast<const void*>(&reinterpret_cast<sockaddr_in&>(on).sin_addr)
+                                                : static_cast<const void*>(&reinterpret_cast<sockaddr_in6&>(on).sin6_addr),
+                        host, sizeof host);
+            if (taken.empty())
+                taken = std::string(host) + ": " + no;
+            continue;
+        }
+        p->got = [this](net::udp_port& u, std::string_view bytes) { stun_request(u, bytes); };
+        m_udp.arm(*p);
+        m_stun.push_back(std::move(p));
+    }
+    if (list)
+        ::freeifaddrs(list);
+    // A port given is had on every address or refused, so a second coordination does not answer on some of them.
+    if (asked > 0 && !taken.empty())
+    {
+        for (auto& p : m_stun)
+            m_udp.retire(std::move(p));
+        m_stun.clear();
+        why = "STUN's UDP port " + std::to_string(port) + " is not to be had on " + taken + " (--stun 0 for none)";
+        return false;
+    }
+    if (m_stun.empty())
+    {
+        const std::string what = "STUN's UDP port " + std::to_string(port) + " is not to be had" +
+                                 (taken.empty() ? std::string() : ": " + taken);
+        // The default's port taken is no reason not to coordinate; one given is.
+        if (asked > 0)
+        {
+            why = what + " (--stun 0 for none)";
+            return false;
+        }
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": " + what + "; nodes learn no address from this "
+                  "coordination (--stun <port> for another)").c_str());
+        return true;
+    }
+    m_stun_port = port;
+    m_stun_all.start(2000, 4000, rate_clock_ms());
+    return true;
+}
+
+void control_run::stun_request(net::udp_port& p, std::string_view bytes)
+{
+    stun::message_view m;
+    const std::span<const uint8_t> in(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    if (stun::read(in, m) != stun::parse::ok || m.type != stun::binding_request)
+        return;
+    sockaddr_storage seen = p.from;
+    // An IPv4 client on an IPv6 socket is answered as the IPv4 address it is.
+    if (seen.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6&>(seen).sin6_addr))
+    {
+        const auto in6 = reinterpret_cast<const sockaddr_in6&>(seen);
+        seen = sockaddr_storage{};
+        auto& in = reinterpret_cast<sockaddr_in&>(seen);
+        in.sin_family = AF_INET;
+        in.sin_port = in6.sin6_port;
+        std::memcpy(&in.sin_addr, in6.sin6_addr.s6_addr + 12, 4);
+    }
+    client_key who = client_key::of(seen);
+    // By the /24 or the /48, which one sender holds as easily as one address.
+    uint8_t b[8];
+    std::memcpy(b, &who.bits, 8);
+    if (who.family == AF_INET)
+        b[3] = 0;
+    else
+        b[6] = b[7] = 0;
+    std::memcpy(&who.bits, b, 8);
+    const int64_t now = rate_clock_ms();
+    if (!m_stun_rates.take(who, 20, 40, now) || !m_stun_all.take(now))
+    {
+        ++m_stun_limited;
+        return;
+    }
+    uint8_t out[64];
+    const size_t n = stun::write_binding_answer(out, sizeof out, m, seen);
+    if (n && ::sendto(p.fd, out, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&p.from),
+                      p.from.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) > 0)
+        ++m_stun_answers;
 }
 
 void control_run::stop()
@@ -227,11 +352,14 @@ void control_run::stop()
     m_stopped = true;
     if (m_front)
         m_front->srv.stop();
+    for (auto& p : m_stun)
+        m_udp.retire(std::move(p));
+    m_stun.clear();
 }
 
 bool control_run::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_loop.owner_drained(this) && m_udp.drained();
 }
 
 void control_run::on_loop_turn()
@@ -253,6 +381,8 @@ void control_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
+    if (m_udp.on_cqe(req, cqe->res, m_stopped))
+        return;
     if (m_front)
         m_front->srv.on_cqe(req, cqe);
 }
@@ -351,6 +481,8 @@ std::string control_run::stats() const
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\njoins:" + std::to_string(m_c.joins) + "\nbarred:" + std::to_string(m_c.barred) + "\nbusy:" + std::to_string(m_c.busy) +
            "\nprefix4:" + block_text(m_reg.prefix4) + "\nprefix6:" + block_text(m_reg.prefix6) +
            "\npolicy:" + (m_policy.in_force() ? "in-force" : "none") +
+           "\nstun:" + (m_stun_port ? std::to_string(m_stun_port) : std::string("off")) +
+           "\nstun_answers:" + std::to_string(m_stun_answers) + "\nstun_limited:" + std::to_string(m_stun_limited) +
            (m_policy_error.empty() ? std::string() : "\npolicy_error:" + m_policy_error) + "\n";
 }
 
@@ -591,6 +723,7 @@ welcome control_run::admit(const hello& h, const noise::key& machine, std::strin
 {
     welcome w;
     w.network = std::string(m_owner.get_name());
+    w.stun = m_stun_port;
     w.prefix4 = m_reg.prefix4;
     w.prefix6 = m_reg.prefix6;
     const int64_t now = wall::now_sec();

@@ -17,6 +17,7 @@
 #include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/net/rate_bucket.h"
+#include "../../shared/net/udp_port.h"
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/said_once.h"
 
@@ -71,6 +72,10 @@ private:
 
     void arm_tick();
     void tick();
+    // STUN on --stun, one socket on each address of the machine so an answer leaves from the address asked; false
+    // with `why` only for a port given that cannot be had.
+    bool open_stun(std::string& why);
+    void stun_request(net::udp_port& p, std::string_view bytes);
     void request(const std::shared_ptr<http::server_conn>& c);
     void answer(const std::shared_ptr<http::server_conn>& c, int status, std::string_view type, std::string_view body,
                 std::string_view headers = {});
@@ -152,6 +157,13 @@ private:
     socketley::rate_table m_attempts{16384};
     socketley::rate_bucket m_dh_budget;
     socketley::said_once m_said;
+    net::udp_ports m_udp;
+    std::vector<std::unique_ptr<net::udp_port>> m_stun;
+    uint16_t m_stun_port{0};
+    // Answers at most twenty a second to each /24 or /48, and two thousand in all, so a forged source gains little.
+    socketley::rate_table m_stun_rates{4096};
+    socketley::rate_bucket m_stun_all;
+    uint64_t m_stun_answers{0}, m_stun_limited{0};
     bool m_netmap_due{false};
     // Endpoints a report changed, whose netmaps go with the next tick rather than the next turn.
     bool m_endpoints_due{false};

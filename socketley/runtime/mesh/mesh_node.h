@@ -173,6 +173,14 @@ private:
     int64_t m_last_read{0};
     int64_t m_last_report{0};
     std::vector<std::string> m_reported;
+    // STUN from the WireGuard port to the coordination's --stun: the address and port its NAT gives that port, the
+    // way in for peers whose NAT does not keep ports; asked every 25 s, which also keeps the mapping.
+    void ask_stun();
+    void on_stun(const sockaddr_in& from, std::string_view packet);
+    sockaddr_in m_stun_to{};
+    uint8_t m_stun_tx[12]{};
+    int64_t m_stun_asked{0};
+    std::string m_reflexive;
     bool m_deleting{false};
 
     struct path_state
@@ -207,7 +215,7 @@ private:
     struct counters
     {
         uint64_t netmaps{0}, netlink_errors{0}, passes{0}, filter_changes{0}, filter_errors{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
-            disco_pongs{0}, directs_found{0}, directs_lost{0};
+            disco_pongs{0}, directs_found{0}, directs_lost{0}, stun_asked{0}, stun_answered{0};
     } m_c;
 };
 

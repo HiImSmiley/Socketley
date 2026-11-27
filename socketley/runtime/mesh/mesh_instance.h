@@ -26,6 +26,8 @@ inline constexpr uint16_t default_wg_port = 41641;
 inline constexpr uint32_t default_mtu = 1280;
 // A node's key lasts this long unless --key-expiry says otherwise, Tailscale's 180 days.
 inline constexpr uint64_t default_key_expiry_s = 180ull * 86400;
+// A coordination answers STUN on this UDP port unless --stun says another or 0; taken already, it answers on none.
+inline constexpr uint16_t default_stun_port = 3478;
 }
 
 class mesh_instance : public runtime_instance, public deferred_request_sink
@@ -79,6 +81,9 @@ public:
     // The policy file a coordination reads its access rules from (--acl), read again when it changes.
     void set_acl(std::string_view p) { m_acl = std::string(p); }
     std::string_view get_acl() const { return m_acl; }
+    // The UDP port a coordination answers STUN on (--stun), 0 for none; -1 until given, the default's.
+    void set_stun(int32_t p) { m_stun = p; }
+    int32_t get_stun() const { return m_stun; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -108,6 +113,7 @@ private:
     std::string m_tags;
     std::string m_hub;
     std::string m_acl;
+    int32_t m_stun{-1};
 
     socketley::run_holder<socketley::mesh::mesh_run> m_runs;
 };

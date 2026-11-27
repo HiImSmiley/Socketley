@@ -5,6 +5,8 @@
 
 #include <unistd.h>
 
+#include "stun_codec.h"
+
 namespace socketley::net
 {
 
@@ -19,19 +21,23 @@ constexpr size_t recv_bytes = 2048;
 std::vector<sock_filter> raw_udp_filter(uint16_t port, std::string_view magic)
 {
     magic = magic.substr(0, 8);
-    // X is the IP header's length; the UDP header and the payload follow it.  Every test that fails jumps to the
-    // last instruction, which drops the datagram.
+    // X is the IP header's length; the UDP header and the payload follow it. A datagram whose payload does not begin
+    // with the magic is let through if it is STUN, its cookie at byte 4; every other one is dropped by the last.
     std::vector<sock_filter> p;
-    const auto checks = static_cast<uint8_t>(1 + magic.size());
+    const size_t stun_at = 3 + 2 * magic.size() + 1;
+    const size_t drop_at = stun_at + 3;
+    const auto to = [&](size_t target) { return static_cast<uint8_t>(target - p.size() - 1); };
     p.push_back(BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0));
     p.push_back(BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2));
-    p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, port, 0, static_cast<uint8_t>(2 * checks - 1)));
+    p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, port, 0, to(drop_at)));
     for (size_t i = 0; i < magic.size(); ++i)
     {
-        const auto left = static_cast<uint8_t>(2 * (magic.size() - i) - 1);
         p.push_back(BPF_STMT(BPF_LD | BPF_B | BPF_IND, static_cast<uint32_t>(udp_header + i)));
-        p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint8_t>(magic[i]), 0, left));
+        p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint8_t>(magic[i]), 0, to(stun_at)));
     }
+    p.push_back(BPF_STMT(BPF_RET | BPF_K, 0xffff));
+    p.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_IND, static_cast<uint32_t>(udp_header + 4)));
+    p.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, stun::magic_cookie, 0, to(drop_at)));
     p.push_back(BPF_STMT(BPF_RET | BPF_K, 0xffff));
     p.push_back(BPF_STMT(BPF_RET | BPF_K, 0));
     return p;

@@ -183,7 +183,7 @@ enum hello_field : uint16_t
 };
 enum welcome_field : uint16_t
 {
-    w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network
+    w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network, w_stun
 };
 enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer, n_filtered, n_inbound };
 enum inbound_field : uint16_t { i_src = 1, i_proto, i_lo, i_hi };
@@ -263,6 +263,8 @@ std::string encode(const welcome& w)
     x.block(w_prefix4, w.prefix4);
     x.block(w_prefix6, w.prefix6);
     x.str(w_network, w.network);
+    if (w.stun)
+        x.u16(w_stun, w.stun);
     return o;
 }
 
@@ -292,6 +294,7 @@ bool decode(std::string_view b, welcome& out)
             case w_prefix4: ok = take_block(v, out.prefix4) && out.prefix4.family == AF_INET; break;
             case w_prefix6: ok = take_block(v, out.prefix6) && out.prefix6.family == AF_INET6; break;
             case w_network: ok = take_str(v, out.network); break;
+            case w_stun: ok = take_u16(v, out.stun); break;
             default: break;
         }
         if (!ok)
