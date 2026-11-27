@@ -302,7 +302,11 @@ for _ in range(100):
     time.sleep(0.1)
 print("inplace_mid=" + str(s3(U + "/fotos/inplace.bin") == bytes(big)))
 o.close()
-time.sleep(1)
+# The close's commit takes what the disk takes: waited for, as the bytes above are.
+for _ in range(100):
+    if not journals():
+        break
+    time.sleep(0.1)
 print("inplace_journals_closed=%d" % len(journals()))
 print("inplace_end=" + str(s3(U + "/fotos/inplace.bin") == bytes(big)))
 PY
