@@ -21589,8 +21589,15 @@ So one target that sends a label per request cannot take the machine's memory.
 .BI \-\-query\-timeout " duration"
 How long one query of the API may run, from 1s to 2m.
 Default: 5s.
-A query runs on the runtime's loop, which also scrapes, takes remote_write and
-evaluates the rules, so a longer one would hold all of those for as long.
+A query has two milliseconds of the runtime's loop, which also scrapes, takes
+remote_write and evaluates the rules. One that needs more goes on in slices of
+that length on a thread of its own, which runs only while the loop waits for it,
+and the other requests are answered between two slices; such a query reads its
+series on one core, and up to sixteen are evaluated at a time
+.RB ( 503
+past that).
+A selector's regexes over the label values are one slice however long they take,
+which is what this bound is still for.
 One that runs out is answered 503 with
 .BR errorType " timeout" ,
 as Prometheus answers one past its query timeout;
@@ -31437,6 +31444,15 @@ The batches are written and durable, but the answer is not sent and the
 connection is closed, so the client sends the same batches again. A test can
 then show that an idempotent producer's retry is not written twice. Unset by
 default.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_MAIL_STS_MAX
+The most MTA\-STS policies a mail runtime keeps, one for each domain it sent
+mail to that publishes one. A policy is kept for as long as it says, a year at
+most, and whoever is answered or bounced to chooses the domain; past this many
+the policies that ran out go, then the one that runs out soonest, which is
+fetched again when mail goes to its domain. Default 1024; at least 1.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
