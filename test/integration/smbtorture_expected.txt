@@ -19,7 +19,7 @@ smb2.delete-on-close-perms.CREATE_IF	set up by a DACL that withholds DELETE: no 
 smb2.delete-on-close-perms.FIND_and_set_DOC	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.delete-on-close-perms.READONLY	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
 smb2.dir.one	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
-smb2.dosmode.dosmode	open (share-lead, 2026-11-24): dosmode.c:100: status was NT_STATUS_OK, expected NT_STATUS_ACCESS_DENIED: smb2_create failed
+smb2.dosmode.dosmode	from dosmode.c:121 on it tests smb.conf's "hide files" and "hide dot files" (a name made HIDDEN by the server's configuration), which the drive has not; its first part, the attribute mismatch of an overwrite, passes
 smb2.getinfo.complex	a folder's named stream (testsmb2_dir:streamtwo): the drive keeps streams of files only (share_P76 8.2.5)
 smb2.getinfo.qfile_buffercheck	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED, which allinfo and dir /x pass over)
 smb2.getinfo.normalized	opens a folder in another case than it was made: the drive's shares are case-sensitive as S3 keys are (the root and the names themselves answer as Windows)
@@ -54,7 +54,7 @@ smb2.streams.attributes2	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 
 smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with the same SMB code (a file's delete meets its streams' opens since then): the order its closes reach shard 0 in decides
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.timestamps.modern_write_time_update-2	the change time moved on its own by an allocation-size change (step 4) is not kept: it follows the write time unless a client set one
-smb2.twrp.listdir	open (share-lead, 2026-11-24): create.c:2608: missing 'twrp_snapshot' option
+smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): a Samba quirk, Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.compound.compound-padding	open (share-lead, 2026-11-24): (compound.c:1356) Incorrect value req[1]->in.body_size=19 - should be 24
 smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
 smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
