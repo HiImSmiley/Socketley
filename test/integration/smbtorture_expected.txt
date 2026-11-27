@@ -3,11 +3,10 @@
 smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.invalid2	the drive asks a 3.1.1 client to seal: a sealed frame speaks for its own session alone, so a message in it naming another is ACCESS_DENIED before the session is looked up
-smb2.create.gentest	open (share-lead, 2026-11-24): (create.c:223) Incorrect value for ok_mask 0x00ffcffe - should be 0x00efcf7e
+smb2.create.gentest	its options part passes; then (create.c:253) access_mask 0x0de0fe00, should be 0x0df0fe00: it expects a CREATE asking SYNCHRONIZE alone refused, which smb2.lease.statopen4, smb2.oplock.statopen1 and smb2.sharemode open files with and expect opened -- the drive opens it (refusing it made those four red, smbtorture 4.24.6)
 smb2.create.aclfile	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.acldir	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.nulldacl	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
-smb2.create.mkdir-dup	open (share-lead, 2026-11-24): create.c:1651: num_created == 2
 smb2.create.mkdir-visible	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.quota-fake-file	no $Extend\$Quota fake file: quotas are the share's and the bucket's
 smb2.delete-on-close-perms.OVERWRITE_IF	set up by a DACL that withholds DELETE: no DACL per file, the share's rights decide
@@ -55,8 +54,6 @@ smb2.streams.delete	flaky: green on sh1-stream 327bd0e1f, red on 0b673dbf2 with 
 smb2.timestamps.test_close_not_attrib	a Samba quirk: Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
 smb2.timestamps.modern_write_time_update-2	the change time moved on its own by an allocation-size change (step 4) is not kept: it follows the write time unless a client set one
 smb2.twrp.listdir	opens subdir/hardlink with a '/' in the name (create.c:2641): a Samba quirk, Windows refuses '/' in a name (OBJECT_NAME_INVALID), as the drive does
-smb2.notify.mask-change.timeout	open (share-lead, 2026-11-24): waited 120 s, no answer
-smb2.notify.rec	open (share-lead, 2026-11-24): (notify.c:644) wrong value for notify.smb2.out.num_changes  0x4 should be 0x9
 smb2.notify.security	its setup adds an ACE to the file's DACL (notify.c:2847), which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.notify.tree	opens test_notify_TREE\zqy\.. (notify.c, the dirs[] list): a '..' component, which Windows' NTFS answers OBJECT_NAME_INVALID as the drive does (no name of a share walks up); Samba resolves it
 smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing its file (sharing nothing); whether many's smb2_deltree can remove it is a matter of timing -- 701 on the laptop, 700 on the desktop
