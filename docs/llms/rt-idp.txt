@@ -63,6 +63,7 @@ Every flag a idp runtime takes, by group.
 | `--cookie-domain` | text | Cookie domain: The domain whose names share one sign-in, for a proxy's --auth idp:. |
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. |
+| `--kerberos` | int | Kerberos KDC: Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords. |
 
 **Mail**
 

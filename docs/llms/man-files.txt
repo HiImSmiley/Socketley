@@ -46,6 +46,14 @@ The daemon configuration file. The SOCKETLEY_CONFIG environment variable can nam
 
 The manifests of registered types, read at daemon startup; see **REGISTERED TYPES**.
 
+#### `<dir>/.fs/`
+
+A storage's network drives' own state, beside its buckets, mode **0700**: *handles.<shard>* (the durable and persistent opens a restart keeps), *fh.key* (the key its NFS file handles are sealed with, **0600**; removed, every client's handles are stale), *tree_moves/* (a folder's rename a crash cut short, ended at the next start), *snapshots* (the share snapshots), *audit.<shard>* (the drives' audit ring) and *nc-login/* (Nextcloud sign-ins under way).
+
+#### `<dir>/.ssh/`
+
+The SFTP host keys *host_ed25519* and *host_rsa*, made at the first start with **--sftp**; the same on every shard and kept over restarts.
+
 ## The IPC socket
 
 Every **socketley** command travels over the socket above, and through it a client can reach everything the daemon can do. That includes stopping a runtime, reading **stats**, rewriting a runtime's configuration with **edit**, and running arbitrary code as the user the daemon runs as. The last is possible because a **--lua** handler runs with the daemon's privileges; see **Handler Privileges** under **LUA CONFIGURATION**.

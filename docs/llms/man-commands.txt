@@ -359,6 +359,10 @@ socketley ssh-cert auth.example.com
 ssh root@server.example.com
 ```
 
+### `idp kerberos`
+
+Prints the KDC of **--kerberos**: its realm, its port, the keytab a storage of the daemon reads, how many requests it answered and refused, and each service principal with its key version and encryption types.
+
 ### `idp ssh-ca` / `idp-ssh idp host-sign file.pub --names host,... [--days N]` / `idp-ssh idp revoke user|serial` / `idp-ssh idp krl`
 
 Manage the SSH certificate authority of an idp runtime on this daemon. **ssh-ca** prints the authority's public key, for sshd's **TrustedUserCAKeys** and for a client's **@cert-authority** line. **host-sign** certifies a host key for the given names, valid for 365 days unless **--days** says otherwise. It writes the certificate beside the key, for sshd's **HostCertificate**. **revoke** ends a person's current user certificates now rather than at their expiry, or revokes one certificate by the serial the log shows for it. **krl** prints the path of the revocation list the idp keeps, for sshd's **RevokedKeys**.
@@ -515,6 +519,30 @@ gzip -c report.json | socketley broker pub reports/daily
 ### `mqtt sub filter [--count n]`
 
 Prints every message the broker accepts whose topic matches *filter*, as one JSON line per message as it arrives. Each line is **{"topic":..,"payload":..,"qos":..,"retain":..,"client":..}**; a payload that is not UTF-8 is printed as **{"base64":..}**. The command runs until it is interrupted, or until *n* messages have been printed. It takes no session and changes nothing. A line **{"dropped":n}** means that n messages were not read in time.
+
+### `storage shares`
+
+Prints the network drives' shares: each name, its bucket and folder, and the settings that are not the defaults; without **--shares** every bucket.
+
+### `storage sessions`
+
+Prints the signed-in SMB sessions of every shard: the shard, the session id, the user (or **(guest)**), the client's address, the dialect, whether it is sealed or signed, its open files, when it began (UTC) and the device of an idp drive password.
+
+### `storage opens`
+
+Prints the files and folders open over SMB: the session, the user, the share, the key (a stream after a colon), r, rw or dir, and the lease (R, W, H).
+
+### `storage disconnect session id|user|address`
+
+Ends at once every SMB connection with a session of that id, of that user, or from that address (with or without its port), and prints how many. A client that still has the password signs in again; revoke it first to keep it out.
+
+### `storage snapshot share name [remove]`
+
+Names the moment as a snapshot of the share (1 to 64 letters, digits, **.**, **_** and **-**), or with **remove** takes the name away. Every version that was a file's latest at that moment is kept by the bucket's lifecycle, whatever its rules say, until the snapshot is removed, so "the state before the update" stays to be restored: Previous Versions on Windows lists the moment, and its files open as they were. Only a bucket that keeps versions takes one. The snapshots are kept in *<dir>/.fs/snapshots*.
+
+### `storage snapshots [share]`
+
+Prints the snapshots, of one share or all: the share, the name, the moment (UTC), the bucket and the folder.
 
 ### `mqtt sessions`
 

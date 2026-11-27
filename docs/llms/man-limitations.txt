@@ -44,6 +44,8 @@ A runtime's state file is not among them. The runtime writes and syncs it, toget
 
 **A storage runtime blocks twice, and never while it serves.** On start, before its listener exists, it reads the directory and removes temporary files. After any stop that was not clean, it also reads every object's header to reconcile the journals. That start takes as long as the object count requires. The work runs on threads with many reads at once, and all of it has ended before the runtime serves. On stop, the runtime syncs a marker file that records a clean stop. Between the two, every file read and write is an io_uring operation. So a slow disk adds latency to the requests waiting for it; it does not stop the runtime from answering its other connections.
 
+The file calls that have no io_uring operation run on one thread of their own, never on the loop and never on the threads that take digests: a clone of a file range (**FICLONERANGE**), a copy in the kernel (**copy_file_range**, 64 MiB at a time), and the small files of a file's named streams. A server-side copy within a network drive, a CopyObject and a drive's commit use it. A clone on XFS or btrfs takes about the time of its metadata; a copy on ext4 holds that thread for as long as the disk needs, and only the requests that wait for it wait. Once a day (first ten minutes after the start) that thread also lists each bucket's stream area, and the streams of a file no shard holds any more, older than a day, are removed.
+
 **What is NOT on this list, though it was suspected and measured.** A static file server spends 7.3 per cent of its worker in the kernel clearing pages. That looks like allocation churn, but it is not. The same server took fourteen minor page faults in total while answering half a million requests. So the pages are the kernel's own, for the 1.7 GB a second it puts on the wire. The malloc and free around each file buffer are served from the heap and never reach the kernel.
 
 ## Out-of-process runtimes
@@ -120,3 +122,19 @@ To clear the settings from a runtime whose configuration is refused, dump it, de
 The embedded C++ SDK reaches the same gate, because its **start()** goes through **runtime_manager::start**. So **server().tls(cert, key)** and **proxy().tls(cert, key)** terminate TLS exactly as a daemon-managed runtime does. **client().tls()** dials over TLS, and **cache().tls(cert, key)** terminates it, through the same gate.
 
 For encrypted transport on a server's upstream connections, terminate TLS in a front-end proxy (nginx, HAProxy, stunnel). Have it forward over loopback or another trusted network path. A socketley **proxy** can play that part.
+
+## Network drives
+
+A storage's drives (SMB, NFS, SFTP, FTP, WebDAV) are its buckets seen as files, and some of what a file system does has no form in an object store yet.
+
+**A folder is not renamed in a bucket that keeps versions.** Over SMB the rename is answered STATUS_NOT_SUPPORTED and over NFS NFS4ERR_NOTSUPP, because it would copy every key below the folder into a new version. A file's rename there is made, as a copy.
+
+**A file keeps no DACL of its own.** A Security Descriptor is computed from the share's rights; one a client sets, or gives at a CREATE, is taken only when it says what those rights already do, and refused (STATUS_ACCESS_DENIED) otherwise.
+
+**A write over S3 or WebDAV can wait for a drive's client.** A PUT over a file a client caches the writes of (a SMB lease with W) or holds an NFS delegation of waits for that cache to be given up, at most 35 seconds, as Windows waits for a break; a client that never answers holds it that long.
+
+**SMB over QUIC signs as over TCP.** TRANSPORT_CAPABILITIES is not answered, so a client signs on a QUIC connection as it would on TCP, whatever QUIC already protects.
+
+**Persistent handles live on one node.** A continuously available share keeps its handles through a worker's restart on the node that holds them (*<dir>/.fs/handles.<shard>*); another node of a cluster does not take them over.
+
+**What is not yet tried with the real client.** Windows' SMB Multichannel over two interfaces, IAKerb without a way to the KDC, SMB over QUIC from Windows 11, the Finder and Time Machine have run against smbtorture, Samba's and the kernel's clients only.

@@ -19,7 +19,8 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
 - **Copies**: [Replication](man-storage-flags.txt) to other S3 endpoints, or a [cluster](man-storage-flags.txt) of nodes.
 - **On disk**: [Compression](man-storage-flags.txt), [encryption](man-storage-flags.txt), and `--fsync` for [durability](man-storage-flags.txt).
 - **Around the data**: [Webhooks](man-storage-flags.txt), [bucket websites](man-storage-flags.txt), [quotas](man-storage-flags.txt).
-- **Network drives**: [SMB](man-storage-flags.txt) for Windows, macOS and Linux, and a share file for which buckets and folders each user sees.
+- **Network drives**: [SMB](man-storage-flags.txt) for Windows, macOS and Linux (over QUIC too, signed in with NTLM or Kerberos), NFSv4.2 for Linux and Kubernetes, SFTP and SCP for anything with OpenSSH, Time Machine for Macs, and a share file for which buckets and folders each user sees, from which networks, a mesh's nodes among them (`from = mesh:`): Previous Versions, a recycle view, streams and Finder info kept, sessions listed and ended from the CLI and the dashboard.
+- **Protection**: Every upload scanned by [clamd](man-storage-flags.txt) (`--clamav`) and held back when it carries something; an audit of who did what to which file, sent to a SIEM or a stream; shares whose files cannot be changed or removed for years (`worm`).
 - **Web interface**: A [drive](man-storage-flags.txt), [git repositories](man-storage-flags.txt), sign-in through an [idp](rt-idp.txt).
 
 ## Works with
@@ -119,7 +120,12 @@ Every flag a storage runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--smb` | text | SMB port: Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain. |
+| `--nfs` | text | NFS port: Serve the shares that name nfs, from and squash over NFSv4.1 on this port, or address:port, such as 2049 or 192.168.1.10:2049. |
+| `--sftp` | text | SFTP port: Serve the shares over SFTP and SCP on this port, or address:port, such as 2222 or 192.168.1.10:22; users sign in with their ssh_key lines, idp certificates or passwords. |
+| `--ftp` | text | FTP port: Serve the shares over FTP on this port, or address:port, such as 21; with --tls a client signs in after AUTH TLS, and in the clear only from a private network to the shares whose from names it. |
+| `--ftps` | text | FTPS port: Serve the shares over FTP in TLS from the first byte (implicit FTPS, needs --tls) on this port, or address:port, such as 990. |
 | `--shares` | path | Share file: Which buckets and folders the network drives offer as shares, read again whenever it changes; without it every bucket is a share of its name. |
+| `--clamav` | text | ClamAV: The clamd every object written over S3, WebDAV or a network drive is streamed to once its write is answered, host:port or its socket; what it finds something in is read by an admin alone. |
 
 **Storage extras**
 

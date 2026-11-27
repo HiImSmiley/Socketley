@@ -180,7 +180,12 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `--smb` | text | SMB port: Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain. Types: storage. |
+| `--nfs` | text | NFS port: Serve the shares that name nfs, from and squash over NFSv4.1 on this port, or address:port, such as 2049 or 192.168.1.10:2049. Types: storage. |
+| `--sftp` | text | SFTP port: Serve the shares over SFTP and SCP on this port, or address:port, such as 2222 or 192.168.1.10:22; users sign in with their ssh_key lines, idp certificates or passwords. Types: storage. |
+| `--ftp` | text | FTP port: Serve the shares over FTP on this port, or address:port, such as 21; with --tls a client signs in after AUTH TLS, and in the clear only from a private network to the shares whose from names it. Types: storage. |
+| `--ftps` | text | FTPS port: Serve the shares over FTP in TLS from the first byte (implicit FTPS, needs --tls) on this port, or address:port, such as 990. Types: storage. |
 | `--shares` | path | Share file: Which buckets and folders the network drives offer as shares, read again whenever it changes; without it every bucket is a share of its name. Types: storage. |
+| `--clamav` | text | ClamAV: The clamd every object written over S3, WebDAV or a network drive is streamed to once its write is answered, host:port or its socket; what it finds something in is read by an admin alone. Types: storage. |
 
 **Storage extras**
 
@@ -272,6 +277,7 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. Types: idp. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. Types: idp. |
+| `--kerberos` | int | Kerberos KDC: Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords. Types: idp. |
 
 **Database**
 

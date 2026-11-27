@@ -36,9 +36,25 @@ Sets the number of buffers in that ring. Default: **64**. Together with the buff
 
 A test hook that kills a sharded storage worker in the middle of a commit. When a commit's key begins with this string, the worker is killed with **SIGKILL** after it renames the body into place and before it writes the journal record. A test can thus put a crash at the one step that leaves a file the journal does not name. Unset by default.
 
+### `SOCKETLEY_STORAGE_KILL_IN_MOVE`
+
+A test hook that kills a storage worker at one step of a rename made without a copy (a WebDAV MOVE, an SMB rename). Its value is *step*:*prefix*, and a rename of a key that begins with *prefix* is killed with **SIGKILL** at *step*: **slot** once the old key's header names the new key and is synced, **link** once the file has its second name in the bucket's tmp directory, **committed** once the new key's owner has answered the commit, or **removed** once the old name is gone. A test then restarts the runtime and checks that the file is under exactly one of its names. Unset by default.
+
 ### `SOCKETLEY_STORAGE_KILL_MID_APPLY`
 
 A test hook that kills a storage worker in the middle of a network drive's commit in place. When the key begins with this string, the worker is killed with **SIGKILL** after the first changed range is written into the object's file and before its header, so the next start must apply the commit's journal again. Unset by default.
+
+### `SOCKETLEY_STORAGE_APPLY_NO_LEASE`
+
+A test hook for a file system that takes no lease, such as a FUSE file system like LazyFS, which the crash test of a network drive's commits in place runs on. When set to 1, a commit in place writes into the object's file without the write lease that otherwise keeps every other open of it waiting; where the lease is refused for another reason, the commit is a rename as before. Off by default.
+
+### `SOCKETLEY_STORAGE_ORPHAN_SWEEP`
+
+A test hook for the sweep of named streams whose file is gone: *first*:*age* in seconds, when it first runs after a start (600) and how long a stream must have gone unchanged before it is taken (86400). Unset by default.
+
+### `SOCKETLEY_STORAGE_NC_UPLOAD_TTL`
+
+A test hook: the seconds after its newest chunk that a Nextcloud client's chunked upload left unfinished is removed when the same user begins another (86400, as Nextcloud's own cleanup). Unset by default.
 
 ### `SOCKETLEY_STORAGE_KILL_AFTER_EVENT`
 
@@ -533,6 +549,12 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_STORAGE_LOG_FLUSH_MS`
 
 A test aid that sets how long a storage shard holds server access log lines before it delivers them. The value is in milliseconds, 100 to 3600000. Default: one minute.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_SSH_LOGIN_GRACE`
+
+A test aid that sets how long a connection to a storage runtime's SFTP port may take to sign in before it is closed. The value is in seconds, 1 to 3600. Default: 120.
 
 Inherited by worker processes, which have no command line of their own.
 
