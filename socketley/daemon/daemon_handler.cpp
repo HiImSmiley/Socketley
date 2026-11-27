@@ -2631,6 +2631,25 @@ int daemon_handler::cmd_stop(ipc_connection* conn, const parsed_args& pa)
     // command returns: `stop` has to mean the port is free by the time the CLI
     // exits, whichever side the proxy was running on.
     reconcile_proxy_workers();
+
+    // And that its files are closed: a worker told to go closes its logs as it exits, which a stop that answered at
+    // once left to happen behind the CLI's back (a stream's last seal cut what an operator wrote into a segment after
+    // the stop). The answer waits for the workers to exit, three seconds at most, so that with the tick's second it
+    // comes inside the CLI's five.
+    if (conn && !m_cluster_internal)
+    {
+        std::vector<std::string> exiting;
+        for (const auto& n : names)
+            if (predecessor_running(n))
+                exiting.push_back(n);
+        if (!exiting.empty())
+        {
+            const int rc = withheld ? 1 : 0;
+            park_reply(conn, std::move(exiting), [rc](ipc_connection*) { return rc; }, true,
+                       std::chrono::steady_clock::now() + std::chrono::seconds(3));
+            return reply_parked;
+        }
+    }
     return withheld ? 1 : 0;
 }
 
@@ -11285,9 +11304,16 @@ void daemon_handler::finish_deferred_starts(bool abandoned)
 {
     // Taken out first, because a finish waits on workers, which serves map requests that may defer more.
     std::vector<deferred_start> ready;
+    const auto now = std::chrono::steady_clock::now();
+    const auto exiting = [this](const std::vector<std::string>& names) {
+        bool any = false;
+        for (const auto& n : names)
+            any = predecessor_running(n) || any;   // each reaped where it has exited, so not cut short
+        return any;
+    };
     for (auto it = m_deferred_starts.begin(); it != m_deferred_starts.end();)
     {
-        if (abandoned || !any_spawn_waiting(it->names))
+        if (abandoned || (it->exits ? now >= it->until || !exiting(it->names) : !any_spawn_waiting(it->names)))
         {
             ready.push_back(std::move(*it));
             it = m_deferred_starts.erase(it);
@@ -11300,7 +11326,8 @@ void daemon_handler::finish_deferred_starts(bool abandoned)
 }
 
 void daemon_handler::park_reply(ipc_connection* conn, std::vector<std::string> names,
-                                std::function<int(ipc_connection*)> verdict)
+                                std::function<int(ipc_connection*)> verdict, bool exits,
+                                std::chrono::steady_clock::time_point until)
 {
     const int      fd     = conn->fd;
     const uint64_t serial = conn->serial;
@@ -11319,7 +11346,7 @@ void daemon_handler::park_reply(ipc_connection* conn, std::vector<std::string> n
         append_response(c, std::max(rc, c->parked_floor));
         c->parked_floor = 0;
         serve_commands(it, true);
-    }});
+    }, exits, until});
 }
 
 void daemon_handler::reap_orphan_workers()

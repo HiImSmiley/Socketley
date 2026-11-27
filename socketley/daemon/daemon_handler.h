@@ -548,6 +548,9 @@ private:
     {
         std::vector<std::string>   names;
         std::function<void(bool)>  finish;
+        // A stop's answer instead: it waits for the last workers of `names` to exit, until `until` at the latest.
+        bool                                  exits{false};
+        std::chrono::steady_clock::time_point until{};
     };
     std::vector<deferred_start> m_deferred_starts;
     bool any_spawn_waiting(const std::vector<std::string>& names) const;
@@ -555,7 +558,8 @@ private:
 
     // A CLI command's reply deferred until its starts can be waited for, resumed from where the packet left off.
     void park_reply(ipc_connection* conn, std::vector<std::string> names,
-                    std::function<int(ipc_connection*)> verdict);
+                    std::function<int(ipc_connection*)> verdict, bool exits = false,
+                    std::chrono::steady_clock::time_point until = {});
     uint64_t m_next_serial{0};
 
     // Runs the commands a connection's buffer holds, sending what they answered, unless one of them parks.
