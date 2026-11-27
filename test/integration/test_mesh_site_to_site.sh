@@ -74,7 +74,7 @@ site() {   # site <router pid> <host pid> <letter> <wan address> <lan prefix>
 site "$RA" "$HA" a 203.0.113.11 10.81.0
 site "$RB" "$HB" b 203.0.113.12 10.82.0
 
-in_ "$HB" python3 - "$PW" <<'PY' &
+nsenter -t "$HB" -n -- python3 - "$PW" <<'PY' &
 import socketserver, sys
 class H(socketserver.BaseRequestHandler):
     def handle(self):
