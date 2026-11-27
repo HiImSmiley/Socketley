@@ -120,6 +120,21 @@ struct series_bounds
     size_t max_bytes;
 };
 bool series_fits(const series& s, const series_bounds& b);
+// The same of any labels with a name and a value, as an OTLP data point's are before they are a series.
+template <class Labels>
+bool labels_fit(const Labels& labels, const series_bounds& b)
+{
+    if (labels.size() > b.max_labels)
+        return false;
+    size_t bytes = 0;
+    for (const auto& l : labels)
+    {
+        if (l.name.size() > b.max_name)
+            return false;
+        bytes += l.name.size() + l.value.size();
+    }
+    return bytes <= b.max_bytes;
+}
 
 // Builds a WriteRequest a series at a time; the caller gives each series' labels sorted by name, as Prometheus wants.
 class write_encoder

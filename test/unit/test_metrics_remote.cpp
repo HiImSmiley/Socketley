@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "runtime/metrics/metrics_remote.h"
+#include "runtime/metrics/metrics_types.h"
 
 namespace r = socketley::metrics::remote;
 using namespace std::string_literals;
@@ -365,4 +366,31 @@ TEST_CASE("the encoder writes the bytes the hand-built request holds")
     const r::sample s[] = {{1.0, 1000}};
     e.add(l, s);
     CHECK(e.proto() == one_series);
+}
+
+TEST_CASE("a series' labels fit a scraped line's bounds or the series is not kept, whichever way it came")
+{
+    using socketley::metrics::label;
+    const socketley::metrics::remote::series_bounds b{64, 256, 64 * 1024};
+    // The labels of an OTLP data point are a label_set before they are a series, a remote_write's are views.
+    std::vector<label> ls{{"__name__", "kafka_client_io_wait"}, {"client_id", "app"}};
+    CHECK(socketley::metrics::remote::labels_fit(ls, b));
+    // A Kafka client's attribute of 900 KB, which a telemetry push of a megabyte may carry.
+    ls.push_back({"note", std::string(900 * 1024, 'x')});
+    CHECK_FALSE(socketley::metrics::remote::labels_fit(ls, b));
+    ls.back().value.assign(64 * 1024 - 60, 'x');
+    CHECK(socketley::metrics::remote::labels_fit(ls, b));
+    ls.back().value.assign(64 * 1024, 'x');
+    CHECK_FALSE(socketley::metrics::remote::labels_fit(ls, b));
+    // A name longer than a scraped line's may be, and more labels than one carries.
+    ls.back() = {std::string(257, 'n'), "v"};
+    CHECK_FALSE(socketley::metrics::remote::labels_fit(ls, b));
+    ls.back() = {std::string(256, 'n'), "v"};
+    CHECK(socketley::metrics::remote::labels_fit(ls, b));
+    ls.clear();
+    for (int i = 0; i < 65; ++i)
+        ls.push_back({"l" + std::to_string(i), "v"});
+    CHECK_FALSE(socketley::metrics::remote::labels_fit(ls, b));
+    ls.pop_back();
+    CHECK(socketley::metrics::remote::labels_fit(ls, b));
 }

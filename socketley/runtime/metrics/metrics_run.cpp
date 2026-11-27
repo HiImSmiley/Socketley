@@ -412,6 +412,12 @@ void metrics_run::otlp(uint64_t ticket, std::string_view payload)
                                             ls.erase(std::unique(ls.begin(), ls.end(),
                                                                  [](const label& a, const label& b) { return a.name == b.name; }),
                                                      ls.end());
+                                            // Held to what a scraped line may carry, as a remote_write's series is.
+                                            if (!remote::labels_fit(ls, write_into::bounds))
+                                            {
+                                                ++refused;
+                                                return;
+                                            }
                                             const uint32_t id = m_store.get_or_create(ls);
                                             if (id == no_series)
                                             {
