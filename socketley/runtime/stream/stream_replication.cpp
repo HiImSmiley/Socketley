@@ -363,7 +363,16 @@ void stream_run::advance_hw(partition& p)
     // eligible replica elected after it may never have had it: read once, then gone.
     const auto replicas = replicas_of(*t, static_cast<size_t>(p.index)).size();
     if (static_cast<int64_t>(in_sync.size()) < std::min<int64_t>(min_insync(*t), static_cast<int64_t>(replicas)))
+    {
+        // A leader that knows no watermark (it started with this in-sync set) reads to where its log ends now, which
+        // every eligible leader has; without one its readers would go on to whatever it alone takes after.
+        if (p.hw < 0)
+        {
+            p.hw = p.log->high_watermark();
+            wake_fetches(p);
+        }
         return;
+    }
     const int64_t hw = isr::watermark(p.hw, p.log->high_watermark(), broker_id(m_shard), in_sync, followers_of(p));
     if (hw <= p.hw)
         return;
