@@ -740,6 +740,14 @@ Inherited by worker processes, which have no command line of their own.
 
 Sets the Raft tick, in milliseconds, of a daemon started with **--raft-listen**. Default: **100**. The election timeout is ten to twenty ticks, and a heartbeat is sent every tick. Every member of one cluster should therefore use the same value.
 
+### `SOCKETLEY_RAFT_SCALE_UP_MS`
+
+How long every replica of a runtime created with **--replicas** *n***..***max* runs at its limit before the leader gives it one more, in milliseconds. Default: **30000** (30 s).
+
+### `SOCKETLEY_RAFT_SCALE_DOWN_MS`
+
+How long none of them does before the leader takes one back, in milliseconds. Default: **300000** (five minutes).
+
 ### `SOCKETLEY_RAFT_COMPACT_EVERY`
 
 Sets how many applied Raft entries go by between snapshots. Default: **1000**. A small value makes a joining node catch up through a snapshot; the test suite sets it for that purpose.

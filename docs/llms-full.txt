@@ -2893,6 +2893,14 @@ Inherited by worker processes, which have no command line of their own.
 
 Sets the Raft tick, in milliseconds, of a daemon started with **--raft-listen**. Default: **100**. The election timeout is ten to twenty ticks, and a heartbeat is sent every tick. Every member of one cluster should therefore use the same value.
 
+#### `SOCKETLEY_RAFT_SCALE_UP_MS`
+
+How long every replica of a runtime created with **--replicas** *n***..***max* runs at its limit before the leader gives it one more, in milliseconds. Default: **30000** (30 s).
+
+#### `SOCKETLEY_RAFT_SCALE_DOWN_MS`
+
+How long none of them does before the leader takes one back, in milliseconds. Default: **300000** (five minutes).
+
 #### `SOCKETLEY_RAFT_COMPACT_EVERY`
 
 Sets how many applied Raft entries go by between snapshots. Default: **1000**. A small value makes a joining node catch up through a snapshot; the test suite sets it for that purpose.
@@ -2984,8 +2992,8 @@ Every flag a cache runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
-| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -3332,6 +3340,8 @@ Every flag a db runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -3474,7 +3484,7 @@ Every flag a dns runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
@@ -3610,6 +3620,8 @@ Every flag a idp runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -3916,6 +3928,8 @@ Every flag a mcp runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -4010,6 +4024,8 @@ Every flag a metrics runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -4280,8 +4296,8 @@ Every flag a proxy runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
-| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -4444,6 +4460,8 @@ Every flag a search runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -4600,8 +4618,8 @@ Every flag a server runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
-| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -5263,6 +5281,8 @@ Every flag a web runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
@@ -5368,8 +5388,8 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. Types: server, proxy, cache, dns. |
-| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections. Types: server, proxy, cache. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search. |
+| `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. Types: server, proxy, cache, web, idp, db, metrics, mcp, search. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. Types: server, proxy, cache, storage, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
@@ -6618,7 +6638,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (130 entries)
+- [Environment](man-environment.txt) (132 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -7989,6 +8009,8 @@ Values under 128K are raised to 128K rather than refused. The watermark is half 
 
 Limits messages per second on each connection, using a token bucket. A server drops excess messages silently. A **cache** answers **error: rate limited**, since its protocol has a way to say so. A **proxy** closes the connection instead, because a request dropped in silence would leave its client waiting for a response that never comes: a hang rather than a refusal. The bucket starts full, so a connection may spend a whole second's allowance at once and then wait for it to refill. 0 means no limit (default).
 
+An HTTP runtime (web, idp, db, metrics, mcp, search) counts requests, and per client address rather than per connection, since a client opens another connection as easily as it sends another request: each whole request past the rate is answered **429 Too Many Requests** and its connection closed. Its refusals are **shed_rate** in **stats** and **socketley_runtime_shed_total{reason="rate"}** in **/metrics**.
+
 A **client** does not accept this flag, nor **--max-connections** or **--idle-timeout**. All three act on inbound traffic. A client opens one connection outward and accepts none, so there is nothing for any of them to act on, and accepting them would let **show** report a control that is not in force. They are refused at **create**, **edit** and **import** alike. Import needs its own check because it writes the field without going through the flag parser.
 
 They are refused rather than given a meaning on a client, because each possible meaning is a design decision. An outbound throttle would have to decide what happens to a message that may not go yet: queue it and report success for something that leaves ten seconds later, fail the send, or drop it. An idle timeout would have to decide what happens after the close, since a client reconnects as soon as its connection is dropped.
@@ -7997,7 +8019,7 @@ On a proxy, one token is charged per read completion rather than per HTTP reques
 
 ### `--global-rate-limit n`
 
-Limits total messages per second across all connections, using a shared token bucket. A server drops excess messages silently; a cache answers them with an error. 0 means no limit (default).
+Limits total messages per second across all connections, using a shared token bucket. A server drops excess messages silently; a cache answers them with an error; an HTTP runtime answers a request past it 429 (**shed_global_rate**). 0 means no limit (default).
 
 With **--shards**, the rate is the runtime's: each shard refills its own bucket with its share, the rate divided by the shard count and at least one a second. The kernel spreads connections over the shards, so this holds for many clients; a single connection lives on one shard and gets that shard's share.
 
@@ -16735,7 +16757,7 @@ cache (see **Cluster caches**), storage with **--nodes**, db, stream, search, me
 
 a resolver for the LAN (**--recursion lan**, **--mdns**), mail without **--spool-shared**, mesh, idp, sync, a storage without **--nodes**: tied to the machine it runs on and never moved, so it is refused without **--replicas all** (one on every node that may take it) or **--on**.
 
-**--on vps1,vps2** keeps the runtime to the nodes named, as their **{node}** label. **--replicas 2..4** starts it with two and lets the leader add one, up to four, while every replica has run at its **--memory** or **--cpu** for 30 s (its node reports it **too tight**), and take one back once none has for five minutes, never below two. **--spread zone** places its replicas in as many of the nodes' **--raft-zone** as there are before two share one; **--near** *runtime* places them on nodes that run a replica of that runtime, where one fits. The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Any **{node.addr}** is replaced by the host this node advertises to its peers (**--raft-advertise** or **--raft-listen**), so **-p 8080 --bind {node.addr}** binds each replica to its own node's address. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
+**--on vps1,vps2** keeps the runtime to the nodes named, as their **{node}** label. **--replicas 2..4** starts it with two and lets the leader add one, up to four, while every replica has run at its **--memory** or **--cpu** for 30 s (its node reports it **too tight**), and take one back once none has for five minutes, never below two. **socketley cluster scale** takes a count inside that range and refuses one outside it. **--spread zone** places its replicas in as many of the nodes' **--raft-zone** as there are before two share one; **--near** *runtime* places them on nodes that run a replica of that runtime, where one fits. The flags are stored as a list of arguments, so a value with a space in it stays one argument. They are run as they are on every node that holds a replica, so a file they name must exist on each node. A relative path is made absolute against the caller's directory, as for **create**. Any **{node}** in the flags is replaced by the name of the node running the replica (**--raft-name**, with every character other than letters, digits, **-**, **_** and **.** replaced by **_**). That is what lets several nodes of a test share one host. Any **{node.addr}** is replaced by the host this node advertises to its peers (**--raft-advertise** or **--raft-listen**), so **-p 8080 --bind {node.addr}** binds each replica to its own node's address. Two replicas that both ask for **-p 8080** would collide, and **--listen unix:/run/api-{node}.sock** does not. On separate hosts, each node binds its own **-p** and needs no placeholder. The node that takes the command also runs the flags through **create --test**. So a typo is refused there, with exit 1, instead of being found on every node at once. **--test** itself is refused in a spec.
 
 A command may be given to any node; a follower hands it to the leader. Success is silent. When the command returns, it has taken effect on the node that took it. If it has not within five seconds, the CLI says so and exits 2. Exit 1 is a refusal: a duplicate, an unknown name, a replica count outside 1 to 64, a runtime of that name already on this node, or bad flags. Exit 2 means the cluster has no leader that can take the command. On a daemon that is not in Raft mode, every verb says so and exits 1.
 
@@ -17678,6 +17700,14 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_RAFT_TICK_MS`
 
 Sets the Raft tick, in milliseconds, of a daemon started with **--raft-listen**. Default: **100**. The election timeout is ten to twenty ticks, and a heartbeat is sent every tick. Every member of one cluster should therefore use the same value.
+
+### `SOCKETLEY_RAFT_SCALE_UP_MS`
+
+How long every replica of a runtime created with **--replicas** *n***..***max* runs at its limit before the leader gives it one more, in milliseconds. Default: **30000** (30 s).
+
+### `SOCKETLEY_RAFT_SCALE_DOWN_MS`
+
+How long none of them does before the leader takes one back, in milliseconds. Default: **300000** (five minutes).
 
 ### `SOCKETLEY_RAFT_COMPACT_EVERY`
 

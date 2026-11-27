@@ -158,6 +158,8 @@ Values under 128K are raised to 128K rather than refused. The watermark is half 
 
 Limits messages per second on each connection, using a token bucket. A server drops excess messages silently. A **cache** answers **error: rate limited**, since its protocol has a way to say so. A **proxy** closes the connection instead, because a request dropped in silence would leave its client waiting for a response that never comes: a hang rather than a refusal. The bucket starts full, so a connection may spend a whole second's allowance at once and then wait for it to refill. 0 means no limit (default).
 
+An HTTP runtime (web, idp, db, metrics, mcp, search) counts requests, and per client address rather than per connection, since a client opens another connection as easily as it sends another request: each whole request past the rate is answered **429 Too Many Requests** and its connection closed. Its refusals are **shed_rate** in **stats** and **socketley_runtime_shed_total{reason="rate"}** in **/metrics**.
+
 A **client** does not accept this flag, nor **--max-connections** or **--idle-timeout**. All three act on inbound traffic. A client opens one connection outward and accepts none, so there is nothing for any of them to act on, and accepting them would let **show** report a control that is not in force. They are refused at **create**, **edit** and **import** alike. Import needs its own check because it writes the field without going through the flag parser.
 
 They are refused rather than given a meaning on a client, because each possible meaning is a design decision. An outbound throttle would have to decide what happens to a message that may not go yet: queue it and report success for something that leaves ten seconds later, fail the send, or drop it. An idle timeout would have to decide what happens after the close, since a client reconnects as soon as its connection is dropped.
@@ -166,7 +168,7 @@ On a proxy, one token is charged per read completion rather than per HTTP reques
 
 ### `--global-rate-limit n`
 
-Limits total messages per second across all connections, using a shared token bucket. A server drops excess messages silently; a cache answers them with an error. 0 means no limit (default).
+Limits total messages per second across all connections, using a shared token bucket. A server drops excess messages silently; a cache answers them with an error; an HTTP runtime answers a request past it 429 (**shed_global_rate**). 0 means no limit (default).
 
 With **--shards**, the rate is the runtime's: each shard refills its own bucket with its share, the rate divided by the shard count and at least one a second. The kernel spreads connections over the shards, so this holds for many clients; a single connection lives on one shard and gets that shard's share.
 

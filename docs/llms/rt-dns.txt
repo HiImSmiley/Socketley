@@ -85,7 +85,7 @@ Every flag a dns runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions a second per client. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
