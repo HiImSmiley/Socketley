@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Fourteen refusals are new, and a setup that relied on what they refuse needs a change:
+Sixteen refusals are new, and a setup that relied on what they refuse needs a change:
 
+- a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
+  `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
+  a status line without a three-digit code) and closes that backend connection; it relayed such an answer byte for
+  byte before. A backend that sends both a length and `chunked` needs to send one;
+- a proxy answers `CONNECT` over HTTP/1.1 with `405`, as it refused it over HTTP/2; it passed it to the backend before;
 - `create`, `edit` and `import` refuse a flag, a value or a field with a control character in it (a line break, a
   carriage return, an escape) and name it; an mcp runtime's `--instructions` keeps its line breaks. A proxy's
   `--health-path` with a space in it is refused as well;
@@ -67,6 +72,16 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
+- **An entrance's HTTP/2 and HTTP/3 clients get an answer whole or are told it was cut**: a stream ended with
+  END_STREAM once everything queued for it was framed, whether or not the backend's answer had reached its end. A
+  chunked answer its backend cut after 65,636 of 131,072 bytes arrived as a complete `200` (curl exit 0), where
+  HTTP/1.1's missing last chunk says so; such a stream, and one short of its `Content-Length`, is now reset
+  (`INTERNAL_ERROR`). The other way round, an answer framed by its backend's close (HTTP/1.0, `Connection: close`
+  without a length) was reset with whatever the stream's window still held back: 26.7 of 30 MB reached a client
+  reading at 3 MB/s. It now ends once every byte is sent. A backend that said `Connection: close` and stayed
+  connected held the stream open behind its whole answer; a `204` that carried a `Content-Length`, a field value
+  with a control character or a status that is not three digits ended the client's whole HTTP/2 connection, and is
+  now left out or answered `502`.
 - **A cache's `FT.*` index is built behind the answers**: the first `FT.*` command on an index read, indexed and
   merged every hash before it answered, on the loop, and so did the next one after `FLUSHALL`, `FT.ALTER` or
   `FT.SYNUPDATE`: 150,000 small hashes held every client of the cache for 1.7 s. A command now works at its index
@@ -278,6 +293,13 @@ file holding one keeps the lines read before it, as any refused file does.
   is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
 
 ### Security
+- **An mqtt rule to a stream writes only its own record headers**: a `stream://` rule put the topic and the client id
+  into the record's headers as lines, and MQTT allows a line feed in both: a publisher with a topic such as
+  `sensor/a<LF>mqtt.client=admin` added a header of its own making, `mqtt.client` and `ce_source` among them. A line
+  end in either is written as `_`.
+- **A proxy refuses a backend's answer it cannot frame one way** (see the refusals above): relayed byte for byte, a
+  head with two lengths reached a cache in front of the proxy that framed it by the other one, and over an entrance's
+  HTTP/2 a field no stream may carry ended every stream of the client's connection, other names' among them.
 - **A stream's web and NATS clients stay inside its ACL and out of the operator's settings**: the REST API's
   CreateTopics refuses a setting whose name or value holds a control character (a line end in a value was a second
   setting, `source` or `inbox` among them); NATS over `/~nats` counts wrong passwords against the client's address as

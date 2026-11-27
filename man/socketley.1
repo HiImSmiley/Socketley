@@ -29775,6 +29775,33 @@ relaying it would carry every later request on the connection past the routes,
 .BR \-\-auth ,
 filters and entrance checks this proxy runs per request.
 .PP
+A backend's answer that no two readers frame alike is refused as well: a
+.B Content\-Length
+beside a
+.BR Transfer\-Encoding ,
+two lengths that differ, a length that is not a plain number, a folded field,
+a field name that is not a token or a status line without a three-digit code is
+answered
+.B 502 Bad Gateway
+and the backend's connection is closed; nothing of it reaches the client.
+A chunked body whose framing breaks part way ends the connection there.
+A head longer than 16 KiB is relayed as it comes, with the connection closed
+behind it.
+.B CONNECT
+is answered
+.BR "405 Method Not Allowed" .
+.PP
+Over HTTP/2 and HTTP/3 an answer its backend ended short of the length it
+framed it by (a
+.B Content\-Length
+not reached, a chunked body without its last chunk) resets its stream
+.RB ( INTERNAL_ERROR ),
+so the client does not take the part for the whole; an answer framed by the
+backend's close ends its stream once every byte of it is sent.
+A backend that says
+.B "Connection: close"
+is not waited on to close: its whole answer ends the exchange.
+.PP
 Every request on a connection is framed and checked on its own, including one
 pipelined behind another.
 Only the body that a request declares travels with it.
