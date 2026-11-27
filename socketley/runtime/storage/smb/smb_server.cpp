@@ -7523,7 +7523,10 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     answer(status::file_closed, {});
                     return;
                 }
-                const auto moved = [this, alive, w, h, vid, to, r, answer, aid, keep = again.lock()](fs::fs_err e)
+                const std::string from_key = p->key;
+                const uint32_t from_tree = p->tree;
+                const auto moved = [this, alive, w, h, vid, to, r, answer, aid, from_key, from_tree,
+                                    keep = again.lock()](fs::fs_err e)
                 {
                     if (!*alive)
                         return;
@@ -7558,6 +7561,19 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                         x->staging.reset();
                         if (x->handle)
                             x->handle->renamed(to);
+                        // The file's other opens of this connection name it by its new name too, as Windows has
+                        // every handle follow a rename: a writer whose close comes after it (Linux closes late)
+                        // commits there, its staging moved with the file (storage_staging::rekey).
+                        if (!x->directory)
+                            for (auto& [ovid, other] : m_opens)
+                                if (ovid != vid && !other.directory && other.tree == from_tree && other.key == from_key &&
+                                    other.stream.empty())
+                                {
+                                    other.key = to;
+                                    other.renamed = true;
+                                    if (other.handle)
+                                        other.handle->renamed(to);
+                                }
                     }
                     answer(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
                 };

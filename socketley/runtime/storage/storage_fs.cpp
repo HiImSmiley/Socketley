@@ -331,6 +331,36 @@ private:
     bool m_shown_open{false};
 
 public:
+    // Its file renamed to `to` by another open (storage_backing::move): its commits, its place in the run's table of
+    // stagings and the entry it shows go with the new name, so the bytes it holds land there and not under the old
+    // name, which a commit would make again (xfstests generic/001: the copy renamed over .last was the empty file of
+    // its CREATE, and the old name came back with the bytes).
+    void rekey(const std::string& to)
+    {
+        if (to == m_key)
+            return;
+        if (const auto it = m_run.m_live_stagings.find(m_bucket + '\0' + m_key); it != m_run.m_live_stagings.end())
+        {
+            auto wp = it->second;
+            m_run.m_live_stagings.erase(it);
+            m_run.m_live_stagings[m_bucket + '\0' + to] = std::move(wp);
+        }
+        const bool shown = m_shown_open;
+        upload_over();
+        m_key = to;
+        if (shown)
+        {
+            object_meta m = m_base;
+            m.size = m_size;
+            m.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+            m_run.m_store.begin_upload(m_bucket, m_key, m);
+            m_shown_open = true;
+        }
+    }
+
+private:
+
+public:
     void set_writer(std::string user) { m_writer = std::move(user); }
     // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
     // Whether the key had a file when this staging began, for the audit.
@@ -7148,6 +7178,27 @@ change_origin moved_origin(change_origin o, const fs::who& w)
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
+    // A file another open of this shard is writing: its bytes are committed first, so what is moved is the file as it
+    // is and not the empty object its CREATE made (xfstests generic/001), and the staging follows the file to its new
+    // name once moved (storage_staging::rekey).
+    if (!from.empty() && from.back() != '/')
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, from));
+            live && !live->bytes_settled())
+        {
+            auto alive = m_alive;
+            live->commit([this, alive, w, s, from, to, replace, cb = std::move(cb)](fs::fs_err e) mutable
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok)
+                {
+                    cb(e);
+                    return;
+                }
+                move(w, s, std::move(from), std::move(to), replace, std::move(cb));
+            });
+            return;
+        }
     // Every rename, of a file or a folder, done or refused, into the audit as it is answered.
     cb = [this, w, s, from, to, inner = std::move(cb)](fs::fs_err e)
     {
@@ -7378,10 +7429,15 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
                             // The marker as before (it breaks the old name's leases as a delete does), naming the key.
                             change_origin gone;
                             gone.moved_to = to;
-                            m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, cb](remove_result rr)
+                            m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, to, cb](remove_result rr)
                             {
                                 if (rr.status == st::ok)
+                                {
                                     m_run.notify_delete(s.bucket, from);
+                                    if (const auto live = std::static_pointer_cast<storage_staging>(
+                                            m_run.live_staging(s.bucket, from)))
+                                        live->rekey(to);
+                                }
                                 cb(err_of(rr.status));
                             }, false, std::move(gone));
                         }, moved_origin(m_run.origin_of(*c), w), object_store::copy_as::same_file);
@@ -7407,6 +7463,8 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
                 {
                     m_run.notify_delete(s.bucket, from);
                     m_run.notify_put(s.bucket, to, m);
+                    if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, from)))
+                        live->rekey(to);
                 }
                 cb(err_of(r2));
             });
