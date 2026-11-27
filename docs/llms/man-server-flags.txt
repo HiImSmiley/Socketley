@@ -174,7 +174,7 @@ Called when an upstream connects (including reconnects).
 
 ### `on_upstream_disconnect(conn_id)`
 
-Called when an upstream disconnects.
+Called when an upstream disconnects. It is not called for a dial that reached nothing: only an upstream **on_upstream_connect** was called for has an end to tell.
 
 Upstream Lua actions:
 

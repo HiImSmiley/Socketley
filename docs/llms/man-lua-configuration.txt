@@ -549,7 +549,7 @@ Called when an upstream connects, including automatic reconnects (server only).
 
 #### `on_upstream_disconnect(conn_id)`
 
-Called when an upstream disconnects (server only).
+Called when an upstream that connected disconnects, never for a dial that reached nothing (server only).
 
 #### `on_cluster_join(daemon)`
 
