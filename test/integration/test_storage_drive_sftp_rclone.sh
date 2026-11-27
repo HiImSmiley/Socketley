@@ -35,7 +35,7 @@ for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" !=
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 export RCLONE_CONFIG_SKL_TYPE=sftp RCLONE_CONFIG_SKL_HOST=127.0.0.1 RCLONE_CONFIG_SKL_PORT="$PF" \
        RCLONE_CONFIG_SKL_USER=ann RCLONE_CONFIG_SKL_KEY_FILE="$T/key" RCLONE_CONFIG_SKL_SHELL_TYPE=none \
-       RCLONE_CONFIG_SKL_DISABLE_HASHCHECK=true RCLONE_CONFIG_SKL_KNOWN_HOSTS_FILE=none RCLONE_CONFIG=/dev/null
+       RCLONE_CONFIG_SKL_DISABLE_HASHCHECK=true RCLONE_CONFIG=/dev/null
 rc() { rclone --contimeout 10s --timeout 30s "$@" 2>&1; }
 for _ in $(seq 1 30); do rc lsd skl:/ | grep -q fotos && break; sleep 0.3; done
 
