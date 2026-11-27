@@ -94,6 +94,9 @@ Thirteen refusals are new, and a setup that relied on what they refuse needs a c
   nor CBC nor a SHA-1 key exchange is offered, the key exchange is strict, and six
   failed sign-ins end the connection. `protocols` names smb, nfs, sftp, ftp and
   webdav.
+- over SFTP a connection has 120 seconds to sign in, as sshd's LoginGraceTime, and
+  is closed after them; before the sign-in a client that sends more than sixteen
+  messages without waiting for an answer is disconnected.
 - a share file's switches are bare words on their own line: `guest`, `read_only`,
   `persistent`, `hide_dot`, `home`, `mesh_login`, and `no-av`, `no-browseable`,
   `no-recycle_name`, `no-audit` for what is on without them; `= on`, `= off`, `= yes`,
@@ -313,6 +316,17 @@ Three more come with the fleet:
   failed or came short left a gap in its file, and nothing written after it was read by the next start.
 - A Raft node's recovery looks for a whole record behind a torn one in the time the tail's size takes: it summed a
   record's worth of bytes at every byte, hours for a torn entry of 64 MiB.
+- storage drives over SFTP: `rclone copy` (1.76) no longer ends with "Failed to
+  update directory timestamp": setting a folder's times or mode is taken, and not
+  kept, where it was answered "no such file". An SSH certificate with a
+  `source-address` is taken from an address it names; every such certificate was
+  refused. With `--shards`, every shard offers the host certificate the idp
+  signed, so a client that trusts the authority alone (`@cert-authority`) is not
+  refused on some of its connections.
+- storage drives: a password's scrypt (a login profile's, over SFTP and FTP) runs
+  on a digest thread; it ran on the shard's loop, which served nothing else
+  meanwhile.
+
 - `sdk/socketley-config --cflags` tells sol2 not to look for a `<lua.hpp>`, as the engine's own build does: on a
   system with another Lua's headers (Arch's 5.5 in /usr/include) a program built against the SDK failed in sol2's
   headers ("unsupported Lua version").
@@ -911,6 +925,11 @@ Three more come with the fleet:
 - **An idp and a db take a shard's call from their own shards alone**, and an idp of another runtime only the
   questions it asks for its users (`lookup`, `verify`, `ntlm`, `find-users`, `find-groups`): a worker of another
   runtime could name an account's groups or set a password.
+- storage drives over SFTP: a client that sends READ requests and never reads the
+  answers is answered up to 4 MiB ahead and no further; the answers were held
+  without a bound. A connection that does not sign in no longer keeps its place
+  for the idle time, and what it sends while a password is checked is bounded.
+
 - **A search runtime's Elasticsearch API holds tenant tokens and idp tokens to their filters**: a tenant token's
   `searchRules` filter and an idp token's `x-socketley-tenantFilter` held on the Meilisearch API only, so the same
   token read every tenant's documents through `POST /<index>/_search`, `_count`, `_msearch`, aggregations and
