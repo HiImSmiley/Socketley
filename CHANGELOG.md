@@ -1074,6 +1074,14 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Fixed
 
+- **A sync runtime gives up on a storage whose listing never ends**: it took page after page for as long as the
+  storage gave a new token and kept every object named until the pull was decided, so a storage that always had one
+  more filled the worker. Past four million objects (`SOCKETLEY_SYNC_MAX_LISTED`) the runtime notes it, brings and
+  removes nothing and asks again later.
+- **A web runtime keeps the first 4 KiB of what a FastCGI script writes to STDERR**, which is what the log line shows:
+  a script warning in a loop had all of it held until it ended, 131 MiB for 96 MiB written.
+- **A db query's count keeps no document, and a page read in its order none before it**: every match was kept until
+  the answer was cut, so a count or a deep `skip` over 200,000 documents took 42 ms and takes 30.
 - Mail's DMARC alignment uses a Public Suffix List built into the binary when
   the system has none, or an older one, at /usr/share/publicsuffix: on Arch and
   on Fedora without publicsuffix-list every domain was its own organisation, so
@@ -1221,6 +1229,9 @@ what they refuse needs a change:
 
 ### Security
 
+- **A metrics runtime holds a Kafka client's telemetry to a scraped line's bounds**: a series a stream passed on from
+  a client's OTLP push was stored with as many labels of any length as the push carried; it now has at most 64
+  labels, names of 256 bytes and 64 KiB in all, as a `remote_write` series has, and one past that is counted refused.
 - **What a client sends costs what it touches.** Sieve (`:contains`, `:regex`,
   `:matches`, duplicate IDs), IMAP SEARCH and FETCH, JMAP requests, DAV
   REPORTs, MQTT subscriptions and retained messages, cache commands (LREM,
