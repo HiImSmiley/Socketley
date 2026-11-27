@@ -186,6 +186,9 @@ private:
     std::map<uint64_t, std::function<void(bool, std::string_view)>> m_asked;
     // When each of them is given up as unanswered: a link that died with a question on it answers none.
     std::map<uint64_t, int64_t> m_asked_until;
+    // The controller's leader each question to it went to: one whose leader is no longer that node is answered
+    // "ask again" at the next tick, not after its 30 s (the leader stopped, paused or cut off, another elected).
+    std::map<uint64_t, raft::node_id> m_asked_of;
     void asked(uint64_t cookie, std::function<void(bool, std::string_view)> done);
 };
 

@@ -576,6 +576,32 @@ void stream_cluster::tick(int64_t now_ms)
     // A record handed to the leader whose verdict did not come back in 3 s (the leader gone, its link dropped):
     // answered as not committed, so its asker asks again rather than waiting for good.
     fail_forwarded(now_ms);
+    // Questions to a controller's leader that leads no more: answered now, their asker asking the one that does.
+    if (!m_asked_of.empty())
+    {
+        const raft::node_id now_leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
+        std::vector<std::function<void(bool, std::string_view)>> moved;
+        for (auto it = m_asked_of.begin(); it != m_asked_of.end();)
+        {
+            auto a = m_asked.find(it->first);
+            if (a == m_asked.end())
+            {
+                it = m_asked_of.erase(it);
+                continue;
+            }
+            if (it->second == now_leader)
+            {
+                ++it;
+                continue;
+            }
+            moved.push_back(std::move(a->second));
+            m_asked.erase(a);
+            m_asked_until.erase(it->first);
+            it = m_asked_of.erase(it);
+        }
+        for (auto& fn : moved)
+            fn(false, "error: the cluster's controller changed its leader while it was asked; ask again");
+    }
     // Questions no answer came back to within their time, given up.
     for (auto it = m_asked_until.begin(); it != m_asked_until.end();)
     {
@@ -820,6 +846,7 @@ void stream_cluster::ask_controller_verb(std::string payload, std::function<void
         return done(false, "error: no node leads the cluster's controller now; ask again");
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
+    m_asked_of[cookie] = leader;
     send(*l, 'V', node_frame::encode_cookie_bytes(cookie, payload));
 }
 
