@@ -128,6 +128,27 @@ std::string canonical(const std::string& folder)
     return socketley::ascii::iequals(folder, "INBOX") ? std::string("INBOX") : folder;
 }
 
+// What a folder's name may be at most, a level of it and the whole: it is written with every line of the index that
+// names one of its messages and begins the key of each, and a literal would bring megabytes of one.
+constexpr size_t folder_level_max = 255, folder_name_max = 512;
+
+// Whether `f` is a name a folder may have: no level empty, a path's dots or over its length, no wildcard or control.
+bool folder_name_ok(std::string_view f)
+{
+    if (f.empty() || f.size() > folder_name_max || f.find_first_of("\r\n\t*%") != std::string_view::npos)
+        return false;
+    for (size_t at = 0;;)
+    {
+        const size_t slash = f.find('/', at);
+        const std::string_view part = f.substr(at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
+        if (part.empty() || part == "." || part == ".." || part.size() > folder_level_max)
+            return false;
+        if (slash == std::string_view::npos)
+            return true;
+        at = slash + 1;
+    }
+}
+
 }   // namespace
 
 std::string imap_folder::id() const
@@ -2136,21 +2157,13 @@ bool imap_store::create(const std::string& name, const std::string& folder)
 {
     user(name);
     const std::string f = canonical(folder);
-    if (f.empty() || f.find_first_of("\r\n\t*%") != std::string::npos)
+    if (!folder_name_ok(f))
         return false;
-    // Each superior name is made with it (RFC 3501 6.3.3), and no level of the name is empty or a path's dots.
+    // Each superior name is made with it (RFC 3501 6.3.3).
     std::vector<std::string> levels;
-    for (size_t at = 0;;)
-    {
-        const size_t slash = f.find('/', at);
-        const std::string_view part = std::string_view(f).substr(at, slash == std::string::npos ? std::string::npos : slash - at);
-        if (part.empty() || part == "." || part == "..")
-            return false;
+    for (size_t slash = f.find('/'); slash != std::string::npos; slash = f.find('/', slash + 1))
         levels.push_back(f.substr(0, slash));
-        if (slash == std::string::npos)
-            break;
-        at = slash + 1;
-    }
+    levels.push_back(f);
     bool made = false;
     mutate(name, [&](user_state& u, std::string& lines) {
         // A user keeps a thousand folders at most, so CREATE in a loop does not grow the index without end.
@@ -3092,6 +3105,12 @@ void imap_store::rename(const std::string& name, const std::string& from, const 
         for (const auto& [f, _] : user(name).folders)
             if (f.starts_with(a + "/") && !user(name).folders.count(b + f.substr(a.size())))
                 moves.emplace_back(f, b + f.substr(a.size()));
+    // No folder is renamed to a name it could not have been made with, nor one under it.
+    if (std::any_of(moves.begin(), moves.end(), [](const auto& m) { return !folder_name_ok(m.second); }))
+    {
+        done(false);
+        return;
+    }
     auto step = std::make_shared<std::function<void(size_t)>>();
     std::weak_ptr<std::function<void(size_t)>> weak = step;
     *step = [this, name, moves, done, weak](size_t at) {
