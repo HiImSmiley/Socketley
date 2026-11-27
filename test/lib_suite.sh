@@ -136,7 +136,8 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
     local pybase="${PYTHONUSERBASE:-$(python3 -m site --user-base 2>/dev/null)}"
     # So are the clients and the Kafka release of the compat kit under ~/.local/share/socketley-test/compat, which a
     # file finds through these names before its HOME: some twenty Kafka-tools rows were skipped in the namespace. And
-    # the other systems a file compares with, found the same way (an ACME server, nats-server, Dovecot, Debezium).
+    # the other systems a file compares with, found the same way (an ACME server, nats-server, Dovecot, Debezium,
+    # Karapace).
     local compat="$HOME/.local/share/socketley-test/compat" perf="$HOME/socketley-perf"
     # The capabilities the namespace gives are kept for bringing the loopback up and mounting /tmp, and given up
     # before the file runs, so it is the user it would be on the host: a file of mode 000 is refused to it.
@@ -146,6 +147,7 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
         NATS_SERVER="${NATS_SERVER:-$perf/stream/compet/nats/nats-server}" \
         DOVECOT_ROOT="${DOVECOT_ROOT:-$perf/search/compat/dovecot24/root}" \
         DEBEZIUM_DIR="${DEBEZIUM_DIR:-$perf/stream/compet/debezium-3.7.1}" \
+        KARAPACE_VENV="${KARAPACE_VENV:-$perf/stream/compet/karapace-venv}" \
         unshare --user --map-current-user --keep-caps --net --mount --pid --fork --mount-proc --kill-child -- bash -c '
         ip link set lo up || exit 2
         # An address that is not loopback, which a test of what reaches this machine from elsewhere needs, in the
