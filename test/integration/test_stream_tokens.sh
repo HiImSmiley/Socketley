@@ -10,6 +10,7 @@
 #   * a describe for the current user (an empty owner list) answered with nothing
 #   * a token-signed connection allowed to make a token (Kafka's DELEGATION_TOKEN_REQUEST_NOT_ALLOWED)
 #   * an expired token still signing in, or a token lost over a restart
+#   * a token signing in as an owner whose account the operator removed (it acted as them until it expired)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -42,6 +43,14 @@ sasl.mechanism=PLAIN
 sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="ops" password="opsadminkey0123456789";
 EOF
 tok() { "$KAFKA_HOME/bin/kafka-delegation-tokens.sh" --bootstrap-server "$B" "$@" 2>&1; }
+# kafka-topics.sh --list with a client config, its timeouts set in it (the tool has no --request-timeout-ms: given one,
+# it failed before signing in, and a "signs nobody in" check passed for nothing). A refused sign-in says so.
+list_with() {   # <properties file>
+    { cat "$1"; printf 'request.timeout.ms=10000\ndefault.api.timeout.ms=15000\n'; } > "$1.timed"
+    timeout 60 "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "$B" --command-config "$1.timed" --list 2>&1
+}
+# Refused as the client says it: the stream's refusal, or no SCRAM offered at all once no token or account has one.
+refused() { ! grep -qx bytoken <<<"$1" && grep -qiE 'SaslAuthentication|Authentication failed|failed authentication' <<<"$1"; }
 out=$(tok --command-config "$T/admin.properties" --create --max-life-time-period -1)
 tid=$(awk '/^[A-Za-z0-9_-]{22} / {print $1; exit}' <<<"$out")
 hmac=$(awk '/^[A-Za-z0-9_-]{22} / {print $2; exit}' <<<"$out")
@@ -56,9 +65,8 @@ EOF
 "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "$B" --command-config "$T/token.properties" --list 2>/dev/null \
     | grep -qx bytoken && ok || bad "the token signs in by SCRAM-SHA-512 and acts as its owner (an admin's create)" ""
 sed 's/password="[^"]*"/password="wrongwrongwrong"/' "$T/token.properties" > "$T/wrong.properties"
-out=$("$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "$B" --command-config "$T/wrong.properties" --list \
-      --request-timeout-ms 5000 2>&1)
-! grep -qx bytoken <<<"$out" && ok || bad "a wrong HMAC signs nobody in" "$out"
+out=$(list_with "$T/wrong.properties")
+refused "$out" && ok || bad "a wrong HMAC signs nobody in" "$(grep -iE 'bytoken|authentication|exception' <<<"$out" | head -3)"
 out=$(tok --command-config "$T/admin.properties" --describe)
 grep -q "$tid" <<<"$out" && ok || bad "describe for the current user lists the token" "$out"
 out=$(tok --command-config "$T/token.properties" --create --max-life-time-period -1)
@@ -70,9 +78,32 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 out=$(tok --command-config "$T/admin.properties" --renew --renew-time-period 3600000 --hmac "$hmac")
 grep -qiE 'renewed|expiry' <<<"$out" && ok || bad "the owner renews it" "$out"
 out=$(tok --command-config "$T/admin.properties" --expire --expiry-time-period -1 --hmac "$hmac")
-out=$("$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server "$B" --command-config "$T/token.properties" --list \
-      --request-timeout-ms 5000 2>&1)
-! grep -qx bytoken <<<"$out" && ok || bad "an expired token signs nobody in" "$out"
+out=$(list_with "$T/token.properties")
+refused "$out" && ok || bad "an expired token signs nobody in" "$(grep -iE 'bytoken|authentication|exception' <<<"$out" | head -3)"
+
+# A token whose owner's account is gone signs nobody in: a key of its own makes one, then leaves --keys. A token of
+# ops's is made first and stays, so the stream still offers SCRAM and the refusal is the one of the owner's account.
+tok --command-config "$T/admin.properties" --create --max-life-time-period -1 >/dev/null
+printf 'ops opsadminkey0123456789 admin\njob jobkeyjobkeyjobkey012345\n' > "$T/keys"
+sleep 2
+cat > "$T/job.properties" <<EOF
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="job" password="jobkeyjobkeyjobkey012345";
+EOF
+out=$(tok --command-config "$T/job.properties" --create --max-life-time-period -1)
+jid=$(awk '/^[A-Za-z0-9_-]{22} / {print $1; exit}' <<<"$out")
+jhmac=$(awk '/^[A-Za-z0-9_-]{22} / {print $2; exit}' <<<"$out")
+[ -n "$jid" ] && grep -q 'User:job' <<<"$out" && ok || bad "a key of its own makes a token" "$out"
+# '#' as the delimiter: an HMAC in base64 holds '/' and '+', never '#'.
+sed -e "s#username=\"$tid\"#username=\"$jid\"#" -e "s#password=\"$hmac\"#password=\"$jhmac\"#" "$T/token.properties" > "$T/jobtoken.properties"
+# The same command both times, so the second fails by the sign-in and by nothing else.
+out=$(list_with "$T/jobtoken.properties")
+grep -qx bytoken <<<"$out" && ok || bad "its token signs in" "$(tail -3 <<<"$out")"
+printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"
+sleep 2
+out=$(list_with "$T/jobtoken.properties")
+refused "$out" && ok || bad "a token whose owner left --keys signs nobody in" "$(grep -iE 'bytoken|authentication|exception' <<<"$out" | head -3)"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
