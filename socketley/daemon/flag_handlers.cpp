@@ -1256,7 +1256,7 @@ static int parse_proxy_shared_flags(proxy_instance* proxy, const parsed_args& pa
         case fnv1a("--index"):
         {
             const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
-            if (v.empty() || v.find('/') != std::string_view::npos || v.starts_with('.'))
+            if (!field_rule::index_name(v))
             {
                 flag_out() << "--index requires a file name, as index.php\n";
                 return 1;
@@ -1340,7 +1340,7 @@ static int parse_proxy_shared_flags(proxy_instance* proxy, const parsed_args& pa
             {
                 // It is written into the request line of every check, which a space ends; control characters are cmd_create's and cmd_edit's to refuse.
                 const std::string_view hp = pa.args[i + 1];
-                if (hp.empty() || hp.front() != '/' || hp.find(' ') != std::string_view::npos)
+                if (!field_rule::health_path(hp))
                 {
                     flag_out() << "--health-path must begin with '/' and hold no space\n";
                     return 1;
@@ -3133,7 +3133,7 @@ int parse_web_flags(web_instance* wb, const parsed_args& pa, size_t& i, std::str
             return 0;
         // The file a directory's address is answered with.
         case fnv1a("--index"):
-            if (next.empty() || next.find('/') != std::string_view::npos || next.starts_with('.'))
+            if (!field_rule::index_name(next))
             {
                 flag_out() << "--index requires a file name, as index.html\n";
                 return 1;
@@ -3142,8 +3142,7 @@ int parse_web_flags(web_instance* wb, const parsed_args& pa, size_t& i, std::str
             return 0;
         // The page an address nothing answers is given, as a single-page app routes its own.
         case fnv1a("--fallback"):
-            if (next.empty() || next.starts_with('.') || next.find("..") != std::string_view::npos ||
-                next.starts_with("-"))
+            if (!field_rule::fallback_page(next))
             {
                 flag_out() << "--fallback requires a page under --root, as index.html\n";
                 return 1;
@@ -3637,7 +3636,7 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
             return 0;
         }
         case fnv1a("--dkim-selector"):
-            if (next.empty() || next.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string_view::npos)
+            if (!field_rule::dkim_selector(next))
             {
                 flag_out() << "--dkim-selector requires a name of lower-case letters, digits and hyphens\n";
                 return 1;
@@ -4379,3 +4378,28 @@ int parse_proxy_edit_flags(proxy_instance* proxy, const parsed_args& pa, size_t&
     }
     return parse_proxy_shared_flags(proxy, pa, i);
 }
+
+namespace field_rule
+{
+
+bool health_path(std::string_view v)
+{
+    return !v.empty() && v.front() == '/' && v.find(' ') == std::string_view::npos;
+}
+
+bool index_name(std::string_view v)
+{
+    return !v.empty() && v.find('/') == std::string_view::npos && !v.starts_with('.');
+}
+
+bool fallback_page(std::string_view v)
+{
+    return !v.empty() && !v.starts_with('.') && v.find("..") == std::string_view::npos && !v.starts_with('-');
+}
+
+bool dkim_selector(std::string_view v)
+{
+    return !v.empty() && v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
+}
+
+}   // namespace field_rule

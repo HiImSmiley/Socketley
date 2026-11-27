@@ -512,8 +512,10 @@ int cli_export(int argc, char** argv)
                       << ", which no runtime may be called\n";
             return 2;
         }
+        // With its secrets as they are, a smarthost's password among them: the setup written has to make the same runtime.
         std::string shown, line = "show ";
         ipc_frame::append_arg(line, name);
+        line += " --secrets";
         jvalue state;
         if (ipc_send(line, shown) != 0 || !parse(shown, state))
         {
@@ -644,6 +646,7 @@ int cli_export(int argc, char** argv)
     {
         std::string planned, shown, line = "show ";
         ipc_frame::append_arg(line, e.name);
+        line += " --secrets";
         std::vector<std::string> words = e.create;
         int failure = 0;
         jvalue want, have;

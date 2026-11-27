@@ -841,6 +841,12 @@ void server::run(int fd, const request& r)
             send(fd, 403, "text/plain; charset=utf-8", "The dashboard does not send " + a.s + ".\n");
             return;
         }
+        // What show hides it hides from a browser too.
+        if (i && args->items[0].s == "show" && a.s == "--secrets")
+        {
+            send(fd, 403, "text/plain; charset=utf-8", "The dashboard shows no password.\n");
+            return;
+        }
         // A space travels inside its word as the CLI sends one; a tab has no stand-in, and an import's document is
         // the rest of the line as it is.
         const bool document = args->items[0].s == "import" && i == 2;

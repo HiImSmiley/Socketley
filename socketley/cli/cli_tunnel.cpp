@@ -426,7 +426,7 @@ int connect_main(const std::string& edge, const std::string& target, std::string
         c.write(out);
     if (!ev.why.empty())
     {
-        std::cerr << ev.why << "\n";
+        std::cerr << socketley::ascii::printable(ev.why) << "\n";
         return 1;
     }
     return 0;
@@ -591,6 +591,12 @@ int share_main(const std::string& edge, const std::string& target, bool open, ui
         std::cerr << "the edge took the link but gave the share no name; it may be older than this command\n";
         return 2;
     }
+    // The name is printed as an address, so one that is no host name's label is no name.
+    if (ev.name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos)
+    {
+        std::cerr << "the edge gave the share a name that is no host name: " << socketley::ascii::printable(ev.name) << "\n";
+        return 2;
+    }
     const std::string beside = beside_edge(ea);
     // An edge reached by its address has no domain to name the share in, so the name alone is said.
     std::cout << (beside.empty() ? ev.name : "https://" + ev.name + beside + "/") << std::endl;
@@ -720,7 +726,7 @@ int share_main(const std::string& edge, const std::string& target, bool open, ui
     }
     if (!out.empty())
         c.write(out);
-    std::cerr << "the share ended: " << ev.why << "\n";
+    std::cerr << "the share ended: " << socketley::ascii::printable(ev.why) << "\n";
     return 0;
 }
 

@@ -7,6 +7,34 @@
 #include "../shared/runtime/runtime_config_apply.h"
 #include "../shared/runtime/runtime_instance.h"
 
+std::string import_field_refusal(const runtime_instance& rt, const runtime_config& cfg)
+{
+    // An empty value clears the field, which is no flag's value to judge.
+    const auto named = [&cfg](const char* key, const std::string& v) { return cfg.has(key) && !v.empty(); };
+    switch (rt.get_type())
+    {
+        case runtime_proxy:
+            if (named("health_path", cfg.health_path) && !field_rule::health_path(cfg.health_path))
+                return "\"health_path\": must begin with '/' and hold no space\n";
+            if (named("index", cfg.fcgi_index) && !field_rule::index_name(cfg.fcgi_index))
+                return "\"index\": requires a file name, as index.php\n";
+            break;
+        case runtime_web:
+            if (named("index", cfg.web_index) && !field_rule::index_name(cfg.web_index))
+                return "\"index\": requires a file name, as index.html\n";
+            if (named("fallback", cfg.web_fallback) && !field_rule::fallback_page(cfg.web_fallback))
+                return "\"fallback\": requires a page under the root, as index.html\n";
+            break;
+        case runtime_mail:
+            if (named("dkim_selector", cfg.mail_selector) && !field_rule::dkim_selector(cfg.mail_selector))
+                return "\"dkim_selector\": requires a name of lower-case letters, digits and hyphens\n";
+            break;
+        default:
+            break;
+    }
+    return {};
+}
+
 bool import_apply(runtime_instance& rt, const runtime_config& cfg, std::string& why, bool restore)
 {
     const auto has = [&cfg](const char* key) { return cfg.has(key); };

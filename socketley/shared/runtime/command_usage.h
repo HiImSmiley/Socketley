@@ -33,7 +33,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
                "--to <address>|idp:<idp>[/<group>]|db:<db>/<collection>|json:<file> [--set name=value] [--lua <file>] [--ad] "
                "[--no-check] [--rate-limit <n>[/m|/h]] [--test] [--test-to <address>]";
     if (verb == "edit")   return "edit <name> [flags]";
-    if (verb == "show")   return "show <name|pattern>...";
+    if (verb == "show")   return "show <name|pattern>... [--secrets]";
     if (verb == "import") return "import <name> <json>";
     if (verb == "stats")  return "stats <name|pattern>...";
     if (verb == "reload") return "reload <name|pattern>...";

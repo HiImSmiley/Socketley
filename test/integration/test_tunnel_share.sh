@@ -127,6 +127,40 @@ wrong=0; for i in $(seq 1 24); do [ "$(cat "$T/r$i")" = "shared /r$i" ] || wrong
 size=$(curl -s -m 20 --unix-socket "$(sock_of "$N2")" "http://$N2/big" | wc -c)
 [ "$size" -eq 3000000 ] && ok || bad "three megabytes are carried whole" "$size"
 
+# An edge is another machine: the name it gives a share and its reason for ending one reach the terminal as text.
+PF=$((SL_PORT_BASE + 1987))
+fake_edge() {   # fake_edge <name the 101 gives> <reason of the GOAWAY after it>
+    python3 - "$PF" "$1" "$2" <<'PY' &
+import socket, struct, sys
+port, name, why = int(sys.argv[1]), sys.argv[2].encode("latin1"), sys.argv[3].encode("latin1")
+ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); ls.bind(("127.0.0.1", port)); ls.listen(1)
+c, _ = ls.accept(); c.settimeout(5)
+got = b""
+while b"\r\n\r\n" not in got:
+    got += c.recv(4096)
+def frame(kind, payload): return struct.pack(">IBI", len(payload), kind, 0) + payload
+c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: socketley-tunnel\r\nConnection: Upgrade\r\nTunnel-Share: " + name + b"\r\n\r\n")
+if why:
+    c.sendall(frame(1, b"\x01") + frame(9, why))
+try:
+    while c.recv(4096): pass
+except OSError: pass
+PY
+    FAKE=$!
+    for _ in $(seq 1 50); do ss -ltn "sport = :$PF" | grep -q LISTEN && break; sleep 0.1; done
+}
+fake_edge 'abc123' $'over\x1b[2J\x1b]0;owned\x07 and out'
+XDG_CONFIG_HOME="$T/boss" timeout 10 "$BIN" tunnel share "http://127.0.0.1:$PF" "$PH" --idp "$I" --public >"$T/fake.out" 2>"$T/fake.err"; rc=$?
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+[ "$rc" -eq 0 ] && [ "$(head -1 "$T/fake.out")" = abc123 ] && ok || bad "a share at an edge that ends it is named and ends" "rc $rc: $(cat "$T/fake.out" "$T/fake.err" | cat -v)"
+grep -q "the share ended: over" "$T/fake.err" && ! grep -q $'[\x1b\x07]' "$T/fake.err" && ok \
+    || bad "the edge's reason is printed without its control characters" "$(cat -v "$T/fake.err")"
+fake_edge $'ab\x1b[2Jc' ''
+XDG_CONFIG_HOME="$T/boss" timeout 10 "$BIN" tunnel share "http://127.0.0.1:$PF" "$PH" --idp "$I" --public >"$T/fake.out" 2>"$T/fake.err"; rc=$?
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+[ "$rc" -eq 2 ] && ! cat "$T/fake.out" "$T/fake.err" | grep -q $'\x1b' && grep -q "no host name" "$T/fake.err" && ok \
+    || bad "a share name with an escape in it is refused and not printed raw" "rc $rc: $(cat "$T/fake.out" "$T/fake.err" | cat -v)"
+
 # Three a person: a fourth is refused while three hold.
 share "$T/s3" --public --for 1m
 N3=$(head -1 "$T/s3")

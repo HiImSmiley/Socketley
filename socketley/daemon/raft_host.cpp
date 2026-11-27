@@ -1,5 +1,6 @@
 #include "raft_host.h"
 
+#include "../shared/util/ascii.h"
 #include "../shared/util/byte_codec.h"
 #include "../shared/net/dial_address.h"
 #include "../shared/net/endpoint.h"
@@ -30,9 +31,10 @@ namespace st   = socketley::raft::storage;
 
 namespace {
 
-void info(const std::string& s)  { LOG_INFO(("raft: " + s).c_str()); }
-void warn(const std::string& s)  { LOG_WARN(("raft: " + s).c_str()); }
-void debug(const std::string& s) { LOG_DEBUG(("raft: " + s).c_str()); }
+// A line names members by what they called themselves, so each is written as a terminal may show it.
+void info(const std::string& s)  { LOG_INFO(("raft: " + socketley::ascii::printable(s)).c_str()); }
+void warn(const std::string& s)  { LOG_WARN(("raft: " + socketley::ascii::printable(s)).c_str()); }
+void debug(const std::string& s) { LOG_DEBUG(("raft: " + socketley::ascii::printable(s)).c_str()); }
 
 std::string hex_id(raft::node_id id)
 {
@@ -184,6 +186,8 @@ std::string raft_config_refusal(const raft_host_config& c)
         return "--raft-join " + c.join + ": not a numeric ip:port\n";
     if (c.name.size() > wire::max_label || adv.size() > wire::max_label)
         return "--raft-name: at most 255 bytes\n";
+    if (!wire::plain_label(c.name))
+        return "--raft-name: a name holds no control character\n";
     if (c.insecure && (!c.cert.empty() || !c.key.empty() || !c.ca.empty()))
         return "--raft-insecure turns mutual TLS off, and --raft-cert/--raft-key/--raft-ca configure it: give one "
                "or the other\n";
@@ -1453,7 +1457,8 @@ std::string raft_host::placement() const
     out += "\nthis node: " + node_name(m_id) + ", " + role_name(m_node->current_role()) + ", "
          + (m_brain->serving(at) ? "serving (lease " + std::to_string(m_brain->lease_left_ms(at)) + " ms left)"
                                  : std::string("NOT serving: no lease, or its log has not caught up to the leader's")) + "\n";
-    return out;
+    // A name an older log recorded is shown as a terminal may show it.
+    return socketley::ascii::printable(out);
 }
 
 void raft_host::hand_over(event_loop& loop)
@@ -1604,5 +1609,5 @@ std::string raft_host::status(int& exit_code) const
     {
         exit_code = 0;
     }
-    return out;
+    return socketley::ascii::printable(out);
 }

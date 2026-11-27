@@ -71,6 +71,39 @@ expect "and an import of what show printed takes it back" "$("$BIN" show m | "$B
 out=$("$BIN" create mcp m2 -p $((P+5)) --keys "$T/keys" --instructions $'a\rb' 2>&1); rc=$?
 expect "but no carriage return" "$rc $("$BIN" show m2 >/dev/null 2>&1; echo $?)" "1 1"
 
+# A Raft member's name is written into every member's log and placement listing (audit full-4d 11c).
+mkdir -p "$T/rafthome"
+out=$(HOME="$T/rafthome" SOCKETLEY_SOCKET="$T/raftname.sock" timeout 5 "$BIN" daemon --raft-listen 127.0.0.1:$((P+7)) --raft-insecure --raft-init \
+      --raft-name $'n\x1b[2Jode' 2>&1); rc=$?
+HOME="$T/rafthome" SOCKETLEY_SOCKET="$T/raftname.sock" "$BIN" daemon stop >/dev/null 2>&1
+expect "a daemon whose --raft-name holds an escape does not start" "$rc" "1"
+has "and says why" "$out" "--raft-name: a name holds no control character"
+
+# ─── import: a field is held to what its flag is held to (audit full-4d 11b) ─
+"$BIN" create proxy ip -p $((P+8)) --backend 127.0.0.1:1 --health-path /up >/dev/null 2>&1 || bad "a proxy is made" "$(tail -2 "$SOCKETLEY_DLOG")"
+out=$("$BIN" import ip '{"health_path":"up"}' 2>&1); rc=$?
+expect "import refuses a health_path without its slash, as --health-path does" "$rc $(field ip health_path)" "1 /up"
+has "and names the field" "$out" '"health_path": must begin with'
+out=$("$BIN" import ip '{"health_path":"/a b"}' 2>&1); rc=$?
+expect "and one with a space" "$rc $(field ip health_path)" "1 /up"
+out=$("$BIN" import ip '{"index":"../../etc/passwd"}' 2>&1); rc=$?
+expect "a proxy's index with a path in it is refused" "$rc $(field ip index)" "1 "
+expect "a health_path a flag would take is taken" "$("$BIN" import ip '{"health_path":"/ready"}' >/dev/null 2>&1; echo $?) $(field ip health_path)" "0 /ready"
+mkdir -p "$T/webroot"
+"$BIN" create web iw -p $((P+9)) --root "$T/webroot" >/dev/null 2>&1 || bad "a web runtime is made" "$(tail -2 "$SOCKETLEY_DLOG")"
+out=$("$BIN" import iw '{"fallback":"../outside.html"}' 2>&1); rc=$?
+expect "a web fallback that leaves the root is refused" "$rc $(field iw fallback)" "1 "
+out=$("$BIN" import iw '{"index":"sub/index.html"}' 2>&1); rc=$?
+expect "and an index that is a path" "$rc $(field iw index)" "1 "
+expect "a fallback under the root is taken" "$("$BIN" import iw '{"fallback":"app.html"}' >/dev/null 2>&1; echo $?) $(field iw fallback)" "0 app.html"
+"$BIN" create mail im --mail-domain import.example -p $((P+10)) >"$T/im.out" 2>&1 || bad "a mail runtime is made" "$(cat "$T/im.out")"
+out=$("$BIN" import im '{"dkim_selector":"S1._domainkey.other"}' 2>&1); rc=$?
+expect "a dkim_selector that is no label is refused" "$rc" "1"
+has "in the words of its flag" "$out" '"dkim_selector": requires a name of lower-case letters, digits and hyphens'
+expect "one that is a label is taken" "$("$BIN" import im '{"dkim_selector":"s2026"}' >/dev/null 2>&1; echo $?) $(field im dkim_selector)" "0 s2026"
+
+"$BIN" remove ip iw im >/dev/null 2>&1
+
 # ─── plan, which `socketley --lua` asks before it makes a runtime ───────────
 long=$(printf 'n%.0s' $(seq 1 128))
 out=$(python3 - "$SOCKETLEY_SOCKET" "plan server $long -p $((P+6))" <<'PY'
@@ -105,6 +138,16 @@ expect "and not the directory its first word names" "$([ -e "$T/cl/words.json" ]
 has "the export holds the storage's secret key" "$(cat "$T/setup/runtimes/f.lua" 2>/dev/null)" "cmdwordssecretkeycmdwordssecretkey000000"
 expect "in a file its owner alone reads" "$(stat -c %a "$T/setup/runtimes/f.lua" 2>/dev/null)" "600"
 expect "and the setup's own file likewise" "$(stat -c %a "$T/setup/config.lua" 2>/dev/null)" "600"
+
+# ─── export writes a smarthost's password, as it writes every other secret (audit full-4d 11e) ─
+"$BIN" create mail im --mail-domain export.example -p $((P+10)) --relay smtps://relayuser:relaysecret77@smtp.example.net:465 >"$T/im.out" 2>&1 \
+    || bad "a mail runtime with a smarthost is made" "$(cat "$T/im.out")"
+has "show hides the smarthost's password" "$("$BIN" show im)" "relayuser:***@smtp.example.net"
+has "show --secrets prints it" "$("$BIN" show im --secrets)" "relayuser:relaysecret77@smtp.example.net"
+(umask 022; "$BIN" export "$T/setup-mail" >"$T/export-mail.out" 2>&1); rc=$?
+has "the export holds the smarthost's password" "$(cat "$T/setup-mail/runtimes/im.lua" 2>/dev/null)" "relaysecret77"
+case "$(cat "$T/setup-mail/runtimes/im.lua" 2>/dev/null)" in *':***@'*) bad "and no ***" "$(grep relay "$T/setup-mail/runtimes/im.lua")" ;; *) ok "and no ***" ;; esac
+expect "and the setup written makes the same runtime" "$rc $(cat "$T/export-mail.out")" "0 "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]

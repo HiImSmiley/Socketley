@@ -130,6 +130,19 @@ std::string validate_listen_value(std::string_view value, std::string& out);
 std::string acme_refusal(runtime_type type, std::string_view value, bool email);
 std::string apply_acme(runtime_instance* instance, std::string_view value, bool email);
 
+// What a value must be, said once for the flag and for the field of an `import` document that means the same.
+namespace field_rule
+{
+// A proxy's health check path: begins with '/' and holds no space, since it is written into a request line.
+bool health_path(std::string_view v);
+// The file a directory is answered with: a file name, no path and no dot file.
+bool index_name(std::string_view v);
+// A site's page for an address nothing answers: under the root, so no "..", and no dot file.
+bool fallback_page(std::string_view v);
+// A DKIM selector: a DNS label of lower-case letters, digits and hyphens.
+bool dkim_selector(std::string_view v);
+}   // namespace field_rule
+
 // Mode parsing helpers
 bool parse_server_mode(uint32_t hash, server_mode& mode);
 bool parse_server_send_to(std::string_view value, uint8_t& mask, std::string& bad);

@@ -1,5 +1,6 @@
 #include "raft_codec.h"
 
+#include "../util/ascii.h"
 #include "../util/byte_codec.h"
 
 namespace socketley::raft::wire
@@ -62,6 +63,11 @@ std::string encode(const raft::message& m)
         w.bytes(m.snap->data);
     }
     return w.take();
+}
+
+bool plain_label(std::string_view s)
+{
+    return s.find_first_of("\t\n") == std::string_view::npos && ascii::printable(s) == s;
 }
 
 std::string encode(const hello& h)
@@ -139,6 +145,8 @@ bool decode(std::string_view payload, frame& out, std::string* why)
         out.kind = kind::hello;
         if (!r.u64(out.hi.id) || !r.bytes(out.hi.name, max_label) || !r.bytes(out.hi.addr, max_label))
             return fail(why, "malformed hello");
+        if (!plain_label(out.hi.name) || !plain_label(out.hi.addr))
+            return fail(why, "a hello whose name or address holds a control character");
         if (out.hi.id == no_node)
             return fail(why, "hello from node 0");
         break;
@@ -147,6 +155,8 @@ bool decode(std::string_view payload, frame& out, std::string* why)
         out.kind = kind::leader;
         if (!r.u64(out.hi.id) || !r.bytes(out.hi.name, max_label) || !r.bytes(out.hi.addr, max_label))
             return fail(why, "malformed leader");
+        if (!plain_label(out.hi.name) || !plain_label(out.hi.addr))
+            return fail(why, "a leader whose name or address holds a control character");
         // No leader known is said with no name; a leader is said with the name it is known by.
         if ((out.hi.id == no_node) != out.hi.name.empty())
             return fail(why, "a leader without a name, or a name without a leader");
@@ -157,6 +167,8 @@ bool decode(std::string_view payload, frame& out, std::string* why)
         if (!r.u64(out.req.id) || !r.bytes(out.req.name, max_label) || !r.bytes(out.req.addr, max_label)
             || !r.flag(out.req.voter))
             return fail(why, "malformed join");
+        if (!plain_label(out.req.name) || !plain_label(out.req.addr))
+            return fail(why, "a join whose name or address holds a control character");
         if (out.req.id == no_node)
             return fail(why, "join from node 0");
         break;

@@ -85,6 +85,9 @@ inline constexpr size_t max_label = 255;
 // A cluster command is a runtime's name and flags, so a longer one is a corrupt frame.
 inline constexpr size_t max_command = 8192;
 
+// Whether a member's name or address is text a log line and a terminal take as it is: no control character in it.
+bool plain_label(std::string_view s);
+
 std::string encode(const raft::message& m);
 std::string encode(const hello& h);
 std::string encode(const join& j);

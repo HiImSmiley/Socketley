@@ -7570,8 +7570,22 @@ int daemon_handler::cmd_dump(ipc_connection* conn, const parsed_args& pa)
         return 2;
     }
 
-    auto names = resolve_names(pa);
-    int rc = check_empty_names(names, pa, "runtime not found: ", conn);
+    // --secrets is no name: with it a smarthost's password is printed as it is, which `export` writes into a setup.
+    parsed_args named;
+    bool secrets = false;
+    for (size_t i = 0; i < pa.count; ++i)
+    {
+        if (i > 0 && pa.args[i] == "--secrets")
+        {
+            secrets = true;
+            continue;
+        }
+        named.args[named.count]   = pa.args[i];
+        named.hashes[named.count] = pa.hashes[i];
+        ++named.count;
+    }
+    auto names = resolve_names(named);
+    int rc = check_empty_names(names, named, "runtime not found: ", conn);
     if (rc >= 0) return rc;
 
     bool first = true;
@@ -7585,7 +7599,8 @@ int daemon_handler::cmd_dump(ipc_connection* conn, const parsed_args& pa)
         first = false;
         runtime_config cfg = m_persistence->read_from_instance(inst);
         // A smarthost's password is shown as ***, which an import of what this printed puts back as it was.
-        cfg.mail_relay = mail_redacted_relay(cfg.mail_relay);
+        if (!secrets)
+            cfg.mail_relay = mail_redacted_relay(cfg.mail_relay);
         conn->write_buf += m_persistence->format_json_pretty(cfg);
     }
     return 0;
@@ -8408,6 +8423,11 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
                 conn->write_buf = server_instance::upstream_refusal(u);
                 return 1;
             }
+    if (std::string why = import_field_refusal(*instance, cfg); !why.empty())
+    {
+        conn->write_buf = std::move(why);
+        return 1;
+    }
     // The script last of all, because loading it is itself the change: nothing after it refuses.
     std::string cur_lua(instance->get_lua_script_path());
     if (has("lua_script") && cfg.lua_script != cur_lua)

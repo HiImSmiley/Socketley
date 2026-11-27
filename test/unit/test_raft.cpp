@@ -1507,6 +1507,24 @@ TEST_CASE("a follower takes the read index its leader answers from a term it has
     CHECK(n.leader() == 1);
 }
 
+TEST_CASE("a member's name or address with a control character is no frame")
+{
+    namespace wire = raft::wire;
+    wire::frame f;
+    std::string why;
+    REQUIRE(wire::decode(wire::encode(wire::hello{7, "node-a", "127.0.0.1:7000"}), f));
+    REQUIRE(wire::decode(wire::encode(wire::join{7, "n\xc3\xb6""de", "127.0.0.1:7000", true}), f));
+    for (const char* bad : {"a\x1b[2Jb", "a\nb", "a\rb", "a\tb", "a\x7f", "a\xc2\x9b""31m", "\x07"})
+    {
+        CAPTURE(std::string(bad));
+        CHECK_FALSE(wire::decode(wire::encode(wire::hello{7, bad, "127.0.0.1:7000"}), f, &why));
+        CHECK_FALSE(wire::decode(wire::encode(wire::hello{7, "a", bad}), f, &why));
+        CHECK_FALSE(wire::decode(wire::encode_leader(wire::hello{7, bad, "127.0.0.1:7000"}), f, &why));
+        CHECK_FALSE(wire::decode(wire::encode(wire::join{7, bad, "127.0.0.1:7000", true}), f, &why));
+        CHECK_FALSE(wire::decode(wire::encode(wire::join{7, "a", bad, false}), f, &why));
+    }
+}
+
 TEST_CASE("a leader frame names the leader a joiner may hear, or none, and nothing between")
 {
     namespace wire = raft::wire;

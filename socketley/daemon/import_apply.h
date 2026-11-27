@@ -13,4 +13,7 @@ struct runtime_config;
 // `restore` puts back what a runtime held, as edit's rollback does: the ACME names and address are set as they were,
 // judged by nobody, since a state file of an older build may hold one today's check refuses and a rollback that
 // stopped there left every field after it as the refused edit set it.
+// The field of the document a flag of the same meaning would refuse, as the sentence to answer with; "" when none.
+std::string import_field_refusal(const runtime_instance& rt, const runtime_config& cfg);
+
 bool import_apply(runtime_instance& rt, const runtime_config& cfg, std::string& why, bool restore = false);
