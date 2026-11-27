@@ -18,6 +18,7 @@
 #include <shared_mutex>
 
 #include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -63,6 +64,15 @@ constexpr const char* temp_dir = ".socketley-sync";
 constexpr size_t max_placing = 32;
 // Folders synced at once at the end of a listing, each holding a descriptor and a kernel worker.
 constexpr size_t max_folder_syncs = 16;
+// The objects one listing of the storage may name, each kept until the pull is decided (SOCKETLEY_SYNC_MAX_LISTED).
+constexpr int64_t max_listed_default = 4'000'000;
+
+size_t listed_bound()
+{
+    static const size_t n = static_cast<size_t>(
+        std::max<int64_t>(settings::number<int64_t>("SOCKETLEY_SYNC_MAX_LISTED").value_or(max_listed_default), 1));
+    return n;
+}
 // One read of inotify takes this much: some hundred events, more than a burst of saves makes.
 constexpr uint32_t watch_buf_size = 64 * 1024;
 // A file is looked at once it is written and closed, moved in, touched or removed; one merely created is still being
@@ -1384,6 +1394,20 @@ void sync_run::list_page(target& t, lane& l)
         }
         std::string next = xml_unescape(xml_text(a.body, "NextContinuationToken"));
         const bool truncated = xml_text(a.body, "IsTruncated") == "true";
+        // A listing is held whole until the pull is decided, so one that names objects without end is given up on.
+        const size_t max_listed = listed_bound();
+        if (m_remote.size() > max_listed)
+        {
+            l.busy = false;
+            m_pulling = false;
+            m_listing = false;
+            m_last_pull = std::chrono::steady_clock::now();
+            m_remote.clear();
+            note(t.name + ": the storage lists more than " + std::to_string(max_listed) +
+                 " objects for this folder, more than a sync follows, so nothing is brought or removed");
+            owe_retry();
+            return;
+        }
         // A listing that says it goes on, with no new token to go on from, is part of the bucket and not acted on.
         if (truncated && (next.empty() || next == m_list_token))
         {
