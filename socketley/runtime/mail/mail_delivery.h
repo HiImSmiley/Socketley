@@ -126,6 +126,8 @@ private:
     // The policy that counts for `domain` now, null where there is none or it says none.
     const tls_policy::sts* sts_for(const std::string& domain) const;
     void sts_save();
+    // A policy kept for `domain`, and past the cache's bound those run out and then the one soonest to.
+    void sts_keep(const std::string& domain, tls_policy::sts p);
     // A lookup still out for the route `key` or the connection `conn` looked at again shortly, those alone, sooner
     // after an answer came and later while none does.
     void poll_lookups(const std::string* key = nullptr, uint64_t conn = 0);

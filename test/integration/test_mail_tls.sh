@@ -60,7 +60,8 @@ leaf() { # leaf <file> <name>...: a certificate the CA signs for the names
 leaf dane mx.dane.test
 leaf sts mx.sts.test
 leaf wrong some.other.name
-leaf web mta-sts.sts.test mta-sts.sts2.test mta-sts.sts3.test mta-sts.stt.test mta-sts.slow.test mta-sts.huge.test
+leaf web mta-sts.sts.test mta-sts.sts2.test mta-sts.sts3.test mta-sts.stt.test mta-sts.slow.test mta-sts.huge.test \
+    mta-sts.b1.test mta-sts.b2.test mta-sts.b3.test mta-sts.b4.test
 spki() { openssl x509 -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -c1-64; }
 DANE=$(spki dane.pem)
 OTHER=$(spki wrong.pem)
@@ -85,6 +86,10 @@ python3 "$HERE/lib_fake_dns.py" "$NS" 0 normal \
     slow.test=MX:10:mx.sts.test "_mta-sts.slow.test=TXT:v=STSv1; id=one" \
     huge.test=MX:10:mx.sts.test "_mta-sts.huge.test=TXT:v=STSv1; id=one" \
     plain.test=MX:10:mx.plain.test mx.plain.test=127.0.0.6 \
+    b1.test=MX:10:mx.sts.test "_mta-sts.b1.test=TXT:v=STSv1; id=one" \
+    b2.test=MX:10:mx.sts.test "_mta-sts.b2.test=TXT:v=STSv1; id=one" \
+    b3.test=MX:10:mx.sts.test "_mta-sts.b3.test=TXT:v=STSv1; id=one" \
+    b4.test=MX:10:mx.sts.test "_mta-sts.b4.test=TXT:v=STSv1; id=one" \
     >/dev/null 2>&1 &
 DNS_PID=$!
 }
@@ -111,6 +116,10 @@ policies = {
     "mta-sts.sts2.test": "version: STSv1\nmode: enforce\nmx: mx.sts2.test\nmax_age: 86400\n",
     "mta-sts.sts3.test": "version: STSv1\nmode: enforce\nmx: *.sts3.test\nmax_age: 86400\n",
     "mta-sts.stt.test": "version: STSv1\nmode: testing\nmx: mx.stt.test\nmax_age: 86400\n",
+    "mta-sts.b1.test": "version: STSv1\nmode: enforce\nmx: mx.sts.test\nmax_age: 600\n",
+    "mta-sts.b2.test": "version: STSv1\nmode: enforce\nmx: mx.sts.test\nmax_age: 86400\n",
+    "mta-sts.b3.test": "version: STSv1\nmode: enforce\nmx: mx.sts.test\nmax_age: 86400\n",
+    "mta-sts.b4.test": "version: STSv1\nmode: enforce\nmx: mx.sts.test\nmax_age: 86400\n",
 }
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -144,6 +153,8 @@ PIDS+=($!)
 for a in 4 5 6 7; do ready_tcp 127.0.0.$a "$SINK" || bad "the exchangers listen" "127.0.0.$a"; done
 ready_tcp 127.0.0.1 "$WEB" || bad "the policies' server listens" "-"
 
+# Six policies are kept here, where a runtime keeps 1024: the file's own domains with a policy are five.
+export SOCKETLEY_MAIL_STS_MAX=6
 export SOCKETLEY_RESOLV_CONF="$T/resolv.conf" SOCKETLEY_MAIL_MX_PORT="$SINK" SOCKETLEY_MAIL_LOCAL_EXCHANGERS=1 SOCKETLEY_MAIL_TLS_CA="$T/ca.pem" \
     SOCKETLEY_MAIL_STS_CA="$T/ca.pem" SOCKETLEY_MAIL_STS_CONNECT="127.0.0.1:$WEB"
 daemon_start "$BIN"
@@ -276,6 +287,22 @@ b=$(notice_for v@plain.test)
     || bad "and by one reached over TLS that nothing vouched for" "$(grep -l 'v@plain.test' "$T"/s6/*.eml 2>/dev/null)"
 [ -n "$b" ] && ! grep -q 'only over checked tls v@plain' "$b" && ok "a notice of REQUIRETLS mail carries no more than its header" \
     || bad "a notice of REQUIRETLS mail carries no more than its header" "$b"
+
+# ─── The policies kept are bounded ──────────────────────────────────────────
+# Whoever is written back to chooses the domain and what its policy says, so a stranger with many domains had as many
+# policies kept, each for as long as it asked. Four more domains than this runtime may keep policies of.
+for d in b1 b2 b3 b4; do
+    send_to u@$d.test >/dev/null
+    for _ in $(seq 1 50); do at_sink s6 "for u@$d.test" >/dev/null && break; sleep 0.1; done
+done
+at_sink s6 "for u@b4.test" >/dev/null && ok "mail to a domain past the bound still goes under its policy" \
+    || bad "mail to a domain past the bound still goes under its policy" "$(tail -3 "$SOCKETLEY_DLOG")"
+cache=$(find "$HOME/.local/share" -name mta-sts -path '*/mail/t/*' 2>/dev/null | head -1)
+kept=$(wc -l < "$cache" 2>/dev/null || echo 99)
+[ "$kept" -le 6 ] && ok "no more policies are kept than the bound" || bad "no more policies are kept than the bound" "$kept: $(cut -d' ' -f1 "$cache" | tr '\n' ' ')"
+grep -q '^b4.test ' "$cache" 2>/dev/null && ! grep -q '^b1.test ' "$cache" 2>/dev/null \
+    && ok "the newest is kept and the one soonest to run out is the one let go" \
+    || bad "the newest is kept and the one soonest to run out is the one let go" "$(cut -d' ' -f1 "$cache" 2>/dev/null | tr '\n' ' ')"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

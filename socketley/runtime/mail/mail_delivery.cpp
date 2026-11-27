@@ -286,7 +286,7 @@ bool delivery::start(std::string& why)
                 std::string domain;
                 tls_policy::sts p;
                 if (tls_policy::from_cache_line(rest.substr(0, nl), domain, p))
-                    m_sts[domain] = std::move(p);
+                    sts_keep(domain, std::move(p));
                 rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
             }
         }
@@ -1651,7 +1651,7 @@ void delivery::sts_fetch(const std::string& domain, const std::string& id)
             {
                 out->p.id = id;
                 out->p.expires_s = wall::now_ms() / 1000 + out->max_age;
-                m_sts[domain] = std::move(out->p);
+                sts_keep(domain, std::move(out->p));
                 sts_save();
             }
             else
@@ -1679,6 +1679,22 @@ const tls_policy::sts* delivery::sts_for(const std::string& domain) const
         it->second.expires_s <= wall::now_ms() / 1000)
         return nullptr;
     return &it->second;
+}
+
+void delivery::sts_keep(const std::string& domain, tls_policy::sts p)
+{
+    // A stranger chooses the domains mail is answered to and what their policies say, a year at most each.
+    static const size_t most = static_cast<size_t>(
+        std::max<int64_t>(settings::number<int64_t>("SOCKETLEY_MAIL_STS_MAX").value_or(1024), 1));
+    m_sts[domain] = std::move(p);
+    if (m_sts.size() <= most)
+        return;
+    const int64_t now = wall::now_ms() / 1000;
+    std::erase_if(m_sts, [now](const auto& kv) { return kv.second.expires_s <= now; });
+    while (m_sts.size() > most)
+        m_sts.erase(std::min_element(m_sts.begin(), m_sts.end(), [](const auto& a, const auto& b) {
+            return a.second.expires_s < b.second.expires_s;
+        }));
 }
 
 void delivery::sts_save()

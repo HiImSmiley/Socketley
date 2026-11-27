@@ -192,6 +192,8 @@ inline constexpr setting table[] = {
      "every second answer to a produce to a topic with this prefix is not sent and the connection closed"},
     {"SOCKETLEY_SYNC_MAX_LISTED", kind::number, audience::tuning, 1, std::numeric_limits<uint32_t>::max(), "4000000",
      "the objects one listing of the storage may name for a sync runtime's folder"},
+    {"SOCKETLEY_MAIL_STS_MAX", kind::number, audience::tuning, 1, 1000000, "1024",
+     "the MTA-STS policies a mail runtime keeps, one a recipient domain"},
     {"SOCKETLEY_STREAM_LEAVE_SLOW_MS", kind::number, audience::test, 0, 60000, "0",
      "the stream controller's node proposes its fence and stop this long after it stopped"},
     {"SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS", kind::number, audience::test, 1000, 86400000, "86400000",
