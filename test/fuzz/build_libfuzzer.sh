@@ -399,7 +399,7 @@ want fuzz_shares_file && build fuzz_shares_file "$ROOT/test/fuzz/fuzz_shares_fil
     "$ROOT/socketley/runtime/storage/fs_shares.cpp"
 want fuzz_fs_names && build fuzz_fs_names "$ROOT/test/fuzz/fuzz_fs_names.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp"
-want fuzz_dav_xml && build fuzz_dav_xml "$ROOT/test/fuzz/fuzz_dav_xml.cpp" "$ROOT/socketley/shared/storage/fs_locks.cpp"
+want fuzz_dav_xml && build fuzz_dav_xml "$ROOT/test/fuzz/fuzz_dav_xml.cpp" "$ROOT/socketley/shared/storage/fs_locks.cpp" "$ROOT/socketley/shared/http/dav_xml.cpp"
 want fuzz_spnego && build fuzz_spnego "$ROOT/test/fuzz/fuzz_spnego.cpp" "$ROOT/socketley/shared/crypto/spnego.cpp" \
     "$ROOT/socketley/shared/util/der.cpp"
 want fuzz_ndr_srvsvc && build fuzz_ndr_srvsvc "$ROOT/test/fuzz/fuzz_ndr_srvsvc.cpp" \

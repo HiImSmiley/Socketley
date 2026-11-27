@@ -1931,6 +1931,7 @@ project "fuzz_dav_xml"
     files {
         "test/fuzz/fuzz_dav_xml.cpp",
         "socketley/shared/storage/fs_locks.cpp",
+        "socketley/shared/http/dav_xml.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
