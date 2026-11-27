@@ -340,10 +340,32 @@ public:
     // file was renamed from, is another file than the one before, which a handle of that one must not reach (8.2.1).
     void take_identity(const object_meta* below)
     {
+        std::pair<uint64_t, int64_t> told{0, 0};
+        if (const auto it = m_run.m_new_ids.find(m_bucket + '\0' + m_key); it != m_run.m_new_ids.end())
+        {
+            told = it->second;
+            m_run.m_new_ids.erase(it);
+        }
         if (below)
+        {
             set_file_id(m_base, file_id_of(*below, m_bucket, m_key), file_generation(*below));
-        else
-            set_file_id(m_base, random_u64(), 1);
+            return;
+        }
+        set_file_id(m_base, told.first ? told.first : random_u64(), 1);
+        // The creation time the CREATE answered, not the commit's moment a millisecond on (smbtorture
+        // smb2.streams.attributes2, "btime was updated").
+        if (told.first && told.second)
+        {
+            decoded_header::fs_fields fs;
+            if (!m_under_fs.empty() && !decode_fs_part(m_under_fs, fs))
+                return;
+            if (!(fs.times_set & fs::time_created))
+            {
+                fs.created_ft = told.second;
+                fs.times_set |= fs::time_created;
+                take_fs(fs);
+            }
+        }
     }
     // The size of the object an open to overwrite replaces, which it never reads.
     void set_replaced(uint64_t n) { m_replaced_size = n; }
@@ -576,6 +598,13 @@ public:
     }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
+    bool bytes_settled() const override { return settled() || (m_committed_once && !m_dirty && !m_landing && !m_lent); }
+    // Whether `now`, the key's object, is another's write over what this staging last committed (an S3 PUT): the
+    // file is that one's from then on, its size, times and attributes too.
+    bool overtaken_by(const object_meta& now) const
+    {
+        return m_committed_once && !m_dirty && !m_landing && !same_version(now, m_committed_meta);
+    }
 
     // Whether `fd` is the file this staging reads the key's committed bytes from: its own once a commit made it the
     // object, the object below it after a commit in place.
@@ -3214,7 +3243,7 @@ public:
     {
         // Another open of the key on this shard is writing it: its bytes are the file's until they are committed,
         // and then the object's, which a change after the commit (an S3 PUT) replaces.
-        if (const auto live = m_run.live_staging(m_bucket, m_key); live && !live->settled())
+        if (const auto live = m_run.live_staging(m_bucket, m_key); live && !live->bytes_settled())
         {
             live->read_into(off, len, dst, std::move(cb));
             return;
@@ -3418,9 +3447,9 @@ public:
     bool staged_size(uint64_t& size) const override
     {
         const auto live = m_run.live_staging(m_bucket, m_key);
-        if (live && !live->settled())
+        if (live && !live->bytes_settled())
             size = live->size();
-        return live && !live->settled();
+        return live && !live->bytes_settled();
     }
 
     bool blocked(uint64_t off, uint64_t len, bool write) const override
@@ -5841,7 +5870,8 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             // as its bytes are to a read (read_into) -- close-to-open: a client sees another's writes once that one
             // closed, and on this server before. An open on another shard is asked for its writes by an open, not by
             // a stat.
-            if (const auto live = m_run.live_staging(s.bucket, key); live && !live->settled())
+            if (const auto live = m_run.live_staging(s.bucket, key);
+                live && !live->settled() && !std::static_pointer_cast<storage_staging>(live)->overtaken_by(m))
             {
                 n.size = live->size();
                 // And its attributes, which a client set while it was open and its commit writes: a CREATE that comes
@@ -6357,6 +6387,17 @@ std::shared_ptr<fs::staging> storage_run::live_staging(const std::string& bucket
 void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
 {
     m_run.m_state_watchers.push_back(std::move(fn));
+}
+
+uint64_t storage_backing::new_file_id(const fs::share& s, const std::string& key, int64_t created_ft)
+{
+    // Kept for its staging, which may come as late as the open's close; a CREATE that never writes leaves its entry,
+    // so the table is emptied when it grows past what opens at once make.
+    if (m_run.m_new_ids.size() >= 65536)
+        m_run.m_new_ids.clear();
+    uint64_t id = random_u64();
+    m_run.m_new_ids[s.bucket + '\0' + key] = {id, created_ft};
+    return id;
 }
 
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,

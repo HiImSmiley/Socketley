@@ -414,10 +414,10 @@ Three more come with the fleet:
   runtime refused the whole index, writes synced long before the cut included. The cache, db, idp, sync and the
   outbox read their journals the same way.
 - Network drives: an NFS file handle and an SMB open name one file and never another. A file deleted
-  and made again under its name, or replaced by an S3 PUT, is another file: an NFS client holding it
-  gets ESTALE and finds the new one at its next open (one that is writing it commits beside it as a
-  conflict copy), and an SMB open keeps reading the bytes it opened, or is FILE_CLOSED where it held
-  none. Before, the old handle read the new file. A file a drive makes has an id of its own, so one
+  and made again under its name is another file: an NFS client holding it gets ESTALE and finds the
+  new one at its next open, and an SMB open keeps reading the bytes it opened, or is FILE_CLOSED where
+  it held none. An S3 or WebDAV PUT over a file overwrites that file, as another client's overwrite
+  does: its handles and opens read the new bytes (one writing it commits beside as a conflict copy). Before, the old handle read the new file. A file a drive makes has an id of its own, so one
   made under the name another was renamed from is another file too; a drive's writes keep the
   file's id and generation, a sealed bucket's commits included (they lost the id before).
 - Network drives: a folder renamed is renamed at once to the drives' listings. A READDIR or

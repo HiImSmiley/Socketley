@@ -54,12 +54,20 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
     clear_version_extra(m_meta);
     if (const object_store::bucket* vb = store->find_bucket(m_bucket); vb && vb->vstate != versioning::off)
         set_version_extra(m_meta, version_tag{0, std::string(32, '0'), false});
+    // An overwrite is of the file there, not another one (share_P76 8.2.1): room for its id and generation, which
+    // finish() takes from it. A file deleted before is gone by then, and this one is new.
+    uint64_t own_id = 0;
+    m_carry_id = !m_committer && !recorded_file_id(m_meta, own_id);
+    if (m_carry_id)
+        set_file_id(m_meta, ~0ull, ~0u);
     m_header_len = object_header_len(m_key, m_meta);
     // Room for wide slots (object_format.h) in front of a large body whose size is known; the header written at the
     // end has them, its size being the body's then.
     if (wide)
         m_header_len = std::max(m_header_len, wide_header_len(m_key, m_meta));
     clear_version_extra(m_meta);
+    if (m_carry_id)
+        erase_if(m_meta.extra, [](const auto& e) { return e.first == file_id_extra || e.first == file_gen_extra; });
 
     // Sized to the object when it is known and small, so a 4 KiB object does
     // not hold a megabyte, and to a megabyte otherwise -- with a second buffer
@@ -110,6 +118,30 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
         ++b->active_puts;
     ++store->m_inflight;
     ++store->m_puts_active;
+
+    // The owner knows the object there when finish() asks; another shard asks it now, beside the body's arrival.
+    m_there_known = !m_carry_id || store->owns(m_bucket, m_key);
+    if (!m_there_known)
+    {
+        auto self = shared_from_this();
+        store->stat_object_now(m_bucket, m_key, [self](st r, const object_meta& m)
+        {
+            if (!*self->m_alive)
+                return;
+            self->m_there_known = true;
+            if (r == st::ok && !is_delete_marker(m))
+            {
+                self->m_there = true;
+                self->m_there_id = file_id_of(m, self->m_bucket, self->m_key);
+                self->m_there_gen = file_generation(m);
+            }
+            if (self->m_finish_wait && self->m_hash_out == 0 && self->m_status == st::ok)
+            {
+                self->m_finish_wait = false;
+                self->finish_now();
+            }
+        });
+    }
 
     object_store::bucket* b = store->find_bucket(m_bucket);
     if (may_pool && store->take_pooled(*b, m_tmp_name, m_tmp_fd))
@@ -618,7 +650,7 @@ void put_op::on_hashed(int index)
             maybe_finish();
         }
     }
-    if (m_hash_out == 0 && m_finish_wait && m_status == st::ok)
+    if (m_hash_out == 0 && m_finish_wait && m_there_known && m_status == st::ok)
     {
         m_finish_wait = false;
         finish_now();
@@ -637,8 +669,8 @@ void put_op::finish(const md5_t* expected_md5, std::function<void(put_result)> c
     hash_staged(true);
     if (expected_md5)
         m_expect_md5 = *expected_md5;
-    // The digests are complete only when every piece has been hashed.
-    if (m_hash_out > 0)
+    // The digests are complete only when every piece has been hashed, and the file overwritten known.
+    if (m_hash_out > 0 || !m_there_known)
     {
         m_finish_wait = true;
         return;
@@ -682,6 +714,19 @@ void put_op::finish_now()
         for (auto& [n, v] : m_meta.extra)
             if (n == part_crc_extra)
                 v = m_hs->part_crc->peek_b64();
+
+    // The file this one overwrites stays what it is to the drives: an SMB open of it and an NFS handle read these
+    // bytes, as another client's overwrite is read on Windows. The owner looks; another shard asked it at begin().
+    if (m_carry_id && !m_committer)
+    {
+        if (m_store->owns(m_bucket, m_key))
+        {
+            if (const object_meta* there = m_store->find(m_bucket, m_key); there && !is_delete_marker(*there))
+                set_file_id(m_meta, file_id_of(*there, m_bucket, m_key), file_generation(*there));
+        }
+        else if (m_there)
+            set_file_id(m_meta, m_there_id, m_there_gen);
+    }
 
     // The version goes into the header before the body is synced, so the owner need not write the header again
     // unless a newer version of the key or a change of the bucket's versioning comes before its commit.

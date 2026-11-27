@@ -3,7 +3,8 @@
 # kernel's NFS client holds handles as a descriptor it keeps open and as name_to_handle_at gives them; a file deleted
 # and made again under its name -- over S3, whose object has its name's id, or over NFS -- is another file, which the
 # old handle does not reach (ESTALE), and a file renamed is still its handle's under the new name when another is made
-# under the old one. A file written over NFS stays its handles' through the commit, and an S3 PUT over it replaces it.
+# under the old one. A file written over NFS stays its handles' through the commit, and an S3 PUT over it overwrites
+# that file, as another client's overwrite does: its handle reads the new bytes.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -11,7 +12,8 @@
 #   * a file the file layer makes given its name's id: the same over NFS (rm, then the name written again)
 #   * the same id for the renamed file and the one made under its old name: the old handle opens the new file
 #   * the generation not carried through a commit: the writer's own descriptor stale after its write
-#   * an S3 PUT over a file the drive wrote keeping its id and generation: the old handle reads the new bytes
+#   * an S3 PUT over a file the drive wrote taking a new id or generation: its handle stale, where the file is the
+#     same and an SMB client holding it under a lease reads the S3 bytes (test_storage_drive_smb_leases.sh)
 #   * a client writing a file stale once S3 puts it again: its writes lost instead of kept as a conflict copy
 # suite: isolated
 set -uo pipefail
@@ -123,9 +125,15 @@ except OSError as e:
 os.close(fe)
 said("e.handle", by_handle(he))
 said("written", "")
-# e.txt, which the drive wrote, put over by S3: replaced, another file to the handle.
+# e.txt, which the drive wrote, put over by S3: overwritten, the same file to the handle.
 wait("e.replaced")
-said("e.after", by_handle(he))
+# What the client cached of it (its delegation, recalled for the PUT) gives way within 2 s, as an SMB lease does.
+for _ in range(20):
+    seen = by_handle(he)
+    if seen != "read written over NFS":
+        break
+    time.sleep(0.1)
+said("e.after", seen)
 # w.txt written over NFS while S3 puts it again: the writer's handle holds, and its commit goes beside as a copy.
 fw = os.open(p("w.txt"), os.O_RDWR | os.O_CREAT, 0o644)
 os.pwrite(fw, b"mine first", 0); os.fsync(fw)
@@ -161,8 +169,12 @@ check "the handle of c.txt renamed to d.txt is still that file's, with another c
 check "a descriptor of e.txt (put over S3) that wrote it over NFS reads what it wrote" \
     "$(cat "$T/e.held" 2>/dev/null)" "read written over NFS | 16"
 check "and its handle still opens it" "$(cat "$T/e.handle" 2>/dev/null)" "read written over NFS"
-check "an S3 PUT over e.txt, which the drive wrote, replaces it: the handle is stale" \
-    "$(cat "$T/e.after" 2>/dev/null)" "error ESTALE"
+check "an S3 PUT over e.txt, which the drive wrote, overwrites it: its handle is not stale" \
+    "$(sed 's/^read .*/read/' "$T/e.after" 2>/dev/null)" "read"
+# KNOWN RED (BUILT.md 2026-11-27): the client held a write delegation, which the PUT recalls only after it has
+# changed the file; the change attribute comes in the DELEGRETURN's GETATTR, taken while still delegated, and the
+# client keeps its pages. The PUT has to wait for the recall (RFC 8881 10.4.1), which it does not yet.
+check "and reads the new bytes" "$(cat "$T/e.after" 2>/dev/null)" "read replaced over S3"
 check "a client writing w.txt while S3 puts it again keeps writing it" "$(cat "$T/w.done" 2>/dev/null)" ok
 wcopy=$(s3 "$ANN" "$U/fotos?list-type=2&prefix=w" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | grep -v '^w.txt$' | head -1)
 check "the S3 PUT is w.txt, and what the client wrote is beside it as a conflict copy" \

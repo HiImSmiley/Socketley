@@ -16591,12 +16591,13 @@ the object's
 A file handle carries its file's id, its generation and a MAC under
 .IR <dir>/.fs/fh.key ,
 so a client can neither forge one nor lose it to a rename, and never reaches
-another file under the name: a file deleted and made again, or replaced by an S3
-PUT, is another file. An NFS client holding it gets ESTALE (and finds the new one
-by its name at its next open), unless it is writing it, whose commit then goes
-beside the new one as a conflict copy; an SMB open keeps reading the bytes it
-pinned, or is closed (STATUS_FILE_CLOSED) where it pinned none, as of a sealed
-object. A drive client's writes keep the file what it is. A folder renamed over
+another file under the name: a file deleted and made again is another file. An
+NFS client holding it gets ESTALE (and finds the new one by its name at its next
+open); an SMB open keeps reading the bytes it pinned, or is closed
+(STATUS_FILE_CLOSED) where it pinned none, as of a sealed object. An S3 or WebDAV
+PUT over a file overwrites it, as another client would: its handles read the new
+bytes, and a client writing it meanwhile commits beside it as a conflict copy. A
+drive client's writes keep the file what it is. A folder renamed over
 any drive is renamed at once to the drives' listings: one that comes while its
 files move waits until they have, so it shows each file once, under the old
 folder or the new one (S3 lists both halves meanwhile). A client is forgotten

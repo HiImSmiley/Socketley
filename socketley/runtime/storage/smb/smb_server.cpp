@@ -4529,7 +4529,18 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             o.app_versioned = app.app_versioned;
             o.app_high = app.app_high;
             o.app_low = app.app_low;
-            // An id that is the same for the key at every open, which a client takes for its inode number.
+            // An id that is the same for the key at every open, which a client takes for its inode number; a file
+            // this CREATE makes has its own, which its commit keeps (8.2.1), so a rename before it keeps it too.
+            if (action == action_created && !dir)
+            {
+                // Its creation time is the one it shows now, which keep_open() would give it, and its commit keeps.
+                if (!(o.n.times_set & fs::time_created))
+                {
+                    o.n.created_ft = static_cast<int64_t>(fs::filetime_of_ms(o.n.mtime_ms) + o.n.mtime_sub_ns / 100);
+                    o.n.times_set |= fs::time_created;
+                }
+                o.n.file_id = m_store.new_file_id(share, o.key, o.n.created_ft);
+            }
             if (!o.n.file_id)
                 o.n.file_id = stable_id(share.bucket, o.key);
             // Durable (MS-SMB2 3.3.5.9.6, 3.3.5.9.10): a file whose client caches its handle (a lease with H, a batch

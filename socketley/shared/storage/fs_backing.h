@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "fs_handles.h"
+#include "fs_names.h"
 #include "fs_time.h"
 #include "fs_session.h"
 #include "fs_types.h"
@@ -317,6 +318,9 @@ public:
     virtual void make_durable(std::function<void(fs_err)> cb) { commit(std::move(cb)); }
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
     virtual bool settled() const { return false; }
+    // Its bytes committed and none written or cut since (its times and attributes may be ahead of the object still):
+    // a reader reads them from the store, where a write of another protocol over the key (an S3 PUT) replaced them.
+    virtual bool bytes_settled() const { return settled(); }
     // [off, off + len), within the size, made a hole that reads zeros (FSCTL_SET_ZERO_DATA, NFS DEALLOCATE);
     // not_supported where the file cannot hold one, which the caller then writes zeros over.
     virtual void zero(uint64_t off, uint64_t len, std::function<void(fs_err)> cb)
@@ -790,6 +794,14 @@ public:
     // a file that is there.
     virtual void open(const who& w, const share& s, std::string key, open_ask ask,
                       std::function<void(fs_err, std::shared_ptr<handle>, open_got)> cb) = 0;
+    // The id of a file a CREATE makes at `key`, which its open answers with before anything is written and which the
+    // file keeps once its staging commits it (8.2.1): a file made again under a name is another file. Its creation
+    // time `created_ft` (FILETIME), which the open answered too, is the one committed.
+    virtual uint64_t new_file_id(const share& s, const std::string& key, int64_t created_ft)
+    {
+        (void)created_ft;
+        return default_file_id(s.bucket, key);
+    }
     // A staging of `key`, empty or holding the object's bytes as they are now (`keep`); every open of the key gets
     // the same one while any has it, and one that is not `keep` empties it for all.
     virtual void stage(const who& w, const share& s, std::string key, bool keep,

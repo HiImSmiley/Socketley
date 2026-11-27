@@ -739,6 +739,15 @@ private:
     bool        m_tail_writing{false};
     std::array<char, sse_overhead> m_tail{};
     committer   m_committer;
+    // A body put with no file id of its own (an S3 or WebDAV PUT): the file it overwrites keeps its id and generation,
+    // which finish() takes from the object there then, the room for them reserved at begin().
+    bool        m_carry_id{false};
+    // What another shard, the key's owner, said is there (asked at begin()): known once it answered, which finish()
+    // waits for.
+    bool        m_there_known{false};
+    bool        m_there{false};
+    uint64_t    m_there_id{0};
+    uint32_t    m_there_gen{0};
     change_cause m_cause{change_cause::put};
     change_origin m_who;
     st         m_status{st::ok};

@@ -2180,6 +2180,9 @@ private:
     std::unordered_map<uint64_t, std::weak_ptr<std::function<void(const fs::lease_break&)>>> m_break_sinks;
     // Where an ask to commit an open's writes is told, by the open's id, while its handle lives.
     std::unordered_map<uint64_t, std::weak_ptr<std::function<void(std::function<void()>)>>> m_flush_sinks;
+    // The ids and creation times CREATEs answered for files they made with no object yet, by bucket '\0' key, until a
+    // staging takes them.
+    std::unordered_map<std::string, std::pair<uint64_t, int64_t>> m_new_ids;
     // Where each handle of a key on this shard pins the key's object anew, while the handle lives.
     std::unordered_multimap<std::string, std::weak_ptr<std::function<void(std::function<void()>)>>> m_pin_sinks;
     // Every handle of `key` on this shard pins the object it now is, then `then`.

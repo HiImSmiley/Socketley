@@ -134,6 +134,7 @@ public:
     void unwatch(uint64_t id) override;
     void open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
               std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb) override;
+    uint64_t new_file_id(const fs::share& s, const std::string& key, int64_t created_ft) override;
     void stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb) override;
     void make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb) override;
