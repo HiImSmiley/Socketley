@@ -13,6 +13,7 @@
 #   * a Streams application on a stream without --acl whose repartition topics grow for ever (each purge refused)
 #   * any client that joins a group (or none) emptying a topic by naming it in a topology or after a group's name
 #   * a group's member purging what the group has not read yet, or a changelog, which is never purged
+#   * one request asking the coordinators a question per dash of the name and per partition named, without end
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -42,9 +43,9 @@ for q in "$P" $((P + 1)) $((P + 2)); do for _ in $(seq 1 100); do ss -ltn 2>/dev
 # A topic named after the group and not in its topology, made by the operator.
 "$BIN" s topic create app-x-repartition >/dev/null 2>&1
 
-tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
-import sys, time, uuid
-port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$BIN" 2>&1 <<'PY'
+import subprocess, sys, time, uuid
+port, binary = int(sys.argv[1]), sys.argv[3]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:400]))
@@ -119,6 +120,20 @@ low, e = purge("app", "app-r-repartition", 5)
 check("d) past the group's committed offset is refused", e == 29, (low, e))
 low, e = purge("app", "app-r-repartition", -1)
 check("d) and so is to the end, the commit being short of it", e == 29, (low, e))
+# One request naming the partition two thousand times asks the coordinators no more than 1024 questions in all (one a
+# naming here, app: two thousand before).
+def asks():
+    out = subprocess.run([binary, "stats", "s"], capture_output=True, text=True).stdout
+    return sum(int(l.split(":", 1)[1]) for l in out.splitlines() if l.startswith("streams_purge_asks:"))
+before = asks()
+w = k.W(False)
+w.count(1).string("app-r-repartition").count(2000)
+for _ in range(2000):
+    w.i32(0).i64(1)
+w.i32(10000)
+r = conn(leader_port("app-r-repartition"), "app").call(21, 1, w.b, flexible=False)
+asked = asks() - before
+check("a request naming a partition two thousand times asks at most 1024 questions", 0 < asked <= 1024, asked)
 print("end")
 PY
 )
