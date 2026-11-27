@@ -12,6 +12,7 @@
 #include <random>
 #include "../../shared/net/dial_address.h"
 #include "../../shared/ipc/ipc_framing.h"
+#include "../../shared/ipc/cache_command.h"
 #include "../../shared/util/trace.h"
 #include "resp_parser.h"
 #include "../../shared/loop/event_loop.h"
@@ -1256,6 +1257,13 @@ void cache_instance::teardown(event_loop& /*loop*/)
     m_multishot_active = false;
     m_cluster_multishot_active = false;
     m_cluster_ports = false;
+}
+
+cache_ft& cache_instance::ft()
+{
+    if (!m_ft)
+        m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
+    return *m_ft;
 }
 
 void cache_instance::arm_ft_timer()
@@ -8449,6 +8457,33 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
         case fnv1a("xapply"):
             stream_text(conn, cmd, args);
             break;
+        // A leader's FT.* write, its arguments as <length>:<bytes>: a record of the primary's stream, never a verb a
+        // client types.
+        case fnv1a("ftapply"):
+        {
+            std::vector<std::string_view> a;
+            if (!m_applying_replicated || !socketley::stream_args_decode(args, a) || a.empty())
+            {
+                rb.append("failed: unknown command\n", 24);
+                break;
+            }
+            // A journal's replay passes it over: the definitions file is what a start reads.
+            if (!m_journal_replaying && m_shard_n <= 1)
+            {
+                if (fnv1a_lower(a[0]) == fnv1a("ft._reset"))
+                    ft().reset();
+                else
+                {
+                    std::string answer;
+                    std::vector<std::string> doomed;
+                    ft().command(a.data(), static_cast<int>(a.size()), answer, doomed);
+                }
+                if (m_ft->busy())
+                    arm_ft_timer();
+            }
+            rb.append("ok\n", 3);
+            break;
+        }
         default:
             rb.append("failed: unknown command\n", 24);
             break;
@@ -10279,8 +10314,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             resp::encode_error_into(rb, "readonly mode");
             return;
         }
-        if (!m_ft)
-            m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
         // A verb that makes the indexes grow is a write, refused as one is when the memory limit leaves no room.
         if (cache_ft::grows(args[0]) && !m_store.check_memory(0))
         {
@@ -10288,9 +10321,19 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             return;
         }
         std::vector<std::string> doomed;
-        m_ft->command(args, argc, rb, doomed);
+        const size_t mark = rb.size();
+        ft().command(args, argc, rb, doomed);
         if (m_ft->busy())
             arm_ft_timer();
+        // A definition or a dictionary changed: to the followers as every write goes, the command as it came (DD
+        // left off, its DELs below going on their own).
+        if (cache_ft::writes(args[0]) && !(rb.size() > mark && rb[mark] == '-'))
+        {
+            const bool drop = fnv1a_lower(args[0]) == fnv1a("ft.dropindex");
+            std::string line = "ftapply ";
+            socketley::stream_args_encode(line, args, static_cast<size_t>(drop ? std::min(argc, 2) : argc));
+            replicate_command(line);
+        }
         // FT.DROPINDEX DD's hashes go as a DEL of each goes -- the journal, the followers, WATCH, the trackers and
         // on_delete -- its own answer set aside as EXEC sets a queued command's.
         for (const std::string& k : doomed)
@@ -14122,6 +14165,22 @@ bool cache_instance::send_full_dump(follower_conn& f)
     buf.reserve(m_store.get_memory_used() / std::max<uint32_t>(f.shard_n, 1) + 65536);
     buf = "flushall\n";
     m_store.dump_commands(buf, f.shard_i, f.shard_n);
+    // The FT.* definitions behind the keys: the follower's own dropped, then each as the command that made it.
+    if (m_shard_n <= 1)
+    {
+        std::vector<std::vector<std::string>> defs{{"ft._reset"}};
+        ft().commands(defs);
+        for (const auto& c : defs)
+        {
+            const std::vector<std::string_view> views(c.begin(), c.end());
+            std::string line = "ftapply ";
+            socketley::stream_args_encode(line, views.data(), views.size());
+            if (ipc_frame::needs_frame(line))
+                buf.append(ipc_frame::encode(line));
+            else
+                buf.append(line).push_back('\n');
+        }
+    }
 
     buf.append(repl_sync_done);
     // Where in the primary's stream this dump was taken, which is what tells two followers' copies apart.

@@ -68,6 +68,14 @@ file holding one keeps the lines read before it, as any refused file does.
   about 25 times the searches and the writes a second on an index of 100,000.
 - `FT.DICTADD` and `FT.DICTDEL` put one record at the end of the definitions file, where each wrote every index and
   dictionary again; a record cut short by a crash costs that record, where it hid the whole file.
+- A cache's `FT.*` indexes reach its followers: `FT.CREATE`, `FT.ALTER`, `FT.DROPINDEX`, `FT.SYNUPDATE`, `FT.DICTADD`
+  and `FT.DICTDEL` go down the stream every other write goes down, and a follower that joins later is given the
+  definitions and dictionaries with the keys. A follower knew none of them, and `FT.SEARCH` there answered
+  `no such index` over hashes it held.
+- An `FT.*` index (and a search runtime's) whose segments are past their bound is merged whatever their sizes: with
+  no two neighbours of like size (one of 100,000 documents and ten of a few) nothing was merged, the index stayed
+  past its bound, and a cache's searches after a burst of writes ran at two thirds of their speed until the next
+  rebuild. A cache's index rewritten by half its size is made one segment again.
 - `FT.SEARCH ... SORTBY` the name a KNN gives its distance sorts by nearness (DESC the other way); it fell back to
   the order the hashes were indexed in.
 

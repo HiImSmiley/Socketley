@@ -9680,6 +9680,8 @@ What the indexes hold is counted in used_memory and against
 .BR \-\-maxmemory :
 a cache at its limit refuses FT.CREATE, FT.ALTER, FT.SYNUPDATE and FT.DICTADD
 as it refuses a write, and evicts by its policy.
+A follower is given the indexes, their synonyms and the dictionaries with the
+keys and every change of them after, and builds each index from its own hashes.
 A SCHEMA field named
 \fB$.\fIf\fB.\fIa\fB.\fIb\fR (best with AS) reads the JSON document the hash field
 \fIf\fR holds at indexing and indexes what the path reaches, as a hash field is

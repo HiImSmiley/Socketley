@@ -28,6 +28,11 @@
 
 class cache_store;
 
+namespace socketley
+{
+class hash_pool;
+}
+
 namespace socketley::search
 {
 class index;
@@ -51,6 +56,10 @@ public:
     // An FT.* command answered in RESP into `rb`; the keys FT.DROPINDEX DD takes with it go to `doomed`, for the cache
     // to delete as a DEL does.
     void command(const std::string_view* args, int argc, std::string& rb, std::vector<std::string>& doomed);
+    // Every definition, synonym group and dictionary as the FT.* command that makes it, for a follower's first copy;
+    // and all of them dropped, as a follower does before it takes that copy.
+    void commands(std::vector<std::vector<std::string>>& out);
+    void reset();
     // Whether an index is being built or merged behind the answers, which the cache then ticks.
     bool busy() const;
     // One tick's share of it, at most `budget_us` of this thread; whether anything is left.
@@ -74,7 +83,6 @@ private:
     };
     struct batch;
     struct job;
-    struct worker;
     struct ft_index
     {
         ft_index();
@@ -99,6 +107,8 @@ private:
         bool merge_due{false};
         // A build's walk has ended: its segments are made one, once, when nothing else waits.
         bool whole_due{false};
+        // Documents written into it since its segments were last made one: each left a dead copy in an older segment.
+        size_t churned{0};
         size_t memory{0};
         // FT.CREATE's arguments as written, kept for the next start.
         std::vector<std::string> definition;
@@ -126,6 +136,8 @@ private:
     void submit(ft_index* f, bool merge, bool whole = false);
     // The worker given its next job where it has none: a merge an index owes, else a batch that is ready.
     void start_job();
+    // `documents` published into `f`: counted towards the rewrite that has its segments made one.
+    void wrote(ft_index& f, size_t documents);
     void finish_job();
     bool indexing(const ft_index& f) const;
     // The indexes' bytes told to the store, which counts them as its own.
@@ -154,9 +166,9 @@ private:
     bool m_loaded{false};
     // The definitions file's bytes when it was last written whole, and those put at its end since.
     size_t m_defs_whole{0}, m_defs_added{0};
-    // The batch or merge the worker holds, and the worker, which ends before its batch does.
-    std::unique_ptr<job> m_job;
-    std::unique_ptr<worker> m_worker;
+    // The batch or merge that is out, and the pool's one lane it runs on, away from the loop.
+    std::shared_ptr<job> m_job;
+    std::unique_ptr<socketley::hash_pool> m_lane;
     // What is to be freed away from the loop: indexes made again or dropped, jobs done.
     std::vector<std::shared_ptr<void>> m_trash;
     // The store's evictions: the names it logged while an index exists, and its count when they were last read.

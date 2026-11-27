@@ -8,22 +8,17 @@
 #include <iostream>
 #include <sstream>
 #include <functional>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
 #include <optional>
-#include <system_error>
-#include <thread>
 #include <unordered_map>
 
 #include <fcntl.h>
-#include <pthread.h>
 #include <unistd.h>
 
 #include "cache_store.h"
 #include "resp_parser.h"
 #include "../../shared/ipc/cache_command.h"
 #include "../../shared/json/json_doc.h"
+#include "../../shared/loop/hash_pool.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/search/index.h"
 #include "../../shared/search/query.h"
@@ -128,8 +123,8 @@ constexpr std::string_view defs_magic = "socketley-ft 1";
 cache_ft::cache_ft(cache_store& store, std::string defs_path) : m_store(store), m_defs_path(std::move(defs_path)) {}
 cache_ft::~cache_ft()
 {
-    // The worker ends, its batch finished, before the batch and the indexes it reads do.
-    m_worker.reset();
+    // The lane ends, the batch it runs finished, before the indexes that batch reads do.
+    m_lane.reset();
     m_job.reset();
 }
 
@@ -242,6 +237,52 @@ bool cache_ft::writes(std::string_view verb)
         default:
             return false;
     }
+}
+
+void cache_ft::commands(std::vector<std::vector<std::string>>& out)
+{
+    if (!m_loaded)
+        load();
+    for (const auto& [name, f] : m_indexes)
+    {
+        std::vector<std::string> c{"FT.CREATE"};
+        c.insert(c.end(), f->definition.begin(), f->definition.end());
+        out.push_back(std::move(c));
+        for (const auto& [group, terms] : f->synonyms)
+        {
+            std::vector<std::string> s{"FT.SYNUPDATE", name, group};
+            s.insert(s.end(), terms.begin(), terms.end());
+            out.push_back(std::move(s));
+        }
+    }
+    // A dictionary a thousand terms a command, so no one line is the whole of a large one.
+    for (const auto& [d, terms] : m_dicts)
+    {
+        std::vector<std::string> c{"FT.DICTADD", d};
+        for (const std::string& t : terms)
+        {
+            c.push_back(t);
+            if (c.size() >= 1002)
+            {
+                out.push_back(std::move(c));
+                c = {"FT.DICTADD", d};
+            }
+        }
+        if (c.size() > 2)
+            out.push_back(std::move(c));
+    }
+}
+
+void cache_ft::reset()
+{
+    if (!m_loaded)
+        load();
+    for (auto& [name, f] : m_indexes)
+        m_trash.push_back(std::shared_ptr<ft_index>(f.release()));
+    m_indexes.clear();
+    m_dicts.clear();
+    account();
+    save();
 }
 
 bool cache_ft::grows(std::string_view verb)
@@ -591,7 +632,8 @@ struct cache_ft::job
     // What the loop is done with -- indexes made again or dropped, batches published -- freed on the worker, as an
     // index of a hundred thousand documents takes tens of milliseconds to free.
     std::vector<std::shared_ptr<void>> trash;
-    std::atomic<bool> done{false};
+    // Set by its completion, on the loop.
+    bool done{false};
 
     // What the worker does with it, touching nothing the loop writes: the index's own view, which stays as it is
     // while a job of that index is out.
@@ -622,53 +664,6 @@ struct cache_ft::job
             error = built.error;
         else
             grew = built.seg ? built.seg->memory() : 0;
-    }
-};
-
-// The one thread that builds and merges, a job at a time.
-struct cache_ft::worker
-{
-    std::mutex mu;
-    std::condition_variable cv;
-    job* next{nullptr};
-    bool quit{false};
-    std::thread thread;
-
-    worker() : thread([this] { loop(); }) {}
-    ~worker()
-    {
-        {
-            const std::lock_guard<std::mutex> g(mu);
-            quit = true;
-        }
-        cv.notify_one();
-        thread.join();
-    }
-    void give(job* j)
-    {
-        {
-            const std::lock_guard<std::mutex> g(mu);
-            next = j;
-        }
-        cv.notify_one();
-    }
-    void loop()
-    {
-        ::pthread_setname_np(::pthread_self(), "ft-index");
-        for (;;)
-        {
-            job* j = nullptr;
-            {
-                std::unique_lock<std::mutex> l(mu);
-                cv.wait(l, [this] { return quit || next != nullptr; });
-                if (next == nullptr)
-                    return;
-                j = next;
-                next = nullptr;
-            }
-            j->run();
-            j->done.store(true, std::memory_order_release);
-        }
     }
 };
 
@@ -896,6 +891,7 @@ bool cache_ft::begin_build(ft_index& f, std::string& why)
     f.next.reset();
     f.merge_due = false;
     f.whole_due = false;
+    f.churned = 0;
     f.memory = 0;
     f.scanning = true;
     f.scan_prefix = 0;
@@ -963,6 +959,7 @@ bool cache_ft::publish_now(ft_index& f, std::string& why)
         return why = built.error, false;
     f.ix->publish(staged, built);
     f.memory += built.seg ? built.seg->memory() : 0;
+    wrote(f, ops.size());
     if (const auto v = f.ix->current(); v->segs.size() > f.ix->opts().max_segments)
     {
         // A small index merges here and stays exact; a large one's merge is the worker's.
@@ -982,9 +979,19 @@ bool cache_ft::publish_now(ft_index& f, std::string& why)
     return true;
 }
 
+void cache_ft::wrote(ft_index& f, size_t documents)
+{
+    f.churned += documents;
+    // A walk's own documents are new, not rewritten; its end asks for the one segment itself.
+    if (f.scanning)
+        f.churned = 0;
+    else if (f.churned > std::max<size_t>(inline_merge_docs, f.ix->current()->size() / 2))
+        f.whole_due = true;
+}
+
 void cache_ft::submit(ft_index* f, bool merge, bool whole)
 {
-    m_job = std::make_unique<job>();
+    m_job = std::make_shared<job>();
     m_job->trash = std::move(m_trash);
     m_trash.clear();
     if (f)
@@ -996,23 +1003,21 @@ void cache_ft::submit(ft_index* f, bool merge, bool whole)
         if (!merge)
             m_job->ops = f->next->take();
     }
-    try
+    // The shared pool's one lane (shared/loop/hash_pool.h), as search and storage build their indexes; the cache has
+    // no file_io on its loop to read the pool's eventfd with, so its tick and its commands drain the pool.
+    if (!m_lane)
     {
-        if (!m_worker)
-            m_worker = std::make_unique<worker>();
-        m_worker->give(m_job.get());
+        m_lane = std::make_unique<socketley::hash_pool>(1);
+        m_lane->name("ft-index");
     }
-    catch (const std::system_error&)
-    {
-        // No thread to be had: the batch is built here, late rather than never.
-        m_job->run();
-        m_job->done.store(true, std::memory_order_release);
-    }
+    const std::shared_ptr<job> j = m_job;
+    m_lane->submit(0, [j] { j->run(); }, [j] { j->done = true; });
 }
 
 void cache_ft::finish_job()
 {
-    const std::shared_ptr<job> j(m_job.release());
+    const std::shared_ptr<job> j = std::move(m_job);
+    m_job.reset();
     // One that only freed things holds nothing now; one that built is, with its documents, the next one's to free.
     if (!j->ix)
         return;
@@ -1034,6 +1039,7 @@ void cache_ft::finish_job()
     {
         f.ix->publish(j->staged, j->built);
         f.memory += j->grew;
+        wrote(f, j->ops.size());
     }
     f.merge_due = f.ix->current()->segs.size() > f.ix->opts().max_segments;
     account();
@@ -1058,10 +1064,13 @@ void cache_ft::start_job()
         if (f.next && !f.next->ops.empty() &&
             (f.next->ops.size() >= batch_docs || (!f.scanning && f.dirty.size() <= inline_docs)))
             return submit(&f, false);
-        // A build done and published: its segments made one, so a search of it walks one, as after a build in one batch.
-        if (f.whole_due && !f.scanning && (!f.next || f.next->ops.empty()))
+        // A build done and published, or as many documents rewritten as it holds: its segments made one, so a search
+        // walks one and the dead copies' bytes are given back -- when nothing waits, or at once where twice as many
+        // were rewritten, so a cache that is never quiet is bounded too.
+        if (f.whole_due && !f.scanning && ((!f.next || f.next->ops.empty()) || f.churned > 2 * f.ix->current()->size()))
         {
             f.whole_due = false;
+            f.churned = 0;
             if (f.ix->current()->segs.size() > 1 && f.ix->current()->size() > inline_merge_docs)
                 return submit(&f, true, true);
         }
@@ -1073,7 +1082,9 @@ void cache_ft::start_job()
 
 bool cache_ft::settle(ft_index& f, std::string& why)
 {
-    if (m_job && m_job->done.load(std::memory_order_acquire))
+    if (m_job)
+        m_lane->drain();
+    if (m_job && m_job->done)
     {
         finish_job();
         start_job();
@@ -1127,7 +1138,9 @@ bool cache_ft::busy() const
 
 bool cache_ft::work(int64_t budget_us)
 {
-    if (m_job && m_job->done.load(std::memory_order_acquire))
+    if (m_job)
+        m_lane->drain();
+    if (m_job && m_job->done)
         finish_job();
     start_job();
     const int64_t until = steady_us() + budget_us;

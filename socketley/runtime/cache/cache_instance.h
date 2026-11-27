@@ -1775,6 +1775,8 @@ private:
     // the class, where they move no member a command reads.
     static constexpr int64_t ft_tick_budget_us = 400;
     void arm_ft_timer();
+    // The FT.* indexes, made at their first use.
+    cache_ft& ft();
     std::unique_ptr<timer_op> m_ft_timer;
     bool m_ft_timer_armed{false};
 };
