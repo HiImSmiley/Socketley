@@ -87,7 +87,7 @@ socketley create proxy hub -p 8089 --bind 127.0.0.1 \
     --backend 127.0.0.1:8088 --domain hub --backend-timeout 5m -s
 ```
 
-### `--auth bearer:file|basic:file|idp:runtime|none`
+### `--auth bearer:file|basic:file|idp:runtime|mesh:node[/selector]|none`
 
 Require clients to authenticate before any part of their request reaches a backend. **bearer:** admits **Authorization: Bearer** *token* when the token matches a line of *file*. Blank lines and lines starting with # are ignored. **basic:** admits HTTP Basic with an access key and its secret key from *file*. The file has the format that a storage runtime's **--credentials** reads, and the key must belong to a user who is an admin there. A key outside any **[user]** section belongs to the default owner, who is an admin.
 
@@ -102,6 +102,8 @@ socketley create proxy stats -p 9191 --bind 127.0.0.1 \
     --backend 127.0.0.1:9190 --domain metrics \
     --auth basic:/etc/socketley/storage-ui.creds -s
 ```
+
+**mesh:***node*[/*selector*] lets in a client whose address is a member of the network of the mesh node of that name in this daemon, and with a selector only one it names (**tag:***name*, **group:***name*, **autogroup:admin**, a user). The backend is told who it is in **Mesh-Node**, **Mesh-User** and **Mesh-Tags**; the same fields a client sent are taken away. An mqtt broker takes **mesh:** too, with the node's name as the user.
 
 **idp:***runtime* puts a sign-in in front of every route. The proxy accepts the sign-in cookie of the **idp** runtime of that name in this daemon. It verifies the cookie here against the key that runtime publishes beside its state, once per session, and then remembers the session until it expires. A browser without the cookie, meaning a GET or HEAD that accepts HTML, is sent with **302** to sign in and then back to the address it asked for. Any other request without it is answered **401**.
 

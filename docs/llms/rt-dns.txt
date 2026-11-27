@@ -140,7 +140,7 @@ Every flag a dns runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). |
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. |
 
 **Logs**
 

@@ -97,7 +97,7 @@ Every flag a proxy runtime takes, by group.
 | `--backend` | list | Backends: Where requests go: host:port, https://host, unix:/path, a runtime or @group. None makes it the entrance. |
 | `--protocol` | one of http, tcp | Protocol: HTTP routes by path and name; TCP forwards bytes. |
 | `--strategy` | one of round-robin, random, lua | Strategy: How a backend is picked. |
-| `--auth` | text | Auth: Who may pass: bearer:<file of tokens> or basic:<credentials file>. |
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. |
 | `--redirect-https` | text | Redirect to HTTPS: Answer every request with a redirect to HTTPS on this port (443 when empty). |
 | `--backend-timeout` | duration | Backend timeout: How long a backend may take to begin its answer, 2s unless given; 0 waits for ever. |
 | `--retry` | int | Retries: Try a failed request this many times on the next backend. |

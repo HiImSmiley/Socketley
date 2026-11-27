@@ -1940,7 +1940,8 @@ flags_options() {
 
     echo -e "${BOLD}Mesh Flags (a private WireGuard network; man: MESH FLAGS):${NC}"
     echo "┌────────────────────────┬─────────────────────────────────────┐"
-    echo "│ --mode control|node    │ The coordination, or a node         │"
+    echo "│ --mode control|node|   │ The coordination, a node, or a      │"
+    echo "│   relay                │ relay of its own                    │"
     echo "│ --idp <idp>            │ Whose people join their machines    │"
     echo "│ --idp-audience <ids>   │ Their clients' tokens (socketley)   │"
     echo "│ --prefixes <ranges>    │ The network's ranges (random)       │"
@@ -1953,6 +1954,21 @@ flags_options() {
     echo "│ --mtu <size>           │ The interface's MTU (1280)          │"
     echo "│ --tags <tags>          │ The tags a node asks for            │"
     echo "│ --hub <host:port>      │ Where static members reach this one │"
+    echo "│ --advertise-routes <p> │ Ranges this node carries (approved) │"
+    echo "│ --accept-routes        │ Take the ranges others carry        │"
+    echo "│ --no-snat              │ A router leaves sources as they are │"
+    echo "│ --advertise-exit-node  │ Carry others to the internet        │"
+    echo "│ --exit-node <node>     │ Everything leaves through that one  │"
+    echo "│ --exit-node-lan        │ The machine's LAN reached directly  │"
+    echo "│ --no-dns               │ Leave the system's DNS as it is     │"
+    echo "│ --flow-logs            │ Who it spoke with, a line a minute  │"
+    echo "│ --anycast <runtimes>   │ Offer a healthy resolver's address  │"
+    echo "│ --acl <file>           │ The rules (Tailscale's HuJSON)      │"
+    echo "│ --notify-targets <f>   │ Who is told of the network's events │"
+    echo "│ --stun <port>          │ STUN for nodes' NATs (3478, 0 off)  │"
+    echo "│ --forward <servers>    │ Split DNS for names not the net's   │"
+    echo "│ --udp-relay <a-b>      │ A relay's UDP ports, two a pair     │"
+    echo "│ --region <name>        │ Where a relay stands                │"
     echo "└────────────────────────┴─────────────────────────────────────┘"
     echo ""
 
@@ -4205,7 +4221,9 @@ OTHER
   tunnel connect|ssh <edge> ...  a stream through a tunnel edge
   tunnel share <edge> <port>     a port of this machine at a name, for a while
   mesh join <coordination>       this machine a node of a mesh runtime's network
-  <mesh> nodes|key|member|peers  a mesh runtime's nodes, pre-auth keys, static members, peers
+  <mesh> nodes|key|member|peers  a mesh runtime's nodes, pre-auth keys, static members, peers;
+                                 routes, policy, relays, coordinations, dns-record, service, audit;
+                                 at a node status, netcheck, whois, ping, cert
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,

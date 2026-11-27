@@ -78,9 +78,9 @@ socketley cluster watch
 
 **Flags** (given on the command line that starts the daemon, like **--cpus**; refused together with **--name** and **--cluster**):
 
-#### `--raft-listen ip:port`
+#### `--raft-listen ip:port|mesh:node:port`
 
-Enables Raft mode and accepts peer connections on this address. The address must be numeric, because a peer's address travels through the replicated log and is dialled without a DNS lookup.
+Enables Raft mode and accepts peer connections on this address. The address must be numeric, because a peer's address travels through the replicated log and is dialled without a DNS lookup. **mesh:***node***:***port* takes the address of this machine's mesh node of that name, which must have joined once: Raft runs inside the network, a peer is a node of it and anyone else is turned away, and no certificate is needed (one given is used inside the network as well). **--raft-join** then takes **mesh:***peer***:***port* by the peer's name in the network.
 
 #### `--raft-advertise ip:port`
 

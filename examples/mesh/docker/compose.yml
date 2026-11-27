@@ -1,0 +1,32 @@
+# The host a member of a mesh network, from a container: socketley in host networking, so the interface sl-home is
+# the host's and every service of the host is reached on its mesh address, as the rules let it.
+#
+#   sudo bash seccomp-io_uring.sh                  # Docker's profile with io_uring allowed, once
+#   docker compose up -d
+#   docker compose exec socketley socketley create mesh home --mode node --hostname "$(hostname)" -s
+#
+# The node takes its coordination and its key from SOCKETLEY_MESH_TO and SOCKETLEY_MESH_JOIN when it is created
+# with no --to or --join, so the key is in this file and nowhere in the runtime's kept state.
+#
+# A container's other apps need no change: a port Docker publishes on the host is published on the mesh address as
+# well, and the node's rules see the port the member asked for before Docker's DNAT (rules per published port, such
+# as "dst": ["tag:homeserver:8123"]). Or the node routes the Compose network itself:
+#   socketley create mesh home --mode node --advertise-routes 172.18.0.0/16 --no-snat -s
+services:
+  socketley:
+    image: socketley:latest
+    network_mode: host
+    # The interface, its routes and its rules are the kernel's to make; Docker gives NET_RAW, written here anyway.
+    cap_add: [NET_ADMIN, NET_RAW]
+    # `=`, not Docker's older `:`, which nerdctl and podman ignore.
+    security_opt: ["seccomp=/etc/socketley/seccomp-io_uring.json"]
+    environment:
+      SOCKETLEY_MESH_TO: https://mesh.example.com
+      # A key `socketley home key create` printed at the coordination.
+      SOCKETLEY_MESH_JOIN: k0123456789ab.secret.key
+    # The node's keys and state: without the volume every start is a new node, and the key had better be --ephemeral.
+    volumes: ["socketley-state:/var/lib/socketley"]
+    command: ["daemon"]
+    restart: unless-stopped
+volumes:
+  socketley-state: {}

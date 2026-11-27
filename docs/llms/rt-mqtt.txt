@@ -71,6 +71,12 @@ Every flag a mqtt runtime takes, by group.
 |---|---|---|
 | `--log` | path | State log: A file it appends each state change to. |
 
+**Proxy**
+
+| flag | value | what it does |
+|---|---|---|
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. |
+
 **MQTT**
 
 | flag | value | what it does |

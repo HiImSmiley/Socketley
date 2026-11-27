@@ -1,0 +1,109 @@
+# mesh runtime
+
+A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays
+
+A **mesh** runtime makes your machines and devices one private network over WireGuard. Each member has a fixed address and reaches every other by it, through NAT and wherever it is. A **coordination** keeps the network; each Linux machine is a **node** that programs the kernel's WireGuard itself; phones, PCs and routers join as static members with WireGuard's own app, and unchanged Tailscale clients join as well.
+
+```
+# on the VPS, behind the entrance at https://mesh.example.com
+socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
+# on a machine at home, as a person of auth
+socketley mesh join mesh.example.com
+# a phone, from the VPS: a QR code its WireGuard app scans
+socketley home member add phone --format qr
+```
+
+## What it does
+
+- **Kernel WireGuard**: A node makes its interface, routes and peers over netlink, no `wg` or `ip`; a worker that dies takes the interface over again.
+- **Through NAT**: STUN, disco pings, port mapping over PCP, NAT-PMP and UPnP, the birthday method through a hard NAT, and relays of its own with DERP and UDP.
+- **Rules**: Tailscale's HuJSON policy (`--acl`), enforced by each node in nftables before Docker's DNAT, down to a port behind a router.
+- **Routes and exit nodes**: `--advertise-routes`, `--advertise-exit-node`, approved by an admin or the policy's autoApprovers; a standby router takes over.
+- **Names**: A stub DNS on each node with split DNS, extra records and services with an address of their own; HTTPS certificates for members over DNS-01.
+- **Highly available**: Several coordinations keep the network in a Raft log of their own; a node whose coordination is gone dials the next.
+- **Tailscale clients**: `tailscale up --login-server` with a key of the coordination; tested with 1.80 and 1.104.
+
+## Works with
+
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+
+## Flags
+
+Every flag a mesh runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
+| `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**Tunnel**
+
+| flag | value | what it does |
+|---|---|---|
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. |
+
+**Mesh**
+
+| flag | value | what it does |
+|---|---|---|
+| `--mode` | one of control, node, relay | Role: The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes. |
+| `--udp-relay` | text | UDP relay ports: The UDP ports a relay carries on for two nodes that can both send UDP to it but find no way to each other, two ports a pair. |
+| `--region` | text | Region: Where a relay stands, a name nodes and people tell relays apart by. |
+| `--idp` | text | Identity provider: The idp runtime whose signed-in people join their machines with `socketley mesh join`. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens a join takes; socketley unless given. |
+| `--prefixes` | list | Ranges: The network's ranges: one of 100.64.0.0/10 and one unique local IPv6; a random /16 and /64 unless given. |
+| `--key-expiry` | duration | Key expiry: How long a node's key holds before it signs in again, 0 for ever; 180d unless given. |
+| `--device-approval` |  | Device approval: A new node waits until an admin approves it. |
+| `--to` | text | Coordination: The coordination a node or a relay dials, and the one another coordination joins, https:// or http://; its key comes with --join. |
+| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed (with --control for another coordination); used once. |
+| `--hostname` | text | Name: The node's name in the network; the machine's unless given. |
+| `--interface` | text | Interface: The node's WireGuard interface; sl-<name> unless given. |
+| `--advertise-routes` | list | Routes offered: The prefixes behind this node it carries for the network, once an admin approves them. |
+| `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. |
+| `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. |
+| `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile. |
+| `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. |
+| `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. |
+| `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. |
+| `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. |
+| `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. |
+| `--no-dns` |  | No DNS: The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same. |
+| `--stun` | int | STUN port: The UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none. |
+| `--mtu` | int | MTU: The interface's MTU; 1280, which every path carries, unless given. |
+| `--tags` | list | Tags: The tags a node asks for, tag:<name> each. |
+| `--acl` | path | Access rules: Who may reach which device on which port: a policy file in Tailscale's format (HuJSON), read again when it changes; without one every device reaches every other. |
+| `--hub` | text | Hub: The host:port static members reach this node at, which makes it their hub. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-mesh-flags.txt

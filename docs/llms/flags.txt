@@ -9,7 +9,7 @@ Every flag of every runtime type, with the types that take it.
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
@@ -53,7 +53,7 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search. |
+| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-w` | path | Message file: A file every received message is written to. Types: server, client. |
 | `-b` |  | Print messages: Print every received message. Types: server, client. |
 | `-bp` |  | …with name: Print them with the runtime's name before each. Types: server, client. |
@@ -92,7 +92,7 @@ Every flag of every runtime type, with the types that take it.
 | `--backend` | list | Backends: Where requests go: host:port, https://host, unix:/path, a runtime or @group. None makes it the entrance. Types: proxy. |
 | `--protocol` | one of http, tcp | Protocol: HTTP routes by path and name; TCP forwards bytes. Types: proxy. |
 | `--strategy` | one of round-robin, random, lua | Strategy: How a backend is picked. Types: proxy. |
-| `--auth` | text | Auth: Who may pass: bearer:<file of tokens> or basic:<credentials file>. Types: proxy. |
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. Types: proxy, mqtt. |
 | `--redirect-https` | text | Redirect to HTTPS: Answer every request with a redirect to HTTPS on this port (443 when empty). Types: proxy. |
 | `--backend-timeout` | duration | Backend timeout: How long a backend may take to begin its answer, 2s unless given; 0 waits for ever. Types: proxy. |
 | `--retry` | int | Retries: Try a failed request this many times on the next backend. Types: proxy. |
@@ -262,7 +262,7 @@ Every flag of every runtime type, with the types that take it.
 | `--to` | text | Edge: The edge an agent dials, its https address. Types: tunnel. |
 | `--join` | text | Invitation: What `socketley tunnel <edge> invite` printed, used once to join. Types: tunnel. |
 | `--offer` | list | Offers: What an agent carries the edge's streams to: service=host:port each. Types: tunnel. |
-| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). Types: tunnel, dns. |
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. Types: tunnel, dns, mesh. |
 | `--idp` | text | Identity provider: The idp runtime whose signed-in people may use --forward; a link ends with its sign-in. Types: tunnel. |
 | `--idp-audience` | list | Audiences: The clients whose access tokens --forward takes. Types: tunnel. |
 
@@ -433,18 +433,32 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--mode` | one of control, node | Role: The coordination nodes join and keep a link to, or a node: a Linux machine in the network. Types: mesh. |
+| `--mode` | one of control, node, relay | Role: The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes. Types: mesh. |
+| `--udp-relay` | text | UDP relay ports: The UDP ports a relay carries on for two nodes that can both send UDP to it but find no way to each other, two ports a pair. Types: mesh. |
+| `--region` | text | Region: Where a relay stands, a name nodes and people tell relays apart by. Types: mesh. |
 | `--idp` | text | Identity provider: The idp runtime whose signed-in people join their machines with `socketley mesh join`. Types: mesh. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens a join takes; socketley unless given. Types: mesh. |
 | `--prefixes` | list | Ranges: The network's ranges: one of 100.64.0.0/10 and one unique local IPv6; a random /16 and /64 unless given. Types: mesh. |
 | `--key-expiry` | duration | Key expiry: How long a node's key holds before it signs in again, 0 for ever; 180d unless given. Types: mesh. |
 | `--device-approval` |  | Device approval: A new node waits until an admin approves it. Types: mesh. |
-| `--to` | text | Coordination: The coordination a node dials, https:// or http://; its key comes with --join. Types: mesh. |
-| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed; used once. Types: mesh. |
+| `--to` | text | Coordination: The coordination a node or a relay dials, and the one another coordination joins, https:// or http://; its key comes with --join. Types: mesh. |
+| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed (with --control for another coordination); used once. Types: mesh. |
 | `--hostname` | text | Name: The node's name in the network; the machine's unless given. Types: mesh. |
 | `--interface` | text | Interface: The node's WireGuard interface; sl-<name> unless given. Types: mesh. |
+| `--advertise-routes` | list | Routes offered: The prefixes behind this node it carries for the network, once an admin approves them. Types: mesh. |
+| `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. Types: mesh. |
+| `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. Types: mesh. |
+| `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile. Types: mesh. |
+| `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. Types: mesh. |
+| `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. Types: mesh. |
+| `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. Types: mesh. |
+| `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. Types: mesh. |
+| `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. Types: mesh. |
+| `--no-dns` |  | No DNS: The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same. Types: mesh. |
+| `--stun` | int | STUN port: The UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none. Types: mesh. |
 | `--mtu` | int | MTU: The interface's MTU; 1280, which every path carries, unless given. Types: mesh. |
 | `--tags` | list | Tags: The tags a node asks for, tag:<name> each. Types: mesh. |
+| `--acl` | path | Access rules: Who may reach which device on which port: a policy file in Tailscale's format (HuJSON), read again when it changes; without one every device reaches every other. Types: mesh. |
 | `--hub` | text | Hub: The host:port static members reach this node at, which makes it their hub. Types: mesh. |
 
 **Web**

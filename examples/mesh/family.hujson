@@ -1,0 +1,34 @@
+// A family's network: the parents reach everything, the children reach the media server and each other's devices,
+// the NAS is reached by everyone on its file and media ports only, and the printer at home through the router.
+// socketley home policy set /etc/socketley/family.hujson   (or create the coordination with --acl this file)
+{
+  "groups": {
+    "group:parents":  ["anna@", "ben@"],
+    "group:children": ["clara@", "david@"],
+  },
+  // Only a parent may give a machine one of these tags.
+  "tagOwners": {
+    "tag:nas":    ["group:parents"],
+    "tag:router": ["group:parents"],
+  },
+  "hosts": {
+    "printer": "192.168.178.40",
+  },
+  "acls": [
+    // Parents: every device and the home network behind the router.
+    {"action": "accept", "src": ["group:parents"], "dst": ["*:*", "192.168.178.0/24:*"]},
+    // Everyone: the NAS's SMB and the media server, nothing else of it.
+    {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:nas:445,8096"]},
+    // Children: their own devices among themselves, and the printer.
+    {"action": "accept", "src": ["group:children"], "dst": ["autogroup:self:*", "printer:631,9100"]},
+  ],
+  // The router's offer of the home network needs no admin when the router is the one tagged for it.
+  "autoApprovers": {
+    "routes": {"192.168.178.0/24": ["tag:router"]},
+  },
+  // Checked before the rules are taken: a rule that would let a child onto the NAS's ssh stops them.
+  "tests": [
+    {"src": "clara@", "accept": ["tag:nas:8096"], "deny": ["tag:nas:22"]},
+    {"src": "anna@",  "accept": ["tag:nas:22", "printer:631"]},
+  ],
+}

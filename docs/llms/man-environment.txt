@@ -170,6 +170,54 @@ A test aid that sets how many seconds a bucket lifecycle rule counts as one day.
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_MESH_TO`
+
+The coordination a mesh node or relay created with no **--to** dials, as a container is told it where it is started. The runtime does not keep it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_JOIN`
+
+The key a mesh node or relay created with no **--join** joins with, in the same way; the runtime does not keep it either.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_PROBE_TTL`
+
+How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT, and short of the peer's, which would otherwise hold a flow that sends the peer's probe from another port. Default: 3, past a home router and a carrier's NAT behind it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_EPHEMERAL_S`
+
+A test aid: how many seconds a node an ephemeral key let in may be unlinked before its coordination forgets it. Default: 1800.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_FLOW_S`
+
+A test aid: how many seconds of a node's flows one **--flow-logs** line sums. Default: 60.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_DERP_OPEN`
+
+A test aid: set to 1, a mesh relay's DERP front takes a client of any key, for a probe or a measurement.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_DERP_PLAIN`
+
+A test aid: set to 1, the map a Tailscale client is sent names relays reached without TLS too, for a client told to speak plain HTTP to them.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_RESOLVECTL`
+
+A test aid: the resolvectl a mesh node gives its interface's DNS server and domains to, the first on the path unless set.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_REPO_PRIVATE_HOSTS`
 
 Set to 1, lets the users of a storage runtime keep git repositories fetched from this machine and from private networks. Unset, a repository a user names is fetched only from a host whose addresses anyone can reach (see Git repositories).

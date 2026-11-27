@@ -2,7 +2,7 @@
 
 > One Linux daemon and CLI that runs your servers, proxies, caches, storage, databases, DNS, sign-in, MQTT, mail, metrics, tunnels and MCP: each a runtime made with one command.
 
-socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 17 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
+socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 18 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
 
 Every page below is plain Markdown. llms-full.txt is all of them in one file (large).
 
@@ -36,6 +36,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [idp](rt-idp.txt): OpenID Connect provider with its own accounts, second factors, app passwords and SSH certificates (compared with Keycloak)
 - [mail](rt-mail.txt): Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a storage (compared with Postfix and Dovecot)
 - [mcp](rt-mcp.txt): A Model Context Protocol server: the tools, resources and prompts its script declares, for AI clients (compared with the MCP Python and TypeScript SDKs)
+- [mesh](rt-mesh.txt): A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays (compared with Tailscale, Headscale, NetBird)
 - [metrics](rt-metrics.txt): Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs (compared with Prometheus, VictoriaMetrics)
 - [mqtt](rt-mqtt.txt): MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rules (compared with Mosquitto)
 - [proxy](rt-proxy.txt): HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI (compared with HAProxy, nginx)
@@ -288,7 +289,7 @@ After `sudo systemctl restart socketley`, every running runtime comes back by it
 
 ## Where next
 
-- Each runtime's page: [server](rt-server.txt), [proxy](rt-proxy.txt), [cache](rt-cache.txt), and the thirteen others.
+- Each runtime's page: [server](rt-server.txt), [proxy](rt-proxy.txt), [cache](rt-cache.txt), and the fourteen others.
 - [How it works](how.txt) for what happened behind each command, [concepts](concepts.txt) for what runtimes share, [deployment](deploy.txt) before running it for real.
 
 
@@ -2323,6 +2324,54 @@ A test aid that sets how many seconds a bucket lifecycle rule counts as one day.
 
 Inherited by worker processes, which have no command line of their own.
 
+#### `SOCKETLEY_MESH_TO`
+
+The coordination a mesh node or relay created with no **--to** dials, as a container is told it where it is started. The runtime does not keep it.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_JOIN`
+
+The key a mesh node or relay created with no **--join** joins with, in the same way; the runtime does not keep it either.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_PROBE_TTL`
+
+How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT, and short of the peer's, which would otherwise hold a flow that sends the peer's probe from another port. Default: 3, past a home router and a carrier's NAT behind it.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_EPHEMERAL_S`
+
+A test aid: how many seconds a node an ephemeral key let in may be unlinked before its coordination forgets it. Default: 1800.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_FLOW_S`
+
+A test aid: how many seconds of a node's flows one **--flow-logs** line sums. Default: 60.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_DERP_OPEN`
+
+A test aid: set to 1, a mesh relay's DERP front takes a client of any key, for a probe or a measurement.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_MESH_DERP_PLAIN`
+
+A test aid: set to 1, the map a Tailscale client is sent names relays reached without TLS too, for a client told to speak plain HTTP to them.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_RESOLVECTL`
+
+A test aid: the resolvectl a mesh node gives its interface's DNS server and domains to, the first on the path unless set.
+
+Inherited by worker processes, which have no command line of their own.
+
 #### `SOCKETLEY_REPO_PRIVATE_HOSTS`
 
 Set to 1, lets the users of a storage runtime keep git repositories fetched from this machine and from private networks. Unset, a repository a user names is fetched only from a host whose addresses anyone can reach (see Git repositories).
@@ -3539,7 +3588,7 @@ Every flag a dns runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). |
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. |
 
 **Logs**
 
@@ -3976,6 +4025,119 @@ Every flag in full, and the rest: man-mcp-flags.txt
 
 ---
 
+# mesh runtime
+
+A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays
+
+A **mesh** runtime makes your machines and devices one private network over WireGuard. Each member has a fixed address and reaches every other by it, through NAT and wherever it is. A **coordination** keeps the network; each Linux machine is a **node** that programs the kernel's WireGuard itself; phones, PCs and routers join as static members with WireGuard's own app, and unchanged Tailscale clients join as well.
+
+```
+# on the VPS, behind the entrance at https://mesh.example.com
+socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
+# on a machine at home, as a person of auth
+socketley mesh join mesh.example.com
+# a phone, from the VPS: a QR code its WireGuard app scans
+socketley home member add phone --format qr
+```
+
+## What it does
+
+- **Kernel WireGuard**: A node makes its interface, routes and peers over netlink, no `wg` or `ip`; a worker that dies takes the interface over again.
+- **Through NAT**: STUN, disco pings, port mapping over PCP, NAT-PMP and UPnP, the birthday method through a hard NAT, and relays of its own with DERP and UDP.
+- **Rules**: Tailscale's HuJSON policy (`--acl`), enforced by each node in nftables before Docker's DNAT, down to a port behind a router.
+- **Routes and exit nodes**: `--advertise-routes`, `--advertise-exit-node`, approved by an admin or the policy's autoApprovers; a standby router takes over.
+- **Names**: A stub DNS on each node with split DNS, extra records and services with an address of their own; HTTPS certificates for members over DNS-01.
+- **Highly available**: Several coordinations keep the network in a Raft log of their own; a node whose coordination is gone dials the next.
+- **Tailscale clients**: `tailscale up --login-server` with a key of the coordination; tested with 1.80 and 1.104.
+
+## Works with
+
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+
+## Flags
+
+Every flag a mesh runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
+| `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
+| `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**Tunnel**
+
+| flag | value | what it does |
+|---|---|---|
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. |
+
+**Mesh**
+
+| flag | value | what it does |
+|---|---|---|
+| `--mode` | one of control, node, relay | Role: The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes. |
+| `--udp-relay` | text | UDP relay ports: The UDP ports a relay carries on for two nodes that can both send UDP to it but find no way to each other, two ports a pair. |
+| `--region` | text | Region: Where a relay stands, a name nodes and people tell relays apart by. |
+| `--idp` | text | Identity provider: The idp runtime whose signed-in people join their machines with `socketley mesh join`. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens a join takes; socketley unless given. |
+| `--prefixes` | list | Ranges: The network's ranges: one of 100.64.0.0/10 and one unique local IPv6; a random /16 and /64 unless given. |
+| `--key-expiry` | duration | Key expiry: How long a node's key holds before it signs in again, 0 for ever; 180d unless given. |
+| `--device-approval` |  | Device approval: A new node waits until an admin approves it. |
+| `--to` | text | Coordination: The coordination a node or a relay dials, and the one another coordination joins, https:// or http://; its key comes with --join. |
+| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed (with --control for another coordination); used once. |
+| `--hostname` | text | Name: The node's name in the network; the machine's unless given. |
+| `--interface` | text | Interface: The node's WireGuard interface; sl-<name> unless given. |
+| `--advertise-routes` | list | Routes offered: The prefixes behind this node it carries for the network, once an admin approves them. |
+| `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. |
+| `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. |
+| `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile. |
+| `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. |
+| `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. |
+| `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. |
+| `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. |
+| `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. |
+| `--no-dns` |  | No DNS: The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same. |
+| `--stun` | int | STUN port: The UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none. |
+| `--mtu` | int | MTU: The interface's MTU; 1280, which every path carries, unless given. |
+| `--tags` | list | Tags: The tags a node asks for, tag:<name> each. |
+| `--acl` | path | Access rules: Who may reach which device on which port: a policy file in Tailscale's format (HuJSON), read again when it changes; without one every device reaches every other. |
+| `--hub` | text | Hub: The host:port static members reach this node at, which makes it their hub. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-mesh-flags.txt
+
+
+---
+
 # metrics runtime
 
 Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs
@@ -4175,6 +4337,12 @@ Every flag a mqtt runtime takes, by group.
 |---|---|---|
 | `--log` | path | State log: A file it appends each state change to. |
 
+**Proxy**
+
+| flag | value | what it does |
+|---|---|---|
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. |
+
 **MQTT**
 
 | flag | value | what it does |
@@ -4325,7 +4493,7 @@ Every flag a proxy runtime takes, by group.
 | `--backend` | list | Backends: Where requests go: host:port, https://host, unix:/path, a runtime or @group. None makes it the entrance. |
 | `--protocol` | one of http, tcp | Protocol: HTTP routes by path and name; TCP forwards bytes. |
 | `--strategy` | one of round-robin, random, lua | Strategy: How a backend is picked. |
-| `--auth` | text | Auth: Who may pass: bearer:<file of tokens> or basic:<credentials file>. |
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. |
 | `--redirect-https` | text | Redirect to HTTPS: Answer every request with a redirect to HTTPS on this port (443 when empty). |
 | `--backend-timeout` | duration | Backend timeout: How long a backend may take to begin its answer, 2s unless given; 0 waits for ever. |
 | `--retry` | int | Retries: Try a failed request this many times on the next backend. |
@@ -5191,7 +5359,7 @@ Every flag a tunnel runtime takes, by group.
 | `--to` | text | Edge: The edge an agent dials, its https address. |
 | `--join` | text | Invitation: What `socketley tunnel <edge> invite` printed, used once to join. |
 | `--offer` | list | Offers: What an agent carries the edge's streams to: service=host:port each. |
-| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). |
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. |
 | `--idp` | text | Identity provider: The idp runtime whose signed-in people may use --forward; a link ends with its sign-in. |
 | `--idp-audience` | list | Audiences: The clients whose access tokens --forward takes. |
 
@@ -5359,7 +5527,7 @@ Every flag of every runtime type, with the types that take it.
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
@@ -5403,7 +5571,7 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search. |
+| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `-w` | path | Message file: A file every received message is written to. Types: server, client. |
 | `-b` |  | Print messages: Print every received message. Types: server, client. |
 | `-bp` |  | …with name: Print them with the runtime's name before each. Types: server, client. |
@@ -5442,7 +5610,7 @@ Every flag of every runtime type, with the types that take it.
 | `--backend` | list | Backends: Where requests go: host:port, https://host, unix:/path, a runtime or @group. None makes it the entrance. Types: proxy. |
 | `--protocol` | one of http, tcp | Protocol: HTTP routes by path and name; TCP forwards bytes. Types: proxy. |
 | `--strategy` | one of round-robin, random, lua | Strategy: How a backend is picked. Types: proxy. |
-| `--auth` | text | Auth: Who may pass: bearer:<file of tokens> or basic:<credentials file>. Types: proxy. |
+| `--auth` | text | Auth: Who may pass: bearer:<file of tokens>, basic:<credentials file>, idp:<idp runtime>, or mesh:<mesh node>[/<selector>] for who the address is in that node's network; an mqtt broker takes mesh: alone. Types: proxy, mqtt. |
 | `--redirect-https` | text | Redirect to HTTPS: Answer every request with a redirect to HTTPS on this port (443 when empty). Types: proxy. |
 | `--backend-timeout` | duration | Backend timeout: How long a backend may take to begin its answer, 2s unless given; 0 waits for ever. Types: proxy. |
 | `--retry` | int | Retries: Try a failed request this many times on the next backend. Types: proxy. |
@@ -5612,7 +5780,7 @@ Every flag of every runtime type, with the types that take it.
 | `--to` | text | Edge: The edge an agent dials, its https address. Types: tunnel. |
 | `--join` | text | Invitation: What `socketley tunnel <edge> invite` printed, used once to join. Types: tunnel. |
 | `--offer` | list | Offers: What an agent carries the edge's streams to: service=host:port each. Types: tunnel. |
-| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server). Types: tunnel, dns. |
+| `--forward` | list | Forward: Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server), and for a mesh coordination where its nodes send names that are not the network's. Types: tunnel, dns, mesh. |
 | `--idp` | text | Identity provider: The idp runtime whose signed-in people may use --forward; a link ends with its sign-in. Types: tunnel. |
 | `--idp-audience` | list | Audiences: The clients whose access tokens --forward takes. Types: tunnel. |
 
@@ -5783,18 +5951,32 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--mode` | one of control, node | Role: The coordination nodes join and keep a link to, or a node: a Linux machine in the network. Types: mesh. |
+| `--mode` | one of control, node, relay | Role: The coordination nodes join and keep a link to, a node: a Linux machine in the network, or a relay of its own that carries packets between nodes. Types: mesh. |
+| `--udp-relay` | text | UDP relay ports: The UDP ports a relay carries on for two nodes that can both send UDP to it but find no way to each other, two ports a pair. Types: mesh. |
+| `--region` | text | Region: Where a relay stands, a name nodes and people tell relays apart by. Types: mesh. |
 | `--idp` | text | Identity provider: The idp runtime whose signed-in people join their machines with `socketley mesh join`. Types: mesh. |
 | `--idp-audience` | list | Token clients: The idp's clients whose access tokens a join takes; socketley unless given. Types: mesh. |
 | `--prefixes` | list | Ranges: The network's ranges: one of 100.64.0.0/10 and one unique local IPv6; a random /16 and /64 unless given. Types: mesh. |
 | `--key-expiry` | duration | Key expiry: How long a node's key holds before it signs in again, 0 for ever; 180d unless given. Types: mesh. |
 | `--device-approval` |  | Device approval: A new node waits until an admin approves it. Types: mesh. |
-| `--to` | text | Coordination: The coordination a node dials, https:// or http://; its key comes with --join. Types: mesh. |
-| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed; used once. Types: mesh. |
+| `--to` | text | Coordination: The coordination a node or a relay dials, and the one another coordination joins, https:// or http://; its key comes with --join. Types: mesh. |
+| `--join` | text | Join credential: The token `socketley mesh join` asked for, or a key `socketley <mesh> key create` printed (with --control for another coordination); used once. Types: mesh. |
 | `--hostname` | text | Name: The node's name in the network; the machine's unless given. Types: mesh. |
 | `--interface` | text | Interface: The node's WireGuard interface; sl-<name> unless given. Types: mesh. |
+| `--advertise-routes` | list | Routes offered: The prefixes behind this node it carries for the network, once an admin approves them. Types: mesh. |
+| `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. Types: mesh. |
+| `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. Types: mesh. |
+| `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or none; the network it stands in is not reached meanwhile. Types: mesh. |
+| `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. Types: mesh. |
+| `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. Types: mesh. |
+| `--exit-node-lan` |  | LAN beside exit node: With an exit node in use, the network the machine stands in is still reached directly: the printer in the room. Types: mesh. |
+| `--no-snat` |  | No SNAT: A router leaves its packets' sources as they are, for two sites that route to each other. Types: mesh. |
+| `--notify-targets` | path | Event targets: Who is told of what happens in the network: a device that waits for approval, a key about to end, a router gone, rules refused. Types: mesh. |
+| `--no-dns` |  | No DNS: The node leaves the system's DNS as it is; its stub answers on its mesh addresses all the same. Types: mesh. |
+| `--stun` | int | STUN port: The UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none. Types: mesh. |
 | `--mtu` | int | MTU: The interface's MTU; 1280, which every path carries, unless given. Types: mesh. |
 | `--tags` | list | Tags: The tags a node asks for, tag:<name> each. Types: mesh. |
+| `--acl` | path | Access rules: Who may reach which device on which port: a policy file in Tailscale's format (HuJSON), read again when it changes; without one every device reaches every other. Types: mesh. |
 | `--hub` | text | Hub: The host:port static members reach this node at, which makes it their hub. Types: mesh. |
 
 **Web**
@@ -6499,6 +6681,8 @@ Every script and program in the repository's examples/, sdk/examples/, sdk/rust/
 - `examples/managed/counter-server.cpp`: Managed Connection Counter (Wrapper API) -- A simple server using the socketley::server wrapper that tracks connection count and replies to each message with a per-connection message counter.
 - `examples/managed/echo-service.cpp`: Minimal Managed External Service -- A standalone echo server built with the C++ SDK (attach.h). When registered via `socketley add`, the daemon manages its full lifecycle: fork+exec on start, auto-restart on crash, re-launch on daemon boot.
 - `examples/mcp/shop.lua`: An MCP server an AI client asks about a shop's orders -- printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /etc/socketley/mcp.keys socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \ --lua examples/mcp/shop.lua --tools daemon --instructions "Ask about the shop's orders." -s claude mcp add --transport http shop http://127.0.0.1:9600/mcp \ --header "Authorization: Bearer <claude's secret>"
+- `examples/mesh/docker/run.sh`: The same as compose.yml with docker run: the host a member of the network through socketley in a container. -- bash run.sh https://mesh.example.com <key>
+- `examples/mesh/docker/seccomp-io_uring.sh`: Docker's own default seccomp profile with the three io_uring calls socketley's I/O is made of allowed again, written -- to the path given (/etc/socketley/seccomp-io_uring.json unless said). A container keeps Docker's sandbox this way, where `seccomp=unconfined` would give it none.
 - `examples/mesh/esp32.sh`: An ESP32 that sends its readings to the MQTT broker at home over the network, from any WLAN. -- bash esp32.sh sensor1 on the coordination's machine; prints what the firmware's WireGuard settings take
 - `examples/mesh/server.sh`: A server joins without a person: a pre-auth key made on the coordination's machine, used once. -- on the coordination's machine: socketley home key create --tags tag:server --expires 1h on the server: bash server.sh <the key> https://mesh.example.com
 - `examples/mesh/vps.sh`: A private network of your machines and devices, coordinated from a VPS that has an entrance, an idp and a name. -- bash vps.sh on the VPS: the coordination behind https://mesh.example.com, and the VPS a node and the hub phones and laptops with WireGuard's own app reach the network through
@@ -6628,7 +6812,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Web flags](man-web-flags.txt) (6 entries)
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
-- [Mesh flags](man-mesh-flags.txt) (23 entries)
+- [Mesh flags](man-mesh-flags.txt) (52 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -6638,7 +6822,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (132 entries)
+- [Environment](man-environment.txt) (140 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -8725,7 +8909,7 @@ socketley create proxy hub -p 8089 --bind 127.0.0.1 \
     --backend 127.0.0.1:8088 --domain hub --backend-timeout 5m -s
 ```
 
-### `--auth bearer:file|basic:file|idp:runtime|none`
+### `--auth bearer:file|basic:file|idp:runtime|mesh:node[/selector]|none`
 
 Require clients to authenticate before any part of their request reaches a backend. **bearer:** admits **Authorization: Bearer** *token* when the token matches a line of *file*. Blank lines and lines starting with # are ignored. **basic:** admits HTTP Basic with an access key and its secret key from *file*. The file has the format that a storage runtime's **--credentials** reads, and the key must belong to a user who is an admin there. A key outside any **[user]** section belongs to the default owner, who is an admin.
 
@@ -8740,6 +8924,8 @@ socketley create proxy stats -p 9191 --bind 127.0.0.1 \
     --backend 127.0.0.1:9190 --domain metrics \
     --auth basic:/etc/socketley/storage-ui.creds -s
 ```
+
+**mesh:***node*[/*selector*] lets in a client whose address is a member of the network of the mesh node of that name in this daemon, and with a selector only one it names (**tag:***name*, **group:***name*, **autogroup:admin**, a user). The backend is told who it is in **Mesh-Node**, **Mesh-User** and **Mesh-Tags**; the same fields a client sent are taken away. An mqtt broker takes **mesh:** too, with the node's name as the user.
 
 **idp:***runtime* puts a sign-in in front of every route. The proxy accepts the sign-in cookie of the **idp** runtime of that name in this daemon. It verifies the cookie here against the key that runtime publishes beside its state, once per session, and then remembers the session until it expires. A browser without the cookie, meaning a GET or HEAD that accepts HTML, is sent with **302** to sign in and then back to the address it asked for. Any other request without it is answered **401**.
 
@@ -14304,10 +14490,11 @@ From the manual page socketley(1).
 
 A **mesh** runtime makes a user's machines and devices one private network over WireGuard. Each member gets a fixed address in a range of its own, and every member reaches every other by that address, through NAT and wherever it is. This page calls it the **mesh runtime**; the shards' mesh of a cache and the proxy's **SERVICE MESH** are other things.
 
-A mesh runtime has one of two roles.
+A mesh runtime has one of three roles.
 
 - The **coordination** (**--mode control**) keeps the network's registry: its ranges, its nodes, its static members and its keys. It answers on **-p** behind the entrance, where nodes join and each keeps one link. It sends every node its netmap: the peers it reaches, their keys and addresses. It also relays WireGuard packets between nodes that have no other way.
 - A **node** (**--mode node**) is a Linux machine in the network. It programs the kernel's WireGuard over netlink, with no app and no **wg**(8) or **ip**(8) tool: an interface **sl-***name* with the node's address, a route to the network's range in a table of its own, and a peer for every other node.
+- A **relay** (**--mode relay**) carries packets between nodes that find no direct way, nearer to them than the coordination: over its own links, over DERP for Tailscale clients, and over UDP (**--udp-relay**).
 
 ```
 # on the VPS, behind the entrance at https://mesh.example.com
@@ -14330,9 +14517,9 @@ A new network takes a random /16 of 100.64.0.0/10, leaving out 100.100.0.0/16 an
 
 **Expiry.** A node's key holds for **--key-expiry** (180 days unless given). Then the other nodes drop it, and it waits as **needs-login**. Joining it again keeps its address and name. A node joined with a tagged key does not expire.
 
-### `--mode control|node`
+### `--mode control|node|relay`
 
-The coordination, or a node.
+The coordination, a node, or a relay.
 
 ### `-p port`
 
@@ -14386,7 +14573,81 @@ A node: the tags it asks for, **tag:***name* each.
 
 A node: the address static members reach it at, which makes it their hub. A hub turns on IPv4 and IPv6 forwarding, and leaves it on when it stops.
 
-A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. Every setting is read when the runtime starts, so an edit while it runs needs **--restart**.
+### `--advertise-routes prefixes`
+
+A node: the ranges behind it that it carries for the network, at most 32. Each waits for **routes** *node* **--approve** or the policy's **autoApprovers**; the other nodes then send to the range through it, and it gives what it carries its own address (masquerade) unless **--no-snat**. Two nodes offering one range make the second a standby, which takes over 15 seconds after the first is gone.
+
+### `--accept-routes`
+
+A node: takes the ranges other nodes carry; without it only the network's own addresses go through the interface.
+
+### `--no-snat`
+
+A router leaves the sources of what it carries as they are, for two sites that route back to each other.
+
+### `--advertise-exit-node`
+
+A node: carries to the internet what those who choose it send, once an admin or **autoApprovers.exitNode** approves it.
+
+### `--exit-node node`
+
+A node: everything it sends leaves through that node, but what goes to the coordination and the network itself; the network the machine stands in is not reached meanwhile. A machine whose **net.ipv4.conf.all.rp_filter** is 1 (strict) drops what the exit node sends back; the node says so, and **rp_filter=2** lets it in.
+
+### `--exit-node-lan`
+
+With an exit node in use, the networks of the machine's own interfaces are still reached directly.
+
+### `--no-dns`
+
+A node: leaves the system's DNS as it is. Its stub answers on its mesh addresses all the same.
+
+### `--flow-logs`
+
+A node: logs who it spoke with over the network, a line a minute for each peer, protocol, port and direction, with the connections and the bytes each way, as **flow {...}**. A flow is counted when the kernel lets go of its connection.
+
+### `--anycast runtimes`
+
+A node: offers the **--bind** address of each named resolver of this daemon as a route while the resolver's **--health** says it is up and was checked within a minute, and withdraws it when not. Several nodes offering one address make it an anycast address of the network, which the policy's **autoApprovers** approve as it moves.
+
+### `--acl file`
+
+The coordination: the rules, a policy file in Tailscale's format (HuJSON): groups, tagOwners, hosts, acls, autoApprovers, nodeAttrs and tests. It is read again when it changes; one that does not read or whose tests fail leaves the rules before it, and is said once. Without it the rules are those **policy set** gave, and without those every device reaches every other. Each node enforces what it lets in, in a table of its own in nftables before DNAT, so the port it sees is the one a member asked for.
+
+### `--notify-targets file`
+
+The coordination: who is told of a device waiting for approval, a key about to end, a router gone and rules refused, as **--notify-targets** of storage reads it.
+
+### `--stun port`
+
+The coordination or a relay: the UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none.
+
+### `--forward servers`
+
+The coordination: where its nodes send names that are not the network's, in the resolver's form: a server with no **zone=** before it is the global one, one after **zone=***name* answers that zone.
+
+### `--udp-relay first-last`
+
+A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other.
+
+### `--region name`
+
+A relay: where it stands, which nodes and people tell relays apart by.
+
+**Rules.** A rule names sources and destinations by user, group (of the file or of the idp), tag, host, address or range, autogroup:member, autogroup:self, autogroup:admin, autogroup:tagged and autogroup:internet, with ports and protocols. A node sees only the peers it may reach or that may reach it. A router lets through to its ranges, by source and port, what the rules give addresses within them.
+
+**NAT.** Two nodes behind NAT find each other by disco pings from their WireGuard ports to the endpoints they report: their addresses, the address STUN saw, and the port the router mapped over PCP, NAT-PMP or UPnP. A node with no direct way to a peer after 15 seconds tries the birthday method: it opens 256 mappings toward the peer from ports of its own and sends 1024 probes at the peer's NAT, and where one meets, pins WireGuard's port to the one that met. Without a direct way a pair uses a relay's UDP ports, then a relay's link, then the coordination's.
+
+**Names.** A node answers *node***.***domain* and *member***.***domain* on its mesh addresses and hands other names to the system's resolver or to **--forward**; systemd-resolved is told to send the network's names there. **dns-record** adds a name for an address that is no member's, and **service** an address and a name of its own for a port of a node.
+
+**Several coordinations.** A coordination joins another's network with **--to** and **--join**, a key made by **key create --control**. It is given the network's key, and the coordinations keep the registry and the rules in a Raft log of their own. Only the one that leads answers nodes, relays and admins; the others answer **503** with **follows** *address*, and a node whose coordination is gone dials the next the netmap names.
+
+**Tailscale clients.** An unchanged Tailscale client from 1.80 on joins with **tailscale up** told the coordination as its login server and, as its auth key, a key **key create** printed. The coordination answers **/key** and **/ts2021**, takes its registration through the same admission as a node's, and sends it the netmap as Tailscale's map, with relays behind TLS as DERP regions. Tested with 1.80.3 and 1.104.7 on Linux.
+
+**Certificates.** **socketley** *node* **cert** asks the coordination for an HTTPS certificate for *node***.***domain*. The coordination proves the name to the CA over DNS-01, its answer published by the authoritative dns runtime of its daemon, and sends the node the certificate and its key, which it renews; they land in **<state>/mesh/<node>/cert.pem** and **key.pem**.
+
+**With other runtimes.** **--bind** *mesh:node* binds a runtime to a node's addresses alone. **--auth mesh:***node*[/*selector*] lets in, at a proxy or an mqtt broker, who the address is in that node's network. A cache takes **--tls** with **--replicate** to a mesh address, which WireGuard encrypts. A metrics scrape target **mesh:***node***/***selector***:***port* scrapes every member the selector names. The daemon's **--raft-listen mesh:***node***:***port* runs its Raft inside the network. A node created with no **--to** and no **--join** takes **SOCKETLEY_MESH_TO** and **SOCKETLEY_MESH_JOIN** of the daemon's environment.
+
+A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. An edit of **--acl**, **--key-expiry**, **--device-approval**, **--forward**, **--mtu**, **--no-dns**, **--hostname**, **--tags**, **--exit-node**, **--exit-node-lan** or **--anycast** reaches a running runtime; any other needs **--restart**.
 
 A node needs **CAP_NET_ADMIN** for its interface, addresses and routes. In a container or a user namespace whose root it is, it has it.
 
@@ -14404,9 +14665,35 @@ Let a pending node in, end a node's key now, or forget a node. Its link ends, so
 
 ### `socketley mesh rename node name`
 
-### `socketley mesh key create [--reusable] [--preapproved] [--expires duration] [--tags tags] [--user name]`
+### `socketley mesh show node`
 
-A pre-auth key, printed once; the coordination keeps only its SHA-256. It is good once unless **--reusable**, and for a day unless **--expires** says otherwise.
+The node with its addresses, user, tags, key's end and the endpoints it last reported.
+
+### `socketley mesh tag node tags, socketley mesh address node address`
+
+### `socketley mesh audit [--since duration]`
+
+The audit log: who did what to the network, a JSON line each, also in the daemon's log for metrics.
+
+### `socketley mesh routes [node --approve|--reject prefixes|all]`
+
+The ranges nodes offer, approved or pending, and which router carries each.
+
+### `socketley mesh policy show|set file|check file|test src dst [proto]|explain src dst`
+
+### `socketley mesh relays [remove relay]`
+
+### `socketley mesh coordinations [remove number]`
+
+The network's coordinations, voter or joining, linked or not, and which leads.
+
+### `socketley mesh dns-record list|add name address|del name`
+
+### `socketley mesh service list|add name --host node --port port [--tags tags]|del name`
+
+### `socketley mesh key create [--reusable] [--preapproved] [--ephemeral] [--control] [--expires duration] [--tags tags] [--user name]`
+
+A pre-auth key, printed once; the coordination keeps only its SHA-256. The nodes an **--ephemeral** key lets in are forgotten half an hour after their last link; a **--control** key lets in another coordination and nothing else. It is good once unless **--reusable**, and for a day unless **--expires** says otherwise.
 
 ### `socketley mesh key list|revoke id`
 
@@ -14425,6 +14712,24 @@ A node's verb:
 ### `socketley mesh peers`
 
 The node's state and address, and each peer with its address, its path (**direct**, **relay** or **member**), its endpoint, the age of its last handshake and the bytes each way.
+
+### `socketley mesh status`
+
+The same with whether the rules are held, the firewall in the way, the stub and the NAT.
+
+### `socketley mesh netcheck`
+
+What the node's network lets it do: UDP, the address the internet sees, the NAT's behaviour and each peer's way.
+
+### `socketley mesh whois address|name`
+
+### `socketley mesh ping peer`
+
+A disco ping and which way its pong came.
+
+### `socketley mesh cert`
+
+An HTTPS certificate for the node's name, as above.
 
 **stats** of a coordination counts nodes (online, pending, expired), static members, pre-auth keys, netmaps sent and their bytes, registrations and those refused, handshakes that were not a node's of the network, and the relay's packets, bytes and drops. Those of a node count its peers (direct and relayed), netmaps, the requests the kernel refused, and the packets it relayed each way. They are **socketley_mesh_*** in **/metrics**.
 
@@ -16681,9 +16986,9 @@ socketley cluster watch
 
 **Flags** (given on the command line that starts the daemon, like **--cpus**; refused together with **--name** and **--cluster**):
 
-#### `--raft-listen ip:port`
+#### `--raft-listen ip:port|mesh:node:port`
 
-Enables Raft mode and accepts peer connections on this address. The address must be numeric, because a peer's address travels through the replicated log and is dialled without a DNS lookup.
+Enables Raft mode and accepts peer connections on this address. The address must be numeric, because a peer's address travels through the replicated log and is dialled without a DNS lookup. **mesh:***node***:***port* takes the address of this machine's mesh node of that name, which must have joined once: Raft runs inside the network, a peer is a node of it and anyone else is turned away, and no certificate is needed (one given is used inside the network as well). **--raft-join** then takes **mesh:***peer***:***port* by the peer's name in the network.
 
 #### `--raft-advertise ip:port`
 
@@ -17128,6 +17433,54 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_STORAGE_LIFECYCLE_DAY_SECS`
 
 A test aid that sets how many seconds a bucket lifecycle rule counts as one day. The range is 1 to 86400. Only the lifecycle sweep reads it, and the sweep then also runs as often as every second. Unset, a day is a day. Because it changes when objects expire, never set it for a runtime holding data anyone wants (see Bucket lifecycle).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_TO`
+
+The coordination a mesh node or relay created with no **--to** dials, as a container is told it where it is started. The runtime does not keep it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_JOIN`
+
+The key a mesh node or relay created with no **--join** joins with, in the same way; the runtime does not keep it either.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_PROBE_TTL`
+
+How many hops a mesh node's birthday pings go, from 1 to 64: past its own NAT, and short of the peer's, which would otherwise hold a flow that sends the peer's probe from another port. Default: 3, past a home router and a carrier's NAT behind it.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_EPHEMERAL_S`
+
+A test aid: how many seconds a node an ephemeral key let in may be unlinked before its coordination forgets it. Default: 1800.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_FLOW_S`
+
+A test aid: how many seconds of a node's flows one **--flow-logs** line sums. Default: 60.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_DERP_OPEN`
+
+A test aid: set to 1, a mesh relay's DERP front takes a client of any key, for a probe or a measurement.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_MESH_DERP_PLAIN`
+
+A test aid: set to 1, the map a Tailscale client is sent names relays reached without TLS too, for a client told to speak plain HTTP to them.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_RESOLVECTL`
+
+A test aid: the resolvectl a mesh node gives its interface's DNS server and domains to, the first on the path unless set.
 
 Inherited by worker processes, which have no command line of their own.
 

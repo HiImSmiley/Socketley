@@ -1,0 +1,29 @@
+# One pod a member of a mesh network on its own, not the node it runs on: socketley beside the app in the same pod,
+# whose network namespace both share, so the app is reached on the pod's mesh address and reaches the network.
+#
+#   kubectl create secret generic socketley-mesh --from-literal=to=https://mesh.example.com \
+#       --from-literal=join="$(socketley home key create --ephemeral --tags tag:app)"
+#   kubectl apply -f pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app-on-mesh
+spec:
+  containers:
+    - name: app
+      image: nginx:stable
+    - name: socketley
+      image: socketley:latest
+      securityContext:
+        capabilities: {add: [NET_ADMIN, NET_RAW]}
+        seccompProfile: {type: Localhost, localhostProfile: socketley/seccomp-io_uring.json}
+      env:
+        - {name: SOCKETLEY_MESH_TO, valueFrom: {secretKeyRef: {name: socketley-mesh, key: to}}}
+        - {name: SOCKETLEY_MESH_JOIN, valueFrom: {secretKeyRef: {name: socketley-mesh, key: join}}}
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          socketley daemon &
+          until socketley ls >/dev/null 2>&1; do sleep 0.5; done
+          socketley create mesh app --mode node --hostname app-on-mesh -s
+          wait

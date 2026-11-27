@@ -4,10 +4,11 @@ From the manual page socketley(1).
 
 A **mesh** runtime makes a user's machines and devices one private network over WireGuard. Each member gets a fixed address in a range of its own, and every member reaches every other by that address, through NAT and wherever it is. This page calls it the **mesh runtime**; the shards' mesh of a cache and the proxy's **SERVICE MESH** are other things.
 
-A mesh runtime has one of two roles.
+A mesh runtime has one of three roles.
 
 - The **coordination** (**--mode control**) keeps the network's registry: its ranges, its nodes, its static members and its keys. It answers on **-p** behind the entrance, where nodes join and each keeps one link. It sends every node its netmap: the peers it reaches, their keys and addresses. It also relays WireGuard packets between nodes that have no other way.
 - A **node** (**--mode node**) is a Linux machine in the network. It programs the kernel's WireGuard over netlink, with no app and no **wg**(8) or **ip**(8) tool: an interface **sl-***name* with the node's address, a route to the network's range in a table of its own, and a peer for every other node.
+- A **relay** (**--mode relay**) carries packets between nodes that find no direct way, nearer to them than the coordination: over its own links, over DERP for Tailscale clients, and over UDP (**--udp-relay**).
 
 ```
 # on the VPS, behind the entrance at https://mesh.example.com
@@ -30,9 +31,9 @@ A new network takes a random /16 of 100.64.0.0/10, leaving out 100.100.0.0/16 an
 
 **Expiry.** A node's key holds for **--key-expiry** (180 days unless given). Then the other nodes drop it, and it waits as **needs-login**. Joining it again keeps its address and name. A node joined with a tagged key does not expire.
 
-### `--mode control|node`
+### `--mode control|node|relay`
 
-The coordination, or a node.
+The coordination, a node, or a relay.
 
 ### `-p port`
 
@@ -86,7 +87,81 @@ A node: the tags it asks for, **tag:***name* each.
 
 A node: the address static members reach it at, which makes it their hub. A hub turns on IPv4 and IPv6 forwarding, and leaves it on when it stops.
 
-A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. Every setting is read when the runtime starts, so an edit while it runs needs **--restart**.
+### `--advertise-routes prefixes`
+
+A node: the ranges behind it that it carries for the network, at most 32. Each waits for **routes** *node* **--approve** or the policy's **autoApprovers**; the other nodes then send to the range through it, and it gives what it carries its own address (masquerade) unless **--no-snat**. Two nodes offering one range make the second a standby, which takes over 15 seconds after the first is gone.
+
+### `--accept-routes`
+
+A node: takes the ranges other nodes carry; without it only the network's own addresses go through the interface.
+
+### `--no-snat`
+
+A router leaves the sources of what it carries as they are, for two sites that route back to each other.
+
+### `--advertise-exit-node`
+
+A node: carries to the internet what those who choose it send, once an admin or **autoApprovers.exitNode** approves it.
+
+### `--exit-node node`
+
+A node: everything it sends leaves through that node, but what goes to the coordination and the network itself; the network the machine stands in is not reached meanwhile. A machine whose **net.ipv4.conf.all.rp_filter** is 1 (strict) drops what the exit node sends back; the node says so, and **rp_filter=2** lets it in.
+
+### `--exit-node-lan`
+
+With an exit node in use, the networks of the machine's own interfaces are still reached directly.
+
+### `--no-dns`
+
+A node: leaves the system's DNS as it is. Its stub answers on its mesh addresses all the same.
+
+### `--flow-logs`
+
+A node: logs who it spoke with over the network, a line a minute for each peer, protocol, port and direction, with the connections and the bytes each way, as **flow {...}**. A flow is counted when the kernel lets go of its connection.
+
+### `--anycast runtimes`
+
+A node: offers the **--bind** address of each named resolver of this daemon as a route while the resolver's **--health** says it is up and was checked within a minute, and withdraws it when not. Several nodes offering one address make it an anycast address of the network, which the policy's **autoApprovers** approve as it moves.
+
+### `--acl file`
+
+The coordination: the rules, a policy file in Tailscale's format (HuJSON): groups, tagOwners, hosts, acls, autoApprovers, nodeAttrs and tests. It is read again when it changes; one that does not read or whose tests fail leaves the rules before it, and is said once. Without it the rules are those **policy set** gave, and without those every device reaches every other. Each node enforces what it lets in, in a table of its own in nftables before DNAT, so the port it sees is the one a member asked for.
+
+### `--notify-targets file`
+
+The coordination: who is told of a device waiting for approval, a key about to end, a router gone and rules refused, as **--notify-targets** of storage reads it.
+
+### `--stun port`
+
+The coordination or a relay: the UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none.
+
+### `--forward servers`
+
+The coordination: where its nodes send names that are not the network's, in the resolver's form: a server with no **zone=** before it is the global one, one after **zone=***name* answers that zone.
+
+### `--udp-relay first-last`
+
+A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to it but find no way to each other.
+
+### `--region name`
+
+A relay: where it stands, which nodes and people tell relays apart by.
+
+**Rules.** A rule names sources and destinations by user, group (of the file or of the idp), tag, host, address or range, autogroup:member, autogroup:self, autogroup:admin, autogroup:tagged and autogroup:internet, with ports and protocols. A node sees only the peers it may reach or that may reach it. A router lets through to its ranges, by source and port, what the rules give addresses within them.
+
+**NAT.** Two nodes behind NAT find each other by disco pings from their WireGuard ports to the endpoints they report: their addresses, the address STUN saw, and the port the router mapped over PCP, NAT-PMP or UPnP. A node with no direct way to a peer after 15 seconds tries the birthday method: it opens 256 mappings toward the peer from ports of its own and sends 1024 probes at the peer's NAT, and where one meets, pins WireGuard's port to the one that met. Without a direct way a pair uses a relay's UDP ports, then a relay's link, then the coordination's.
+
+**Names.** A node answers *node***.***domain* and *member***.***domain* on its mesh addresses and hands other names to the system's resolver or to **--forward**; systemd-resolved is told to send the network's names there. **dns-record** adds a name for an address that is no member's, and **service** an address and a name of its own for a port of a node.
+
+**Several coordinations.** A coordination joins another's network with **--to** and **--join**, a key made by **key create --control**. It is given the network's key, and the coordinations keep the registry and the rules in a Raft log of their own. Only the one that leads answers nodes, relays and admins; the others answer **503** with **follows** *address*, and a node whose coordination is gone dials the next the netmap names.
+
+**Tailscale clients.** An unchanged Tailscale client from 1.80 on joins with **tailscale up** told the coordination as its login server and, as its auth key, a key **key create** printed. The coordination answers **/key** and **/ts2021**, takes its registration through the same admission as a node's, and sends it the netmap as Tailscale's map, with relays behind TLS as DERP regions. Tested with 1.80.3 and 1.104.7 on Linux.
+
+**Certificates.** **socketley** *node* **cert** asks the coordination for an HTTPS certificate for *node***.***domain*. The coordination proves the name to the CA over DNS-01, its answer published by the authoritative dns runtime of its daemon, and sends the node the certificate and its key, which it renews; they land in **<state>/mesh/<node>/cert.pem** and **key.pem**.
+
+**With other runtimes.** **--bind** *mesh:node* binds a runtime to a node's addresses alone. **--auth mesh:***node*[/*selector*] lets in, at a proxy or an mqtt broker, who the address is in that node's network. A cache takes **--tls** with **--replicate** to a mesh address, which WireGuard encrypts. A metrics scrape target **mesh:***node***/***selector***:***port* scrapes every member the selector names. The daemon's **--raft-listen mesh:***node***:***port* runs its Raft inside the network. A node created with no **--to** and no **--join** takes **SOCKETLEY_MESH_TO** and **SOCKETLEY_MESH_JOIN** of the daemon's environment.
+
+A mesh runtime takes no **--lua**, no **--shards** and no **--tls**; the entrance ends TLS before the coordination, as it does for an idp. A node takes no **--bind**, as the kernel's WireGuard listens on every address. An edit of **--acl**, **--key-expiry**, **--device-approval**, **--forward**, **--mtu**, **--no-dns**, **--hostname**, **--tags**, **--exit-node**, **--exit-node-lan** or **--anycast** reaches a running runtime; any other needs **--restart**.
 
 A node needs **CAP_NET_ADMIN** for its interface, addresses and routes. In a container or a user namespace whose root it is, it has it.
 
@@ -104,9 +179,35 @@ Let a pending node in, end a node's key now, or forget a node. Its link ends, so
 
 ### `socketley mesh rename node name`
 
-### `socketley mesh key create [--reusable] [--preapproved] [--expires duration] [--tags tags] [--user name]`
+### `socketley mesh show node`
 
-A pre-auth key, printed once; the coordination keeps only its SHA-256. It is good once unless **--reusable**, and for a day unless **--expires** says otherwise.
+The node with its addresses, user, tags, key's end and the endpoints it last reported.
+
+### `socketley mesh tag node tags, socketley mesh address node address`
+
+### `socketley mesh audit [--since duration]`
+
+The audit log: who did what to the network, a JSON line each, also in the daemon's log for metrics.
+
+### `socketley mesh routes [node --approve|--reject prefixes|all]`
+
+The ranges nodes offer, approved or pending, and which router carries each.
+
+### `socketley mesh policy show|set file|check file|test src dst [proto]|explain src dst`
+
+### `socketley mesh relays [remove relay]`
+
+### `socketley mesh coordinations [remove number]`
+
+The network's coordinations, voter or joining, linked or not, and which leads.
+
+### `socketley mesh dns-record list|add name address|del name`
+
+### `socketley mesh service list|add name --host node --port port [--tags tags]|del name`
+
+### `socketley mesh key create [--reusable] [--preapproved] [--ephemeral] [--control] [--expires duration] [--tags tags] [--user name]`
+
+A pre-auth key, printed once; the coordination keeps only its SHA-256. The nodes an **--ephemeral** key lets in are forgotten half an hour after their last link; a **--control** key lets in another coordination and nothing else. It is good once unless **--reusable**, and for a day unless **--expires** says otherwise.
 
 ### `socketley mesh key list|revoke id`
 
@@ -125,5 +226,23 @@ A node's verb:
 ### `socketley mesh peers`
 
 The node's state and address, and each peer with its address, its path (**direct**, **relay** or **member**), its endpoint, the age of its last handshake and the bytes each way.
+
+### `socketley mesh status`
+
+The same with whether the rules are held, the firewall in the way, the stub and the NAT.
+
+### `socketley mesh netcheck`
+
+What the node's network lets it do: UDP, the address the internet sees, the NAT's behaviour and each peer's way.
+
+### `socketley mesh whois address|name`
+
+### `socketley mesh ping peer`
+
+A disco ping and which way its pong came.
+
+### `socketley mesh cert`
+
+An HTTPS certificate for the node's name, as above.
 
 **stats** of a coordination counts nodes (online, pending, expired), static members, pre-auth keys, netmaps sent and their bytes, registrations and those refused, handshakes that were not a node's of the network, and the relay's packets, bytes and drops. Those of a node count its peers (direct and relayed), netmaps, the requests the kernel refused, and the packets it relayed each way. They are **socketley_mesh_*** in **/metrics**.

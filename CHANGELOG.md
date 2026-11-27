@@ -1048,6 +1048,22 @@ Three more come with the fleet:
   keys, device approval (`--device-approval`, `approve`), key expiry
   (`--key-expiry`, 180 days) and `nodes`, `expire`, `forget`, `rename`, `member`,
   `peers` verbs; `socketley_mesh_*` in /metrics. A node needs `CAP_NET_ADMIN`.
+- **The mesh runtime gets routes, relays, rules and the rest of a network**: subnet routers
+  (`--advertise-routes`, `--accept-routes`, `--no-snat`, a standby router taking over after 15 s) and exit nodes
+  (`--advertise-exit-node`, `--exit-node`, `--exit-node-lan`), approved by an admin (`routes`) or the policy's
+  autoApprovers; access rules in Tailscale's HuJSON format (`--acl`, `policy set|check|test|explain`) that each node
+  enforces in nftables before Docker's DNAT, per port also through a router; relays of their own (`--mode relay`)
+  with a DERP front and UDP sessions (`--udp-relay`); NAT traversal by STUN (`--stun`), disco pings, port mapping
+  over PCP, NAT-PMP and UPnP, and the birthday method through a NAT that maps each destination its own way; a stub
+  DNS on each node with split DNS (`--forward`), `dns-record` and `service` (an address and a name of their own);
+  app connectors (nodeAttrs); flow logs from conntrack (`--flow-logs`); an audit log (`audit`, and in the daemon's
+  log); node keys renewed before they end; HTTPS certificates for members over DNS-01 (`<node> cert`); several
+  coordinations of one network in a Raft log of their own (`key create --control`, `coordinations`); unchanged
+  Tailscale clients from 1.80 on (`tailscale up --login-server`); `--anycast` for a resolver whose `--health` says it
+  is up; a node joining from `SOCKETLEY_MESH_TO` and `SOCKETLEY_MESH_JOIN`. Elsewhere: `--bind mesh:<node>`,
+  `--auth mesh:<node>[/<selector>]` at a proxy and an mqtt broker, a cache's `--tls` with `--replicate` to a mesh
+  address, metrics scrape targets `mesh:<node>/<selector>:<port>`, and the daemon's `--raft-listen mesh:<node>:<port>`
+  with `--raft-join mesh:<peer>:<port>`.
 - **SMB change notifications**: a client that watches a folder (Explorer, the
   Finder, `inotifywait` on a cifs mount) is told of every file and folder added,
   removed, written again or renamed below it, whether the change came over SMB,

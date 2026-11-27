@@ -16,6 +16,7 @@ Object.assign(P, {
   metrics: '<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/>',
   tunnel: '<path d="M3 20v-9a9 9 0 0 1 18 0v9"/><path d="M7.5 20v-8a4.5 4.5 0 0 1 9 0v8M2 20h20"/>',
   mcp: '<rect x="4" y="6" width="16" height="12" rx="3"/><path d="M9 11h.01M15 11h.01M9.5 14.5h5M12 6V3.5M8 21h8"/>',
+  mesh: '<circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="19" r="2"/><path d="M7 6h10M6 8l5 9M18 8l-5 9"/>',
   stream: '<path d="M4 6h12M4 12h16M4 18h9"/><path d="m17 15 3 3-3 3"/>',
   storage: '<ellipse cx="12" cy="5.5" rx="8" ry="2.8"/><path d="M4 5.5v13c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8v-13M4 12c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8"/>',
   web: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01M8 13h8M8 16.5h5"/>',
@@ -37,6 +38,7 @@ const RT = [
   ['idp', 'OpenID Connect provider with its own accounts, second factors, app passwords and SSH certificates', 'Keycloak'],
   ['mail', 'Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a storage', 'Postfix and Dovecot'],
   ['mcp', 'A Model Context Protocol server: the tools, resources and prompts its script declares, for AI clients', 'the MCP Python and TypeScript SDKs'],
+  ['mesh', 'A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays', 'Tailscale, Headscale, NetBird'],
   ['metrics', 'Time series for years, answered with PromQL over the Prometheus API, with alert rules and logs', 'Prometheus, VictoriaMetrics'],
   ['mqtt', 'MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rules', 'Mosquitto'],
   ['proxy', 'HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI', 'HAProxy, nginx'],
@@ -248,7 +250,7 @@ function foldSec(s, open) {
 }
 
 // ─── flags ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-const LETTER = { server: 'S', client: 'C', proxy: 'P', cache: 'K', storage: 'T', dns: 'D', sync: 'Y', idp: 'I', db: 'B', mqtt: 'M', mail: 'E', tunnel: 'U', metrics: 'R', mcp: 'X', web: 'W', search: 'H', stream: 'L' };
+const LETTER = { server: 'S', client: 'C', proxy: 'P', cache: 'K', storage: 'T', dns: 'D', sync: 'Y', idp: 'I', db: 'B', mqtt: 'M', mail: 'E', tunnel: 'U', metrics: 'R', mcp: 'X', web: 'W', search: 'H', stream: 'L', mesh: 'N' };
 // One flag a row: the flag with what it takes, then what it is; a click opens its entry in the manual beneath.
 function flagRow(f, rt, opts = {}) {
   const ref = rt ? f.ref[rt] : (Object.values(f.ref).find(Boolean) || '');

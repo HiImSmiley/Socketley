@@ -2,8 +2,8 @@
 
 A Linux daemon and CLI that runs network services as runtimes, in a Docker-like style: servers, clients, proxies,
 Redis-compatible caches, websites with Lua pages and PHP, S3 storage, DNS, sign-in, documents, MQTT, mail, tunnels,
-metrics and MCP servers. Each runtime is one command away, runs in a supervised worker process of its own on an
-io_uring event loop, can be scripted in Lua, and comes back after a reboot.
+private WireGuard networks, metrics and MCP servers. Each runtime is one command away, runs in a supervised worker
+process of its own on an io_uring event loop, can be scripted in Lua, and comes back after a reboot.
 
 **[Documentation](https://hiimsmiley.github.io/Socketley/)** — every runtime, [flag](https://hiimsmiley.github.io/Socketley/#/flags), [Lua function](https://hiimsmiley.github.io/Socketley/#/lua) and
 [benchmark](https://hiimsmiley.github.io/Socketley/#/bench).
@@ -56,6 +56,7 @@ The daemon then runs as the systemd service `socketley`. Root and members of the
 | [`mqtt`](https://hiimsmiley.github.io/Socketley/#/rt/mqtt) | MQTT 3.1 to 5.0 on TCP, TLS and WebSocket |
 | [`mail`](https://hiimsmiley.github.io/Socketley/#/rt/mail) | SMTP, IMAP, POP3 and JMAP, with webmail |
 | [`tunnel`](https://hiimsmiley.github.io/Socketley/#/rt/tunnel) | A machine with no address of its own reached through an edge |
+| [`mesh`](https://hiimsmiley.github.io/Socketley/#/rt/mesh) | A private WireGuard network of your machines, phones and routers, through NAT, with rules and routes; Tailscale clients join it |
 | [`metrics`](https://hiimsmiley.github.io/Socketley/#/rt/metrics) | Prometheus-compatible collection and storage |
 | [`mcp`](https://hiimsmiley.github.io/Socketley/#/rt/mcp) | An MCP server whose tools are Lua functions |
 

@@ -1,0 +1,49 @@
+# Every Kubernetes node a member of a mesh network, and the way to the cluster's pods and services for the network:
+# one socketley per node in host networking, its node offering the pod and service ranges as routes (an admin
+# approves them, or the policy's autoApprovers do for tag:k8s).
+#
+#   kubectl create secret generic socketley-mesh --from-literal=to=https://mesh.example.com \
+#       --from-literal=join="$(socketley home key create --reusable --ephemeral --tags tag:k8s)"
+#   kubectl apply -f daemonset.yaml
+#
+# The key is ephemeral because the state lives in an emptyDir: a pod that is gone is a node the coordination forgets
+# half an hour later, and its replacement joins again with the same key. A hostPath volume instead keeps the node.
+# Change POD_CIDR and SERVICE_CIDR to the cluster's own.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: socketley-mesh
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: socketley-mesh}
+  template:
+    metadata:
+      labels: {app: socketley-mesh}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: socketley
+          image: socketley:latest
+          securityContext:
+            capabilities: {add: [NET_ADMIN, NET_RAW]}
+            # The runtime's default profile does not allow io_uring; a Localhost profile made by
+            # examples/mesh/docker/seccomp-io_uring.sh and put on each node does.
+            seccompProfile: {type: Localhost, localhostProfile: socketley/seccomp-io_uring.json}
+          env:
+            - {name: SOCKETLEY_MESH_TO, valueFrom: {secretKeyRef: {name: socketley-mesh, key: to}}}
+            - {name: SOCKETLEY_MESH_JOIN, valueFrom: {secretKeyRef: {name: socketley-mesh, key: join}}}
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+            - {name: POD_CIDR, value: 10.42.0.0/16}
+            - {name: SERVICE_CIDR, value: 10.43.0.0/16}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              socketley daemon &
+              until socketley ls >/dev/null 2>&1; do sleep 0.5; done
+              socketley create mesh k8s --mode node --hostname "$NODE_NAME" \
+                --advertise-routes "$POD_CIDR,$SERVICE_CIDR" -s
+              wait
+          volumeMounts: [{name: state, mountPath: /var/lib/socketley}]
+      volumes: [{name: state, emptyDir: {}}]
