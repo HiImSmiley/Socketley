@@ -1294,12 +1294,19 @@ bool proxy_supervisor::await_direct(uint64_t ticket,
         // corpse is the difference between a refusal and a hang.
         if (check_liveness())
             continue;
-        if (m_control_fd < 0)
+        // An answer not waited for any longer frees the one slot: left taken, every later command for this child was
+        // told it is busy, for as long as the child lived.
+        const auto give_up = [this] {
+            m_direct_ticket = 0;
+            m_direct_done   = false;
             return false;
+        };
+        if (m_control_fd < 0)
+            return give_up();
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
-            return false;
+            return give_up();
 
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
@@ -1478,6 +1485,9 @@ void proxy_supervisor::ingest()
                     m_direct_done   = true;
                     break;
                 }
+                // The answer to a request of the daemon's own whose wait ended is nobody's.
+                if (r.ticket & direct_ticket_bit)
+                    break;
 
                 if (m_channel)
                     m_channel->complete_deferred(
