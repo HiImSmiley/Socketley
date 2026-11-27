@@ -29,6 +29,9 @@ constexpr int64_t idle_ms = 30000;
 constexpr int64_t idle_plain_ms = 10000;
 // What a server may hold this side waiting before it is no server to keep.
 constexpr size_t in_max = 1u << 20;
+// Connections kept at once, each a descriptor for ten seconds or more: a zone that lists hundreds of addresses and
+// answers TC, or never, would otherwise have one opened to each for every name asked of it.
+constexpr size_t max_links = 256;
 
 std::string key_of(const server& to)
 {
@@ -99,6 +102,17 @@ upstream_pool::link* upstream_pool::link_for(const server& to)
     }
     if (!plain && !m_tls)
         return nullptr;
+    if (m_links.size() >= max_links)
+    {
+        // The one longest unasked gives its place; where every one is waited on, the question is asked another way.
+        link* quiet = nullptr;
+        for (auto& [k, l] : m_links)
+            if (!l->dying && l->pending() == 0 && (!quiet || (l->last_ms != 0 && (quiet->last_ms == 0 || l->last_ms < quiet->last_ms))))
+                quiet = l.get();
+        if (!quiet)
+            return nullptr;
+        drop(*quiet);
+    }
     auto l = std::make_unique<link>();
     l->to = to;
     l->key = key;
