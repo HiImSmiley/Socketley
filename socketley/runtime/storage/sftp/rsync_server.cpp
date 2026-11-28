@@ -419,6 +419,8 @@ void rsync_server::finish(int status)
 
 void rsync_server::data(std::string_view bytes)
 {
+    // Nothing comes after the end (finish, channel_out::exit): connection_layer drops it, and this is the belt
+    // (fuzz_rsync feeds the server without the layer).
     if (m_stage == stage::done)
         return;
     m_raw.append(bytes);

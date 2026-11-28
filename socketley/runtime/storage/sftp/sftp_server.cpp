@@ -136,7 +136,8 @@ void session::data(std::string_view bytes)
 {
     // A channel the session ended takes nothing more: what a client sends after its bad length would be read from
     // the middle of a packet, and requests made of the bytes there carried out (fuzz_sftp: two SYMLINKs no client
-    // sent made two files).
+    // sent made two files). connection_layer drops it after channel_out::exit; this is the belt, for a session fed
+    // without the layer (fuzz_sftp).
     if (m_ended)
         return;
     m_in.append(bytes);

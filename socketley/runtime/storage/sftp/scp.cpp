@@ -148,6 +148,7 @@ void scp::finish(bool ok)
 
 void scp::data(std::string_view bytes)
 {
+    // Nothing comes after the end (finish, channel_out::exit): connection_layer drops it, and this is the belt.
     if (m_done)
         return;
     m_in.append(bytes);

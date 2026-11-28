@@ -41,6 +41,7 @@ void channel_out::exit(uint32_t status)
     if (it == m_c.m_channels.end() || it->second.exit_pending)
         return;
     it->second.exit_pending = true;
+    it->second.ended = true;
     it->second.exit_status = status;
     m_c.flush(m_id, it->second);
 }
@@ -225,13 +226,15 @@ bool connection_layer::take(std::string_view payload)
                 return bad("channel data past its window");
             ch.local_window -= static_cast<uint32_t>(data.size());
             ch.consumed += static_cast<uint32_t>(data.size());
-            if (type == msg_channel_data && ch.app && !ch.eof_sent)
+            if (type == msg_channel_data && ch.ended)
+                ++m_data_after_end;
+            else if (type == msg_channel_data && ch.app && !ch.eof_sent)
                 ch.app->data(data);
             pump();
             return true;
         }
         case msg_channel_eof:
-            if (ch.app)
+            if (ch.app && !ch.ended)
                 ch.app->eof();
             return true;
         case msg_channel_close:

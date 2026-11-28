@@ -24,7 +24,8 @@ public:
     channel_out(connection_layer& c, uint32_t id) : m_c(c), m_id(id) {}
     void send(std::string_view data);
     void send_stderr(std::string_view data);
-    // The exit status, EOF and CLOSE, once what was sent before has gone.
+    // The exit status, EOF and CLOSE, once what was sent before has gone; the program's end: what its client sends
+    // after on the channel never reaches it (connection_layer drops it).
     void exit(uint32_t status);
     // Bytes sent and not yet in the client's window.
     size_t pending() const;
@@ -64,6 +65,10 @@ public:
     // Windows given back where a program has caught up; called when a busy program has done some work.
     void pump();
     size_t channels() const { return m_channels.size(); }
+    // CHANNEL_DATA that came for a channel whose program had ended (channel_out::exit), dropped here: a program
+    // that ended on a length or a line it could not take would read the rest from the middle of what the client sent
+    // (fuzz_sftp, SCP, rsync), so none of them is handed anything after its end.
+    uint64_t data_after_end() const { return m_data_after_end; }
     // Whether a channel's program owes its client an answer (channel_app::owes), or has bytes waiting to go.
     bool owes() const
     {
@@ -89,6 +94,8 @@ private:
         std::string waiting;
         std::string waiting_err;
         bool exit_pending{false};
+        // The program ended (channel_out::exit): nothing more of the client's is handed to it.
+        bool ended{false};
         uint32_t exit_status{0};
         bool closed_sent{false};
         bool eof_sent{false};
@@ -100,6 +107,7 @@ private:
     transport& m_t;
     app_maker m_make;
     std::map<uint32_t, channel> m_channels;
+    uint64_t m_data_after_end{0};
     uint32_t m_next{0};
 };
 

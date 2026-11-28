@@ -8,6 +8,8 @@
 
 #include "fs_memory_backing.h"
 #include "ssh_test_client.h"
+#include "runtime/storage/sftp/rsync_server.h"
+#include "runtime/storage/sftp/scp.h"
 #include "runtime/storage/sftp/sftp_server.h"
 #include "shared/net/ssh_auth.h"
 #include "shared/net/ssh_connection.h"
@@ -80,12 +82,19 @@ struct rig
                     channels = std::make_unique<connection_layer>(
                         *t, [this](std::string_view kind, std::string_view arg, channel_out& o) -> std::unique_ptr<channel_app>
                         {
-                            if (kind != "subsystem" || arg != "sftp")
-                                return nullptr;
                             out = &o;
                             fs::who w;
                             w.user = "ann";
                             w.protocol = "sftp";
+                            // As sftp_listener makes them: the sftp subsystem, and rsync or scp for an exec.
+                            if (kind == "exec")
+                            {
+                                if (auto r = storage::sftp::rsync_server::make(store, w, 1000, 1000, arg, o, [] {}))
+                                    return r;
+                                return storage::sftp::scp::make(store, w, arg, o, [] {});
+                            }
+                            if (kind != "subsystem" || arg != "sftp")
+                                return nullptr;
                             return std::make_unique<storage::sftp::session>(store, w, 1000, 1000, o, [] {});
                         });
                 continue;
@@ -178,6 +187,25 @@ struct rig
         w.string("sftp");
         send(w.out());
     }
+    void exec(std::string_view command)
+    {
+        wire_writer w;
+        w.byte(msg_channel_request);
+        w.u32(0);
+        w.string("exec");
+        w.boolean(true);
+        w.string(command);
+        send(w.out());
+    }
+    // Bytes on the channel as they are, not an SFTP packet.
+    void raw(std::string_view bytes)
+    {
+        wire_writer w;
+        w.byte(msg_channel_data);
+        w.u32(0);
+        w.string(bytes);
+        send(w.out());
+    }
     void window(uint32_t more)
     {
         wire_writer w;
@@ -212,6 +240,15 @@ struct rig
         rest.assign(sftp, 5, len - 1);
         sftp.erase(0, 4 + len);
         return true;
+    }
+    // Signed in, a session channel open and no program on it yet.
+    void signed_in(uint32_t win)
+    {
+        REQUIRE(exchange());
+        service();
+        password("right");
+        REQUIRE(auth->done());
+        open_channel(win);
     }
     void signed_in_sftp(uint32_t win)
     {
@@ -449,6 +486,33 @@ TEST_CASE("an SFTP channel that a bad length ended takes no request the client s
     a.fx(14, w.out());
     CHECK(a.store.objects.count("after/") == 0);
     CHECK(a.store.objects.size() == 1);
+    // The connection layer dropped it, not the session (the channel ended, channel_out::exit).
+    CHECK(a.channels->data_after_end() == 1);
+}
+
+TEST_CASE("an SCP sink that a fatal error ended takes no file the client sends after it")
+{
+    rig a;
+    a.signed_in(1u << 20);
+    a.exec("scp -t /files");
+    // The client's fatal error (\2) ends the sink, which exits.
+    a.raw(std::string_view("\2no more\n", 9));
+    // A whole file after it, as a client that goes on sending would: not made.
+    a.raw(std::string_view("C0644 4 after\nabcd\0", 19));
+    CHECK(a.store.objects.count("after") == 0);
+    CHECK(a.channels->data_after_end() == 1);
+}
+
+TEST_CASE("an rsync server that refused the client's protocol is handed nothing the client sends after")
+{
+    rig a;
+    a.signed_in(1u << 20);
+    a.exec("rsync --server -vlogDtpre.iLsfxCIvu . /files/x");
+    // Protocol 29, which it refuses: it ends.
+    a.raw(std::string_view("\x1d\0\0\0", 4));
+    a.raw("the rest of a session it does not speak");
+    CHECK(a.channels->data_after_end() == 1);
+    CHECK(a.store.objects.empty());
 }
 
 TEST_CASE("an SFTP SETSTAT of a size makes no file where there is none")
