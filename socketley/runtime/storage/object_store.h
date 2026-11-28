@@ -60,6 +60,7 @@
 #include "object_format.h"
 #include "s3_acl.h"
 #include "sse.h"
+#include "../../shared/persist/group_sync.h"
 #include "../../shared/persist/sync_mode.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
@@ -1251,12 +1252,12 @@ public:
     // done. Calls while one runs wait for the next, together. The runtime runs one a few milliseconds after the first
     // such change (its group-commit window), so a crash of the machine loses those milliseconds at most.
     void sync_names(std::function<void(st)> cb);
-    bool names_unsynced() const { return m_names_gen != m_names_synced_gen; }
+    bool names_unsynced() const { return m_names.pending(); }
     // A change left its syncs to sync_names; the sweep is woken for the group sync that makes them within a second.
     void names_unsynced_now()
     {
         const bool first = !names_unsynced();
-        ++m_names_gen;
+        m_names.changed();
         ++m_totals.names_unsynced;
         if (first && m_names_listener)
             m_names_listener();
@@ -1644,11 +1645,9 @@ private:
     void name_change(bucket& b, std::string_view key);
     // Folders whose marker is to take a moment (write_folder_times): bucket '\0' folder, and the moment.
     std::map<std::string, int64_t> m_folder_times_due;
-    // sync_names: changes counted, the count the last done sync began after, one running, and who waits for the next.
-    uint64_t m_names_gen{0};
-    uint64_t m_names_synced_gen{0};
-    bool     m_names_syncing{false};
-    std::vector<std::function<void(st)>> m_names_waiting;
+    // sync_names: the group commit of those changes (shared/persist/group_sync.h), each sync a syncfs on the pool.
+    persist::group_sync m_names{[this](std::function<void(bool)> done) { names_syncfs(std::move(done)); }};
+    void names_syncfs(std::function<void(bool)> done);
     std::function<void()> m_folder_due_listener;
     std::function<void()> m_names_listener;
     // The change of `key` kept in the ring, gone or not as the bucket holds it now.

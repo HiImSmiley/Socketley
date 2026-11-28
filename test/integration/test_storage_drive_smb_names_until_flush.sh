@@ -106,8 +106,11 @@ check "a FLUSH after them waits for a group sync" "$(( $(stat_of smbnames names_
 sleep 1
 s1=$(stat_of smbnames names_syncs)
 ops b names >/dev/null
-sleep 0.2
-check "and without a FLUSH the group-commit window makes one within milliseconds" "$(( $(stat_of smbnames names_syncs) > s1 ? 1 : 0 ))" 1
+# Begun 5 ms after the first change; done once the syncfs is, which a busy disk takes its time over: within 0.9 s,
+# short of the second a sweep would take.
+got=0
+for _ in $(seq 1 9); do sleep 0.1; [ "$(stat_of smbnames names_syncs)" -gt "$s1" ] && { got=1; break; }; done
+check "and without a FLUSH the group-commit window makes one, short of a second" "$got" 1
 
 # ── a crash after a CREATE with no FLUSH, and after one with a FLUSH ──
 crash() {

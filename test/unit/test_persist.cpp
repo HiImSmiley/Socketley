@@ -449,3 +449,52 @@ TEST_CASE("a key is made beside its place in a file of its own, never through a 
     REQUIRE(::lstat(path.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
 }
+
+// ─── group_sync: the group commit without its file ─────────────────────────
+
+#include "shared/persist/group_sync.h"
+
+TEST_CASE("group_sync answers a waiter only with a sync that began after its change, and gathers the rest")
+{
+    std::vector<std::function<void(bool)>> started;
+    socketley::persist::group_sync g([&](std::function<void(bool)> done) { started.push_back(std::move(done)); });
+    CHECK_FALSE(g.pending());
+    int answered = 0;
+    g.when_synced([&](bool ok) { CHECK(ok); ++answered; });   // nothing changed: at once
+    CHECK(answered == 1);
+    g.changed();
+    CHECK(g.pending());
+    g.when_synced([&](bool ok) { CHECK(ok); ++answered; });
+    REQUIRE(started.size() == 1);
+    // Two more while the first runs: not its, the next one's, together.
+    g.changed();
+    g.when_synced([&](bool ok) { CHECK(ok); ++answered; });
+    g.changed();
+    g.when_synced([&](bool ok) { CHECK(ok); ++answered; });
+    CHECK(started.size() == 1);
+    started[0](true);
+    CHECK(answered == 2);
+    REQUIRE(started.size() == 2);
+    started[1](true);
+    CHECK(answered == 4);
+    CHECK_FALSE(g.pending());
+    CHECK(g.syncs() == 2);
+}
+
+TEST_CASE("group_sync answers every waiter false when the sync fails, and syncs again for the next change")
+{
+    std::vector<std::function<void(bool)>> started;
+    socketley::persist::group_sync g([&](std::function<void(bool)> done) { started.push_back(std::move(done)); });
+    g.changed();
+    int failed = 0;
+    g.when_synced([&](bool ok) { failed += ok ? 0 : 1; });
+    g.when_synced([&](bool ok) { failed += ok ? 0 : 1; });
+    REQUIRE(started.size() == 1);
+    started[0](false);
+    CHECK(failed == 2);
+    CHECK(g.pending());
+    g.sync_soon();
+    REQUIRE(started.size() == 2);
+    started[1](true);
+    CHECK_FALSE(g.pending());
+}
