@@ -1889,7 +1889,8 @@ Three more come with the fleet:
 
 - A share whose `protocols` leave SMB out (NFS, SFTP, FTP or WebDAV only) takes names as written by default
   (`case = sensitive`): a Linux client could not make `ipt_ECN.h` beside `ipt_ecn.h` (a kernel tree), "File exists".
-  A share SMB offers keeps `insensitive`, and a `case` the file gives is taken either way.
+  A share SMB offers keeps `insensitive` (with NFS beside it too, where a Linux client then cannot make both names),
+  and a `case` the file gives is taken either way.
 - **`stats` and `ps --json` say what a client changed a moment ago**: they asked the daemon's copy of a worker's
   figures, published at most every 250 ms, so a count read right after a client's request was the one of before.
   The daemon asks the workers when the command is given and waits a tenth of a second at most; a worker that does not

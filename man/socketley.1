@@ -16070,6 +16070,11 @@ for one whose
 .B protocols
 leave SMB out (NFS, SFTP, FTP or WebDAV only): Linux's programs take two names
 that differ only in case for two files, and a kernel's source tree has such.
+A share SMB offers together with NFS or SFTP stays insensitive, so a Linux
+client there cannot make two names that differ only in case: the second is
+"File exists" (an NFS EXIST), as it would be over SMB. Give such a share
+.B case = sensitive
+when its Linux clients need both, and its SMB clients then see both names.
 .TP
 .B comment
 The text the list shows beside it.
