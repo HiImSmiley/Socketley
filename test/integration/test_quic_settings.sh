@@ -3,7 +3,9 @@
 # replace are still read, and a QUIC endpoint's messages name its runtime.
 #
 #   retry       SOCKETLEY_QUIC_RETRY_AFTER=0 sends every client a Retry, counted in h3_retries, and the client is
-#               served; SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER=0 alone does the same; with neither (64) none is sent
+#               served; SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER=0 alone does the same; with neither (64) none is sent.
+#               One Retry goes out for each tokenless Initial datagram, and a ClientHello with a post-quantum key
+#               share (aioquic 1.9, browsers) fills two, so a client may be counted twice
 #   cc          SOCKETLEY_QUIC_CC=fast, no controller, is said in the log under the runtime's name, not "storage:"
 set -uo pipefail
 
@@ -41,7 +43,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$T/key.pem" -out "$T/
 
 sum() { "$BIN" stats qs 2>/dev/null | awk -F: -v k="$1" '$1==k {s+=$2} END {print s+0}'; }
 # A daemon with the environment given, a storage runtime on it, one HTTP/3 request; prints "<status> <retries>", the
-# retries read from a snapshot that has seen the connection.
+# retries read from a snapshot that has seen the connection, as "retried" for one or more.
 served() {
     local kv
     for kv in "$@"; do export "$kv"; done
@@ -52,16 +54,18 @@ served() {
     local st
     st=$(python3 "$HERE/lib_storage_http3_edge.py" peer "$P1" "$T/cert.pem" 2>/dev/null | awk '{print $NF}')
     for _ in $(seq 1 100); do [ "$(sum h3_conns)" -ge 1 ] && break; sleep 0.1; done
-    echo "${st:-none} $(sum h3_retries)"
+    local rt; rt=$(sum h3_retries)
+    [ "$rt" -ge 1 ] && rt=retried
+    echo "${st:-none} $rt"
     "$BIN" stop qs >/dev/null 2>&1; "$BIN" remove qs >/dev/null 2>&1
     # Its directory kept, the certificate in it, for the next daemon.
     SOCKETLEY_KEEP_TMPD=1 daemon_stop >/dev/null 2>&1
     for kv in "$@"; do unset "${kv%%=*}"; done
 }
 
-expect "SOCKETLEY_QUIC_RETRY_AFTER=0: the client is sent a Retry, and served" "$(served SOCKETLEY_QUIC_RETRY_AFTER=0)" "200 1"
+expect "SOCKETLEY_QUIC_RETRY_AFTER=0: the client is sent a Retry, and served" "$(served SOCKETLEY_QUIC_RETRY_AFTER=0)" "200 retried"
 expect "SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER=0 alone, the older name: the same" \
-    "$(served SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER=0)" "200 1"
+    "$(served SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER=0)" "200 retried"
 expect "with neither, 64: served without one" "$(served)" "200 0"
 served SOCKETLEY_QUIC_CC=fast >/dev/null
 if grep -q "storage qs: SOCKETLEY_QUIC_CC is none of bbr, cubic, reno; bbr is used" "$SOCKETLEY_DLOG" 2>/dev/null; then
