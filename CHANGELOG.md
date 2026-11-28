@@ -221,6 +221,9 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- Network drives: a folder's modify and change time move when a name in it is made, removed or replaced (a file
+  renamed over another), over SMB, NFS and the other drives, as a local file system's do; a write of a file's bytes
+  leaves them. They stayed at the folder's making (xfstests generic/309).
 - Network drives: a file's extended attributes keep the case of their names (one entry a name whatever its case, as
   SMB's EAs are; they were listed in lower case), `user.mtime` is the file's modify time and no attribute of its
   own (it was listed beside the others, and setting it changed the time), and a value with a NUL in it is refused

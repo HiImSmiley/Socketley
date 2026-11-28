@@ -37028,6 +37028,10 @@ A continuously available share keeps its handles through a worker's restart on t
 .RI ( <dir>/.fs/handles.<shard> );
 another node of a cluster does not take them over.
 .PP
+.B "A folder's time past its making lasts while the runtime runs."
+A name made, removed or replaced in a folder moves its modify and change time; the moment is each worker's, not
+written into the folder's marker, so after a restart a folder shows its marker's time until a name in it changes again.
+.PP
 .B "An extended attribute is a header of S3 user metadata."
 Its value holds no NUL (refused as not supported, STATUS_NOT_SUPPORTED, EOPNOTSUPP), its name no space or ':', and
 all of a file's names and values together at most S3's 2 KB, so a file takes about a hundred short ones where a local

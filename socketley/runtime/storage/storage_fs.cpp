@@ -5817,6 +5817,38 @@ void storage_backing::folder_change(const fs::who& w, const fs::share& s, std::s
     }, give);
 }
 
+void storage_backing::folder_named(const fs::share& s, std::string folder, std::function<void(int64_t)> cb)
+{
+    auto latest = std::make_shared<int64_t>(m_run.m_store.folder_named_ms(s.bucket, folder));
+    if (m_run.m_store.shards() <= 1)
+    {
+        cb(*latest);
+        return;
+    }
+    bytes::writer q;
+    q.bytes(s.bucket);
+    q.bytes(folder);
+    m_run.node().fs_each("g" + q.take(), [latest](uint32_t, bool ok, std::string_view reply)
+    {
+        bytes::reader r(reply);
+        uint64_t n = 0, started = 0, named = 0;
+        if (ok && r.u64(n) && r.u64(started) && r.u64(named))
+            *latest = std::max(*latest, static_cast<int64_t>(named));
+    }, [latest, cb]() { cb(*latest); });
+}
+
+// A folder's modify time, and its change time where it keeps one, no earlier than the last name made, removed or
+// replaced in it (xfstests generic/309: a file renamed over another in a folder; NFS's GETATTR as SMB's).
+static void folder_times_past(fs::node& n, int64_t named_ms)
+{
+    if (named_ms <= n.mtime_ms)
+        return;
+    n.mtime_ms = named_ms;
+    n.mtime_sub_ns = 0;
+    if (n.times_set & fs::time_changed)
+        n.changed_ft = std::max(n.changed_ft, static_cast<int64_t>(fs::filetime_of_ms(named_ms)));
+}
+
 void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t fid, uint32_t gen,
                                 std::function<void(fs::fs_err, std::string)> cb)
 {
@@ -5972,7 +6004,11 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         n.directory = true;
         // The share's root has no marker of its own: its bucket's making is its time, not 1970.
         n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
-        cb(n);
+        folder_named(s, s.prefix, [n, cb](int64_t named) mutable
+        {
+            folder_times_past(n, named);
+            cb(n);
+        });
         return;
     }
     auto c = judge(w, s);
@@ -6056,6 +6092,12 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
                         n.mtime_ms = p.objects.front().meta.mtime_ms;
                     else
                         n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
+                    folder_named(s, key + "/", [n, cb](int64_t named) mutable
+                    {
+                        folder_times_past(n, named);
+                        cb(n);
+                    });
+                    return;
                 }
                 cb(n);
             });

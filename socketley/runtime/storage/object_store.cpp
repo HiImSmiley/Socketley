@@ -1343,6 +1343,16 @@ void object_store::count_change(bucket& b, std::string_view key)
             ++b.folder_changes[std::string(key.substr(0, at + 1))];
 }
 
+void object_store::name_change(bucket& b, std::string_view key)
+{
+    std::string_view k = key;
+    if (!k.empty() && k.back() == '/')
+        k.remove_suffix(1);
+    const size_t slash = k.rfind('/');
+    b.folder_named_ms[std::string(slash == std::string_view::npos ? std::string_view{} : k.substr(0, slash + 1))] =
+        static_cast<int64_t>(now_ms());
+}
+
 void object_store::note_change(const bucket& b, const std::string& key)
 {
     const auto it = b.objects.find(key);
@@ -1400,11 +1410,25 @@ uint64_t object_store::folder_change_count(std::string_view bucket_name, std::st
     return it == b->folder_changes.end() ? 0 : it->second;
 }
 
+int64_t object_store::folder_named_ms(std::string_view bucket_name, std::string_view folder)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b)
+        return 0;
+    const auto it = b->folder_named_ms.find(std::string(folder));
+    return it == b->folder_named_ms.end() ? 0 : it->second;
+}
+
 void object_store::apply_put(bucket& b, const std::string& key, const object_meta& meta)
 {
     hot_drop(b.name, key);
     count_change(b, key);
     auto it = b.objects.find(key);
+    // A name made (or a delete marker's removed one back), removed by a delete marker, or replaced by another file
+    // (a rename over it brings that file's id); a write of the file's bytes keeps its id and is no change of names.
+    if (it == b.objects.end() || is_delete_marker(it->second) || is_delete_marker(meta) ||
+        file_id_of(it->second, b.name, key) != file_id_of(meta, b.name, key))
+        name_change(b, key);
     if (it != b.objects.end())
     {
         b.bytes -= it->second.size;
@@ -1455,6 +1479,8 @@ void object_store::apply_delete(bucket& b, const std::string& key)
         note_change(b, key);
         return;
     }
+    if (!is_delete_marker(it->second))
+        name_change(b, key);
     b.bytes -= it->second.size;
     m_totals.bytes -= it->second.size;
     --m_totals.objects;

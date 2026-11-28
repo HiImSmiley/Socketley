@@ -135,6 +135,8 @@ public:
     void open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
               std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb) override;
     uint64_t new_file_id(const fs::share& s, const std::string& key, int64_t created_ft) override;
+    // When a name in `folder` was last made, removed or replaced, on any shard since it started; 0 if not.
+    void folder_named(const fs::share& s, std::string folder, std::function<void(int64_t)> cb);
     // set_xattr's change, once an entry of the name spelled otherwise is gone.
     void set_xattr_now(std::shared_ptr<conn> c, const fs::share& s, std::string key, std::string name,
                        std::string value, std::function<void(fs::fs_err)> cb);

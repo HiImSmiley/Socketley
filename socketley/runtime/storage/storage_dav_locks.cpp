@@ -445,6 +445,7 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             bytes::writer w;
             w.u64(m_store.folder_change_count(bucket, folder));
             w.u64(m_store.started_ms());
+            w.u64(static_cast<uint64_t>(m_store.folder_named_ms(bucket, folder)));
             reply(true, w.take());
             return;
         }

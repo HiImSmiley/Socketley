@@ -1234,6 +1234,8 @@ public:
     std::string key_of_id(std::string_view bucket, uint64_t fid, const uint32_t* gen = nullptr);
     // The changes this shard made under `folder` of `bucket` since it started ("" the root, else ending in '/').
     uint64_t folder_change_count(std::string_view bucket, std::string_view folder);
+    // When this shard last made, removed or replaced a name in `folder` since it started; 0 if it has not.
+    int64_t folder_named_ms(std::string_view bucket, std::string_view folder);
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
     uint64_t started_ms() const { return m_started_ms; }
 
@@ -1351,6 +1353,9 @@ private:
         // Changes this shard made under each folder ("" the bucket's root, else ending in '/'), counted at every
         // folder above a changed key: what the file layer's change attribute of a folder is made from (fs_notify).
         std::unordered_map<std::string, uint64_t> folder_changes;
+        // When this shard last made, removed or replaced a name in each folder ("" the root, else ending in '/'): a
+        // folder's modify and change time past its marker's (xfstests generic/309), as a local file system's are.
+        std::unordered_map<std::string, int64_t> folder_named_ms;
         // Tells this bucket from one made again under its name.
         uint64_t    gen{++s_bucket_gen};
         int64_t     created_ms{0};
@@ -1597,6 +1602,8 @@ private:
     uint64_t     m_started_ms{0};
     // Every folder above `key` counts one change more.
     void count_change(bucket& b, std::string_view key);
+    // The folder `key` is named in has a name made, removed or replaced now.
+    void name_change(bucket& b, std::string_view key);
     // The change of `key` kept in the ring, gone or not as the bucket holds it now.
     void note_change(const bucket& b, const std::string& key);
     std::deque<change_event> m_changes;
