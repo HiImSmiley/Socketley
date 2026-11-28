@@ -914,6 +914,7 @@ void stream_run::tick()
                     p->log->advance_recovery_point();
                 const uint64_t bytes = p->log->bytes();
                 ++w.parts;
+                w.always += p->log->opts().sync == seglog::sync_policy::always ? 1 : 0;
                 w.segments += p->log->segment_count();
                 w.log_bytes += bytes;
                 w.cold += p->log->cold_reads();
@@ -1704,16 +1705,18 @@ void stream_run::rebuild_producers(partition& p, const std::string& dir)
 void stream_run::recount_parts()
 {
     m_parts_changed = false;
-    size_t parts = 0, offline = 0;
+    size_t parts = 0, offline = 0, always = 0;
     for (const auto& [name, ps] : m_parts)
         for (const auto& p : ps)
             if (p && p->log)
             {
                 ++parts;
                 offline += p->log->offline() ? 1 : 0;
+                always += p->log->opts().sync == seglog::sync_policy::always ? 1 : 0;
             }
     m_walked.parts = parts;
     m_walked.offline = offline;
+    m_walked.always = always;
 }
 
 bool stream_run::open_partitions(std::string& why)

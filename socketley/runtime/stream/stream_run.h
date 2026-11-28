@@ -454,12 +454,13 @@ private:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
-    // Under --fsync always, a producer's next requests read while the ones before wait for their sync (librdkafka
-    // keeps five of up to 1 MiB in flight), so they go into the sync after it together rather than one a sync.
-    // Otherwise a produce waits for its write alone and nothing is read beside it.
+    // While a log of the shard syncs every write (--fsync always, or a topic's flush.messages=1), a producer's next
+    // requests are read while the ones before wait for their sync (librdkafka keeps five of up to 1 MiB in flight),
+    // so they go into the sync after it together rather than one a sync. Otherwise a produce waits for its write
+    // alone and nothing is read beside it.
     size_t waiting_read_max(const socketley::http::server_conn&) const override
     {
-        return m_defaults.sync == seglog::sync_policy::always ? waiting_read_bytes : 0;
+        return m_walked.always ? waiting_read_bytes : 0;
     }
     static constexpr size_t waiting_read_bytes = 8u << 20;
     // And a shard's connections 16 MiB together, each its share of it: W2k's 16 producers connect to every shard,
@@ -1563,6 +1564,8 @@ private:
     struct walked
     {
         size_t parts{0}, segments{0}, offline{0}, producers{0};
+        // Logs that sync every write (sync_policy::always).
+        size_t always{0};
         uint64_t log_bytes{0}, cold{0}, room{0};
         std::map<std::string, uint64_t> sizes;
     };
