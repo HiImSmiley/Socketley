@@ -961,6 +961,7 @@ void node_run::message(link& l, kind k, std::string& body)
         if (p.member || !p.hub.empty())
             continue;
         path_state ps = m_paths.contains(p.id) ? std::move(m_paths[p.id]) : path_state{};
+        const std::vector<sockaddr_storage> before = std::move(ps.candidates);
         ps.candidates.clear();
         for (const std::string& e : p.endpoints)
         {
@@ -980,6 +981,13 @@ void node_run::message(link& l, kind k, std::string& body)
         };
         std::stable_sort(ps.candidates.begin(), ps.candidates.end(),
                          [&](const sockaddr_storage& a, const sockaddr_storage& b) { return rank(a) < rank(b); });
+        // A peer with no way yet that names an endpoint it did not name before is pinged on the next tick, not the
+        // next round: a mapping its router just gave is the way, and five seconds is what a round waits.
+        if (!ps.confirmed && std::any_of(ps.candidates.begin(), ps.candidates.end(), [&](const sockaddr_storage& c) {
+                return std::none_of(before.begin(), before.end(),
+                                    [&](const sockaddr_storage& b) { return std::memcmp(&b, &c, sizeof b) == 0; });
+            }))
+            ps.last_ping = 0;
         paths.emplace(p.id, std::move(ps));
     }
     m_paths = std::move(paths);
