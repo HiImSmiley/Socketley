@@ -408,6 +408,21 @@ TEST_CASE("a directory is private only when it is this user's own, no link, and 
     CHECK_FALSE(socketley::private_dir("/", false));
 }
 
+TEST_CASE("root takes a directory the service account owns as its own, after a package upgrade handed it over")
+{
+    const uid_t service = 991, other = 1000;
+    // A user's own, as before.
+    CHECK(socketley::private_owner(other, other, service));
+    CHECK_FALSE(socketley::private_owner(service, other, service));
+    // Root's: its own, and the service account's, whose the package makes the system state directory on every upgrade.
+    CHECK(socketley::private_owner(0, 0, service));
+    CHECK(socketley::private_owner(service, 0, service));
+    // Not any other user's, and not the service account's where the system has none.
+    CHECK_FALSE(socketley::private_owner(other, 0, service));
+    CHECK_FALSE(socketley::private_owner(service, 0, static_cast<uid_t>(-1)));
+    CHECK_FALSE(socketley::private_owner(static_cast<uid_t>(-1), 0, static_cast<uid_t>(-1)));
+}
+
 TEST_CASE("a key is made beside its place in a file of its own, never through a link left at the scratch name")
 {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("skl-keyfile-" + std::to_string(::getpid()));

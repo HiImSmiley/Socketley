@@ -90,6 +90,10 @@ Three more come with the fleet:
 
 ### Fixed
 
+- **A daemon run as root keeps its metrics and stream runtimes over a package upgrade**: the package hands the
+  system state directory to the service account on every upgrade, and a runtime that keeps its data in a directory of
+  its user's alone then refused it ("not a directory of this user's alone") and did not start. Root takes a directory
+  of the service account's as its own; another user's is still refused.
 - **A runtime stays answerable after its worker came back**: a command the daemon sent while the worker was down took
   the one slot for an answer and kept it, so every later command to that runtime (a mesh node's `wireguard`, any
   runtime's verbs) was told it is busy until the daemon restarted.
