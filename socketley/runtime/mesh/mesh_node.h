@@ -360,6 +360,8 @@ private:
         int64_t tried_since{0};
         // When the peer's last call-me-maybe was answered with pings, so one a second is.
         int64_t last_called_ms{0};
+        // When a ping from an address of the peer's was last pinged back (peer-reflexive).
+        int64_t last_reflexive_ms{0};
         // When this node last tried the birthday method on the peer, which a NAT that maps each destination its own
         // way needs.
         int64_t birthday_last{0};
@@ -423,7 +425,7 @@ private:
     {
         uint64_t anycast_changes{0}, exit_changes{0}, certs{0}, birthdays{0}, birthday_found{0}, probes_refused{0}, probes_heard{0};
         uint64_t netmaps{0}, netlink_errors{0}, passes{0}, filter_changes{0}, filter_errors{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
-            disco_pongs{0}, directs_found{0}, directs_lost{0}, stun_asked{0}, stun_answered{0};
+            disco_pongs{0}, directs_found{0}, directs_lost{0}, stun_asked{0}, stun_answered{0}, reflexive_pings{0};
     } m_c;
 };
 

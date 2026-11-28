@@ -2437,6 +2437,7 @@ std::string node_run::stats() const
            "\nfirewall:" + (m_firewall.empty() ? std::string("none") : m_firewall) + "\nlinked:" + (m_link ? "1" : "0") +
            "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
            "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
+           "\nreflexive_pings:" + std::to_string(m_c.reflexive_pings) +
            "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\nstun_asked:" + std::to_string(m_c.stun_asked) +
            "\nstun_answered:" + std::to_string(m_c.stun_answered) +
            "\nreflexive:" + (m_reflexive.empty() ? std::string("none") : m_reflexive) +
@@ -2999,6 +3000,29 @@ void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
             if (from)
                 std::memcpy(&pong.src, from, sizeof *from);
             send_disco(id, from, pong);
+            // The address a ping came from is a way to its peer whether or not the peer knows it (Tailscale's
+            // peer-reflexive candidate): behind a NAT that maps each destination its own way, the peer's own mapping
+            // toward this node is the one way in, so it is pinged back at once, at most once a second a peer.
+            if (path_state& ps = m_paths[id]; from && (!ps.confirmed || std::memcmp(from, &ps.way, sizeof *from) != 0))
+            {
+                const int64_t now_ms = wall::now_ms();
+                if (now_ms - ps.last_reflexive_ms >= 1000)
+                {
+                    ps.last_reflexive_ms = now_ms;
+                    disco::message back;
+                    back.t = disco::type::ping;
+                    back.node_key = m_node.pub;
+                    if (random_bytes(back.tx.data(), back.tx.size()))
+                    {
+                        ps.pending.push_back({back.tx, *from, mono_us()});
+                        if (ps.pending.size() > 32)
+                            ps.pending.erase(ps.pending.begin());
+                        send_disco(id, from, back);
+                        ++m_c.disco_pings;
+                        ++m_c.reflexive_pings;
+                    }
+                }
+            }
             break;
         }
         case disco::type::pong:
