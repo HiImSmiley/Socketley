@@ -90,6 +90,9 @@ Three more come with the fleet:
 
 ### Fixed
 
+- **A runtime stays answerable after its worker came back**: a command the daemon sent while the worker was down took
+  the one slot for an answer and kept it, so every later command to that runtime (a mesh node's `wireguard`, any
+  runtime's verbs) was told it is busy until the daemon restarted.
 - a stream's transactional producer under `transaction.version` 2 begins at sequence 0 at the epoch an EndTxn
   raised, as Kafka holds it: a later batch was taken first when the one before was refused while the coordinator
   still wrote its markers, and that one was then out of order for ever, the transaction's commit waiting until
@@ -1063,7 +1066,9 @@ Three more come with the fleet:
   is up; a node's WireGuard socketley's own by default (a TUN with the segmentation offloads, sealed and opened on up to
   four threads, GSO and GRO on one UDP socket that disco and STUN share; `--kernel-wireguard` for the kernel's, and
   `<node> wireguard` for what `wg show dump` gives); a relay's UDP sessions in the kernel's NAT where it may (`SOCKETLEY_MESH_UDP_KERNEL`), the relays of one `--region` linked and forwarding to each other (as derper's servers mesh), one region of a
-  Tailscale client's map; a relay in `--shards` that
+  Tailscale client's map; a Tailscale client sent its map once and then only what changed (a moved endpoint as a
+  patch within 100 ms), a relay's DERP client dropped past what it has not read, and a rule's `*` the network's own
+  ranges, so 1000 clients get a join or a policy change in about a second; a relay in `--shards` that
   pass packets over the shards' mesh, and its own `--tls` with the send key in the kernel, reached on 443 through the entrance, which passes a runtime
   that ends its own TLS through by the ClientHello's name (`passthrough` lines, `passed_through`); `--dns <runtime>` telling the members a resolver of the coordination's daemon, which answers the
   network's names; a node joining from `SOCKETLEY_MESH_TO` and `SOCKETLEY_MESH_JOIN`. Elsewhere: `--bind mesh:<node>`,
