@@ -14,8 +14,8 @@
 #     red <case>.timeout
 #   * the list going stale: a case listed as red that is green -- unless its reason begins "flaky:" (a case whose
 #     outcome hangs on timing, as dir.many on dir.one's leftover file), which may go either way
-# SMBTORTURE names the binary (default: smbtorture on PATH); the list was made with 4.23.13, and another version may
-# differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only; SMBTORTURE_KEEP names a
+# SMBTORTURE names the binary (default: Samba 4.24.6's, built under ~/socketley-perf/storage/tools/samba-4.24, else
+# smbtorture on PATH); the list follows 4.24.6, and another version may differ by cases it has or does not have. SMBTORTURE_SUITES runs some of the selection only; SMBTORTURE_KEEP names a
 # directory its subunit output is copied to, the reasons of the listed reds as they are now among it.
 # suite: isolated
 set -uo pipefail
@@ -28,7 +28,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 exec 2>&1
 
 echo "=== Integration: storage SMB drive, smbtorture's smb2 suites ==="
-TORTURE="${SMBTORTURE:-$(command -v smbtorture)}"
+TORTURE_424=$HOME/socketley-perf/storage/tools/samba-4.24/bin/smbtorture
+[ -x "$TORTURE_424" ] || TORTURE_424=$(command -v smbtorture)
+TORTURE="${SMBTORTURE:-$TORTURE_424}"
 [ -n "$TORTURE" ] && [ -x "$TORTURE" ] || { echo "  SKIP: smbtorture is not installed (set SMBTORTURE)"; exit 0; }
 echo "  $("$TORTURE" --version 2>/dev/null | head -1)"
 EXPECTED="$HERE/smbtorture_expected.txt"

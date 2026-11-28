@@ -1,4 +1,4 @@
-# smbtorture 4.23.13 smb2 cases red against the drive, each with its reason (test_storage_drive_smbtorture.sh).
+# smbtorture 4.24.6 smb2 cases red against the drive, each with its reason (test_storage_drive_smbtorture.sh).
 # A case taken off when it is green; one marked open is a defect not fixed yet or not yet looked into.
 smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
@@ -50,7 +50,7 @@ smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing
 smb2.durable-open.delete_on_close1	the disconnected open's delete at its end is not waited for by the open that broke it: the file is found still there
 smb2.durable-v2-open.nonstat-and-lease	a client's own open without a lease does not hold its lease on the file below write caching
 smb2.dirlease.v2_request	open (share-h2, 2026-11-27): (lease.c:1953): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.seteof	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
+smb2.dirlease.seteof	flaky: green and red on one build under 4.24.6 (28.11.); open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.setdos	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.setbtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.setmtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
