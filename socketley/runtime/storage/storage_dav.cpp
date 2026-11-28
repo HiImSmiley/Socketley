@@ -2310,16 +2310,25 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             const auto cc = raw->who.lock();
             m_store.copy(raw->bucket, e.key, std::string(), raw->dst_bucket, dst_key, std::move(meta),
                          checksum_algo::none,
-                         [this, raw, done, remove_then_done, src_key, dst_key, held, hold = raw->self.lock()](put_result pr)
+                         [this, raw, done, remove_then_done, src_key, dst_key, held,
+                          src_fid = file_id_of(e.meta, raw->bucket, e.key), hold = raw->self.lock()](put_result pr)
             {
-                if (pr.status == st::ok)
-                    notify_put(raw->dst_bucket, dst_key, pr.meta);
-                else
+                if (pr.status != st::ok)
+                {
                     ++raw->failed;
-                if (pr.status == st::ok && !raw->keep_source)
-                    remove_then_done(src_key, held);
-                else
                     done(held);
+                    return;
+                }
+                notify_put(raw->dst_bucket, dst_key, pr.meta);
+                // Its attributes past the header's room with it (xattr_stream), then the source gone or kept.
+                copy_xattr_stream(raw->bucket, src_fid, raw->dst_bucket, file_id_of(pr.meta, raw->dst_bucket, dst_key),
+                                  [raw, done, remove_then_done, src_key, held]()
+                {
+                    if (!raw->keep_source)
+                        remove_then_done(src_key, held);
+                    else
+                        done(held);
+                });
             }, cc ? origin_of(*cc) : change_origin{}, object_store::copy_as::drive_copy);
             return;
         }

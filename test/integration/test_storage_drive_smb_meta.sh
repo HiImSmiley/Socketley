@@ -119,7 +119,9 @@ if command -v mount.cifs >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         check "a rename keeps it" "$(getfattr --only-values -n user.colour "$MNT/c.txt" 2>/dev/null)" blue
         setfattr -x user.colour "$MNT/c.txt"
         check "and it is removed" "$(s3 "$ANN" -I "$U/fotos/c.txt" | grep -ci 'x-amz-meta-colour')" 0
-        check "an xattr over 8 KiB is refused" "$(setfattr -n user.big -v "$(head -c 9000 /dev/zero | tr '\0' x)" "$MNT/c.txt" 2>&1 | grep -c .)" 1
+        setfattr -n user.big -v "$(head -c 9000 /dev/zero | tr '\0' x)" "$MNT/c.txt"
+        check "an xattr of 9000 bytes is kept in the file's stream, not its header, and reads back whole" \
+            "$(getfattr --only-values -n user.big "$MNT/c.txt" 2>/dev/null | wc -c) $(s3 "$ANN" -I "$U/fotos/c.txt" | grep -ci 'x-amz-meta-big')" "9000 0"
         mv "$MNT/c.txt" "$MNT/a.txt"
     fi
     ln -s a.txt "$MNT/link.txt"

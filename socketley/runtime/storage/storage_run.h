@@ -1063,6 +1063,10 @@ public:
     void hook_done(uint64_t id, const s3_error* deny);
     // Told after the commit: the media cache, and the script if it has the hook.
     void notify_put(std::string_view bucket, std::string_view key, const object_meta& m);
+    // A copy's extended attributes past its header's room (xattr_stream) given to the new file, as its header's
+    // x-amz-meta-* are; `then` once they are, or there were none.
+    void copy_xattr_stream(const std::string& src_bucket, uint64_t src_fid, const std::string& dst_bucket,
+                           uint64_t dst_fid, std::function<void()> then);
     void notify_delete(std::string_view bucket, std::string_view key);
     // What another runtime's script asked of this one, answered on a later turn
     // through the ticket; false means it was not taken.

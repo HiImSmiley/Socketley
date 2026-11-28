@@ -137,9 +137,11 @@ public:
     uint64_t new_file_id(const fs::share& s, const std::string& key, int64_t created_ft) override;
     // When a name in `folder` was last made, removed or replaced, on any shard since it started; 0 if not.
     void folder_named(const fs::share& s, std::string folder, std::function<void(int64_t)> cb);
-    // set_xattr's change, once an entry of the name spelled otherwise is gone.
+    // set_xattr's change, once an entry of the name spelled otherwise is gone from the header.
+    // `fid` the file's id where it has an object (its stream holds what the header has no room for), 0 where not;
+    // `room` whether the entry fits the header's share of it.
     void set_xattr_now(std::shared_ptr<conn> c, const fs::share& s, std::string key, std::string name,
-                       std::string value, std::function<void(fs::fs_err)> cb);
+                       std::string value, uint64_t fid, bool room, std::function<void(fs::fs_err)> cb);
     void stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb) override;
     void make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb) override;

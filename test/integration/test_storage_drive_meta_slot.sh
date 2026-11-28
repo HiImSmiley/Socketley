@@ -11,9 +11,10 @@
 #   * the slot's entries lost by a later change of the slot: the time gone after a chmod (the fs part) or a rename
 #   * the bytes touched: the file over S3 not the one put
 #   * an object whose header carries its own x-amz-meta-mtime misread: rclone lsl not showing the time S3 gave it
-#   * a large file without wide slots (object_format.h): its file not the body and 20 KiB of header, or 2 KB of user
-#     metadata set on it (an xattr over NFS) writing it again
-#   * S3's 2 KB bound on user metadata not kept: 2049 bytes taken over S3 or an xattr
+#   * a large file without wide slots (object_format.h): its file not the body and 20 KiB of header, or 1 KiB of user
+#     metadata set on it (an xattr over NFS, the header's share of S3's 2 KB) writing it again
+#   * S3's 2 KB bound on user metadata not kept over S3: 2049 bytes taken; an xattr past the header's share put in the
+#     header (it goes to the file's stream, and reads back from there)
 #   * the room a drive's file keeps for wide slots taking blocks: a 16 KiB file's object more than its header's 4 KiB and
 #     its bytes on the disk
 #   * a file system other than the one the rest runs on (tmpfs) failing the commit: the file not whole, or its header
@@ -100,23 +101,24 @@ f=$(obj_file "$T/d" 16384)
 check "a small file's room for slots takes no block (header 4 KiB and 16 KiB of bytes on the disk)" \
     "$([ -n "$f" ] && [ $(( $(stat -c %b "$f") * 512 )) -le $((4096 + 16384 + 4096)) ] && echo hole)" hole
 
-# ── 2 KB of user metadata on it, the bound S3 sets: the header's slot alone, and a byte more refused ──
+# ── 1 KiB of user metadata on it, the header's share of S3's 2 KB: the header's slot alone; past it, the stream ──
 if command -v setfattr >/dev/null 2>&1 && command -v mount.nfs4 >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     MNT=$(mktemp -d /tmp/socketley-nfs-XXXXXX)
     if sudo -n mount -t nfs4 127.0.0.1:/fotos "$MNT" -o "vers=4.2,port=$PN,proto=tcp,soft,timeo=50,retrans=2,actimeo=0" \
         > "$T/mount.out" 2>&1; then
-        # mtime (5) and its value (20) are there: 2048 with "big" (3) and 2020 bytes.
+        # mtime (5) and its value (20) are there: 1018 of the header's 1024 with "big" (3) and 990 bytes.
         sync; sleep 1
         before=$(wrote)
-        sudo -n setfattr -n user.big -v "$(head -c 2020 /dev/zero | tr '\0' 'x')" "$MNT/moved.bin" 2> "$T/xattr.err"
+        sudo -n setfattr -n user.big -v "$(head -c 990 /dev/zero | tr '\0' 'x')" "$MNT/moved.bin" 2> "$T/xattr.err"
         sleep 1
         delta=$(( $(wrote) - before ))
-        check "2 KB of user metadata on the 1 GiB file wrote a header's bytes ($delta bytes)" \
+        check "1 KiB of user metadata on the 1 GiB file wrote a header's bytes ($delta bytes)" \
             "$([ "$delta" -lt $((1 << 20)) ] && echo header) $(s3 "$ANN" -I "$U/fotos/moved.bin" | tr -d '\r' | sed -n 's/^x-amz-meta-big: *//Ip' | wc -c)" \
-            "header 2021"
-        check "a name and value past 2 KB are refused" \
-            "$(sudo -n setfattr -n user.c -v y "$MNT/moved.bin" 2>&1 >/dev/null | grep -c .) $(s3 "$ANN" -I "$U/fotos/moved.bin" | tr -d '\r' | grep -ci '^x-amz-meta-c:')" \
-            "1 0"
+            "header 991"
+        sudo -n setfattr -n user.c -v "$(head -c 100 /dev/zero | tr '\0' 'c')" "$MNT/moved.bin" 2> "$T/xattr.err"
+        check "a name and value past the header's share go to the file's stream, not its header" \
+            "$(sudo -n getfattr --only-values -n user.c "$MNT/moved.bin" 2>/dev/null | wc -c) $(s3 "$ANN" -I "$U/fotos/moved.bin" | tr -d '\r' | grep -ci '^x-amz-meta-c:')" \
+            "100 0"
         sudo -n umount "$MNT"
     else
         echo "  (no NFS mount: $(head -1 "$T/mount.out")); the xattr checks are left out)"

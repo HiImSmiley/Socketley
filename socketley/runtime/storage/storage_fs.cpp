@@ -5503,6 +5503,59 @@ bool same_name_nocase(std::string_view a, std::string_view b)
                return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
            });
 }
+
+// A value as an HTTP header holds it: itself where it is text a header can carry (no control character but a tab),
+// else the marker and its base64 -- a value of zeros (xfstests generic/417), a binary one a Linux client set. A text
+// value that begins with the marker is encoded too, so the marker always means one.
+std::string xattr_value_out(std::string_view v)
+{
+    const bool text = !v.starts_with(xattr_b64_marker) &&
+                      std::none_of(v.begin(), v.end(), [](char ch)
+                      {
+                          const auto u = static_cast<unsigned char>(ch);
+                          return (u < 0x20 && u != '\t') || u == 0x7f;
+                      });
+    return text ? std::string(v) : std::string(xattr_b64_marker) + base64::encode(v);
+}
+// The value a header's is; one with the marker that does not decode is taken as it is.
+std::string xattr_value_in(std::string_view v)
+{
+    std::string out;
+    if (v.starts_with(xattr_b64_marker) && base64::decode(v.substr(xattr_b64_marker.size()), out))
+        return out;
+    return std::string(v);
+}
+
+// The attributes past the header's room (S3's 2 KB of user metadata), in the file's stream xattr_stream: each a name
+// and its value, as they were set. Empty for a stream that does not read as such.
+using xattr_list = std::vector<std::pair<std::string, std::string>>;
+// The bytes of user metadata a file's header holds extended attributes in, of S3's 2 KB: the rest of its room is its
+// file fields' (attributes, times, small streams), which a header full of metadata had none left for, so a rename of
+// a file with a hundred attributes was refused.
+constexpr size_t xattr_header_budget = 1024;
+xattr_list xattr_stream_in(std::string_view data)
+{
+    xattr_list out;
+    bytes::reader r(data);
+    std::string n, v;
+    while (r.left() > 0)
+    {
+        if (!r.bytes(n, 255) || !r.bytes(v, object_store::stream_max_bytes))
+            return {};
+        out.emplace_back(std::move(n), std::move(v));
+    }
+    return out;
+}
+std::string xattr_stream_out(const xattr_list& l)
+{
+    bytes::writer w;
+    for (const auto& [n, v] : l)
+    {
+        w.bytes(n);
+        w.bytes(v);
+    }
+    return w.take();
+}
 }   // namespace
 
 void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string key,
@@ -5521,11 +5574,19 @@ void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string k
             cb(fs::fs_err::access, {});
             return;
         }
-        std::vector<std::pair<std::string, std::string>> out;
+        xattr_list out;
         for (const auto& [n, v] : m.extra)
             if (n.starts_with("x-amz-meta-") && n.size() > 11 && !xattr_reserved(std::string_view(n).substr(11)))
-                out.emplace_back(n.substr(11), v);
-        cb(fs::fs_err::ok, std::move(out));
+                out.emplace_back(n.substr(11), xattr_value_in(v));
+        // And those past the header's room, in the file's stream.
+        m_run.m_store.stream_read(s.bucket, file_id_of(m, s.bucket, key), std::string(xattr_stream),
+                                  [out = std::move(out), cb](st r2, std::string data) mutable
+        {
+            if (r2 == st::ok)
+                for (auto& e : xattr_stream_in(data))
+                    out.push_back(std::move(e));
+            cb(fs::fs_err::ok, std::move(out));
+        });
     });
 }
 
@@ -5544,10 +5605,9 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
         cb(fs::fs_err::name_invalid);
         return;
     }
-    // A value is an HTTP header's: one with a NUL in it (xfstests generic/417's zeroed EAs) has no form there.
-    if (value.find('\0') != std::string::npos)
+    if (value.size() > object_store::stream_max_bytes)
     {
-        cb(fs::fs_err::not_supported);
+        cb(fs::fs_err::too_large);
         return;
     }
     auto c = judge(w, s);
@@ -5557,18 +5617,34 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
         return;
     }
     // The name as it was given (a Linux client's xattrs keep their case, xfstests generic/337), one entry a name
-    // whatever its case, as SMB's EAs are: one spelled otherwise goes first.
+    // whatever its case, as SMB's EAs are: one spelled otherwise goes first, from the header and from the stream.
     m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, value, cb](st r0, const object_meta& m) mutable
     {
+        if (r0 != st::ok)
+        {
+            // A file being written with no object yet: its staging takes the entry (set_xattr_now).
+            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), 0, true, std::move(cb));
+            return;
+        }
         std::string other;
-        if (r0 == st::ok)
-            for (const auto& [n, v] : m.extra)
-                if (n.starts_with("x-amz-meta-") && n.size() > 11 && n.compare(11, std::string::npos, name) != 0 &&
-                    same_name_nocase(std::string_view(n).substr(11), name))
-                    other = n.substr(11);
+        for (const auto& [n, v] : m.extra)
+            if (n.starts_with("x-amz-meta-") && n.size() > 11 && n.compare(11, std::string::npos, name) != 0 &&
+                same_name_nocase(std::string_view(n).substr(11), name))
+                other = n.substr(11);
+        const uint64_t fid = file_id_of(m, s.bucket, key);
+        // Whether it fits the header's share of the room, the entry it replaces (any spelling) left out.
+        size_t used = 0;
+        for (const auto& [n, v] : m.extra)
+            if (n.starts_with("x-amz-meta-") && !same_name_nocase(std::string_view(n).substr(11), name))
+                used += n.size() - 11 + v.size();
+        const bool room = used + name.size() + xattr_value_out(value).size() <= xattr_header_budget;
+        const auto header_done = [this, c, s, key, name, value, fid, room, cb]()
+        {
+            set_xattr_now(c, s, key, name, value, fid, room, cb);
+        };
         if (other.empty())
         {
-            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), std::move(cb));
+            header_done();
             return;
         }
         header_change gone;
@@ -5576,30 +5652,90 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
         gone.value = other;
         gone.who   = m_run.origin_of(*c);
         m_run.m_store.change_header(s.bucket, key, {}, std::move(gone),
-            [this, c, s, key, name, value, cb](st, std::string) mutable
-        {
-            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), std::move(cb));
-        });
+                                    [header_done](st, std::string) { header_done(); });
     });
 }
 
 void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s, std::string key, std::string name,
-                                    std::string value, std::function<void(fs::fs_err)> cb)
+                                    std::string value, uint64_t fid, bool room, std::function<void(fs::fs_err)> cb)
 {
-    header_change ch;
-    ch.what  = header_change::kind::meta;
-    ch.value = value.empty() ? name : name + '\0' + value;
-    ch.who   = m_run.origin_of(*c);
-    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, s, key, name, value, cb](st r, std::string)
+    // The stream first: the name, spelled any way, leaves it; it goes back in only when the header has no room.
+    const auto in_stream = [this, s, name, fid](const std::string* put, std::function<void(fs::fs_err)> then)
     {
-        // A file being written with no object yet (show_open): its staging takes the entry, which its commit writes.
-        if (r == st::no_such_key)
-            if (const auto stg = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+        if (!fid)
+        {
+            then(put ? fs::fs_err::too_large : fs::fs_err::ok);
+            return;
+        }
+        m_run.m_store.stream_read(s.bucket, fid, std::string(xattr_stream),
+            [this, s, name, fid, put = put ? std::optional<std::string>(*put) : std::nullopt, then](st r,
+                                                                                                std::string data)
+        {
+            xattr_list l = r == st::ok ? xattr_stream_in(data) : xattr_list{};
+            const size_t before = l.size();
+            std::erase_if(l, [&name](const auto& e) { return same_name_nocase(e.first, name); });
+            if (!put && l.size() == before)
             {
-                cb(stg->take_user_meta(name, value.empty() ? nullptr : &value) ? fs::fs_err::ok : fs::fs_err::too_large);
+                then(fs::fs_err::ok);
                 return;
             }
-        cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+            if (put)
+                l.emplace_back(name, *put);
+            const auto done = [then](st r2) { then(r2 == st::ok || r2 == st::no_such_key ? fs::fs_err::ok
+                                                   : r2 == st::too_large ? fs::fs_err::too_large : err_of(r2)); };
+            if (l.empty())
+                m_run.m_store.stream_remove(s.bucket, fid, std::string(xattr_stream), done);
+            else
+                m_run.m_store.stream_write(s.bucket, fid, std::string(xattr_stream), xattr_stream_out(l), done);
+        });
+    };
+    in_stream(nullptr, [this, c, s, key, name, value, room, in_stream, cb](fs::fs_err se)
+    {
+        if (se != fs::fs_err::ok)
+        {
+            cb(se);
+            return;
+        }
+        header_change ch;
+        ch.what  = header_change::kind::meta;
+        const std::string out = xattr_value_out(value);
+        // One past the header's share goes to the stream, the header's entry of the name taken out.
+        ch.value = value.empty() || !room ? name : name + '\0' + out;
+        ch.who   = m_run.origin_of(*c);
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
+                                    [this, c, s, key, name, value, out, room, in_stream, cb](st r, std::string)
+        {
+            if (!room && !value.empty() && (r == st::ok || r == st::metadata_too_large))
+            {
+                in_stream(&value, cb);
+                return;
+            }
+            // A file being written with no object yet (show_open): its staging takes the entry, which its commit
+            // writes.
+            if (r == st::no_such_key)
+                if (const auto stg = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+                {
+                    cb(stg->take_user_meta(name, value.empty() ? nullptr : &out) ? fs::fs_err::ok
+                                                                                 : fs::fs_err::too_large);
+                    return;
+                }
+            // Past S3's 2 KB of user metadata: the file's stream holds it (xfstests generic/020's hundred and more),
+            // and the header none of it.
+            if (r == st::metadata_too_large && !value.empty())
+            {
+                header_change gone;
+                gone.what  = header_change::kind::meta;
+                gone.value = name;
+                gone.who   = m_run.origin_of(*c);
+                m_run.m_store.change_header(s.bucket, key, {}, std::move(gone),
+                                            [value, in_stream, cb](st, std::string)
+                {
+                    in_stream(&value, cb);
+                });
+                return;
+            }
+            cb(err_of(r));
+        });
     });
 }
 
@@ -5612,6 +5748,12 @@ void storage_backing::read_stream(const fs::who& w, const fs::share& s, std::str
 void storage_backing::read_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
                                      std::function<void(fs::fs_err, std::string)> cb)
 {
+    // The extended attributes' stream is theirs (xattrs), no stream a client opens.
+    if (name == xattr_stream)
+    {
+        cb(fs::fs_err::name_invalid, {});
+        return;
+    }
     fs::share s;
     s.bucket = std::move(bucket);
     m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, cb](st r, const object_meta& m)
@@ -5654,6 +5796,11 @@ void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::st
 void storage_backing::write_stream_as(std::shared_ptr<conn> c, std::string bucket, std::string key, std::string name,
                                       std::string data, bool remove, std::function<void(fs::fs_err)> cb)
 {
+    if (name == xattr_stream)
+    {
+        cb(fs::fs_err::name_invalid);
+        return;
+    }
     fs::share s;
     s.bucket = std::move(bucket);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
@@ -5773,7 +5920,7 @@ void storage_backing::stream_names(const fs::who& w, const fs::share& s, std::st
                                    [cb, held](st r2, std::vector<std::string> names) mutable
         {
             for (std::string& n : names)
-                if (std::find(held.begin(), held.end(), n) == held.end())
+                if (n != xattr_stream && std::find(held.begin(), held.end(), n) == held.end())
                     held.push_back(std::move(n));
             cb(r2 == st::ok || !held.empty() ? fs::fs_err::ok : err_of(r2), std::move(held));
         });

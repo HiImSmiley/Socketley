@@ -227,9 +227,13 @@ Three more come with the fleet:
   renamed over another), over SMB, NFS and the other drives, as a local file system's do; a write of a file's bytes
   leaves them. They stayed at the folder's making (xfstests generic/309).
 - Network drives: a file's extended attributes keep the case of their names (one entry a name whatever its case, as
-  SMB's EAs are; they were listed in lower case), `user.mtime` is the file's modify time and no attribute of its
-  own (it was listed beside the others, and setting it changed the time), and a value with a NUL in it is refused
-  as not supported, where cifs read the refusal as a missing file (xfstests generic/020, 337, 377, 417).
+  SMB's EAs are; they were listed in lower case), and `user.mtime` is the file's modify time and no attribute of its
+  own (it was listed beside the others, and setting it changed the time) (xfstests generic/337, 377).
+- Network drives: an extended attribute's value may be any bytes: one an HTTP header cannot carry (a NUL, a line
+  break) is kept base64 behind the marker `=?b64?` in its `x-amz-meta-*`, where it was refused. Past 1 KiB of them a
+  file's attributes go to a stream of the file's own, which a rename keeps, a copy (S3 CopyObject without
+  `REPLACE`, a WebDAV COPY) takes along and a delete removes; S3's 2 KB of user metadata held them to about a
+  hundred short ones, and a file that full could not be renamed (xfstests generic/020, 417).
 - Network drives: where a file's data lies (SMB's QUERY_ALLOCATED_RANGES) leaves out a hole punched in
   it after a FLUSH committed it, and another open of the file than the one that punched it is told the hole too;
   both answered the whole file as data (xfstests generic/255, 316 over cifs).

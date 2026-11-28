@@ -1750,8 +1750,10 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
                     std::move(src_customer), source_id, algo);
         return;
     }
+    // The source's attributes past its header's room go with its metadata, unless the copy replaces that.
+    const uint64_t src_fid = replace ? 0 : file_id_of(src, src_bucket, src_key);
     m_store.copy(src_bucket, src_key, std::move(src_version), r.bucket, r.key, std::move(meta), algo,
-                 [this, weak, source_id](put_result p)
+                 [this, weak, source_id, src_bucket, src_fid](put_result p)
     {
         auto cc = weak.lock();
         if (!cc || cc->dead)
@@ -1759,6 +1761,27 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
         if (p.status != st::ok)
         {
             send_error_st(cc, p.status);
+            return;
+        }
+        if (src_fid)
+        {
+            const std::string bucket = cc->req.bucket, key = cc->req.key;
+            copy_xattr_stream(src_bucket, src_fid, bucket, file_id_of(p.meta, bucket, key),
+                              [this, weak, source_id, p, bucket, key]()
+            {
+                auto c2 = weak.lock();
+                if (!c2 || c2->dead)
+                    return;
+                response resp;
+                resp.headers.emplace_back("Content-Type", "application/xml");
+                if (!source_id.empty())
+                    resp.headers.emplace_back("x-amz-copy-source-version-id", source_id);
+                if (has_version(p.meta))
+                    resp.headers.emplace_back("x-amz-version-id", version_of(p.meta).id);
+                resp.body = copy_result_xml(p.meta);
+                send_response(c2, std::move(resp));
+                notify_put(bucket, key, p.meta);
+            });
             return;
         }
         response resp;
@@ -1771,6 +1794,27 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
         send_response(cc, std::move(resp));
         notify_put(cc->req.bucket, cc->req.key, p.meta);
     }, origin_of(*c), c->drive_copy ? object_store::copy_as::drive_copy : object_store::copy_as::object);
+}
+
+void storage_run::copy_xattr_stream(const std::string& src_bucket, uint64_t src_fid, const std::string& dst_bucket,
+                                    uint64_t dst_fid, std::function<void()> then)
+{
+    if (!src_fid || !dst_fid || (src_fid == dst_fid && src_bucket == dst_bucket))
+    {
+        then();
+        return;
+    }
+    m_store.stream_read(src_bucket, src_fid, std::string(xattr_stream),
+                        [this, dst_bucket, dst_fid, then](st r, std::string data)
+    {
+        if (r != st::ok)
+        {
+            then();
+            return;
+        }
+        m_store.stream_write(dst_bucket, dst_fid, std::string(xattr_stream), std::move(data),
+                             [then](st) { then(); });
+    });
 }
 
 // ─── DeleteObject ───────────────────────────────────────────────────────────

@@ -793,6 +793,11 @@ inline constexpr std::string_view header_stream_afp = "AFP_AfpInfo";
 // Windows' mark of a downloaded file (its zone, some 26 bytes), which Explorer and Office ask of every file they open:
 // in the header too while it is that small; with the URLs a browser may add it outgrows the slot and is a stream.
 inline constexpr std::string_view header_stream_zone = "Zone.Identifier";
+// A file's extended attributes past its header's room (S3's 2 KB of user metadata), a stream no client names: its
+// control character is in no name SMB takes, and the file layer leaves it out of a stream listing.
+inline constexpr std::string_view xattr_stream = "\x01xattrs";
+// The mark of an extended attribute's value kept as base64 in its x-amz-meta-* header (one a header cannot carry).
+inline constexpr std::string_view xattr_b64_marker = "=?b64?";
 // Whether a named stream of `size` bytes is kept in the header's fs part (share_P76 fs_xattr: very small streams).
 inline constexpr bool header_stream(std::string_view name, size_t size)
 {
