@@ -217,6 +217,13 @@ public:
         }
         void truncate(uint64_t n, std::function<void(fs_err)> cb) override
         {
+            // Past the largest file, as the storage's staging refuses it (storage_fs largest()): never held here
+            // either (fuzz_sftp: a SETSTAT of 12 GB asked this string for them).
+            if (n > b->max_bytes)
+            {
+                cb(fs_err::too_large);
+                return;
+            }
             bytes.resize(n, '\0');
             b->written.erase(key);
             cb(fs_err::ok);
