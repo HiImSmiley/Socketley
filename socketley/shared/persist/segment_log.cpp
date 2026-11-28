@@ -1227,6 +1227,16 @@ void log::end_of_turn(int64_t now_ms)
     if (m_offline || m_destroyed || in_flight())
         return;
     const bool always = m_opt.sync == sync_policy::always;
+    // Past the ring's bound of unwritten bytes, a log starts its writeback now, and one whose writeback runs waits.
+    if (!always && m_ring.dirty_limit && m_ring.dirty_out > m_ring.dirty_limit && !m_queued.empty())
+    {
+        maybe_writeback();
+        if (m_wb_busy)
+        {
+            ++m_ring.dirty_waits;
+            return;
+        }
+    }
     const bool sync_due = m_opt.sync == sync_policy::interval && !m_ring.syncs_by_fs() && m_written > m_synced &&
                           now_ms - m_last_sync_ms >= m_opt.flush_ms;
     if (m_queued.empty() && !sync_due)
@@ -1374,6 +1384,52 @@ void log::on_cqe(flight* f, io_request* req, int res)
         flight_done(f);
 }
 
+// What a log writes before it has it written back, past the ring's bound or not.
+static constexpr uint64_t writeback_piece = 4u << 20;
+
+void log::maybe_writeback()
+{
+    if (m_wb_busy || !m_wb_pending || !m_ring.room_runner || m_offline || m_destroyed || m_segs.empty())
+        return;
+    const bool over = m_ring.dirty_limit && m_ring.dirty_out > m_ring.dirty_limit;
+    if (m_wb_pending < writeback_piece && !over)
+        return;
+    // The active segment and the one before it, a segment that rolled since the last writeback included.
+    std::vector<int> fds;
+    for (size_t i = m_segs.size() >= 2 ? m_segs.size() - 2 : 0; i < m_segs.size(); ++i)
+        if (m_segs[i].fd >= 0)
+            if (const int fd = ::dup(m_segs[i].fd); fd >= 0)
+                fds.push_back(fd);
+    if (fds.empty())
+        return;
+    m_wb_busy = true;
+    m_wb_pending = 0;
+    const uint64_t covered = m_dirty;
+    ++m_ring.writebacks;
+    std::weak_ptr<bool> alive = m_alive;
+    m_ring.room_runner(
+        [fds] {
+            for (const int fd : fds)
+            {
+                ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+                ::close(fd);
+            }
+        },
+        [this, alive, covered] {
+            const auto a = alive.lock();
+            if (!a || !*a)
+                return;
+            // Everything written when it began is written back now (and what came after it, perhaps, counted next time).
+            const uint64_t done = std::min(covered, m_dirty);
+            m_dirty -= done;
+            m_ring.dirty_out -= std::min(done, m_ring.dirty_out);
+            m_wb_busy = false;
+            maybe_writeback();
+            if (needs_turn())
+                m_ring.want_turn(this);
+        });
+}
+
 void log::flight_done(flight* f)
 {
     std::unique_ptr<flight> done = std::move(m_flight);
@@ -1389,6 +1445,15 @@ void log::flight_done(flight* f)
         return;
     }
     const bool synced = !done->reqs.empty() && done->reqs.back().type == op_fsync;
+    if (!done->writes.empty() && m_opt.sync != sync_policy::always && m_ring.dirty_limit && m_ring.room_runner)
+    {
+        uint64_t bytes = 0;
+        for (const pending& w : done->writes)
+            bytes += w.len;
+        m_dirty += bytes;
+        m_wb_pending += bytes;
+        m_ring.dirty_out += bytes;
+    }
     if (!done->writes.empty())
     {
         m_written = done->end;
@@ -1423,6 +1488,7 @@ void log::flight_done(flight* f)
         destroy();
         return;
     }
+    maybe_writeback();
     plan_room();
     // What queued meanwhile goes in the next flight, and an interval's sync is still to come.
     if (needs_turn())
@@ -2259,6 +2325,8 @@ bool log::delete_before(int64_t offset)
 void log::destroy()
 {
     m_destroyed = true;
+    m_ring.dirty_out -= std::min(m_dirty, m_ring.dirty_out);
+    m_dirty = 0;
     if (m_room)
         m_room->stop.store(true, std::memory_order_relaxed);
     m_queued.clear();

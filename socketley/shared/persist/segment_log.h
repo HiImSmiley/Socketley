@@ -167,6 +167,17 @@ public:
     // Rooms not begun while the shard writes past room_rate_max a second (bounded by the disk, not the syncs).
     uint64_t rooms_skipped{0};
 
+    // Under never and interval: what this ring's logs wrote that is not yet known written back. A write through the
+    // ring is not held back by the kernel's dirty throttling as a write() is (its io-wq workers dirty the pages
+    // first), so under a cgroup's memory.max the page cache filled with dirty pages and the next charge, a socket's or
+    // a page's, was the OOM killer's. Each log has what it wrote written back on room_runner (sync_file_range), a
+    // piece at a time, or at once while the ring holds more than dirty_limit, and a log whose writeback runs starts
+    // no write until it is done while the ring is past the limit: its produces wait, and so do their producers.
+    // 0: no bound. dirty_waits counts the turns a log waited.
+    uint64_t dirty_limit{0};
+    uint64_t dirty_out{0};
+    uint64_t writebacks{0}, dirty_waits{0};
+
 private:
     uint64_t m_rate_now{0}, m_rate_last{0}, m_others{0};
     std::array<uint64_t, sustained_windows> m_window_rates{};
@@ -496,6 +507,11 @@ private:
     // Bytes a sync covered, as a moving average slow to rise (an eighth) and quick to fall (half), which decides how a
     // log's room is made.
     uint64_t m_sync_bytes_avg{0};
+    // Under never and interval (ring_owner::dirty_limit): written and not known written back, the part of it written
+    // since the last writeback began, and whether one runs.
+    uint64_t m_dirty{0}, m_wb_pending{0};
+    bool m_wb_busy{false};
+    void maybe_writeback();
     int64_t m_synced{0};
     // Up to here the log was compacted (the file cleaned-to); what is past it counts as dirty.
     int64_t m_cleaned_to{0};
