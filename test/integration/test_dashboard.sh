@@ -142,6 +142,7 @@ has "and its dialogs" "$(cat "$T/page.html")" "function modal("
 has "the edit dialog has the runtime's name to change" "$(cat "$T/page.html")" "d.name = n;"
 # The runtimes table says what each one costs the machine, beside its CPU.
 has "the runtimes table has a memory column" "$(cat "$T/page.html")" "'CPU', 'Memory'"
+has "a stream's group table has a lag column" "$(cat "$T/page.html")" "'Members', 'Generation', 'Lag'"
 has "filled from what the runtime costs, not its shards' resident memory added up" "$(cat "$T/page.html")" "human(r.memory_bytes"
 if command -v node >/dev/null 2>&1; then
     python3 -c "import re,sys; open(sys.argv[2],'w').write(re.search(r'<script>(.*)</script>', open(sys.argv[1]).read(), re.S).group(1))" "$T/page.html" "$T/page.js"
@@ -161,6 +162,18 @@ console.log([c.objects.v, c.buckets.v, c.mesh_links.v, c.max_bytes.v, c.shard_co
 EOF
     expect "the stats panel adds a counter over the shards, takes a whole copy once, folds nothing the tiles show, and groups by part" \
         "$(node "$T/read.js" 2>&1)" "10|3|1|0|3|shard|commits sent|true|false|false|false|2|cpus=max pids=7,8"
+    # A stream's group table: each group's lag from the stream's stats, its records summed over topics and shards and
+    # its time the longest; none for a group the stats do not name.
+    python3 -c "
+import re,sys; print(re.search(r'^function groupLag\(.*?^}$', open(sys.argv[1]).read(), re.M | re.S).group(0))" "$T/page.js" > "$T/lag.js"
+    cat >> "$T/lag.js" <<'EOF'
+const st = 'name:s\n[shard 0]\ngroup_lag.g1/t:8\ngroup_lag_seconds.g1/t:4\ngroup_lag.g2/t:1\n'
+  + '[shard 1]\ngroup_lag.g1/u:5\ngroup_lag_seconds.g1/u:9\ngroup_lag_seconds.g2/t:0\n';
+const a = groupLag(st, 'g1'), b = groupLag(st, 'g2'), c = groupLag(st, 'g3');
+console.log([a.records, a.secs, b.records, b.secs, c].join('|'));
+EOF
+    expect "a stream's group table reads each group's lag from its stats: records summed, the longest time, none unnamed" \
+        "$(node "$T/lag.js" 2>&1)" "13|9|1|0|"
     # The names each runtime is opened by, read from an entrance's routes as the page reads them.
     python3 -c "
 import re,sys; print(re.search(r'^function hostsOf\(.*?^}$', open(sys.argv[1]).read(), re.M | re.S).group(0))" "$T/page.js" > "$T/hosts.js"

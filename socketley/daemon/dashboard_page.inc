@@ -1098,6 +1098,8 @@ async function streamDlg(r, what) {
   };
   const x = await run('stream', r.name, what);
   const rows = x.code ? [] : (x.out || '').split('\n').filter(Boolean).map(fields);
+  // Each group's lag from the stream's stats (group_lag.<group>/<topic>, group_lag_seconds.<group>/<topic>).
+  const lagText = what === 'groups' ? ((await run('stats', r.name).catch(() => ({}))).out || '') : '';
   const T = el('table', { class: 'mtbl' });
   if (what === 'topics') {
     T.append(el('tr', {}, ...['Topic', 'Partitions', 'Size', 'Keeps'].map(t => el('th', { text: t }))));
@@ -1107,14 +1109,30 @@ async function streamDlg(r, what) {
         el('td', { text: bytes(t.bytes) }), el('td', { text: ms(t['retention.ms']) })));
     if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The topics could not be read').trim() : 'No topic yet: a client makes one with CreateTopics, or socketley ' + r.name + ' topic create <name>.' })));
   } else {
-    T.append(el('tr', {}, ...['Group', 'State', 'Members', 'Generation'].map(t => el('th', { text: t }))));
-    for (const g of rows)
+    T.append(el('tr', {}, ...['Group', 'State', 'Members', 'Generation', 'Lag'].map(t => el('th', { text: t }))));
+    for (const g of rows) {
+      const lag = groupLag(lagText, g.name);
       T.append(el('tr', { style: 'cursor:pointer', onclick: () => detail(['group', 'show'], g.name) },
         el('td', { class: 'w' }, el('b', { text: g.name })), el('td', { text: g.state || '' }),
-        el('td', { text: g.members || '0' }), el('td', { text: g.generation || '' })));
-    if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The groups could not be read').trim() : 'No consumer group has joined or committed yet.' })));
+        el('td', { text: g.members || '0' }), el('td', { text: g.generation || '' }),
+        el('td', { text: lag ? lag.records + ' records, ' + lag.secs + ' s' : '' })));
+    }
+    if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '5', text: x.code ? (x.out || 'The groups could not be read').trim() : 'No consumer group has joined or committed yet.' })));
   }
   body.append(T);
+}
+
+// A consumer group's lag in a stream's stats text: the records behind summed over its topics and shards, and the
+// longest time behind, in seconds; null when the stats name the group nowhere (it has committed nothing yet).
+function groupLag(stats, group) {
+  let records = 0, secs = 0, seen = false;
+  for (const l of stats.split('\n')) {
+    const m = /^group_lag(_seconds)?\.(.+)\/[^/:]+:(-?\d+)$/.exec(l);
+    if (!m || m[2] !== group) continue;
+    seen = true;
+    if (m[1]) secs = Math.max(secs, +m[3]); else records += +m[3];
+  }
+  return seen ? { records, secs } : null;
 }
 
 // A stream verb's text, read only: its ACL rules, routes, tier, mirrors, share groups or nodes.
