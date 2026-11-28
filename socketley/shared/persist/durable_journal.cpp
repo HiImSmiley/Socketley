@@ -27,6 +27,14 @@ void sync_dir(const std::string& dir)
 
 }   // namespace
 
+durable_journal::durable_journal()
+{
+    m_sync.set_ready([this] { return m_io && m_journal.is_open(); });
+    // A sync the disk refused begins no other: the journal takes nothing more.
+    m_sync.set_again_after_failure(false);
+    m_sync.set_settle([this](bool ok) { return settle(ok); });
+}
+
 struct durable_journal::compaction
 {
     uint64_t gen{0};
@@ -84,17 +92,14 @@ void durable_journal::note_journal()
 void durable_journal::close()
 {
     ++m_gen;
-    auto waiting = std::move(m_waiting);
-    m_waiting.clear();
-    for (auto& [seq, then] : waiting)
-        then(false);
-    if (m_loop && m_syncing)
+    const bool syncing = m_sync.running();
+    m_sync.reset();
+    if (m_loop && syncing)
         m_loop->close_fd(m_journal.release());
     m_journal.close();
     if (m_compacting && m_source.end)
         m_source.end();
-    m_syncing = false;
-    m_committed = m_synced = m_syncing_upto = m_synced_old = m_compact_from = 0;
+    m_compact_from = 0;
     m_broken = false;
     m_compacting = false;
     m_tail.clear();
@@ -139,15 +144,14 @@ bool durable_journal::commit_many(const std::vector<std::string>& records, const
     if (m_compacting)
         m_tail.insert(m_tail.end(), records.begin(), records.end());
     m_records += records.size();
-    ++m_committed;
+    m_sync.changed();
     if (!m_io)
     {
         // No ring to sync through: the commit's own.
         const bool ok = ::fdatasync(m_journal.fd()) == 0;
         if (ok)
             m_journal_end = m_flushed_end;
-        m_syncing_upto = m_committed;
-        synced(ok);
+        m_sync.ran(ok);
         if (!ok)
         {
             why = "the change could not be written to the disk";
@@ -156,85 +160,64 @@ bool durable_journal::commit_many(const std::vector<std::string>& records, const
         return true;
     }
     if (!m_lazy)
-        sync_next();
+        m_sync.sync_soon();
     return true;
 }
 
 bool durable_journal::sync_now()
 {
-    if (!m_journal.is_open() || m_synced >= m_committed)
+    if (!m_journal.is_open() || !m_sync.pending())
         return !m_broken;
     return ::fdatasync(m_journal.fd()) == 0;
 }
 
 void durable_journal::when_durable(std::function<void(bool)> then)
 {
-    if (m_synced >= m_committed)
+    if (!m_sync.pending())
     {
         then(!m_broken);
         return;
     }
-    m_waiting.emplace_back(m_committed, std::move(then));
-    sync_next();
+    m_sync.when_synced(std::move(then));
 }
 
-void durable_journal::sync_next()
+void durable_journal::start_sync(std::function<void(bool)> done)
 {
-    if (m_syncing || !m_io || m_synced >= m_committed || !m_journal.is_open())
-        return;
-    m_syncing = true;
-    m_syncing_upto = m_committed;
     const uint64_t end = m_flushed_end;
     const uint64_t gen = m_gen;
-    if (!m_io->sync(m_journal.fd(), true, [this, end, gen](int64_t res) {
+    if (!m_io->sync(m_journal.fd(), true, [this, end, gen, done](int64_t res) {
             if (gen != m_gen)
                 return;
-            m_syncing = false;
             if (res >= 0)
                 m_journal_end = end;
-            synced(res >= 0);
+            done(res >= 0);
         }))
-    {
-        m_syncing = false;
-        synced(false);
-    }
+        done(false);
 }
 
-void durable_journal::synced(bool ok)
+bool durable_journal::settle(bool ok)
 {
-    if (ok)
-        m_synced_old = m_syncing_upto;
-    else
+    if (!ok)
+    {
         m_broken = true;
-    m_synced = m_compacting ? std::min(m_synced_old, m_compact_from) : m_synced_old;
+        return false;
+    }
     // A compaction's fresh journal goes in once no sync names the old one.
-    if (ok && m_compact_ready && !m_syncing)
+    if (m_compact_ready && !m_sync.running())
     {
         auto job = std::move(m_compact_ready);
         compact_step(job, 7);
-        // A fresh journal that would not go in has answered every waiter, refused; else this sync's are answered below.
-        ok = !m_broken;
+        // A fresh journal that would not go in has answered every waiter, refused; else this sync's are answered next.
+        return !m_broken;
     }
-    else if (ok && !m_compacting && m_compact_after && m_records >= m_compact_after)
+    if (!m_compacting && m_compact_after && m_records >= m_compact_after)
         compact_async();
-    std::vector<std::pair<uint64_t, std::function<void(bool)>>> due;
-    for (auto it = m_waiting.begin(); it != m_waiting.end();)
-        if (!ok || it->first <= m_synced)
-        {
-            due.push_back(std::move(*it));
-            it = m_waiting.erase(it);
-        }
-        else
-            ++it;
-    for (auto& [seq, then] : due)
-        then(ok);
-    if (ok)
-        sync_next();
+    return true;
 }
 
 bool durable_journal::compact(std::string& why)
 {
-    if (m_compacting || m_syncing)
+    if (m_compacting || m_sync.running())
     {
         why = "a compaction or a sync is under way";
         return false;
@@ -278,7 +261,8 @@ void durable_journal::compact_async()
         m_source.begin();
     job->text = m_source.header;
     m_compacting = true;
-    m_compact_from = m_committed;
+    m_compact_from = m_sync.changes();
+    m_sync.hold(m_compact_from);
     m_tail.clear();
     compact_step(job, 0);
 }
@@ -416,7 +400,7 @@ void durable_journal::compact_step(const std::shared_ptr<compaction>& job, int s
         }
         case 7:
             // Taken on the loop once no sync names the old journal, which the rename has unlinked.
-            if (m_syncing)
+            if (m_sync.running())
             {
                 m_compact_ready = job;
                 return;
@@ -471,18 +455,18 @@ void durable_journal::compact_done(const std::shared_ptr<compaction>& job, bool 
     }
     m_compacting = false;
     m_tail.clear();
+    m_sync.unhold();
     if (m_broken)
     {
-        synced(false);
+        m_sync.fail();
         return;
     }
     // Where it went in, what was committed before it began is in the snapshot, and what came after is in the fresh
     // journal, on the disk once the next sync, of the fresh one, says so; where it failed, the old journal's syncs
     // stand as they were.
     if (ok)
-        m_synced_old = m_compact_from;
-    m_synced = m_synced_old;
-    sync_next();
+        m_sync.set_synced(m_compact_from);
+    m_sync.sync_soon();
 }
 
 }   // namespace socketley

@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "group_sync.h"
 #include "mutation_journal.h"
 
 class event_loop;
@@ -40,7 +41,7 @@ public:
         std::function<std::string()> whole;
     };
 
-    durable_journal() = default;
+    durable_journal();
     ~durable_journal();
     durable_journal(const durable_journal&) = delete;
     durable_journal& operator=(const durable_journal&) = delete;
@@ -85,15 +86,16 @@ public:
     // or never): a waiter's sync, sync_soon or sync_now puts them there.
     void set_lazy(bool lazy) { m_lazy = lazy; }
     // A sync of what is committed begun now, through the ring, waited for by no one.
-    void sync_soon() { sync_next(); }
+    void sync_soon() { m_sync.sync_soon(); }
     // What is committed synced before this returns, for a stop; false where the disk refused it.
     bool sync_now();
 
 private:
     struct compaction;
     void note_journal();
-    void sync_next();
-    void synced(bool ok);
+    // group_sync's sync, of the journal on the ring; and what a sync done does before its waiters are answered.
+    void start_sync(std::function<void(bool)> done);
+    bool settle(bool ok);
     void compact_async();
     void compact_step(const std::shared_ptr<compaction>& job, int step);
     void compact_done(const std::shared_ptr<compaction>& job, bool ok);
@@ -109,19 +111,15 @@ private:
     uint64_t m_journal_end{0};
     // Bumped by close(), so a sync that ends after it finds the journal it was made for gone.
     uint64_t m_gen{0};
-    uint64_t m_committed{0};
-    uint64_t m_synced{0};
-    uint64_t m_syncing_upto{0};
+    // The group commit: one sync of the journal at a time, the commits made meanwhile in the next.
+    persist::group_sync m_sync{[this](std::function<void(bool)> done) { start_sync(std::move(done)); }};
     uint64_t m_flushed_end{0};
-    bool m_syncing{false};
     bool m_broken{false};
     bool m_lazy{false};
-    std::vector<std::pair<uint64_t, std::function<void(bool)>>> m_waiting;
-    // A compaction under way: the commits made since it began, and the one durable point its waiters stop at until
-    // the fresh journal that holds them is on the disk -- the old one is unlinked by the rename.
+    // A compaction under way: the commits made since it began, and the one durable point its waiters stop at (the
+    // sync's hold) until the fresh journal that holds them is on the disk -- the old one is unlinked by the rename.
     bool m_compacting{false};
     uint64_t m_compact_from{0};
-    uint64_t m_synced_old{0};
     std::vector<std::string> m_tail;
     std::shared_ptr<compaction> m_compact_ready;
 };

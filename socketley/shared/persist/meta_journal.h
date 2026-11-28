@@ -1,8 +1,8 @@
 #pragma once
 // A journal whose changes are answered once they are on the disk, without the loop ever waiting for the disk: records
 // go to the file at once (the page cache: a dead process loses nothing), and one fdatasync on the ring covers every
-// change made since the last one began -- a group commit, as the idp's accounts commit (idp_accounts.cpp), lifted so
-// the stream's metadata and others share it. A bare mutation_journal syncs on the loop (mutation_journal::sync).
+// change made since the last one began -- a group commit (group_sync.h, the core durable_journal and the storage's
+// name syncs share), so the stream's metadata and others share it. A bare mutation_journal syncs on the loop (mutation_journal::sync).
 //
 // Compaction writes the state as a snapshot of records beside the journal, syncs that on the ring and renames it in;
 // records committed meanwhile go to the old journal and are written again behind the snapshot before the rename, so
@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "group_sync.h"
 #include "mutation_journal.h"
 #include "../loop/file_io.h"
 
@@ -31,7 +32,12 @@ class meta_journal
 public:
     using apply_fn = std::function<void(std::string_view)>;
 
-    meta_journal() = default;
+    meta_journal()
+    {
+        // A sync goes through the ring, of the file open now, once the directory holds a compaction's rename; one
+        // the ring would not take begins no other until the next commit or waiter.
+        m_sync.set_ready([this] { return m_io && m_file.is_open() && !m_dir_pending && !m_refused; });
+    }
     meta_journal(const meta_journal&) = delete;
     meta_journal& operator=(const meta_journal&) = delete;
     ~meta_journal() { close(); }
@@ -108,29 +114,30 @@ public:
         if (m_compacting)
             m_tail.insert(m_tail.end(), records.begin(), records.end());
         m_records += records.size();
-        ++m_committed;
+        m_sync.changed();
         if (!m_io)
         {
             const bool ok = ::fdatasync(m_file.fd()) == 0;
-            m_synced = m_committed;
+            m_sync.set_synced(m_sync.changes());
             if (!ok)
                 m_broken = true;
-            answer(ok);
+            m_sync.ran(ok);
             if (!ok)
                 why = "the change could not be synced to the disk";
             return ok;
         }
-        sync_next();
+        m_refused = false;
+        m_sync.sync_soon();
         return true;
     }
 
     // `then(ok)` once everything committed so far is on the disk, or the disk refused it.
     void when_durable(std::function<void(bool)> then)
     {
-        if (m_synced >= m_committed)
+        if (!m_sync.pending())
             return then(!m_broken);
-        m_waiting.emplace_back(m_committed, std::move(then));
-        sync_next();
+        m_refused = false;
+        m_sync.when_synced(std::move(then));
     }
 
     // The journal replaced by `snapshot`, records that rebuild the state as it is now: written beside it, synced on
@@ -177,54 +184,33 @@ public:
         m_file.close();
         m_compacting = false;
         m_tail.clear();
-        answer(false);
-        m_committed = m_synced = 0;
-        m_syncing = false;
         m_dir_pending = false;
+        m_refused = false;
+        m_sync.reset();
         m_broken = false;
     }
 
 private:
-    void sync_next()
+    // group_sync's sync: an fdatasync of the journal on the ring.
+    void start_sync(std::function<void(bool)> done)
     {
-        if (m_syncing || m_dir_pending || !m_io || m_synced >= m_committed || !m_file.is_open())
-            return;
-        m_syncing = true;
-        const uint64_t upto = m_committed;
         const uint64_t gen = m_gen, file = m_file_gen;
-        if (!m_io->sync(m_file.fd(), true, [this, upto, gen, file](int64_t res) {
+        if (!m_io->sync(m_file.fd(), true, [this, done, gen, file](int64_t res) {
                 if (gen != m_gen)
                     return;
-                m_syncing = false;
                 // A sync of the journal a compaction since replaced proves nothing of the file that holds the records
                 // now: the next one covers them.
                 if (file != m_file_gen)
-                    return sync_next();
-                if (res >= 0)
-                    m_synced = std::max(m_synced, upto);
-                else
+                    return m_sync.again();
+                if (res < 0)
                     m_broken = true;
-                answer(res >= 0);
-                sync_next();
+                done(res >= 0);
             }))
         {
-            m_syncing = false;
             m_broken = true;
-            answer(false);
+            m_refused = true;
+            done(false);
         }
-    }
-
-    // Waiters whose commits are synced answered, or every one when the disk refused.
-    void answer(bool ok)
-    {
-        std::vector<std::function<void(bool)>> due;
-        while (!m_waiting.empty() && (!ok || m_waiting.front().first <= m_synced))
-        {
-            due.push_back(std::move(m_waiting.front().second));
-            m_waiting.pop_front();
-        }
-        for (auto& f : due)
-            f(ok);
     }
 
     void finish_compaction(mutation_journal& next, const std::string& fresh, bool synced, uint64_t snap)
@@ -257,7 +243,7 @@ private:
         if (!m_file.open_append(m_path, m_owner))
         {
             m_broken = true;
-            answer(false);
+            m_sync.fail();
             return;
         }
         next.close();
@@ -276,15 +262,15 @@ private:
             if (res < 0)
             {
                 m_broken = true;
-                return answer(false);
+                return m_sync.fail();
             }
-            sync_next();
+            m_sync.sync_soon();
         });
         if (!m_dir_pending)
         {
             if (dfd >= 0)
                 ::close(dfd);
-            sync_next();
+            m_sync.sync_soon();
         }
     }
 
@@ -292,13 +278,13 @@ private:
     file_io* m_io{nullptr};
     mutation_journal m_file;
     uint64_t m_records{0};
-    uint64_t m_committed{0}, m_synced{0};
-    bool m_syncing{false};
+    persist::group_sync m_sync{[this](std::function<void(bool)> done) { start_sync(std::move(done)); }};
     bool m_broken{false};
     bool m_compacting{false};
     bool m_dir_pending{false};
+    // The ring refused a sync: none is begun again until the next commit or waiter asks.
+    bool m_refused{false};
     std::vector<std::string> m_tail;
-    std::deque<std::pair<uint64_t, std::function<void(bool)>>> m_waiting;
     // Moves on close, so a completion for a journal since closed or reopened does nothing; and when a compaction
     // swaps the file, so a sync of the old one is not taken for the new.
     uint64_t m_gen{0};

@@ -498,3 +498,78 @@ TEST_CASE("group_sync answers every waiter false when the sync fails, and syncs 
     started[1](true);
     CHECK_FALSE(g.pending());
 }
+
+TEST_CASE("group_sync: a hold stops the answers where it is while the syncs go on, and set_synced moves the mark")
+{
+    std::vector<std::function<void(bool)>> started;
+    socketley::persist::group_sync g([&](std::function<void(bool)> done) { started.push_back(std::move(done)); });
+    g.changed();                    // 1: before the hold
+    g.hold(1);
+    g.changed();                    // 2: after it
+    int a1 = 0, a2 = 0;
+    g.when_synced([&](bool ok) { CHECK(ok); ++a2; });
+    REQUIRE(started.size() == 1);
+    started[0](true);               // reaches 2, the answers stop at 1
+    CHECK(a2 == 0);
+    CHECK(g.synced_raw() == 2);
+    CHECK(g.synced() == 1);
+    CHECK(g.pending());
+    // Held, a sync begins again for what it holds back (durable_journal's syncs while it compacts).
+    REQUIRE(started.size() == 2);
+    g.when_synced([&](bool ok) { CHECK(ok); ++a1; });
+    // The compaction's end: the mark where the snapshot holds it, the hold gone; the next sync answers.
+    g.set_synced(1);
+    g.unhold();
+    started[1](true);
+    CHECK(a2 == 1);
+    CHECK(a1 == 1);
+    CHECK_FALSE(g.pending());
+}
+
+TEST_CASE("group_sync: settle may refuse a sync's answers, ready holds a sync back, again begins another")
+{
+    std::vector<std::function<void(bool)>> started;
+    socketley::persist::group_sync g([&](std::function<void(bool)> done) { started.push_back(std::move(done)); });
+    bool ready = false, refuse = true;
+    g.set_ready([&] { return ready; });
+    g.set_settle([&](bool ok) { return ok && !refuse; });
+    g.changed();
+    int ok_n = 0, bad_n = 0;
+    g.when_synced([&](bool ok) { ok ? ++ok_n : ++bad_n; });
+    CHECK(started.empty());         // not ready
+    ready = true;
+    g.sync_soon();
+    REQUIRE(started.size() == 1);
+    g.again();                      // came to nothing: another begun, the waiter still waiting
+    REQUIRE(started.size() == 2);
+    CHECK(ok_n + bad_n == 0);
+    started[1](true);               // settle refuses it
+    CHECK(bad_n == 1);
+}
+
+TEST_CASE("group_sync: without again_after_failure a failed sync begins no next; reset forgets one under way")
+{
+    std::vector<std::function<void(bool)>> started;
+    socketley::persist::group_sync g([&](std::function<void(bool)> done) { started.push_back(std::move(done)); });
+    g.set_again_after_failure(false);
+    g.changed();
+    g.sync_soon();
+    REQUIRE(started.size() == 1);
+    g.changed();
+    started[0](false);
+    CHECK(started.size() == 1);     // nothing begun after the failure
+    g.sync_soon();
+    REQUIRE(started.size() == 2);
+    int answered = 0;
+    g.when_synced([&](bool ok) { CHECK_FALSE(ok); ++answered; });
+    g.reset();                      // answered false, counts from zero
+    CHECK(answered == 1);
+    CHECK_FALSE(g.pending());
+    started[1](true);               // the old sync's end changes nothing
+    CHECK(g.synced_raw() == 0);
+    CHECK_FALSE(g.running());
+    // ran: a sync the owner made itself.
+    g.changed();
+    g.ran(true);
+    CHECK_FALSE(g.pending());
+}
