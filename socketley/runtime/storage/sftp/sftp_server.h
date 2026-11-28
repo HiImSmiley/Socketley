@@ -36,6 +36,7 @@ public:
     void data(std::string_view bytes) override;
     void eof() override;
     bool busy() const override { return m_queue.size() >= max_queued || m_out.pending() > max_unsent; }
+    bool owes() const override { return !m_ended && (m_running || !m_queue.empty()); }
     void drained() override;
 
     static constexpr uint32_t max_packet = 256u << 10;

@@ -44,6 +44,9 @@ public:
     // A control port on `host` (every address of both families with none), TLS from its first byte with `implicit`;
     // false with `why` when it cannot be had.
     bool listen(const std::string& host, uint16_t port, bool implicit, std::string& why);
+    // A stop's first part: no connection taken from here on, and each closed once it owes its client no answer;
+    // how many are still open (storage_run::stop drains them so).
+    size_t drain_step();
     void stop();
     bool drained() const;
     void on_cqe(struct io_uring_cqe* cqe) override;

@@ -388,6 +388,11 @@ void storage_run::sftp_stop()
         m_sftp->port->stop();
 }
 
+size_t storage_run::sftp_drain_step()
+{
+    return m_sftp && m_sftp->port ? m_sftp->port->drain_step() : 0;
+}
+
 size_t storage_run::sftp_connections() const
 {
     return m_sftp && m_sftp->port ? m_sftp->port->connections() : 0;

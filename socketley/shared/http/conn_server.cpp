@@ -318,6 +318,18 @@ void conn_server::stop_accepting()
         }
 }
 
+size_t conn_server::close_answered()
+{
+    stop_accepting();
+    std::vector<std::shared_ptr<server_conn>> done;
+    for (auto& [id, c] : m_conns)
+        if (!c->dead && c->unsent() == 0 && !m_hooks.owes_answer(*c))
+            done.push_back(c);
+    for (auto& c : done)
+        close_conn(c);
+    return m_conns.size();
+}
+
 void conn_server::on_loop_turn()
 {
     std::erase_if(m_given, [this](int fd)

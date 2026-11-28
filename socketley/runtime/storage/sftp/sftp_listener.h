@@ -35,6 +35,9 @@ public:
     ~listener() override;
 
     bool listen(const std::string& host, uint16_t port, std::string& why);
+    // A stop's first part: no connection taken from here on, and each closed once it owes its client no answer;
+    // how many are still open (storage_run::stop drains them so).
+    size_t drain_step();
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
@@ -55,6 +58,7 @@ public:
     void accepted(const std::shared_ptr<http::server_conn>& c) override;
     void closing(const std::shared_ptr<http::server_conn>& c) override;
     bool exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
+    bool owes_answer(const http::server_conn& c) const override;
 
 private:
     struct session;

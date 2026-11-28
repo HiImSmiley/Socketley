@@ -2235,6 +2235,17 @@ bool listener::listen(const std::string& host, uint16_t port, bool implicit, std
     return true;
 }
 
+size_t listener::drain_step()
+{
+    // The control connections: one at work on a command (a transfer among them) answers it first.
+    size_t open = 0;
+    for (auto& s : m->controls)
+        open += s->srv.close_answered();
+    for (auto& p : m->passives)
+        p->srv.stop_accepting();
+    return open;
+}
+
 void listener::stop()
 {
     m->stopped = true;

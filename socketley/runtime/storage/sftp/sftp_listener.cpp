@@ -82,6 +82,11 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
     return true;
 }
 
+size_t listener::drain_step()
+{
+    return m_server.close_answered();
+}
+
 void listener::stop()
 {
     m_server.stop();
@@ -252,6 +257,13 @@ void listener::closing(const std::shared_ptr<http::server_conn>& sc)
     if (c->ssh)
         c->ssh->channels.reset();
     c->ssh.reset();
+}
+
+bool listener::owes_answer(const http::server_conn& c) const
+{
+    // An SFTP request at work, or bytes of a channel still to go (connection_layer::owes).
+    const auto* s = static_cast<const conn*>(&c);
+    return s->ssh && s->ssh->channels && s->ssh->channels->owes();
 }
 
 bool listener::exchange_of(const http::server_conn&, bool&, bool&) const

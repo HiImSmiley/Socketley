@@ -252,6 +252,11 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
     return true;
 }
 
+size_t listener::drain_step()
+{
+    return m_server.close_answered();
+}
+
 void listener::stop()
 {
     if (m_box)

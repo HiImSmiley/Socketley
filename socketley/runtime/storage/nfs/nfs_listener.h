@@ -36,6 +36,9 @@ public:
     // One shard of `shards`, taking connections at `path_of(shard)` and handing others to theirs.
     bool listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
                          std::string& why);
+    // A stop's first part: no connection taken from here on, and each closed once it owes its client no answer;
+    // how many are still open (storage_run::stop drains them so).
+    size_t drain_step();
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }

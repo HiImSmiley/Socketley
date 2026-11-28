@@ -757,6 +757,7 @@ public:
     void sftp_host_cert();
     void sftp_turn();
     void sftp_stop();
+    size_t sftp_drain_step();
     size_t sftp_connections() const;
     // --ftp's and --ftps's ports, on shard 0.
     bool ftp_start(std::string& err);
@@ -780,6 +781,7 @@ public:
     void on_cqe(struct io_uring_cqe* cqe) override;
 
     // Everything is closed and the run is left for the loop to finish with.
+    void drain_answers();
     void stop();
     // Nothing is owed to this run any more, so it can be freed.
     bool drained() const;

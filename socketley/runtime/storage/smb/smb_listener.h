@@ -38,6 +38,9 @@ public:
     // that comes back for its durable handles too -- is served by one shard. false with `why` when it cannot be had.
     bool listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
                          std::string& why);
+    // A stop's first part: no connection taken from here on, and each closed once it owes its client no answer;
+    // how many are still open (storage_run::stop drains them so).
+    size_t drain_step();
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     // Told of each connection taken, so the worker's sweep, which closes the silent ones, runs while there are any.

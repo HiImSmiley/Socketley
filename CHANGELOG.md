@@ -221,6 +221,9 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- A storage that is stopped answers what its clients are waiting for before it closes their connections, up to
+  1.5 s: an SMB FLUSH, an NFS or SFTP request, an FTP command, an HTTP request under way; it closed them at once,
+  and Linux's cifs then failed the program's fsync (EAGAIN, or EBADF after the restart).
 - Network drives: a file one client writes and another renames, their connections on two shards of the storage,
   is renamed with its bytes, and the writer's later writes and close land under the new name; the old name came
   back with the bytes at the writer's close.

@@ -814,6 +814,43 @@ void storage_run::on_turn()
         m_wsd->on_loop_turn();
 }
 
+// A stop answers what its clients wait for before it closes them: no connection taken from here on, each drive's
+// connection closed as soon as it owes its client nothing (an SMB FLUSH at work answered first: cifs.ko answered a
+// FLUSH the server went away under EAGAIN, or sent it again with a handle the restart had closed), and an HTTP one
+// resting between requests; within stop_answer_bound, after which the rest is closed as before.
+void storage_run::drain_answers()
+{
+    if (m_listen_fd >= 0)
+    {
+        ::shutdown(m_listen_fd, SHUT_RDWR);
+        m_loop.close_fd(m_listen_fd);
+        m_listen_fd = -1;
+    }
+    const auto give_up = std::chrono::steady_clock::now() + stop_answer_bound;
+    for (;;)
+    {
+        size_t open = (m_smb ? m_smb->drain_step() : 0) + (m_nfs ? m_nfs->drain_step() : 0) + sftp_drain_step() +
+                      (m_ftp ? m_ftp->drain_step() : 0);
+        std::vector<std::shared_ptr<conn>> resting;
+        for (auto& [id, c] : m_conns)
+            if (!c->dead && c->ph == phase::head && !c->wr_pending && c->in.empty() && !c->stream())
+                resting.push_back(c);
+        for (auto& c : resting)
+            close_conn(c);
+        open += m_conns.size();
+        if (open == 0 || std::chrono::steady_clock::now() >= give_up)
+            return;
+        m_loop.poll_completions(10);
+        if (m_smb)
+            m_smb->on_loop_turn();
+        if (m_nfs)
+            m_nfs->on_loop_turn();
+        sftp_turn();
+        if (m_ftp)
+            m_ftp->on_loop_turn();
+    }
+}
+
 void storage_run::stop()
 {
     if (m_stopped)
@@ -828,6 +865,7 @@ void storage_run::stop()
         d->abort();
     m_log_deliveries.clear();
 
+    drain_answers();
     h3_stop();
     if (m_smb)
         m_smb->stop();

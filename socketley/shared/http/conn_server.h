@@ -180,6 +180,13 @@ public:
         (void)half_closed, (void)answer_owed;
         return false;
     }
+    // Whether the connection's client is still owed an answer, which a stopping runtime gives before it closes it
+    // (conn_server::close_answered); by default what exchange_of says, and nothing for a runtime that does not say.
+    virtual bool owes_answer(const server_conn& c) const
+    {
+        bool half = false, owed = false;
+        return exchange_of(c, half, owed) && owed;
+    }
 };
 
 // take_request() for the request at the front of `c.in`: one whose head is whole and whose body is not is shown to
@@ -269,6 +276,9 @@ public:
     void stop();
     // Stops accepting and keeps the connections it has: a port made for one connection (FTP's passive one).
     void stop_accepting();
+    // A stop's first part (storage_run::stop): no connection accepted from here on, and every one that owes its client
+    // no answer (conn_hooks::owes_answer) and has nothing left to send closed; how many are still open.
+    size_t close_answered();
     bool listening() const { return m_listen_fd >= 0 || m_listen6_fd >= 0; }
 
     // True when the completion was one of this server's, and it is taken; the owner's own requests go first.

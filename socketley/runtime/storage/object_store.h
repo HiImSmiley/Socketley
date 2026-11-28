@@ -376,6 +376,9 @@ struct store_options
 
 // How long a stop lets the store's writes finish before it gives up on a clean marker, inside the daemon's two-second startup bound together with the wait below.
 inline constexpr std::chrono::milliseconds stop_drain_bound{1000};
+// How long a stop answers what its clients' connections still wait for before it closes them (storage_run::drain_answers):
+// within the 3 s the daemon's stop waits for a worker, with the store's drain after it.
+inline constexpr std::chrono::milliseconds stop_answer_bound{1500};
 // How long an open waits, in all, for the processes before it on its shard or under another shard count to finish their stops.
 inline constexpr std::chrono::milliseconds dir_lock_wait{1500};
 

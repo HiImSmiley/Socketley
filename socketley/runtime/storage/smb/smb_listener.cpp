@@ -603,6 +603,11 @@ bool listener::route(const std::shared_ptr<http::server_conn>& sc)
     return true;
 }
 
+size_t listener::drain_step()
+{
+    return m_server.close_answered() + (m_relay ? m_relay->close_answered() : 0);
+}
+
 void listener::stop()
 {
     if (m_box)

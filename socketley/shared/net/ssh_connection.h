@@ -45,6 +45,9 @@ public:
     virtual bool busy() const { return false; }
     // The client's window took what was waiting, down below a MiB: a program that sends a lot sends more now.
     virtual void drained() {}
+    // Whether a request the client sent is still to be answered (an SFTP request at work): a runtime that stops
+    // lets the channel answer it before the connection closes.
+    virtual bool owes() const { return false; }
 };
 
 class connection_layer
@@ -61,6 +64,14 @@ public:
     // Windows given back where a program has caught up; called when a busy program has done some work.
     void pump();
     size_t channels() const { return m_channels.size(); }
+    // Whether a channel's program owes its client an answer (channel_app::owes), or has bytes waiting to go.
+    bool owes() const
+    {
+        for (const auto& [id, ch] : m_channels)
+            if ((ch.app && ch.app->owes()) || !ch.waiting.empty() || !ch.waiting_err.empty())
+                return true;
+        return false;
+    }
 
 private:
     friend class channel_out;
