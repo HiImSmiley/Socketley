@@ -90,6 +90,15 @@ Three more come with the fleet:
 
 ### Fixed
 
+- a stream's transactional producer under `transaction.version` 2 begins at sequence 0 at the epoch an EndTxn
+  raised, as Kafka holds it: a later batch was taken first when the one before was refused while the coordinator
+  still wrote its markers, and that one was then out of order for ever, the transaction's commit waiting until
+  EndTxn timed out. After a restart the raised epoch's next transaction was refused as out of order, or, for one
+  record, answered as a duplicate of the epoch before's batch and dropped;
+- a stream under a cgroup's `memory.max` (`--memory`, or the unit or scope it runs in) at `--fsync never` or
+  `interval` was killed by the kernel when its page cache filled the cgroup with dirty pages: each shard now has
+  what it writes written back as it goes and holds its writes past half the `memory.max`, split over the shards
+  (`stats`: `log_dirty_limit`, `log_writebacks`, `log_dirty_waits`);
 - a stream's REST Proxy v2 (`--web`) answers as Confluent's: a topic with every setting in effect, its partitions
   listed and one of them by number, a partition's beginning and end offsets, a consumer instance's committed offsets;
   a JSON record's key or value that is a JSON string or number read back as it is (it came quoted again), with the
@@ -1236,6 +1245,11 @@ Three more come with the fleet:
 
 ### Changed
 
+- a stream reads a producer's next requests while the ones before wait for their sync (8 MiB a connection, 16 MiB a
+  shard), while a partition of the shard syncs every write: they go into the next sync together, where every sync
+  carried one request; and under `--fsync always` each partition writes its recovery point every 10 s, so a start
+  after a crash reads what lies below it by its batch headers alone (a partition of 400 MB never rolled read all of
+  it with its CRC);
 - without `--acl`, a Kafka Streams group may delete what it has committed past of its own repartition topics
   (DeleteRecords, as Kafka Streams does every `repartition.purge.interval.ms`), where only an admin account could and
   those topics grew without end: asked by a login a member of the group has, from its address, of a topic named

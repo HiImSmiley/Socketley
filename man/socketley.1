@@ -23511,6 +23511,37 @@ gives
 and
 .B log_stream_write_rate
 (bytes a second, the shard's and all the shards' together).
+While a partition of a shard syncs every write
+.RB ( always ,
+or a topic's
+.BR flush.messages=1 ),
+a producer's next requests are read while the ones before wait for their sync,
+up to 8 MiB a connection and 16 MiB a shard, so they go into the next sync
+together.
+Under
+.BR always ,
+each partition writes its recovery point every 10 seconds; after a crash the
+start reads what lies below it by its batch headers alone, and with each batch's
+CRC only what came after it.
+Under
+.B never
+and
+.BR interval ,
+in a cgroup with a
+.B memory.max
+above the worker (a
+.B \-\-memory
+of its own, or the unit or scope it runs in), each shard has what it writes
+written back as it goes and holds its writes while more than half of that
+.BR memory.max ,
+split over the shards, is written and not yet written back: its page cache
+would otherwise fill the cgroup and the kernel kill the stream.
+.B stats
+gives
+.BR log_dirty_limit ,
+.B log_writebacks
+and
+.BR log_dirty_waits .
 A write or sync that fails takes that partition's log offline until a restart
 (clients are answered KAFKA_STORAGE_ERROR), since after a failed sync what the
 page cache holds is unknown.
