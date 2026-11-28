@@ -1,6 +1,7 @@
 // QUIC on the ring for an application of its ALPN: see quic_endpoint.h. What was HTTP/3's here is
 // shared/http/h3_endpoint.cpp's now, and reaches this file through quic::app alone.
 #include "quic_endpoint.h"
+#include "udp_gso.h"
 
 #if SOCKETLEY_HTTP3
 
@@ -465,7 +466,7 @@ bool endpoint::open_socket(sock& k, int family, const sockaddr_storage& at, sock
         // 13.4).
         setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof one);
     }
-    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+    net::udp_gso::enable_gro(fd);
     socket_tuning::datagram_buffers(fd, 4 << 20, 4 << 20);
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&at), at_len) < 0)
     {
@@ -647,13 +648,8 @@ void endpoint::datagram(sock& k, size_t res)
     {
         size_t seg = res;
         for (cmsghdr* cm = CMSG_FIRSTHDR(&k.msg); cm; cm = CMSG_NXTHDR(&k.msg, cm))
-            if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_GRO)
-            {
-                int g = 0;
-                std::memcpy(&g, CMSG_DATA(cm), sizeof g);
-                if (g > 0)
-                    seg = static_cast<size_t>(g);
-            }
+            if (const size_t g = net::udp_gso::segment_of(cm))
+                seg = g;
         const uint8_t ecn = ecn_of(k.msg);
         for (size_t off = 0; off < res && !hc->dead; off += seg)
             read_into(hc, hc->local, hc->local_len, hc->remote, hc->remote_len, k.rbuf.data() + off,
@@ -690,13 +686,8 @@ void endpoint::datagram(sock& k, size_t res)
             std::memcpy(&pi, CMSG_DATA(cm), sizeof pi);
             reinterpret_cast<sockaddr_in6*>(&local)->sin6_addr = pi.ipi6_addr;
         }
-        else if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_GRO)
-        {
-            int g = 0;
-            std::memcpy(&g, CMSG_DATA(cm), sizeof g);
-            if (g > 0)
-                seg = static_cast<size_t>(g);
-        }
+        else if (const size_t g = net::udp_gso::segment_of(cm))
+            seg = g;
     }
     const uint8_t ecn = ecn_of(k.msg);
     for (size_t off = 0; off < res; off += seg)
@@ -1155,12 +1146,7 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
         cmsghdr* g = CMSG_FIRSTHDR(&cm);
         if (gso && len > gso)
         {
-            g->cmsg_level = IPPROTO_UDP;
-            g->cmsg_type = UDP_SEGMENT;
-            g->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-            const uint16_t gs = static_cast<uint16_t>(gso);
-            std::memcpy(CMSG_DATA(g), &gs, sizeof gs);
-            used += CMSG_SPACE(sizeof(uint16_t));
+            used += net::udp_gso::put_segment(g, static_cast<uint16_t>(gso));
             g = CMSG_NXTHDR(&cm, g);
         }
         if (ecn)
@@ -1210,12 +1196,7 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
     if (gso && len > gso)
     {
         cm = CMSG_NXTHDR(&msg, cm);
-        cm->cmsg_level = IPPROTO_UDP;
-        cm->cmsg_type = UDP_SEGMENT;
-        cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        const uint16_t g = static_cast<uint16_t>(gso);
-        std::memcpy(CMSG_DATA(cm), &g, sizeof g);
-        used += CMSG_SPACE(sizeof(uint16_t));
+        used += net::udp_gso::put_segment(cm, static_cast<uint16_t>(gso));
     }
     if (ecn)
     {
@@ -1554,7 +1535,7 @@ std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_le
         return nullptr;
     }
     int one = 1;
-    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+    net::udp_gso::enable_gro(fd);
     if (to.ss_family == AF_INET6)
         setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
     else

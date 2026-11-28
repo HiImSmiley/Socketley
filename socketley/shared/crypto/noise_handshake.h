@@ -19,6 +19,8 @@ namespace socketley::noise
 {
 
 inline constexpr std::string_view ik_protocol = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+// IK with the pre-shared key mixed in at the end of the second message: WireGuard's handshake (whitepaper 5.4).
+inline constexpr std::string_view ikpsk2_protocol = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 // The largest message Noise allows, handshake or transport.
 inline constexpr size_t max_message = 65535;
 // What IK's first message is beyond its payload: e, s sealed, and the payload's tag.
@@ -33,6 +35,8 @@ public:
     bool init(std::string_view protocol);
     void mix_hash(std::string_view data);
     bool mix_key(std::string_view ikm);
+    // Noise's MixKeyAndHash, a pre-shared key's token: the chaining key, a hash mixed in, and the cipher's key.
+    bool mix_key_and_hash(std::string_view ikm);
     bool encrypt_and_hash(std::string_view plain, std::string& out);
     bool decrypt_and_hash(std::string_view sealed, std::string& out);
     // The two transport ciphers, initiator-to-responder first.
@@ -58,6 +62,10 @@ public:
     static ik_handshake initiator(const keypair& s, const key& rs, std::string_view prologue);
     // The side that answers, holding `s`, which learns the initiator's static key from the first message.
     static ik_handshake responder(const keypair& s, std::string_view prologue);
+    // IKpsk2 (WireGuard's): every ephemeral also mixed into the key, as a psk pattern's `e` is, and `psk` mixed in
+    // at the end of the second message; WireGuard without a pre-shared key uses 32 zero bytes.
+    static ik_handshake initiator_psk2(const keypair& s, const key& rs, const key& psk, std::string_view prologue);
+    static ik_handshake responder_psk2(const keypair& s, const key& psk, std::string_view prologue);
 
     // The ephemeral the next written message uses, instead of a fresh one; for test vectors only.
     void use_ephemeral(const keypair& e) { m_e = e; m_fixed_e = true; }
@@ -79,6 +87,8 @@ public:
 private:
     ik_handshake() = default;
     bool begin(std::string_view prologue);
+    bool m_psk2{false};
+    key m_psk{};
     bool fail() { m_failed = true; return false; }
 
     bool m_initiator{false};

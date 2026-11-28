@@ -2883,6 +2883,28 @@ project "fuzz_stream_routes"
 
     fuzz_target_settings()
 
+project "fuzz_wireguard"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_wireguard.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/wireguard.cpp",
+        "socketley/shared/net/tun_offload.cpp",
+        "socketley/shared/crypto/noise_primitives.cpp",
+        "socketley/shared/crypto/noise_handshake.cpp",
+        "socketley/shared/crypto/noise_transport.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 project "fuzz_noise"
     kind "ConsoleApp"
     language "C++"
@@ -6794,7 +6816,8 @@ project "test_mesh"
             "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
             "socketley/shared/util/zstd_frame.cpp", "socketley/runtime/mesh/mesh_tailscale.cpp",
             "socketley/shared/crypto/noise_primitives.cpp", "socketley/shared/crypto/noise_handshake.cpp",
-            "socketley/shared/crypto/noise_transport.cpp" }
+            "socketley/shared/crypto/noise_transport.cpp", "test/unit/test_wireguard.cpp",
+            "socketley/shared/net/wireguard.cpp", "socketley/shared/net/tun_offload.cpp" }
     links { "crypto", "dl", "uring:static" }
 
     filter "configurations:Debug"

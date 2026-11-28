@@ -2892,6 +2892,31 @@ def _h2_headers(sid, end_stream, fields):
     return _h2_frame(1, 0x04 | (0x01 if end_stream else 0), sid, block)
 
 
+def wireguard_seeds():
+    # A mode byte, then a datagram: the three messages of an independent WireGuard handshake (the vectors of
+    # test/unit/test_wireguard.cpp), each as it is, cut, and as the mode that sizes it; and IP packets for the coalescer.
+    init = bytes.fromhex(
+        "0100000004030201ad908a8a708aca07588cda7c4ed3e44d4966a80a9abb2f1e4bbac53c67414e34c461b2042ea3179a6e2be8e87dd795cc"
+        "1bc713d2cc943775435a7ade30526cdc82e91b9055ddbe33c3802356e822e610177b599026867af1976694e3837bb8dd809b86af1d91db68"
+        "13b69327c8498d0640e0c0acf2bc026db8c2ff7a00000000000000000000000000000000")
+    resp = bytes.fromhex(
+        "020000000d0c0b0a040302014a4f8ccde198d66e99b4c014418a3223ce256c98900ae4a6811fd10f7eb84c2c877786f286471ec30c7293e7"
+        "9a02a623991a57ea2de516cd6b692740f20a5a5f00000000000000000000000000000000")
+    transport = bytes.fromhex(
+        "040000000d0c0b0a07000000000000001fda0e6c4b8401b46d6f718c06767e8fb76412e4c73b55017d03b67217d2fea8709e5a53054f99fc"
+        "9f6644b37c512a5d")
+    tcp = (bytes([0x45, 0, 0, 72, 0, 1, 0x40, 0, 64, 6, 0, 0, 10, 1, 0, 1, 10, 1, 0, 2]) +
+           bytes([0x30, 0x39, 0x01, 0xbb, 0, 0, 16, 0, 0, 0, 0, 0, 0x50, 0x10, 0x10, 0, 0, 0, 0, 0]) + bytes(32))
+    out = {}
+    for name, m, mode in (("initiation", init, 1), ("response", resp, 2), ("transport", transport, 3)):
+        out[name] = bytes([0]) + m
+        out[name + "_sized"] = bytes([mode]) + m
+        out[name + "_cut"] = bytes([0]) + m[: len(m) // 2]
+    out["tcp_packets"] = bytes([16]) + tcp * 3
+    out["tcp_one"] = bytes([0]) + tcp
+    return out
+
+
 def tlshello_seeds():
     # A cut byte, then a connection's first bytes: a hello whole, cut over two records, cut over reads, past the cap.
     rnd = "8d" * 32
@@ -4594,6 +4619,7 @@ def main(argv):
                         ("portmap", portmap_seeds()),
                         ("meshnetmap", meshnetmap_seeds()),
                         ("tlshello", tlshello_seeds()),
+                        ("wireguard", wireguard_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),

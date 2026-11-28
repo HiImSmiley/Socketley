@@ -52,6 +52,21 @@ bool symmetric_state::mix_key(std::string_view ikm)
     return m_ok;
 }
 
+bool symmetric_state::mix_key_and_hash(std::string_view ikm)
+{
+    hash temp_h{}, temp_k{};
+    m_ok = m_ok && hkdf(m_ck.data(), ikm, m_ck.data(), temp_h.data(), temp_k.data());
+    if (m_ok)
+    {
+        mix_hash(bytes_of(temp_h.data(), temp_h.size()));
+        m_ok = m_ok && m_k.set_key(temp_k.data());
+    }
+    m_n = 0;
+    wipe(temp_h.data(), temp_h.size());
+    wipe(temp_k.data(), temp_k.size());
+    return m_ok;
+}
+
 bool symmetric_state::encrypt_and_hash(std::string_view plain, std::string& out)
 {
     const size_t at = out.size();
@@ -115,9 +130,33 @@ ik_handshake ik_handshake::responder(const keypair& s, std::string_view prologue
     return h;
 }
 
+ik_handshake ik_handshake::initiator_psk2(const keypair& s, const key& rs, const key& psk, std::string_view prologue)
+{
+    ik_handshake h;
+    h.m_initiator = true;
+    h.m_psk2 = true;
+    h.m_psk = psk;
+    h.m_s = s;
+    h.m_rs = rs;
+    if (!h.begin(prologue))
+        h.m_failed = true;
+    return h;
+}
+
+ik_handshake ik_handshake::responder_psk2(const keypair& s, const key& psk, std::string_view prologue)
+{
+    ik_handshake h;
+    h.m_psk2 = true;
+    h.m_psk = psk;
+    h.m_s = s;
+    if (!h.begin(prologue))
+        h.m_failed = true;
+    return h;
+}
+
 bool ik_handshake::begin(std::string_view prologue)
 {
-    if (!m_ss.init(ik_protocol))
+    if (!m_ss.init(m_psk2 ? ikpsk2_protocol : ik_protocol))
         return false;
     m_ss.mix_hash(prologue);
     // The pre-message `<- s`: both sides hash the responder's static key.
@@ -142,18 +181,21 @@ bool ik_handshake::write_message(std::string_view payload, std::string& out)
     // e
     out.append(bytes_of(m_e.pub.data(), key_bytes));
     m_ss.mix_hash(bytes_of(m_e.pub.data(), key_bytes));
-    if (m_step == 0)
+    if (m_psk2)
+        ok = m_ss.mix_key(bytes_of(m_e.pub.data(), key_bytes));
+    if (ok && m_step == 0)
     {
         // es, s, ss
         ok = dh(m_e.priv, m_rs, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes)) &&
              m_ss.encrypt_and_hash(bytes_of(m_s.pub.data(), key_bytes), out) && dh(m_s.priv, m_rs, shared) &&
              m_ss.mix_key(bytes_of(shared.data(), key_bytes));
     }
-    else
+    else if (ok)
     {
-        // ee, se
+        // ee, se, and psk where it is psk2
         ok = dh(m_e.priv, m_re, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes)) &&
-             dh(m_e.priv, m_rs, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes));
+             dh(m_e.priv, m_rs, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes)) &&
+             (!m_psk2 || m_ss.mix_key_and_hash(bytes_of(m_psk.data(), key_bytes)));
     }
     wipe(shared.data(), shared.size());
     if (!ok || !m_ss.encrypt_and_hash(payload, out))
@@ -178,8 +220,10 @@ bool ik_handshake::read_message(std::string_view msg, std::string& payload)
     // e
     std::memcpy(m_re.data(), msg.data(), key_bytes);
     m_ss.mix_hash(msg.substr(0, key_bytes));
+    if (m_psk2)
+        ok = m_ss.mix_key(msg.substr(0, key_bytes));
     msg.remove_prefix(key_bytes);
-    if (m_step == 0)
+    if (ok && m_step == 0)
     {
         // es, s, ss
         std::string rs;
@@ -192,11 +236,12 @@ bool ik_handshake::read_message(std::string_view msg, std::string& payload)
             ok = dh(m_s.priv, m_rs, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes));
         }
     }
-    else
+    else if (ok)
     {
-        // ee, se
+        // ee, se, and psk where it is psk2
         ok = dh(m_e.priv, m_re, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes)) &&
-             dh(m_s.priv, m_re, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes));
+             dh(m_s.priv, m_re, shared) && m_ss.mix_key(bytes_of(shared.data(), key_bytes)) &&
+             (!m_psk2 || m_ss.mix_key_and_hash(bytes_of(m_psk.data(), key_bytes)));
     }
     wipe(shared.data(), shared.size());
     const size_t at = payload.size();

@@ -26,6 +26,8 @@ public:
     uint64_t nonce() const { return m_n; }
     // The counter written big-endian into the nonce, as Tailscale's control protocol has it, not Noise's little-endian.
     void counter_big_endian() { m_big = true; }
+    // The cipher itself, for a transport that counts its own nonces (WireGuard's, a counter in every message).
+    aead take() { return std::move(m_k); }
 
 private:
     aead m_k;
