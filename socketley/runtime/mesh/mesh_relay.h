@@ -76,6 +76,10 @@ public:
     void gone(std::string_view why) override;
 
     bool derp_admit(derp::server_session& s) override;
+    // A packet for the DERP client on `c` under `from`'s key, counted; dropped where the client has not taken what it
+    // was given (datagram_queue_limit unsent, the links' bound), as derper drops at a full send queue.
+    void derp_deliver(const std::shared_ptr<http::server_conn>& c, const noise::key& from, std::string_view bytes,
+                      bool flush = true);
     void derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes) override;
     void shard_note(std::string_view payload) override;
 
@@ -229,7 +233,7 @@ private:
     struct counters
     {
         uint64_t links{0}, refused{0}, handshakes_failed{0}, packets{0}, bytes{0}, dropped{0}, unknown{0};
-        uint64_t derp_clients{0}, derp_refused{0}, derp_packets{0};
+        uint64_t derp_clients{0}, derp_refused{0}, derp_packets{0}, derp_dropped{0};
     } m_c;
 };
 

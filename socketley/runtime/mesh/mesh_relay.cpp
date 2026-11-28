@@ -366,10 +366,7 @@ bool relay_run::deliver_here(uint32_t to_id, std::string_view to_key, uint32_t f
         {
             noise::key from{};
             std::memcpy(from.data(), from_key.data(), from.size());
-            static_cast<relay_conn&>(*dc).derp->deliver(from, packet, dc->out);
-            m_front->srv.flush(dc);
-            ++m_c.derp_packets;
-            m_c.bytes += packet.size();
+            derp_deliver(dc, from, packet);
             return true;
         }
     return false;
@@ -1353,6 +1350,21 @@ bool relay_run::derp_admit(derp::server_session& s)
     return true;
 }
 
+void relay_run::derp_deliver(const std::shared_ptr<http::server_conn>& c, const noise::key& from, std::string_view bytes,
+                             bool flush)
+{
+    if (c->unsent() > mux::datagram_queue_limit)
+    {
+        ++m_c.derp_dropped;
+        return;
+    }
+    static_cast<relay_conn&>(*c).derp->deliver(from, bytes, c->out);
+    if (flush)
+        m_front->srv.flush(c);
+    ++m_c.derp_packets;
+    m_c.bytes += bytes.size();
+}
+
 void relay_run::derp_gone(http::server_conn& c)
 {
     auto& f = static_cast<relay_conn&>(c);
@@ -1376,11 +1388,7 @@ void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::
     if (const auto it = m_derp.find(key); it != m_derp.end())
         if (const auto c = it->second.lock(); c && !c->dead)
         {
-            static_cast<relay_conn&>(*c).derp->deliver(s.client(), bytes, c->out);
-            if (c != m_derp_now)
-                m_front->srv.flush(c);
-            ++m_c.derp_packets;
-            m_c.bytes += bytes.size();
+            derp_deliver(c, s.client(), bytes, c != m_derp_now);
             return;
         }
     const auto dest = m_by_node.find(key);
@@ -1422,10 +1430,7 @@ void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
             if (const auto d = m_derp.find(key_bytes(node->second)); d != m_derp.end())
                 if (const auto dc = d->second.lock(); dc && !dc->dead)
                 {
-                    static_cast<relay_conn&>(*dc).derp->deliver(sender->second, bytes, dc->out);
-                    m_front->srv.flush(dc);
-                    ++m_c.derp_packets;
-                    m_c.bytes += bytes.size();
+                    derp_deliver(dc, sender->second, bytes);
                     return;
                 }
         // A node a sibling shard holds, sent there.
@@ -1471,7 +1476,7 @@ std::string relay_run::stats() const
            "\nrelay_packets:" + std::to_string(m_c.packets) + "\nrelay_bytes:" + std::to_string(m_c.bytes) +
            "\nrelay_dropped:" + std::to_string(m_c.dropped) + "\nrelay_unknown:" + std::to_string(m_c.unknown) +
            "\nderp_clients:" + std::to_string(m_derp.size()) + "\nderp_refused:" + std::to_string(m_c.derp_refused) +
-           "\nderp_packets:" + std::to_string(m_c.derp_packets) + "\nudp_relay:" +
+           "\nderp_packets:" + std::to_string(m_c.derp_packets) + "\nderp_dropped:" + std::to_string(m_c.derp_dropped) + "\nudp_relay:" +
            (m_udp_first ? std::to_string(m_udp_first) + "-" + std::to_string(m_udp_last) : std::string("off")) +
            "\nudp_sessions:" + std::to_string(m_udp.sessions()) + "\nudp_binds:" + std::to_string(m_udp.c.binds) +
            "\nudp_packets:" + std::to_string(m_udp.c.packets + m_kernel_before_packets + m_kernel_packets) +
