@@ -545,6 +545,32 @@ bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std:
     uint64_t chunk_at = 0;
     size_t chunk_len = 0;
     const char* reason = nullptr;
+    // Below the recovery point every byte was synced: its batches are walked by their headers alone, nothing else
+    // read, as a sealed segment's are; from it on, batch by batch with the CRC. W11 under --fsync always (kill -9, 40
+    // GiB in 100 partitions never rolled) read all of it at the start: 82 s to the first Metadata answer.
+    if (!m_skip_crc && m_recovery_point > s.base)
+    {
+        char h[batch_header];
+        while (pos + batch_header <= s.size &&
+               ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
+        {
+            batch_view b;
+            if (!batch_view::parse_header(h, b) || b.last_offset() >= m_recovery_point || b.base_offset < next ||
+                pos + b.size() > s.size || !in_range(s, b, m_scan_below))
+                break;
+            index_batch(s, b, static_cast<uint32_t>(pos));
+            if (headers)
+                headers(b);
+            pos += b.size();
+            next = b.last_offset() + 1;
+            m_recent.emplace_back(next, pos);
+            if (m_recent.size() > recent_max)
+            {
+                m_recent.pop_front();
+                m_recent_from_base = false;
+            }
+        }
+    }
     while (pos < s.size)
     {
         if (s.size - pos < batch_prefix)
@@ -808,6 +834,12 @@ void log::sealed_now(segment& s)
         set_recovery_point(m_durable);
     if (m_on_sealed)
         m_on_sealed(s.base, m_end, path_of(s.base, ".log"));
+}
+
+void log::advance_recovery_point()
+{
+    if (m_opt.sync == sync_policy::always && !m_offline && !m_destroyed && !m_segs.empty())
+        set_recovery_point(m_durable);
 }
 
 void log::set_recovery_point(int64_t offset)

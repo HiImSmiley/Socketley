@@ -325,6 +325,10 @@ public:
     std::pair<int32_t, int64_t> end_offset_for_epoch(int32_t epoch) const;
     int32_t latest_epoch() const { return m_epochs.latest(); }
     int64_t recovery_point() const { return m_recovery_point; }
+    // Under `always`, the recovery point moved to the durable end, as Kafka's log.flush.offset.checkpoint.interval.ms
+    // does, so that after a crash a start walks the headers alone of what lies below it. A log that is never rolled
+    // has none otherwise.
+    void advance_recovery_point();
     // A sealed segment's file replaced by `file` (moved into place): its index rebuilt and written, the old
     // descriptor closed after delete_delay_ms. False with `why` when there is no such segment or the file will not do.
     bool replace(int64_t base, const std::string& file, int64_t now_ms, std::string& why);

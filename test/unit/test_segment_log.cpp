@@ -677,6 +677,67 @@ TEST_CASE("a log whose syncs carry large writes makes no room, and has one again
     CHECK(read_values(*l, 0) == vals);
 }
 
+TEST_CASE("after a crash a start walks the headers alone below the recovery point, and checks the CRC past it")
+{
+    tmpdir d;
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    std::vector<size_t> at;   // where each batch begins in the file
+    {
+        harness h;
+        sl::log::recovered rec;
+        std::string why;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+        REQUIRE(l);
+        size_t pos = 0;
+        for (int i = 0; i < 25; ++i)
+        {
+            const std::string b = batch_of({"r" + std::to_string(i) + std::string(500, 'a' + i % 26)});
+            at.push_back(pos);
+            pos += b.size();
+            sl::log::appended out;
+            REQUIRE(l->append_copy(b, 0, out));
+            h.settle(*l);
+            // Twenty synced and said so; the last five synced after the recovery point was written.
+            if (i == 19)
+            {
+                l->advance_recovery_point();
+                CHECK(l->recovery_point() == 20);
+            }
+        }
+        // No close_clean: the process dies.
+    }
+    // A byte of a record flipped below the recovery point and one past it, each inside its batch's CRC.
+    std::string bytes;
+    {
+        std::ifstream in(file, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    REQUIRE(bytes.size() > at[22] + 200);
+    bytes[at[3] + 200] ^= 0x10;
+    bytes[at[22] + 200] ^= 0x10;
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << bytes;
+    }
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+    REQUIRE(l);
+    // Batch 3 is below the recovery point, which says it was synced: walked by its header, not read. Batch 22 is
+    // past it: read with its CRC, which fails, so the log ends before it.
+    CHECK(l->end() == 22);
+    CHECK(rec.torn_bytes == bytes.size() - at[22]);
+    // Read back from past the flipped one (read_values checks each batch's CRC).
+    CHECK(read_values(*l, 4).size() == 18);
+    // Appended right behind what was kept.
+    sl::log::appended out;
+    REQUIRE(l->append_copy(batch_of({"after"}), 0, out));
+    CHECK(out.base == 22);
+    h.settle(*l);
+    CHECK(read_values(*l, 4).back() == "after");
+}
+
 TEST_CASE("a start after a crash cuts the room's zeros, counts nothing torn, and appends right behind the batches")
 {
     tmpdir d;
