@@ -542,8 +542,12 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
                 c->rbuf.reset();
             [[fallthrough]];
         case kind::no_buffer:
+            // A connection waiting on its requests too, when its runtime reads beside them: withdrawn as it began to
+            // stream, it goes on into its own buffer.
             if (wants_read(*c))
                 arm_read(c);
+            else
+                read_beside(c);
             return;
         case kind::eof:
             // The end met while no read was wanted is taken up when one is, as a single read would have met it then.
@@ -594,8 +598,12 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
     if (!wants_read(*c))
     {
         // Kept for the request that is taken next, up to a bound, past which the socket holds the rest.
-        if (got.more && c->in.size() + c->in_side.size() > in_max)
+        if (got.more && waiting_full(*c))
             m_reads.withdraw(c->rd);
+        // A read of its own (a connection that streams, or reads singly) is done with these bytes: armed again while
+        // the runtime reads beside its waiting requests.
+        else if (!got.more)
+            read_beside(c);
         count_unfinished(c);
         return;
     }
@@ -700,10 +708,26 @@ void conn_server::reads_singly(const std::shared_ptr<server_conn>& c)
     m_reads.withdraw(c->rd);
 }
 
+bool conn_server::waiting_full(const server_conn& c) const
+{
+    const size_t side = m_hooks.waiting_read_max(c);
+    return side ? (c.in_held ? c.in_side.size() : c.in.size()) > side : c.in.size() + c.in_side.size() > in_max;
+}
+
+void conn_server::read_beside(const std::shared_ptr<server_conn>& c)
+{
+    if (!c->dead && c->waiting && !c->held && m_hooks.waiting_read_max(*c) && !waiting_full(*c) &&
+        (c->keep_alive || m_hooks.keeps_open(*c)))
+        arm_read(c);
+}
+
 void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
 {
-    if (c->dead || c->waiting)
+    if (c->dead)
         return;
+    // A connection that now waits on its requests reads what comes next beside them, if its runtime asks it to.
+    if (c->waiting)
+        return read_beside(c);
     // A request after one that closes the connection is not answered (RFC 9112 9.6), so none is read.
     if (!c->keep_alive && !m_hooks.keeps_open(*c))
     {

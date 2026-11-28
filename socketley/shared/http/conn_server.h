@@ -143,6 +143,10 @@ public:
     virtual bool keeps_open(const server_conn&) const { return false; }
     // Whether a connection quiet for the idle time is closed; by default one that keeps_open stays.
     virtual bool closes_idle(const server_conn& c) const { return !keeps_open(c); }
+    // What a connection waiting on its requests may read beside the bytes they hold (in_side, or `in` past none held)
+    // before its socket keeps the rest; 0 for in_max over everything it holds. A runtime whose clients keep several
+    // large requests in flight, each answered after a sync, reads the next ones meanwhile, so they join the sync after.
+    virtual size_t waiting_read_max(const server_conn&) const { return 0; }
     // Called as a connection is let go, before its descriptor closes.
     virtual void closing(const std::shared_ptr<server_conn>&) {}
     // The far side wrote its last; true keeps the connection open for what is still to be written, which the runtime
@@ -307,6 +311,10 @@ private:
     // Whether a read would be asked for now: not while an answer waits, the client owes reading, or the last answer
     // closes the connection.
     bool wants_read(const server_conn& c) const;
+    // Whether a waiting connection holds as much beside its requests as it may (conn_hooks::waiting_read_max).
+    bool waiting_full(const server_conn& c) const;
+    // A waiting connection's next read armed, when its runtime reads beside its requests and the bound has room.
+    void read_beside(const std::shared_ptr<server_conn>& c);
     // The far side wrote its last.
     void ended(const std::shared_ptr<server_conn>& c);
     void read_done(const std::shared_ptr<server_conn>& c, struct io_uring_cqe* cqe);
