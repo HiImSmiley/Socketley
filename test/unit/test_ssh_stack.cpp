@@ -450,3 +450,31 @@ TEST_CASE("an SFTP channel that a bad length ended takes no request the client s
     CHECK(a.store.objects.count("after/") == 0);
     CHECK(a.store.objects.size() == 1);
 }
+
+TEST_CASE("an SFTP SETSTAT of a size makes no file where there is none")
+{
+    rig a;
+    a.store.objects["there"] = "0123456789";
+    a.signed_in_sftp(1u << 20);
+    // A size alone (SSH_FILEXFER_ATTR_SIZE), on a path with no file and on one with a file, as truncate(2) does.
+    const auto setsize = [&](uint32_t id, std::string_view path, uint64_t size)
+    {
+        wire_writer o;
+        o.u32(id);
+        o.string(path);
+        o.u32(1);
+        o.u64(size);
+        a.fx(9, o.out());
+        uint8_t type = 0;
+        std::string rest;
+        REQUIRE(a.answer(type, rest));
+        REQUIRE(type == 101);
+        wire_reader r(rest);
+        r.u32();
+        return r.u32();
+    };
+    CHECK(setsize(30, "/files/none", 4096) == 2);   // SSH_FX_NO_SUCH_FILE
+    CHECK(a.store.objects.count("none") == 0);
+    CHECK(setsize(31, "/files/there", 4) == 0);
+    CHECK(a.store.objects["there"] == "0123");
+}

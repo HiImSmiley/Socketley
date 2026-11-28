@@ -1209,23 +1209,35 @@ void session::set_size(const target& t, uint32_t hid, uint64_t size, std::functi
         });
         return;
     }
-    m_store.stage(m_who, t.share, t.key, size != 0, [alive, size, cb](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    // A path with no file is answered so, as truncate(2) answers it (OpenSSH's sftp-server): a staging of a key that
+    // is not there is a new, empty file, which the commit made (fuzz_sftp: a SETSTAT of a size made a file).
+    m_store.stat(m_who, t.share, t.key, [this, alive, t, size, cb](fs::node n)
     {
         if (!*alive)
             return;
-        if (e != fs::fs_err::ok || !st)
+        if (n.err != fs::fs_err::ok || n.directory)
         {
-            cb(e != fs::fs_err::ok ? e : fs::fs_err::io);
+            cb(n.err != fs::fs_err::ok ? n.err : fs::fs_err::is_dir);
             return;
         }
-        st->truncate(size, [alive, st, cb](fs::fs_err te)
+        m_store.stage(m_who, t.share, t.key, size != 0, [alive, size, cb](fs::fs_err e, std::shared_ptr<fs::staging> st)
         {
             if (!*alive)
                 return;
-            if (te != fs::fs_err::ok)
-                cb(te);
-            else
-                st->commit(cb);
+            if (e != fs::fs_err::ok || !st)
+            {
+                cb(e != fs::fs_err::ok ? e : fs::fs_err::io);
+                return;
+            }
+            st->truncate(size, [alive, st, cb](fs::fs_err te)
+            {
+                if (!*alive)
+                    return;
+                if (te != fs::fs_err::ok)
+                    cb(te);
+                else
+                    st->commit(cb);
+            });
         });
     });
 }

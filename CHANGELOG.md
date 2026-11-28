@@ -221,6 +221,8 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- SFTP: a SETSTAT of a size on a path with no file is answered SSH_FX_NO_SUCH_FILE, as truncate(2) and OpenSSH
+  answer it; it made an empty file there and cut it to the size (found by `fuzz_sftp`).
 - Network drives: a folder's modify and change time move when a name in it is made, removed or replaced (a file
   renamed over another), over SMB, NFS and the other drives, as a local file system's do; a write of a file's bytes
   leaves them. They stayed at the folder's making (xfstests generic/309).
