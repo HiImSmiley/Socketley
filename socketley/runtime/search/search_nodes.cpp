@@ -1,8 +1,8 @@
 // A search runtime over several nodes (--nodes, plan 8.11 P4): every write task is an entry of one Raft log the nodes
 // hold, proposed by the leader as the task is enqueued and run on each node only once a majority has it, in log order
 // and under the same task uid, so a task that succeeded on the leader is on most nodes' disks and outlives any minority
-// of them.  Every node answers searches from its own copy; a write sent to a follower is redirected to the leader (307).
-// The nodes speak over HTTP: a POST /~raft a message, with the key the nodes file names.  The file is a storage
+// of them. Every node answers searches from its own copy; a write sent to a follower is redirected to the leader (307).
+// The nodes speak over HTTP: a POST /~raft a message, with the key the nodes file names. The file is a storage
 // cluster's: `self <name>`, `node <name> <url>` a node, `key <secret>`.
 #include "search_run.h"
 
@@ -443,11 +443,9 @@ void search_run::cluster_apply(const raft::ready& r)
 
 void search_run::save_raft_applied()
 {
-    // How far this node ran the log is never on the disk before what it stands for.  Under --fsync always each task's
-    // line is synced as it is written, so the position goes behind it on the same lane.  Under interval and never a
-    // line and a journal reach the disk later: the position waits here until its tasks have ended and the syncs after
-    // them are in -- the interval's tick, or the stop -- so a power cut leaves an older position and the entries after
-    // it are run again from the log, rather than a newer one whose tasks the disk never held.
+    // How far this node ran the log reaches the disk only after what it stands for: behind each task's synced line on
+    // the same lane under --fsync always, and under interval and never only once its tasks have ended and the syncs
+    // after them are in (the interval's tick, or the stop), so a power cut leaves an older position, never a newer one.
     cluster_state& c = *m_cluster;
     if (m_owner.fsync_mode() == socketley::persist::sync_mode::always)
     {
@@ -540,7 +538,7 @@ void search_run::cluster_apply_entry(const raft::entry& e)
     cluster_entry ce;
     if (!read_cluster_entry(e.data, ce))
         return;
-    // The API keys, as the leader holds them after a change.
+    // The API keys, as the leader holds them after a change: taken now, written on the lane ahead of raft-applied.
     if (ce.keys)
     {
         take_api_keys(*ce.keys);
@@ -594,8 +592,8 @@ void search_run::cluster_apply_entry(const raft::entry& e)
 
 void search_run::cluster_take(task&& t)
 {
-    // A task of the cluster's under the uid the log gave it, to run here: in the list in its place, or over the one this
-    // node holds under that uid.
+    // A task of the cluster's under the uid the log gave it, to run here: in the list in its place, or over the one
+    // this node holds under that uid.
     const uint64_t uid = t.uid;
     t.enqueued_ns = now_ns();
     if (const auto have = m_task_by_uid.find(uid); have != m_task_by_uid.end())
@@ -638,10 +636,9 @@ void search_run::cluster_compact()
 
 void search_run::cluster_restore(const raft::snapshot& snap)
 {
-    // A snapshot from the leader: its keys taken, then what the entries it stands for wrote fetched from the leader
-    // over /~replicate, the entries after it held until that has run.  A node that applied the log up to some task
-    // asks for the writes after it, as a replica that went away a while does; the leader sends a copy of every index
-    // only where it cannot (nothing applied here, or a task since deleted from its list).
+    // A snapshot from the leader: its keys taken, then what its entries wrote fetched over /~replicate -- the writes
+    // after the last task this node ran, or a copy of every index where those cannot be sent (nothing applied here, a
+    // task since deleted) -- with the entries after it held until that has run.
     cluster_state& c = *m_cluster;
     jvalue v;
     uint64_t upto = 0;

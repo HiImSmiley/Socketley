@@ -21,10 +21,11 @@ inline constexpr size_t max_primary_key = 511;
 
 // The settings of a new index, in Meilisearch's order.
 jvalue default_settings();
-// `patch` (a whole settings object, or one key's value with `key` set) checked and merged into `settings`; a null
-// value sets that key back to its default. False with `err` at the first fault.
+// `patch` (a whole settings object, or one key's value with `key` set) checked and merged into `settings`, a null
+// value setting that key back to its default; false with `err` at the first fault.
 bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key, api_error& err);
-// The library's settings from a full settings object; `dictionaries` the directory x-socketley-segmentation names a file of.
+// The library's settings from a full settings object; `dictionaries` the directory x-socketley-segmentation names a
+// file of.
 index_settings typed_settings(const jvalue& settings, std::string_view dictionaries = {});
 // The setting names, in Meilisearch's order, and the path segment of each (`ranking-rules`).
 const std::vector<std::pair<std::string, std::string>>& setting_names();
@@ -54,8 +55,8 @@ std::string uuid_v4();
 std::string uuid_v7();
 // Whether an index uid is one Meilisearch takes: 1 to 400 of [A-Za-z0-9_-].
 bool index_uid_valid(std::string_view uid);
-// Whether `uid` can name an index's directory under <dir>/indexes/: one path component of printable bytes, never
-// `.` or `..`. Each API's own rule is narrower; this is the one the files rely on, checked where a name meets them.
+// Whether `uid` can name an index's directory under <dir>/indexes/ -- one path component of printable bytes, never
+// `.` or `..` -- the rule the files rely on, under each API's narrower one, checked where a name meets them.
 bool index_dir_name_ok(std::string_view uid);
 // A swap of index directories under `base` that a crash cannot leave half done or run twice.  <dir>/swap.todo names
 // the task, how many of its pairs are done and each pair (a, b, whether b is only a's new name); a pair's marker

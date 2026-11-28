@@ -201,10 +201,8 @@ bool numeric_word(std::string_view w)
 
 // ---- words and their documents ----
 
-// Every segment's documents of a word, through the fields a search reads; the normal set leaves out what typos may
-// not reach.
-// The documents a ranking table is made for: the set, how many, and the same as one bit a document, so that testing
-// each entry of a word against it is a load, not a search of the set's container (a fifth of W5 at 1 M).
+// The documents a ranking table is made for: the set, how many, and the same as one bit a document, so testing each
+// entry of a word against it is a load, not a search of the set's container.
 struct scope_set
 {
     const bitmap* set{nullptr};
@@ -237,15 +235,15 @@ struct prefix_rank_sets
     std::vector<std::pair<uint32_t, bitmap>> weight, place;
 };
 
-// A term's documents by each place (bucketed) it stands at in a searchable field, values ascending: a document is in
-// every one it has.  What a term away from the query's start ranks its place by.
+// A term's documents by each place (bucketed) it stands at in a searchable field, values ascending, a document in
+// every one it has: what a term away from the query's start ranks its place by.
 struct term_place_sets
 {
     std::vector<std::pair<uint32_t, bitmap>> at;
 };
 
-// A word's documents by where it stands near a field's start: per field and place (fid << 8 | place, place below
-// 16), the documents with the word there.  What the exactness rule asks of a query's words, the k-th at place k.
+// A word's documents by where it stands near a field's start, per field and place (fid << 8 | place, place below
+// 16): what the exactness rule asks of a query's words, the k-th at place k.
 struct start_sets
 {
     std::vector<std::pair<uint32_t, bitmap>> at;
@@ -474,10 +472,8 @@ public:
         }
         return *mine.emplace(key, std::move(got)).first->second;
     }
-    // A word's documents by rank (prefix_rank_sets) over every segment, with every word it starts where `range`,
-    // made once a search from each segment's, which the segment keeps for the next search of the same fields.
-    // Whether a word's rank groups (prefix_ranks) are kept already, by this search or the view: then its groups cost
-    // nothing to ask for.
+    // Whether a word's rank groups (prefix_ranks) are kept already, by this search or the view, so they cost nothing
+    // to ask for.
     bool groups_kept(const std::string& w)
     {
         const std::string key = "pr:w" + w;
@@ -487,6 +483,8 @@ public:
         std::lock_guard lock(m_v.joined_kept.mu);
         return m_v.joined_kept.made.contains(kept);
     }
+    // A word's documents by rank over every segment, with every word it starts where `range`, made once a search
+    // from each segment's, which the segment keeps for the next search of the same fields.
     const prefix_rank_sets& prefix_ranks(const std::string& prefix, bool range)
     {
         return joined<prefix_rank_sets>(m_prefix_ranks, "pr:" + (range ? std::string("r") : std::string("w")) + prefix,
@@ -612,9 +610,7 @@ public:
                 fn(at);
         }
     }
-    // Kept with the segment; past 1 GiB over every segment, this one's oldest kept are let go.  (Kept no more past a
-    // bound, a segment merged whole from ten filled it at once and every search after made its groups again: 4x the
-    // CPU.  A bound for each segment alone let ten segments hold ten times it.)
+    // Kept with the segment, this one's oldest let go once every segment's together pass 1 GiB.
     template <typename T>
     std::shared_ptr<const T> keep_derived(const segment& s, const std::string& key, std::shared_ptr<T> made, size_t bytes)
     {
@@ -779,8 +775,8 @@ public:
         return std::shared_ptr<const start_sets>(std::move(out));
         });
     }
-    // The documents by the length of each field, for lengths up to 16 words: (fid << 8 | words) -> documents.  What the
-    // exactness rule asks of a field that starts with a query's words, whether it is them alone.
+    // The documents by the length of each field up to 16 words, (fid << 8 | words) -> documents: what the exactness
+    // rule asks of a field that starts with a query's words, whether it is them alone.
     const start_sets& field_lengths()
     {
         return joined<start_sets>(m_lengths, "fl:",
@@ -818,8 +814,8 @@ public:
         return std::shared_ptr<const start_sets>(std::move(out));
         });
     }
-    // The documents with a searchable field that is `w` alone (the word at its place 0, the field one word long):
-    // what the exactness rule calls an exact match of a one-word query.  Over every segment, this view's deletions out.
+    // The documents of every segment, this view's deletions out, with a searchable field that is `w` alone (at place
+    // 0 of a one-word field): what the exactness rule calls an exact match of a one-word query.
     const bitmap& alone_in_field(const std::string& w)
     {
         return joined<bitmap>(m_alone, "al:" + w,
@@ -910,8 +906,8 @@ public:
                         }
                     };
                     std::vector<uint32_t> rp;   // a right word's places in one document, read in place
-                    // One right word: far fewer left documents than it has entries ("define" against "and", under
-                    // "a") are each looked up in them, ascending, as each_entry_in() does; otherwise its entries walked.
+                    // One right word: far fewer left documents than it has entries ("define" against "and", under "a")
+                    // are each looked up in them, ascending, as each_entry_in() does; otherwise its entries walked.
                     const auto right_word = [&](size_t word) {
                         const size_t from = s.word_post[word], n = s.word_post[word + 1] - from;
                         if (n > 256 && lw.docs.size() * 32 < n)
@@ -1348,9 +1344,8 @@ public:
         return it->second;
     }
 
-    // A word's positions in a document, through the fields a search reads.  The document's segment is the newest whose
-    // span holds it, has the word with it among its entries and has not deleted it: the word's entries are searched
-    // for it there, without the segment's ordinals searched first, and its bounds read from the page lent.
+    // A word's positions in a document through the fields a search reads, from the newest segment whose span holds
+    // the document, whose entries of the word have it and which has not deleted it.
     void positions(const std::string& w, ordinal o, std::vector<uint32_t>& out)
     {
         const auto& at_of = word_at(w);
@@ -1484,13 +1479,9 @@ uint32_t first_cp(std::string_view s)
     return cp;
 }
 
-// Words within `max` edits of `q` (a transposition one edit), or of a start of them where `prefix`, in byte order:
-// fn(word, distance) returning false to stop. A walk of the sorted words reusing the rows of the start it shares
-// with the word before, skipping every word below a start that cannot come within `max`.
 // The words of one segment within `max` edits of the query code points `a` (of a start of them where `prefix`), in
-// byte order, as (word, distance).  A word whose first code point is not the query's spends a typo on it, as
-// Meilisearch counts, so only those within `max - 1` are walked into at all.  Each word reuses the rows of the code points it shares with the word walked before
-// it; a start that cannot come within `max` skips every word under it through the segment's common-prefix bytes.
+// byte order, as (word, distance): a first code point not the query's spends a typo, as Meilisearch counts, each word
+// reuses the rows of what it shares with the one before, and a start that cannot come within `max` skips its words.
 }   // namespace
 
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
@@ -1499,8 +1490,8 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
     const size_t n = a.size(), stride = n + 1, count = seg.words.size();
     if (seg.word_lcp.size() != count)
         return;
-    // rows[d * stride + j]: the distance of the candidate's first d code points to the query's first j; best[d]: the
-    // least distance of the query to any of the candidate's first 0..d code points.  Grown only for a longer word.
+    // rows[d * stride + j], the distance of the candidate's first d code points to the query's first j, and best[d],
+    // the least distance of the query to any of the candidate's first 0..d, grown only for a longer word.
     size_t depth = 32;
     std::vector<uint32_t> rows((depth + 1) * stride), best(depth + 1);
     std::vector<uint32_t> c(depth);
@@ -1577,9 +1568,8 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
         }
         if (pruned)
         {
-            // No word starting with these d code points comes closer than now, since a row's least never falls as
-            // the word goes on: on to the first that parts from them sooner, past whole blocks of 64 that all share
-            // them.  As prefixes, every one of them is as near as the nearest start already was.
+            // No word starting with these d code points comes closer than now (a row's least never falls as the word
+            // goes on), so on to the first that parts from them sooner, past whole blocks of 64 that share them.
             const size_t dd = pruned;
             const bool under = prefix && static_cast<int64_t>(best[dd]) <= limit;
             if (under)
@@ -1770,9 +1760,7 @@ struct node
     // A term of many words (a short prefix): its documents, positions and per-document ranks are gathered word by
     // word in one pass, never looked up word by word per document.
     bool heavy() const { return derivs.size() >= 16 || std::any_of(derivs.begin(), derivs.end(), [](const deriv& d) { return d.range; }); }
-    // Ranked in bulk: heavy, or in so many documents that a pass over its entries costs less than a search for each.
-    // Ranked in bulk: heavy, or in so many documents, with so many of them to rank, that one pass over its entries
-    // costs less than a search for each.
+    // Whether a derivation is a range of words under a start.
     bool has_range() const
     {
         return std::any_of(derivs.begin(), derivs.end(), [](const deriv& d) { return d.range; });
@@ -1811,10 +1799,9 @@ struct doc_match
     match_path path;
 };
 
-// An array over the ordinals of a view, zero where nothing was written.  Its memory is this thread's from search to
-// search: handed back with every slot written to zeroed again (or all of it, once most were), so a search pays for the
-// documents it touched, not for the index's size -- neither a page fault per 4 KiB of a fresh mapping nor a memset of
-// the whole.  At most four arrays and 64 MiB wait a thread.
+// An array over the ordinals of a view, zero where nothing was written, its memory the thread's from search to search
+// (at most four arrays and 64 MiB) and handed back with the slots written zeroed again, so a search pays for the
+// documents it touched, not for the index's size.
 struct slot_pool
 {
     std::vector<std::pair<uint32_t*, size_t>> free;   // zeroed arrays and their lengths
@@ -1903,8 +1890,8 @@ struct ordinal_slots
 };
 
 // For a term of many words (a short prefix), per document the least field weight and the least distance from the
-// query word's place of any of its words, made in one pass over each word's entries instead of a search per document.
-// Stored plus one, zero for a document none of its words is in; a distance's cost only grows with it.
+// query word's place of any of its words, plus one (zero for a document none is in), made in one pass over each
+// word's entries instead of a search per document.
 struct term_reach
 {
     ordinal_slots weight, distance;
@@ -2048,8 +2035,8 @@ private:
     void build_nodes();
     bitmap match_set(const std::vector<bool>& active);
     doc_match& match_of(ordinal o);
-    // A document's typo level in a node.  A node asked about for many documents has its three levels made flat sets
-    // once, a bit each, rather than searched three times a document.
+    // A document's typo level in a node, from flat sets of its three levels (a bit each) once a node is asked about
+    // for many documents.
     uint32_t level_of(const node& n, ordinal o)
     {
         const size_t k = static_cast<size_t>(&n - m_nodes.data());
@@ -2111,9 +2098,8 @@ private:
     // Per node and typo level of a term of many words, what attributeRank and wordPosition read of each document.
     std::unordered_map<uint64_t, term_reach> m_reach;
     const term_reach* reach_of(size_t node_index, uint8_t level);
-    // The documents a bulk table is made over: the words bucket of the document being ranked (set by rank_of), or
-    // every candidate. Ranking stops once a page is full, mostly inside the first bucket, while the candidates of a
-    // relaxed query hold every document of its first words alone.
+    // The documents a bulk table is made over, the words bucket of the document being ranked (set by rank_of) or
+    // every candidate, since ranking mostly stops inside the first bucket and a relaxed query's candidates are many.
     int m_scope_bucket{-1};
     std::vector<std::unique_ptr<scope_set>> m_scopes;   // by bucket + 1, the candidates first; made when first asked
     const scope_set& scope()
@@ -2161,9 +2147,9 @@ private:
     {
         return m_in_bucket >= 0 ? m_in_bucket : m_in_bucket == -1 && m_bucket_docs.size() == 1 ? 0 : -1;
     }
-    // Where bucket b has one active term alone, at the query's start, a node of that word as typed and (a short start)
-    // the range of words under it, no typo: its node, and whether it has the range.  Its documents then rank alike
-    // by typo and proximity, and by field and place from the groups each segment keeps.  Asked once a bucket.
+    // Where bucket b has one active term alone at the query's start, as typed with (a short start) the range under
+    // it and no typo, its node and whether it has the range, asked once a bucket: its documents then rank by the
+    // groups each segment keeps.
     struct lone_term
     {
         int state{-1};   // -1 not asked, 0 no, 1 yes
@@ -2186,9 +2172,9 @@ private:
     // Per term its documents by cost, disjoint; ranked by the sum of the terms' costs, best first, one group a sum,
     // until the page is full.
     using costed = std::vector<std::pair<uint64_t, bitmap>>;
-    // A term's documents of a set, level by level, with the words of each level (level 0 the plain term's word and
-    // range): what a level's kept groups are made from.  False where a level is a phrase, a split, a range past level
-    // 0 or more than 64 words, or the set holds a document at no level of the term.
+    // A term's documents of a set level by level with each level's words (level 0 the plain word and range), what a
+    // level's kept groups are made from; false where a level is a phrase, a split, a range past level 0 or more than
+    // 64 words, or a document of the set is at no level of the term.
     struct level_words
     {
         bitmap docs;          // the documents of the set at this level of the term
@@ -2230,8 +2216,8 @@ private:
     bool may_quick(rule_kind kind, size_t n);
     void take_by_sums(const std::vector<costed>& terms, uint64_t max, const std::string& rule_name, size_t rule,
                       std::vector<score_part>& stack);
-    // The typo rule over documents of a bucket whose terms are these nodes alone: their typo levels' sums, as
-    // match_of() counts a document's typos.  False where a document is in none of a node's levels.
+    // The typo rule over documents of a bucket whose terms are these nodes alone, by their typo levels' sums as
+    // match_of() counts them; false where a document is in none of a node's levels.
     bool typo_by_levels(const bitmap& here, const std::vector<size_t>& nodes, const std::string& rule_name, size_t rule,
                         std::vector<score_part>& stack);
     // Whether every document of `here` is at level 0 of each of these nodes: what the kept groups rank.
@@ -2257,10 +2243,8 @@ private:
         if (found != 1 || m_nodes[k].words != 1 || m_nodes[k].phrase || m_nodes[k].derivs.empty() ||
             m_nodes[k].derivs.front().words.empty())
             return l;
-        // Plain where its derivations of no typo are the word as typed and the range under it; those of a typo (its
-        // split, its typos, its stem) are other levels, ranked by the typo rule before these groups are asked.
-        // A start's completions, every word under it each its own derivation where they are fewer than the thousand
-        // build_nodes takes, are the range under it as well.
+        // Plain where its derivations of no typo are the word as typed and the range under it (a start's completions,
+        // each its own derivation below build_nodes' thousand, are that range too), those of a typo other levels.
         const node& nd = m_nodes[k];
         const std::string w = nd.derivs.front().words[0];
         bool plain = !w.empty(), range = false;
@@ -2356,8 +2340,8 @@ private:
     size_t m_ranking{0};          // how many documents the rule being applied ranks
     // Per words bucket, the most typos a way through its terms could have; -1 until asked.
     std::vector<int64_t> m_typo_most;
-    // A term of many words (a short prefix): its positions in every document, sorted, built once word by word, so a
-    // document's are one search away and not a dictionary search for each word.  Keyed by node, typo level and side.
+    // A term of many words (a short prefix), keyed by node, typo level and side: its positions in every document,
+    // sorted, built once word by word, so a document's are one search away.
     std::unordered_map<uint64_t, std::vector<std::pair<ordinal, uint32_t>>> m_pos_tables;
     std::vector<std::pair<ordinal, std::vector<score_part>>> m_out;
     size_t m_need{0};
@@ -2410,19 +2394,16 @@ void searcher::build_nodes()
         d.typed = typed;
         n.derivs.push_back(std::move(d));
     };
-    // The documents of a phrase: every word, each right after the one before in one field.
-    // The documents of a phrase: every word, each right after the one before in one field.  Joined word by word:
-    // each word's (document, place) pairs from one pass over its entries, the later words' moved back by how far
-    // they stand from the first, and the sorted lists intersected.
+    // The documents of a phrase, every word right after the one before in one field: each word's (document, place)
+    // pairs from one pass over its entries, the later words' moved back by their distance, the lists intersected.
     const auto phrase_docs = [&](const std::vector<std::string>& ws) {
         size_t k0 = 0;
         while (k0 < ws.size() && ws[k0].empty())
             ++k0;
         if (k0 == ws.size())
             return bitmap();
-        // Where few documents hold every word, their places are read a document at a time: the pairs of every place
-        // of a common word (a split's "the", "new") are millions, made and sorted for each search.  A document's places
-        // cost a lookup in each word's entries, so this pays where they are four times fewer than the entries.
+        // Where the documents that hold every word are four times fewer than the entries, their places are read a
+        // document at a time rather than every place of a common word (a split's "the", "new") made and sorted.
         {
             size_t total = 0, words = 0;
             bitmap both;
@@ -2630,11 +2611,9 @@ void searcher::build_nodes()
                 return ones < 150 || twos < (max_typo == 2 ? 50u : 0u);
             });
         }
-        // The best split into two words standing side by side, one typo: of the splits whose two halves are words,
-        // the one most documents hold side by side, the first of them where several hold as many.  A split's
-        // documents with both halves bound how many hold them side by side, so the splits are tried from the
-        // highest bound down, and those that cannot reach the best found (or tie it before it) are never placed.
-        // The view keeps the choice, as a person typing asks again for every word before.
+        // The best split into two words side by side, one typo, kept by the view: of the splits whose halves are
+        // words, the one most documents hold side by side (the first of a tie), tried from the highest bound (the
+        // documents with both halves) down, those that cannot reach the best never placed.
         const std::vector<uint32_t> cps = cps_of(w);
         if (cps.size() >= 2)
         {
@@ -3039,8 +3018,8 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
             if (!kept_d || dist < kept_d)
                 kept_d = dist;
         };
-        // A term at the query's start needs no more of a field than its least position: the prefix summaries have it.
-        // Otherwise only the search's candidates are walked, the only documents ever ranked.
+        // A term at the query's start needs only a field's least position, which the prefix summaries have; otherwise
+        // only the search's candidates, the only documents ever ranked, are walked.
         if (d.range && qpos == 0)
             m_words.each_range_least_position(d.words[0], take);
         else if (d.range)
@@ -3051,9 +3030,8 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
     return &r;
 }
 
-// (document, position) pairs grouped by document, stable: two counting passes over 16 bits of the document.  The
-// table a range of words makes is long and only ever looked up by document (a document's positions are sorted after),
-// where one std::sort of it was a fifth of a search as a person types.
+// (document, position) pairs grouped by document, stable, by two counting passes over 16 bits of the document, as a
+// range of words' long table is only looked up by document.
 static void group_by_doc(std::vector<std::pair<ordinal, uint32_t>>& t)
 {
     if (t.size() < 4096)
@@ -3300,8 +3278,8 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
     }
     if (kind == rule_kind::exactness || kind == rule_kind::exact_field)
     {
-        // A field that starts with the query's words, in order and as typed; all of it when its count is theirs.  The
-        // words are the bucket's, made once a search, not once a document.
+        // A field that starts with the query's words (the bucket's, made once a search), in order and as typed, all of
+        // it when its count is theirs.
         const size_t tb = static_cast<size_t>(std::max(0, m.words_bucket));
         if (m_typed.size() <= tb)
             m_typed.resize(tb + 1);
@@ -3843,9 +3821,8 @@ bool searcher::typo_by_levels(const bitmap& here, const std::vector<size_t>& nod
     return true;
 }
 
-// The quick paths of a rule over documents given as a set (every one of them, ascending): groups made from the
-// words buckets, the typo levels and the groups each segment keeps instead of a rank for each document.  False where
-// none applies, the caller then ranking document by document.
+// The quick paths of a rule over documents given as a set (ascending), groups made from the words buckets, the typo
+// levels and the groups each segment keeps instead of a rank for each document; false where none applies.
 bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& stack)
 {
     if (here.empty())
@@ -3853,13 +3830,8 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
     const std::string& r = m_rules[rule];
     const bool legacy = r == "attribute";
     const rule_kind kind = kind_of(r);
-    // A bucket of the first term alone, as typed (a search's first keystrokes; the last bucket of "the daily breeze"):
-    // the attribute and place rules take its documents grouped by rank, which each segment keeps, best first until
-    // the page is full -- not every document's rank made from every position of the word (and those under it).
-    // (Each group in ordinal order, as ties keep the order they came in: so only for documents that came ascending.)
-    // A bucket of the first k terms alone, plain: typo by the nodes' levels; then, for documents at level 0 of each,
-    // proximity (each next pair), attribute and place from the groups each segment keeps, combined best first until
-    // the page is full ("the a" as one types: some 860,000 documents).
+    // A bucket of the first k terms alone, plain, is ranked by the typo rule from the nodes' levels and, at level 0 of
+    // each, by proximity, attribute and place from the groups each segment keeps, best first until the page is full.
     if (!legacy && (kind == rule_kind::typo || kind == rule_kind::proximity || kind == rule_kind::attribute_rank ||
                     kind == rule_kind::word_position))
         if (const run_terms* run = run_of(bucket_now()); run && true)
@@ -3891,10 +3863,8 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
             }
             else if (all_level0(here, run->nodes))
             {
-                // Per term its documents by cost, disjoint, a last group of the most for those in none.  Sets that are
-                // disjoint already (a document's least weight, a pair's least cost) are met with the documents as they
-                // are; others (a word's places, a document at several) take each document at the first that has it.
-                // The remainder is made only where the groups leave documents out.
+                // Per term its documents by cost, disjoint (a document at the first set that has it), with a last
+                // group of the most for those in none, made only where the groups leave documents out.
                 using sets_of = std::vector<const std::pair<uint32_t, bitmap>*>;
                 const auto by_cost = [&](const sets_of& sets, const auto& cost, uint64_t most, bool disjoint) {
                     std::map<uint64_t, bitmap> m;
@@ -4017,11 +3987,9 @@ bool searcher::quick(const bitmap& here, size_t rule, std::vector<score_part>& s
             }
             else if (!run->joined)
             {
-                // Documents at a typo level of the terms ("where" and "were" for "wehre", "played" for "plaed"): the
-                // same groups, a term's from the kept groups of every word of the document's level, each document at
-                // the best of them, as positions_of() takes a level's words together.  A level of a phrase, a split
-                // or a range past level 0, or of more words than are worth their groups, is ranked document by
-                // document.  (The W4 typo queries' 26,000-80,000 candidates were each ranked from their positions.)
+                // Documents at a typo level of the terms ("were" for "wehre") take the same groups from the kept
+                // groups of every word of their level, at the best of them as positions_of() takes a level's words,
+                // and a level of a phrase, a split, a range past level 0 or too many words is ranked one by one.
                 std::vector<std::vector<level_words>> lv(run->t.size());
                 bool ok = true;
                 for (size_t t = 0; ok && t < run->t.size(); ++t)
@@ -4391,8 +4359,7 @@ bool searcher::may_quick(rule_kind kind, size_t n)
 }
 
 // A group of documents as a set, ranked by the rules from `rule` on: by the quick paths where they apply, the page
-// taken from the set where no rule is left, and only otherwise made a list of every document of it.  (A first
-// keystroke's groups are hundreds of thousands of documents, each made a list at every rule for a page of twenty.)
+// taken from the set where no rule is left, and only otherwise made a list of every document of it.
 void searcher::bucket_sort_set(const bitmap& g, size_t rule, std::vector<score_part>& stack)
 {
     if (m_stop || m_out.size() >= m_need || g.empty())
@@ -4491,10 +4458,9 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         const sort_spec& sp = m_sorts[std::stoul(r.substr(5))];
         if (!sp.geo)
         {
-            // Each document's place by the field's value column, which the view makes once a field: a number's or a
-            // string's place among the field's values, the least a document holds ascending and the greatest
-            // descending, numbers before strings before none.  No table of the index a search, no value formatted but a
-            // bucket's that is ranked, and only as many documents put in order as the page takes.
+            // Each document's place by the field's value column the view makes once a field -- the least value it
+            // holds ascending, the greatest descending, numbers before strings before none -- and only as many
+            // documents put in order as the page takes.
             const auto vals_held = m_v.values_ref(sp.field, false);
             const auto& vals = *vals_held;
             const auto col = m_v.column_ref(sp.field);
@@ -4735,8 +4701,8 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
             ranks.push_back({o, x.rank, x.max_rank});
         }
     }
-    // Best first: the highest rank; ties keep their order.  Sorted by place, so the ranks themselves never move; ranks
-    // of one maximum, small, by counting.
+    // Best first, the highest rank, ties in their order, sorted by place so the ranks never move (by counting where
+    // they are small).
     std::vector<uint32_t> order(ranks.size());
     bool one_max = true;
     for (const lite& x : ranks)
@@ -5590,8 +5556,8 @@ bool searcher::run(search_result& out, search_error& err)
         m_placeholder = true;
     if (!parse_rules(err))
         return false;
-    // The universe: what the filters, the rights and the negatives leave.  A filter on a disjunctive facet's field is
-    // kept apart: the words are matched over what the others leave, and it is put back after.
+    // The universe, what the filters, the rights and the negatives leave, a disjunctive facet's filter kept apart for
+    // the words to match over what the others leave and put back after.
     m_universe = m_v.live;
     std::vector<std::pair<std::vector<std::string>, bitmap>> loose;
     for (const auto& f : m_r.filters)

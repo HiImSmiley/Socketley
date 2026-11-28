@@ -23,7 +23,7 @@ public:
     explicit search_instance(std::string_view name);
     ~search_instance() override;
 
-    // The file of keys (--keys), `name secret [admin]` a line; an admin key is a master key. Read again when it changes.
+    // The file of keys (--keys), `name secret [admin]` a line, an admin key a master key, read again when it changes.
     void set_keys_path(std::string_view p) { m_keys = std::string(p); }
     std::string_view get_keys_path() const { return m_keys; }
     // Asked by anyone, with no key (--anonymous), as Meilisearch without a master key.
@@ -84,7 +84,8 @@ public:
     // Who is told of each task that ends, and of the bound reached (--notify-targets).
     void set_notify_targets(std::string_view p) { m_notify_targets = std::string(p); }
     std::string_view get_notify_targets() const { return m_notify_targets; }
-    // The idp runtime whose tokens act as tenant tokens (--idp), and the clients whose tokens it takes (--idp-audience).
+    // The idp runtime whose tokens act as tenant tokens (--idp), and the clients whose tokens it takes
+    // (--idp-audience).
     void set_idp(std::string_view n) { m_idp = std::string(n); }
     std::string_view get_idp() const { return m_idp; }
     void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }

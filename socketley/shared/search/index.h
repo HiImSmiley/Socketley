@@ -102,18 +102,16 @@ struct view
     std::optional<ordinal> find_key(std::string_view key) const;
     // The documents per field name, for Meilisearch's fieldDistribution.
     std::map<std::string, uint64_t> field_distribution() const;
-    // The documents whose gram fields hold every trigram of `needle`, ASCII letters of either case alike: those that may
-    // hold it as a substring.  Every document where it has fewer than three bytes.
+    // The documents whose gram fields hold every trigram of `needle`, ASCII letters of either case alike, so may hold
+    // it as a substring (every document where it has fewer than three bytes).
     bitmap with_grams(std::string_view needle) const;
-    // The documents where one of the fields `names` holds `needle`, both folded as text::casefold folds: exactly those,
-    // where the folded needle is one or more run bytes (run_byte()) and every segment has run postings.  The documents of a segment
-    // without them are added to `unsure` and not to the answer.
+    // The documents where one of the fields `names` holds `needle`, both folded as text::casefold folds, exactly those
+    // where the folded needle is run bytes (run_byte()), a segment without run postings adding its documents to
+    // `unsure`.
     bitmap with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
-    // The documents where the fields `names` may hold `needle`, whatever bytes it has: for each stretch of run bytes in
-    // it, those with a run that is that stretch where separators stand on both its sides in the needle, that ends with
-    // it where it begins the needle, starts with it where it ends the needle, holds it where it is the whole needle.  A
-    // superset to check on the text; every document where the needle has no run byte, and the documents of a segment
-    // without run postings in `unsure`.
+    // A superset, to check on the text, of the documents where the fields `names` hold `needle`, by each stretch of its
+    // run bytes as a whole run, a run's end, start or inside as separators bound it (every document where it has none,
+    // a segment without run postings in `unsure`).
     bitmap with_run_parts(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
     // The documents a filter matches; the fields it names are not checked here.
     bitmap filtered(const filter_node& f, bool contains_enabled = true) const;
@@ -128,14 +126,13 @@ struct view
         bitmap exists, nulls, empties;
     };
     field_values values_of(std::string_view field, bool with_children = true) const;
-    // values_of() made once a field and kept while the view lives, as a view never changes: the filters, facets, sorts
-    // and distinct of every search read it from here.  A pass that defers its reads gets an answer that is not kept.
+    // values_of() made once a field and kept while the (unchanging) view lives, for every search's filters, facets,
+    // sorts and distinct, an answer to a pass that defers its reads not kept.
     std::shared_ptr<const field_values> values_ref(std::string_view field, bool with_children = true) const;
     size_t memory() const;
 
-    // A field's values per document, the other way round from values_ref(): for document o, ids[off[o] .. off[o + 1])
-    // are its values, number i as i and string i as numbers.size() + i.  Made once a field and kept like values_ref();
-    // a facet over few candidates is counted from it, a candidate at a time, not a value bitmap at a time.
+    // A field's values per document, kept like values_ref() and the other way round, ids[off[o] .. off[o + 1]) document
+    // o's (number i as i, string i as numbers.size() + i), which a facet over few candidates is counted from.
     struct value_column
     {
         std::vector<uint32_t> off, ids;
@@ -160,9 +157,8 @@ struct view
     };
     mutable values_memo values_kept;
 
-    // The words within so many typos of a query word (or of a start of them), as the typo walk over every segment
-    // found them for this view: (word, distance) in byte order, the words the view's segments hold.  Kept for at most
-    // 4,096 query words, then begun again; a copy of the view starts with none, as values_kept does.
+    // The words within so many typos of a query word (or of a start of them) as the typo walk over every segment found
+    // them, (word, distance) in byte order, kept for at most 4,096 query words and none in a copy of the view.
     struct typo_memo
     {
         typo_memo() = default;
@@ -178,9 +174,8 @@ struct view
     };
     mutable typo_memo typos_kept;
 
-    // A query word's best split into two words side by side, as derive() chose it for this view and these fields: the
-    // two words (none where no split stands) and the documents that hold them so.  A person typing asks again for
-    // every word typed before.  Kept for at most 4,096 words, then begun again; a copy of the view starts with none.
+    // A query word's best split into two words side by side as derive() chose it for these fields (none where none
+    // stands) and the documents that hold them so, kept for at most 4,096 words and none in a copy of the view.
     struct split_memo
     {
         split_memo() = default;
@@ -201,9 +196,8 @@ struct view
     };
     mutable split_memo splits_kept;
 
-    // A word's documents as a search reads them (the fields it searches, typos' reach), made once and kept: the common
-    // words of every search would otherwise be read from all their entries again.  At most 64 MiB of bitmaps, then
-    // begun again; a copy of the view starts with none.
+    // A word's documents as a search reads them (the fields it searches, typos' reach), made once and kept, at most
+    // 64 MiB of bitmaps and none in a copy of the view.
     struct docs_memo
     {
         docs_memo() = default;
@@ -220,9 +214,8 @@ struct view
         size_t bytes{0};
     };
     mutable docs_memo docs_kept;
-    // What a search joins from every segment's kept groups (search.cpp: a start's ranks, a word's places and starts,
-    // a pair's proximity), kept with the view for the next search: joining them was an eighth of a keystroke.  At most
-    // 256 MiB, then begun again; a copy of the view starts with none.
+    // What a search joins from every segment's kept groups (a start's ranks, a word's places and starts, a pair's
+    // proximity), kept with the view for the next search, at most 256 MiB and none in a copy of the view.
     struct joined_memo
     {
         joined_memo() = default;
@@ -249,7 +242,8 @@ struct view
 struct live_state
 {
     std::map<std::string, std::shared_ptr<const view::field_values>, std::less<>> fields;
-    // Each field's values per document, as column_ref() gives them, made when a facet first asks; a copy starts with none.
+    // Each field's values per document, as column_ref() gives them, made when a facet first asks; a copy starts with
+    // none.
     struct column_memo
     {
         column_memo() = default;
@@ -297,8 +291,8 @@ private:
     std::shared_ptr<const live_state> m_prev;
 };
 
-// A live field's new value for one document, by its key; none takes the value away.  An empty key gives every
-// document the value (a source's snapshot begins so: everyone offline, then each one online).
+// A live field's new value for one document by its key, none taking it away, an empty key giving every document the
+// value (as a source's snapshot begins: everyone offline, then each one online).
 struct live_change
 {
     std::string key, field;
@@ -362,18 +356,18 @@ public:
         bool reader{false};
     };
 
-    // Reads the manifest and every segment; blocking, so off the loop. Null with `why` where the index is damaged.
+    // Reads the manifest and every segment, blocking (so off the loop); null with `why` where the index is damaged.
     static std::unique_ptr<index> open(const options& opts, std::string& why);
     // A new empty index there.
     static std::unique_ptr<index> create(const options& opts, std::optional<std::string> primary_key,
                                          std::string& why);
 
     std::shared_ptr<const view> current() const { return m_view; }
-    // Live fields' values set (x-socketley-live), the documents found by their keys: one new state in the slot every
-    // view shares, the view itself left as it is.  How many changes found their document and field.
+    // Live fields' values (x-socketley-live) set by the documents' keys, one new state in the slot every view shares,
+    // the view left as it is; answers how many changes found their document and field.
     size_t set_live(const std::vector<live_change>& changes);
-    // The live values as they stand, as the changes that set them on an index that holds the same documents: each
-    // field emptied first, then each document's value.  None from a reader, which keeps no keys.
+    // The live values as the changes that set them on an index of the same documents (each field emptied, then each
+    // document's value), none from a reader, which keeps no keys.
     std::vector<live_change> live_snapshot() const;
     std::shared_ptr<const live_state> live() const { return m_live->load(); }
     // A reader's view brought up to the manifest on disk where it changed; false with `why` where it could not be
@@ -387,11 +381,11 @@ public:
                        std::optional<std::string> settings_text = std::nullopt) const;
     // Settings and the text they are kept as, made current without writing (at open, before the first search).
     void adopt_settings(std::shared_ptr<const index_settings> settings);
-    // The segment, its file and the manifest after it; blocking where the index is on disk.  With `ram` nothing is
-    // written: the segment lives in memory until flush(), its batch durable in the owner's journal meanwhile.
+    // The segment, its file and the manifest after it, blocking where the index is on disk, or with `ram` the segment
+    // in memory until flush(), its batch durable in the owner's journal meanwhile.
     built_batch build(staged_batch& staged, bool ram = false) const;
-    // Every RAM segment written as one segment file and the manifest after it, which names `journal_from`, the first
-    // journal generation a start must replay; nothing where there is no RAM segment.  Blocking, as build() is.
+    // Every RAM segment written, blocking as build() is, as one segment file and the manifest after it, which names
+    // `journal_from`, the first journal generation a start must replay; nothing where there is no RAM segment.
     std::optional<built_batch> flush(uint64_t journal_from) const;
     void publish_flush(built_batch& built);
     // The RAM segments' documents and bytes, which the owner flushes past its bounds.
@@ -414,10 +408,9 @@ public:
     bool snapshot(const std::string& dir, std::string& why) const;
     // Makes a built batch what new views see.
     void publish(staged_batch& staged, built_batch& built);
-    // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().
-    // With `write_manifest` false only the merged segment's files are written: a merge on a lane of its own leaves the
-    // manifest to the owner, who writes it from the view the merge is published into.  With `whole` every disk segment
-    // is merged into one wherever that drops a deleted document's bytes or a segment.
+    // A merge of the smallest neighbouring segments when there are too many, or nothing, blocking like build(): with
+    // `write_manifest` false the manifest left to the owner (a merge on a lane of its own), with `whole` every disk
+    // segment merged into one wherever that drops a deleted document's bytes or a segment.
     std::optional<built_batch> plan_merge(bool write_manifest = true, bool whole = false) const;
     // The manifest of the view as it is, and that text written as the manifest (blocking).
     std::string current_manifest() const;

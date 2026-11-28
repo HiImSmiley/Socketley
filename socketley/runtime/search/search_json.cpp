@@ -1358,8 +1358,8 @@ bool read_documents(std::string_view kind, char delim, std::string_view body, st
     }
     if (kind == "ndjson")
     {
-        // A stream of objects, as Meilisearch reads it: apart by lines or by nothing at all (meilisearch-rust's
-        // `{...}{...}`).  Each object's end found by its braces, strings and their escapes stepped over.
+        // A stream of objects, as Meilisearch reads it, apart by lines or by nothing at all (meilisearch-rust's
+        // `{...}{...}`): each object's end found by its braces, strings and their escapes stepped over.
         size_t at = 0;
         while (at < body.size())
         {

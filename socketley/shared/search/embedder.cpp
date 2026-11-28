@@ -932,10 +932,8 @@ jvalue apply(const filter_call& f, jvalue v, const std::vector<frame>& scope)
     return v;
 }
 
-// What one render may spend.  A template's loops multiply -- n nested `{% for %}` over a list of two run 2^n times,
-// and with a body that writes nothing no bound on the bytes stops them (fuzz_search_template: 120 nested within the
-// nesting bound ran past its 30 s) -- so a render has steps as well as bytes, and /render-template, which asks for
-// no cut, a ceiling on the bytes.  Spent, a render stops where it is, as at its byte bound.
+// The steps one render may spend, as nested loops multiply, and the bytes /render-template may write uncut, a render
+// stopping where it is once either is spent.
 constexpr uint64_t max_render_steps = 1'000'000;
 constexpr size_t max_render_bytes = 16u << 20;
 

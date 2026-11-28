@@ -28,10 +28,8 @@ void cache_drop_file(uint64_t file);
 // Bytes read from files into the cache, counted by the readers.
 void cache_count_read(size_t bytes);
 
-// While one lives on a thread, what that thread adds to the cache is held to `bytes` (plan 8.3.6: a query's budget):
-// past it, what it reads is handed to it and not kept, so one search over much of an index, or a merge reading whole
-// segments (a budget of 0), does not push every other search's pages out.  A scope inside another takes no more than
-// the outer one has left, and what it adds counts against the outer one too.
+// While one lives on a thread, what that thread adds to the cache is held to `bytes` (plan 8.3.6: a query's budget),
+// what it reads past it handed over and not kept, an inner scope taking no more than the outer one has left.
 class cache_budget
 {
 public:
@@ -47,10 +45,8 @@ private:
     bool m_prev_on;
 };
 
-// While one lives on a thread -- the loop's first pass of a request that only reads -- a reader that misses the
-// cache does not read: it hands how to read to cache_defer and gives back nothing, as for a damaged page.  The
-// request is then answered again once the pool has done those reads (plan 8.3.6: plan, fetch, then evaluate on bytes
-// in memory).  Scopes do not nest: an inner one defers into the outer one's list.
+// While one lives on a thread (the loop's first pass of a request that only reads, plan 8.3.6), a reader that misses
+// the cache hands how to read to cache_defer and gives back nothing, an inner scope deferring into the outer's list.
 class cache_deferring
 {
 public:

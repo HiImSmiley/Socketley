@@ -2,9 +2,9 @@
 // at /~replicate, to an admin key, every write that succeeded in task order -- its type, index, primary key and body,
 // which the replica enqueues as its own task -- and a replica it cannot bring up to date from the tasks it still holds
 // (a new one, one of another source, one behind a task deletion) is first sent a copy of every index: its settings and
-// its documents a page at a time.  The replica keeps the source's id and the last task it took in <dir>/replica, written
-// after that task's own record, so a restart of either side goes on where it was.  It answers searches and refuses
-// writes with 403 and the place to make them.  Each side indexes for itself, so a replica's embedders embed again.
+// its documents a page at a time. The replica keeps the source's id and the last task it took in <dir>/replica, written
+// after that task's own record, so a restart of either side goes on where it was. It answers searches and refuses
+// writes with 403 and the place to make them. Each side indexes for itself, so a replica's embedders embed again.
 #include "search_run.h"
 #include "../../shared/search/block_cache.h"
 
@@ -97,10 +97,8 @@ void search_run::open_replica_stream(const std::shared_ptr<socketley::http::serv
     // A replica of another source, a new one, one ahead of these tasks or behind what they still hold takes a copy.
     if ((!until && from != m_replica_id) || since == 0 || since >= m_next_task || since < m_replica_floor)
     {
-        // Every index as it stands now, which is where `synced` says the copy stands: a task that ends while the copy
-        // is sent is in none of it and follows it once, never in it and after it both (a swap, an edition).
-        // The mark moved up to now first: it is moved only while streams are fed, and a copy that took an older one
-        // would be sent every task since after it, the ones its indexes already hold.
+        // Every index as it stands now, the mark moved up to now first (it moves only while streams are fed), so
+        // `synced` says where the copy stands and a task ending meanwhile follows it once, never in it and after it.
         mark_replicas();
         s.copying = true;
         s.synced = m_replica_mark;
@@ -539,8 +537,8 @@ void search_run::write_replica_seq(const std::string& source, uint64_t seq, bool
 
 uint64_t search_run::tasks_ended()
 {
-    // Where every task before has ended, as feed_replicas marks it for the streams: a task's batch is in its journal
-    // once it has ended, so a sync begun after holds it.  The tasks before the oldest kept are ended, not walked.
+    // Where every task before has ended (those before the oldest kept are, unwalked), as feed_replicas marks it for
+    // the streams: an ended task's batch is in its journal, so a sync begun after holds it.
     const uint64_t oldest = m_tasks.empty() ? m_next_task : m_tasks.front()->uid;
     if (oldest && m_replica_ended + 1 < oldest)
         m_replica_ended = oldest - 1;
@@ -567,8 +565,8 @@ bool search_run::replica_ready()
 
 void search_run::save_replica_seq_synced()
 {
-    // --fsync interval: the position written once every journal's sync begun after its tasks ended is in.  A tick
-    // whose syncs fail writes nothing; the next one tries again.
+    // --fsync interval: the position written once every journal's sync begun after its tasks ended is in, and by
+    // the next tick where one failed.
     if (!replica() || m_cluster || !replica_ready())
         return;
     struct pending
@@ -596,7 +594,8 @@ void search_run::save_replica_seq_synced()
 
 void search_run::save_replica_seq_at_stop()
 {
-    // --fsync interval and never: after the stop's own sync of every journal, the furthest position their tasks reached.
+    // --fsync interval and never: after the stop's own sync of every journal, the furthest position their tasks
+    // reached.
     if (!replica() || m_cluster || m_owner.fsync_mode() == socketley::persist::sync_mode::always)
         return;
     if (replica_ready())
@@ -615,10 +614,9 @@ void search_run::take_replicated()
     // A copy's page holds its documents two deep ({"uid", "docs": [...]}), each as deep as the source took it.
     const json::json_policy policy{json::document_depth + 2, true, false, false};
     bool moved = false, took = false;
-    // A cluster node installing a snapshot: what it is sent is never proposed, and it ends at the `synced` of the
-    // snapshot's last task, the log bringing what follows.  Sent the writes after its last task alone, it takes each
-    // under the task uid the log gave it, as the entry would have; sent a copy of every index, the copy's tasks are its
-    // own, and so are the writes after the copy up to the snapshot's last task.
+    // A cluster node installing a snapshot proposes nothing it is sent and stops at the snapshot's last task, the
+    // writes after its own last task each under the uid the log gave it, a copy's tasks and the writes after it its
+    // own.
     const bool restoring = m_cluster && m_cluster->restoring;
     struct local_scope
     {
@@ -666,8 +664,8 @@ void search_run::take_replicated()
         }
         if (e.name == "reset")
         {
-            // A copy follows: every index this one holds goes first.  The names taken before the first deletion is
-            // enqueued, which can run it at once and take its index out of the map being walked.
+            // A copy follows, so every index this one holds goes first, its names taken before the first deletion is
+            // enqueued (which can run at once and take its index out of the map being walked).
             ++m_replica_resets;
             // The positions of the history the copy replaces are written no more.
             m_replica_due.clear();

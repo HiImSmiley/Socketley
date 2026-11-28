@@ -31,8 +31,8 @@ void field_stats::add(const field_stats& o)
 namespace
 {
 
-// Per segment, per field: the documents holding it and their words, kept while the segment lives.  Deleted documents
-// are counted, as Lucene counts them until a merge takes them out.
+// Per segment and field the documents holding it and their words, deleted ones counted (as Lucene counts them until
+// a merge takes them out), kept while the segment lives.
 struct totals_cache
 {
     std::mutex mu;
@@ -1023,9 +1023,8 @@ size_t only_in(const segment& s, size_t w, uint16_t fid)
 
 scored_docs run_query_top(const view& v, const query_node& q, const field_stats& stats, size_t top)
 {
-    // Words in one field, any of them enough, each its one word; every segment with its statistics and nothing
-    // deleted, each holding the words in that field alone -- else the whole answer, which scores the same.
-    // Words in one field, any of them enough or every one needed, each its one word.
+    // Words in one field, any of them enough or every one needed, each its one word, in segments that keep their
+    // statistics -- else the whole answer, which scores the same.
     const bool every = q.terms.size() > 1 && q.need >= q.terms.size();
     bool simple = top > 0 && q.k == query_node::kind::words && q.fields.size() == 1 && (q.need <= 1 || every) &&
                   !q.terms.empty();

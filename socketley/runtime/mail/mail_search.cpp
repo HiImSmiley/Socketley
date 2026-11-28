@@ -22,8 +22,8 @@ namespace socketley::mail
 namespace
 {
 
-// Past this many bytes a message is left to the search that reads it, as its parse would hold the pool too long.
-// A message past this is read last, one at a time and alone in its batch, so the writer holds one such at once.
+// Past this many bytes a message is read last, one at a time and alone in its batch, so the writer holds one such at
+// once and its parse does not hold the pool.
 constexpr uint64_t most_bytes = 64ull << 20;
 // How many messages one pass of the writer adds before it writes them, and reads from the bucket at once.
 constexpr size_t batch_docs = 256;
@@ -506,9 +506,8 @@ void mail_search::commit(const std::string& name, user& u)
             }
             u.ix->publish(j->staged, j->built);
             m_indexed += j->added;
-            // The table of the mailbox's messages by hash is made on the pool with the merge's plan, never here: it
-            // walks every message the index holds, a batch after a batch.  Until it is in, searches read the view
-            // and table before it, which name no message of this batch, so each of those is judged by its text.
+            // The table of the mailbox's messages by hash is made on the pool with the merge's plan, never here, the
+            // searches meanwhile reading the view and table before it, which name no message of this batch.
             j->view = u.ix->current();
             // Segments merged as they pile up, on the pool, the index lent to it meanwhile.
             j->ix = std::move(u.ix);

@@ -203,9 +203,9 @@ void filter_object(jvalue& o, const std::string& at, const source_filter& f)
     o.members = std::move(kept);
 }
 
-// A stored document as ES shows its source: `_id` taken out, filtered as asked.
-// A stored document as an ES client gets it: its displayedAttributes only, as the Meilisearch API shows it, less the
-// runtime's own fields, then `_source` filtering; `id` is its `_id`, or its primary key where it was written without.
+// A stored document as an ES client gets its source: its displayedAttributes only, as the Meilisearch API shows it,
+// less the runtime's own fields and `_id`, then `_source` filtering; `id` is its `_id`, or its primary key where it
+// was written without.
 std::string source_of(const view& v, std::string_view stored, const source_filter& f, std::string* id)
 {
     jvalue d;
@@ -1043,7 +1043,8 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
     }
     std::vector<agg_part> agg_parts, agg_all;
     std::vector<agg_request> agg_reqs;
-    // No hit, no score bound, no aggregation and no scroll (a _count, a size of 0): the documents alone, scored by none.
+    // No hit, no score bound, no aggregation and no scroll (a _count, a size of 0): the documents alone, scored by
+    // none.
     const bool scores = !(es_at(body, "size") && std::atol(text_of(*es_at(body, "size")).c_str()) == 0 &&
                           !es_at(body, "min_score") && !aggs && !out.keep_all);
     // Where only the best by score are shown and nothing else reads every match, each view is asked for its
@@ -2763,7 +2764,8 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         return wait ? es_wait(r, waits, [this, r, body, status] { return es_out(r, status, body); }) : ok(body, status);
     }
     jvalue body;
-    // A document as deep as json::document_depth, alone or as _update's {"doc": ...}, as every reader of it after reads.
+    // A document as deep as json::document_depth, alone or as _update's {"doc": ...}, as every reader of it after
+    // reads.
     if (!json::json_reader(r.body, json::json_policy{json::document_depth + 1, true, false, true}).document(body) ||
         (action != "_update" && json::nesting_depth(body) > json::document_depth))
         return fail(400, "mapper_parsing_exception", "failed to parse: the document is not a JSON object");

@@ -178,8 +178,8 @@ std::string with_vectors(std::string json, bool retrieve)
     if (retrieve)
     {
         // Each embedder's as Meilisearch shows it, {"embeddings": [[...]], "regenerate": bool}, whatever form the
-        // document gave; the tag a computed vector carries is the index's own, not shown.
-        // Each number as the f32 Meilisearch keeps it and writes it back: 3 as 3.0, 0.80 as 0.8.
+        // document gave, the index's own tag of a computed vector not shown, and each number as the f32 Meilisearch
+        // keeps and writes back (3 as 3.0, 0.80 as 0.8).
         const auto as_f32 = [](jvalue& n) {
             if (n.k != jvalue::kind::number)
                 return;
@@ -420,7 +420,8 @@ api_index* search_run::find_index(const std::string& uid)
 
 search_run::response search_run::enqueue(task t, int status)
 {
-    // A new leader's first task takes a uid past those of the entries it took over, which run before it wherever it runs.
+    // A new leader's first task takes a uid past those of the entries it took over, which run before it wherever it
+    // runs.
     if (m_cluster && !m_cluster_local && m_cluster->uids_term != m_cluster->node->term())
         if (const auto next = leader_next_uid(*m_cluster->node, m_cluster->applied, m_next_task))
         {
@@ -2235,8 +2236,8 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         const jvalue* rv = value_at(q, "retrieveVectors");
         return rv && rv->k == jvalue::kind::boolean && rv->b;
     }();
-    // A hit of an index following a storage is answered only where the storage said its key may be read.
-    // The key is read from the stored document where one view holds the index, else from the hit as answered.
+    // A hit of an index following a storage is answered only where the storage said its key may be read, the key taken
+    // from the stored document where one view holds the index and from the hit as answered otherwise.
     if (m_storage_check.on)
     {
         const size_t before = res.hits.size();
@@ -2333,7 +2334,8 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         out += "]";
     }
     out += ",\"requestUid\":" + jstr(uuid_v7());
-    // on_results is handed the answer whole and may give back another; it is kept open at its end, as callers add to it.
+    // on_results is handed the answer whole and may give back another; it is kept open at its end, as callers add to
+    // it.
     if (m_script.wants_results())
     {
         std::string whole = out + "}", why;
@@ -3282,7 +3284,8 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
             if (!m_features["chatCompletions"])
                 std::erase_if(s.members, [](const auto& x) { return x.first == "chat"; });
             write_json(out.body, s);
-            // With its flag on, the experimental foreign keys stand after the sortable attributes, as Meilisearch puts them.
+            // With its flag on, the experimental foreign keys stand after the sortable attributes, as Meilisearch puts
+            // them.
             if (m_features["foreignKeys"])
                 if (const size_t at = out.body.find(",\"rankingRules\":"); at != std::string::npos)
                     out.body.insert(at, ",\"foreignKeys\":" + ix->foreign_keys);

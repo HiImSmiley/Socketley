@@ -55,21 +55,20 @@ struct search_request
     bool contains_enabled{false};
     // Documents only these may see, for rights; null: all.
     const bitmap* allowed{nullptr};
-    // Per partition, the documents the search may find, in that partition's ordinals (the universe a dynamic search
-    // rule narrows); empty for all.  It takes the place of `allowed`.
+    // Per partition, the documents the search may find in its ordinals (the universe a dynamic search rule narrows),
+    // in place of `allowed`; empty for all.
     std::vector<bitmap> universe_parts;
     // Every candidate's hit is wanted (a merge across indexes and partitions computes its own page).
     bool exhaustive_totals{false};
     // When ranking stops (steady clock, ns; 0 for never): what is not ranked by then follows in the order it has, as
     // Meilisearch does past searchCutoffMs.
     int64_t deadline_ns{0};
-    // Rights (8.4): the documents whose `_acl` holds one of these tokens, and with `acl_open` those with no `_acl`; null
-    // for no prefilter.
+    // Rights (8.4): the documents whose `_acl` holds one of these tokens, and with `acl_open` those with no `_acl`;
+    // null for no prefilter.
     const std::vector<std::string>* acl_tokens{nullptr};
     bool acl_open{true};
-    // A check of each candidate the tokens cannot decide (a policy's conditions): false leaves it out.  The hits are
-    // checked in ranking order; the total and the facets come from at most `recheck_limit` candidates checked, the
-    // total then a lower bound.
+    // A check of each candidate the tokens cannot decide (a policy's conditions), false leaving it out, the hits in
+    // ranking order and the total (then a lower bound) and facets from at most `recheck_limit` candidates.
     std::function<bool(ordinal)> recheck;
     size_t recheck_limit{10000};
     // Semantic search: the query's vector in the embedder's space; with words too, the two lists mixed by
@@ -127,24 +126,19 @@ struct search_error
     std::string message;
 };
 
-// One search. False with `err` for a request the index cannot answer (an attribute not sortable, ...).
 // The words of one segment within `max` edits (a transposition one edit) of the query's code points `a`, or of a
-// start of them where `prefix`, in byte order, as (word, distance); a first code point other than the query's spends
-// a typo, as Meilisearch counts.  The typo derivations walk it; exposed for its test against a naive distance.
+// start of them where `prefix`, as (word, distance) in byte order, exposed for its test against a naive distance.
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
                        std::vector<std::pair<const std::string*, uint32_t>>& out);
-// One word's distance to the query's code points `a` as typo_walk_segment() finds it -- the least over its starts
-// where `prefix`, a first code point other than the query's spending a typo -- or max + 1 where it is out of reach.
-// A query one code point longer is never nearer a word than the shorter one (dropping the last query code point
-// from an alignment costs nothing more), so a keystroke's words within `max` are among the last keystroke's, and are
-// found by this over them rather than by a walk of every word.
+// One word's distance to the query's code points `a` as typo_walk_segment() finds it, or max + 1 out of reach, which
+// finds a keystroke's words among the last keystroke's, since a longer query is never nearer a word.
 uint32_t typo_distance(const std::vector<uint32_t>& a, std::string_view w, uint32_t max, bool prefix);
 
+// One search; false with `err` for a request the index cannot answer (an attribute not sortable, ...).
 bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
                 const std::string& index_uid);
-// A search of an index kept in partitions, a view each: each searched for the first offset+limit hits, which are
-// merged as a merge across indexes orders them; totals summed and facets counted over every partition's candidates.
-// The candidates are each partition's ordinal o as o * partitions + its place, one bitmap for them all.
+// A search of an index kept in partitions, each for its first offset+limit hits merged as across indexes, totals and
+// facets over every partition's candidates (partition k's ordinal o as o * partitions + k, one bitmap for them all).
 bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
                 search_error& err, const std::string& index_uid);
 
@@ -157,13 +151,14 @@ struct merge_value
     hit::part sort;
 };
 std::vector<merge_value> merge_values(const hit& h, double weight);
-// Positive where the first goes before the second, 0 for a tie; the scores are the hits' weighted global scores.
-// The documents of `v` an asker holding `tokens` may see: those whose `_acl` holds one, and with `open` those with none.
+// The documents of `v` an asker holding `tokens` may see: those whose `_acl` holds one, and with `open` those with
+// none.
 bitmap acl_visible(const view& v, const std::vector<std::string>& tokens, bool open = true);
 // Whether acl_visible() would hold document `o`, asked of that document alone.
 bool acl_admits(const view& v, const std::vector<std::string>& tokens, ordinal o);
 // Two hits of partitions of one index by their rules in order, a sort among them included; 1 where `a` goes first.
 int compare_parts(const hit& a, const hit& b);
+// Positive where the first goes before the second, 0 for a tie; the scores are the hits' weighted global scores.
 int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,
                          double bscore);
 

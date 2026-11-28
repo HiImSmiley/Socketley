@@ -69,8 +69,8 @@ struct api_index
 {
     std::string uid;
     int64_t created_ns{0}, updated_ns{0};
-    // The index's partitions, by number: those this shard writes (k mod shards is its own) and the others read, each
-    // following its writer's manifest; null for one not open.  One partition unless --shards made it more.
+    // The index's partitions by number (one unless --shards made more), those this shard writes (k mod shards is its
+    // own) and the others it reads, each following its writer's manifest; null for one not open.
     uint32_t partitions{1};
     std::vector<std::unique_ptr<index>> parts;
     std::vector<bool> writes;
@@ -221,7 +221,8 @@ private:
         std::string_view coding;
         // The address a task stream on it is counted under: the client's, which behind the entrance is not the peer's.
         std::string stream_from;
-        // A task stream's key's index patterns, where it is held to some: it is told of their tasks and of no other index's.
+        // A task stream's key's index patterns, where it is held to some: it is told of their tasks and of no other
+        // index's.
         std::optional<std::vector<std::string>> stream_indexes;
     };
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
@@ -336,9 +337,8 @@ private:
         bool ran{false};
         // A hybrid search whose embedder computes vectors and whose query has none: by words alone.
         bool words_only{false};
-        // The actions of the dynamic search rules whose conditions this search meets, in their precedence: documents
-        // pinned at a place, documents' scores scaled (a weight of 0 hides them).  Resolved on the loop, applied
-        // where the search runs.
+        // The actions of the dynamic search rules whose conditions this search meets, in their precedence, resolved
+        // on the loop and applied where the search runs: documents pinned at a place, scores scaled (0 hides).
         struct rule_pin
         {
             std::string id;
@@ -360,19 +360,17 @@ private:
     bool prepare_search(const jvalue& q, const who& w, const std::string& uid, bool federated, search_job& job,
                         api_error& err);
     bool finish_search(search_job& job, std::string& out, api_error& err);
-    // The rules (and the query's inlineRule) whose conditions the search `q` of `uid` meets, their actions put in `job`.
+    // The rules (and the query's inlineRule) whose conditions the search `q` of `uid` meets, their actions put in
+    // `job`.
     bool resolve_rules(const jvalue& q, const std::string& uid, search_job& job, api_error& err);
     // A prepared search run, its rules' actions applied; it reads only the job, so it runs on the query pool too.
     static bool run_job(search_job& job);
-    // A search of one index; false with `err`, the result JSON in `out` otherwise.
-    // `work`, which reads nothing of the runtime's own, on the query pool, then `done` on the loop, whose answer goes to
-    // the client being served, counted under `api`; false where there is no pool or no client, and nothing ran.
+    // `work`, which reads nothing of the runtime's own, on the query pool, then `done` on the loop, whose answer goes
+    // to the client being served, counted under `api`; false where there is no pool or no client, and nothing ran.
     bool off_loop(const request& r, std::string_view api, std::function<void()> work, std::function<response()> done);
-    // A handler whose searches go through one_search, run so each search of an index with segments on disk is read
-    // on the query pool (8.3.6): once on the loop with each search only prepared, the prepared ones run on the pool,
-    // then again on the loop with each search's result taken in the order it was asked.  A handler that searches
-    // nothing on disk is answered by its first run, or by a second one with its searches run here.
-    // The handler is given the request it reads: the one being served, or the copy kept for a run after the pool's.
+    // A handler whose searches go through one_search, given the request served or a copy of it, run on the loop with
+    // each search only prepared, the searches of indexes with segments on disk then run on the query pool (8.3.6),
+    // and the handler again with their results in the order asked -- or answered by its first run where none reads.
     response pooled(request& r, std::string_view api, const std::function<response(request&)>& handler);
     static response refused(const api_error& e);
     // The searches one request may carry (/multi-search, _msearch; Typesense's limit_multi_searches is its own 50).
@@ -380,9 +378,9 @@ private:
     static constexpr size_t ts_max_multi_searches = 50;
     // The bytes one page of GET /indexes/<i>/documents or /documents/fetch holds.
     static constexpr size_t browse_bytes = 64u << 20;
-    // A handler that only reads, run first with every read that misses the cache put off: those are read on the query
-    // pool and the handler runs again on what is then in memory, up to three rounds (8.3.6: plan, fetch, evaluate).
-    // A handler that misses nothing is answered by its first run.
+    // A handler that only reads, run with every read that misses the cache put off to the query pool and run again on
+    // what is then in memory, up to three rounds (8.3.6: plan, fetch, evaluate), or answered by a first run that
+    // missed none.
     response fetched(request& r, std::string_view api, const std::function<response(request&)>& handler, int round = 0);
     struct replay_state
     {
@@ -508,15 +506,17 @@ private:
         std::vector<std::shared_ptr<const view>> views;
         std::map<std::string, std::string> types;
         bool on_disk{false};   // a segment of it is read from its file
-        // The `_acl` tokens of an asker that is not the master key, which a search of it is held to; none for the master.
+        // The `_acl` tokens of an asker that is not the master key, which a search of it is held to; none for the
+        // master.
         std::optional<std::vector<std::string>> tokens;
         // The filters of an idp or tenant token the search is held to, and why it may not search at all.
         std::vector<filter_node> filters;
         std::string refusal;
     };
-    // `targets` as searched now, or by a point in time's views where `pit` holds them.
-    // What an asker may find of `v`: what its `_acl` tokens open held to its filters, every live document for the master.
+    // What an asker may find of `v`: what its `_acl` tokens open held to its filters, every live document for the
+    // master.
     static bitmap es_seen(const es_target& t, const view& v);
+    // `targets` as searched now, or by a point in time's views where `pit` holds them.
     std::vector<es_target> es_snapshot(const std::vector<api_index*>& targets,
                                        const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit = nullptr,
                                        const who* asker = nullptr) const;
@@ -654,10 +654,9 @@ private:
     void replica_main(std::string url, std::string key_path, std::string secret = {}, uint64_t until = 0);
     void take_replicated();
     void save_replica_seq();
-    // The position a replica keeps is never ahead of what its disk holds.  Under --fsync always each task's record is
-    // synced before the position after it (save_replica_seq); under interval and never the positions taken wait here,
-    // each with its source and the last task of this runtime it made, until those tasks have ended and the journals'
-    // sync after them is in: the interval's tick (save_replica_seq_synced) or the stop (save_replica_seq_at_stop).
+    // The positions a replica took under --fsync interval and never, each with its source and the last task of this
+    // runtime it made, held until those tasks have ended and the journals' sync after them is in (the tick's
+    // save_replica_seq_synced or save_replica_seq_at_stop), so the position kept is never ahead of the disk.
     struct replica_due
     {
         std::string source;
@@ -675,8 +674,8 @@ private:
     void save_replica_seq_at_stop();
     bool replica() const;
     // What no task carries -- the dynamic search rules, the experimental features, ES aliases and templates, Typesense
-    // aliases and sets -- as one JSON object (the rules left out for a cluster, where they are tasks of the log), taken whole by a replica or a
-    // cluster's node, and told to both whenever one of them is saved.
+    // aliases and sets -- as one JSON object (the rules left out for a cluster, where they are tasks of the log), taken
+    // whole by a replica or a cluster's node, and told to both whenever one of them is saved.
     uint64_t m_meta_seq{1};
     bool m_meta_taking{false};
     std::string meta_json(bool rules) const;
@@ -687,7 +686,8 @@ private:
     // A write a replica refuses: 403 naming where to make it; nullopt for a read.
     std::optional<response> replica_refusal(const request& r, bool typesense);
 
-    // ---- a cluster (search_nodes.cpp, --nodes): the write tasks a Raft log every node holds and runs once committed ----
+    // ---- a cluster (search_nodes.cpp, --nodes): the write tasks a Raft log every node holds and runs once committed
+    // ----
     struct cluster_peer
     {
         std::string name, url;
@@ -727,8 +727,8 @@ private:
         // or behind a task the leader deleted) rather than the tasks after this node's last one alone.
         uint64_t restore_upto{0};
         bool restore_copy{false};
-        // A snapshot taken and not yet installed: in the Raft log from a run that ended before its copy was in, or
-        // come while no leader to copy from was known.  Installed once one is; the entries after it wait till then.
+        // A snapshot taken and not installed -- in the Raft log of a run that ended before its copy was in, or come
+        // while no leader was known -- installed once one is, the entries after it waiting till then.
         std::optional<socketley::raft::snapshot> restore_pending;
         std::vector<socketley::raft::entry> held_back;
         uint64_t restores{0}, restore_copies{0}, restore_tasks{0};
@@ -878,11 +878,10 @@ private:
     void live_came(const std::string& uid);
     // How many shards a sharded source's runtime has, as its shard 0 says; one until it has.
     std::map<std::string, uint32_t> m_source_shards;
-    // A storage's or mail runtime's rights over an index that follows it (source=storage://, mail://), for an account
-    // of --idp searching it through /indexes/<uid>/search: the tokens the source gives it -- b:<storage>/<bucket> for
-    // each bucket it lists; m:<mail>/<user> for its mailbox, f:<mail>/<owner>/<folder> for each folder shared with it
-    // to read -- and for a storage whether it may read each key a hit holds, each asked of the source and kept 5
-    // seconds (8.4.3).  Every other way of searching holds none of those tokens and finds none of the documents.
+    // A storage's or mail runtime's rights over an index that follows it (source=storage://, mail://, 8.4.3), for an
+    // --idp account searching /indexes/<uid>/search alone: the tokens the source gives it (b:<storage>/<bucket> each
+    // bucket it lists, m:<mail>/<user> its mailbox, f:<mail>/<owner>/<folder> each folder shared to it) and whether it
+    // may read each key a hit holds, each asked of the source and kept 5 seconds.
     struct storage_check
     {
         bool on{false};
@@ -983,8 +982,8 @@ private:
     bool m_line_wait{false};
     bool answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
                            const std::string& origin);
-    // A task's line of tasks.log as it stands: what it sent only while it is still to run.
-    // `with_work` keeps what a finished task was sent in its line, for one a journal names.
+    // A task's line of tasks.log as it stands, with what it sent while it is still to run or, by `with_work`, for a
+    // finished one a journal names.
     std::string task_line(const task& t, bool with_work = false) const;
     // The tasks some index's journal names, which keep what they were sent whatever else lets it go.
     std::unordered_set<uint64_t> journal_held() const;
@@ -993,11 +992,12 @@ private:
     // The changes a journal's record of tasks stands for, made from what each was sent as its run made them; false
     // with the task that is missing or holds no documents.
     bool ops_of_tasks(const std::vector<uint64_t>& uids, std::vector<write_op>& ops, uint64_t& missing) const;
-    // tasks.log read into m_read_tasks, before the indexes open: a journal's records may name its tasks.
     // Each index of `owed` written to a segment file, one after the other, then the tasks run on.
     void release_journals(std::vector<std::string> owed);
-    // A rewrite of tasks.log kept what journals name: they are flushed when no batch runs, then the log is written again.
+    // A rewrite of tasks.log kept what journals name: they are flushed when no batch runs, then the log is written
+    // again.
     bool m_release_wanted{false}, m_compact_after_release{false};
+    // tasks.log read into m_read_tasks, before the indexes open: a journal's records may name its tasks.
     void read_tasks();
     std::map<uint64_t, std::unique_ptr<task>> m_read_tasks;
     bool m_tasks_read{false};
@@ -1007,8 +1007,8 @@ private:
     // Finished tasks forgotten as a taskDeletion forgets them, and past max_tasks the oldest of them.
     void drop_tasks(const std::vector<uint64_t>& gone);
     void trim_tasks();
-    // Where the first task that is not finished stands in m_tasks: every one before it is done, so each look for open
-    // tasks starts there rather than at the first task ever kept. Reset wherever the list is changed but at its end.
+    // Where the first unfinished task stands in m_tasks, so each look for open tasks starts there, reset wherever the
+    // list changes but at its end.
     size_t open_from() const;
     void tasks_moved() const { m_open_from = 0; }
     mutable size_t m_open_from{0};
@@ -1020,7 +1020,8 @@ private:
     bool m_start_dirty{false};
     void save_meta();
     void save_keys();
-    // The newest keys.json not yet written, and whether a job on the lane is writing: one job writes until none is newer.
+    // The newest keys.json not yet written, and whether a job on the lane is writing: one job writes until none is
+    // newer.
     struct keys_write
     {
         std::mutex mu;

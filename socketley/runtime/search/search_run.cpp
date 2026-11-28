@@ -511,10 +511,8 @@ bool search_run::start(std::string& why)
     if (m_shard == 0)
         read_tasks();
 #if defined(__GLIBC__)
-    // A search makes tables of a few MB (per document of the index, per term) and lets them go at its end.  Served
-    // by mmap each is faulted in and zeroed page by page and unmapped again, which takes the process's memory lock
-    // the query pool's threads all share: at 1 M documents a twelfth of a search's CPU, and more the more clients.
-    // Kept in the heap instead, and handed back once the runtime is idle (the tick's malloc_trim).
+    // A search's tables of a few MB are kept in the heap and handed back once the runtime is idle (the tick's
+    // malloc_trim), as mmap would fault, zero and unmap them under the memory lock all query threads share.
     if (::in_worker_process())
     {
         mallopt(M_MMAP_THRESHOLD, 32 << 20);
@@ -1041,7 +1039,8 @@ void search_run::retire_day_indexes()
                               (m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing"));
         if (going)
             continue;
-        // With --archive the index is kept in the bucket alone, once its copy there is whole; one read back stays a day.
+        // With --archive the index is kept in the bucket alone, once its copy there is whole; one read back stays a
+        // day.
         if (m_bucket && m_nshards == 1)
         {
             if (const auto r = m_restored.find(uid); r != m_restored.end() && now_ns() - r->second < 86'400'000'000'000LL)
@@ -1518,9 +1517,8 @@ std::optional<api_error> search_run::authenticate_key(const request& r, const st
     std::string why;
     if (!reload_keys(why))
         LOG_WARN(("search " + std::string(m_owner.get_name()) + ": " + why).c_str());
-    // A shard other than 0 takes the keys shard 0 made through /keys once it wrote them.
-    // Looked at once a second, as --keys is: a stat a request is a syscall a search.  A key that matches none is
-    // looked for once more in the file as it is now, so a key shard 0 just made holds here at once.
+    // A shard other than 0 takes the keys shard 0 wrote through /keys, the file looked at once a second (as --keys
+    // is) and once more for a key that matches none, so a key shard 0 just made holds here at once.
     const auto shard_keys = [&](bool now_too) {
         const int64_t now = wall::now_sec_coarse();
         if (m_shard == 0 || (!now_too && now == m_keys_json_checked))
@@ -1618,7 +1616,8 @@ bool search_run::credential_known(const std::string& authorization, api_error& w
         return true;
     if (master_key().empty())
         return false;
-    // A scoped Typesense key is base64 of an HMAC under its parent, the parent's first four characters and its parameters.
+    // A scoped Typesense key is base64 of an HMAC under its parent, the parent's first four characters and its
+    // parameters.
     std::string scoped;
     const bool is_scoped = socketley::base64::decode(secret, scoped) && scoped.size() > 48;
     const int64_t now_s = wall::now_sec();
@@ -1933,7 +1932,8 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     o += "\r\n";
     if (!r.body.empty() && r.extra.find("Content-Type:") == std::string::npos)
         o += "Content-Type: application/json\r\n";
-    // An answer goes out in the coding its client takes (meilisearch-go with WithContentEncoding reads every one in it).
+    // An answer goes out in the coding its client takes (meilisearch-go with WithContentEncoding reads every one in
+    // it).
     const std::string_view coding = static_cast<const search_conn&>(*c).coding;
     const std::string coded = coding.empty() || r.body.empty() ? std::string() : socketley::http::encode_body(coding, r.body);
     const std::string& body = coded.empty() ? r.body : coded;
@@ -2606,7 +2606,8 @@ void search_run::read_tasks()
         {
             if (const jvalue* floor = value_at(rec, "floor"))
             {
-                // Written when the log was rewritten: no task up to it kept what it sent, so a replica behind it copies.
+                // Written when the log was rewritten: no task up to it kept what it sent, so a replica behind it
+                // copies.
                 uint64_t u = 0;
                 std::from_chars(floor->s.data(), floor->s.data() + floor->s.size(), u);
                 m_replica_floor = std::max(m_replica_floor, u);

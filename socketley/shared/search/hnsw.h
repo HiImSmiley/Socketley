@@ -89,8 +89,8 @@ public:
     size_t memory() const;
 
     void write(std::string& out) const;
-    // `in` as write() made it.  With `file`, the file `in` stands in at byte `base`, a quantized graph lets its f32
-    // vectors go and reads them from there, page by page through the block cache under `kind`.
+    // `in` as write() made it, a quantized graph with `file` (where `in` stands at byte `base`) letting its f32 vectors
+    // go and reading them from there, page by page through the block cache under `kind`.
     bool read(std::string_view in, std::shared_ptr<const seg_file> file = {}, uint64_t base = 0, uint32_t kind = 0);
 
 private:

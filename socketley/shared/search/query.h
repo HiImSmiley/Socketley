@@ -90,8 +90,8 @@ struct scored_docs
     uint64_t matched{0};
 };
 
-// The view's statistics BM25 reads, per field: documents holding it and their words; the documents of the whole
-// index.  Summed over partitions so each scores as the index would.
+// The view's statistics BM25 reads, per field the documents holding it and their words, and the index's documents,
+// summed over partitions so each scores as the index would.
 struct field_stats
 {
     uint64_t docs{0};
@@ -105,9 +105,8 @@ void query_fields(const query_node& q, std::vector<std::string>& out);
 // The documents of `v` (live ones) `q` matches, scored; with `scores` false the words nodes find their documents and
 // score none (a count, a page of no hits), which the boolean nodes over them then take as constants.
 scored_docs run_query(const view& v, const query_node& q, const field_stats& stats, bool scores = true);
-// The same, where the caller wants only the `top` best-scored: a query of words in one field may then be answered by
-// block-max WAND over each segment, `docs` holding no more than `top` of them and `matched` how many there are; any
-// other query is answered whole.  The scores are the same either way.
+// The same with the same scores where the caller wants only the `top` best-scored, a query of words in one field by
+// block-max WAND over each segment (`docs` at most `top`, `matched` how many there are), any other whole.
 scored_docs run_query_top(const view& v, const query_node& q, const field_stats& stats, size_t top);
 
 // A word's index words within `fuzziness` edits (a transposition one) whose first `prefix_length` code points are the

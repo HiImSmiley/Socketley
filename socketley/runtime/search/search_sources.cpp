@@ -345,8 +345,8 @@ void search_run::apply_source(const std::string& key, db_source& s)
     // The copy's end: what it did not bring is no longer the collection's.
     if (copy_done)
     {
-        // By the keys every segment holds in memory: no document is read from its file for it.
-        // A shard's copy speaks for its own documents alone, whose ids begin with its number.
+        // By the keys every segment holds in memory, no document read from its file, a shard's copy speaking for its
+        // own documents alone (whose ids begin with its number).
         const std::string mine = s.sharded ? std::to_string(s.shard) + "-" : std::string();
         std::vector<std::string> stale;
         if (const api_index* ix = find_index(uid))

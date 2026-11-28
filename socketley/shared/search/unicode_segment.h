@@ -44,8 +44,8 @@ bool wide(uint32_t cp);
 // The Unicode version the tables are of.
 const char* version();
 
-// The word boundaries of UTF-8 text as UAX #29 places them: the byte offset of each, 0 and the text's size among
-// them, ascending.  An invalid byte is a code point of its own (U+FFFD's properties).
+// The word boundaries of UTF-8 text as UAX #29 places them, the byte offset of each (0 and the text's size among
+// them) ascending, an invalid byte a code point of its own with U+FFFD's properties.
 void word_boundaries(std::string_view text, std::vector<size_t>& out);
 
 }   // namespace socketley::search::segment

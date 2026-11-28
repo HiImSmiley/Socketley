@@ -60,7 +60,7 @@ void put_utf8(std::string& out, uint32_t cp)
     }
 }
 
-// The tokens of `s`.  A template (`...${e}...`) comes as "`(", its literal pieces as strings, "${" e "}$" for each
+// The tokens of `s`, a template (`...${e}...`) as "`(", its literal pieces as strings, "${" e "}$" for each
 // expression, and "`)".
 bool lex(std::string_view s, std::vector<token>& out, std::string& why)
 {

@@ -63,10 +63,8 @@ uint64_t stamp_of(std::string_view key, uint64_t size, int64_t mtime_ms, std::st
     return h;
 }
 
-// The fields a name is kept with: its key, given trigrams, which is what a search reads; its size, time and type, which
-// tell a start whether the key changed.  No words and no facets: a search never reads them, and counts over a match
-// could not be given without the files the user may not see.  Roles are not written with the index, so every open
-// adopts them again.
+// The fields a name is kept with, adopted again at every open as roles are not written with the index: its key, given
+// trigrams, which a search reads, and its size, time and type, which tell a start whether the key changed.
 std::shared_ptr<const search::index_settings> kept_settings()
 {
     static const auto s = [] {
@@ -194,7 +192,8 @@ void name_index::start()
     if (!m_on)
         return;
     m_started = true;
-    // Every bucket has its state from here on, so one without is one made since, whose keys are none of this shard's yet.
+    // Every bucket has its state from here on, so one without is one made since, whose keys are none of this shard's
+    // yet.
     for (const bucket_info& bi : m_store.buckets())
     {
         state(bi.name);
@@ -639,7 +638,8 @@ void name_index::answer(std::string_view request, std::function<void(std::string
     m_pool.submit(
         query_lane,
         [w, q, limit, stopping = m_stopping] {
-            // The buckets in order share the limit, as the merge counts them, and one past it says only that there is more.
+            // The buckets in order share the limit, as the merge counts them, and one past it says only that there is
+            // more.
             size_t left = limit;
             for (one& o : *w)
             {

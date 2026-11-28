@@ -27,20 +27,20 @@ namespace socketley::search
 
 using json::jvalue;
 
-// A document template: `{{ expr | filter: args }}`, `{% for x in list [limit: n] [offset: n] %}`, `{% if %}` with
-// `elsif`/`else`, `{% unless %}`, `{% comment %}`, comparisons (== != < > <= >= contains) joined by and/or, and the
-// whitespace control of `{{-` and `-%}`.  It sees `doc` (the document) and `fields` (each field's `name`, `value` and
-// `is_searchable`, `_vectors` left out).  Filters: downcase upcase capitalize strip lstrip rstrip truncate
-// truncatewords default join size first last append prepend replace remove.
+// A document template over `doc` and `fields` (each field's `name`, `value`, `is_searchable`, `_vectors` out) --
+// `{{ expr | filter: args }}`, `{% for x in list [limit: n] [offset: n] %}`, `{% if %}` with `elsif`/`else`,
+// `{% unless %}`, `{% comment %}`, comparisons (== != < > <= >= contains) joined by and/or, `{{-` and `-%}`, and the
+// filters downcase upcase capitalize strip lstrip rstrip truncate truncatewords default join size first last append
+// prepend replace remove.
 class doc_template
 {
 public:
     struct node;
     // Null with `why` where the text is no template of this subset or names a variable other than doc and fields.
     static std::shared_ptr<const doc_template> parse(std::string_view text, std::string& why);
-    // A fragment (the experimental multimodal's indexingFragments and searchFragments): JSON whose every string is a
-    // template, rendered to that JSON with each string rendered.  An indexing fragment's strings name doc and fields;
-    // a search fragment's (`search`) name q and media, which render() takes as the members of its `doc`.
+    // A fragment (the experimental multimodal's indexingFragments and searchFragments), JSON whose every string is a
+    // template over doc and fields, or for a search fragment (`search`) over q and media as members of render()'s
+    // `doc`.
     static std::shared_ptr<const doc_template> parse_fragment(const jvalue& value, bool search, std::string& why);
     // The document as text, cut at a character's boundary to `max_bytes` (none where 0); a fragment as its JSON, never
     // cut.
@@ -84,9 +84,8 @@ struct embedder_config
     // f16 in the file (`x-socketley-diskFormat`: f16).
     vec_quant quant{vec_quant::int8};
     bool half{false};
-    // A rest embedder's fragments (experimental multimodal), by name in the order given: a document renders the first
-    // indexing fragment, a query the first search fragment, and the request carries the JSON where it says
-    // "{{fragment}}".  `search_tmpl` renders a query's.
+    // A rest embedder's fragments (experimental multimodal), by name in the order given, a document rendering the first
+    // indexing fragment and a query the first search one, which the request carries where it says "{{fragment}}".
     std::vector<std::pair<std::string, jvalue>> indexing_fragments, search_fragments;
     std::shared_ptr<const doc_template> search_tmpl;
     // A composite embedder (experimental compositeEmbedders): this one embeds the documents, `search` the queries.
@@ -94,7 +93,7 @@ struct embedder_config
 
     bool computes() const { return source != embed_source::user_provided; }
     // What decides the vectors (source, model, template and its bound, dimensions asked for, a rest request's and
-    // answer's shapes): a vector made under another is made again.  Neither the URL nor the key are in it.
+    // answer's shapes, but not the URL or the key), a vector made under another made again.
     std::string fingerprint() const;
     // What reaches the same service the same way: the fingerprint, the URL, the key and the headers.
     std::string service() const;
@@ -102,8 +101,8 @@ struct embedder_config
     size_t batch_limit() const;
 };
 
-// An embedder of the `embedders` setting read; false with Meilisearch's message (its field and why) otherwise.
-// `huggingFace` is refused with a hint: socketley runs no model in its own process.
+// An embedder of the `embedders` setting read, `huggingFace` refused with a hint (socketley runs no model itself);
+// false with Meilisearch's message (its field and why) otherwise.
 bool read_embedder(std::string_view name, const jvalue& v, embedder_config& out, std::string& why);
 
 // A request's body for `texts` (no more than batch_limit()); a fragment embedder's texts are its fragments' JSON.

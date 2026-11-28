@@ -41,11 +41,8 @@ struct entry
 // At namespace scope: clang 18 does not run a consteval constructor inside a default member initializer.
 constexpr settings::key doc_cache_mib{"SOCKETLEY_SEARCH_DOC_CACHE"};
 
-// The cache in stripes by key, each with its own lock and order of use: the query pool's threads looking pages up at
-// once (some 80,000 a search at 1 M documents) share a stripe's lock for a hit, which changes nothing but the entry's
-// mark, and hold it alone only to add or let go.  (With a hit moving its entry to the front, every lookup held the
-// lock alone, and at 16 clients the pool's threads slept on it: 88 % of their switches.)  The bound is of all stripes
-// together; a stripe let go of its own coldest first, then of the others'.
+// The cache in stripes by key, each with its own lock and order of use, a hit (which only marks its entry) sharing the
+// lock and an add or a let-go holding it alone, under one bound of all stripes (a stripe's own coldest go first).
 struct stripe
 {
     std::shared_mutex mu;
@@ -93,8 +90,8 @@ stripe& stripe_of(const std::string& key)
 // The coldest of `st` let go, under its lock; false when it holds nothing but `keep`.
 bool evict_one(stripe& st, const std::string* keep)
 {
-    // The coldest marked found since last passed goes to the front once more, its mark cleared, until one unmarked
-    // is coldest; every entry passed at most once, so it ends.  No hit runs meanwhile: this holds the lock alone.
+    // The coldest, where marked since it was last passed, goes to the front once more unmarked, until one unmarked is
+    // coldest, each entry passed at most once and no hit meanwhile (the lock is held alone).
     for (size_t passed = 0, n = st.entries.size(); passed < n; ++passed)
     {
         const auto [k, cold] = st.entries.coldest();

@@ -1,22 +1,20 @@
 #pragma once
-// The Redis Query Engine's FT.* over the cache's hashes (plan 6.25): an index FT.CREATE names over the hashes under
-// its prefixes, its TEXT fields searched by words (BM25, as Redis 8 scores by default), NUMERIC and TAG ones filtered,
-// VECTOR ones searched by KNN, each an index of the search library in memory.  A key any write names -- a RESP
+// The Redis Query Engine's FT.* over the cache's hashes (plan 6.25): an index FT.CREATE names over the hashes under its
+// prefixes, its TEXT fields searched by words (BM25, as Redis 8 scores by default), NUMERIC and TAG ones filtered,
+// VECTOR ones searched by KNN, each an index of the search library in memory. A key any write names -- a RESP
 // command's, the line protocol's, a script's, another runtime's -- is noted as the cache takes it, a key the memory
 // limit evicted is taken from the store's list of them, and a hash with a TTL is looked at again once its time is up;
-// an index is brought up to all three before it answers, and read again whole only after a flush or a load.
-//
-// No build holds the loop.  A command works at its index for two milliseconds, which builds a small index whole and
-// applies a few writes, so both answer exactly; what is left -- a large index's first build, the one after FLUSHALL
-// or FT.SYNUPDATE, a long list of writes -- goes on in the background as Redis's does: each tick the loop reads
-// hashes into a batch within its budget, a thread of the index's own stages and builds the batch and merges segments,
-// and the loop publishes what it made.  Until it is done FT.INFO says `indexing 1` with `percent_indexed`, and a
-// search answers from what is indexed so far.  What the indexes hold is counted against the cache's --maxmemory.
-//
-// The definitions are kept beside the cache's dump, a dictionary's change as one record at its end, and the indexes
-// made again from the hashes at the first use after a start.  A field named `$.f.a.b` is a path into the JSON document a
-// hash field `f` holds: the document is read at indexing and what the path reaches is indexed under that name, as a
-// hash field is (there is no JSON type in the cache; one would map its paths the same way).
+// an index is brought up to all three before it answers, and read again whole only after a flush or a load. No build
+// holds the loop. A command works at its index for two milliseconds, which builds a small index whole and applies a few
+// writes, so both answer exactly; what is left -- a large index's first build, the one after FLUSHALL or FT.SYNUPDATE,
+// a long list of writes -- goes on in the background as Redis's does: each tick the loop reads hashes into a batch
+// within its budget, a thread of the index's own stages and builds the batch and merges segments, and the loop
+// publishes what it made. Until it is done FT.INFO says `indexing 1` with `percent_indexed`, and a search answers from
+// what is indexed so far. What the indexes hold is counted against the cache's --maxmemory. The definitions are kept
+// beside the cache's dump, a dictionary's change as one record at its end, and the indexes made again from the hashes
+// at the first use after a start. A field named `$.f.a.b` is a path into the JSON document a hash field `f` holds: the
+// document is read at indexing and what the path reaches is indexed under that name, as a hash field is (there is no
+// JSON type in the cache; one would map its paths the same way).
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -124,8 +122,8 @@ private:
     bool begin_build(ft_index& f, std::string& why);
     // `key`'s document read from its hash into `ops`, or its removal where there is none.
     void add_doc(ft_index& f, const std::string& key, int64_t now_ms, batch& into);
-    // Documents read into the next batch until it holds `want` or `until_us` has come: noted keys first, then the
-    // walk's.  Whether anything is left to read.
+    // Documents read into the next batch (noted keys first, then the walk's) until it holds `want` or `until_us` has
+    // come; whether anything is left to read.
     bool gather(ft_index& f, int64_t until_us, size_t want);
     // The next batch staged, built and published on this thread; false with `why`.
     bool publish_now(ft_index& f, std::string& why);

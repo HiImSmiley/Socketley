@@ -26,8 +26,8 @@ struct cjk_word
 class cjk_dict
 {
 public:
-    // The words of `path` added; false with `why` where it cannot be read.  The format is told by each line: four or
-    // more comma-separated fields MeCab's, otherwise jieba's or a list.
+    // The words of `path` added, each line MeCab's where it has four or more comma-separated fields and jieba's or a
+    // list otherwise; false with `why` where it cannot be read.
     bool load(const std::string& path, std::string& why);
     // The words of a run of text, in order.
     void segment(std::string_view run, std::vector<cjk_word>& out) const;
@@ -42,8 +42,8 @@ private:
     size_t m_longest{1};                               // code points of the longest word
 };
 
-// The dictionary of a file, read the first time any index of the process names it and kept; null with a warning logged
-// where it cannot be read.  The first call reads the file, so a runtime calls it off its loop before an index needs it.
+// The dictionary of a file, read by the first call (made off the loop before an index needs it) and kept; null with a
+// warning logged where it cannot be read.
 std::shared_ptr<const cjk_dict> cjk_dict_of(const std::string& path);
 // Whether cjk_dict_of has read `path` already, so a call does no I/O.
 bool cjk_dict_known(const std::string& path);

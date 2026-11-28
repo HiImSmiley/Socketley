@@ -220,9 +220,8 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
         if (const auto it = prefixes->made.find(k); it != prefixes->made.end())
             return it->second.get();
     }
-    // Made outside the lock: a short start's summary reads every entry under it (some 100 ms for "a" at 1M
-    // documents), and every other search's start in this segment waited behind it.  Two searches asking at once both
-    // make it; the first kept stays.
+    // Made outside the lock, as a short start's summary reads every entry under it, two searches asking at once each
+    // making it and the first kept staying.
     std::unique_ptr<prefix_summary> made = make_prefix_summary(key);
     std::lock_guard lock(prefixes->mu);
     auto [it, fresh] = prefixes->made.try_emplace(k, std::move(made));
@@ -265,8 +264,8 @@ std::unique_ptr<segment::prefix_summary> segment::make_prefix_summary(std::strin
                 }
         }
     }
-    // Grouped by document in one counting pass over the segment's ordinals, not sorted: millions of pairs under a
-    // letter, and the sort was most of the summary's cost.  Each document's few places are then sorted alone.
+    // Grouped by document in one counting pass over the segment's ordinals, not sorted, each document's few places
+    // then sorted alone.
     const ordinal lo = ordinals.front();
     const size_t span = static_cast<size_t>(ordinals.back() - lo) + 1;
     std::vector<uint32_t> at(span + 1, 0);
@@ -300,12 +299,8 @@ std::unique_ptr<segment::prefix_summary> segment::make_prefix_summary(std::strin
 
 void segment::warm_prefixes() const
 {
-    // Every start of one letter with 100 words or more under it, made now (as a segment is flushed or merged, off the
-    // searches) rather than by the first search that types it -- W5's slowest keystrokes were those first asks, a
-    // letter typed after a word ('define a' 0.6 s, 'worcester s', 'what is t'), as Meilisearch makes its prefix
-    // databases at indexing.  One letter only: the summaries stay with the segment, and those of every two-byte start
-    // would take several hundred MB at a million documents; a two-letter start is made when it is first typed.  ASCII
-    // only (a byte cut out of a UTF-8 sequence is no start), and no stem ("\x01" + stem).
+    // Every ASCII start of one letter with 100 words or more under it (no stem, "\x01" + stem) made now, as the
+    // segment is flushed or merged, rather than by the first search that types it, longer starts when first typed.
     char prev = 0;
     for (const std::string& w : words)
     {
@@ -1840,9 +1835,9 @@ constexpr const char* stat_names[3] = {"post_bmax", "word_fdf", "word_fdf_at"};
 
 void segment::write(std::string& out) const
 {
-    // v3 (8.3.4): the magic, the resident part `meta` (the body of v2, the paged arrays left empty in it), each paged
-    // array as its pages and their index, a TOC of every part with its place, length, CRC32C and count, then the
-    // TOC's length and the CRC32C of everything after the magic.  A part of 4 KiB or more starts on a 4 KiB boundary.
+    // v3 (8.3.4): the magic, the resident part `meta` (v2's body, the paged arrays empty in it), each paged array as
+    // its pages and their index, a TOC of every part (place, length, CRC32C, count), its length and the CRC32C of all
+    // after the magic, a part of 4 KiB or more on a 4 KiB boundary.
     const bool outside = !doc_index.empty();
     out.append(seg_magic3, 8);
     struct part
@@ -2048,8 +2043,8 @@ void segment::write_body(std::string& out, bool outside, bool arrays, bool group
 
 bool segment::check_arrays() const
 {
-    // The bounds the postings and the field lengths are read by: the first and last of each, ascending. A paged array
-    // is checked by its first and last pages here; each page carries its own CRC32C.
+    // The bounds the postings and the field lengths are read by, the first and last of each, ascending, a paged array
+    // by its first and last pages (each page carries its own CRC32C).
     const size_t n_doc = post_doc.size(), n_pp = post_pos.size(), n_pos = positions.size();
     const size_t n_df = doc_fields.size(), n_fw = field_words.size();
     if (n_pp != n_doc + 1 || n_df != ordinals.size() + 1 || word_post.back() != n_doc)
@@ -2384,9 +2379,8 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
     if (::fstat(file->fd, &st) != 0 || st.st_size < 16)
         return why = path + " is no segment", nullptr;
     const uint64_t size = static_cast<uint64_t>(st.st_size);
-    // Its pages asked of the kernel now, read ahead while the segment is opened and the first searches start: a
-    // runtime started again found its files evicted by whatever ran meanwhile, and read each page cold on a search.
-    // Advice only -- the kernel reads what it can spare; a file past 4 GiB is left to be read as searches ask.
+    // Its pages asked of the kernel now (advice: it reads what it can spare), read ahead while the segment is opened
+    // and the first searches start, a file past 4 GiB left to be read as searches ask.
     if (size <= (uint64_t{4} << 30))
         (void)::posix_fadvise(file->fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
     std::string head;

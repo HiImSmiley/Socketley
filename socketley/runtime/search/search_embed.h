@@ -38,9 +38,9 @@ public:
     embed_service(event_loop& loop, file_io& io, io_handler* owner, std::string what);
     ~embed_service();
 
-    // The vectors of `texts` (no more than c.batch_limit()), from the cache where it holds them all; a query goes
-    // before documents and fails at `deadline` (steady clock), a document batch is tried again with backoff.  `done`
-    // may be called before this returns.
+    // The vectors of `texts` (no more than c.batch_limit()), from the cache where it holds them all, to `done`, which
+    // may run before this returns; a query goes before documents and fails at `deadline` (steady clock), a document
+    // batch is tried again with backoff.
     void embed(const embedder_config& c, std::vector<std::string> texts, bool query,
                std::chrono::steady_clock::time_point deadline, done_fn done);
     // The vector the cache holds for `text` under the embedder, null where it holds none.

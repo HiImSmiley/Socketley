@@ -71,16 +71,16 @@ inline uint32_t gram_key(unsigned char a, unsigned char b, unsigned char c)
 }
 // The distinct trigrams of `s`, ascending, appended to `out`.
 void grams_of(std::string_view s, std::vector<uint32_t>& out);
-// A byte a run is made of: an ASCII letter or digit, or any byte from 0x80.  A run is a longest stretch of them.
+// A byte a run (a longest stretch of them) is made of: an ASCII letter or digit, or any byte from 0x80.
 inline bool run_byte(unsigned char c)
 {
     return c >= 0x80 || (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
 }
 
 class doc_template;
-// An embedder as segments see it: its name and dimensions (0: as its first vector has them).  One that computes vectors
-// tags each it made with embed_tag() of its fingerprint and the document's text; a vector whose document now renders
-// to other text is passed over, so it is made again.
+// An embedder as segments see it, its name and dimensions (0: as its first vector has them), one that computes vectors
+// tagging each with embed_tag() of its fingerprint and the document's text, so a document rendering otherwise gets
+// anew.
 struct embedder_role
 {
     std::string name;
@@ -102,9 +102,8 @@ struct embedder_role
     }
 };
 
-// What an index's owner has its fields used for: cut into words, kept as facet values, given trigram postings for
-// substring searches, given run postings for exact ones.  An unset list is every field for words and facets; grams and
-// runs are for the fields named alone.
+// What an index's owner has its fields used for -- cut into words, kept as facet values, given trigram postings for
+// substring searches, run postings for exact ones -- an unset list every field for words and facets and none else.
 struct field_roles
 {
     std::optional<std::vector<std::string>> words, facets;
@@ -125,13 +124,12 @@ struct field_roles
     std::string geo_field;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
-    // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no
-    // bound.  Such a document cannot be updated or cut again from what was stored, so an owner that sets it replaces
-    // its documents whole and keeps its text rules.
+    // A document whose stored form would pass this many bytes (0 for no bound) indexed whole but stored as
+    // {"_cut":true}, so an owner that sets it replaces its documents whole and keeps its text rules.
     size_t doc_limit{0};
-    // The fields a document is stored with (top-level names, `*` for all); unset is every one. `unstored` names those
-    // left out of every document. A field not stored is indexed all the same, but GET shows it not, an update that
-    // merges does not keep it, and the index cannot cut it again: a change of its text rules is refused.
+    // The fields a document is stored with (top-level names, `*` for all, unset every one) and `unstored` those left
+    // out, indexed all the same but not shown, kept by a merging update or cut again (a change of their text rules
+    // refused).
     std::optional<std::vector<std::string>> stored;
     std::vector<std::string> unstored;
     // x-socketley-live: fields whose values a source changes often (online/offline), each kept as a bitmap per value
@@ -142,7 +140,6 @@ struct field_roles
 
 struct segment
 {
-    // Documents, ascending by ordinal; a local number is an index into these.
     // Per embedder, its documents' vectors in a graph, ids the documents' ordinals; kept in `seg-N.v` beside it.
     std::vector<std::pair<std::string, std::shared_ptr<const hnsw>>> vectors;
     const hnsw* vectors_of(std::string_view embedder) const
@@ -196,9 +193,8 @@ struct segment
         const uint32_t* pos_end(size_t k) const { return pos.data() + (bounds[k + 1] - base()); }
     };
     posting posting_of(size_t word) const;
-    // What a top-k search (block-max WAND) reads ahead of the postings: per word, for each block of 128 entries the
-    // most positions one of them has; and per word its documents per field as (fid, documents) pairs, in fid order.
-    // A segment written before them has none, and a search scores every document of it instead.
+    // What a top-k search (block-max WAND) reads ahead of the postings, none in a segment written before them: per
+    // word the most positions an entry of each block of 128 has, and its documents per field as (fid, documents) pairs.
     static constexpr size_t stat_block = 128;
     u32_array post_bmax;     // per word, a value per block
     u32_array word_fdf;      // fid, documents, fid, documents, ...
@@ -242,11 +238,9 @@ struct segment
         std::pair<const ordinal*, const ordinal*> gram_range(uint32_t g) const;
     };
     gram_set gs;
-    // Run postings of the fields given runs, where has_runs: every run those fields hold, folded as text::casefold folds,
-    // after its field id in two bytes (big-endian), ascending, with its documents (run_off, one more at the end, into
-    // run_docs); and per trigram of the runs (without the field id) the runs holding it, ascending.  A string of run
-    // bytes stands in a field exactly where it stands in one of the field's runs, so these answer a substring search
-    // without a look at the text.
+    // Run postings of the fields given runs, where has_runs, which answer a substring of run bytes without the text:
+    // every run, folded, after its field id in two bytes (big-endian), ascending, with its documents (run_off into
+    // run_docs), and per trigram the runs holding it.
     struct run_set
     {
         std::vector<std::string> runs;
@@ -260,8 +254,8 @@ struct segment
     // Documents a field of which had words past the last position a field holds, so its words are not all here; known
     // where has_runs.
     std::vector<ordinal> cut;
-    // A part of a segment on disk read whole when it is first needed and kept in the block cache: its facets (a field
-    // each), its geo points, its trigram and its run postings.  A reader holds the ref while it reads.
+    // A part of a segment on disk (its facets, a field each, geo points, trigram and run postings) read whole when
+    // first needed and kept in the block cache, a reader holding the ref while it reads.
     template <class T>
     struct part_ref
     {
@@ -287,13 +281,11 @@ struct segment
 
     // Primary key -> local number, made by index_keys() once the segment is whole; not written to disk.
     std::unordered_map<std::string, uint32_t> key_local;
-    // Per word, the code points it shares with the word before it (at most 255), and per 64 words the least of
-    // those: what a walk of the words needs to skip every word under a start in a few byte reads.  Made with key_local.
+    // Per word the code points it shares with the word before (at most 255), and per 64 words the least of those, made
+    // with key_local, so a walk of the words skips every word under a start in a few byte reads.
     std::vector<uint8_t> word_lcp, lcp_block_min;
-    // For each start of 1 to 4 bytes that 100 words or more begin with (the word equal to it aside), as Meilisearch
-    // keeps a prefix database: its documents, ascending, and per document the least position in each field any of
-    // those words stands at, as make_pos().  A short prefix's documents and its attribute and word-position ranks read
-    // it instead of every position of every word under it.
+    // For each start of 1 to 4 bytes that 100 words or more begin with, as Meilisearch keeps a prefix database, its
+    // documents and per document the least position in each field of any of them (make_pos()), read for a short prefix.
     struct prefix_summary
     {
         std::vector<ordinal> docs;
@@ -353,7 +345,7 @@ struct segment
     static bool check_file(std::string_view in);
 };
 
-// The documents of one batch, each with its ordinal, made into a segment. `fields` is the index's map, added to.
+// The documents of one batch, each with its ordinal, made into a segment, `fields` the index's map, added to.
 struct staged_doc
 {
     ordinal o{0};

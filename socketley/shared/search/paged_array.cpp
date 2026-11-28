@@ -184,10 +184,8 @@ std::shared_ptr<const std::vector<uint32_t>> read_page(const seg_file& f, const 
 namespace
 {
 
-// The pages this thread used last, by (file, part, page), in front of the shared cache: a search looks the same few
-// pages up again for every posting it reads (at 1 M documents some 80,000 lookups a search), and a shared lookup
-// takes the cache's lock and makes a string key.  A segment file's pages never change, so nothing here goes stale;
-// it holds at most 128 pages (2 MiB) a thread, beside the bound of --cache.
+// The pages this thread used last, by (file, part, page), in front of the shared cache, at most 128 (2 MiB) beside
+// the bound of --cache, never stale as a segment file's pages never change.
 struct near_page
 {
     uint64_t file{0};
@@ -236,9 +234,8 @@ std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
     return read;
 }
 
-// The page lent by this thread's near slot, which holds it until another page takes the slot: for a caller that is
-// done with it before it reads another page.  No count of the page's owners is taken, which on a page every query
-// thread reads at once is a cache line the cores hand round.
+// The page lent by this thread's near slot until another page takes it, with no count of its owners taken, for a
+// caller done with it before it reads another page.
 const std::vector<uint32_t>* u32_array::page_lent(size_t p) const
 {
     near_page& near = near_slot(m_file->id, m_part, p);
@@ -291,8 +288,8 @@ size_t u32_array::lower_bound(size_t a, size_t b, uint32_t v) const
     }
     if (a >= b || b > m_count)
         return b;
-    // The last page whose first value is below `v` holds the answer, or ends where it begins.  A page's first value
-    // seen before is read from m_first; only a page never seen is fetched for it.
+    // The last page whose first value (from m_first where seen, else fetched) is below `v` holds the answer, or ends
+    // where it begins.
     size_t lo = a / page_values, hi = (b - 1) / page_values;
     while (lo < hi)
     {
