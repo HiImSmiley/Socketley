@@ -2752,7 +2752,10 @@ private:
             if (m_committed_parts)
                 m_prior = *m_committed_parts;
             m_prior_part = m_committed_part;
-            m_shrunk = false;
+            // A truncation that waited for this renewal has cut m_size already: the object's file holds bytes past it,
+            // which are not the file's again, so no commit writes in place over them (a write past the end would make
+            // them the file's hole: fsx in xfstests generic/091 read them back after a FLUSH, a shrink and a write).
+            m_shrunk = m_under_size < m_committed_meta.size;
             m_written.clear();
             m_parts.clear();
             m_md5_ready.clear();
