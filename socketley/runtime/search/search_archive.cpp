@@ -10,6 +10,7 @@
 
 #include "../sync/sync_run.h"
 #include "../../shared/http/http_url.h"
+#include "../../shared/loop/file_io.h"
 #include "../../shared/storage/s3_sigv4.h"
 #include "../../shared/util/logging.h"
 
@@ -171,16 +172,21 @@ void archive_bucket::next()
         else
         {
             auto at = std::make_shared<uint64_t>(0);
-            rq.source = [file, at, len](socketley::http_body_give give) {
+            // Each piece read through the ring, so a segment file gone cold does not hold the loop.
+            rq.source = [io = &m_io, alive = m_alive, file, at, len](socketley::http_body_give give) {
                 if (*at >= len)
                     return give(true, {});
-                static thread_local std::string piece;
-                piece.resize(std::min<uint64_t>(len - *at, body_piece));
-                const ssize_t n = ::pread(*file, piece.data(), piece.size(), static_cast<off_t>(*at));
-                if (n <= 0)
-                    return give(false, {});
-                *at += static_cast<uint64_t>(n);
-                give(true, std::string_view(piece.data(), static_cast<size_t>(n)));
+                auto piece = std::make_shared<std::string>(std::min<uint64_t>(len - *at, body_piece), '\0');
+                if (!io->pread(*file, piece->data(), static_cast<uint32_t>(piece->size()), *at,
+                               [alive, file, at, piece, give](int64_t n) {
+                                   if (!*alive)
+                                       return;
+                                   if (n <= 0)
+                                       return give(false, {});
+                                   *at += static_cast<uint64_t>(n);
+                                   give(true, std::string_view(piece->data(), static_cast<size_t>(n)));
+                               }))
+                    give(false, {});
             };
         }
     }

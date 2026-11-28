@@ -12,6 +12,7 @@
 #   * a read-back index that does not answer what it held
 #   * a bucket that refuses every copy leading to the index's deletion anyway
 #   * a scrub that does not find a flipped byte, or does not put the file back
+#   * over TLS, a segment of several pieces sent short or out of order: the index read back answers less or nothing
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -27,6 +28,10 @@ SP=$((SL_PORT_BASE+1993)); P=$((SL_PORT_BASE+1994)); Q=$((SL_PORT_BASE+1995))
 trap daemon_stop EXIT
 
 echo "=== Integration: the indexes' files in a bucket, frozen and read back, scrubbed ==="
+# The certificate of the TLS bucket below, which the runtimes trust as their only root.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$T/key.pem" -out "$T/cert.pem" -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+export SSL_CERT_FILE="$T/cert.pem"
 daemon_start "$BIN"
 AK=archAccessKey001; SK=archSecretKey0123456789abcdef
 "$BIN" create storage st -p "$SP" --dir "$T/st" --access-key "$AK" --secret-key "$SK" -s >/dev/null 2>&1 || bad "create storage" "$(tail -3 "$SOCKETLEY_DLOG")"
@@ -69,5 +74,23 @@ for _ in $(seq 1 60); do [ "$(stat_of s scrub_repaired)" = 1 ] && break; sleep 1
 same "the scrub finds the damaged file" "$(stat_of s scrub_errors)" "1"
 same "and puts it back from the archive" "$(stat_of s scrub_repaired) $(cmp -s "$T/good" "$T/s/indexes/notes/$seg" && echo same)" "1 same"
 
+# The same over TLS, with a segment of several of the pieces a TLS body is sent in.
+TP=$((SL_PORT_BASE+1996)); TQ=$((SL_PORT_BASE+1997))
+"$BIN" create storage stt -p "$TP" --dir "$T/stt" --access-key "$AK" --secret-key "$SK" --tls --cert "$T/cert.pem" --key "$T/key.pem" -s >/dev/null 2>&1 || bad "create TLS storage" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 100); do curl -s -o /dev/null --cacert "$T/cert.pem" "https://127.0.0.1:$TP/" && break; sleep 0.1; done
+curl -s -o /dev/null --cacert "$T/cert.pem" --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" -X PUT "https://127.0.0.1:$TP/arch"
+"$BIN" create search t -p "$TQ" --keys "$T/keys" --dir "$T/t" --archive "https://127.0.0.1:$TP/arch/search" --archive-credentials "$T/s3" --keep 1h -s >/dev/null 2>&1 || bad "create search over TLS" "$(tail -3 "$SOCKETLEY_DLOG")"
+wait_health "$TQ"
+python3 -c "
+import json, random
+r = random.Random(7)
+print(json.dumps([{'id': i, 'msg': 'disk full on node%d ' % i + ' '.join('w%06d' % r.randrange(10**6) for _ in range(120))} for i in range(1, 1201)]))" > "$T/big.json"
+api "$TQ" POST /indexes/logs-2020-01-01/documents --data-binary @"$T/big.json" >/dev/null
+for _ in $(seq 1 120); do [ "$(stat_of t archive_frozen_indexes)" = 1 ] && break; sleep 1; done
+big=$(curl -s --cacert "$T/cert.pem" --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" "https://127.0.0.1:$TP/arch?list-type=2&prefix=search/logs" | grep -o '<Size>[0-9]*</Size>' | sed 's/<[^>]*>//g' | sort -n | tail -1)
+same "over TLS the index is frozen, a file of it larger than a piece" "$(stat_of t archive_frozen_indexes) $([ "${big:-0}" -gt 262144 ] && echo large)" "1 large"
+out=""; for _ in $(seq 1 100); do out=$(api "$TQ" POST /indexes/logs-2020-01-01/search --data '{"q":"disk full","limit":1}' | jq_py 'print(d.get("estimatedTotalHits"))'); [ "$out" = 1200 ] && break; sleep 0.2; done
+same "and read back over TLS it answers what it held" "$out $(api "$TQ" GET /indexes/logs-2020-01-01/documents/1200 | jq_py 'print(d.get("msg","")[:21])')" "1200 disk full on node1200"
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 9 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1

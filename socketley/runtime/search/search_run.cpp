@@ -364,6 +364,14 @@ bool search_run::load_api_keys()
     std::string keys;
     if (!read_whole_file(m_dir + "/keys.json", keys))
         return false;
+    take_api_keys(keys);
+    struct stat st{};
+    m_keys_json_mtime = ::stat((m_dir + "/keys.json").c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
+    return true;
+}
+
+void search_run::take_api_keys(std::string_view keys)
+{
     m_api_keys.clear();
     {
         jvalue k;
@@ -397,9 +405,6 @@ bool search_run::load_api_keys()
                 m_api_keys.push_back(std::move(key));
             }
     }
-    struct stat st{};
-    m_keys_json_mtime = ::stat((m_dir + "/keys.json").c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
-    return true;
 }
 
 bool search_run::answered_here(const request& r)

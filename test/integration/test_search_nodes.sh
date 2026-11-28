@@ -33,7 +33,8 @@ for n in a b c; do
     "$BIN" create search s$n -p "${PORT[$n]}" --keys "$T/keys" --dir "$T/$n" --nodes "$T/nodes-$n" -s >/dev/null 2>&1 || bad "create $n" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 leader() { for n in a b c; do [ "$(stat_of s$n cluster_role)" = leader ] && { echo $n; return; }; done; echo none; }
-L=none; for _ in $(seq 1 100); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
+# Up to 30 s: on a slow disk the three starts and the votes behind them take seconds.
+L=none; for _ in $(seq 1 300); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
 same "a leader is elected" "$([ "$L" != none ] && echo yes)" "yes"
 
 t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":1,"title":"Dune"},{"id":2,"title":"Emma"}]' | task_of)

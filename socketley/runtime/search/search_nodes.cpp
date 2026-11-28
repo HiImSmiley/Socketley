@@ -543,9 +543,10 @@ void search_run::cluster_apply_entry(const raft::entry& e)
     // The API keys, as the leader holds them after a change.
     if (ce.keys)
     {
-        const std::string path = m_dir + "/keys.json";
-        replace_file(path, *ce.keys, durability::data_and_dir);
-        load_api_keys();
+        take_api_keys(*ce.keys);
+        m_log_lane.submit(0, [path = m_dir + "/keys.json", text = *ce.keys] {
+            replace_file(path, text, durability::data_and_dir);
+        }, [] {});
         return;
     }
     if (ce.meta)
@@ -648,8 +649,10 @@ void search_run::cluster_restore(const raft::snapshot& snap)
     {
         if (const jvalue* keys = value_at(v, "keys"); keys && keys->k == jvalue::kind::string)
         {
-            replace_file(m_dir + "/keys.json", keys->s, durability::data_and_dir);
-            load_api_keys();
+            take_api_keys(keys->s);
+            m_log_lane.submit(0, [path = m_dir + "/keys.json", text = keys->s] {
+                replace_file(path, text, durability::data_and_dir);
+            }, [] {});
         }
         if (const jvalue* meta = value_at(v, "meta"); meta && meta->k == jvalue::kind::string)
             take_meta(meta->s);

@@ -70,7 +70,9 @@ void search_run::open_replica_stream(const std::shared_ptr<socketley::http::serv
         if (m_replica_id.empty())
         {
             m_replica_id = socketley::random_hex(16);
-            replace_file(m_dir + "/replication-id", m_replica_id + "\n", durability::data_and_dir);
+            m_log_lane.submit(0, [path = m_dir + "/replication-id", text = m_replica_id + "\n"] {
+                replace_file(path, text, durability::data_and_dir);
+            }, [] {});
         }
     }
     uint64_t since = 0, until = 0;

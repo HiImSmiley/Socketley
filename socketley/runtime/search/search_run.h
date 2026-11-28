@@ -1031,6 +1031,8 @@ private:
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
     bool load_api_keys();
     int64_t m_keys_json_mtime{-1}, m_keys_json_checked{-1};
+    // The keys as `keys` (keys.json's text) holds them.
+    void take_api_keys(std::string_view keys);
     api_index* find_index(const std::string& uid);
     const api_index* find_index(const std::string& uid) const
     {
