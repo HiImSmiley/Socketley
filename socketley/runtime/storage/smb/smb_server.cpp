@@ -7292,6 +7292,9 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 }
                 auto [name, value] = std::move(eas->back());
                 eas->pop_back();
+                // Its header's sync the group's, which the client's FLUSH waits for (names_until_flush).
+                if (m_store.names_until_flush())
+                    m_names_unsynced = true;
                 m_store.set_xattr(who, share, key, std::move(name), std::move(value), [alive, r, self, this](fs::fs_err e)
                 {
                     if (!*alive)

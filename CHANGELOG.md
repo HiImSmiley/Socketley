@@ -225,8 +225,8 @@ Three more come with the fleet:
   as invalid names.
 - SMB: statfs on a Linux cifs mount with `-o posix` (`df`) answers, from FileFsPosixInformation; it failed with
   EIO, and xfstests could not take such a mount.
-- Network drives: an SMB client's CREATE of a file it closes without writing, its delete-on-close and its rename
-  are durable at its FLUSH, as SMB promises, and answered before their syncs: one syncfs at the client's FLUSH or
+- Network drives: an SMB client's CREATE of a file it closes without writing, its delete-on-close, its rename and an
+  EA it sets (one the header holds) are durable at its FLUSH, as SMB promises, and answered before their syncs: one syncfs at the client's FLUSH or
   5 ms after the first covers them all. They were each synced before the answer (2, 1 and 3 fsyncs), so 200 files made
   and unlinked over cifs took 3.6 s, past xfstests generic/417's 3 s. `--fsync always` given keeps them synced
   before the answer.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration test: an SMB client's CREATE of an empty file, delete-on-close and rename are durable at its FLUSH, as
-# SMB promises, and answered before their syncs, which one group sync (syncfs) makes for all of them -- at the FLUSH,
+# SMB promises, and so is an EA set on a file (xfstests generic/417 sets one on each), answered before their syncs, which one group sync (syncfs) makes for all of them -- at the FLUSH,
 # or 5 ms after the first (the group-commit window) (xfstests generic/417 over cifs: 200 files made and unlinked took longer than its 3 s, each one
 # synced before its answer). --fsync always keeps them synced before the answer. And a crash: the worker killed
 # (kill -9) after a CREATE no FLUSH followed leaves a store that starts and lists, the file there or not; after a
@@ -9,6 +9,7 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a CREATE's close, a delete-on-close or a rename still synced before its answer (fsyncs counted)
+#   * an EA's header change still synced before its answer, or not in the header then
 #   * a FLUSH after them answered without the group sync (names_syncs not moving)
 #   * --fsync always taking the new way
 #   * a crash before the FLUSH leaving a store that does not start or list, or a file half there
@@ -75,6 +76,12 @@ if what == "names":
         r, _ = d.open("%s-%d" % (tag, i), access=ops.DELETE,
                       options=CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_DELETE_ON_CLOSE)
         r.close()
+elif what == "eas":
+    for i in range(5):
+        o, _ = d.open("%s-moved-%d" % (tag, i), access=ops.READ | ops.WRITE)
+        n = b"k%d" % i
+        d.set_info(o, 1, 15, struct.pack("<IBBH", 0, 0, len(n), 2) + n + b"\0" + b"v%d" % i)
+        o.close()
 elif what == "flush":
     o, _ = d.open("%s-flush" % tag, access=ops.READ | ops.WRITE, disposition=CreateDisposition.FILE_CREATE)
     o.close()
@@ -100,6 +107,11 @@ check "ten CREATEs closed, five renames and five delete-on-closes: no fsync befo
 check "each of them left its syncs to the group (names_unsynced)" "$(( u1 - u0 >= 20 ? 1 : 0 ))" 1
 check "and they are what they became" "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=a-" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | tr '\n' ' ')" \
     "a-moved-0 a-moved-1 a-moved-2 a-moved-3 a-moved-4 "
+f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
+ops a eas >/dev/null
+check "five EAs set: no fsync before their answers" "$(( $(stat_of smbnames fsyncs) - f0 ))" 0
+check "each left its sync to the group" "$(( $(stat_of smbnames names_unsynced) - u0 >= 5 ? 1 : 0 ))" 1
+check "and the header has it" "$(s3 "$ANN" -I "$U/fotos/a-moved-3" | tr -d '\r' | sed -n 's/^x-amz-meta-k3: //Ip')" v3
 s0=$(stat_of smbnames names_syncs)
 ops a flush >/dev/null
 check "a FLUSH after them waits for a group sync" "$(( $(stat_of smbnames names_syncs) > s0 ? 1 : 0 ))" 1
@@ -140,4 +152,7 @@ s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 f2=$(stat_of smbalways fsyncs)
 ops c names >/dev/null
 check "with --fsync always each is synced before its answer, as before" "$(( $(stat_of smbalways fsyncs) - f2 >= 20 ? 1 : 0 ))" 1
+f3=$(stat_of smbalways fsyncs)
+ops c eas >/dev/null
+check "and so is each EA" "$(( $(stat_of smbalways fsyncs) - f3 >= 5 ? 1 : 0 ))" 1
 drive_done

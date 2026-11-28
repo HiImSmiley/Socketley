@@ -3138,6 +3138,15 @@ void object_store::tags_in_place(std::shared_ptr<tag_change> tc, std::string slo
                 tags_written(tc, r < 0 ? errno_status(r) : st::io_error, false);
                 return;
             }
+            // An SMB client's EA, durable at its FLUSH (change_origin::until_flush): answered now, its sync the
+            // group's. A crash before it leaves the slot's checksum to decide, the old header or the new one.
+            if (tc->change.who.until_flush)
+            {
+                ++m_totals.tag_writes;
+                names_unsynced_now();
+                tags_written(tc, st::ok, true);
+                return;
+            }
             const bool q2 = m_io->sync(tc->fd, true, [this, tc](int64_t r2)
             {
                 if (!*tc->alive)

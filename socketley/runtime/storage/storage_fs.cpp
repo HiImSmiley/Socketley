@@ -5625,12 +5625,15 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
     }
     // The name as it was given (a Linux client's xattrs keep their case, xfstests generic/337), one entry a name
     // whatever its case, as SMB's EAs are: one spelled otherwise goes first, from the header and from the stream.
-    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, value, cb](st r0, const object_meta& m) mutable
+    // An SMB client's EA: durable at its FLUSH, its header's sync the group's (generic/417's many files).
+    const bool until = w.protocol == "smb" && names_until_flush();
+    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, value, until, cb](st r0,
+                                                                                      const object_meta& m) mutable
     {
         if (r0 != st::ok)
         {
             // A file being written with no object yet: its staging takes the entry (set_xattr_now).
-            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), 0, true, std::move(cb));
+            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), 0, true, until, std::move(cb));
             return;
         }
         std::string other;
@@ -5645,9 +5648,9 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
             if (n.starts_with("x-amz-meta-") && !same_name_nocase(std::string_view(n).substr(11), name))
                 used += n.size() - 11 + v.size();
         const bool room = used + name.size() + xattr_value_out(value).size() <= xattr_header_budget;
-        const auto header_done = [this, c, s, key, name, value, fid, room, cb]()
+        const auto header_done = [this, c, s, key, name, value, fid, room, until, cb]()
         {
-            set_xattr_now(c, s, key, name, value, fid, room, cb);
+            set_xattr_now(c, s, key, name, value, fid, room, until, cb);
         };
         if (other.empty())
         {
@@ -5658,13 +5661,15 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
         gone.what  = header_change::kind::meta;
         gone.value = other;
         gone.who   = m_run.origin_of(*c);
+        gone.who.until_flush = until;
         m_run.m_store.change_header(s.bucket, key, {}, std::move(gone),
                                     [header_done](st, std::string) { header_done(); });
     });
 }
 
 void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s, std::string key, std::string name,
-                                    std::string value, uint64_t fid, bool room, std::function<void(fs::fs_err)> cb)
+                                    std::string value, uint64_t fid, bool room, bool until_flush,
+                                    std::function<void(fs::fs_err)> cb)
 {
     // The stream first: the name, spelled any way, leaves it; it goes back in only when the header has no room.
     const auto in_stream = [this, s, name, fid](const std::string* put, std::function<void(fs::fs_err)> then)
@@ -5696,7 +5701,7 @@ void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s,
                 m_run.m_store.stream_write(s.bucket, fid, std::string(xattr_stream), xattr_stream_out(l), done);
         });
     };
-    in_stream(nullptr, [this, c, s, key, name, value, room, in_stream, cb](fs::fs_err se)
+    in_stream(nullptr, [this, c, s, key, name, value, room, until_flush, in_stream, cb](fs::fs_err se)
     {
         if (se != fs::fs_err::ok)
         {
@@ -5709,8 +5714,9 @@ void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s,
         // One past the header's share goes to the stream, the header's entry of the name taken out.
         ch.value = value.empty() || !room ? name : name + '\0' + out;
         ch.who   = m_run.origin_of(*c);
+        ch.who.until_flush = until_flush;
         m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
-                                    [this, c, s, key, name, value, out, room, in_stream, cb](st r, std::string)
+                                    [this, c, s, key, name, value, out, room, until_flush, in_stream, cb](st r, std::string)
         {
             if (!room && !value.empty() && (r == st::ok || r == st::metadata_too_large))
             {
@@ -5734,6 +5740,7 @@ void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s,
                 gone.what  = header_change::kind::meta;
                 gone.value = name;
                 gone.who   = m_run.origin_of(*c);
+                gone.who.until_flush = until_flush;
                 m_run.m_store.change_header(s.bucket, key, {}, std::move(gone),
                                             [value, in_stream, cb](st, std::string)
                 {
