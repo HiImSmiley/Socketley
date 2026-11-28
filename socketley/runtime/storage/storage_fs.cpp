@@ -5457,6 +5457,24 @@ void storage_backing::set_link(const fs::who& w, const fs::share& s, std::string
 
 // ─── Extended attributes and named streams (fs_xattr) ───────────────────────
 
+namespace
+{
+// x-amz-meta-mtime is the file's modify time as rclone writes it (every protocol shows it as the time): no extended
+// attribute of the file's, so neither listed as one nor set as one (xfstests generic/020, 337, 377 listed user.mtime).
+bool xattr_reserved(std::string_view name)
+{
+    return name.size() == 5 && std::equal(name.begin(), name.end(), "mtime", [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) == b;
+           });
+}
+bool same_name_nocase(std::string_view a, std::string_view b)
+{
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+}
+}   // namespace
+
 void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string key,
                              std::function<void(fs::fs_err, std::vector<std::pair<std::string, std::string>>)> cb)
 {
@@ -5475,7 +5493,7 @@ void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string k
         }
         std::vector<std::pair<std::string, std::string>> out;
         for (const auto& [n, v] : m.extra)
-            if (n.starts_with("x-amz-meta-") && n.size() > 11)
+            if (n.starts_with("x-amz-meta-") && n.size() > 11 && !xattr_reserved(std::string_view(n).substr(11)))
                 out.emplace_back(n.substr(11), v);
         cb(fs::fs_err::ok, std::move(out));
     });
@@ -5491,9 +5509,15 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
                            const auto u = static_cast<unsigned char>(ch);
                            return u > 0x20 && u != 0x7f && ch != ':';
                        });
-    if (!named || value.find('\0') != std::string::npos)
+    if (!named || xattr_reserved(name))
     {
         cb(fs::fs_err::name_invalid);
+        return;
+    }
+    // A value is an HTTP header's: one with a NUL in it (xfstests generic/417's zeroed EAs) has no form there.
+    if (value.find('\0') != std::string::npos)
+    {
+        cb(fs::fs_err::not_supported);
         return;
     }
     auto c = judge(w, s);
@@ -5502,8 +5526,36 @@ void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::strin
         cb(fs::fs_err::access);
         return;
     }
-    std::transform(name.begin(), name.end(), name.begin(), [](char ch) { return static_cast<char>(std::tolower(
-        static_cast<unsigned char>(ch))); });
+    // The name as it was given (a Linux client's xattrs keep their case, xfstests generic/337), one entry a name
+    // whatever its case, as SMB's EAs are: one spelled otherwise goes first.
+    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, value, cb](st r0, const object_meta& m) mutable
+    {
+        std::string other;
+        if (r0 == st::ok)
+            for (const auto& [n, v] : m.extra)
+                if (n.starts_with("x-amz-meta-") && n.size() > 11 && n.compare(11, std::string::npos, name) != 0 &&
+                    same_name_nocase(std::string_view(n).substr(11), name))
+                    other = n.substr(11);
+        if (other.empty())
+        {
+            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), std::move(cb));
+            return;
+        }
+        header_change gone;
+        gone.what  = header_change::kind::meta;
+        gone.value = other;
+        gone.who   = m_run.origin_of(*c);
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(gone),
+            [this, c, s, key, name, value, cb](st, std::string) mutable
+        {
+            set_xattr_now(c, s, std::move(key), std::move(name), std::move(value), std::move(cb));
+        });
+    });
+}
+
+void storage_backing::set_xattr_now(std::shared_ptr<conn> c, const fs::share& s, std::string key, std::string name,
+                                    std::string value, std::function<void(fs::fs_err)> cb)
+{
     header_change ch;
     ch.what  = header_change::kind::meta;
     ch.value = value.empty() ? name : name + '\0' + value;

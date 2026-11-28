@@ -221,6 +221,10 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- Network drives: a file's extended attributes keep the case of their names (one entry a name whatever its case, as
+  SMB's EAs are; they were listed in lower case), `user.mtime` is the file's modify time and no attribute of its
+  own (it was listed beside the others, and setting it changed the time), and a value with a NUL in it is refused
+  as not supported, where cifs read the refusal as a missing file (xfstests generic/020, 337, 377, 417).
 - `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
   `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
   old one until it started again.

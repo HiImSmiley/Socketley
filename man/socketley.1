@@ -37028,6 +37028,13 @@ A continuously available share keeps its handles through a worker's restart on t
 .RI ( <dir>/.fs/handles.<shard> );
 another node of a cluster does not take them over.
 .PP
+.B "An extended attribute is a header of S3 user metadata."
+Its value holds no NUL (refused as not supported, STATUS_NOT_SUPPORTED, EOPNOTSUPP), its name no space or ':', and
+all of a file's names and values together at most S3's 2 KB, so a file takes about a hundred short ones where a local
+file system takes a thousand. A name is one entry whatever its case, kept in the case it was last set in.
+.B user.mtime
+is the file's modify time as rclone writes it, not an attribute of the file's.
+.PP
 .B "What is not yet tried with the real client."
 Windows' SMB Multichannel over two interfaces, IAKerb without a way to the KDC, SMB over QUIC from Windows 11, the
 Finder and Time Machine have run against smbtorture, Samba's and the kernel's clients only.

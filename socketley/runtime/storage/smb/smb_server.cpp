@@ -315,7 +315,7 @@ std::string full_ea_list(const std::vector<std::pair<std::string, std::string>>&
     std::string out;
     for (size_t i = 0; i < eas.size(); ++i)
     {
-        // As kept (S3 metadata names are lower case): Windows matches EA names without case, Linux's getfattr -n with.
+        // As kept, in the case they were set in: Windows matches EA names without case, Linux's getfattr -n with.
         const std::string& name = eas[i].first;
         const size_t start = out.size();
         const std::string& value = eas[i].second;
@@ -341,8 +341,8 @@ std::string full_ea_list(const std::vector<std::pair<std::string, std::string>>&
     return out;
 }
 
-// The entries of a FILE_FULL_EA_INFORMATION list, names in lower case as the store keeps them; false for one that
-// does not hold together.
+// The entries of a FILE_FULL_EA_INFORMATION list, names as given (the store keeps one entry a name whatever its case,
+// and the case it was last set in: xfstests generic/337); false for one that does not hold together.
 bool parse_full_ea_list(std::string_view in, std::vector<std::pair<std::string, std::string>>& out)
 {
     size_t at = 0;
@@ -360,8 +360,6 @@ bool parse_full_ea_list(std::string_view in, std::vector<std::pair<std::string, 
         if (nlen == 0 || in.size() - at - 8 < nlen + 1 + vlen)
             return false;
         std::string name(in.substr(at + 8, nlen));
-        for (char& ch : name)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         out.emplace_back(std::move(name), std::string(in.substr(at + 8 + nlen + 1, vlen)));
         if (next == 0)
             return true;
