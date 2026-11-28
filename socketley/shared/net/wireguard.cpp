@@ -102,6 +102,45 @@ std::array<uint8_t, 12> tai64n(int64_t seconds, uint32_t nanoseconds)
 device::device(const noise::keypair& s) : m_static(s)
 {
     m_mac1_key = labelled("mac1----", s.pub);
+    m_cookie_key = labelled("cookie--", s.pub);
+}
+
+bool device::under_load(int64_t now_ms)
+{
+    if (now_ms - m_load_window_ms >= under_load_ms)
+    {
+        m_load_window_ms = now_ms;
+        m_load_count = 0;
+    }
+    if (++m_load_count >= under_load_initiations)
+        m_under_load_until_ms = now_ms + under_load_ms;
+    return now_ms < m_under_load_until_ms;
+}
+
+std::array<uint8_t, 16> device::cookie_for(const sockaddr_storage& from, int64_t now_ms)
+{
+    if (m_cookie_secret_ms < 0 || now_ms - m_cookie_secret_ms >= cookie_secret_ms)
+    {
+        while (!random_bytes(m_cookie_secret.data(), m_cookie_secret.size())) {}
+        m_cookie_secret_ms = now_ms;
+    }
+    // The sender's address and port, as the packet came from them.
+    std::string who;
+    if (from.ss_family == AF_INET)
+    {
+        const auto& in = reinterpret_cast<const sockaddr_in&>(from);
+        who.assign(reinterpret_cast<const char*>(&in.sin_addr), 4);
+        who.append(reinterpret_cast<const char*>(&in.sin_port), 2);
+    }
+    else if (from.ss_family == AF_INET6)
+    {
+        const auto& in6 = reinterpret_cast<const sockaddr_in6&>(from);
+        who.assign(reinterpret_cast<const char*>(&in6.sin6_addr), 16);
+        who.append(reinterpret_cast<const char*>(&in6.sin6_port), 2);
+    }
+    std::array<uint8_t, 16> c{};
+    noise::blake2s_mac(bytes_of(m_cookie_secret.data(), m_cookie_secret.size()), who, c.data(), c.size());
+    return c;
 }
 
 peer& device::peer_of(const noise::key& pub)
@@ -488,6 +527,37 @@ void device::on_initiation(const sockaddr_storage& from, socklen_t len, std::str
         ++c.bad_mac;
         return;
     }
+    // Under load, only an initiation that proves its sender's address with the cookie it was given costs a handshake;
+    // any other is answered with a cookie to come back with (5.4.7), sealed to the mac1 it carried.
+    if (under_load(now_ms))
+    {
+        const std::array<uint8_t, 16> cookie = cookie_for(from, now_ms);
+        uint8_t mac2[16];
+        if (!noise::blake2s_mac(bytes_of(cookie.data(), cookie.size()), msg.substr(0, 132), mac2, 16) ||
+            std::memcmp(mac2, msg.data() + 132, 16) != 0)
+        {
+            std::string reply(8, '\0');
+            reply[0] = static_cast<char>(msg_cookie);
+            std::memcpy(reply.data() + 4, msg.data() + 4, 4);
+            uint8_t nonce[24];
+            std::string sealed;
+            if (!random_bytes(nonce, sizeof nonce) ||
+                !noise::xaead_seal(m_cookie_key.data(), nonce, msg.substr(116, 16),
+                                   bytes_of(cookie.data(), cookie.size()), sealed) ||
+                sealed.size() != 32)
+                return;
+            reply.append(reinterpret_cast<const char*>(nonce), sizeof nonce);
+            reply += sealed;
+            outgoing o;
+            o.to = from;
+            o.len = len;
+            o.bytes = std::move(reply);
+            send.push_back(std::move(o));
+            ++c.cookies_sent;
+            return;
+        }
+    }
+    ++c.initiations_read;
     auto hs = noise::ik_handshake::responder_psk2(m_static, noise::key{}, identifier);
     std::string ts;
     if (!hs.read_message(msg.substr(8, 108), ts) || ts.size() != 12)

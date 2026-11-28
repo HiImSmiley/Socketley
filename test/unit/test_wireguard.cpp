@@ -137,6 +137,67 @@ TEST_CASE("wireguard: a public key of low order gives no shared secret, so no ha
     CHECK_FALSE(noise::dh(k.priv, order8, out));
 }
 
+TEST_CASE("wireguard: under a flood of initiations the responder answers with cookies, not handshakes; a peer gets through")
+{
+    pair x;
+    REQUIRE(noise::generate(x.ka));
+    REQUIRE(noise::generate(x.kb));
+    wg::device a(x.ka), b(x.kb);
+    link(x, a, b);
+    const sockaddr_storage from_a = at(1, 1);
+    int64_t now = 2'000'000;
+
+    // A stranger who knows only b's public key, so its initiations carry a valid mac1, from a thousand ports.
+    noise::keypair kz;
+    REQUIRE(noise::generate(kz));
+    wg::device z(kz);
+    wg::peer& z_b = z.peer_of(x.kb.pub);
+    z_b.endpoint = at(2, 2);
+    z_b.endpoint_len = sizeof(sockaddr_in);
+    std::vector<wg::outgoing> flood, replies;
+    std::vector<std::string> got;
+    size_t cookie_replies = 0;
+    for (int i = 0; i < 1000; ++i)
+    {
+        z.initiate(z_b, now, flood);
+        deliver(b, at(9, static_cast<uint16_t>(1000 + i)), flood, now, replies, got);
+        for (const auto& r : replies)
+            cookie_replies += r.bytes.size() == wg::cookie_bytes && r.bytes[0] == wg::msg_cookie;
+        replies.clear();
+    }
+    // Past the threshold no Diffie-Hellman is done for it: each is answered with a cookie, and none makes a session.
+    CHECK(b.c.initiations_read <= wg::under_load_initiations);
+    CHECK(b.c.cookies_sent >= 1000 - wg::under_load_initiations);
+    CHECK(cookie_replies == b.c.cookies_sent);
+    CHECK(b.c.handshakes_done == 0);
+
+    // The real peer, still under load: its first initiation is answered with a cookie, which it keeps.
+    std::vector<wg::outgoing> to_b, to_a;
+    a.initiate(*x.a_b, now + 1, to_b);
+    deliver(b, from_a, to_b, now + 1, to_a, got);
+    REQUIRE(to_a.size() == 1);
+    CHECK(to_a[0].bytes.size() == wg::cookie_bytes);
+    CHECK(std::memcmp(&to_a[0].to, &from_a, sizeof(sockaddr_in)) == 0);
+    deliver(a, at(2, 2), to_a, now + 1, to_b, got);
+    CHECK(a.c.cookies == 1);
+    // Its next initiation carries mac2 under that cookie and is taken, the load notwithstanding.
+    const uint64_t read_before = b.c.initiations_read;
+    a.initiate(*x.a_b, now + 30, to_b);
+    deliver(b, from_a, to_b, now + 30, to_a, got);
+    CHECK(b.c.initiations_read == read_before + 1);
+    REQUIRE(to_a.size() == 1);
+    CHECK(to_a[0].bytes.size() == wg::response_bytes);
+    deliver(a, at(2, 2), to_a, now + 31, to_b, got);
+    CHECK(a.c.handshakes_done == 1);
+
+    // A second after the flood ends, an initiation needs no cookie again.
+    std::vector<wg::outgoing> later;
+    z.initiate(z_b, now + 30 + wg::under_load_ms + 1, later);
+    const uint64_t cookies_before = b.c.cookies_sent;
+    deliver(b, at(9, 7), later, now + 30 + wg::under_load_ms + 1, replies, got);
+    CHECK(b.c.cookies_sent == cookies_before);
+}
+
 TEST_CASE("wireguard: TAI64N and the replay window")
 {
     const auto t = wg::tai64n(1, 2);

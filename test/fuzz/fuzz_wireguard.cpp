@@ -6,12 +6,15 @@
 // initiation (148), 2 of a response (92), 3 of a cookie reply (64) or a transport message, its type and reserved
 // bytes set, so the bytes behind the head are what is fuzzed. The same bytes also go through the coalescer as packets.
 // A first byte of 0xf8 or more instead seals the rest as a peer's IP packet under a session two devices made, and
-// opens it at the other: what a peer can make the receiving side hand on.
+// opens it at the other: what a peer can make the receiving side hand on. One of 0xf0 to 0xf7 makes the rest an
+// initiation with a valid mac1 (anyone who knows the key can make one) to a responder under load, its mac2 fuzzed.
 //
 // Properties checked, beyond "did it crash":
 //   * nothing comes out as an IP packet: no session exists, and no datagram can make one without the keys;
 //   * no answer goes out to anything but a well-formed initiation, and none of those can carry a valid mac1;
 //   * the coalescer writes no buffer longer than a vnet_hdr and 64 KB, and none shorter than a vnet_hdr;
+//   * under load, an initiation is answered with nothing but a cookie reply of 64 bytes to where it came from, under
+//     its sender's index, and costs no Diffie-Hellman unless its mac2 is the cookie's;
 //   * under a session, a packet handed on has an honest length: its header at least, what was sealed (padded) at most, and
 //     the length its header says exactly; and its source is one the peer may send from.
 //
@@ -112,6 +115,71 @@ session_pair& sessions()
     return x;
 }
 
+// A responder put under load once, by initiations of a stranger who knows its public key.
+struct loaded
+{
+    noise::keypair kr;
+    std::unique_ptr<wg::device> r;
+    noise::hash mac1_key{};
+    sockaddr_storage from{};
+};
+
+loaded& responder()
+{
+    static loaded x = [] {
+        loaded l;
+        l.kr.priv.fill(11);
+        noise::public_of(l.kr.priv, l.kr.pub);
+        l.r = std::make_unique<wg::device>(l.kr);
+        noise::blake2s("mac1----", std::string_view(reinterpret_cast<const char*>(l.kr.pub.data()), 32), l.mac1_key.data());
+        l.from = address(0x7f000009);
+        noise::keypair kz;
+        kz.priv.fill(13);
+        noise::public_of(kz.priv, kz.pub);
+        wg::device z(kz);
+        wg::peer& z_r = z.peer_of(l.kr.pub);
+        z_r.endpoint = l.from;
+        z_r.endpoint_len = sizeof(sockaddr_in);
+        std::vector<wg::outgoing> out, replies;
+        for (uint64_t i = 0; i <= wg::under_load_initiations; ++i)
+        {
+            z.initiate(z_r, 5'000'000, out);
+            for (auto& o : out)
+                l.r->receive(l.from, sizeof(sockaddr_in), reinterpret_cast<uint8_t*>(o.bytes.data()), o.bytes.size(), 5'000'000,
+                             replies, [](wg::peer&, const uint8_t*, size_t) {});
+            out.clear();
+        }
+        return l;
+    }();
+    return x;
+}
+
+int under_load(const uint8_t* data, size_t size)
+{
+    ::fuzz::set_current(data, size);
+    loaded& x = responder();
+    std::vector<uint8_t> m(wg::initiation_bytes, 0);
+    std::memcpy(m.data(), data, std::min<size_t>(size, 116));
+    m[0] = wg::msg_initiation;
+    m[1] = m[2] = m[3] = 0;
+    noise::blake2s_mac(std::string_view(reinterpret_cast<const char*>(x.mac1_key.data()), 32),
+                       std::string_view(reinterpret_cast<const char*>(m.data()), 116), m.data() + 116, 16);
+    if (size > 116)
+        std::memcpy(m.data() + 132, data + 116, std::min<size_t>(size - 116, 16));
+    const uint64_t read_before = x.r->c.initiations_read;
+    std::vector<wg::outgoing> send;
+    x.r->receive(x.from, sizeof(sockaddr_in), m.data(), m.size(), 5'000'000, send, [](wg::peer&, const uint8_t*, size_t) {});
+    for (const auto& o : send)
+    {
+        FUZZ_CHECK(o.bytes.size() == wg::cookie_bytes && static_cast<uint8_t>(o.bytes[0]) == wg::msg_cookie,
+                   "an initiation under load was answered with something other than a cookie reply");
+        FUZZ_CHECK(std::memcmp(o.bytes.data() + 4, m.data() + 4, 4) == 0, "a cookie reply not under the sender's index");
+        FUZZ_CHECK(std::memcmp(&o.to, &x.from, sizeof(sockaddr_in)) == 0, "a cookie reply sent elsewhere than to the sender");
+    }
+    FUZZ_CHECK(x.r->c.initiations_read == read_before, "an initiation under load without the cookie's mac2 cost a handshake");
+    return 0;
+}
+
 uint16_t be16(const uint8_t* p)
 {
     return static_cast<uint16_t>(p[0] << 8 | p[1]);
@@ -159,6 +227,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         return 0;
     if (data[0] >= 0xf8)
         return under_session(data + 1, size - 1);
+    if (data[0] >= 0xf0)
+        return under_load(data + 1, size - 1);
     const unsigned mode = data[0] % 4;
     std::vector<uint8_t> b(data + 1, data + size);
     const size_t want[] = {0, wg::initiation_bytes, wg::response_bytes, wg::cookie_bytes};

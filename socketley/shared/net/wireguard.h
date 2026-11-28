@@ -38,6 +38,11 @@ inline constexpr uint64_t rekey_after_messages = uint64_t{1} << 60;
 inline constexpr uint64_t reject_after_messages = UINT64_MAX - (uint64_t{1} << 13);
 // Packets kept for a peer while its handshake is under way; more are dropped, as WireGuard does past its queue.
 inline constexpr size_t staged_max = 128;
+// Under load (whitepaper 5.3): this many initiations with a valid mac1 in a second -- wireguard-go's handshake queue an
+// eighth full -- and a second after the last such second, an initiation without a valid mac2 is answered only with a
+// cookie reply, no Diffie-Hellman done for it. The secret its cookies are made with lives two minutes.
+inline constexpr uint64_t under_load_initiations = 128;
+inline constexpr int64_t under_load_ms = 1'000, cookie_secret_ms = 120'000;
 
 // TAI64N of a moment given as seconds and nanoseconds since 1970: what an initiation carries against its replay.
 std::array<uint8_t, 12> tai64n(int64_t seconds, uint32_t nanoseconds);
@@ -173,7 +178,7 @@ public:
     struct counters
     {
         uint64_t handshakes_sent{0}, handshakes_done{0}, bad_mac{0}, replays{0}, unknown_index{0}, not_allowed{0},
-            undecryptable{0}, staged_dropped{0}, cookies{0}, dishonest{0};
+            undecryptable{0}, staged_dropped{0}, cookies{0}, dishonest{0}, initiations_read{0}, cookies_sent{0};
     } c;
 
 private:
@@ -186,6 +191,10 @@ private:
     void on_response(const sockaddr_storage& from, socklen_t len, std::string_view msg, int64_t now_ms,
                      std::vector<outgoing>& send);
     void on_cookie(std::string_view msg, int64_t now_ms);
+    // Whether the responder is under load now, an initiation with a valid mac1 counted first.
+    bool under_load(int64_t now_ms);
+    // The cookie a sender at `from` is given now: MAC(the secret of these two minutes, its address and port).
+    std::array<uint8_t, 16> cookie_for(const sockaddr_storage& from, int64_t now_ms);
     void roam(peer& p, const sockaddr_storage& from, socklen_t len);
     // What an authentic transport message does: the session confirmed, the peer's address, the packet checked and
     // handed on; for the one-at-a-time path and the batch alike.
@@ -196,6 +205,12 @@ private:
     noise::keypair m_static;
     unsigned m_lanes{1};
     noise::hash m_mac1_key{};
+    // HASH("cookie--" || this side's public key), which the cookie replies it sends are sealed with.
+    noise::hash m_cookie_key{};
+    std::array<uint8_t, 32> m_cookie_secret{};
+    int64_t m_cookie_secret_ms{-1};
+    int64_t m_load_window_ms{0}, m_under_load_until_ms{-1};
+    uint64_t m_load_count{0};
     std::vector<std::unique_ptr<peer>> m_peers;
     // Every index this side gave, to its peer and the session (or the handshake, for hs_local).
     struct slot
