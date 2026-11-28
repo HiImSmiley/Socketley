@@ -454,10 +454,19 @@ private:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
-    // A producer's next requests read while the ones before wait for their sync (librdkafka keeps five of up to 1 MiB
-    // in flight), so they go into the sync after it together rather than one a sync.
-    size_t waiting_read_max(const socketley::http::server_conn&) const override { return waiting_read_bytes; }
+    // Under --fsync always, a producer's next requests read while the ones before wait for their sync (librdkafka
+    // keeps five of up to 1 MiB in flight), so they go into the sync after it together rather than one a sync.
+    // Otherwise a produce waits for its write alone and nothing is read beside it.
+    size_t waiting_read_max(const socketley::http::server_conn&) const override
+    {
+        return m_defaults.sync == seglog::sync_policy::always ? waiting_read_bytes : 0;
+    }
     static constexpr size_t waiting_read_bytes = 8u << 20;
+    // And a shard's connections 16 MiB together, each its share of it: W2k's 16 producers connect to every shard,
+    // and 8 MiB beside each of 128 connections (and the room `in` grew to once it was joined) took the broker's
+    // 4 GiB scope past its limit, under the page cache the scope holds, where the kernel killed it.
+    size_t waiting_read_total() const override { return waiting_read_shard_bytes; }
+    static constexpr size_t waiting_read_shard_bytes = 16u << 20;
 
     socketley::http::conn_server* server_of(const std::shared_ptr<kconn>& c);
     // One request, answered now (true) or later through finish() (false).
