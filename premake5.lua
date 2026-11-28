@@ -3041,6 +3041,21 @@ project "fuzz_mesh_ts2021"
 
     fuzz_target_settings()
 
+project "fuzz_mesh_relay_note"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_mesh_relay_note.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_tls_hello"
     kind "ConsoleApp"
     language "C++"

@@ -1,6 +1,7 @@
 #include "mesh_relay.h"
 #include "mesh_instance.h"
 #include "mesh_registry.h"
+#include "mesh_relay_note.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -232,8 +233,10 @@ void relay_run::announce()
 
 std::string relay_run::held(bool with_siblings, bool with_peers) const
 {
-    std::vector<uint32_t> ids;
-    std::vector<std::string> keys;
+    relay_note::holdings h;
+    h.shard = m_owner.get_shard_index();
+    std::vector<uint32_t>& ids = h.links;
+    std::vector<std::string>& keys = h.derp;
     for (const auto& [id, weak] : m_links)
         ids.push_back(id);
     for (const auto& [key, weak] : m_derp)
@@ -252,15 +255,7 @@ std::string relay_run::held(bool with_siblings, bool with_peers) const
         for (const auto& [key, relay] : m_peer_derp)
             keys.push_back(key);
     }
-    std::string out = "H";
-    bytes::append32(out, m_owner.get_shard_index());
-    bytes::append32(out, static_cast<uint32_t>(ids.size()));
-    for (const uint32_t id : ids)
-        bytes::append32(out, id);
-    bytes::append32(out, static_cast<uint32_t>(keys.size()));
-    for (const std::string& key : keys)
-        out += key;
-    return out;
+    return relay_note::write(h);
 }
 
 bool relay_run::to_sibling(uint32_t to_id, const std::string& to_key, uint32_t from_id, const noise::key& from_key,
@@ -273,12 +268,7 @@ bool relay_run::to_sibling(uint32_t to_id, const std::string& to_key, uint32_t f
         shard = d->second;
     if (shard == UINT32_MAX)
         return to_peer(to_id, to_key, from_id, from_key, payload);
-    std::string out = "P";
-    bytes::append32(out, to_id);
-    out += to_key.size() == 32 ? to_key : std::string(32, '\0');
-    bytes::append32(out, from_id);
-    out += key_bytes(from_key);
-    out += payload;
+    const std::string out = relay_note::write(to_id, to_key, from_id, key_bytes(from_key), payload);
     if (m_owner.note_shard(shard, out))
         ++m_shard_c.out;
     else
@@ -288,56 +278,28 @@ bool relay_run::to_sibling(uint32_t to_id, const std::string& to_key, uint32_t f
 
 void relay_run::shard_note(std::string_view payload)
 {
-    if (payload.empty())
-        return;
-    // What follows the kind: numbers of four bytes as byte_codec writes them, keys of 32.
-    struct
+    if (relay_note::holdings h; relay_note::read(payload, h))
     {
-        std::string_view s;
-        bool u32(uint32_t& v)
-        {
-            if (s.size() < 4)
-                return false;
-            v = bytes::load32(s.data());
-            s.remove_prefix(4);
-            return true;
-        }
-        bool take(size_t n, std::string_view& v)
-        {
-            if (s.size() < n)
-                return false;
-            v = s.substr(0, n);
-            s.remove_prefix(n);
-            return true;
-        }
-    } r{payload.substr(1)};
-    if (payload[0] == 'H')
-    {
-        uint32_t shard = 0, links = 0, derps = 0;
-        if (!r.u32(shard) || shard == m_owner.get_shard_index() || !r.u32(links))
+        if (h.shard == m_owner.get_shard_index())
             return;
-        std::erase_if(m_sibling_links, [&](const auto& e) { return e.second == shard; });
-        std::erase_if(m_sibling_derp, [&](const auto& e) { return e.second == shard; });
-        for (uint32_t i = 0, id = 0; i < links && r.u32(id); ++i)
-            m_sibling_links[id] = shard;
-        std::string_view key;
-        if (r.u32(derps))
-            for (uint32_t i = 0; i < derps && r.take(32, key); ++i)
-                m_sibling_derp[std::string(key)] = shard;
+        std::erase_if(m_sibling_links, [&](const auto& e) { return e.second == h.shard; });
+        std::erase_if(m_sibling_derp, [&](const auto& e) { return e.second == h.shard; });
+        for (const uint32_t id : h.links)
+            m_sibling_links[id] = h.shard;
+        for (std::string& key : h.derp)
+            m_sibling_derp[std::move(key)] = h.shard;
         return;
     }
-    uint32_t to_id = 0, from_id = 0;
-    std::string_view to_key, from_key;
-    if (payload[0] != 'P' || !r.u32(to_id) || !r.take(32, to_key) || !r.u32(from_id) || !r.take(32, from_key))
+    relay_note::packet n;
+    if (!relay_note::read(payload, n))
         return;
-    const std::string_view packet = r.s;
     ++m_shard_c.in;
-    if (deliver_here(to_id, to_key, from_id, from_key, packet))
+    if (deliver_here(n.to_id, n.to_key, n.from_id, n.from_key, n.bytes))
         return;
     // Shard 0 told its siblings what its peers hold: a packet for one of those goes on to that peer.
     noise::key from{};
-    std::memcpy(from.data(), from_key.data(), from.size());
-    if (first_shard() && to_peer(to_id, std::string(to_key), from_id, from, packet))
+    std::memcpy(from.data(), n.from_key.data(), from.size());
+    if (first_shard() && to_peer(n.to_id, std::string(n.to_key), n.from_id, from, n.bytes))
         return;
     ++m_c.unknown;
 }
@@ -548,12 +510,7 @@ bool relay_run::to_peer(uint32_t to_id, const std::string& to_key, uint32_t from
         relay = d->second;
     if (!relay)
         return false;
-    std::string out = "P";
-    bytes::append32(out, to_id);
-    out += to_key.size() == 32 ? to_key : std::string(32, '\0');
-    bytes::append32(out, from_id);
-    out += key_bytes(from_key);
-    out += payload;
+    const std::string out = relay_note::write(to_id, to_key, from_id, key_bytes(from_key), payload);
     if (peer_send(relay, out))
         ++m_peer_c.out;
     else
@@ -563,43 +520,25 @@ bool relay_run::to_peer(uint32_t to_id, const std::string& to_key, uint32_t from
 
 void relay_run::peer_note(uint32_t from, std::string_view payload)
 {
-    if (payload.empty())
-        return;
-    const auto u32 = [](std::string_view& s, uint32_t& v) {
-        if (s.size() < 4)
-            return false;
-        v = bytes::load32(s.data());
-        s.remove_prefix(4);
-        return true;
-    };
-    std::string_view r = payload.substr(1);
-    if (payload[0] == 'H')
+    if (relay_note::holdings h; relay_note::read(payload, h))
     {
-        uint32_t ignored = 0, ids = 0, keys = 0;
-        if (!u32(r, ignored) || !u32(r, ids))
-            return;
         std::erase_if(m_peer_links, [&](const auto& e) { return e.second == from; });
         std::erase_if(m_peer_derp, [&](const auto& e) { return e.second == from; });
-        for (uint32_t i = 0, id = 0; i < ids && u32(r, id); ++i)
+        for (const uint32_t id : h.links)
             if (!m_links.contains(id))
                 m_peer_links[id] = from;
-        if (u32(r, keys))
-            for (uint32_t i = 0; i < keys && r.size() >= 32; ++i, r.remove_prefix(32))
-                if (!m_derp.contains(std::string(r.substr(0, 32))))
-                    m_peer_derp[std::string(r.substr(0, 32))] = from;
+        for (std::string& key : h.derp)
+            if (!m_derp.contains(key))
+                m_peer_derp[std::move(key)] = from;
         // The siblings learn what the peer holds from shard 0's next word.
         m_announce_due = m_announce_due || sharded();
         return;
     }
-    uint32_t to_id = 0, from_id = 0;
-    if (payload[0] != 'P' || !u32(r, to_id) || r.size() < 32)
+    relay_note::packet n;
+    if (!relay_note::read(payload, n))
         return;
-    const std::string_view to_key = r.substr(0, 32);
-    r.remove_prefix(32);
-    if (!u32(r, from_id) || r.size() < 32)
-        return;
-    const std::string_view from_key = r.substr(0, 32);
-    r.remove_prefix(32);
+    const uint32_t to_id = n.to_id, from_id = n.from_id;
+    const std::string_view to_key = n.to_key, from_key = n.from_key, r = n.bytes;
     ++m_peer_c.in;
     if (deliver_here(to_id, to_key, from_id, from_key, r))
         return;
@@ -614,12 +553,7 @@ void relay_run::peer_note(uint32_t from, std::string_view payload)
         shard = d->second;
     if (shard != UINT32_MAX)
     {
-        std::string out = "P";
-        bytes::append32(out, to_id);
-        out += tk;
-        bytes::append32(out, from_id);
-        out += key_bytes(fk);
-        out += r;
+        const std::string out = relay_note::write(to_id, tk, from_id, key_bytes(fk), r);
         if (m_owner.note_shard(shard, out))
             ++m_shard_c.out;
         else
