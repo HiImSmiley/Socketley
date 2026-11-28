@@ -90,6 +90,17 @@ Three more come with the fleet:
 
 ### Fixed
 
+- a stream's REST Proxy v2 (`--web`) answers as Confluent's: a topic with every setting in effect, its partitions
+  listed and one of them by number, a partition's beginning and end offsets, a consumer instance's committed offsets;
+  a JSON record's key or value that is a JSON string or number read back as it is (it came quoted again), with the
+  record's timestamp; and a commit answered once the group's coordinator has it, 200 with `{"offsets":[]}`, or an
+  error where it was refused (it was answered at once, 200 whatever came of it);
+- a stream's security round SC1: an AMQP content header reserves only what has come; dead letters (AMQP's
+  `x-dead-letter-exchange`, a share group's dead-letter topic) go only where the account that named them may write;
+  a dead letter's headers are not forged; a delegation token signs in only while its owner has an account; the
+  quota meter holds 100000 client ids at most; a Streams group's purge asks its coordinators 1024 questions a request
+  at most.
+
 - `stop` answers once the runtime's workers have exited (three seconds at most, inside the CLI's five), where it
   answered while they were still closing their files: a stream's last seal could cut what was written into its log
   after the stop, and a copy of a runtime's data taken right after `stop` raced its last writes;

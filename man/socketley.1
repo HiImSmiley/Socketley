@@ -23153,19 +23153,29 @@ with keys and values of type JSON, STRING or BINARY, headers, a
 and several records one after another in one body, each answered by a line of
 its own) and v2 (
 .BR GET /topics ,
-.BR /topics/<t> ,
+.B /topics/<t>
+with every setting in effect,
+.BR /topics/<t>/partitions ,
+.BR /partitions/<p> ,
+.B /partitions/<p>/offsets
+(its beginning and end),
 .BR /brokers ,
 and
 .B POST /topics/<t>[/partitions/<p>]
 in
 .B application/vnd.kafka.json.v2+json
 or
-.BR binary.v2+json ).
-Formats with a schema (Avro, Protobuf, JSON Schema) need a schema registry and are
-refused; v2's consumer instances are not served, a Kafka client or
-.B /~sse/
-reads. A record goes to the shard that leads its partition, by its number, its
-key as a Java producer keys it, or in turn.
+.BR binary.v2+json ),
+with v2's consumer instances
+.RB ( POST /consumers/<g> ,
+their subscription, records, positions, committed offsets and commits): a commit
+is answered once the group's coordinator has it, 200 with
+.B {"offsets":[]}
+as Confluent's REST Proxy answers it, an error where it was refused. A record
+read in JSON format keeps a key or value that is JSON as it is, and its
+timestamp. Formats with a schema (Avro, Protobuf, JSON Schema) need a schema
+registry and are refused. A record goes to the shard that leads its partition,
+by its number, its key as a Java producer keys it, or in turn.
 .IP
 .BI /~sse/ topic
 follows a topic as server-sent events for a browser: an event a record, named
