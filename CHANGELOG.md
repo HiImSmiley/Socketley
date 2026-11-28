@@ -221,6 +221,10 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- A storage that is stopped lets an SFTP upload and an FTP transfer under way finish (within 1.5 s) before it
+  closes their connections. The drain counted neither: an SFTP client between two WRITEs of one file, or with a
+  packet half sent, owed nothing, and an FTP control connection is not busy while its data flows. Both were cut, and
+  the client failed (sftp: "Connection closed", curl: broken pipe). The daemon's log says how long a stop waited.
 - SMB: a folder renamed right after a file in it was written no longer hangs a Linux cifs mount with `seal`
   (xfstests generic/023). The rename waits for the file's lease break, and the CREATE's answer went sealed in one frame
   with the interim PENDING, which cifs.ko drops whole; an interim answer now goes in a sealed frame of its own.

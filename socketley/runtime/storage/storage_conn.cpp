@@ -854,11 +854,13 @@ void storage_run::drain_answers()
         m_loop.close_fd(m_listen_fd);
         m_listen_fd = -1;
     }
-    const auto give_up = std::chrono::steady_clock::now() + stop_answer_bound;
-    for (;;)
+    const auto began = std::chrono::steady_clock::now();
+    const auto give_up = began + stop_answer_bound;
+    for (bool first = true;; first = false)
     {
-        size_t open = (m_smb ? m_smb->drain_step() : 0) + (m_nfs ? m_nfs->drain_step() : 0) + sftp_drain_step() +
-                      (m_ftp ? m_ftp->drain_step() : 0);
+        const size_t smb = m_smb ? m_smb->drain_step() : 0, nfs = m_nfs ? m_nfs->drain_step() : 0,
+                     sftp = sftp_drain_step(), ftp = m_ftp ? m_ftp->drain_step() : 0;
+        size_t open = smb + nfs + sftp + ftp;
         std::vector<std::shared_ptr<conn>> resting;
         for (auto& [id, c] : m_conns)
             if (!c->dead && c->ph == phase::head && !c->wr_pending && c->in.empty() && !c->stream())
@@ -866,7 +868,15 @@ void storage_run::drain_answers()
         for (auto& c : resting)
             close_conn(c);
         open += m_conns.size();
-        if (open == 0 || std::chrono::steady_clock::now() >= give_up)
+        const auto now = std::chrono::steady_clock::now();
+        // What a stop waited for, and what it closed unanswered at its bound, said in the log.
+        if (!first && (open == 0 || now >= give_up))
+            LOG_INFO(("storage: a stop waited " +
+                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - began).count()) +
+                      " ms for its clients' answers" + (open ? ", and closes " + std::to_string(open) +
+                      " still owed one (smb " + std::to_string(smb) + ", nfs " + std::to_string(nfs) + ", sftp " +
+                      std::to_string(sftp) + ", ftp " + std::to_string(ftp) + ")" : std::string())).c_str());
+        if (open == 0 || now >= give_up)
             return;
         m_loop.poll_completions(10);
         if (m_smb)

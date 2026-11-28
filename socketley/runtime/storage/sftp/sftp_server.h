@@ -36,7 +36,19 @@ public:
     void data(std::string_view bytes) override;
     void eof() override;
     bool busy() const override { return m_queue.size() >= max_queued || m_out.pending() > max_unsent; }
-    bool owes() const override { return !m_ended && (m_running || !m_queue.empty()); }
+    // A stop lets an upload under way finish (within stop_answer_bound): a request at work or queued, one partly come
+    // (m_in), and a file open for writing, which its client is in the middle of.
+    bool owes() const override
+    {
+        if (m_ended)
+            return false;
+        if (m_running || !m_queue.empty() || !m_in.empty())
+            return true;
+        for (const auto& [id, h] : m_handles)
+            if (h.writable)
+                return true;
+        return false;
+    }
     void drained() override;
 
     static constexpr uint32_t max_packet = 256u << 10;

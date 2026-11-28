@@ -325,7 +325,8 @@ struct listener::impl
         {
             const auto& x = static_cast<const ctl&>(c);
             half_closed = c.read_eof || c.eof_seen;
-            answer_owed = x.busy;
+            // A transfer under way owes its 226 too: the control is not busy meanwhile, which takes ABOR and STAT.
+            answer_owed = x.busy || x.xfer;
             return true;
         }
     };
