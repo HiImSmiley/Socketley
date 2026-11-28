@@ -14,6 +14,8 @@
 #include "../../../shared/net/ssh_transport.h"
 #include "../../../shared/storage/fs_backing.h"
 
+namespace socketley::storage { class handover_box; }
+
 namespace socketley::storage::sftp
 {
 
@@ -35,6 +37,11 @@ public:
     ~listener() override;
 
     bool listen(const std::string& host, uint16_t port, std::string& why);
+    // With more than one shard: this shard's mailbox (path_of(shard)), and the connections it accepts spread over every
+    // shard in turn, handed over (SCM_RIGHTS) before a byte is sent: the kernel spreads them by a hash of their ports,
+    // which put 6 of rclone's 13 on one of 4 shards, and that one shard was the rate of all (F1).
+    bool listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                         std::string& why);
     // A stop's first part: no connection taken from here on, and each closed once it owes its client no answer;
     // how many are still open (storage_run::stop drains them so).
     size_t drain_step();
@@ -66,6 +73,9 @@ private:
     {
         std::unique_ptr<session> ssh;
         bool serving{false};
+        // The shard it goes to (listen_handover), -1 until accepted() said; handed over at its first read, with the
+        // client's banner, before the server says a word.
+        int64_t route_to{-1};
         // A flush asked for at the end of the loop's turn (after_batch), the answers of every completion of it in one.
         bool flush_due{false};
     };
@@ -80,6 +90,12 @@ private:
     ssh::transport_config m_cfg;
     std::function<void()> m_on_accept;
     http::conn_server m_server;
+    std::unique_ptr<handover_box> m_box;
+    uint32_t m_shard{0}, m_shards{1};
+    // The next shard this one's accepted connections go to, each in turn.
+    uint32_t m_turn{0};
+    std::function<std::string(uint32_t)> m_box_path;
+    bool m_adopting{false};
 };
 
 }   // namespace socketley::storage::sftp

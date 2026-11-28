@@ -321,6 +321,14 @@ bool storage_run::sftp_start(std::string& err)
               storage_instance::low_port_note(port);
         return false;
     }
+    if (m_store.shards() > 1)
+    {
+        const std::string name(m_owner.get_name());
+        std::string hwhy;
+        if (!side->port->listen_handover(static_cast<uint32_t>(m_store.shard()), m_store.shards(),
+                                         [name](uint32_t s) { return storage_instance::sftp_shard_socket(name, s); }, hwhy))
+            LOG_WARN(("storage " + name + ": SFTP connections are not spread over the shards -- " + hwhy).c_str());
+    }
     m_sftp = std::move(side);
     sftp_host_cert();
     return true;

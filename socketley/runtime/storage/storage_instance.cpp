@@ -242,6 +242,12 @@ std::string storage_instance::nfs_shard_socket(std::string_view runtime_name, ui
                                                 std::string(runtime_name) + ".nfs" + std::to_string(shard));
 }
 
+std::string storage_instance::sftp_shard_socket(std::string_view runtime_name, uint32_t shard)
+{
+    return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
+                                                std::string(runtime_name) + ".sftp" + std::to_string(shard));
+}
+
 std::string storage_instance::low_port_note(uint16_t port)
 {
     return port < 1024 && ::geteuid() != 0 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "";

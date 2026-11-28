@@ -1,5 +1,7 @@
 #include "sftp_listener.h"
 
+#include "../conn_handover.h"
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
@@ -114,11 +116,43 @@ std::shared_ptr<http::server_conn> listener::make_conn()
     return std::make_shared<conn>();
 }
 
+bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                               std::string& why)
+{
+    if (shards <= 1)
+        return true;
+    m_box = std::make_unique<handover_box>(m_loop);
+    m_shard = shard;
+    m_shards = shards;
+    m_turn = shard;
+    m_box_path = std::move(path_of);
+    return m_box->open(m_box_path(shard), [this](int fd, std::string backlog)
+    {
+        // adopt() closes a descriptor it does not keep: closing it here too would close whatever took its number.
+        m_adopting = true;
+        m_server.adopt(fd, backlog);
+        m_adopting = false;
+    }, why);
+}
+
 void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
 {
+    auto* c = static_cast<conn*>(sc.get());
+    // The next shard's turn: one that goes elsewhere is given no session here, and is handed over at its first read
+    // (serve), with what the client sent, which is its banner -- it waits for the server's before it sends more.
+    if (c->route_to < 0)
+    {
+        c->route_to = m_shard;
+        if (m_box && !m_adopting)
+        {
+            c->route_to = m_turn;
+            m_turn = (m_turn + 1) % m_shards;
+        }
+        if (c->route_to != m_shard)
+            return;
+    }
     if (m_on_accept)
         m_on_accept();
-    auto* c = static_cast<conn*>(sc.get());
     c->ssh = std::make_unique<session>(m_cfg, m_users, c->peer, wall::now_ms());
     c->ssh->peer = peer_text(c->peer);
     std::weak_ptr<http::server_conn> weak = sc;
@@ -235,6 +269,17 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
     auto* c = static_cast<conn*>(sc.get());
     if (c->dead)
         return;
+    if (!c->ssh && c->route_to >= 0 && c->route_to != m_shard)
+    {
+        const auto to = static_cast<uint32_t>(c->route_to);
+        if (c->unsent() == 0 && !c->in_held && m_box->give(m_box_path(to), c->fd, c->in.view()))
+        {
+            m_server.give_away(sc);
+            return;
+        }
+        // The mailbox would not take it: served here.
+        c->route_to = m_shard;
+    }
     if (!c->ssh)
         accepted(sc);
     c->serving = true;

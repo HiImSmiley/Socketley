@@ -140,6 +140,7 @@ public:
     // The mailbox shard `shard` takes SMB connections other shards hand it on (conn_handover.h).
     static std::string smb_shard_socket(std::string_view runtime_name, uint32_t shard);
     static std::string nfs_shard_socket(std::string_view runtime_name, uint32_t shard);
+    static std::string sftp_shard_socket(std::string_view runtime_name, uint32_t shard);
     // Said after a listener's refusal on a port below 1024 by a process that is not root, as dns_instance says it: the
     // kernel keeps those ports for root and CAP_NET_BIND_SERVICE. Empty for any other port or for root.
     static std::string low_port_note(uint16_t port);
