@@ -4139,7 +4139,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // The network drives' shares, a file of [name] sections read at every start and again whenever it changes.
         case fnv1a("--shares"):
         {
-            if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].front() != '/')
+            if (i + 1 >= pa.count || !field_rule::share_file(pa.args[i + 1]))
             {
                 flag_out() << "--shares requires the absolute path of a share file, such as /etc/socketley/shares\n";
                 return 1;
@@ -4150,8 +4150,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // The clamd every object written is streamed to, as mail's --clamav.
         case fnv1a("--clamav"):
         {
-            const std::string_view next = i + 1 < pa.count ? std::string_view(pa.args[i + 1]) : std::string_view{};
-            if (next.empty() || (next.front() != '/' && next.rfind(':') == std::string_view::npos))
+            if (i + 1 >= pa.count || !field_rule::clamd(pa.args[i + 1]))
             {
                 flag_out() << "--clamav requires clamd's host:port, such as 127.0.0.1:3310, or its socket's path\n";
                 return 1;
@@ -4174,8 +4173,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // on the runtime's QUIC endpoint, and `seal` for every session sealed (storage/smb/smb_flag.h).
         case fnv1a("--smb"):
         {
-            socketley::storage::smb::smb_flag f;
-            if (i + 1 >= pa.count || !socketley::storage::smb::parse_smb_flag(pa.args[i + 1], f))
+            if (i + 1 >= pa.count || !field_rule::smb_port(pa.args[i + 1]))
             {
                 flag_out() << "--smb requires a port from 1 to 65535, an address:port or quic, such as 445, "
                               "192.168.1.10:445, [fd00::10]:445 or 445,quic, and takes ,seal to seal every session\n";
@@ -4187,8 +4185,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // NFSv4.1 for network drives: a port, or an address and a port, as --smb's (storage/nfs/nfs_listener.h).
         case fnv1a("--nfs"):
         {
-            socketley::storage::smb::smb_flag f;
-            if (i + 1 >= pa.count || !socketley::storage::smb::parse_nfs_flag(pa.args[i + 1], f))
+            if (i + 1 >= pa.count || !field_rule::drive_port(pa.args[i + 1]))
             {
                 flag_out() << "--nfs requires a port from 1 to 65535 or an address:port, such as 2049, "
                               "192.168.1.10:2049 or [fd00::10]:2049\n";
@@ -4200,8 +4197,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // SFTP and SCP for network drives: a port, or an address and a port, as --nfs's (storage/sftp/).
         case fnv1a("--sftp"):
         {
-            socketley::storage::smb::smb_flag f;
-            if (i + 1 >= pa.count || !socketley::storage::smb::parse_nfs_flag(pa.args[i + 1], f))
+            if (i + 1 >= pa.count || !field_rule::drive_port(pa.args[i + 1]))
             {
                 flag_out() << "--sftp requires a port from 1 to 65535 or an address:port, such as 2222, "
                               "192.168.1.10:22 or [fd00::10]:22\n";
@@ -4216,8 +4212,7 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         case fnv1a("--ftps"):
         {
             const bool implicit = pa.hashes[i] == fnv1a("--ftps");
-            socketley::storage::smb::smb_flag f;
-            if (i + 1 >= pa.count || !socketley::storage::smb::parse_nfs_flag(pa.args[i + 1], f))
+            if (i + 1 >= pa.count || !field_rule::drive_port(pa.args[i + 1]))
             {
                 flag_out() << (implicit ? "--ftps" : "--ftp") << " requires a port from 1 to 65535 or an address:port, such as "
                            << (implicit ? "990, 192.168.1.10:990 or [fd00::10]:990\n" : "21, 192.168.1.10:21 or [fd00::10]:21\n");
@@ -4633,6 +4628,28 @@ bool fallback_page(std::string_view v)
 bool dkim_selector(std::string_view v)
 {
     return !v.empty() && v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
+}
+
+bool smb_port(std::string_view v)
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(v, f);
+}
+
+bool drive_port(std::string_view v)
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_nfs_flag(v, f);
+}
+
+bool clamd(std::string_view v)
+{
+    return !v.empty() && (v.front() == '/' || v.rfind(':') != std::string_view::npos);
+}
+
+bool share_file(std::string_view v)
+{
+    return !v.empty() && v.front() == '/';
 }
 
 }   // namespace field_rule

@@ -102,7 +102,25 @@ expect "a dkim_selector that is no label is refused" "$rc" "1"
 has "in the words of its flag" "$out" '"dkim_selector": requires a name of lower-case letters, digits and hyphens'
 expect "one that is a label is taken" "$("$BIN" import im '{"dkim_selector":"s2026"}' >/dev/null 2>&1; echo $?) $(field im dkim_selector)" "0 s2026"
 
-"$BIN" remove ip iw im >/dev/null 2>&1
+mkdir -p "$T/stdir"
+"$BIN" create storage is -p $((P+11)) --dir "$T/stdir" --access-key AKIDIMPORTTEST01 --secret-key importtestsecretimporttestsecret01 --nfs 127.0.0.1:$((P+12)) >"$T/is.out" 2>&1 || bad "a storage runtime is made" "$(cat "$T/is.out")"
+for kv in 'nfs:70000' 'sftp:host:22' 'ftp:abc' 'ftps:0' 'smb:445,nope'; do
+    k=${kv%%:*}; v=${kv#*:}
+    out=$("$BIN" import is "{\"$k\":\"$v\"}" 2>&1); rc=$?
+    expect "a storage's $k of $v is refused, as --$k refuses it" "$rc" "1"
+    has "and names the field" "$out" "\"$k\": requires a port from 1 to 65535"
+done
+expect "the nfs it had is kept" "$(field is nfs)" "127.0.0.1:$((P+12))"
+out=$("$BIN" import is '{"clamav":"clamd"}' 2>&1); rc=$?
+expect "a clamav that is neither host:port nor a path is refused" "$rc" "1"
+has "in the words of its flag" "$out" "\"clamav\": requires clamd's host:port"
+out=$("$BIN" import is '{"shares":"shares.conf"}' 2>&1); rc=$?
+expect "a relative share file is refused" "$rc $(field is shares)" "1 "
+expect "a port a flag would take is taken" \
+    "$("$BIN" import is "{\"sftp\":\"127.0.0.1:$((P+13))\",\"smb\":\"$((P+14)),seal\"}" >/dev/null 2>&1; echo $?) $(field is sftp) $(field is smb)" \
+    "0 127.0.0.1:$((P+13)) $((P+14)),seal"
+
+"$BIN" remove ip iw im is >/dev/null 2>&1
 
 # ─── plan, which `socketley --lua` asks before it makes a runtime ───────────
 long=$(printf 'n%.0s' $(seq 1 128))

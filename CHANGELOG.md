@@ -234,6 +234,8 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- `import` holds a storage's `smb`, `nfs`, `sftp`, `ftp`, `ftps`, `clamav` and `shares` to what their flags
+  take: a document's `"nfs": "70000"` was saved and failed only at the start; it is refused with the flag's words.
 - SFTP under `--fsync always` (and the default): a CLOSE and a SETSTAT of the times are synced by one sync made for
   all of them under way (a syncfs) and answered once it is done, where each synced its own file and folder (3 fsyncs a
   file through rclone, 7 for 1,000 files now). A wait for the group sync covers a change another shard made too, so

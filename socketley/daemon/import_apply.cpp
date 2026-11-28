@@ -29,6 +29,24 @@ std::string import_field_refusal(const runtime_instance& rt, const runtime_confi
             if (named("dkim_selector", cfg.mail_selector) && !field_rule::dkim_selector(cfg.mail_selector))
                 return "\"dkim_selector\": requires a name of lower-case letters, digits and hyphens\n";
             break;
+        case runtime_storage:
+        {
+            // The network drives' ports, as their flags take them; a value the flag refuses failed only at the start.
+            const std::pair<const char*, const std::string*> ports[] = {
+                {"nfs", &cfg.storage_nfs}, {"sftp", &cfg.storage_sftp}, {"ftp", &cfg.storage_ftp}, {"ftps", &cfg.storage_ftps}};
+            if (named("smb", cfg.storage_smb) && !field_rule::smb_port(cfg.storage_smb))
+                return "\"smb\": requires a port from 1 to 65535, an address:port or quic, such as 445, 192.168.1.10:445, "
+                       "[fd00::10]:445 or 445,quic, and takes ,seal to seal every session\n";
+            for (const auto& [key, v] : ports)
+                if (named(key, *v) && !field_rule::drive_port(*v))
+                    return std::string("\"") + key + "\": requires a port from 1 to 65535 or an address:port, such as "
+                           "192.168.1.10:2049 or [fd00::10]:2049\n";
+            if (named("clamav", cfg.storage_clamav) && !field_rule::clamd(cfg.storage_clamav))
+                return "\"clamav\": requires clamd's host:port, such as 127.0.0.1:3310, or its socket's path\n";
+            if (named("shares", cfg.storage_shares) && !field_rule::share_file(cfg.storage_shares))
+                return "\"shares\": requires the absolute path of a share file, such as /etc/socketley/shares\n";
+            break;
+        }
         default:
             break;
     }

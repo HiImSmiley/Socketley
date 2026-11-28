@@ -141,6 +141,13 @@ bool index_name(std::string_view v);
 bool fallback_page(std::string_view v);
 // A DKIM selector: a DNS label of lower-case letters, digits and hyphens.
 bool dkim_selector(std::string_view v);
+// A network drive's port (--smb, which also takes quic and seal; --nfs, --sftp, --ftp, --ftps): a port or address:port.
+bool smb_port(std::string_view v);
+bool drive_port(std::string_view v);
+// A clamd: host:port, or its socket's absolute path (--clamav).
+bool clamd(std::string_view v);
+// A share file: an absolute path (--shares).
+bool share_file(std::string_view v);
 }   // namespace field_rule
 
 // Mode parsing helpers
