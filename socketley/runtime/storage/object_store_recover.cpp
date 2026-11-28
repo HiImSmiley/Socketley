@@ -26,6 +26,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include "lifecycle.h"
@@ -686,6 +687,10 @@ bool object_store::open(std::string& err, recovery_report* report)
         err = "cannot open " + m_opts.dir + ": " + errstr(errno);
         return false;
     }
+    // FUSE passes syncfs on only to a server that asks for it, and is otherwise silent about it (LazyFS 0.3.1): there
+    // the group syncs would sync nothing, so every change syncs its own files instead.
+    if (struct statfs sf{}; ::fstatfs(m_root_fd, &sf) == 0 && static_cast<unsigned long>(sf.f_type) == 0x65735546ul)
+        m_syncfs_covers = false;
 
     // Before anything below reads or removes what another process may still be writing.
     if (!lock_shard(err))

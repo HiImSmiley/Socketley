@@ -790,6 +790,9 @@ public:
     // waits for, made for all of them together.
     virtual bool names_until_flush() const { return false; }
     virtual void sync_names(std::function<void(fs_err)> cb) { cb(fs_err::ok); }
+    // Whether a close that commits waits for one sync made for many (sync_names) instead of syncing its own file: a
+    // backing whose commits are synced at all, the answer still waiting for the disk.
+    virtual bool closes_share_syncs() const { return false; }
     // Calls `sink` with every change of a key of `s`'s bucket below `folder` ("" the bucket's root, else ending in '/'):
     // its children's, or with `tree` every key's below it, whichever shard or protocol made it, until the id it
     // returns is given to unwatch; 0 when nothing is watched, which a refusal is without `ready`. `ready` runs once a

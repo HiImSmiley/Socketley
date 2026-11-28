@@ -681,7 +681,24 @@ void session::do_close(const req_ptr& q)
         if (*alive)
             status_of(q, e);
     };
-    if (s.st && s.dirty)
+    if (s.st && s.dirty && m_store.closes_share_syncs())
+    {
+        // Committed without its own syncs, then answered once a sync begun after it is done, which every close then
+        // under way waits for too (persist::group_sync): on the disk before the answer, as --fsync always has it, and
+        // one syncfs for many small files where each had its file's and its folder's fsync.
+        s.st->commit_visible([this, alive, closed](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+            {
+                closed(e);
+                return;
+            }
+            m_store.sync_names(closed);
+        });
+    }
+    else if (s.st && s.dirty)
         s.st->commit(closed);
     else
         closed(fs::fs_err::ok);

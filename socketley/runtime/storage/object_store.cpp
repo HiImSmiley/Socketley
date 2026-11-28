@@ -1389,6 +1389,9 @@ void object_store::restore_folder_time(std::string_view bucket_name, std::string
 
 void object_store::sync_names(std::function<void(st)> cb)
 {
+    // A sync begun from now: the change waited for may be another shard's (a commit its owner made and answered), in
+    // no count here, and one syncfs covers the file system every shard writes to.
+    m_names.changed();
     m_names.when_synced([cb = std::move(cb)](bool ok) { cb(ok ? st::ok : st::io_error); });
 }
 

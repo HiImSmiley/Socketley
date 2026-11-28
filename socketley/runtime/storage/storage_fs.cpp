@@ -5390,11 +5390,20 @@ void storage_backing::set_times(const fs::who& w, const fs::share& s, std::strin
     ch.what  = header_change::kind::times;
     ch.value = times_change_value(t);
     ch.who   = m_run.origin_of(*c);
+    // An SFTP client's SETSTAT (rclone's after every upload) shares the sync its close waited for: written without its
+    // own fsync, answered once a group sync begun after it is done (closes_share_syncs) -- still on the disk first.
+    const bool grouped = w.protocol == "sftp" && closes_share_syncs();
+    ch.who.until_flush = grouped;
     m_run.m_store.change_header(s.bucket, key, {}, std::move(ch),
-        [this, w, s, key, t, live, cb](st r, std::string)
+        [this, w, s, key, t, live, grouped, cb](st r, std::string)
     {
         if (r == st::ok)
             m_run.fs_folder_touched(s.bucket, key, w.parent_lease, fs::break_cause::setinfo, fs::break_proto_of(w.protocol));
+        if (r == st::ok && grouped)
+        {
+            sync_names(cb);
+            return;
+        }
         // A file made here and not committed yet has no object for the header: its staging holds the times.
         if (live && r == st::no_such_key)
             cb(fs::fs_err::ok);
@@ -6419,7 +6428,14 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
 
 bool storage_backing::names_until_flush() const
 {
-    return m_run.m_owner.get_fsync().empty();
+    return m_run.m_owner.get_fsync().empty() && m_run.m_store.syncfs_covers();
+}
+
+bool storage_backing::closes_share_syncs() const
+{
+    // --fsync interval or never syncs no commit, and a close waits for none; where one syncfs covers nothing (FUSE),
+    // each close syncs its own file.
+    return !m_run.m_io.relaxed() && m_run.m_store.syncfs_covers();
 }
 
 void storage_backing::sync_names(std::function<void(fs::fs_err)> cb)

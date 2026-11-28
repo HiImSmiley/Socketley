@@ -14,6 +14,7 @@
 #   * --fsync always taking the new way
 #   * a crash before the FLUSH leaving a store that does not start or list, or a file half there
 #   * a file made and FLUSHed not there after the crash
+#   * on FUSE, whose syncfs may sync nothing (LazyFS), the names left to a group all the same
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -99,30 +100,38 @@ print("done")
 PYTHON
 }
 
-# ── the default: twenty names changed, none synced before its answer; a FLUSH waits for the group sync ──
-f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
-ops a names >/dev/null
-f1=$(stat_of smbnames fsyncs); u1=$(stat_of smbnames names_unsynced)
-check "ten CREATEs closed, five renames and five delete-on-closes: no fsync before their answers" "$((f1 - f0))" 0
-check "each of them left its syncs to the group (names_unsynced)" "$(( u1 - u0 >= 20 ? 1 : 0 ))" 1
-check "and they are what they became" "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=a-" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | tr '\n' ' ')" \
-    "a-moved-0 a-moved-1 a-moved-2 a-moved-3 a-moved-4 "
-f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
-ops a eas >/dev/null
-check "five EAs set: no fsync before their answers" "$(( $(stat_of smbnames fsyncs) - f0 ))" 0
-check "each left its sync to the group" "$(( $(stat_of smbnames names_unsynced) - u0 >= 5 ? 1 : 0 ))" 1
-check "and the header has it" "$(s3 "$ANN" -I "$U/fotos/a-moved-3" | tr -d '\r' | sed -n 's/^x-amz-meta-k3: //Ip')" v3
-s0=$(stat_of smbnames names_syncs)
-ops a flush >/dev/null
-check "a FLUSH after them waits for a group sync" "$(( $(stat_of smbnames names_syncs) > s0 ? 1 : 0 ))" 1
-sleep 1
-s1=$(stat_of smbnames names_syncs)
-ops b names >/dev/null
-# Begun 5 ms after the first change; done once the syncfs is, which a busy disk takes its time over: within 0.9 s,
-# short of the second a sweep would take.
-got=0
-for _ in $(seq 1 9); do sleep 0.1; [ "$(stat_of smbnames names_syncs)" -gt "$s1" ] && { got=1; break; }; done
-check "and without a FLUSH the group-commit window makes one, short of a second" "$got" 1
+if [ -z "$LZPID" ]; then
+    # ── the default: twenty names changed, none synced before its answer; a FLUSH waits for the group sync ──
+    f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
+    ops a names >/dev/null
+    f1=$(stat_of smbnames fsyncs); u1=$(stat_of smbnames names_unsynced)
+    check "ten CREATEs closed, five renames and five delete-on-closes: no fsync before their answers" "$((f1 - f0))" 0
+    check "each of them left its syncs to the group (names_unsynced)" "$(( u1 - u0 >= 20 ? 1 : 0 ))" 1
+    check "and they are what they became" "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=a-" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' | tr '\n' ' ')" \
+        "a-moved-0 a-moved-1 a-moved-2 a-moved-3 a-moved-4 "
+    f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
+    ops a eas >/dev/null
+    check "five EAs set: no fsync before their answers" "$(( $(stat_of smbnames fsyncs) - f0 ))" 0
+    check "each left its sync to the group" "$(( $(stat_of smbnames names_unsynced) - u0 >= 5 ? 1 : 0 ))" 1
+    check "and the header has it" "$(s3 "$ANN" -I "$U/fotos/a-moved-3" | tr -d '\r' | sed -n 's/^x-amz-meta-k3: //Ip')" v3
+    s0=$(stat_of smbnames names_syncs)
+    ops a flush >/dev/null
+    check "a FLUSH after them waits for a group sync" "$(( $(stat_of smbnames names_syncs) > s0 ? 1 : 0 ))" 1
+    sleep 1
+    s1=$(stat_of smbnames names_syncs)
+    ops b names >/dev/null
+    # Begun 5 ms after the first change; done once the syncfs is, which a busy disk takes its time over: within 0.9 s,
+    # short of the second a sweep would take.
+    got=0
+    for _ in $(seq 1 9); do sleep 0.1; [ "$(stat_of smbnames names_syncs)" -gt "$s1" ] && { got=1; break; }; done
+    check "and without a FLUSH the group-commit window makes one, short of a second" "$got" 1
+else
+    # FUSE (LazyFS 0.3.1) takes syncfs as nothing: there the names are synced before their answers, as with
+    # --fsync always, and no group stands in for them.
+    f0=$(stat_of smbnames fsyncs); u0=$(stat_of smbnames names_unsynced)
+    ops a names >/dev/null
+    check "on FUSE each name is synced before its answer" "$(( $(stat_of smbnames fsyncs) - f0 >= 20 ? 1 : 0 ))" 1
+fi
 
 # ── a crash after a CREATE with no FLUSH, and after one with a FLUSH ──
 crash() {

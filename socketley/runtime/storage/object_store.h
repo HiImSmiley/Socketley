@@ -1252,6 +1252,8 @@ public:
     // done. Calls while one runs wait for the next, together. The runtime runs one a few milliseconds after the first
     // such change (its group-commit window), so a crash of the machine loses those milliseconds at most.
     void sync_names(std::function<void(st)> cb);
+    // Whether one syncfs makes what this store wrote durable: not on FUSE, which may take syncfs as nothing.
+    bool syncfs_covers() const { return m_syncfs_covers; }
     bool names_unsynced() const { return m_names.pending(); }
     // A change left its syncs to sync_names; the sweep is woken for the group sync that makes them within a second.
     void names_unsynced_now()
@@ -1630,6 +1632,7 @@ private:
     file_io*      m_io;
     store_options m_opts;
     int           m_root_fd{-1};
+    bool          m_syncfs_covers{true};
     // An exclusive flock on .lock.<shard>, holding the shard count, from open until close has written or declined the marker.
     int           m_lock_fd{-1};
     std::map<std::string, std::unique_ptr<bucket>, std::less<>> m_buckets;

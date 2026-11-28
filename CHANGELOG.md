@@ -221,6 +221,11 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- SFTP under `--fsync always` (and the default): a CLOSE and a SETSTAT of the times are synced by one sync made for
+  all of them under way (a syncfs) and answered once it is done, where each synced its own file and folder (3 fsyncs a
+  file through rclone, 7 for 1,000 files now). A wait for the group sync covers a change another shard made too, so
+  an SMB FLUSH after a rename on another shard is synced as promised. On FUSE, which may take a syncfs as nothing,
+  the store syncs every change's own files instead.
 - SMB: a directory lease is broken when a child's EndOfFile is set, at the SET_INFO, not when the file's commit comes
   a second or a close later, which broke it again after the client had taken a new one (smbtorture
   smb2.dirlease.seteof, red or green by timing). A change's ParentLeaseKey spares the folder's lease of that key

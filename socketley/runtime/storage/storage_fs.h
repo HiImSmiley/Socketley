@@ -132,6 +132,7 @@ public:
     uint64_t max_file_bytes() const override;
     bool names_until_flush() const override;
     void sync_names(std::function<void(fs::fs_err)> cb) override;
+    bool closes_share_syncs() const override;
     uint64_t watch(const fs::who& w, const fs::share& s, std::string folder, bool tree,
                    std::function<void(const fs::key_change&)> sink, std::function<void()> ready) override;
     void unwatch(uint64_t id) override;
