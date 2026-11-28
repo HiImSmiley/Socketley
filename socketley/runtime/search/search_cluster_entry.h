@@ -11,12 +11,10 @@
 namespace socketley::search
 {
 
-// Whether a node may give a task its uid now: a follower never, a leader once its host has applied through its term's
-// no-op, since the uids of what the last leader appended are known only from those entries.
-inline bool leader_names_tasks(const raft::node& n, raft::index_t applied)
-{
-    return n.current_role() == raft::role::leader && applied >= n.term_start();
-}
+// The uid a leader gives its next task, nothing on a node that does not lead: `next`, as its applied entries leave it,
+// raised past every task the entries before its term's no-op name and its host has not applied (`applied`), and past
+// the snapshot's last task where those are compacted, since all of them commit before anything it proposes.
+std::optional<uint64_t> leader_next_uid(const raft::node& n, raft::index_t applied, uint64_t next);
 
 struct cluster_entry
 {

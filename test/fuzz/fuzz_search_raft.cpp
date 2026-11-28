@@ -9,7 +9,7 @@
 //      it, stepped, as cluster_receive does once the key matched (a node with the key may still be wrong or old)
 //   5  the next bytes are a committed entry's data, read as a node reads one
 //   6  the leader enqueues a task as search_run::enqueue does: its uid the next one the leader's applied entries leave,
-//      and only where leader_names_tasks says it may
+//      raised by leader_next_uid past the entries it took over and has not applied
 //
 // Properties checked, beyond "did it crash":
 //   * a node's committed entries never change: an index committed once holds the same term and data at every later
@@ -232,9 +232,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         {
             raft::node* l = c.leader();
             const size_t k = c.slot_of(l);
-            if (!l || !socketley::search::leader_names_tasks(*l, c.applied[k]))
+            const auto next = l ? socketley::search::leader_next_uid(*l, c.applied[k], c.next_task[k]) : std::nullopt;
+            if (!next)
                 break;
             cluster_entry e;
+            c.next_task[k] = *next;
             e.uid = c.next_task[k]++;
             e.type = "documentAdditionOrUpdate";
             e.index_uid = "i";

@@ -1,5 +1,6 @@
 #include "search_cluster_entry.h"
 
+#include <algorithm>
 #include <charconv>
 
 #include "../../shared/json/json_doc.h"
@@ -65,6 +66,29 @@ bool read_cluster_entry(std::string_view data, cluster_entry& out)
     if (const jvalue* d = value_at(v, "details"); d && d->k == jvalue::kind::object)
         write_json(out.details, *d);
     return true;
+}
+
+std::optional<uint64_t> leader_next_uid(const raft::node& n, raft::index_t applied, uint64_t next)
+{
+    if (n.current_role() != raft::role::leader)
+        return std::nullopt;
+    raft::index_t from = applied + 1;
+    if (from < n.first_index())
+    {
+        // search_nodes' snapshot: {"uid":<its last task>,"keys":...,"meta":...}.
+        jvalue v;
+        uint64_t last = 0;
+        if (json::json_reader(n.current_snapshot().data, json::json_policy{16, true, false, false}).document(v))
+            if (const jvalue* u = value_at(v, "uid"); u && u->k == jvalue::kind::number)
+                std::from_chars(u->s.data(), u->s.data() + u->s.size(), last);
+        next = std::max(next, last + 1);
+        from = n.first_index();
+    }
+    for (raft::index_t i = from; i < n.term_start(); ++i)
+        if (const raft::entry* e = n.entry_at(i); e && e->type == raft::entry_type::normal && !e->data.empty())
+            if (cluster_entry ce; read_cluster_entry(e->data, ce) && !ce.keys && !ce.meta)
+                next = std::max(next, ce.uid + 1);
+    return next;
 }
 
 }   // namespace socketley::search

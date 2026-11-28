@@ -706,6 +706,8 @@ private:
         socketley::raft::ready pending;
         socketley::raft::index_t applied{0};
         uint64_t applied_uid{0};
+        // The term whose leader's uids are past every entry it took over (leader_next_uid), zero for none yet.
+        socketley::raft::term_t uids_term{0};
         socketley::raft::soft_state soft;
         std::map<socketley::raft::index_t, uint64_t> held;   // a proposal not yet committed -> its task
         io_request tick_req{};

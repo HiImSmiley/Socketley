@@ -420,18 +420,13 @@ api_index* search_run::find_index(const std::string& uid)
 
 search_run::response search_run::enqueue(task t, int status)
 {
-    // A new leader names no task until it has applied what the last one appended: their uids are in those entries.
-    if (m_cluster && !m_cluster_local && m_cluster->node->current_role() == socketley::raft::role::leader &&
-        !leader_names_tasks(*m_cluster->node, m_cluster->applied))
-    {
-        response r;
-        r.status = 503;
-        r.body = api_fail("internal", "This node has just become the cluster's leader and is applying what the last "
-                                      "one wrote; try again in a moment.")
-                     .json();
-        r.extra = "Retry-After: 1\r\n";
-        return r;
-    }
+    // A new leader's first task takes a uid past those of the entries it took over, which run before it wherever it runs.
+    if (m_cluster && !m_cluster_local && m_cluster->uids_term != m_cluster->node->term())
+        if (const auto next = leader_next_uid(*m_cluster->node, m_cluster->applied, m_next_task))
+        {
+            m_next_task = *next;
+            m_cluster->uids_term = m_cluster->node->term();
+        }
     t.uid = m_next_task++;
     t.enqueued_ns = now_ns();
     if (t.details.empty())
