@@ -484,6 +484,8 @@ private:
         size_t at{0};
         std::vector<std::string> answers;
         file_id last_id{related_id};
+        // The message being taken is related to the one before it.
+        bool related{false};
         uint64_t last_session{0};
         uint32_t last_tree{0};
         // What the related messages after it are answered (MS-SMB2 3.3.5.2.7.2, as Samba does): a CREATE's failure, or
@@ -580,6 +582,9 @@ private:
         std::string done_body;
         // The rest of a related compound, which waits for this one's answer (MS-SMB2 3.3.5.2.7.2).
         std::function<void()> after;
+        // A wait with no interim answer (a rename held by a lease break, as Windows holds one): its answer goes in its
+        // frame as a request's own does, once it comes, CANCEL and the session's end reaching it as any other's.
+        std::function<void(uint32_t, std::string)> answer_now;
         // A CHANGE_NOTIFY waiting for changes, which its open's CLOSE ends with STATUS_NOTIFY_CLEANUP.
         bool notify{false};
         // A READ of a named pipe with nothing in it, answered once the pipe has an answer (its length the most it

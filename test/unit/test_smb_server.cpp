@@ -590,6 +590,37 @@ struct client
         return names;
     }
 
+    // A request whose answer is not looked for: what the server sends meanwhile is left in `sent`.
+    void take_only(cmd c, const std::string& body)
+    {
+        std::string m = request(c, body, session, tree);
+        if (!keys.signing.empty())
+            ::socketley::storage::smb::sign(dialect, signing, keys.signing, m);
+        sent.clear();
+        conn->take(m);
+    }
+
+    std::string rename_body(const file_id& id, const std::string& to, bool replace)
+    {
+        const std::string n = u16(to);
+        std::string info;
+        info += static_cast<char>(replace ? 1 : 0);
+        info += std::string(7, '\0');
+        p64(info, 0);
+        p32(info, static_cast<uint32_t>(n.size()));
+        info += n;
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_rename);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += id_bytes(id);
+        return b + info;
+    }
+
     uint32_t rename(const file_id& id, const std::string& to, bool replace)
     {
         const std::string n = u16(to);
@@ -2789,7 +2820,10 @@ TEST_CASE("a rename breaks the other leases' handles as it is taken, before its 
     REQUIRE(h.status == status::success);
     a.store.hold_commits = true;
     b.sent.clear();
-    CHECK(a.rename(fa, "moved.txt", false) == status::pending);
+    // It waits for the break with no interim answer, as Windows' rename does (smbtorture
+    // smb2.compound_async.rename_non_compound_no_async).
+    a.take_only(cmd::set_info, a.rename_body(fa, "moved.txt", false));
+    CHECK(a.sent.empty());
     a.store.wake();
     const auto breaks = breaks_in(b.sent);
     REQUIRE(breaks.size() == 1);

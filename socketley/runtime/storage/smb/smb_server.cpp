@@ -582,7 +582,9 @@ fs::who connection::who_of(const open& o)
 connection::open* connection::find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id,
                                         uint32_t tree_id)
 {
-    const file_id want = id == related_id ? w->last_id : id;
+    // A related request names the file the one before it opened, whatever FileId it carries (MS-SMB2 3.3.5.2.7.2:
+    // the server MUST use the previous operation's; smbtorture smb2.compound_async.getinfo_middle sends {~0, 0}).
+    const file_id want = (w->related && w->last_id != related_id) || id == related_id ? w->last_id : id;
     open* o = open_of(want.volatile_id);
     if (!o || o->id.persistent != want.persistent || o->session != session_id || o->tree != tree_id)
         return nullptr;
@@ -1245,6 +1247,7 @@ void connection::next(const std::shared_ptr<work>& w)
     }
     else
         w->last_id = related_id;
+    w->related = related;
     w->last_session = h.session_id;
     w->last_tree    = h.tree_id;
     // Work against the store waits while the listener's connections have as much under way as the store can ask its
@@ -1677,6 +1680,14 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
     const auto it = m_pending.find(aid);
     if (it == m_pending.end())
         return;
+    // A wait that sent no interim answer is answered as the request it is, in its frame.
+    if (it->second.answer_now)
+    {
+        auto now = std::move(it->second.answer_now);
+        m_pending.erase(it);
+        now(st, std::move(body));
+        return;
+    }
     if (it->second.interim_out)
         count_answer(it->second.req.command, st);
     if (!it->second.interim_out)
@@ -7567,7 +7578,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             }
             // A folder's rename moves every key under it, which the backing does key by key; it has nothing to commit.
             const fs::share share = *sh;
-            // A folder's rename waits for the handles clients cache under it, answered PENDING meanwhile and asked
+            // A folder's rename waits for the handles clients cache under it, with no interim answer meanwhile, asked
             // again, under its async id, each time a lease changes.
             auto attempt = std::make_shared<std::function<void(uint64_t)>>();
             std::weak_ptr<std::function<void(uint64_t)>> again = attempt;
@@ -7605,15 +7616,16 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                             }
                             return;
                         }
+                        // It waits for the break with no interim answer, as Windows' rename does (smbtorture
+                        // smb2.compound_async.rename_*): its answer, and a compound's rest, go once it is made.
                         const uint64_t id = m_next_async++;
                         waiting wt;
                         wt.req = h;
                         wt.sealed = w->sealed;
+                        wt.channel = w->channel;
                         wt.retry = keep;
+                        wt.answer_now = [r](uint32_t st, std::string body) { r(st, std::move(body)); };
                         m_pending.emplace(id, std::move(wt));
-                        w->async_id = id;
-                        w->went_async.push_back(id);
-                        r(status::pending, {});
                         return;
                     }
                     // Committed before the move, so the next write stages from the new name.
