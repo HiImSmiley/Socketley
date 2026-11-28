@@ -37041,6 +37041,18 @@ cache to be given up, at most 35 seconds, as Windows waits for a break; a client
 TRANSPORT_CAPABILITIES is not answered, so a client signs on a QUIC connection as it would on TCP, whatever QUIC
 already protects.
 .PP
+.B "Linux's cifs drops READ answers under signing after a copy_range."
+With signing (the default, and required), cifs.ko verifies the signature of a READ answer that follows a
+server-side copy into the same file
+.RB ( copy_file_range ,
+FSCTL_SRV_COPYCHUNK_WRITE) as wrong and drops it ("sign fail cmd 0x8"), and the program sees an I/O error;
+xfstests generic/075 and generic/112 show it. Samba with server signing = required is answered the same way, so
+it is the client's. With
+.B seal
+(encryption,
+.BR "mount \-t cifs \-o seal" )
+it does not happen, and that is what a Linux client should mount with.
+.PP
 .B "Persistent handles live on one node."
 A continuously available share keeps its handles through a worker's restart on the node that holds them
 .RI ( <dir>/.fs/handles.<shard> );
