@@ -1304,7 +1304,14 @@ bool proxy_supervisor::send_direct(uint64_t ticket, std::string_view payload)
     std::string f = worker_proto::frame(worker_proto::frame_type::chan_req,
                                         worker_proto::encode_chan_request(ticket, m_placeholder->get_name(), payload));
     const size_t cap = owed_cap(f.size());
-    return write_frame(std::move(f), cap);
+    // A frame that did not go out is owed no answer: the slot left taken told every later command the child was busy,
+    // its replacement included.
+    if (!write_frame(std::move(f), cap))
+    {
+        m_direct_ticket = 0;
+        return false;
+    }
+    return true;
 }
 
 bool proxy_supervisor::await_direct(uint64_t ticket,

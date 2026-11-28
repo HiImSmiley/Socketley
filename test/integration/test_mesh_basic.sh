@@ -321,7 +321,7 @@ if [ -n "$WPID" ]; then
     # The worker that came back holds them once the coordination's netmap is in, a moment after it runs.
     for _ in $(seq 1 100); do [ "$(wg_dump sl-a "$BIN" a | awk '{print $1, $4}' | sort)" = "$peers_before" ] && break; sleep 0.1; done
     check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg_dump sl-a "$BIN" a | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
-        "$peers_before / $(wg_dump sl-a "$BIN" a 2>&1 | awk '{print $1, $4}')"
+        "$peers_before / $(wg_dump sl-a "$BIN" a 2>&1 | awk '{print $1, $4}'); $("$BIN" a wireguard 2>&1; echo "rc $?")"
     touch "$TMPB/go"
     wait "$HELD" 2>/dev/null
     check "a TCP connection open before the worker died carries data after" '[ "$(cat "$TMPB/held.out")" = same ]' "$(cat "$TMPB/held.out")"
