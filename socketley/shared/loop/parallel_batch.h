@@ -1,9 +1,10 @@
 #pragma once
 // A batch of independent jobs spread over a few threads: run(n, fn) calls fn(i, lane) for every i below n, the caller
-// working on them too, and returns once all are done. Each lane is one thread, the caller's lane 0, so a job may use
-// what belongs to its lane (an OpenSSL context) without a lock. Meant for work that is short and many (a burst of
-// packets to seal or open), where starting threads for it would cost more than the work: the workers wait between
-// batches on a condition variable.
+// working on them too, and returns once all are done; each lane is one thread, the caller's lane 0.
+// Not hash_pool.h, which runs ordered streams of work on whichever thread is free and answers the loop later by an
+// eventfd: this is fork-join inside one step of the loop, a few microseconds and no allocation a job, and its lane is
+// the thread, so what belongs to a lane (an OpenSSL context) needs no lock. The workers sleep between batches on a
+// condition variable.
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -12,7 +13,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-
 
 namespace socketley
 {

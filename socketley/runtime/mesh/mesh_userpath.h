@@ -19,7 +19,7 @@
 #include "../../shared/net/udp_gso.h"
 #include "../../shared/net/wg_netlink.h"
 #include "../../shared/net/wireguard.h"
-#include "../../shared/util/parallel_batch.h"
+#include "../../shared/loop/parallel_batch.h"
 
 namespace socketley::mesh
 {

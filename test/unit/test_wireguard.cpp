@@ -436,7 +436,7 @@ TEST_CASE("wireguard: the handshake and a transport message byte for byte agains
 
 #include <atomic>
 
-#include "shared/util/parallel_batch.h"
+#include "shared/loop/parallel_batch.h"
 
 TEST_CASE("parallel_batch: every job once, on lanes that exist, batch after batch")
 {
