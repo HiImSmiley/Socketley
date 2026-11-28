@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <charconv>
 #include <ctime>
+#include <map>
+#include <set>
 
 #include "stream_instance.h"
 #include "stream_partitioner.h"
@@ -802,10 +804,32 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
     const topic_meta* t = m_run.m_topics.find(topic);
     if (!t || t->internal || !may(acl_op::describe, acl_resource::topic, topic))
         return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})", type);
+    // A partition as the REST Proxy writes one: its leader and its replicas.
+    const auto partition_json = [&](size_t p) {
+        const int32_t b = m_run.leader_broker(t->owners[p]);
+        return "{\"partition\":" + std::to_string(p) + ",\"leader\":" + std::to_string(b) + ",\"replicas\":[{\"broker\":" +
+               std::to_string(b) + ",\"leader\":true,\"in_sync\":true}]}";
+    };
+    // GET /topics/<t>/partitions: every partition, as the REST Proxy lists them.
+    if (rest == "/partitions")
+    {
+        if (rq.method != "GET")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})", type);
+        std::string body = "[";
+        for (size_t p = 0; p < t->owners.size(); ++p)
+            body += (p ? "," : "") + partition_json(p);
+        return respond(c, 200, body + "]", type);
+    }
     int32_t fixed = -1;
+    bool offsets = false;
     if (rest.starts_with("/partitions/"))
     {
-        const std::string_view p = rest.substr(12);
+        std::string_view p = rest.substr(12);
+        if (p.ends_with("/offsets"))
+        {
+            p.remove_suffix(8);
+            offsets = true;
+        }
         int32_t v = -1;
         const auto [end, ec] = std::from_chars(p.data(), p.data() + p.size(), v);
         if (ec != std::errc() || end != p.data() + p.size() || v < 0 || static_cast<size_t>(v) >= t->owners.size())
@@ -815,13 +839,84 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
     }
     if (!rest.empty())
         return respond(c, 404, R"({"error_code":404,"message":"HTTP 404 Not Found"})", type);
+    // GET /topics/<t>/partitions/<p>: the one partition; .../offsets: its first offset and the next one to be written,
+    // asked of the shard that leads it.
+    if (fixed >= 0 && rq.method == "GET" && !offsets)
+        return respond(c, 200, partition_json(static_cast<size_t>(fixed)), type);
+    if (offsets)
+    {
+        if (rq.method != "GET")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})", type);
+        const auto answer_offsets = [this, type](const std::shared_ptr<wconn>& cc, int64_t begin, int64_t end) {
+            respond(cc, 200, "{\"beginning_offset\":" + std::to_string(begin) + ",\"end_offset\":" + std::to_string(end) + "}",
+                    type);
+        };
+        const uint32_t owner = m_run.shard_of_owner(t->owners[static_cast<size_t>(fixed)]);
+        if (owner == m_run.m_shard)
+        {
+            partition* local = m_run.local(topic, fixed);
+            if (!local || !local->log)
+                return respond(c, 404, R"({"error_code":40402,"message":"Partition not found."})", type);
+            return answer_offsets(c, local->log->start(), local->log->high_watermark());
+        }
+        std::weak_ptr<wconn> weak = c;
+        m_run.ask(owner, socketley::stream::command(verb::partitions),
+                  [this, weak, topic, fixed, type, answer_offsets](bool ok, std::string_view reply) {
+                      auto cc = weak.lock();
+                      if (!cc || cc->dead)
+                          return;
+                      const std::string head = topic + "\t" + std::to_string(fixed) + "\t";
+                      for (size_t at = 0; ok && at < reply.size();)
+                      {
+                          size_t nl = reply.find('\n', at);
+                          if (nl == std::string_view::npos)
+                              nl = reply.size();
+                          const std::string_view line = reply.substr(at, nl - at);
+                          at = nl + 1;
+                          if (!line.starts_with(head))
+                              continue;
+                          // topic, partition, shard, start, high watermark, ...
+                          std::vector<std::string_view> f;
+                          for (size_t a = 0; a <= line.size();)
+                          {
+                              size_t tab = line.find('\t', a);
+                              if (tab == std::string_view::npos)
+                                  tab = line.size();
+                              f.push_back(line.substr(a, tab - a));
+                              a = tab + 1;
+                          }
+                          int64_t b = -1, e = -1;
+                          if (f.size() > 4)
+                          {
+                              std::from_chars(f[3].data(), f[3].data() + f[3].size(), b);
+                              std::from_chars(f[4].data(), f[4].data() + f[4].size(), e);
+                          }
+                          if (b >= 0 && e >= 0)
+                              return answer_offsets(cc, b, e);
+                          break;
+                      }
+                      respond(cc, 503, R"({"error_code":50302,"message":"the partition's leader did not answer"})", type);
+                  });
+        return;
+    }
     if (rq.method == "GET")
     {
+        // Every setting the topic has in effect, its defaults among them, as the REST Proxy gives Kafka's (and as
+        // DescribeConfigs gives them here); then the stream's own settings beside them. A secret is not told.
         std::string body = "{\"name\":" + q(topic) + ",\"configs\":{";
         bool first = true;
+        std::set<std::string_view> told;
+        for (const auto& key : topic_config_keys())
+        {
+            if (config_is_secret(key.name))
+                continue;
+            body += (first ? "" : ",") + q(key.name) + ":" + q(config_value(*t, m_run.m_defaults, key));
+            first = false;
+            told.insert(key.name);
+        }
         for (const auto& [k, v] : t->configs)
         {
-            if (k == "inbox.secret")
+            if (config_is_secret(k) || told.contains(k))
                 continue;
             body += (first ? "" : ",") + q(k) + ":" + q(v);
             first = false;
@@ -829,8 +924,6 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
         body += "},\"partitions\":[";
         for (size_t p = 0; p < t->owners.size(); ++p)
         {
-            if (fixed >= 0 && static_cast<size_t>(fixed) != p)
-                continue;
             const int32_t b = m_run.leader_broker(t->owners[p]);
             body += std::string(body.back() == '[' ? "" : ",") + "{\"partition\":" + std::to_string(p) + ",\"leader\":" +
                     std::to_string(b) + ",\"replicas\":[{\"broker\":" + std::to_string(b) + ",\"leader\":true,\"in_sync\":true}]}";
@@ -1084,6 +1177,19 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
             for (const auto& [tp, next] : rc.pos)
                 if (next >= 0)
                     commits.emplace_back(tp.first, tp.second, next);
+        // Answered once every commit is in, so a client that commits and then asks its offsets reads what it committed:
+        // as Confluent's REST Proxy, whose commitOffsets commits synchronously and answers 200 with {"offsets":[]}
+        // (kafka-rest c975951357b3, v2/ConsumersResource.commitOffsets, v2/KafkaConsumerState.commitOffsets). A
+        // commit a shard refused, or did not answer within the channel's time, is an error, not that answer.
+        if (commits.empty())
+            return respond(c, 200, R"({"offsets":[]})", type);
+        struct waiting
+        {
+            size_t left;
+            bool failed{false};
+        };
+        auto left = std::make_shared<waiting>(waiting{commits.size()});
+        std::weak_ptr<wconn> weak = c;
         for (const auto& [t, p, off] : commits)
         {
             socketley::bytes::writer w(command_prefix);
@@ -1093,9 +1199,82 @@ void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request&
             w.u32(static_cast<uint32_t>(p));
             w.u64(static_cast<uint64_t>(off));
             w.bytes(std::string());
-            m_run.ask(m_run.m_shard, w.take(), [](bool, std::string_view) {});
+            m_run.ask(m_run.m_shard, w.take(), [this, weak, left, type](bool ok, std::string_view reply) {
+                left->failed = left->failed || !ok || reply.starts_with("error");
+                if (--left->left > 0)
+                    return;
+                if (auto cc = weak.lock(); cc && !cc->dead)
+                    respond(cc, left->failed ? 500 : 200,
+                            left->failed ? R"({"error_code":50002,"message":"the offsets were not committed"})"
+                                         : R"({"offsets":[]})",
+                            type);
+            });
         }
-        return respond(c, 200, "", type);
+        return;
+    }
+    // The group's committed offsets of the partitions a body names (GET with a body, as the REST Proxy has it), asked of
+    // the group's coordinator; -1001 for a partition with none.
+    if (rest == "/offsets" && rq.method == "GET")
+    {
+        const json::jvalue* list = has_body ? json::member(doc, "partitions") : nullptr;
+        if (!list || list->k != json::jvalue::kind::array)
+            return respond(c, 422, R"({"error_code":42201,"message":"the body names the partitions"})", type);
+        std::vector<std::pair<std::string, int32_t>> want;
+        for (const auto& o : list->items)
+        {
+            const std::string topic(json::string_of(o, "topic"));
+            const int64_t part = json::int_of(o, "partition", -1);
+            const topic_meta* tm = m_run.m_topics.find(topic);
+            if (!tm || part < 0 || static_cast<size_t>(part) >= tm->owners.size() ||
+                std::find(rc.topics.begin(), rc.topics.end(), topic) == rc.topics.end())
+                return respond(c, 422, R"({"error_code":42202,"message":"offsets are asked for partitions of a topic the instance subscribed"})", type);
+            want.emplace_back(topic, static_cast<int32_t>(part));
+        }
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::lag));
+        w.bytes(rc.group);
+        std::weak_ptr<wconn> weak = c;
+        m_run.ask(m_run.coordinator_shard(rc.group), w.take(),
+                  [this, weak, want = std::move(want), group = rc.group, type](bool ok, std::string_view reply) {
+                      auto cc = weak.lock();
+                      if (!cc || cc->dead)
+                          return;
+                      // group, topic, partition, committed, end: a line each.
+                      std::map<std::pair<std::string, int32_t>, int64_t> committed;
+                      for (size_t at = 0; ok && at < reply.size();)
+                      {
+                          size_t nl = reply.find('\n', at);
+                          if (nl == std::string_view::npos)
+                              nl = reply.size();
+                          const std::string_view line = reply.substr(at, nl - at);
+                          at = nl + 1;
+                          std::vector<std::string_view> f;
+                          for (size_t a = 0; a <= line.size();)
+                          {
+                              size_t tab = line.find('\t', a);
+                              if (tab == std::string_view::npos)
+                                  tab = line.size();
+                              f.push_back(line.substr(a, tab - a));
+                              a = tab + 1;
+                          }
+                          int32_t part = -1;
+                          int64_t off = -1;
+                          if (f.size() >= 4 && f[0] == group && std::from_chars(f[2].data(), f[2].data() + f[2].size(), part).ec ==
+                                  std::errc() && std::from_chars(f[3].data(), f[3].data() + f[3].size(), off).ec == std::errc())
+                              committed[{std::string(f[1]), part}] = off;
+                      }
+                      std::string body = "{\"offsets\":[";
+                      for (size_t i = 0; i < want.size(); ++i)
+                      {
+                          const auto it = committed.find(want[i]);
+                          body += std::string(i ? "," : "") + "{\"topic\":" + q(want[i].first) + ",\"partition\":" +
+                                  std::to_string(want[i].second) + ",\"offset\":" +
+                                  std::to_string(it == committed.end() || it->second < 0 ? -1001 : it->second) +
+                                  ",\"metadata\":\"\"}";
+                      }
+                      respond(cc, 200, body + "]}", type);
+                  });
+        return;
     }
     // Seeks: to given offsets, or to each named partition's beginning or end.
     if ((rest == "/positions" || rest == "/positions/beginning" || rest == "/positions/end") && rq.method == "POST")
@@ -1155,14 +1334,20 @@ void web_front::v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, s
                     one += v.empty() ? std::string("null") : q(socketley::base64::encode(v));
                 else
                 {
+                    // Any JSON value as the record's key or value, a string or a number too: a key produced as
+                    // "k0" is read back as "k0", not as the text "\"k0\"".
                     json::jvalue probe;
-                    one += !v.empty() && json::json_reader(v).document(probe) ? v : q(v);
+                    json::json_policy any;
+                    any.object_root = false;
+                    one += !v.empty() && json::json_reader(v, any).document(probe) ? v : q(v);
                 }
             };
             put(key);
             one += ",\"value\":";
             put(value);
-            one += ",\"partition\":" + std::to_string(p) + ",\"offset\":" + std::to_string(off) + "}";
+            // The record's time as well, which Karapace and Kafka's consumers give and no client is hurt by.
+            one += ",\"partition\":" + std::to_string(p) + ",\"offset\":" + std::to_string(off) + ",\"timestamp\":" +
+                   std::to_string(ts) + "}";
             g->body += one;
             g->bytes += one.size();
             g->first = false;
