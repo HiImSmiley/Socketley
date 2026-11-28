@@ -70,6 +70,10 @@ constexpr size_t cold_window = 4;
 // something to do (log::retain_due), and its size the moment a segment rolls.
 constexpr int64_t retain_every_ms = 30000;
 constexpr int64_t retention_tick_ms = 1000;
+// How often a log under --fsync always writes its recovery point (Kafka: log.flush.offset.checkpoint.interval.ms, 60
+// s): a start after a crash walks the headers alone of what lies below it, and reads with the CRC what came in the
+// last ten seconds at most.
+constexpr int64_t recovery_point_tick_ms = 10000;
 
 // The ACL operations that change what the stream holds or who may do what: their refusals go in the audit.
 bool changes_something(acl_op op)
@@ -884,6 +888,10 @@ void stream_run::tick()
         const bool retain = !m_hold_until_ms && now - m_last_retention_ms >= retention_tick_ms;
         if (retain)
             m_last_retention_ms = now;
+        // Not while an export holds the files: its copy has the recovery point its checkpoint wrote.
+        const bool recovery = !m_hold_until_ms && now - m_last_recovery_point_ms >= recovery_point_tick_ms;
+        if (recovery)
+            m_last_recovery_point_ms = now;
         // What stats gives of the partitions comes from here too: stats is asked every 250 ms (the worker's figures
         // to the daemon), and three walks of its own each time were the rest of W5's cost.
         walked w;
@@ -902,6 +910,8 @@ void stream_run::tick()
                     continue;
                 if (retain && p->log->retain_due(now))
                     p->log->retain(now);
+                if (recovery)
+                    p->log->advance_recovery_point();
                 const uint64_t bytes = p->log->bytes();
                 ++w.parts;
                 w.segments += p->log->segment_count();
