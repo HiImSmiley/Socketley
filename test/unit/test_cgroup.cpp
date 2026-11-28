@@ -97,6 +97,27 @@ TEST_CASE("the cgroup a process is in, and a runtime's directory")
     CHECK(cg::runtime_dir("a b/../c") == "rt-a_b_.._c");
 }
 
+TEST_CASE("the least memory.max from a process's cgroup up to the root")
+{
+    image img;
+    fs::create_directories(img.at("rt-bk/shard-0"));
+    // max below, a bound on the scope (svc) and a looser one above it on user.slice
+    img.put("rt-bk/shard-0/memory.max", "max\n");
+    img.put("rt-bk/memory.max", "max\n");
+    img.put("memory.max", "1073741824\n");
+    std::ofstream(img.mount / "user.slice/memory.max") << "4294967296\n";
+    CHECK(cg::memory_max_above(img.mount.string(), "/user.slice/svc/rt-bk/shard-0") == (1ull << 30));
+    // tighter below wins
+    img.put("rt-bk/memory.max", "536870912\n");
+    CHECK(cg::memory_max_above(img.mount.string(), "/user.slice/svc/rt-bk/shard-0") == (512ull << 20));
+    // none set anywhere: 0
+    img.put("rt-bk/memory.max", "max\n");
+    img.put("memory.max", "max\n");
+    std::ofstream(img.mount / "user.slice/memory.max") << "max\n";
+    CHECK(cg::memory_max_above(img.mount.string(), "/user.slice/svc/rt-bk/shard-0") == 0);
+    CHECK(cg::memory_max_above(img.mount.string(), "/") == 0);
+}
+
 TEST_CASE("a delegated cgroup: the daemon moves down, and its children get the controllers")
 {
     image img;

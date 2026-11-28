@@ -6,7 +6,9 @@
 #include <cerrno>
 #include <charconv>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <system_error>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -171,6 +173,50 @@ std::string runtime_dir(std::string_view name)
     for (unsigned char c : name)
         out += (std::isalnum(c) || c == '-' || c == '_' || c == '.') ? static_cast<char>(c) : '_';
     return out;
+}
+
+uint64_t memory_max_above(const std::string& mount, std::string_view own)
+{
+    uint64_t least = 0;
+    std::string at(own);
+    for (;;)
+    {
+        // The root has no memory.max of its own; each level below it may.
+        if (!at.empty() && at != "/")
+        {
+            std::string text;
+            if (FILE* f = std::fopen((mount + at + "/memory.max").c_str(), "re"))
+            {
+                char buf[64];
+                const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+                std::fclose(f);
+                text.assign(buf, n);
+            }
+            uint64_t v = 0;
+            const auto r = std::from_chars(text.data(), text.data() + text.size(), v);
+            if (r.ec == std::errc() && v > 0 && (least == 0 || v < least))
+                least = v;
+        }
+        const size_t slash = at.rfind('/');
+        if (slash == std::string::npos || at.size() <= 1)
+            break;
+        at.resize(slash);
+    }
+    return least;
+}
+
+uint64_t own_memory_max()
+{
+    std::string text;
+    if (FILE* f = std::fopen("/proc/self/cgroup", "re"))
+    {
+        char buf[4096];
+        const size_t n = std::fread(buf, 1, sizeof buf, f);
+        std::fclose(f);
+        text.assign(buf, n);
+    }
+    const std::string own = own_path(text);
+    return own.empty() ? 0 : memory_max_above("/sys/fs/cgroup", own);
 }
 
 std::string own_path(std::string_view text)
