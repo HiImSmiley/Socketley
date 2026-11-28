@@ -104,7 +104,8 @@ has "a runtime's state arrives through the local feed" \
     '"job":"socketley".*"value":\[[0-9.]+,"1"\]'
 until_has 'Q "/api/v1/query?query=up%7Bjob%3D%22socketley%22%7D"' '"1"\]' 30 || true
 has "the local feed has its own up" "$(Q '/api/v1/query?query=up%7Bjob%3D%22socketley%22%7D')" '"value":\[[0-9.]+,"1"\]'
-for i in 1 2 3 4 5; do printf 'SET k%s v\r\n' "$i" | nc -q0 127.0.0.1 "$PC" >/dev/null 2>&1; done
+# bash's own connection, not nc, which not every machine has (nor the same nc).
+for i in 1 2 3 4 5; do { exec 3<>"/dev/tcp/127.0.0.1/$PC" && printf 'SET k%s v\r\n' "$i" >&3 && exec 3>&-; } 2>/dev/null; done
 until_has 'F /api/v1/query "socketley_runtime_messages_total{name=\"c1\"}"' '"[1-9][0-9]*"\]' 40 || true
 has "a counter that moves is seen moving" "$(F /api/v1/query 'socketley_runtime_messages_total{name="c1"}')" '"[1-9][0-9]*"\]'
 S create cache c2 -p $((B+8)) -s >/dev/null
