@@ -437,6 +437,14 @@ std::vector<allowance> policy::inbound(const device& dst, const std::vector<devi
                         out.push_back({p, pr, {}});
                     continue;
                 }
+                if (!self && s == "*" && (m_net4.family || m_net6.family))
+                {
+                    for (const port_range& pr : t.ports)
+                        for (const ip_block* net : {&m_net4, &m_net6})
+                            if (net->family)
+                                out.push_back({*net, pr, {}});
+                    continue;
+                }
                 for (const device& d : all)
                 {
                     if (d.id == dst.id || !matches(s, d, ids))

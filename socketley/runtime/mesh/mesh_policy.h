@@ -71,6 +71,13 @@ public:
     // Whether any rule is in force: without a file every device reaches every other, as Tailscale's default.
     bool in_force() const { return m_in_force; }
 
+    // The network's own ranges: where they are set, a source of `*` lets in from them, a rule each, not from every
+    // device by its addresses, so a node joining changes no device's filter.
+    void set_network(const ip_block& v4, const ip_block& v6)
+    {
+        m_net4 = v4;
+        m_net6 = v6;
+    }
     // What `dst` lets in from the devices `all` and the prefixes the rules name.
     std::vector<allowance> inbound(const device& dst, const std::vector<device>& all, const identities& ids) const;
     // What a router lets through to `prefix`, a range behind it: the rules whose destination names addresses of it
@@ -146,6 +153,7 @@ private:
     std::vector<std::string> m_join;
     bool m_join_said{false};
     json::jvalue m_auto_approvers, m_ssh, m_node_attrs;
+    ip_block m_net4, m_net6;
 };
 
 // A protocol's number from its name (tcp, udp, sctp, icmp, ipv6-icmp) or its number; false for one that is neither.

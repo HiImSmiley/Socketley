@@ -184,6 +184,24 @@ TEST_CASE("whether one device reaches another is what the other's inbound lets i
     }
 }
 
+TEST_CASE("with the network's ranges set, a source of * is those ranges, so a device joining changes no filter")
+{
+    std::vector<device> all = devices();
+    policy p;
+    std::string why;
+    REQUIRE_MESSAGE(p.parse(R"({"acls": [{"action": "accept", "src": ["*"], "dst": ["tag:nas:443"]}]})", why), why);
+    p.set_network(ip("100.71.0.0/16"), ip("fd7a:115c:a1e0:1::/64"));
+    const auto in = p.inbound(all[0], all, ids());
+    REQUIRE(in.size() == 2);
+    CHECK(in[0].src.bits == 16);
+    CHECK(in[1].src.family == AF_INET6);
+    CHECK(in[0].ports.lo == 443);
+    all.push_back(dev(8, "new", "frank", {}, "100.71.0.8"));
+    CHECK(p.inbound(all[0], all, ids()).size() == 2);
+    CHECK(p.reaches(all.back(), all[0], all, ids()));
+    CHECK_FALSE(p.reaches(all[0], all.back(), all, ids()));
+}
+
 TEST_CASE("tests run before a policy is taken, and an explanation names the rule")
 {
     const std::vector<device>& all = devices();
