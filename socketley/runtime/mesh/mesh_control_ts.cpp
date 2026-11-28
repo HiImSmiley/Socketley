@@ -439,7 +439,7 @@ void control_run::ts_map(const std::shared_ptr<http::server_conn>& c, uint32_t s
     f.ts->owned[sid]->map = true;
     f.ts->map_sid = sid;
     f.ts->zstd = r.zstd;
-    f.ts->map_sent = false;
+    f.ts->map = {};
     ts_answer(c, sid, 200, "application/json", {}, false);
     hook_event(m_owner, "on_mesh_node", n->name, "online");
     m_netmap_due = true;
@@ -552,16 +552,12 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
         }
         a.peers.push_back(std::move(x));
     }
-    const std::string json = ts::encode(a);
-    const uint64_t hash = keyed_hash(json);
-    if (f.ts->map_sent && f.ts->map_size == json.size() && f.ts->map_hash == hash)
+    const std::string json = ts::encode_delta(a, f.ts->map);
+    if (json.empty())
     {
         ++m_c.netmaps_unchanged;
         return;
     }
-    f.ts->map_sent = true;
-    f.ts->map_size = json.size();
-    f.ts->map_hash = hash;
     f.ts->last_sent = now;
     h2::stream& st = *it->second->h2s;
     if (st.tx_off == st.tx.size())

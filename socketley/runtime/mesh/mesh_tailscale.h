@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "mesh_wire.h"
@@ -156,6 +157,18 @@ struct map_answer
 };
 // The whole map as JSON, and the keep-alive a stream is sent between maps.
 std::string encode(const map_answer& m);
+// What one client's map stream was last sent, part by part and a hash each, so the next map carries what changed.
+struct map_memory
+{
+    bool sent{false};
+    uint64_t self{0}, relays{0}, dns{0}, filter{0};
+    std::unordered_map<uint32_t, uint64_t> peers;
+    std::vector<std::string> users;
+};
+// The map for a client whose stream holds what `mem` says: the whole map the first time, then a delta map of what
+// changed (PeersChanged, PeersRemoved, and Node, DERPMap, DNSConfig, PacketFilter where they differ), as Tailscale's
+// own coordination sends; empty where nothing did. `mem` is moved to what the client holds after it.
+std::string encode_delta(const map_answer& m, map_memory& mem);
 std::string keep_alive();
 // One message of a map stream: its length in four bytes little-endian and the JSON, in a zstd frame where asked.
 void frame_map(std::string& out, std::string_view json, bool zstd);

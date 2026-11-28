@@ -1002,6 +1002,85 @@ TEST_CASE("Tailscale's key texts, and what a client registers and asks its map w
     CHECK_FALSE(m.zstd);
 }
 
+TEST_CASE("a Tailscale client's stream is sent the whole map once, then what changed as a delta map")
+{
+    ts::map_answer a;
+    a.domain = "home";
+    a.self.id = 3;
+    a.self.name = "box";
+    a.self.user = "ann";
+    REQUIRE(ip_block::parse("100.80.0.3", a.self.v4));
+    for (uint32_t id : {4u, 5u})
+    {
+        ts::map_node p;
+        p.id = id;
+        p.name = "p" + std::to_string(id);
+        p.user = "ann";
+        REQUIRE(ip_block::parse("100.80.0." + std::to_string(id), p.v4));
+        a.peers.push_back(p);
+    }
+    ts::map_memory mem;
+    const auto doc = [](const std::string& text) {
+        json::jvalue d;
+        REQUIRE(json::json_reader(text, {.max_depth = 12}).document(d));
+        return d;
+    };
+    json::jvalue d = doc(ts::encode_delta(a, mem));
+    REQUIRE(json::member(d, "Peers"));
+    CHECK(json::member(d, "Peers")->items.size() == 2);
+    CHECK(json::member(d, "Node"));
+    CHECK(json::member(d, "DERPMap"));
+    CHECK(json::member(d, "DNSConfig"));
+    CHECK(json::member(d, "PacketFilter"));
+    // The same map again is nothing to send.
+    CHECK(ts::encode_delta(a, mem).empty());
+
+    // A node joins: only it goes, as a changed peer, and no part that stayed.
+    ts::map_node q;
+    q.id = 6;
+    q.name = "p6";
+    q.user = "bob";
+    REQUIRE(ip_block::parse("100.80.0.6", q.v4));
+    a.peers.push_back(q);
+    d = doc(ts::encode_delta(a, mem));
+    CHECK_FALSE(json::member(d, "Peers"));
+    CHECK_FALSE(json::member(d, "Node"));
+    CHECK_FALSE(json::member(d, "DERPMap"));
+    CHECK_FALSE(json::member(d, "DNSConfig"));
+    CHECK_FALSE(json::member(d, "PacketFilter"));
+    REQUIRE(json::member(d, "PeersChanged"));
+    REQUIRE(json::member(d, "PeersChanged")->items.size() == 1);
+    CHECK(json::string_of(json::member(d, "PeersChanged")->items[0], "Name") == "p6.home.");
+    // Its user is one the client had not met, so that profile comes with it, and only that one.
+    REQUIRE(json::member(d, "UserProfiles"));
+    REQUIRE(json::member(d, "UserProfiles")->items.size() == 1);
+    CHECK(json::string_of(json::member(d, "UserProfiles")->items[0], "LoginName") == "bob");
+
+    // A peer moves its endpoint and another leaves: the one changed, the other removed by its number.
+    a.peers[0].endpoints = {"203.0.113.9:41641"};
+    a.peers.erase(a.peers.begin() + 1);
+    const std::string moved = ts::encode_delta(a, mem);
+    d = doc(moved);
+    REQUIRE(json::member(d, "PeersChanged"));
+    REQUIRE(json::member(d, "PeersChanged")->items.size() == 1);
+    CHECK(json::string_of(json::member(d, "PeersChanged")->items[0], "Name") == "p4.home.");
+    CHECK(moved.find("\"PeersRemoved\":[5]") != std::string::npos);
+    CHECK_FALSE(json::member(d, "UserProfiles"));
+
+    // The rules change: the filter goes again, the peers do not.
+    a.filtered = true;
+    d = doc(ts::encode_delta(a, mem));
+    CHECK(json::member(d, "PacketFilter"));
+    CHECK_FALSE(json::member(d, "PeersChanged"));
+
+    // A stream begun again is sent the whole map.
+    mem = {};
+    d = doc(ts::encode_delta(a, mem));
+    REQUIRE(json::member(d, "Peers"));
+    CHECK(json::member(d, "Peers")->items.size() == 2);
+    CHECK(json::member(d, "UserProfiles")->items.size() == 2);
+}
+
 TEST_CASE("a map for a Tailscale client is JSON with the node, its peers, the rules and the people")
 {
     ts::map_answer a;

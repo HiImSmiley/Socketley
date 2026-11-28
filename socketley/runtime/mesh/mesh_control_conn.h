@@ -38,10 +38,8 @@ struct ts_session
     uint32_t node_id{0};
     uint32_t map_sid{0};
     bool zstd{false};
-    // The map it was last sent, as its length and hash, and when it last heard anything on the stream.
-    uint64_t map_hash{0};
-    size_t map_size{0};
-    bool map_sent{false};
+    // What its map stream holds, so a change goes as a delta map; and when it last heard anything on the stream.
+    ts::map_memory map;
     int64_t last_sent{0};
     bool in_serve{false};
 };

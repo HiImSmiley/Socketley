@@ -7,7 +7,9 @@
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/zstd_frame.h"
 
+#include <algorithm>
 #include <ctime>
+#include <functional>
 
 namespace socketley::mesh::ts
 {
@@ -278,11 +280,18 @@ std::string encode(const register_answer& a)
     return o;
 }
 
-std::string encode(const map_answer& m)
+namespace
 {
-    std::string o = "{\"KeepAlive\":false,\"Node\":";
+
+// The parts of a map, each as the JSON value its field takes.
+void put_self(std::string& o, const map_answer& m)
+{
     put_node(o, m.self, m.domain, true);
-    o += ",\"DERPMap\":{\"Regions\":{";
+}
+
+void put_relays(std::string& o, const map_answer& m)
+{
+    o += "{\"Regions\":{";
     // The relays of one region side by side (the coordination sorts them so): one region, a node each.
     for (size_t i = 0; i < m.relays.size();)
     {
@@ -305,14 +314,13 @@ std::string encode(const map_answer& m)
             ++i;
         o += "]}";
     }
-    o += "},\"omitDefaultRegions\":true},\"Peers\":[";
-    for (size_t i = 0; i < m.peers.size(); ++i)
-    {
-        if (i)
-            o += ',';
-        put_node(o, m.peers[i], m.domain, false);
-    }
-    o += "],\"DNSConfig\":{\"Proxied\":true";
+    o += "},\"omitDefaultRegions\":true}";
+}
+
+// DNSConfig and Domain together, as one part.
+void put_dns(std::string& o, const map_answer& m)
+{
+    o += "\"DNSConfig\":{\"Proxied\":true";
     if (!m.domain.empty())
         put_list(o, "Domains", {m.domain});
     if (!m.records.empty())
@@ -328,7 +336,11 @@ std::string encode(const map_answer& m)
     }
     o += "},\"Domain\":";
     json::quote_into(o, m.domain);
-    o += ",\"PacketFilter\":[";
+}
+
+void put_filter(std::string& o, const map_answer& m)
+{
+    o += '[';
     if (!m.filtered)
         o += "{\"SrcIPs\":[\"*\"],\"DstPorts\":[{\"IP\":\"*\",\"Ports\":{\"First\":0,\"Last\":65535}}]}";
     else
@@ -348,16 +360,17 @@ std::string encode(const map_answer& m)
             o += '}';
         }
     }
-    o += "],\"UserProfiles\":[";
-    std::vector<std::string> users;
-    const auto seen = [&](const map_node& n) {
-        const std::string u = n.tags.empty() ? n.user : std::string("tagged-devices");
-        if (std::find(users.begin(), users.end(), u) == users.end())
-            users.push_back(u);
-    };
-    seen(m.self);
-    for (const map_node& p : m.peers)
-        seen(p);
+    o += ']';
+}
+
+std::string profile_of(const map_node& n)
+{
+    return n.tags.empty() ? n.user : std::string("tagged-devices");
+}
+
+void put_users(std::string& o, const std::vector<std::string>& users)
+{
+    o += "\"UserProfiles\":[";
     for (size_t i = 0; i < users.size(); ++i)
     {
         o += (i ? ",{\"ID\":" : "{\"ID\":") + std::to_string(user_number(users[i])) + ",\"LoginName\":";
@@ -366,7 +379,112 @@ std::string encode(const map_answer& m)
         json::quote_into(o, users[i]);
         o += '}';
     }
-    o += "]}";
+    o += ']';
+}
+
+uint64_t hash_of(std::string_view bytes)
+{
+    return std::hash<std::string_view>{}(bytes);
+}
+
+}   // namespace
+
+std::string encode(const map_answer& m)
+{
+    map_memory fresh;
+    return encode_delta(m, fresh);
+}
+
+std::string encode_delta(const map_answer& m, map_memory& mem)
+{
+    const bool whole = !mem.sent;
+    std::string o = "{\"KeepAlive\":false";
+    bool changed = whole;
+    std::string part;
+    const auto field = [&](std::string_view name, uint64_t& kept, auto put) {
+        part.clear();
+        put(part);
+        const uint64_t h = hash_of(part);
+        if (whole || h != kept)
+        {
+            if (!name.empty())
+                o += ",\"" + std::string(name) + "\":";
+            else
+                o += ',';
+            o += part;
+            changed = true;
+        }
+        kept = h;
+    };
+    field("Node", mem.self, [&](std::string& x) { put_self(x, m); });
+    field("DERPMap", mem.relays, [&](std::string& x) { put_relays(x, m); });
+
+    // The peers: the whole list the first time, then the new and changed ones and the ones gone.
+    std::unordered_map<uint32_t, uint64_t> now;
+    now.reserve(m.peers.size());
+    std::string peers;
+    for (const map_node& p : m.peers)
+    {
+        part.clear();
+        put_node(part, p, m.domain, false);
+        const uint64_t h = hash_of(part);
+        now.emplace(p.id, h);
+        if (!whole)
+            if (const auto was = mem.peers.find(p.id); was != mem.peers.end() && was->second == h)
+                continue;
+        if (!peers.empty())
+            peers += ',';
+        peers += part;
+    }
+    if (whole)
+        o += ",\"Peers\":[" + peers + "]";
+    else
+    {
+        if (!peers.empty())
+        {
+            o += ",\"PeersChanged\":[" + peers + "]";
+            changed = true;
+        }
+        std::string gone;
+        for (const auto& [id, h] : mem.peers)
+            if (!now.contains(id))
+                gone += (gone.empty() ? "" : ",") + std::to_string(id);
+        if (!gone.empty())
+        {
+            o += ",\"PeersRemoved\":[" + gone + "]";
+            changed = true;
+        }
+    }
+    mem.peers = std::move(now);
+
+    field("", mem.dns, [&](std::string& x) { put_dns(x, m); });
+    field("PacketFilter", mem.filter, [&](std::string& x) { put_filter(x, m); });
+
+    // The profiles of the users its nodes belong to: all the first time, after that the ones it has not had.
+    if (whole)
+        mem.users.clear();
+    std::vector<std::string> fresh;
+    const auto seen = [&](const map_node& n) {
+        std::string u = profile_of(n);
+        if (std::find(mem.users.begin(), mem.users.end(), u) == mem.users.end())
+        {
+            mem.users.push_back(u);
+            fresh.push_back(std::move(u));
+        }
+    };
+    seen(m.self);
+    for (const map_node& p : m.peers)
+        seen(p);
+    if (whole || !fresh.empty())
+    {
+        o += ',';
+        put_users(o, fresh);
+        changed = true;
+    }
+    mem.sent = true;
+    if (!changed)
+        return {};
+    o += '}';
     return o;
 }
 
