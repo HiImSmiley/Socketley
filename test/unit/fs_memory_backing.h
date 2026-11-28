@@ -208,6 +208,12 @@ public:
                 b->held_writes.push_back([this, off, data = std::string(d), cb = std::move(cb)]() { write(off, data, cb); });
                 return;
             }
+            // Nothing past the largest file, as the storage's staging refuses it (write_kept's largest()).
+            if (off > b->max_bytes || d.size() > b->max_bytes - off)
+            {
+                cb(fs_err::too_large);
+                return;
+            }
             if (bytes.size() < off + d.size())
                 bytes.resize(off + d.size(), '\0');
             bytes.replace(off, d.size(), d);
