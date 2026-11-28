@@ -959,3 +959,25 @@ TEST_CASE("a protocol's name is the one its lease breaks are counted under, any 
     CHECK(break_cause_names[static_cast<uint8_t>(break_cause::remove)] == "delete");
     CHECK(break_proto_names[static_cast<uint8_t>(break_proto::cluster)] == "cluster");
 }
+
+TEST_CASE("a child's change leaves the folder's lease its ParentLeaseKey names unbroken, whichever client holds it "
+          "(smbtorture smb2.dirlease.seteof)")
+{
+    handle_table t;
+    t.grant_handles(true);
+    open_got got;
+    std::vector<lease_break> br;
+    // A lease is named by its client's GUID and its key, 16 bytes each.
+    const std::string guid1(16, 'a'), guid2(16, 'b'), key(16, 'k'), other(16, 'o');
+    REQUIRE(t.admit("b/d/", 1, asking(use_read, use_all, guid1 + key, R | H), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H));
+    // The first client's own change, and a second client's naming the same key as its parent: nothing broken.
+    CHECK(t.child_changed("b/d/", 0, guid1 + key).empty());
+    CHECK(t.child_changed("b/d/", 0, guid2 + key).empty());
+    CHECK(parent_lease_spares(guid1 + key, guid2 + key));
+    // Another parent key, or none, breaks it to none.
+    CHECK_FALSE(parent_lease_spares(guid1 + key, guid2 + other));
+    const auto broke = t.child_changed("b/d/", 0, guid2 + other);
+    REQUIRE(broke.size() == 1);
+    CHECK(broke[0].to == 0);
+}

@@ -56,6 +56,7 @@ public:
                     uint32_t attrs, std::function<void(fs::fs_err)> cb) override;
     void set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ft, uint8_t written_sub,
                      std::function<void(fs::fs_err)> cb) override;
+    void folder_changed(const fs::who& w, const fs::share& s, const std::string& key, fs::break_cause cause) override;
     void set_times(const fs::who& w, const fs::share& s, std::string key, const fs::time_set& t,
                    std::function<void(fs::fs_err)> cb) override;
     void xattrs(const fs::who& w, const fs::share& s, std::string key,

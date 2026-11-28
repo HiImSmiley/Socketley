@@ -276,6 +276,9 @@ public:
     // Something of the file changed that is no write (its allocation): its change time is now, its modify time as
     // it was; and that change time, false for none.
     virtual void attr_changed() {}
+    // Its folder's directory leases were broken for what it holds now (an SMB SET_INFO EOF, at once, as Windows breaks
+    // them): its commit breaks them again only for a change made after.
+    virtual void folder_told() {}
     virtual bool ctime_ft(int64_t& ft) const
     {
         (void)ft;
@@ -666,6 +669,12 @@ public:
     {
         (void)w, (void)s, (void)key, (void)written_ft, (void)written_sub;
         cb(fs_err::not_supported);
+    }
+    // A child's change its folder's directory leases are broken for now, but for the changer's own (w.parent_lease),
+    // where the change itself goes in later (an SMB SET_INFO EOF into a staging); a backing without them ignores it.
+    virtual void folder_changed(const who& w, const share& s, const std::string& key, break_cause cause)
+    {
+        (void)w, (void)s, (void)key, (void)cause;
     }
     // set_basics' times (no attributes) and set_written's together, as SFTP's and NFS's atime and mtime and SMB's
     // FileBasicInformation set them, those `t` has: a backing that keeps both in one place writes it once.

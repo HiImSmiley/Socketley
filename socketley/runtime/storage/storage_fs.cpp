@@ -478,6 +478,7 @@ public:
 
     void zero(uint64_t off, uint64_t len, std::function<void(fs::fs_err)> cb) override
     {
+        m_folder_told = false;
         if (m_failing)
         {
             cb(fs::fs_err::io);
@@ -675,6 +676,7 @@ public:
     void write_kept(uint64_t off, std::string_view data, std::shared_ptr<const void> keep,
                     std::function<void(fs::fs_err)> cb) override
     {
+        m_folder_told = false;
         if (m_failing)
         {
             cb(fs::fs_err::io);
@@ -2699,7 +2701,8 @@ private:
     {
         change_origin o;
         o.drive = true;
-        o.parent_lease = m_parent_lease;
+        // Its folder's leases told of all it holds already: none broken again (fs_folder_told).
+        o.parent_lease = m_folder_told ? std::string(storage_run::fs_folder_told) : m_parent_lease;
         return o;
     }
 
@@ -2713,8 +2716,12 @@ public:
             m_parent_lease.clear();
     }
 
+    void folder_told() override { m_folder_told = true; }
+
 private:
     std::string m_parent_lease;
+    // Its folder's directory leases were broken for what it holds, and nothing was written since (folder_told).
+    bool m_folder_told{false};
 
     // A commit in place answered: as the streamed one is, then whatever waited for it.
     void end_in_place(const std::function<void(fs::fs_err)>& cb, fs::fs_err e)
@@ -3797,6 +3804,7 @@ private:
 void storage_staging::copy_from(std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len, uint64_t off,
                                 std::function<void(fs::fs_err)> cb)
 {
+    m_folder_told = false;
     auto hd = std::dynamic_pointer_cast<storage_handle>(src);
     if (!hd || len == 0 || m_failing)
     {
@@ -5345,6 +5353,12 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
         else
             cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
     });
+}
+
+void storage_backing::folder_changed(const fs::who& w, const fs::share& s, const std::string& key,
+                                     fs::break_cause cause)
+{
+    m_run.fs_folder_touched(s.bucket, key, w.parent_lease, cause, fs::break_proto_of(w.protocol));
 }
 
 void storage_backing::set_times(const fs::who& w, const fs::share& s, std::string key, const fs::time_set& t,

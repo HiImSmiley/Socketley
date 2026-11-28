@@ -1628,6 +1628,8 @@ void storage_run::break_delivered(const fs::lease_break& b)
 void storage_run::fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared,
                                     fs::break_cause cause, fs::break_proto proto)
 {
+    if (spared == fs_folder_told)
+        return;
     // The folder the key is named in: up to its last '/', the bucket's root for a top-level one.
     std::string_view k(key);
     if (!k.empty() && k.back() == '/')
@@ -1637,7 +1639,7 @@ void storage_run::fs_folder_touched(const std::string& bucket, const std::string
     const auto it = m_key_state.find(folder);
     if (it == m_key_state.end() ||
         std::none_of(it->second.leases.begin(), it->second.leases.end(), [&spared](const fs::lease_entry& l)
-                     { return !l.level_only && (l.state & fs::cache_read) && l.key != spared; }))
+                     { return !l.level_only && (l.state & fs::cache_read) && !fs::parent_lease_spares(l.key, spared); }))
         return;
     bytes::writer w;
     w.bytes(folder);

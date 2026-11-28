@@ -1364,7 +1364,9 @@ public:
             b.proto = proto;
         }
     }
-    // A child of a folder changed: its directory leases broken, but for `spared`, the changer's own (ParentLeaseKey).
+    // A child of a folder changed: its directory leases broken, but for `spared`, the changer's own (ParentLeaseKey);
+    // `spared` fs_folder_told (no lease key, which is 32 bytes) for a commit whose change they were broken for already.
+    static constexpr std::string_view fs_folder_told = "told";
     void fs_folder_touched(const std::string& bucket, const std::string& key, const std::string& spared,
                            fs::break_cause cause, fs::break_proto proto);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,

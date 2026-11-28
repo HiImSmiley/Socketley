@@ -7469,7 +7469,16 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     if (!*alive)
                         return;
                     if (open* o = e == fs::fs_err::ok ? open_of(vid) : nullptr)
+                    {
                         wrote_through(*o);
+                        // The folder's directory leases are broken now, as Windows breaks them at the SET_INFO, not
+                        // when the commit comes (smbtorture smb2.dirlease.seteof): the commit breaks none again.
+                        if (const fs::share* sh = share_of(*o); sh && o->staging)
+                        {
+                            m_store.folder_changed(who_of(*o), *sh, o->key, fs::break_cause::setinfo);
+                            o->staging->folder_told();
+                        }
+                    }
                     r(e == fs::fs_err::ok ? status::success
                           : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
                           e == fs::fs_err::ok ? build_set_info() : std::string{});

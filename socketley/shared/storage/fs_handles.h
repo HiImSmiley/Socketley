@@ -199,6 +199,19 @@ struct open_entry
     std::string client;
 };
 
+// Whether a directory lease is the one a change's ParentLeaseKey names, which the change leaves unbroken. A lease is
+// named by its client's GUID and its key, 16 bytes each; the ParentLeaseKey is matched by the key alone, whichever
+// client holds the folder's lease, as Windows matches it (smbtorture smb2.dirlease.seteof and its kin: a second
+// client naming the first's lease as its parent breaks it no more than the first does).
+inline bool parent_lease_spares(std::string_view lease, std::string_view spared)
+{
+    if (spared.empty())
+        return false;
+    if (lease.size() == 32 && spared.size() == 32)
+        return lease.substr(16) == spared.substr(16);
+    return lease == spared;
+}
+
 class handle_table
 {
 public:

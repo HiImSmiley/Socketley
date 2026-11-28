@@ -221,6 +221,11 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- SMB: a directory lease is broken when a child's EndOfFile is set, at the SET_INFO, not when the file's commit comes
+  a second or a close later, which broke it again after the client had taken a new one (smbtorture
+  smb2.dirlease.seteof, red or green by timing). A change's ParentLeaseKey spares the folder's lease of that key
+  whichever client holds it, as Windows matches it, so a second client naming the first's lease breaks it no more
+  (dirlease.seteof, setdos, setbtime, setmtime, setctime, setatime).
 - SMB: a related request of a compound takes the file the request before it opened, whatever FileId it names, as
   MS-SMB2 3.3.5.2.7.2 has it; one naming anything but all ones was answered FILE_CLOSED (smbtorture
   smb2.compound_async.getinfo_middle). A rename that waits for a lease break sends no interim STATUS_PENDING, as

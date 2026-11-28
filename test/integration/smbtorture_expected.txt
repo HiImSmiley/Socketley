@@ -50,12 +50,6 @@ smb2.dir.many	flaky: follows dir.one, which ends at the 8.3 name without closing
 smb2.durable-open.delete_on_close1	the disconnected open's delete at its end is not waited for by the open that broke it: the file is found still there
 smb2.durable-v2-open.nonstat-and-lease	a client's own open without a lease does not hold its lease on the file below write caching
 smb2.dirlease.v2_request	open (share-h2, 2026-11-27): (lease.c:1953): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.seteof	flaky: green and red on one build under 4.24.6 (28.11.); open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.setdos	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.setbtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.setmtime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.setctime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
-smb2.dirlease.setatime	open (share-h2, 2026-11-27): (lease.c:6150): wrong value for lease_break_info.count got 0x1 - should be 0x0
 smb2.dirlease.rename	open (share-h2, 2026-11-27): lease.c:6778: Expression `ret' failed: samedir-wrong-parent-leaskey failed
 smb2.dirlease.rename_dst_parent	open (share-h2, 2026-11-27): lease.c:6845: status was NT_STATUS_OK, expected NT_STATUS_SHARING_VIOLATION: smb2_setinfo_file
 smb2.dirlease.overwrite	flaky: the deltree at its end fails or not (lease.c:7033), green with 4.24.6 and once of three runs with 4.23.13
