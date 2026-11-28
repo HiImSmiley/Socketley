@@ -57,6 +57,8 @@ struct server_conn
     // A request is taken off it with consume(), which moves nothing, so pipelined requests are parsed where they lie.
     socketley::in_buffer in;
     std::string in_side;
+    // in_side's size as conn_server last counted it into the total its waiting connections hold (waiting_read_total).
+    size_t beside_counted{0};
     // What the runtime has answered and is not yet going out; it appends here at any time.
     std::string out;
     // Whole answers after `out`, each moved into it once it is empty rather than copied onto its end (queue_out): a
@@ -147,6 +149,11 @@ public:
     // before its socket keeps the rest; 0 for in_max over everything it holds. A runtime whose clients keep several
     // large requests in flight, each answered after a sync, reads the next ones meanwhile, so they join the sync after.
     virtual size_t waiting_read_max(const server_conn&) const { return 0; }
+    // What all of the server's waiting connections may hold beside their requests together, 0 for no bound beyond
+    // each one's: past it none reads more until its own answers go, as before waiting_read_max. Each one's bound is
+    // then also this over the connections the server has (in_max at the least), since a connection keeps the room
+    // its buffers grew to while it is busy.
+    virtual size_t waiting_read_total() const { return 0; }
     // Called as a connection is let go, before its descriptor closes.
     virtual void closing(const std::shared_ptr<server_conn>&) {}
     // The far side wrote its last; true keeps the connection open for what is still to be written, which the runtime
@@ -362,6 +369,13 @@ private:
     bool m_bounded{false};
     size_t m_unfinished_max{unfinished_default};
     size_t m_unfinished{0};
+    // What the connections hold beside their requests (in_side) as last counted, against waiting_read_total.
+    size_t m_beside{0};
+    void count_beside(server_conn& c)
+    {
+        m_beside = m_beside - c.beside_counted + (c.dead ? 0 : c.in_side.size());
+        c.beside_counted = c.dead ? 0 : c.in_side.size();
+    }
     // The connections each address holds, this machine's own aside.
     std::unordered_map<std::string, uint32_t> m_per_address;
 

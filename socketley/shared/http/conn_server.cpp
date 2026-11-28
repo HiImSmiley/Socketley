@@ -590,6 +590,7 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
             c->in.append(got.data(), n);
         got.give_back();
     }
+    count_beside(*c);
     c->rd_heard = true;
     c->rbuf.took(n);
     // A recv that filled the ring's buffer is a stream, which reads the larger sizes into its own buffer.
@@ -711,7 +712,11 @@ void conn_server::reads_singly(const std::shared_ptr<server_conn>& c)
 bool conn_server::waiting_full(const server_conn& c) const
 {
     const size_t side = m_hooks.waiting_read_max(c);
-    return side ? (c.in_held ? c.in_side.size() : c.in.size()) > side : c.in.size() + c.in_side.size() > in_max;
+    if (!side)
+        return c.in.size() + c.in_side.size() > in_max;
+    const size_t total = m_hooks.waiting_read_total();
+    const size_t each = total ? std::min(side, std::max(in_max, total / std::max<size_t>(m_conns.size(), 1))) : side;
+    return (c.in_held ? c.in_side.size() : c.in.size()) > each || (total && m_beside > total);
 }
 
 void conn_server::read_beside(const std::shared_ptr<server_conn>& c)
@@ -725,6 +730,8 @@ void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
 {
     if (c->dead)
         return;
+    // What release_in() joined to `in` since is no longer beside it.
+    count_beside(*c);
     // A connection that now waits on its requests reads what comes next beside them, if its runtime asks it to.
     if (c->waiting)
         return read_beside(c);
@@ -984,6 +991,7 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
     m_hooks.closing(c);
     m_unfinished -= c->counted;
     c->counted = 0;
+    count_beside(*c);
     if (c->address_counted)
         uncount_address(*c);
     if (c->ssl)
