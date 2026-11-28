@@ -1086,6 +1086,16 @@ TEST_CASE("a Tailscale client's stream is sent the whole map once, then what cha
     REQUIRE(json::member(d, "PeersChanged"));
     CHECK(json::member(d, "PeersChanged")->items.size() == 1);
 
+    // One node's moves go out once a second at most, however often it reports; another node's are not held back.
+    ts::move_pacer pacer;
+    CHECK(pacer.due(4, 10'000));
+    CHECK_FALSE(pacer.due(4, 10'100));
+    CHECK_FALSE(pacer.due(4, 10'999));
+    CHECK(pacer.due(5, 10'100));
+    CHECK(pacer.due(4, 11'000));
+    pacer.forget(5);
+    CHECK(pacer.due(5, 10'200));
+
     // A stream begun again is sent the whole map.
     mem = {};
     d = doc(ts::encode_delta(a, mem));

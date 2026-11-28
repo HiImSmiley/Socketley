@@ -2094,8 +2094,15 @@ void control_run::ts_patch_round()
     std::sort(m_endpoints_moved.begin(), m_endpoints_moved.end());
     m_endpoints_moved.erase(std::unique(m_endpoints_moved.begin(), m_endpoints_moved.end()), m_endpoints_moved.end());
     std::vector<std::pair<uint32_t, std::vector<std::string>>> moved;
+    std::vector<uint32_t> later;
     for (const uint32_t id : m_endpoints_moved)
     {
+        // A node patched within the second waits for the next round that may: no client is told one node more often.
+        if (!m_move_pacer.due(id, m_patched_ms))
+        {
+            later.push_back(id);
+            continue;
+        }
         moved.emplace_back(id, endpoints_of(id));
         // No endpoint left is nothing a patch says: a whole round, now.
         if (moved.back().second.empty())
@@ -2104,7 +2111,9 @@ void control_run::ts_patch_round()
             return;
         }
     }
-    m_endpoints_moved.clear();
+    m_endpoints_moved = std::move(later);
+    if (moved.empty())
+        return;
     for (const auto& [id, weak] : m_links)
     {
         const auto c = weak.lock();

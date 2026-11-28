@@ -175,6 +175,26 @@ std::string encode_delta(const map_answer& m, map_memory& mem);
 // Peers whose endpoints alone moved, as a patch (PeersChangedPatch) of those the client holds, no map built; empty
 // where it holds none of them. Each one patched is marked in `mem`, so the next delta map sends it whole once.
 std::string encode_moved(const std::vector<std::pair<uint32_t, std::vector<std::string>>>& moved, map_memory& mem);
+// How often one node's moves go out as patches: once a second at most, as a whole round would, so a client that reports
+// endpoints without pause costs every other client a patch a second, not one a round.
+class move_pacer
+{
+public:
+    static constexpr int64_t every_ms = 1000;
+    // Whether `id`'s move goes out now; taken as gone out when it does.
+    bool due(uint32_t id, int64_t now_ms)
+    {
+        auto [it, fresh] = m_last.try_emplace(id, now_ms);
+        if (!fresh && now_ms - it->second < every_ms)
+            return false;
+        it->second = now_ms;
+        return true;
+    }
+    void forget(uint32_t id) { m_last.erase(id); }
+
+private:
+    std::unordered_map<uint32_t, int64_t> m_last;
+};
 std::string keep_alive();
 // One message of a map stream: its length in four bytes little-endian and the JSON, in a zstd frame where asked.
 void frame_map(std::string& out, std::string_view json, bool zstd);

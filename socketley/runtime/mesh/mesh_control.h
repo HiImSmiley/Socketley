@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "mesh_tailscale.h"
 #include "mesh_link.h"
 #include "mesh_policy.h"
 #include "mesh_registry.h"
@@ -352,6 +353,7 @@ private:
     // The nodes whose endpoints moved since the Tailscale clients were last told, which they are as a patch.
     std::vector<uint32_t> m_endpoints_moved;
     int64_t m_patched_ms{0};
+    ts::move_pacer m_move_pacer;
     uint64_t m_serial{0};
 
     struct counters
