@@ -605,6 +605,8 @@ private:
     // The bytes a frame's answers go out as: joined into one compound, or the one answer where it was made.
     std::string framed_joined(work& w);
     std::string framed_in_place(work& w);
+    // Sealed, each interim answer in a frame of its own, the answers before and after it in theirs (finish).
+    std::string framed_interims_apart(work& w);
     void dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
     void dispatch_one(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
     // How many holds there are, and the rest of the compounds whose waiting command was ended under them: run when

@@ -1476,6 +1476,41 @@ std::string connection::framed_joined(work& wk)
     return out;
 }
 
+// Linux's cifs, opening a sealed frame, drops every answer in it once one is an interim PENDING, and waits for the
+// ones before it for good (a folder's rename whose SET_INFO waits for a lease break: xfstests generic/023 with seal).
+// Unsealed it takes each answer of a frame alone. So sealed, an interim answer goes in a frame of its own, the answers
+// before and after it in theirs, in their order; a compound with none stays one frame.
+std::string connection::framed_interims_apart(work& w)
+{
+    const auto interim = [](const std::string& m)
+    {
+        header h;
+        return parse_header(m, h) && h.status == status::pending && (h.flags & flag_async);
+    };
+    if (std::none_of(w.answers.begin(), w.answers.end(), interim))
+        return framed_joined(w);
+    std::vector<std::string> all = std::move(w.answers);
+    std::string out;
+    w.answers.clear();
+    const auto send_run = [this, &w, &out]()
+    {
+        if (!w.answers.empty())
+            out += framed_joined(w);
+        w.answers.clear();
+    };
+    for (std::string& m : all)
+    {
+        const bool alone = interim(m);
+        if (alone)
+            send_run();
+        w.answers.push_back(std::move(m));
+        if (alone)
+            send_run();
+    }
+    send_run();
+    return out;
+}
+
 // A frame's one answer, made with room before it: signed or sealed where it lies and its length written into the room,
 // so it goes out with nothing of it copied.
 std::string connection::framed_in_place(work& w)
@@ -1584,7 +1619,8 @@ void connection::finish(const std::shared_ptr<work>& w)
         w->offloaded = std::make_shared<std::string>(job->done());
     }
     std::string out = w->offloaded ? std::move(*w->offloaded)
-                      : w->answer_at ? framed_in_place(*w) : framed_joined(*w);
+                      : w->answer_at ? framed_in_place(*w)
+                      : w->sealed && w->answers.size() > 1 ? framed_interims_apart(*w) : framed_joined(*w);
     w->offloaded.reset();
     w->answers.clear();
     w->answer_at = 0;

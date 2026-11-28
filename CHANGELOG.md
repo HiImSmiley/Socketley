@@ -221,6 +221,9 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- SMB: a folder renamed right after a file in it was written no longer hangs a Linux cifs mount with `seal`
+  (xfstests generic/023). The rename waits for the file's lease break, and the CREATE's answer went sealed in one frame
+  with the interim PENDING, which cifs.ko drops whole; an interim answer now goes in a sealed frame of its own.
 - SMB: a Linux cifs mount with `-o posix` makes files in folders: its paths with `/` between the names were refused
   as invalid names.
 - SMB: statfs on a Linux cifs mount with `-o posix` (`df`) answers, from FileFsPosixInformation; it failed with
