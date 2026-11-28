@@ -198,6 +198,15 @@ void object_store::move_slot(std::shared_ptr<move_state> mv)
                             move_end(mv, r < 0 ? errno_status(r) : st::io_error);
                             return;
                         }
+                        // A rename its client's FLUSH makes durable (until_flush): the slot, the commit and the removal
+                        // each without their syncs, which the group sync makes.
+                        if (mv->who.until_flush)
+                        {
+                            names_unsynced_now();
+                            kill_in_move("slot", mv->from);
+                            move_commit(mv);
+                            return;
+                        }
                         const bool q4 = m_io->sync(mv->fd, true, [this, mv](int64_t r2)
                         {
                             if (!*mv->alive)
@@ -263,6 +272,7 @@ void object_store::move_commit(std::shared_ptr<move_state> mv)
         rq.meta     = mv->meta;
         rq.cause    = change_cause::copy;
         rq.who      = mv->who;
+        rq.relaxed  = mv->who.until_flush;
         rq.moved    = true;
         rq.moved_from = mv->from;
         if (!mv->replace)

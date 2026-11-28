@@ -776,6 +776,11 @@ public:
     }
     // The largest file the backing keeps, past which a write or a size is refused (fs_err::too_large).
     virtual uint64_t max_file_bytes() const { return ~uint64_t{0}; }
+    // Whether an SMB client's CREATE of an empty file, delete-on-close and rename are answered before their syncs,
+    // durable once its FLUSH is (SMB's own promise; a storage without --fsync always); and the sync such a FLUSH
+    // waits for, made for all of them together.
+    virtual bool names_until_flush() const { return false; }
+    virtual void sync_names(std::function<void(fs_err)> cb) { cb(fs_err::ok); }
     // Calls `sink` with every change of a key of `s`'s bucket below `folder` ("" the bucket's root, else ending in '/'):
     // its children's, or with `tree` every key's below it, whichever shard or protocol made it, until the id it
     // returns is given to unwatch; 0 when nothing is watched, which a refusal is without `ready`. `ready` runs once a

@@ -4986,6 +4986,7 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then, bool v
                 // Writes that came while it was committed are the next commit's, and a commit that only made the
                 // file visible leaves its close one that syncs it.
                 q->dirty = q->writes != writes || visible;
+                q->visible_writes = visible && q->writes == writes ? writes : ~uint64_t{0};
                 q->fresh = false;
                 q->n.size = q->staging->size();
                 q->n.err = fs::fs_err::ok;
@@ -5708,8 +5709,19 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
     }
     auto alive = m_alive;
     // The last write time as its staging has it before the commit lets it go (another handle's set time among it).
+    bool visible_close = false;
     if (open* o = open_of(vid))
+    {
         took_write_time(*o);
+        // A file made and never written, and one deleted on its close: durable at the client's FLUSH, as SMB has it,
+        // their syncs one group's.
+        if (m_store.names_until_flush())
+        {
+            visible_close = o->dirty && o->visible_writes == o->writes && o->stream.empty();
+            if (visible_close || o->delete_on_close)
+                m_names_unsynced = true;
+        }
+    }
     commit(vid, [this, alive, vid, q, r](uint32_t st)
     {
         if (!*alive)
@@ -5813,7 +5825,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             return;
         }
         remove();
-    });
+    }, visible_close);
 }
 
 void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r)
@@ -6205,10 +6217,22 @@ void connection::took_write_time(open& o)
 void connection::do_flush(uint64_t vid, reply r)
 {
     auto alive = m_alive;
-    commit(vid, [alive, r](uint32_t st)
+    commit(vid, [this, alive, r](uint32_t st)
     {
-        if (*alive)
+        if (!*alive)
+            return;
+        // What this connection made, removed or renamed before, its syncs left for this FLUSH (names_until_flush).
+        if (st != status::success || !m_names_unsynced)
+        {
             r(st, st == status::success ? build_empty() : std::string{});
+            return;
+        }
+        m_names_unsynced = false;
+        m_store.sync_names([this, alive, r](fs::fs_err e)
+        {
+            if (*alive)
+                r(e == fs::fs_err::ok ? status::success : status_of(e), e == fs::fs_err::ok ? build_empty() : std::string{});
+        });
     });
 }
 
@@ -7588,6 +7612,8 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                         moved(open_of(vid) ? e : fs::fs_err::stale);
                         return;
                     }
+                    if (m_store.names_until_flush())
+                        m_names_unsynced = true;
                     commit(vid, [this, alive, vid, share, to, replace, moved, answer](uint32_t st)
                     {
                         if (!*alive)

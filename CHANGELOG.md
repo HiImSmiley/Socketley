@@ -221,6 +221,11 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- Network drives: an SMB client's CREATE of a file it closes without writing, its delete-on-close and its rename
+  are durable at its FLUSH, as SMB promises, and answered before their syncs: one syncfs at the client's FLUSH or
+  within a second covers them all. They were each synced before the answer (2, 1 and 3 fsyncs), so 200 files made
+  and unlinked over cifs took 3.6 s, past xfstests generic/417's 3 s. `--fsync always` given keeps them synced
+  before the answer.
 - A storage that is stopped answers what its clients are waiting for before it closes their connections, up to
   1.5 s: an SMB FLUSH, an NFS or SFTP request, an FTP command, an HTTP request under way; it closed them at once,
   and Linux's cifs then failed the program's fsync (EAGAIN, or EBADF after the restart).

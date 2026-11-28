@@ -311,6 +311,9 @@ struct store_totals
     uint64_t journal_records{0};
     uint64_t compactions{0};
     uint64_t fsyncs{0};
+    // Group syncs (syncfs) for the changes answered before their syncs (sync_names), and changes so answered.
+    uint64_t names_syncs{0};
+    uint64_t names_unsynced{0};
     uint64_t puts{0};
     uint64_t deletes{0};
     // Tag changes written into their object's header, and those that needed the object written again.
@@ -437,6 +440,10 @@ struct change_origin
     // A delete marker a rename puts in front of the old name in a bucket that keeps versions: the key the file went
     // to (moved_to_extra).
     std::string moved_to{};
+    // A drive client's change whose durability its own FLUSH asks for (SMB: a removal by delete-on-close, a rename):
+    // answered before its syncs, which a group sync of the store (sync_names) makes within a second, or at the
+    // client's FLUSH. A crash before leaves the file as it was or as it became, never between.
+    bool        until_flush{false};
 };
 
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.
@@ -1239,6 +1246,19 @@ public:
     uint64_t folder_change_count(std::string_view bucket, std::string_view folder);
     // When this shard last made, removed or replaced a name in `folder` since it started; 0 if it has not.
     int64_t folder_named_ms(std::string_view bucket, std::string_view folder);
+    // The syncs the changes answered before them left (change_origin::until_flush, a relaxed commit), made as one
+    // syncfs of the store's file system, which covers every shard's: `cb` once one that began after this call is
+    // done. Calls while one runs wait for the next, together.
+    void sync_names(std::function<void(st)> cb);
+    bool names_unsynced() const { return m_names_gen != m_names_synced_gen; }
+    // A change left its syncs to sync_names; the sweep is woken for the group sync that makes them within a second.
+    void names_unsynced_now()
+    {
+        if (!names_unsynced() && m_folder_due_listener)
+            m_folder_due_listener();
+        ++m_names_gen;
+        ++m_totals.names_unsynced;
+    }
     // Those moments written into the folders' markers (their modify and change time), each folder once, and `then`
     // once every change is answered: a second's names in a folder cost its marker one header write (the sweep's),
     // and a stop writes what is left, so a folder's time outlives a restart. A folder without a marker is skipped.
@@ -1248,7 +1268,7 @@ public:
     // and one given back: the folder's time from now on, and due to its marker again.
     std::vector<std::tuple<std::string, std::string, int64_t>> take_folder_times_due();
     void restore_folder_time(std::string_view bucket, std::string_view folder, int64_t ms);
-    // Told when a folder's moment is first due, so the runtime's sweep runs to write it.
+    // Told when a folder's moment is first due, or a change first left its syncs, so the runtime's sweep runs.
     void set_folder_due_listener(std::function<void()> fn) { m_folder_due_listener = std::move(fn); }
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
     uint64_t started_ms() const { return m_started_ms; }
@@ -1620,6 +1640,11 @@ private:
     void name_change(bucket& b, std::string_view key);
     // Folders whose marker is to take a moment (write_folder_times): bucket '\0' folder, and the moment.
     std::map<std::string, int64_t> m_folder_times_due;
+    // sync_names: changes counted, the count the last done sync began after, one running, and who waits for the next.
+    uint64_t m_names_gen{0};
+    uint64_t m_names_synced_gen{0};
+    bool     m_names_syncing{false};
+    std::vector<std::function<void(st)>> m_names_waiting;
     std::function<void()> m_folder_due_listener;
     // The change of `key` kept in the ring, gone or not as the bucket holds it now.
     void note_change(const bucket& b, const std::string& key);

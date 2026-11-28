@@ -358,6 +358,9 @@ private:
         // Windows holds a reservation until the handle goes: what its queries answer while its bytes take less.
         uint64_t   allocation{0};
         bool       dirty{false};
+        // The writes counted when a commit made the file visible (a CREATE of a new file), ~0 for none: a close with no
+        // write since commits it as that one did, its syncs left to the client's FLUSH (names_until_flush).
+        uint64_t   visible_writes{~uint64_t{0}};
         // The file was renamed through this open: its CLOSE tells the folder's watchers of attributes, as Windows does
         // when the handle that renamed it goes (smbtorture smb2.notify.mask-change).
         bool       renamed{false};
@@ -802,6 +805,9 @@ private:
     // Apple's AAPL extension, once a Mac asked the server about it on this connection: listings then carry
     // READ_DIR_ATTR's fields.
     bool m_aapl{false};
+    // A CREATE's close, a delete-on-close or a rename answered before its syncs (fs::backing::names_until_flush):
+    // the next FLUSH on this connection waits for the group sync that makes them durable.
+    bool m_names_unsynced{false};
     std::string aapl_reply(std::string_view req, const fs::share& share, const create_req& q);
     void resume_gated();
     static bool starts_work(uint16_t command);

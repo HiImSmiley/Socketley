@@ -129,6 +129,8 @@ public:
     void read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len, char* dst,
                    std::function<void(fs::fs_err, uint32_t)> cb) override;
     uint64_t max_file_bytes() const override;
+    bool names_until_flush() const override;
+    void sync_names(std::function<void(fs::fs_err)> cb) override;
     uint64_t watch(const fs::who& w, const fs::share& s, std::string folder, bool tree,
                    std::function<void(const fs::key_change&)> sink, std::function<void()> ready) override;
     void unwatch(uint64_t id) override;

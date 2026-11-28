@@ -1387,6 +1387,60 @@ void object_store::restore_folder_time(std::string_view bucket_name, std::string
         m_folder_due_listener();
 }
 
+void object_store::sync_names(std::function<void(st)> cb)
+{
+    if (!names_unsynced() && !m_names_syncing)
+    {
+        cb(st::ok);
+        return;
+    }
+    m_names_waiting.push_back(std::move(cb));
+    if (m_names_syncing)
+        return;
+    m_names_syncing = true;
+    const uint64_t gen = m_names_gen;
+    auto waiting = std::make_shared<std::vector<std::function<void(st)>>>(std::exchange(m_names_waiting, {}));
+    auto result = std::make_shared<int>(0);
+    const int fd = m_root_fd;
+    const auto run = [fd, result]() { *result = ::syncfs(fd) == 0 ? 0 : errno; };
+    const auto done = [this, alive = m_alive, gen, waiting, result]()
+    {
+        if (!*alive)
+            return;
+        ++m_totals.names_syncs;
+        m_names_syncing = false;
+        if (*result == 0)
+            m_names_synced_gen = std::max(m_names_synced_gen, gen);
+        for (auto& w : *waiting)
+            w(*result == 0 ? st::ok : st::io_error);
+        // Those that came while it ran wait for one that began after them.
+        if (!m_names_waiting.empty())
+        {
+            auto next = std::exchange(m_names_waiting, {});
+            for (auto& w : next)
+                sync_names(std::move(w));
+        }
+    };
+    hash_pool* pool = m_blocking ? m_blocking() : nullptr;
+    if (!pool)
+        pool = m_hash;
+    if (!pool || !pool->enabled())
+    {
+        run();
+        done();
+        return;
+    }
+    // Counted as work under way, so a stop's drain lets it finish.
+    ++m_inflight;
+    pool->submit(0, run, [this, alive = m_alive, done]()
+    {
+        if (!*alive)
+            return;
+        --m_inflight;
+        done();
+    });
+}
+
 void object_store::write_folder_times(std::function<void()> then)
 {
     auto due = std::exchange(m_folder_times_due, {});
@@ -2053,6 +2107,8 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
     // The object's directory is opened for the sync of its entry after the rename; with no sync to make (a relaxed
     // commit, --fsync interval or never) nor a pooled body's link, the rename goes in without it (10,000 small files
     // through SFTP opened it twice each), and a directory found missing then is made as before.
+    if (c->req.relaxed)
+        names_unsynced_now();
     if (!c->req.pooled && (c->req.relaxed || m_io->relaxed()))
     {
         commit_into(c, -1, st::ok);
@@ -2692,7 +2748,14 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
                     return;
                 }
                 // The unlink made durable before the journal says it happened,
-                // or a crash brings the file back and a rebuild adopts it.
+                // or a crash brings the file back and a rebuild adopts it. One its client's FLUSH makes durable
+                // (until_flush) goes on at once: a crash before the group sync brings it back whole.
+                if (rm->who.until_flush)
+                {
+                    names_unsynced_now();
+                    journal_it(rm);
+                    return;
+                }
                 const bool q2 = m_io->openat(bq->data_fd, rm->dir, O_RDONLY | O_DIRECTORY, 0,
                     [this, rm, done, journal_it](int64_t dfd)
                     {

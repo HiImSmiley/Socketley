@@ -807,6 +807,8 @@ std::string storage_instance::stats_lines() const
         << "fsyncs:" << m_run->io().syncs() << "\n"
         << "fsyncs_skipped:" << m_run->io().skipped_syncs() << "\n"
         << "syncfs_rounds:" << m_run->store().syncfs_rounds() << "\n"
+        << "names_unsynced:" << t.names_unsynced << "\n"
+        << "names_syncs:" << t.names_syncs << "\n"
         << "syncfs_failed:" << m_run->store().syncfs_failed() << "\n"
         << "start_files_read:" << t.start_files_read << "\n"
         << "pool_ready:" << t.pool_ready << "\n"

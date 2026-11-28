@@ -10304,7 +10304,12 @@ Sets when a write that a client was answered for is on the disk.
 .IP \(bu 2
 .B always
 (the default) syncs the object's file and its directory before answering, so
-an answered write survives a crash of the machine.
+an answered write survives a crash of the machine. Without the flag, an SMB
+client's CREATE of a file it does not write, its delete\-on\-close and its rename
+are durable at its FLUSH, as SMB promises: answered at once, and synced together
+for all of them at that FLUSH or within a second. Given as
+.B \-\-fsync always
+they are synced before their answer too.
 .IP \(bu 2
 .B interval
 answers without those syncs, and syncs the whole filesystem every
@@ -16876,6 +16881,18 @@ A put of up to 1 MiB with no condition waits for one sync instead: its pooled fi
 is synced and renamed, and its directory is synced after the answer (see
 .BR "How objects are stored" ).
 A delete is answered once its directory is synced.
+Without the flag given, a drive's SMB client is held to SMB's promise instead for three changes of names: its CREATE
+of a file it closes without writing, its delete\-on\-close and its rename are answered before their syncs, and
+durable once its FLUSH is answered. One
+.B syncfs
+covers them all, at a FLUSH of the client that made them or from the sweep within a second
+.RB ( names_unsynced ,
+.B names_syncs
+in
+.BR stats ).
+A crash of the machine before it loses such a change whole: the file is as it was or as it became, never between.
+.B \-\-fsync always
+given syncs them before their answers too.
 The same holds for versions, tags, uploads and parts, and for the event\-notification
 and replication entries written beside them.
 An answered write survives a crash of the machine.

@@ -1449,7 +1449,14 @@ public:
         }
         if (m_consumed || ((m_under >= 0 || m_decoded) && !m_dirty))
         {
-            // What a relaxed commit made the object is synced now, with nothing new to commit.
+            // What a relaxed commit made the object is synced now, with nothing new to commit; by the store's group
+            // sync where this one is relaxed too (an SMB close of a file made and never written, names_until_flush).
+            if (m_unsynced && relaxed)
+            {
+                m_run.m_store.names_unsynced_now();
+                cb(fs::fs_err::ok);
+                return;
+            }
             if (std::exchange(m_unsynced, false))
             {
                 m_run.m_store.sync_object(m_bucket, m_key, [cb](st s) { cb(s == st::ok ? fs::fs_err::ok : fs::fs_err::io); });
@@ -6389,6 +6396,16 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
     });
 }
 
+bool storage_backing::names_until_flush() const
+{
+    return m_run.m_owner.get_fsync().empty();
+}
+
+void storage_backing::sync_names(std::function<void(fs::fs_err)> cb)
+{
+    m_run.m_store.sync_names([cb = std::move(cb)](st r) { cb(r == st::ok ? fs::fs_err::ok : fs::fs_err::io); });
+}
+
 uint64_t storage_backing::max_file_bytes() const
 {
     return m_run.m_store.options().max_object_bytes;
@@ -6878,6 +6895,9 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
     }
     const auto drop = [this, w, s, key, cb](uint64_t size)
     {
+        // An SMB client's delete-on-close: durable at its FLUSH, answered before (names_until_flush).
+        change_origin who;
+        who.until_flush = w.protocol == "smb" && names_until_flush();
         m_run.m_store.remove_version(s.bucket, key, {}, [this, w, s, key, cb, size](remove_result rr)
         {
             if (rr.status == st::ok && rr.existed)
@@ -6897,7 +6917,7 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
                 m_run.audit(w, std::move(ar));
             }
             cb(e);
-        });
+        }, false, std::move(who));
     };
     const auto gone = [this, s, key, drop]()
     {
@@ -7450,9 +7470,10 @@ namespace
 // An SMB rename of a file, as its change is told (change_origin::drive_move): SMB's rename broke the handles other
 // clients cache first (handle_table::renaming), and the renamer's lease goes to the new name. Another protocol's
 // rename breaks the leases of the file as any change of it does.
-change_origin moved_origin(change_origin o, const fs::who& w)
+change_origin moved_origin(change_origin o, const fs::who& w, bool until_flush)
 {
     o.drive_move = w.protocol == "smb";
+    o.until_flush = until_flush && w.protocol == "smb";
     return o;
 }
 }   // namespace
@@ -7792,7 +7813,7 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
                                 }
                                 cb(err_of(rr.status));
                             }, false, std::move(gone));
-                        }, moved_origin(m_run.origin_of(*c), w), object_store::copy_as::same_file);
+                        }, moved_origin(m_run.origin_of(*c), w, false), object_store::copy_as::same_file);
                     });
                 };
                 if (replace)
@@ -7809,7 +7830,8 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
                 });
                 return;
             }
-            m_run.m_store.move(s.bucket, from, to, replace, moved_origin(m_run.origin_of(*c), w), [this, s, from, to, m, cb](st r2)
+            m_run.m_store.move(s.bucket, from, to, replace, moved_origin(m_run.origin_of(*c), w, names_until_flush()),
+                               [this, s, from, to, m, cb](st r2)
             {
                 if (r2 == st::ok)
                 {
