@@ -1349,8 +1349,72 @@ void object_store::name_change(bucket& b, std::string_view key)
     if (!k.empty() && k.back() == '/')
         k.remove_suffix(1);
     const size_t slash = k.rfind('/');
-    b.folder_named_ms[std::string(slash == std::string_view::npos ? std::string_view{} : k.substr(0, slash + 1))] =
-        static_cast<int64_t>(now_ms());
+    const std::string folder(slash == std::string_view::npos ? std::string_view{} : k.substr(0, slash + 1));
+    const int64_t now = static_cast<int64_t>(now_ms());
+    b.folder_named_ms[folder] = now;
+    // A share's root has no marker; a folder's own marker made or removed is no name change of itself.
+    if (!folder.empty())
+    {
+        const bool first = m_folder_times_due.empty();
+        m_folder_times_due[b.name + '\0' + folder] = now;
+        if (first && m_folder_due_listener)
+            m_folder_due_listener();
+    }
+}
+
+std::vector<std::tuple<std::string, std::string, int64_t>> object_store::take_folder_times_due()
+{
+    std::vector<std::tuple<std::string, std::string, int64_t>> out;
+    for (const auto& [k, ms] : std::exchange(m_folder_times_due, {}))
+    {
+        const size_t nul = k.find('\0');
+        out.emplace_back(k.substr(0, nul), k.substr(nul + 1), ms);
+    }
+    return out;
+}
+
+void object_store::restore_folder_time(std::string_view bucket_name, std::string_view folder, int64_t ms)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b || folder.empty() || folder.back() != '/')
+        return;
+    int64_t& at = b->folder_named_ms[std::string(folder)];
+    at = std::max(at, ms);
+    const bool first = m_folder_times_due.empty();
+    int64_t& due = m_folder_times_due[std::string(bucket_name) + '\0' + std::string(folder)];
+    due = std::max(due, ms);
+    if (first && m_folder_due_listener)
+        m_folder_due_listener();
+}
+
+void object_store::write_folder_times(std::function<void()> then)
+{
+    auto due = std::exchange(m_folder_times_due, {});
+    if (due.empty())
+    {
+        then();
+        return;
+    }
+    auto left = std::make_shared<size_t>(due.size());
+    auto done = std::make_shared<std::function<void()>>(std::move(then));
+    for (const auto& [k, ms] : due)
+    {
+        const size_t nul = k.find('\0');
+        fs::time_set t;
+        const int64_t ft = fs::filetime_of_ms_sub(ms, 0);
+        t.with(fs::time_written, ft).with(fs::time_changed, ft);
+        header_change ch;
+        ch.what  = header_change::kind::times;
+        ch.value = times_change_value(t);
+        change_header(std::string_view(k).substr(0, nul), std::string_view(k).substr(nul + 1), {}, std::move(ch),
+                      [left, done](st r, std::string)
+        {
+            if (r != st::ok && r != st::no_such_key)
+                LOG_WARN((std::string("storage: a folder's time is not written into its marker: ") + status_name(r)).c_str());
+            if (--*left == 0)
+                (*done)();
+        });
+    }
 }
 
 void object_store::note_change(const bucket& b, const std::string& key)

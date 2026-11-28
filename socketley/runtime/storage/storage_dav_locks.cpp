@@ -4,6 +4,7 @@
 // drop, tells every other shard the entry it made or the token it gave up, and answers only then, so a change any
 // shard takes after the answer sees the lock. A shard that starts takes in the locks its siblings hold.
 #include <algorithm>
+#include <charconv>
 
 #include "s3_notify.h"
 #include "storage_run.h"
@@ -13,6 +14,7 @@
 #include "s3_xml.h"
 #include "s3_names.h"
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/hex.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/xml_doc.h"
 
@@ -97,6 +99,53 @@ std::string storage_run::lock_principal(const conn& c) const
     if (c.user && !c.anonymous)
         return c.user->id;
     return c.principal.empty() ? std::string("anonymous") : c.principal;
+}
+
+void storage_run::keep_folder_times()
+{
+    const auto due = m_store.take_folder_times_due();
+    const std::string path = m_store.options().dir + "/.fs/folder-times." + std::to_string(m_store.shard());
+    if (due.empty())
+        return;
+    std::string out;
+    for (const auto& [bucket, folder, ms] : due)
+        out += bucket + '\t' + hex_encode(folder) + '\t' + std::to_string(ms) + '\n';
+    const std::string tmp = path + ".tmp";
+    if (::mkdir((m_store.options().dir + "/.fs").c_str(), 0700) != 0 && errno != EEXIST)
+        return;
+    if (FILE* f = std::fopen(tmp.c_str(), "w"))
+    {
+        const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size() && std::fflush(f) == 0 &&
+                        ::fsync(::fileno(f)) == 0;
+        std::fclose(f);
+        if (ok && ::rename(tmp.c_str(), path.c_str()) == 0)
+            return;
+    }
+    LOG_WARN("storage: the folders' times not yet in their markers are not kept for the next start");
+}
+
+void storage_run::restore_folder_times()
+{
+    const std::string path = m_store.options().dir + "/.fs/folder-times." + std::to_string(m_store.shard());
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f)
+        return;
+    char line[8192];
+    while (std::fgets(line, sizeof line, f))
+    {
+        std::string_view l(line);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
+            l.remove_suffix(1);
+        const size_t a = l.find('\t'), b = a == std::string_view::npos ? a : l.find('\t', a + 1);
+        std::string folder;
+        int64_t ms = 0;
+        if (b == std::string_view::npos || !hex_decode(l.substr(a + 1, b - a - 1), folder) ||
+            std::from_chars(l.data() + b + 1, l.data() + l.size(), ms).ec != std::errc{})
+            continue;
+        m_store.restore_folder_time(l.substr(0, a), folder, ms);
+    }
+    std::fclose(f);
+    ::unlink(path.c_str());
 }
 
 void storage_run::fs_setup()

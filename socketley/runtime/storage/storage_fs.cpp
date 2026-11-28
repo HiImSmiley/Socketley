@@ -6235,8 +6235,16 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
                     n.err = fs::fs_err::ok;
                     n.directory = true;
                     n.file_id = id_of(s.bucket, key + "/");
+                    // The marker's time as every protocol shows a file's (x-amz-meta-mtime, which the sweep writes the
+                    // moment of its names' last change into), and its change time.
                     if (!p.objects.empty() && p.objects.front().key == key + "/")
-                        n.mtime_ms = p.objects.front().meta.mtime_ms;
+                    {
+                        const fs::node m = file_node(s.bucket, key + "/", p.objects.front().meta);
+                        n.mtime_ms = m.mtime_ms;
+                        n.mtime_sub_ns = m.mtime_sub_ns;
+                        n.changed_ft = m.changed_ft;
+                        n.times_set |= m.times_set & fs::time_changed;
+                    }
                     else
                         n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
                     folder_named(s, key + "/", [n, cb](int64_t named) mutable

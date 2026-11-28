@@ -1239,6 +1239,17 @@ public:
     uint64_t folder_change_count(std::string_view bucket, std::string_view folder);
     // When this shard last made, removed or replaced a name in `folder` since it started; 0 if it has not.
     int64_t folder_named_ms(std::string_view bucket, std::string_view folder);
+    // Those moments written into the folders' markers (their modify and change time), each folder once, and `then`
+    // once every change is answered: a second's names in a folder cost its marker one header write (the sweep's),
+    // and a stop writes what is left, so a folder's time outlives a restart. A folder without a marker is skipped.
+    void write_folder_times(std::function<void()> then);
+    bool folder_times_due() const { return !m_folder_times_due.empty(); }
+    // The moments not yet written, taken (a stop keeps them in a file of its own, whose next start gives them back);
+    // and one given back: the folder's time from now on, and due to its marker again.
+    std::vector<std::tuple<std::string, std::string, int64_t>> take_folder_times_due();
+    void restore_folder_time(std::string_view bucket, std::string_view folder, int64_t ms);
+    // Told when a folder's moment is first due, so the runtime's sweep runs to write it.
+    void set_folder_due_listener(std::function<void()> fn) { m_folder_due_listener = std::move(fn); }
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
     uint64_t started_ms() const { return m_started_ms; }
 
@@ -1607,6 +1618,9 @@ private:
     void count_change(bucket& b, std::string_view key);
     // The folder `key` is named in has a name made, removed or replaced now.
     void name_change(bucket& b, std::string_view key);
+    // Folders whose marker is to take a moment (write_folder_times): bucket '\0' folder, and the moment.
+    std::map<std::string, int64_t> m_folder_times_due;
+    std::function<void()> m_folder_due_listener;
     // The change of `key` kept in the ring, gone or not as the bucket holds it now.
     void note_change(const bucket& b, const std::string& key);
     std::deque<change_event> m_changes;

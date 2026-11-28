@@ -175,6 +175,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
         if (m_feed)
             m_feed->reload();
     });
+    m_store.set_folder_due_listener([this]() { arm_sweep(); });
     m_store.set_key_listener([this](const std::string& bucket, const std::string& key)
     {
         m_names.changed(bucket, key);
@@ -320,6 +321,8 @@ bool storage_run::open(std::string& err)
 
 bool storage_run::listen_on(int fd)
 {
+    // The folders' moments the last stop kept, the store open by now.
+    restore_folder_times();
     m_listen_fd = fd;
     arm_accept();
     tell_started();
@@ -779,7 +782,9 @@ void storage_run::sweep()
     tell_started();
     fs_tick();
     flush_access_logs(false);
-    if (!m_conns.empty() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
+    // The folders a name changed in this second take the moment into their markers.
+    m_store.write_folder_times([] {});
+    if (!m_conns.empty() || m_store.folder_times_due() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
         m_store.lifecycle_buckets() != 0 || m_store.any_doubt() || !m_access_logs.empty() || m_scrub.enabled() ||
         m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled() ||
         !m_locks_synced || m_locks.size() != 0 || (m_smb && m_smb->connections() != 0) ||
@@ -856,6 +861,9 @@ void storage_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    // The folders' moments not yet in their markers (the sweep's second had not come), kept for the next start: their
+    // markers are often another shard's, which stops at this moment too and takes no header change.
+    keep_folder_times();
     // The name indexes begin nothing more, so what their thread has under way ends while the store drains.
     m_names.quiesce();
     stop_rpc();

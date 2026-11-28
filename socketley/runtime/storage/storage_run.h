@@ -781,6 +781,10 @@ public:
     void on_cqe(struct io_uring_cqe* cqe) override;
 
     // Everything is closed and the run is left for the loop to finish with.
+    // The folders' moments a stop has not written into their markers, in <dir>/.fs/folder-times.<shard> (one line a
+    // folder: the bucket, the folder in hex, the moment), and given back to the store at the next start.
+    void keep_folder_times();
+    void restore_folder_times();
     void drain_answers();
     void stop();
     // Nothing is owed to this run any more, so it can be freed.

@@ -37028,10 +37028,6 @@ A continuously available share keeps its handles through a worker's restart on t
 .RI ( <dir>/.fs/handles.<shard> );
 another node of a cluster does not take them over.
 .PP
-.B "A folder's time past its making lasts while the runtime runs."
-A name made, removed or replaced in a folder moves its modify and change time; the moment is each worker's, not
-written into the folder's marker, so after a restart a folder shows its marker's time until a name in it changes again.
-.PP
 .B "What is not yet tried with the real client."
 Windows' SMB Multichannel over two interfaces, IAKerb without a way to the KDC, SMB over QUIC from Windows 11, the
 Finder and Time Machine have run against smbtorture, Samba's and the kernel's clients only.

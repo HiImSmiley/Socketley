@@ -231,7 +231,8 @@ Three more come with the fleet:
   answer it; it made an empty file there and cut it to the size (found by `fuzz_sftp`).
 - Network drives: a folder's modify and change time move when a name in it is made, removed or replaced (a file
   renamed over another), over SMB, NFS and the other drives, as a local file system's do; a write of a file's bytes
-  leaves them. They stayed at the folder's making (xfstests generic/309).
+  leaves them. They stayed at the folder's making (xfstests generic/309). The moment goes into the folder's marker
+  within a second, at most one header write a folder and second, so it outlives a restart.
 - Network drives: a file's extended attributes keep the case of their names (one entry a name whatever its case, as
   SMB's EAs are; they were listed in lower case), and `user.mtime` is the file's modify time and no attribute of its
   own (it was listed beside the others, and setting it changed the time) (xfstests generic/337, 377).

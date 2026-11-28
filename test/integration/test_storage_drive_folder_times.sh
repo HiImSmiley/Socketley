@@ -10,6 +10,8 @@
 #   * a write of a file's bytes moving its folder's time (a local file system's does not)
 #   * a second NFS client listing the folder as it cached it, the new file missing until a remount
 #   * the share's root, which has no marker, kept at its bucket's making
+#   * a folder's time back at its marker's making after a restart: the moment not written into the marker, by the
+#     sweep within a second or by the stop
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -72,6 +74,31 @@ check "a write of a file's bytes leaves its folder's time" "$(sudo -n stat -c %Y
 sleep 1.2
 sudo -n rm "$C/d/f"
 check "a file removed moves its folder's time" "$([ "$(sudo -n stat -c %Y "$C/d")" -gt "$m3" ] && echo later || echo same)" later
+
+# The time outlives a restart: in the folder's marker, written by the sweep within a second, or by the stop. Read
+# through a new SMB connection each time (smbclient allinfo): cifs answers a stat of a folder it holds a lease of
+# from what it cached.
+ftime() {
+    local t
+    t=$(smbclient //127.0.0.1/fotos -p "$PS" -U "$KA%$SA" -m SMB3 -c "allinfo $1" 2>/dev/null | sed -n 's/^write_time: *//p' | head -1)
+    [ -n "$t" ] && date -d "$t" +%s
+}
+for when in sweep stop; do
+    sudo -n mkdir "$C/kept-$when"
+    sleep 1.2
+    before=$(ftime "kept-$when")
+    sleep 1.2
+    sudo -n touch "$C/kept-$when/new"
+    after=$(ftime "kept-$when")
+    [ "$when" = sweep ] && sleep 1.5
+    "$BIN" stop foldtimes >/dev/null 2>&1
+    "$BIN" start foldtimes >/dev/null 2>&1
+    for _ in $(seq 1 100); do smbclient -L 127.0.0.1 -p "$PS" -U "$KA%$SA" -m SMB3 2>/dev/null | grep -q fotos && break; sleep 0.2; done
+    got=""
+    for _ in $(seq 1 30); do got=$(ftime "kept-$when") && [ -n "$got" ] && break; sleep 0.5; done
+    check "a folder's time after a name in it changed outlives a restart (written by the $when)" \
+        "$([ "${after:-0}" -gt "${before:-0}" ] && [ "${got:-0}" -ge "$after" ] && echo kept || echo "before $before after $after restarted ${got:-none}")" kept
+done
 
 # Two NFS clients: B lists the folder, A makes a file in it, B lists it again.
 sudo -n mkdir "$A/shared"
