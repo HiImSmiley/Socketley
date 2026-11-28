@@ -782,7 +782,8 @@ private:
     std::function<uint64_t()> m_now;
     // SMB3 POSIX extensions negotiated (3.1.1 with the context).
     bool m_posix{false};
-    // A path of a POSIX open: '\' between names, every other byte the name's own.
+    // A path of a POSIX open: '/' between names, as Linux's cifs sends them on a mount with -o posix (and '\', as
+    // other clients do), every other byte but NUL the name's own.
     static fs::fs_err posix_path(std::string_view name, std::string& out);
     bool posix_asked(const create_req& q) const;
     std::function<void()> m_idle;

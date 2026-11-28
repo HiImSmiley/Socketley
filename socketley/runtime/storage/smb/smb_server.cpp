@@ -497,7 +497,9 @@ fs::fs_err connection::posix_path(std::string_view name, std::string& out)
     out.clear();
     for (const char ch : name)
     {
-        if (ch == '/' || ch == '\0')
+        // cifs with -o posix sends "d/f" for a file in a folder (xfstests' every case made one in a folder of its
+        // own, and each was refused as an invalid name).
+        if (ch == '\0')
             return fs::fs_err::name_invalid;
         out += ch == '\\' ? '/' : ch;
     }

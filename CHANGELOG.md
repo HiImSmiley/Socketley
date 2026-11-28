@@ -221,6 +221,8 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- SMB: a Linux cifs mount with `-o posix` makes files in folders: its paths with `/` between the names were refused
+  as invalid names.
 - SMB: statfs on a Linux cifs mount with `-o posix` (`df`) answers, from FileFsPosixInformation; it failed with
   EIO, and xfstests could not take such a mount.
 - Network drives: an SMB client's CREATE of a file it closes without writing, its delete-on-close and its rename

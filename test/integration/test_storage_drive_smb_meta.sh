@@ -14,6 +14,7 @@
 #   * lookupsids that does not name a SID the descriptor gave, or names one it does not know
 #   * fallocate -p that changes the size or leaves the bytes; a range query that says the hole is data
 #   * a time_machine share whose volume is the disk's size rather than its own
+#   * a POSIX path with '/' between its names (cifs's "sub/f") refused as an invalid name
 #   * statfs on a mount with -o posix failing (FileFsPosixInformation not answered: EIO, xfstests cannot mount)
 # suite: isolated
 set -uo pipefail
@@ -164,6 +165,11 @@ if command -v mount.cifs >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         # The mode says what the user may do (B75): a writer's file 0644, its folder 0755 -- not the 0444 of the
         # read-only open a stat makes.
         check "a writer's file is 0644 over POSIX, and its folder 0755" "$(stat -c %a "$PM/case.txt") $(stat -c %a "$PM")" "644 755"
+        # A file in a folder: cifs names it "sub/inner.txt" over POSIX, '/' between the names.
+        sudo -n mkdir -p "$PM/sub/deeper" && echo inner | sudo -n tee "$PM/sub/deeper/inner.txt" >/dev/null
+        for _ in $(seq 1 25); do [ "$(s3 "$ANN" "$U/fotos/sub/deeper/inner.txt")" = inner ] && break; sleep 0.2; done
+        check "posix: a file in a folder in a folder is made, and is the object sub/deeper/inner.txt" \
+            "$(cat "$PM/sub/deeper/inner.txt" 2>&1) $(s3 "$ANN" "$U/fotos/sub/deeper/inner.txt")" "inner inner"
         # statfs(2) over POSIX is FileFsPosixInformation: the blocks of 4 KiB FileFsFullSizeInformation counts.
         check "df on the posix mount answers, in blocks of 4 KiB" "$(stat -f -c %S "$PM" 2>&1)" 4096
         sudo -n umount "$PM"
