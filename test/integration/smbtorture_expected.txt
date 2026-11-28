@@ -2,7 +2,6 @@
 # A case taken off when it is green; one marked open is a defect not fixed yet or not yet looked into.
 smb2.compound.related4	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
 smb2.compound.related7	its setup sets a DACL, which the drive refuses (no DACL per file: what a user may do is the share's rights and IAM's)
-smb2.compound.invalid2	the drive answers its CLOSEs under the session ~0, which is none, USER_SESSION_DELETED and INVALID_PARAMETER as the test wants (seen on the wire, 2026-11-28), unsigned since there is no key for a session that is not there; smbtorture's client holds a copy of the session under ~0 with the signing key and takes the unsigned answer as ACCESS_DENIED. Sealed it is green.
 smb2.create.gentest	its options part passes; then (create.c:253) access_mask 0x0de0fe00, should be 0x0df0fe00: it expects a CREATE asking SYNCHRONIZE alone refused, which smb2.lease.statopen4, smb2.oplock.statopen1 and smb2.sharemode open files with and expect opened -- the drive opens it (refusing it made those four red, smbtorture 4.24.6)
 smb2.create.aclfile	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set
 smb2.create.acldir	no DACL per file: what a user may do is the share's rights and IAM's, so a security descriptor is not set

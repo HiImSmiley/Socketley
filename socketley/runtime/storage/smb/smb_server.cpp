@@ -1406,6 +1406,10 @@ std::string connection::framed_joined(work& wk)
 {
     work* w = &wk;
     std::string frame;
+    // The session whose key signed the frame's answers so far: an answer under one that is not there (a compound's
+    // message naming a session gone or never made) is signed with it, as Samba signs it, since the client asked with
+    // that session and holds its key (smbtorture smb2.compound.invalid2, signing required).
+    uint64_t frame_signer = 0;
     for (size_t i = 0; i < w->answers.size(); ++i)
     {
         std::string& m = w->answers[i];
@@ -1427,7 +1431,10 @@ std::string connection::framed_joined(work& wk)
         {
             const auto s = m_sessions.find(h.session_id);
             if (s != m_sessions.end() && s->second.valid && !s->second.guest && !w->sealed)
+            {
                 sign(m_dialect, m_signing, signing_key(w->channel, h.session_id), m);
+                frame_signer = h.session_id;
+            }
             // A re-authentication's legs are signed with the key of the session it is of, and so is the answer that
             // ends one that failed (MS-SMB2 3.3.4.1.1: a client of a signed session takes nothing else).
             else if (!w->sealed)
@@ -1451,6 +1458,8 @@ std::string connection::framed_joined(work& wk)
                 }
                 else if (const auto fk = m_farewell_keys.find(h.session_id); fk != m_farewell_keys.end())
                     sign(m_dialect, m_signing, fk->second, m);
+                else if (s == m_sessions.end() && frame_signer)
+                    sign(m_dialect, m_signing, signing_key(w->channel, frame_signer), m);
             }
             // 3.1.1's sessions hash every SESSION_SETUP answer short of the last into their keys -- as it is sent,
             // signed when it is, as the client hashes what it took (a binding's legs are signed).
