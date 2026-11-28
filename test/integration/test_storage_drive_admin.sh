@@ -15,6 +15,7 @@
 #   * df on the mount showing the disk rather than the bucket's quota, or the used bytes not after a write
 #   * on_session not asked (a refused user signs in), on_file not asked (a refused name is written), or a raise
 #     taken as yes
+#   * a verb of a name no runtime has, or of a storage that is stopped, answered as anything but that (running_of)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -212,4 +213,12 @@ du=$(smb "$ANN" neu SMB3 'du' | grep -i 'blocks available')
 avail=$(awk '{for (i = 1; i <= NF; i++) if ($i == "blocks" && $(i + 1) == "available") print $(i - 1)}' <<<"$du")
 # The other files of the bucket take a few bytes too: 70 MiB to the nearest.
 check "and after 30 MiB written, 70 MiB are free" "$(( (avail * bsize + 524288) / 1048576 ))" 70
+
+# ── the verbs of a name that is no runtime, and of a storage that is stopped ──
+check "sessions of a name no runtime has says so" "$("$BIN" verb nodrive sessions 2>&1)" "no runtime named nodrive"
+"$BIN" stop drvadmin >/dev/null 2>&1
+for v in shares sessions opens "disconnect alice"; do
+    check "$v of a stopped storage says it is not running" "$("$BIN" drvadmin $v 2>&1)" "drvadmin is not running"
+done
+"$BIN" start drvadmin >/dev/null 2>&1
 drive_done
