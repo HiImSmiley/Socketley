@@ -2540,7 +2540,8 @@ std::string node_run::stats() const
                          (m_user->device() ? "\nuser_handshakes:" + std::to_string(m_user->device()->c.handshakes_done) +
                                                  "\nuser_bad_mac:" + std::to_string(m_user->device()->c.bad_mac) +
                                                  "\nuser_undecryptable:" + std::to_string(m_user->device()->c.undecryptable) +
-                                                 "\nuser_not_allowed:" + std::to_string(m_user->device()->c.not_allowed)
+                                                 "\nuser_not_allowed:" + std::to_string(m_user->device()->c.not_allowed) +
+                                                 "\nuser_dishonest:" + std::to_string(m_user->device()->c.dishonest)
                                            : std::string())
                    : std::string("\ndatapath:kernel")) +
            "\nhome_relay:" + home_text() + "\nudp_ways:" + std::to_string(m_udp_ways.size()) + "\nrelays:" +

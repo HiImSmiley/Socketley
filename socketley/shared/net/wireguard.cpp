@@ -455,14 +455,21 @@ void device::delivered(peer& p, session& s, const sockaddr_storage& from, sockle
         return;   // a keepalive
     p.last_data_received_ms = now_ms;
     p.keepalive_owed = true;
-    // Only a packet from an address the peer is allowed to send from goes on (5.4.6's cryptokey routing).
+    // Only a packet from an address the peer is allowed to send from goes on (5.4.6's cryptokey routing), and only
+    // one whose own length is honest: no shorter than its header, no longer than what was sealed, the padding after it
+    // cut off (the kernel's dishonest_packet_size).
     int family = 0;
     const uint8_t* src = address_of(body, plain, false, family);
-    size_t length = plain;
+    size_t length = 0;
     if (src && family == AF_INET)
-        length = std::min<size_t>(plain, (size_t{body[2]} << 8) | body[3]);
+        length = (size_t{body[2]} << 8) | body[3];
     else if (src)
-        length = std::min<size_t>(plain, 40 + ((size_t{body[4]} << 8) | body[5]));
+        length = 40 + ((size_t{body[4]} << 8) | body[5]);
+    if (src && (length < (family == AF_INET ? 20u : 40u) || length > plain))
+    {
+        ++c.dishonest;
+        return;
+    }
     if (!src || std::none_of(p.allowed.begin(), p.allowed.end(),
                              [&](const ip_block& b) { return within(b, src, family); }))
     {

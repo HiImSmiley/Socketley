@@ -173,7 +173,7 @@ public:
     struct counters
     {
         uint64_t handshakes_sent{0}, handshakes_done{0}, bad_mac{0}, replays{0}, unknown_index{0}, not_allowed{0},
-            undecryptable{0}, staged_dropped{0}, cookies{0};
+            undecryptable{0}, staged_dropped{0}, cookies{0}, dishonest{0};
     } c;
 
 private:

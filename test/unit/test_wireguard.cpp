@@ -123,6 +123,20 @@ TEST_CASE("wireguard primitives: HChaCha20 and keyed BLAKE2s against their publi
     CHECK(hex(mac, 32) == "48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49");
 }
 
+TEST_CASE("wireguard: a public key of low order gives no shared secret, so no handshake goes on with it")
+{
+    noise::keypair k;
+    REQUIRE(noise::generate(k));
+    noise::key zero{}, out{};
+    // The all-zero point and the point of order eight both give an all-zero result, which X25519 refuses.
+    CHECK_FALSE(noise::dh(k.priv, zero, out));
+    noise::key order8{};
+    const uint8_t p8[32] = {0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+                            0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00};
+    std::memcpy(order8.data(), p8, 32);
+    CHECK_FALSE(noise::dh(k.priv, order8, out));
+}
+
 TEST_CASE("wireguard: TAI64N and the replay window")
 {
     const auto t = wg::tai64n(1, 2);
@@ -217,6 +231,34 @@ TEST_CASE("wireguard: two devices make a session and carry packets both ways, an
     CHECK(at_a.size() == 1);
     CHECK(a.c.not_allowed == 1);
 
+    // A packet whose own length is dishonest is dropped after it is opened: shorter than its header, or longer
+    // than what was sealed (the kernel's dishonest_packet_size); an honest one with padding behind it comes out cut.
+    const auto sealed_from_b = [&](std::string packet) {
+        out.assign(packet.size() + 64, '\0');
+        REQUIRE(b.seal(*x.b_a, reinterpret_cast<const uint8_t*>(packet.data()), packet.size(),
+                       reinterpret_cast<uint8_t*>(out.data()), len, now + 6));
+        std::vector<wg::outgoing> d(1);
+        d[0].bytes = out.substr(0, len);
+        return d;
+    };
+    std::string zero = ip4(2, 1, 100);
+    zero[2] = zero[3] = 0;
+    auto d = sealed_from_b(zero);
+    deliver(a, from_b, d, now + 6, to_b, at_a);
+    std::string longer = ip4(2, 1, 100);
+    longer[2] = 0x05;
+    longer[3] = static_cast<char>(0xdc);   // 1500, of a packet of 100
+    d = sealed_from_b(longer);
+    deliver(a, from_b, d, now + 6, to_b, at_a);
+    CHECK(at_a.size() == 1);
+    CHECK(a.c.dishonest == 2);
+    std::string padded = ip4(2, 1, 60);
+    std::string with_tail = padded + std::string(7, 'x');
+    d = sealed_from_b(with_tail);
+    deliver(a, from_b, d, now + 6, to_b, at_a);
+    REQUIRE(at_a.size() == 2);
+    CHECK(at_a[1] == padded);
+
     // Routing by destination: 10.1.0.2 is b's at a, nothing is 10.1.0.9's.
     CHECK(a.route(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size()) == x.a_b);
     std::string nowhere = ip4(1, 9, 10);
@@ -224,8 +266,8 @@ TEST_CASE("wireguard: two devices make a session and carry packets both ways, an
 
     // Ten seconds after data came and nothing went back, b sends a keepalive; after 120 s the initiator rekeys.
     std::vector<wg::outgoing> ticks;
-    // The last data a took came at now + 5 (the packet it then dropped was authentic all the same).
-    a.tick(now + 5 + wg::keepalive_ms, ticks);
+    // The last data a took came at now + 6 (the packets it then dropped were authentic all the same).
+    a.tick(now + 6 + wg::keepalive_ms, ticks);
     REQUIRE(ticks.size() == 1);
     CHECK(ticks[0].bytes.size() == wg::transport_overhead);
     ticks.clear();
