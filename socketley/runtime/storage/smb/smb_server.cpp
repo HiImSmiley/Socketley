@@ -2085,9 +2085,11 @@ void connection::dispatch_one(const std::shared_ptr<work>& w, const header& h, s
 {
     const auto c = static_cast<cmd>(h.command);
     // What one session sealed speaks for that session alone, or its keys would vouch for another's unsigned requests.
+    // A session that is not there at all is said to be gone, as Windows answers it (MS-SMB2 3.3.5.2.9; smbtorture
+    // smb2.compound.invalid2): no other session's work is done either way.
     if (w->sealed && h.session_id != w->sealed_session)
     {
-        r(status::access_denied, {});
+        r(m_sessions.count(h.session_id) ? status::access_denied : status::user_session_deleted, {});
         return;
     }
     if (c == cmd::negotiate)
