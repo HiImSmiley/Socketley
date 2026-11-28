@@ -2,6 +2,7 @@
 #include "stream_disk.h"
 #include "stream_node_frames.h"
 #include "../../shared/ipc/exit_bound.h"
+#include "../../shared/runtime/cgroup.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -368,9 +369,19 @@ bool stream_run::start(std::string& why)
         };
     m_rooms.name("stream-room");
     if (m_rooms.attach(m_io))
+    {
         m_ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
             m_rooms.submit(0, std::move(work), std::move(done));
         };
+        // What the shard's logs may hold written and not written back, under --fsync never and interval: a quarter
+        // of the memory.max above the worker (its cgroup's or the scope's it runs in), split over the shards, or a
+        // sixteenth of the machine's memory without one; 16-256 MiB a shard. Without it a stream under memory.max
+        // filled its cgroup with dirty pages and was the OOM killer's (W2k cache in a 4 GiB scope, 2026-11-28).
+        const uint64_t cg = socketley::cgroup::own_memory_max();
+        const uint64_t mem = cg ? cg / 4
+                                : static_cast<uint64_t>(::sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) / 16;
+        m_ring.dirty_limit = std::clamp<uint64_t>(mem / std::max<uint32_t>(m_shards, 1), 16u << 20, 256u << 20);
+    }
     else
         m_rooms.stop();
     m_loop.register_owner(this);
@@ -5363,6 +5374,10 @@ std::string stream_run::stats() const
     st::put(out, "log_room_bytes", room);
     st::put(out, "log_rooms", m_ring.rooms);
     st::put(out, "log_rooms_skipped", m_ring.rooms_skipped);
+    st::put(out, "log_dirty_bytes", m_ring.dirty_out);
+    st::put(out, "log_dirty_limit", m_ring.dirty_limit);
+    st::put(out, "log_writebacks", m_ring.writebacks);
+    st::put(out, "log_dirty_waits", m_ring.dirty_waits);
     st::put(out, "log_write_rate", m_ring.write_rate());
     st::put(out, "log_stream_write_rate", m_ring.owner_rate());
     st::put(out, "log_inline_writes", m_ring.inline_writes);
