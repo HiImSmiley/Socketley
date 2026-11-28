@@ -525,13 +525,39 @@ std::vector<allowance> policy::routed(const ip_block& prefix, const std::vector<
     return out;
 }
 
-bool policy::reaches(const device& from, const device& to, const std::vector<device>& all, const identities& ids) const
+bool policy::reaches(const device& from, const device& to, const std::vector<device>&, const identities& ids) const
 {
     if (!m_in_force)
         return true;
-    for (const allowance& a : inbound(to, all, ids))
-        if (covers(a.src, from.v4) || covers(a.src, from.v6))
-            return true;
+    // What inbound(to) lets in, asked of `from` alone: the rules once, not every device a source names.
+    const bool addressed = from.v4.family || from.v6.family;
+    for (const rule& r : m_rules)
+        for (const target& t : r.dst)
+        {
+            if (t.ports.empty())
+                continue;
+            const bool self = t.sel == "autogroup:self";
+            if (!self && !matches(t.sel, to, ids))
+                continue;
+            if (self && (!to.tags.empty() || to.user.empty()))
+                continue;
+            for (const std::string& s : r.src)
+            {
+                ip_block p;
+                if (!self && !s.starts_with("tag:") && !s.starts_with("group:") && !s.starts_with("autogroup:") &&
+                    s != "*" && s.find('@') == std::string::npos && prefix_of(s, p))
+                {
+                    if (covers(p, from.v4) || covers(p, from.v6))
+                        return true;
+                    continue;
+                }
+                if (!addressed || from.id == to.id || !matches(s, from, ids))
+                    continue;
+                if (self && (from.user != to.user || !from.tags.empty()))
+                    continue;
+                return true;
+            }
+        }
     return false;
 }
 

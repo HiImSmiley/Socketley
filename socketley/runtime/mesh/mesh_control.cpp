@@ -2089,15 +2089,21 @@ netmap control_run::netmap_for(const node_record& self) const
     // Under a policy a node sees only the peers it may reach or that may reach it, and is told what it lets in.
     const std::vector<device> all = m_policy.in_force() ? devices() : std::vector<device>{};
     const identities ids = who();
-    const auto as_device = [&](uint32_t id) {
-        const auto it = std::find_if(all.begin(), all.end(), [&](const device& d) { return d.id == id; });
-        return it == all.end() ? device{} : *it;
+    // A device by its id in one step, since a map asks it of every node.
+    std::unordered_map<uint32_t, size_t> at;
+    at.reserve(all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        at.emplace(all[i].id, i);
+    const auto as_device = [&](uint32_t id) -> const device& {
+        static const device none{};
+        const auto it = at.find(id);
+        return it == at.end() ? none : all[it->second];
     };
-    const device me = as_device(self.id);
+    const device& me = as_device(self.id);
     const auto visible = [&](uint32_t id) {
         if (!m_policy.in_force())
             return true;
-        const device other = as_device(id);
+        const device& other = as_device(id);
         return m_policy.reaches(me, other, all, ids) || m_policy.reaches(other, me, all, ids);
     };
     if (m_policy.in_force())
@@ -2158,7 +2164,8 @@ netmap control_run::netmap_for(const node_record& self) const
         const bool for_a_member = std::any_of(m_reg.members.begin(), m_reg.members.end(), [&](const member_record& mem) {
             if (mem.hub != self.id || !m_policy.in_force())
                 return false;
-            const device d = as_device(mem.id), other = as_device(n.id);
+            const device& d = as_device(mem.id);
+            const device& other = as_device(n.id);
             return m_policy.reaches(d, other, all, ids) || m_policy.reaches(other, d, all, ids);
         });
         // A router is given whoever the rules let reach a range behind it, and they it: the range's packets are

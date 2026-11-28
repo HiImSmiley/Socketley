@@ -137,6 +137,53 @@ TEST_CASE("autogroup:self lets a user's own devices reach one another, and grant
     CHECK_FALSE(lets(p.inbound(all[0], all, ids()), "100.71.0.2", 6, 1));   // the tagged nas is nobody's self
 }
 
+TEST_CASE("whether one device reaches another is what the other's inbound lets in from it, asked of the rules alone")
+{
+    const std::vector<device>& all = devices();
+    for (const char* text : {R"({
+        "groups": {"group:family": ["alice@", "bob@"]},
+        "acls": [
+            {"action": "accept", "src": ["group:family"], "dst": ["tag:nas:443"]},
+            {"action": "accept", "src": ["group:ops"], "dst": ["tag:nas:22"], "proto": "tcp"},
+            {"action": "accept", "src": ["autogroup:admin"], "dst": ["*:*"]},
+            {"action": "accept", "src": ["100.71.0.3/32"], "dst": ["alice@:80"]},
+        ],
+    })", R"({
+        "grants": [
+            {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+            {"src": ["bob@"], "dst": ["100.71.0.0/24"], "ip": ["udp:3478", "tcp:8000-8100"]},
+            {"src": ["*"], "dst": ["tag:nas"], "ip": ["tcp:443"]},
+        ],
+    })"})
+    {
+        policy p;
+        std::string why;
+        REQUIRE_MESSAGE(p.parse(text, why), why);
+        device none;
+        std::vector<device> with = all;
+        with.push_back(none);
+        for (const device& to : with)
+            for (const device& from : with)
+            {
+                // The answer the long way: every allowance of `to`, one of them covering `from`'s address.
+                bool expected = false;
+                for (const allowance& a : p.inbound(to, all, ids()))
+                    for (const ip_block* x : {&from.v4, &from.v6})
+                        if (x->family && x->family == a.src.family)
+                        {
+                            sockaddr_storage ss{};
+                            ss.ss_family = static_cast<sa_family_t>(x->family);
+                            if (x->family == AF_INET)
+                                std::memcpy(&reinterpret_cast<sockaddr_in&>(ss).sin_addr, x->addr, 4);
+                            else
+                                std::memcpy(&reinterpret_cast<sockaddr_in6&>(ss).sin6_addr, x->addr, 16);
+                            expected = expected || a.src.contains(reinterpret_cast<const sockaddr*>(&ss));
+                        }
+                CHECK_MESSAGE(p.reaches(from, to, all, ids()) == expected, from.name << " -> " << to.name);
+            }
+    }
+}
+
 TEST_CASE("tests run before a policy is taken, and an explanation names the rule")
 {
     const std::vector<device>& all = devices();
