@@ -5,7 +5,7 @@
 # --fsync never: its writes go through the ring, which the kernel's dirty throttling does not hold back as it holds a
 # write(), and the cgroup filled with dirty pages until the next charge (a socket's buffer, a page) was the OOM
 # killer's. The segment log now has what it wrote written back as it goes and waits while its shard holds more than
-# its share of the memory.max above it unwritten (log_dirty_limit).
+# half the memory.max above it, split over its shards, unwritten (log_dirty_limit).
 #
 # The scope's MemoryMax is half the box's dirty threshold (vm.dirty_bytes, or dirty_ratio of the memory free), 256 MiB
 # to 1 GiB, so the dirty pages alone could fill it; a box whose threshold is under 512 MiB cannot show the fault and
@@ -76,8 +76,8 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 sl s topic create flood --partitions 4 >/dev/null 2>&1
 W0=$(sl stats s 2>/dev/null | sed -n 's/^pid://p' | head -1)
 limit=$(sl stats s 2>/dev/null | sed -n 's/^log_dirty_limit://p' | head -1)
-[ -n "$limit" ] && [ "$limit" -gt 0 ] && [ "$limit" -le $(( M / 4 )) ] && ok \
-    || bad "the shard's dirty limit comes from the scope's memory.max (a quarter at most)" "limit '$limit', MemoryMax $M"
+[ -n "$limit" ] && [ "$limit" -gt 0 ] && [ "$limit" -le $(( M / 2 )) ] && ok \
+    || bad "the shard's dirty limit comes from the scope's memory.max (half at most)" "limit '$limit', MemoryMax $M"
 
 PIDS=()
 for i in 1 2; do

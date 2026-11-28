@@ -373,14 +373,13 @@ bool stream_run::start(std::string& why)
         m_ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
             m_rooms.submit(0, std::move(work), std::move(done));
         };
-        // What the shard's logs may hold written and not written back, under --fsync never and interval: a quarter
-        // of the memory.max above the worker (its cgroup's or the scope's it runs in), split over the shards, or a
-        // sixteenth of the machine's memory without one; 16-256 MiB a shard. Without it a stream under memory.max
-        // filled its cgroup with dirty pages and was the OOM killer's (W2k cache in a 4 GiB scope, 2026-11-28).
-        const uint64_t cg = socketley::cgroup::own_memory_max();
-        const uint64_t mem = cg ? cg / 4
-                                : static_cast<uint64_t>(::sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) / 16;
-        m_ring.dirty_limit = std::clamp<uint64_t>(mem / std::max<uint32_t>(m_shards, 1), 16u << 20, 256u << 20);
+        // Under a memory.max above the worker (its cgroup's, the runtime's or the scope's it runs in), what the
+        // shard's logs may hold written and not written back, under --fsync never and interval: half of it, split
+        // over the shards, at least 16 MiB. Without it a stream under memory.max filled its cgroup with dirty pages
+        // and was the OOM killer's (W2k cache in a 4 GiB scope, 2026-11-28). A quarter held W2k and W2 cache back
+        // (-32 % / -56 %, -29 % against Kafka). Without a memory.max no bound: the kernel's throttling alone.
+        if (const uint64_t cg = socketley::cgroup::own_memory_max())
+            m_ring.dirty_limit = std::max<uint64_t>(cg / 2 / std::max<uint32_t>(m_shards, 1), 16u << 20);
     }
     else
         m_rooms.stop();
