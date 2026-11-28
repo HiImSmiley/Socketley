@@ -28,8 +28,8 @@ struct share_rule
     // `persistent = on`: continuously available over SMB 3 -- its opens are kept through a restart of the worker
     // (persistent handles, written to <dir>/.fs/handles.<shard>), and a client writes through.
     bool persistent{false};
-    // `case = sensitive`: names are looked up only as written (a share for Linux clients); `insensitive` (the default)
-    // looks a missing name up again ignoring case.
+    // `case = sensitive`: names are looked up only as written (a share for Linux clients); `insensitive` looks a missing
+    // name up again ignoring case. The default is insensitive for a share SMB offers, sensitive for one it does not.
     bool case_sensitive{false};
     // `recycle_name`: the recycle view's name at the share's root in a bucket that keeps versions; `off` (empty) for
     // none.

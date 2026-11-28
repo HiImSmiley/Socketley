@@ -396,3 +396,24 @@ TEST_CASE("a switch is a bare word: the old on/off/yes/no/true/false forms refus
     CHECK(refusal("guest\n") == "line 1: guest is no setting before the first [share]");
     CHECK(refusal("[a]\nshiny\n").starts_with("line 2: a line is [name], a switch"));
 }
+
+TEST_CASE("case: insensitive by default where SMB is offered, sensitive where it is not, and as written either way")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[all]\nbucket = allp\n"
+                         "[nfsonly]\nbucket = nfsb\nprotocols = nfs\n"
+                         "[posix]\nbucket = posx\nprotocols = sftp, ftp, webdav\n"
+                         "[smbtoo]\nbucket = smbn\nprotocols = smb, nfs\n"
+                         "[asked]\nbucket = askd\nprotocols = nfs\ncase = insensitive\n"
+                         "[smbsens]\nbucket = smbs\ncase = sensitive\n",
+                         s, why));
+    INFO(why);
+    REQUIRE(s.shares.size() == 6);
+    CHECK_FALSE(s.shares[0].case_sensitive);   // every protocol, SMB among them
+    CHECK(s.shares[1].case_sensitive);         // NFS alone: a Linux client's names, a kernel tree's ipt_ECN.h and ipt_ecn.h
+    CHECK(s.shares[2].case_sensitive);
+    CHECK_FALSE(s.shares[3].case_sensitive);
+    CHECK_FALSE(s.shares[4].case_sensitive);   // said, so taken
+    CHECK(s.shares[5].case_sensitive);
+}

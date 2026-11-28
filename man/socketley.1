@@ -16058,14 +16058,18 @@ old open's writes are committed before the new one is answered.
 .TP
 .B case
 .B insensitive
-(the default): an SMB client's name that is not there as written opens the key
+(the default for a share SMB offers): an SMB client's name that is not there as written opens the key
 it differs from only in case, after NFC and Unicode's simple case folding, as
 Windows and macOS expect. A key written in that case is taken first, and
 creating a name whose folding a key already has is a collision. Two keys that
 differ only in case, made over S3, are both listed, and each opens by its own
 name.
 .BR sensitive :
-names are taken only as written, for a share Linux clients use.
+names are taken only as written, for a share Linux clients use, and the default
+for one whose
+.B protocols
+leave SMB out (NFS, SFTP, FTP or WebDAV only): Linux's programs take two names
+that differ only in case for two files, and a kernel's source tree has such.
 .TP
 .B comment
 The text the list shows beside it.

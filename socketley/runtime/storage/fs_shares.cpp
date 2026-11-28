@@ -136,12 +136,18 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     // A share without `bucket` is the bucket of its name, which must then be one S3 can name: checked at its end.
     size_t cur_line = 0;
     bool cur_bucket = false;
+    // The share said `case` itself; one that did not and offers no SMB takes names as written (ended).
+    bool cur_case = false;
     // The line each share named its lock_home on (0: none), by its place in out.shares, for the refusal below.
     std::vector<size_t> lock_line;
     const auto ended = [&]() -> bool
     {
         if (!cur)
             return true;
+        // Ignoring case is for SMB's clients (Windows, macOS); a share none of them reaches is Linux's and its
+        // programs', which take two names that differ only in case for two files (a kernel tree has such).
+        if (!cur_case && !(cur->protocols & share_smb))
+            cur->case_sensitive = true;
         // squash names who AUTH_SYS clients are, and only from the addresses `from` names: without them it would be
         // anyone's.
         if (!cur->squash.empty() && cur->from.empty() && cur->from_mesh.empty())
@@ -194,6 +200,7 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return false;
             cur_line = line_no;
             cur_bucket = false;
+            cur_case = false;
             out.shares.push_back({});
             cur = &out.shares.back();
             cur->name = std::string(name);
@@ -351,6 +358,7 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             if (value != "sensitive" && value != "insensitive")
                 return fail("case is sensitive or insensitive, not " + std::string(value));
             cur->case_sensitive = value == "sensitive";
+            cur_case = true;
         }
         else if (key == "read_only" || key == "guest" || key == "browseable" || key == "persistent" ||
                  key == "hide_dot" || key == "home" || key == "mesh_login" || key == "av")
