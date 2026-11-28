@@ -122,6 +122,19 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A share file takes `veto` (names or globs no part of a path may have: not listed, not found, neither made nor
+  renamed to; a WebDAV COPY or MOVE onto one is `403`), `extensions_denied` (file endings a file is not written with:
+  an open to write one or a rename to one is refused, ACCESS_DENIED, what is there is read as before), `max_file` (the
+  largest file: a write or a size past it is STATUS_FILE_TOO_LARGE), `time_machine` (a
+  Mac's Time Machine destination of that size, 1G at least) and `commit_after` (how long a file open for writing stays
+  quiet before its writes are committed, 100ms to 1h, refused outside them). A second `lock_home` for one bucket is
+  refused at its line.
+- The network drives' limits, each refused past it: an SMB connection's open named streams hold at most 256 MiB
+  together; an NFS WRITE or SETATTR of a size past the largest object the store keeps is FBIG, and a session's limits
+  are held (TOOSMALL channels, TOO_MANY_OPS, REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE); SFTP `check-file` takes
+  blocks of 256 bytes at least and no more hashes than one reply holds; Nextcloud's Login Flow v2 has at most 512
+  sign-ins under way at once (`503` past them, the expired ones swept first); a Kerberos time before 1970 or of a day
+  that never was, and an `@GMT` token of a day its month does not have, are refused.
 - Windows' mark of a downloaded file (the stream `Zone.Identifier`) is kept in the file's header while
   it is small, so reading it costs no file of its own; one a browser gave its URLs is a stream as before.
 - `?restore` of `/~dav/` brings back a file deleted more than once with one call: every delete marker
