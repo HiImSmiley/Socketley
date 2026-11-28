@@ -225,6 +225,9 @@ Three more come with the fleet:
   SMB's EAs are; they were listed in lower case), `user.mtime` is the file's modify time and no attribute of its
   own (it was listed beside the others, and setting it changed the time), and a value with a NUL in it is refused
   as not supported, where cifs read the refusal as a missing file (xfstests generic/020, 337, 377, 417).
+- Network drives: where a file's data lies (SMB's QUERY_ALLOCATED_RANGES) leaves out a hole punched in
+  it after a FLUSH committed it, and another open of the file than the one that punched it is told the hole too;
+  both answered the whole file as data (xfstests generic/255, 316 over cifs).
 - `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
   `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
   old one until it started again.

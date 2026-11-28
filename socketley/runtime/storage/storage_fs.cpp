@@ -529,13 +529,32 @@ public:
     void allocated(uint64_t off, uint64_t len,
                    std::function<void(fs::fs_err, std::vector<std::pair<uint64_t, uint64_t>>)> cb) override
     {
-        // Told only where every byte is this file's: over an object, what lies below is the object's file.
+        // Piece by piece as a read takes them: what was written from this file, what lies below from the object's,
+        // past both a hole; never all of it for a file whose staging lies over an object (xfstests generic/255 and
+        // 316 over cifs, whose FLUSH commits before the punch: every range read as allocated).
         std::vector<std::pair<uint64_t, uint64_t>> out;
         const uint64_t end = off < m_size ? off + std::min(len, m_size - off) : off;
-        if (m_under >= 0 || m_lent || !data_ranges(m_fd, m_hdr, m_hdr + off, m_hdr + end, out))
+        // The object's file is the owner's while a commit writes into it: the question waits as a read does.
+        if (m_lent)
         {
-            cb(fs::fs_err::not_supported, {});
+            m_reads_held.push_back([this, off, len, cb = std::move(cb)]() mutable { allocated(off, len, std::move(cb)); });
             return;
+        }
+        for (const piece& pc : pieces_of(off, end))
+        {
+            if (pc.fd < 0)
+                continue;
+            std::vector<std::pair<uint64_t, uint64_t>> got;
+            if (!data_ranges(pc.fd, pc.from - pc.at, pc.from, pc.from + pc.len, got))
+            {
+                cb(fs::fs_err::not_supported, {});
+                return;
+            }
+            for (const auto& [a, n] : got)
+                if (!out.empty() && out.back().first + out.back().second == a)
+                    out.back().second += n;
+                else
+                    out.emplace_back(a, n);
         }
         cb(fs::fs_err::ok, std::move(out));
     }
@@ -5003,6 +5022,17 @@ void storage_backing::allocated(const fs::who& w, const fs::share& s, std::strin
         if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &o.meta))
         {
             done(fs::fs_err::access, {}, cb);
+            return;
+        }
+        // Another open of the key on this shard writing it: its holes are the file's until its commit, as its bytes
+        // are to a read (xfstests generic/255 and 316 over cifs, which asks through another open than the one that
+        // punched: the object before the punch had none).
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
+            live && !live->settled() && !live->overtaken_by(o.meta))
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            live->allocated(off, len, cb);
             return;
         }
         // An object stored as it reads: its file's holes are its own.

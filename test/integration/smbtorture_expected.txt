@@ -21,9 +21,6 @@ smb2.getinfo.qfile_buffercheck	FileAlternateNameInformation: the drive gives no 
 smb2.getinfo.normalized	opens a folder in another case than it was made: the drive's shares are case-sensitive as S3 keys are (the root and the names themselves answer as Windows)
 smb2.getinfo.getinfo_access	FileAlternateNameInformation: the drive gives no 8.3 short names (NOT_SUPPORTED)
 smb2.ioctl.copy-chunk	not built: a server-side copy of a named stream (copy_one_stream)
-smb2.ioctl.sparse_qar_truncated	two data ranges looked for, one answered: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
-smb2.ioctl.sparse_punch	a punched hole still allocated: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
-smb2.ioctl.sparse_qar_ob1	a range not clipped at the hole after it: while a file is open over its stored object, the staging cannot tell holes (what lies below is the object's file) and answers every range as data
 smb2.ioctl.bug14769	FSCTL_SMBTORTURE_FSP_ASYNC_SLEEP is Samba's own test control, which no other server has
 smb2.oplock.batch22b	the case blocks its own transport with iptables (torture/smb2/block.c), which needs root; the suite runs as a user, so block_ok fails before the drive is asked anything
 smb2.oplock.batch26	no oplock on a named stream: a stream's opens are not in the handle table (as smb2.lease.request), so an oplock would be one nothing breaks

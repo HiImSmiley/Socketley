@@ -8090,7 +8090,11 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 }
                 r(n < v.size() ? status::buffer_overflow : status::success, build_ioctl(q.ctl_code, q.id, out));
             };
-            if (off >= stop)
+            // A file that is not sparse is allocated over all of it (MS-FSA 2.1.5.10.22), whatever holes its bytes have
+            // here: smbtorture smb2.ioctl.sparse_hole_dealloc, a file made sparse and then not.
+            if (off < stop && !(o->n.has_attrs && (o->n.attrs & 0x200)))
+                answer(fs::fs_err::ok, {{off, stop - off}});
+            else if (off >= stop)
                 answer(fs::fs_err::ok, {});
             else if (o->staging)
                 o->staging->allocated(off, stop - off, std::move(answer));
