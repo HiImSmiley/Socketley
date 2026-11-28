@@ -40,9 +40,11 @@ for q in "$P" "$W"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q "
 "$BIN" s topic create t --partitions 4 >/dev/null 2>&1
 for p in 0 1 2 3; do for i in 1 2 3; do "$BIN" s produce t --partition $p --key "k$p" "{\"p\":$p,\"i\":$i}" >/dev/null 2>&1; done; done
 
-tally_to_end < <(timeout 120 python3 -u - "$W" "$P" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$W" "$P" "$HERE" 2>&1 <<'PY'
 import base64, json, sys, time, requests
 W, P = int(sys.argv[1]), int(sys.argv[2])
+sys.path.insert(0, sys.argv[3])
+import lib_kafka as k
 B = "http://127.0.0.1:%d" % W
 V2 = {"Content-Type": "application/vnd.kafka.v2+json"}
 SHOP, EVE = ("shop", "shop-pencil-long"), ("eve", "eve-pencil-longer")
@@ -103,6 +105,47 @@ r = requests.delete(base, auth=SHOP, headers=V2)
 check("DELETE the instance (204)", r.status_code == 204, (r.status_code, r.text))
 r = requests.get(base + "/records", auth=SHOP, headers={"Accept": "application/vnd.kafka.json.v2+json"})
 check("and it is gone (404, 40403)", r.status_code == 404 and r.json().get("error_code") == 40403, (r.status_code, r.text))
+# A commit is answered once the group's shard has it, with Confluent's body (200, {"offsets":[]}: kafka-rest's
+# commitOffsets commits synchronously): read back at once, the offset is there; and one the shard refuses (a Kafka
+# client's group) is an error, not a 200 for what was never committed.
+def as_json(r):
+    try:
+        return r.json()
+    except ValueError:
+        return None
+def instance(group, name):
+    requests.post(B + "/consumers/" + group, auth=SHOP, headers=V2, data=json.dumps(
+        {"name": name, "format": "json", "auto.offset.reset": "earliest", "auto.commit.enable": "false"}))
+    base = B + "/consumers/%s/instances/%s" % (group, name)
+    requests.post(base + "/subscription", auth=SHOP, headers=V2, data=json.dumps({"topics": ["t"]}))
+    return base
+rb = instance("readback", "r1")
+recs, end = [], time.time() + 20
+while time.time() < end and not recs:
+    r = requests.get(rb + "/records", auth=SHOP, headers={"Accept": "application/vnd.kafka.json.v2+json"})
+    recs = (as_json(r) or []) if r.status_code == 200 else []
+check("the readback instance reads a record", recs, r.text[:200])
+part, off = (recs[0]["partition"], recs[0]["offset"]) if recs else (0, 0)
+r = requests.post(rb + "/offsets", auth=SHOP, headers=V2,
+                  data=json.dumps({"offsets": [{"topic": "t", "partition": part, "offset": off}]}))
+check("a commit is answered 200 with {\"offsets\":[]}, as Confluent's REST Proxy answers it",
+      r.status_code == 200 and as_json(r) == {"offsets": []}, (r.status_code, r.text))
+r = requests.get(rb + "/offsets", auth=SHOP, headers=V2, data=json.dumps({"partitions": [{"topic": "t", "partition": part}]}))
+got = [o.get("offset") for o in ((as_json(r) or {}) if r.status_code == 200 else {}).get("offsets", [])]
+check("read back at once, the committed offset is the next after the one consumed", got == [off + 1], (r.status_code, r.text))
+kc = k.Conn(P)
+assert k.sign_in_plain(kc, "eve", "eve-pencil-longer")[0] == 0
+e, _, _, _, mid, _ = k.join_group(kc, "busy", "")
+if e == 79:
+    k.join_group(kc, "busy", mid)
+bb = instance("busy", "b1")
+for _ in range(10):
+    r = requests.get(bb + "/records", auth=SHOP, headers={"Accept": "application/vnd.kafka.json.v2+json"})
+    if r.status_code == 200 and as_json(r):
+        break
+r = requests.post(bb + "/offsets", auth=SHOP, headers=V2, data=json.dumps({"offsets": [{"topic": "t", "partition": 0, "offset": 0}]}))
+check("a commit the group's shard refuses (a Kafka client's group) is answered an error, not 200", r.status_code >= 400,
+      (r.status_code, r.text))
 print("end")
 PY
 )
