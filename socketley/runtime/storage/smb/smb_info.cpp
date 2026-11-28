@@ -306,6 +306,20 @@ std::string fs_info(uint8_t c, const volume& v)
         case fs_object_id:
             out.append(64, '\0');
             break;
+        // FileFsPosixInformation, what Linux's cifs asks for statfs(2) on a mount with -o posix (smb311_posix_qfs_info):
+        // the optimal transfer and the block of 4 KiB, the blocks as FileFsFullSizeInformation counts them (8 sectors
+        // of 512 a unit), the file nodes unknown (0), and the volume's serial as the file system's id. Without it df
+        // on such a mount was EIO (STATUS_INVALID_INFO_CLASS), and xfstests could not take the mount.
+        case fs_posix:
+            put32(out, 1u << 20);
+            put32(out, 4096);
+            put64(out, v.total_units);
+            put64(out, v.free_units);
+            put64(out, v.caller_free_units);
+            put64(out, 0);
+            put64(out, 0);
+            put64(out, v.serial);
+            break;
         case fs_sector_size:
             put32(out, 512);
             put32(out, 4096);

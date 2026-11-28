@@ -22,7 +22,9 @@ inline constexpr uint8_t fi_directory = 1, fi_full_directory = 2, fi_both_direct
                          fi_full_ea = 15;
 // File system information classes.
 inline constexpr uint8_t fs_volume = 1, fs_size = 3, fs_device = 4, fs_attribute = 5, fs_control = 6,
-                         fs_full_size = 7, fs_object_id = 8, fs_sector_size = 11;
+                         fs_full_size = 7, fs_object_id = 8, fs_sector_size = 11,
+                         // SMB3 POSIX's FileFsPosixInformation (Samba's SMB2_FS_POSIX_INFORMATION_INTERNAL): statfs(2).
+                         fs_posix = 100;
 
 // One name of a listing, or the file a QUERY_INFO asks of.
 struct info_entry
