@@ -133,11 +133,18 @@ check("a commit is answered 200 with {\"offsets\":[]}, as Confluent's REST Proxy
 r = requests.get(rb + "/offsets", auth=SHOP, headers=V2, data=json.dumps({"partitions": [{"topic": "t", "partition": part}]}))
 got = [o.get("offset") for o in ((as_json(r) or {}) if r.status_code == 200 else {}).get("offsets", [])]
 check("read back at once, the committed offset is the next after the one consumed", got == [off + 1], (r.status_code, r.text))
-kc = k.Conn(P)
+# The Kafka client joins at the group's coordinator, which is the shard that leads its __consumer_offsets partition
+# (decided at run time); asked of another shard it is NOT_COORDINATOR, the group then the instance's alone, and its
+# commit rightly taken (the row was red so, 1 run in 4).
+fc = k.Conn(P)
+assert k.sign_in_plain(fc, "eve", "eve-pencil-longer")[0] == 0
+_, _, _, cport = k.find_coordinator(fc, "busy")
+kc = k.Conn(cport)
 assert k.sign_in_plain(kc, "eve", "eve-pencil-longer")[0] == 0
-e, _, _, _, mid, _ = k.join_group(kc, "busy", "")
+e, gen, _, _, mid, _ = k.join_group(kc, "busy", "")
 if e == 79:
-    k.join_group(kc, "busy", mid)
+    e, gen, _, _, mid, _ = k.join_group(kc, "busy", mid)
+check("the Kafka client holds the group busy (joined at its coordinator)", e == 0 and gen >= 1, (e, gen))
 bb = instance("busy", "b1")
 for _ in range(10):
     r = requests.get(bb + "/records", auth=SHOP, headers={"Accept": "application/vnd.kafka.json.v2+json"})
