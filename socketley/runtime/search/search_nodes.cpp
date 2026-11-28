@@ -319,6 +319,7 @@ void search_run::cluster_after_persist(bool ok)
     for (const raft::message& m : c.pending.messages)
         cluster_send(m);
     cluster_apply(c.pending);
+    cluster_drop_lost();
     c.pending = raft::ready{};
     cluster_pump();
 }
@@ -410,9 +411,36 @@ bool search_run::cluster_propose(task& t)
         return false;
     t.held = true;
     t.raft_index = p.index;
-    m_cluster->held[p.index] = t.uid;
+    m_cluster->held[p.index] = {t.uid, p.term};
     cluster_pump();
     return true;
+}
+
+void search_run::cluster_drop_lost()
+{
+    // A proposal whose index ran as another entry, or whose entry a new leader's log replaced, waits for a commit that
+    // cannot come: its task fails now, as one a later entry passed does.
+    cluster_state& c = *m_cluster;
+    // A snapshot's copy coming in decides them once it has run: the copy's own tasks take their place.
+    if (c.restoring || c.restore_pending)
+        return;
+    for (auto it = c.held.begin(); it != c.held.end();)
+    {
+        const auto term = c.node->term_at(it->first);
+        if (it->first > c.applied && term && *term == it->second.term)
+        {
+            ++it;
+            continue;
+        }
+        if (const auto t = m_task_by_uid.find(it->second.uid); t != m_task_by_uid.end() && t->second->held)
+        {
+            t->second->held = false;
+            ++c.lost;
+            finish(*t->second, {}, api_fail("internal", "The cluster's leader changed before the write was "
+                                                        "committed; send it again.").json());
+        }
+        it = c.held.erase(it);
+    }
 }
 
 void search_run::cluster_apply(const raft::ready& r)
@@ -561,8 +589,8 @@ void search_run::cluster_apply_entry(const raft::entry& e)
     // What this node proposed at or before this entry and was not committed is lost: its leadership ended first.
     for (auto it = c.held.begin(); it != c.held.end() && it->first <= e.index;)
     {
-        const auto t = m_task_by_uid.find(it->second);
-        if (t != m_task_by_uid.end() && t->second->held && !(it->first == e.index && it->second == uid))
+        const auto t = m_task_by_uid.find(it->second.uid);
+        if (t != m_task_by_uid.end() && t->second->held && !(it->first == e.index && it->second.uid == uid))
         {
             t->second->held = false;
             ++c.lost;

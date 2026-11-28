@@ -709,7 +709,13 @@ private:
         // The term whose leader's uids are past every entry it took over (leader_next_uid), zero for none yet.
         socketley::raft::term_t uids_term{0};
         socketley::raft::soft_state soft;
-        std::map<socketley::raft::index_t, uint64_t> held;   // a proposal not yet committed -> its task
+        // A proposal not yet committed, by its index: its task and the term it was proposed in.
+        struct proposed
+        {
+            uint64_t uid{0};
+            socketley::raft::term_t term{0};
+        };
+        std::map<socketley::raft::index_t, proposed> held;
         io_request tick_req{};
         __kernel_timespec tick_ts{};
         bool tick_armed{false};
@@ -754,6 +760,8 @@ private:
     response cluster_receive(const request& r);
     void cluster_tick();
     bool cluster_propose(task& t);
+    // The proposals whose entry is no longer this node's to commit failed.
+    void cluster_drop_lost();
     bool m_cluster_local{false};
     std::string keys_json() const;   // tasks enqueued for this node alone (a snapshot's copy), not proposed
     void cluster_apply_entry(const socketley::raft::entry& e);
