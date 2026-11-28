@@ -2104,6 +2104,10 @@ private:
         bool armed{false};
     };
     timer       m_sweep_timer;
+    // The group-commit window of changes answered before their syncs (object_store::sync_names): a few milliseconds
+    // after the first, one syncfs for all that came meanwhile.
+    timer       m_names_timer;
+    void arm_names_sync();
     // Wakes the sweep for the orphan streams' pass, which the sweep's own timer, armed only while there is work, misses.
     timer       m_orphan_timer;
     timer       m_accept_backoff;

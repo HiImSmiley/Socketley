@@ -1248,17 +1248,21 @@ public:
     int64_t folder_named_ms(std::string_view bucket, std::string_view folder);
     // The syncs the changes answered before them left (change_origin::until_flush, a relaxed commit), made as one
     // syncfs of the store's file system, which covers every shard's: `cb` once one that began after this call is
-    // done. Calls while one runs wait for the next, together.
+    // done. Calls while one runs wait for the next, together. The runtime runs one a few milliseconds after the first
+    // such change (its group-commit window), so a crash of the machine loses those milliseconds at most.
     void sync_names(std::function<void(st)> cb);
     bool names_unsynced() const { return m_names_gen != m_names_synced_gen; }
     // A change left its syncs to sync_names; the sweep is woken for the group sync that makes them within a second.
     void names_unsynced_now()
     {
-        if (!names_unsynced() && m_folder_due_listener)
-            m_folder_due_listener();
+        const bool first = !names_unsynced();
         ++m_names_gen;
         ++m_totals.names_unsynced;
+        if (first && m_names_listener)
+            m_names_listener();
     }
+    // Told when a change first leaves its syncs, so the runtime opens its group-commit window.
+    void set_names_listener(std::function<void()> fn) { m_names_listener = std::move(fn); }
     // Those moments written into the folders' markers (their modify and change time), each folder once, and `then`
     // once every change is answered: a second's names in a folder cost its marker one header write (the sweep's),
     // and a stop writes what is left, so a folder's time outlives a restart. A folder without a marker is skipped.
@@ -1268,7 +1272,7 @@ public:
     // and one given back: the folder's time from now on, and due to its marker again.
     std::vector<std::tuple<std::string, std::string, int64_t>> take_folder_times_due();
     void restore_folder_time(std::string_view bucket, std::string_view folder, int64_t ms);
-    // Told when a folder's moment is first due, or a change first left its syncs, so the runtime's sweep runs.
+    // Told when a folder's moment is first due, so the runtime's sweep runs.
     void set_folder_due_listener(std::function<void()> fn) { m_folder_due_listener = std::move(fn); }
     // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
     uint64_t started_ms() const { return m_started_ms; }
@@ -1646,6 +1650,7 @@ private:
     bool     m_names_syncing{false};
     std::vector<std::function<void(st)>> m_names_waiting;
     std::function<void()> m_folder_due_listener;
+    std::function<void()> m_names_listener;
     // The change of `key` kept in the ring, gone or not as the bucket holds it now.
     void note_change(const bucket& b, const std::string& key);
     std::deque<change_event> m_changes;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test: an SMB client's CREATE of an empty file, delete-on-close and rename are durable at its FLUSH, as
 # SMB promises, and answered before their syncs, which one group sync (syncfs) makes for all of them -- at the FLUSH,
-# or within a second (xfstests generic/417 over cifs: 200 files made and unlinked took longer than its 3 s, each one
+# or 5 ms after the first (the group-commit window) (xfstests generic/417 over cifs: 200 files made and unlinked took longer than its 3 s, each one
 # synced before its answer). --fsync always keeps them synced before the answer. And a crash: the worker killed
 # (kill -9) after a CREATE no FLUSH followed leaves a store that starts and lists, the file there or not; after a
 # FLUSH the file is there. With LAZYFS_DIR the store is on LazyFS and what was not synced is dropped at the crash.
@@ -103,11 +103,11 @@ check "and they are what they became" "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=
 s0=$(stat_of smbnames names_syncs)
 ops a flush >/dev/null
 check "a FLUSH after them waits for a group sync" "$(( $(stat_of smbnames names_syncs) > s0 ? 1 : 0 ))" 1
-sleep 2
+sleep 1
 s1=$(stat_of smbnames names_syncs)
 ops b names >/dev/null
-sleep 2
-check "and without a FLUSH the sweep makes one within a second or two" "$(( $(stat_of smbnames names_syncs) > s1 ? 1 : 0 ))" 1
+sleep 0.2
+check "and without a FLUSH the group-commit window makes one within milliseconds" "$(( $(stat_of smbnames names_syncs) > s1 ? 1 : 0 ))" 1
 
 # ── a crash after a CREATE with no FLUSH, and after one with a FLUSH ──
 crash() {

@@ -176,6 +176,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
             m_feed->reload();
     });
     m_store.set_folder_due_listener([this]() { arm_sweep(); });
+    m_store.set_names_listener([this]() { arm_names_sync(); });
     m_store.set_key_listener([this](const std::string& bucket, const std::string& key)
     {
         m_names.changed(bucket, key);
@@ -427,6 +428,13 @@ void storage_run::on_cqe(struct io_uring_cqe* cqe)
             sweep();
         return;
     }
+    if (req == &m_names_timer.req)
+    {
+        m_names_timer.armed = false;
+        if (m_store.names_unsynced())
+            m_store.sync_names([this](st) { if (m_store.names_unsynced()) arm_names_sync(); });
+        return;
+    }
     if (req == &m_orphan_timer.req)
     {
         m_orphan_timer.armed = false;
@@ -643,6 +651,18 @@ void storage_run::arm_sweep()
         m_sweep_timer.armed = true;
 }
 
+void storage_run::arm_names_sync()
+{
+    if (m_names_timer.armed || m_stopped)
+        return;
+    m_names_timer.ts  = {0, 5 * 1000 * 1000};
+    m_names_timer.req = io_request{};
+    m_names_timer.req.owner = this;
+    m_names_timer.req.type  = op_timeout;
+    if (m_loop.submit_timeout(&m_names_timer.ts, &m_names_timer.req))
+        m_names_timer.armed = true;
+}
+
 void storage_run::arm_orphan_wake()
 {
     if (m_orphan_timer.armed || m_stopped || m_orphan_sweep_ms == 0)
@@ -786,8 +806,8 @@ void storage_run::sweep()
     // syncs (an SMB client's names until its FLUSH) is synced, within a second of it.
     m_store.write_folder_times([] {});
     if (m_store.names_unsynced())
-        m_store.sync_names([](st) {});
-    if (!m_conns.empty() || m_store.folder_times_due() || m_store.names_unsynced() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
+        arm_names_sync();
+    if (!m_conns.empty() || m_store.folder_times_due() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
         m_store.lifecycle_buckets() != 0 || m_store.any_doubt() || !m_access_logs.empty() || m_scrub.enabled() ||
         m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled() ||
         !m_locks_synced || m_locks.size() != 0 || (m_smb && m_smb->connections() != 0) ||
@@ -899,6 +919,11 @@ void storage_run::stop()
     }
     if (m_sweep_timer.armed)
         m_loop.submit_timeout_remove(&m_sweep_timer.req);
+    if (m_names_timer.armed)
+        m_loop.submit_timeout_remove(&m_names_timer.req);
+    // What was answered before its syncs is synced now; the store's drain below lets it finish.
+    if (m_store.names_unsynced())
+        m_store.sync_names([](st) {});
     if (m_orphan_timer.armed)
         m_loop.submit_timeout_remove(&m_orphan_timer.req);
     if (m_accept_backoff.armed)
