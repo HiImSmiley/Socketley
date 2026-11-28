@@ -380,6 +380,20 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, {});
             return;
         }
+        // From the shard renaming a file: this shard's staging of it commits first, or takes its new name after.
+        case 'm':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket, from, to;
+            bool after = false;
+            if (!r.bytes(bucket, 255) || !r.bytes(from, 4096) || !r.bytes(to, 4096) || !r.flag(after))
+            {
+                reply(false, {});
+                return;
+            }
+            moved_elsewhere(bucket, from, to, after, [reply]() { reply(true, {}); });
+            return;
+        }
         // From shard 0: an open of this shard is to have its writes committed, for another shard's open to read.
         case 'C':
         {

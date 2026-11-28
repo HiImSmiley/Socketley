@@ -2248,6 +2248,12 @@ private:
     // Each of `opens` has its writes committed, on whichever shard it is, and then `then`.
     void flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then);
     void flush_delivered(uint64_t open, std::function<void()> done);
+    // A file of `bucket` renamed from `from` to `to` by another shard (storage_backing::move): before the move
+    // (`after` false) this shard's staging of `from` commits the bytes it holds, so what is moved is the file as it
+    // is; after it, the staging takes the new name, so its later writes and its close land there (xfstests
+    // generic/001 with the writer and the renamer on two shards). `done` once that is so.
+    void moved_elsewhere(const std::string& bucket, const std::string& from, const std::string& to, bool after,
+                         std::function<void()> done);
     // The staging the opens of each key on this shard write, while any open has it.
     std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
     // `versions`: per bucket and key, who made its latest version through the file layer on this shard, which one,

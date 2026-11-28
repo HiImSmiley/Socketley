@@ -221,6 +221,9 @@ Three more come with the fleet:
 - the daemon says why `--memory` and `--cpu` are refused when a runtime sets them, at the create and in its log under
   that runtime's name, not at every start of a daemon without a delegated cgroup.
 
+- Network drives: a file one client writes and another renames, their connections on two shards of the storage,
+  is renamed with its bytes, and the writer's later writes and close land under the new name; the old name came
+  back with the bytes at the writer's close.
 - SFTP: a SETSTAT of a size on a path with no file is answered SSH_FX_NO_SUCH_FILE, as truncate(2) and OpenSSH
   answer it; it made an empty file there and cut it to the size (found by `fuzz_sftp`).
 - Network drives: a folder's modify and change time move when a name in it is made, removed or replaced (a file

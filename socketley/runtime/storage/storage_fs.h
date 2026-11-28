@@ -135,6 +135,11 @@ public:
     void open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
               std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb) override;
     uint64_t new_file_id(const fs::share& s, const std::string& key, int64_t created_ft) override;
+    void tell_move(const fs::share& s, const std::string& from, const std::string& to, bool after,
+                   std::function<void()> then);
+    // move() on this shard, once the other shards' stagings of the file are told (tell_move).
+    void move_here(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
+                   std::function<void(fs::fs_err)> cb);
     // When a name in `folder` was last made, removed or replaced, on any shard since it started; 0 if not.
     void folder_named(const fs::share& s, std::string folder, std::function<void(int64_t)> cb);
     // set_xattr's change, once an entry of the name spelled otherwise is gone from the header.

@@ -7449,8 +7449,78 @@ change_origin moved_origin(change_origin o, const fs::who& w)
 }
 }   // namespace
 
+void storage_run::moved_elsewhere(const std::string& bucket, const std::string& from, const std::string& to,
+                                  bool after, std::function<void()> done)
+{
+    const auto live = std::static_pointer_cast<storage_staging>(live_staging(bucket, from));
+    if (!live)
+    {
+        done();
+        return;
+    }
+    if (after)
+    {
+        live->rekey(to);
+        done();
+        return;
+    }
+    if (live->bytes_settled())
+    {
+        done();
+        return;
+    }
+    // A commit that fails leaves the file as its CREATE made it, which the move then takes, as it would here.
+    live->commit([done](fs::fs_err) { done(); });
+}
+
+// The other shards told of a file's move (storage_run::moved_elsewhere), `then` once each has answered.
+void storage_backing::tell_move(const fs::share& s, const std::string& from, const std::string& to, bool after,
+                                std::function<void()> then)
+{
+    if (m_run.m_store.shards() <= 1 || from.empty() || from.back() == '/')
+    {
+        then();
+        return;
+    }
+    bytes::writer q;
+    q.bytes(s.bucket);
+    q.bytes(from);
+    q.bytes(to);
+    q.flag(after);
+    m_run.node().fs_each("m" + q.take(), [](uint32_t, bool, std::string_view) {}, std::move(then));
+}
+
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
+{
+    // The other shards' stagings of the file first: one writing it commits its bytes before the move, and takes the
+    // new name after it (a second client's connection, on another shard, renaming the file a first one writes).
+    if (m_run.m_store.shards() <= 1 || from.empty() || from.back() == '/')
+    {
+        move_here(w, s, std::move(from), std::move(to), replace, std::move(cb));
+        return;
+    }
+    auto alive = m_alive;
+    tell_move(s, from, to, false, [this, alive, w, s, from, to, replace, cb = std::move(cb)]() mutable
+    {
+        if (!*alive)
+            return;
+        move_here(w, s, from, to, replace, [this, alive, s, from, to, cb](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+            {
+                cb(e);
+                return;
+            }
+            tell_move(s, from, to, true, [cb]() { cb(fs::fs_err::ok); });
+        });
+    });
+}
+
+void storage_backing::move_here(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
+                                std::function<void(fs::fs_err)> cb)
 {
     // A file another open of this shard is writing: its bytes are committed first, so what is moved is the file as it
     // is and not the empty object its CREATE made (xfstests generic/001), and the staging follows the file to its new
@@ -7469,7 +7539,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                     cb(e);
                     return;
                 }
-                move(w, s, std::move(from), std::move(to), replace, std::move(cb));
+                move_here(w, s, std::move(from), std::move(to), replace, std::move(cb));
             });
             return;
         }
