@@ -122,7 +122,7 @@ check "by a route and a rule of its own table" 'ip route show table all | grep -
 check "the router gives what it carries its own address in the LAN" 'grep -q "iifname \"sl-router\" oifname != \"sl-router\" masquerade" <<<"$(in1 nft list table inet socketley_mesh_router_nat 2>&1)"' \
     "$(in1 nft list ruleset 2>&1)"
 check "the node that was not told to take routes has none, and its allowed addresses hold no LAN" \
-    '! ip route show table all | grep -q "192.168.10.0/24 dev sl-plain" && ! wg show sl-plain allowed-ips | grep -q 192.168.10' "$(wg show sl-plain allowed-ips 2>&1)"
+    '! ip route show table all | grep -q "192.168.10.0/24 dev sl-plain" && ! wg_dump sl-plain "$BIN" plain | cut -f4 | grep -q 192.168.10' "$(wg_dump sl-plain "$BIN" plain | cut -f1,4 2>&1)"
 check "routes says who carries it" '"$BIN" home routes | grep -qP "^router\t192.168.10.0/24\tapproved\tyes"' "$("$BIN" home routes 2>&1)"
 for _ in $(seq 1 50); do "$BIN" stats laptop | grep -q "^routes_taken:1" && break; sleep 0.2; done
 check "and the node counts it" '"$BIN" stats laptop | grep -q "^routes_taken:1"' "$("$BIN" stats laptop | grep routes)"
@@ -133,8 +133,8 @@ running cli2 spare
 "$BIN" home routes spare --approve all >/dev/null 2>&1
 sleep 2
 check "a second router of the prefix stands by: one peer holds it, the first" \
-    '"$BIN" home routes | grep -qP "^spare\t192.168.10.0/24\tapproved\tstandby" && [ "$(wg show sl-laptop allowed-ips | grep -c 192.168.10.0/24)" -eq 1 ]' \
-    "$("$BIN" home routes 2>&1); $(wg show sl-laptop allowed-ips 2>&1)"
+    '"$BIN" home routes | grep -qP "^spare\t192.168.10.0/24\tapproved\tstandby" && [ "$(wg_dump sl-laptop "$BIN" laptop | cut -f4 | grep -c 192.168.10.0/24)" -eq 1 ]' \
+    "$("$BIN" home routes 2>&1); $(wg_dump sl-laptop "$BIN" laptop | cut -f1,4 2>&1)"
 kill -9 "$D1" 2>/dev/null; daemon_sweep "$T1/daemon.sock" 2>/dev/null; D1=""
 in1 ip link del sl-router 2>/dev/null
 over=""

@@ -4130,6 +4130,7 @@ Every flag a mesh runtime takes, by group.
 | `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. |
 | `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. |
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. |
+| `--kernel-wireguard` |  | Kernel WireGuard: The node's WireGuard is the kernel's interface rather than socketley's own over a TUN with the segmentation offloads. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. |
 | `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. |
@@ -5983,6 +5984,7 @@ Every flag of every runtime type, with the types that take it.
 | `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. Types: mesh. |
 | `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. Types: mesh. |
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. Types: mesh. |
+| `--kernel-wireguard` |  | Kernel WireGuard: The node's WireGuard is the kernel's interface rather than socketley's own over a TUN with the segmentation offloads. Types: mesh. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. Types: mesh. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. Types: mesh. |
 | `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. Types: mesh. |
@@ -6833,7 +6835,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Web flags](man-web-flags.txt) (6 entries)
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
-- [Mesh flags](man-mesh-flags.txt) (55 entries)
+- [Mesh flags](man-mesh-flags.txt) (57 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -14622,6 +14624,10 @@ With an exit node in use, the networks of the machine's own interfaces are still
 
 A node: leaves the system's DNS as it is. Its stub answers on its mesh addresses all the same.
 
+### `--kernel-wireguard`
+
+A node: its WireGuard is the kernel's interface, as wg-quick makes one, instead of socketley's own. Without it a node runs WireGuard itself: a TUN device with the kernel's segmentation offloads, so the kernel's TCP hands over and takes 64 KB at a time, sealed and opened on up to four threads, and one UDP socket on the WireGuard port, with GSO and GRO, that disco and STUN share. Both speak WireGuard to every peer alike. A machine without */dev/net/tun* uses the kernel's either way, and says so in the log. **datapath** in its stats says which it is.
+
 ### `--flow-logs`
 
 A node: logs who it spoke with over the network, a line a minute for each peer, protocol, port and direction, with the connections and the bytes each way, as **flow {...}**. A flow is counted when the kernel lets go of its connection.
@@ -14656,7 +14662,7 @@ A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to
 
 ### `--region name`
 
-A relay: where it stands, which nodes and people tell relays apart by. The relays of one region are one region of a Tailscale client's DERP map, a node each, and link to each other as derper's **--mesh-with** does: the one of the lower number dials, each tells the others which nodes and DERP clients it holds, and a packet for one held by another relay of the region goes there. **region_peers**, **region_linked**, **peer_out** and **peer_in** in its stats count them.
+A relay: where it stands, which nodes and people tell relays apart by. The relays of one region are one region of a Tailscale client's DERP map, a node each, and link to each other as derper's mesh of servers does: the one of the lower number dials, each tells the others which nodes and DERP clients it holds, and a packet for one held by another relay of the region goes there. **region_peers**, **region_linked**, **peer_out** and **peer_in** in its stats count them.
 
 ### `--shards N`
 
@@ -14759,6 +14765,10 @@ What the node's network lets it do: UDP, the address the internet sees, the NAT'
 ### `socketley mesh ping peer`
 
 A disco ping and which way its pong came.
+
+### `socketley mesh wireguard`
+
+The node's WireGuard as **wg show** *interface* **dump** gives it, whichever carries it (socketley's own, or the kernel's with **--kernel-wireguard**): the node's public key, port and mark, then a line a peer with its key, its endpoint, its allowed addresses, its last handshake, the bytes each way and its keepalive; the private key never.
 
 ### `socketley mesh cert`
 

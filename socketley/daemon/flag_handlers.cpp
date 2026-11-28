@@ -2592,6 +2592,9 @@ int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::s
                         [&](std::string_view v) { ms->set_udp_relay(v); });
         case fnv1a("--region"):
             return text("--region", "where the relay stands, such as fra", [&](std::string_view v) { ms->set_region(v); });
+        case fnv1a("--kernel-wireguard"):
+            ms->set_kernel_wireguard(true);
+            return 0;
         case fnv1a("--flow-logs"):
             ms->set_flow_logs(true);
             return 0;

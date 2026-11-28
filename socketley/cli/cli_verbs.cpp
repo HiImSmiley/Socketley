@@ -167,6 +167,7 @@ constexpr verb verbs[] = {
      "member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] "
      "[--tags <tags>] [--user <name>] | find <text> | list | remove <name>"},
     {"mesh", "peers", "mesh", shape::name_verb_rest, {}, "peers"},
+    {"mesh", "wireguard", "mesh", shape::name_verb_rest, {}, "wireguard"},
     {"mesh", "status", "mesh", shape::name_verb_rest, {}, "status"},
     {"mesh", "netcheck", "mesh", shape::name_verb_rest, {}, "netcheck"},
     {"mesh", "cert", "mesh", shape::name_verb_rest, {}, "cert"},

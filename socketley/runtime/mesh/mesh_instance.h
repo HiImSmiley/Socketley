@@ -129,6 +129,9 @@ public:
     bool get_exit_node_lan() const { return m_exit_node_lan; }
     // A node writes down who it spoke with over the network, a line a minute for each (--flow-logs).
     void set_flow_logs(bool on) { m_flow_logs = on; }
+    // A node's WireGuard the kernel's interface rather than this process's own (--kernel-wireguard).
+    void set_kernel_wireguard(bool on) { m_kernel_wireguard = on; }
+    bool get_kernel_wireguard() const { return m_kernel_wireguard; }
     bool get_flow_logs() const { return m_flow_logs; }
     // A node that leaves the system's DNS as it is (--no-dns): its stub answers on its mesh addresses all the same.
     void set_no_dns(bool on) { m_no_dns = on; }
@@ -178,6 +181,7 @@ private:
     std::string m_exit_node;
     bool m_exit_node_lan{false};
     bool m_flow_logs{false};
+    bool m_kernel_wireguard{false};
     std::string m_anycast;
     std::string m_region;
     std::string m_udp_relay;

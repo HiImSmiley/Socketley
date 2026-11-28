@@ -1060,7 +1060,9 @@ Three more come with the fleet:
   log); node keys renewed before they end; HTTPS certificates for members over DNS-01 (`<node> cert`); several
   coordinations of one network in a Raft log of their own (`key create --control`, `coordinations`); unchanged
   Tailscale clients from 1.80 on (`tailscale up --login-server`); `--anycast` for a resolver whose `--health` says it
-  is up; a relay's UDP sessions in the kernel's NAT where it may (`SOCKETLEY_MESH_UDP_KERNEL`), the relays of one `--region` linked and forwarding to each other (derper's `--mesh-with`), one region of a
+  is up; a node's WireGuard socketley's own by default (a TUN with the segmentation offloads, sealed and opened on up to
+  four threads, GSO and GRO on one UDP socket that disco and STUN share; `--kernel-wireguard` for the kernel's, and
+  `<node> wireguard` for what `wg show dump` gives); a relay's UDP sessions in the kernel's NAT where it may (`SOCKETLEY_MESH_UDP_KERNEL`), the relays of one `--region` linked and forwarding to each other (as derper's servers mesh), one region of a
   Tailscale client's map; a relay in `--shards` that
   pass packets over the shards' mesh, and its own `--tls` with the send key in the kernel, reached on 443 through the entrance, which passes a runtime
   that ends its own TLS through by the ClientHello's name (`passthrough` lines, `passed_through`); `--dns <runtime>` telling the members a resolver of the coordination's daemon, which answers the

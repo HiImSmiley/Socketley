@@ -295,6 +295,7 @@ struct runtime_config
     std::string mesh_exit_node;
     bool mesh_exit_node_lan = false;
     bool mesh_flow_logs = false;
+    bool mesh_kernel_wireguard = false;
     std::string mesh_anycast;
     std::string mesh_region;
     std::string mesh_udp_relay;

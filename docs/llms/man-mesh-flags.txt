@@ -115,6 +115,10 @@ With an exit node in use, the networks of the machine's own interfaces are still
 
 A node: leaves the system's DNS as it is. Its stub answers on its mesh addresses all the same.
 
+### `--kernel-wireguard`
+
+A node: its WireGuard is the kernel's interface, as wg-quick makes one, instead of socketley's own. Without it a node runs WireGuard itself: a TUN device with the kernel's segmentation offloads, so the kernel's TCP hands over and takes 64 KB at a time, sealed and opened on up to four threads, and one UDP socket on the WireGuard port, with GSO and GRO, that disco and STUN share. Both speak WireGuard to every peer alike. A machine without */dev/net/tun* uses the kernel's either way, and says so in the log. **datapath** in its stats says which it is.
+
 ### `--flow-logs`
 
 A node: logs who it spoke with over the network, a line a minute for each peer, protocol, port and direction, with the connections and the bytes each way, as **flow {...}**. A flow is counted when the kernel lets go of its connection.
@@ -149,7 +153,7 @@ A relay: the UDP ports, two a pair, it gives two nodes that can both send UDP to
 
 ### `--region name`
 
-A relay: where it stands, which nodes and people tell relays apart by. The relays of one region are one region of a Tailscale client's DERP map, a node each, and link to each other as derper's **--mesh-with** does: the one of the lower number dials, each tells the others which nodes and DERP clients it holds, and a packet for one held by another relay of the region goes there. **region_peers**, **region_linked**, **peer_out** and **peer_in** in its stats count them.
+A relay: where it stands, which nodes and people tell relays apart by. The relays of one region are one region of a Tailscale client's DERP map, a node each, and link to each other as derper's mesh of servers does: the one of the lower number dials, each tells the others which nodes and DERP clients it holds, and a packet for one held by another relay of the region goes there. **region_peers**, **region_linked**, **peer_out** and **peer_in** in its stats count them.
 
 ### `--shards N`
 
@@ -252,6 +256,10 @@ What the node's network lets it do: UDP, the address the internet sees, the NAT'
 ### `socketley mesh ping peer`
 
 A disco ping and which way its pong came.
+
+### `socketley mesh wireguard`
+
+The node's WireGuard as **wg show** *interface* **dump** gives it, whichever carries it (socketley's own, or the kernel's with **--kernel-wireguard**): the node's public key, port and mark, then a line a peer with its key, its endpoint, its allowed addresses, its last handshake, the bytes each way and its keepalive; the private key never.
 
 ### `socketley mesh cert`
 

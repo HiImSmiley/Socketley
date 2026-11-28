@@ -26252,6 +26252,20 @@ still reached directly.
 A node: leaves the system's DNS as it is.
 Its stub answers on its mesh addresses all the same.
 .TP
+.B \-\-kernel\-wireguard
+A node: its WireGuard is the kernel's interface, as wg\-quick makes one, instead
+of socketley's own.
+Without it a node runs WireGuard itself: a TUN device with the kernel's
+segmentation offloads, so the kernel's TCP hands over and takes 64 KB at a time,
+sealed and opened on up to four threads, and one UDP socket on the WireGuard
+port, with GSO and GRO, that disco and STUN share.
+Both speak WireGuard to every peer alike.
+A machine without
+.I /dev/net/tun
+uses the kernel's either way, and says so in the log.
+.B datapath
+in its stats says which it is.
+.TP
 .B \-\-flow\-logs
 A node: logs who it spoke with over the network, a line a minute for each
 peer, protocol, port and direction, with the connections and the bytes each way,
@@ -26333,9 +26347,8 @@ in its stats counts the sessions it carries.
 .BI \-\-region " name"
 A relay: where it stands, which nodes and people tell relays apart by.
 The relays of one region are one region of a Tailscale client's DERP map, a
-node each, and link to each other as derper's
-.B \-\-mesh\-with
-does: the one of the lower number dials, each tells the others which nodes and
+node each, and link to each other as derper's mesh of servers does: the one
+of the lower number dials, each tells the others which nodes and
 DERP clients it holds, and a packet for one held by another relay of the region
 goes there.
 .BR region_peers ,
@@ -26616,6 +26629,17 @@ NAT's behaviour and each peer's way.
 .TP
 .BI "socketley " mesh " ping " peer
 A disco ping and which way its pong came.
+.TP
+.BI "socketley " mesh " wireguard"
+The node's WireGuard as
+.B wg show
+.I interface
+.B dump
+gives it, whichever carries it (socketley's own, or the kernel's with
+.BR \-\-kernel\-wireguard ):
+the node's public key, port and mark, then a line a peer with its key, its
+endpoint, its allowed addresses, its last handshake, the bytes each way and its
+keepalive; the private key never.
 .TP
 .BI "socketley " mesh " cert"
 An HTTPS certificate for the node's name, as above.

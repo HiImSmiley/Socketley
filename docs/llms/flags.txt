@@ -449,6 +449,7 @@ Every flag of every runtime type, with the types that take it.
 | `--accept-routes` |  | Take routes: The node takes the routes other nodes offer. Types: mesh. |
 | `--advertise-exit-node` |  | Exit node: The node carries to the internet what those who choose it send, once an admin approves it. Types: mesh. |
 | `--exit-node` | text | Through exit node: The node everything this one sends leaves through, or the nearest of up to four, or none; the network it stands in is not reached meanwhile. Types: mesh. |
+| `--kernel-wireguard` |  | Kernel WireGuard: The node's WireGuard is the kernel's interface rather than socketley's own over a TUN with the segmentation offloads. Types: mesh. |
 | `--flow-logs` |  | Flow logs: The node logs who it spoke with over the network, a line a minute for each peer, port and direction, with the bytes each way. Types: mesh. |
 | `--anycast` | list | Anycast: Runtimes of this daemon (a resolver with --health) whose address the node offers the network as a route while each is up; several nodes offering one address make it an anycast address. Types: mesh. |
 | `--dns` | text | DNS runtime: The coordination's dns runtime of this daemon: its resolver, where its --recursion takes the mesh, is the members' server for every name that is not the network's. Types: mesh. |

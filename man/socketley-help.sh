@@ -1961,6 +1961,7 @@ flags_options() {
     echo "│ --exit-node <node>     │ Everything leaves through that one  │"
     echo "│ --exit-node-lan        │ The machine's LAN reached directly  │"
     echo "│ --no-dns               │ Leave the system's DNS as it is     │"
+    echo "│ --kernel-wireguard     │ The kernel's WireGuard, not ours    │"
     echo "│ --flow-logs            │ Who it spoke with, a line a minute  │"
     echo "│ --anycast <runtimes>   │ Offer a healthy resolver's address  │"
     echo "│ --acl <file>           │ The rules (Tailscale's HuJSON)      │"
@@ -4226,7 +4227,7 @@ OTHER
   mesh join <coordination>       this machine a node of a mesh runtime's network
   <mesh> nodes|key|member|peers  a mesh runtime's nodes, pre-auth keys, static members, peers;
                                  routes, policy, relays, coordinations, dns-record, service, audit;
-                                 at a node status, netcheck, whois, ping, cert
+                                 at a node status, netcheck, whois, ping, cert, wireguard
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,

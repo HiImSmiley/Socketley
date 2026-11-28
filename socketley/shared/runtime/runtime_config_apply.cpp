@@ -442,6 +442,8 @@ void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_pre
         ms.set_anycast(cfg.mesh_anycast);
     if (asked("flow_logs", cfg.mesh_flow_logs))
         ms.set_flow_logs(cfg.mesh_flow_logs);
+    if (asked("kernel_wireguard", cfg.mesh_kernel_wireguard))
+        ms.set_kernel_wireguard(cfg.mesh_kernel_wireguard);
     if (asked("region", !cfg.mesh_region.empty()))
         ms.set_region(cfg.mesh_region);
     if (asked("udp_relay", !cfg.mesh_udp_relay.empty()))

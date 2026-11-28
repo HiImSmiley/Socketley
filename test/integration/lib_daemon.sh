@@ -282,3 +282,16 @@ daemon_required() {
         "every assertion below this point would be measuring a dead socket," \
         "so they are not run — this one failure is the finding, not twenty."
 }
+
+# A mesh node's WireGuard as `wg show <interface> dump` gives it, without the device's first line, whichever WireGuard
+# carries it: the kernel's read with wg, socketley's own with the node's `wireguard` verb (the same columns: key,
+# preshared key, endpoint, allowed addresses, handshake, rx, tx, keepalive).
+#   wg_dump <interface> <command that reaches the node, its name last>
+wg_dump() {
+    local ifn=$1; shift
+    if ip -d link show "$ifn" 2>/dev/null | grep -q wireguard; then
+        wg show "$ifn" dump 2>/dev/null | tail -n +2
+    else
+        "$@" wireguard 2>/dev/null | tail -n +2
+    fi
+}

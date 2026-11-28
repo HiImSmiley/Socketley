@@ -17,6 +17,7 @@
 #include "mesh_dns.h"
 #include "mesh_link.h"
 #include "mesh_run.h"
+#include "mesh_userpath.h"
 #include "mesh_wire.h"
 #include "mesh_join.h"
 #include "../../shared/crypto/noise_handshake.h"
@@ -232,6 +233,11 @@ private:
     // nf_tables, where the policy's inbound rules are held: the table's name, what it holds now, and whether it is
     // there; a filter the kernel refused is said once and tried again with the next change.
     netlink::nl_channel m_netfilter;
+    // WireGuard in this process (the default; --kernel-wireguard for the kernel's): the TUN and the UDP socket
+    // its own, disco and STUN on that socket rather than the raw one, the peers given to it as the kernel's are.
+    std::unique_ptr<user_path> m_user;
+    bool wg_send(const sockaddr_storage& to, std::string_view payload);
+    bool wg_has_v6() const;
     std::string m_table_name;
     std::string m_filter_key;
     // The prefixes this node offers to route, and whether its source NAT for them is set.

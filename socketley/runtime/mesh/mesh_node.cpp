@@ -331,14 +331,31 @@ bool node_run::start(std::string& why)
         return false;
     }
     std::string no_disco;
-    m_disco_ok = m_raw.open(m_port, disco::magic, no_disco);
-    if (m_disco_ok)
-        m_raw.got = [this](const sockaddr_storage& from, std::string_view packet) {
-            if (stun::looks_like_stun({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}))
-                on_stun(from, packet);
-            else
-                on_disco(&from, packet);
-        };
+    const auto heard = [this](const sockaddr_storage& from, std::string_view packet) {
+        if (stun::looks_like_stun({reinterpret_cast<const uint8_t*>(packet.data()), packet.size()}))
+            on_stun(from, packet);
+        else if (packet.starts_with(disco::magic))
+            on_disco(&from, packet);
+    };
+    // WireGuard of this process unless --kernel-wireguard asks for the kernel's, or the machine has no TUN to give it.
+    const bool tun = ::access("/dev/net/tun", R_OK | W_OK) == 0;
+    if (!tun && !m_owner.get_kernel_wireguard())
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": no /dev/net/tun here, so the kernel's WireGuard carries this "
+                  "node (as --kernel-wireguard would)").c_str());
+    if (tun && !m_owner.get_kernel_wireguard())
+    {
+        m_user = std::make_unique<user_path>(m_loop, this);
+        // The port may be held by this node's kernel WireGuard of an earlier start, which the first pass takes
+        // away; the socket is opened again after it.
+        std::string busy;
+        if (!m_user->open(m_port, m_table, busy))
+            LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": socketley's WireGuard: " + busy +
+                      "; opened again once the interface of the name is gone").c_str());
+        m_user->foreign = heard;
+        m_disco_ok = true;
+    }
+    else if ((m_disco_ok = m_raw.open(m_port, disco::magic, no_disco)))
+        m_raw.got = heard;
     else
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no direct ways are looked for, every peer is reached "
                   "through the relay: " + no_disco).c_str());
@@ -390,6 +407,8 @@ void node_run::stop()
     m_shims.clear();
     m_dns.stop();
     m_portmap.close();
+    if (m_user)
+        m_user->close();
     m_watch.close();
     m_flows.close();
     m_resolvectl_queue.clear();
@@ -447,7 +466,7 @@ bool node_run::drained() const
     for (const auto& c : m_children_done)
         if (!c->done())
             return false;
-    return m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_probe.drained() &&
+    return (!m_user || m_user->drained()) && m_portmap.released() && m_loop.owner_drained(this) && m_udp.drained() && !m_deleting && m_raw.drained() && m_probe.drained() &&
            m_netfilter.drained() && (!m_child || m_child->done()) && m_watch.drained() && m_flows.drained();
 }
 
@@ -474,7 +493,7 @@ void node_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
-    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) || m_probe.on_cqe(req, cqe) ||
+    if ((m_user && m_user->on_cqe(req, cqe)) || m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_netfilter.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe) || m_probe.on_cqe(req, cqe) ||
         m_watch.on_cqe(req, cqe) || m_flows.on_cqe(req, cqe))
         return;
     if (m_udp.on_cqe(req, cqe->res, m_stopped))
@@ -504,6 +523,8 @@ void node_run::arm_tick()
 
 void node_run::tick()
 {
+    if (m_user)
+        m_user->tick(wall::now_ms());
     if (m_stopped)
         return;
     const int64_t now = wall::now_sec();
@@ -967,7 +988,7 @@ void node_run::message(link& l, kind k, std::string& body)
         {
             sockaddr_storage a{};
             // An IPv6 way only where this node has a raw IPv6 socket to ping it from.
-            if (literal(e, a) && (a.ss_family == AF_INET || (a.ss_family == AF_INET6 && m_raw.has_v6())) &&
+            if (literal(e, a) && (a.ss_family == AF_INET || (a.ss_family == AF_INET6 && wg_has_v6())) &&
                 ps.candidates.size() < 8)
                 ps.candidates.push_back(a);
         }
@@ -1272,7 +1293,7 @@ void node_run::pass_step()
     switch (m_step)
     {
         case 0:
-            if (m_wg_family)
+            if (m_wg_family || m_user)
                 return next(0, {});
             m_generic.ask(wg::get_family(),
                           [this](const netlink::header& h) { wg::parse_family(h, m_wg_family); },
@@ -1291,6 +1312,44 @@ void node_run::pass_step()
         case 1:
             if (m_ifindex)
                 return next(0, {});
+            // The TUN this process opens is the interface. An interface of the name that is no TUN -- the kernel's
+            // WireGuard of this node of an earlier start -- goes first, then the TUN is opened and its index taken.
+            if (m_user)
+            {
+                auto found = std::make_shared<rtnl::link_info>();
+                m_route.ask(rtnl::get_link(m_ifname),
+                            [found](const netlink::header& h) { rtnl::parse_link(h, *found); },
+                            [this, next, found](int, const std::string&) {
+                                const auto open = [this, next](int, const std::string&) {
+                                    std::string why;
+                                    if ((!m_user->has_udp() && !m_user->open(m_port, m_table, why)) ||
+                                        (!m_user->has_tun() && !m_user->open_tun(m_ifname, why)))
+                                        return pass_done(false, "socketley's WireGuard: " + why);
+                                    m_route.ask(rtnl::get_link(m_ifname),
+                                                [this](const netlink::header& h) {
+                                                    rtnl::link_info li;
+                                                    if (rtnl::parse_link(h, li))
+                                                        m_ifindex = li.index;
+                                                },
+                                                [this, next](int, const std::string& text) {
+                                                    if (!m_ifindex)
+                                                        return pass_done(false, "the TUN " + m_ifname + " is not there: " + text);
+                                                    ++m_step;
+                                                    next(0, {});
+                                                });
+                                };
+                                if (found->index && found->kind != "tun" && !m_user->has_tun())
+                                {
+                                    LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the interface " + m_ifname +
+                                              " (" + (found->kind.empty() ? std::string("of no kind") : found->kind) +
+                                              ") makes way for this node's TUN").c_str());
+                                    m_route.ask(rtnl::del_link(found->index), nullptr, open);
+                                }
+                                else
+                                    open(0, {});
+                            });
+                return;
+            }
             m_route.ask(rtnl::get_link(m_ifname),
                         [this](const netlink::header& h) {
                             rtnl::link_info li;
@@ -1434,6 +1493,11 @@ void node_run::pass_step()
         }
         case 7:
         {
+            if (m_user)
+            {
+                m_device = m_user->snapshot();
+                return next(0, {});
+            }
             m_device = wg::device{};
             m_generic.ask(wg::get_device(m_wg_family, m_ifname),
                           [this](const netlink::header& h) { wg::parse_device(h, m_device); }, next);
@@ -1442,6 +1506,12 @@ void node_run::pass_step()
         case 8:
         {
             const wg::wanted w = wanted_device();
+            if (m_user)
+            {
+                m_user->configure(w);
+                m_device = m_user->snapshot();
+                return next(0, {});
+            }
             m_pending_sets = wg::set_device(m_wg_family, m_ifname, w, &m_device);
             if (m_pending_sets.empty())
                 return next(0, {});
@@ -1671,8 +1741,24 @@ std::vector<nft::allow> node_run::filter_wanted(uint32_t member) const
     return out;
 }
 
+bool node_run::wg_send(const sockaddr_storage& to, std::string_view payload)
+{
+    return m_user ? m_user->send_raw(to, payload) : m_raw.send(to, payload);
+}
+
+bool node_run::wg_has_v6() const
+{
+    return m_user ? m_user->has_v6() : m_raw.has_v6();
+}
+
 void node_run::read_device()
 {
+    if (m_user)
+    {
+        m_device = m_user->snapshot();
+        m_last_read = wall::now_sec();
+        return;
+    }
     m_reading = true;
     auto dev = std::make_shared<wg::device>();
     m_generic.ask(wg::get_device(m_wg_family, m_ifname),
@@ -1891,7 +1977,7 @@ void node_run::ask_stun()
 {
     m_stun_asked = wall::now_sec();
     sockaddr_storage far{};
-    if (!m_dial || !m_dial->far_address(far) || (far.ss_family != AF_INET && !(far.ss_family == AF_INET6 && m_raw.has_v6())))
+    if (!m_dial || !m_dial->far_address(far) || (far.ss_family != AF_INET && !(far.ss_family == AF_INET6 && wg_has_v6())))
         return;
     m_stun_to = far;
     if (far.ss_family == AF_INET)
@@ -1904,7 +1990,7 @@ void node_run::ask_stun()
     std::memcpy(m_stun_tx, id.b, sizeof m_stun_tx);
     uint8_t req[32];
     const size_t n = stun::write_binding_request(req, sizeof req, id, true);
-    if (n && m_raw.send(m_stun_to, std::string_view(reinterpret_cast<const char*>(req), n)))
+    if (n && wg_send(m_stun_to, std::string_view(reinterpret_cast<const char*>(req), n)))
         ++m_c.stun_asked;
 }
 
@@ -2201,7 +2287,7 @@ void node_run::tend_udp_ways()
         {
             std::string bind;
             if (disco::seal_bind(m_disco, r->info.key, w.id, bind))
-                m_raw.send(w.at, bind);
+                wg_send(w.at, bind);
             w.bound_ms = now_ms;
         }
         // Twenty seconds with no handshake through it: UDP to the relay does not go, and the relay's link carries.
@@ -2437,6 +2523,26 @@ std::string node_run::stats() const
            "\nnetmaps:" + std::to_string(m_c.netmaps) + "\nnetlink_errors:" + std::to_string(m_c.netlink_errors) +
            "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
            "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nflows:" + std::to_string(m_flows_seen) + "\nportmap:" + m_portmap.text() + "\nportmaps:" + std::to_string(m_portmap.mapped().empty() ? 0 : 1) +
+           (m_user ? "\ndatapath:user\nuser_tun_reads:" + std::to_string(m_user->c.tun_reads) +
+                         "\nuser_tun_packets:" + std::to_string(m_user->c.tun_packets) +
+                         "\nuser_udp_reads:" + std::to_string(m_user->c.udp_reads) +
+                         "\nuser_udp_datagrams:" + std::to_string(m_user->c.udp_datagrams) +
+                         "\nuser_gso_sends:" + std::to_string(m_user->c.gso_sends) +
+                         "\nuser_sends:" + std::to_string(m_user->c.sends) +
+                         "\nuser_send_failed:" + std::to_string(m_user->c.send_failed) +
+                         "\nuser_no_peer:" + std::to_string(m_user->c.no_peer) +
+                         "\nuser_joined:" + std::to_string(m_user->joined().joined) +
+                         "\nuser_tun_writes:" + std::to_string(m_user->joined().written) +
+                         "\nuser_ms_tun:" + std::to_string(m_user->c.ns_tun / 1'000'000) +
+                         "\nuser_ms_send:" + std::to_string(m_user->c.ns_send / 1'000'000) +
+                         "\nuser_ms_udp:" + std::to_string(m_user->c.ns_udp / 1'000'000) +
+                         "\nuser_ms_write:" + std::to_string(m_user->c.ns_write / 1'000'000) +
+                         (m_user->device() ? "\nuser_handshakes:" + std::to_string(m_user->device()->c.handshakes_done) +
+                                                 "\nuser_bad_mac:" + std::to_string(m_user->device()->c.bad_mac) +
+                                                 "\nuser_undecryptable:" + std::to_string(m_user->device()->c.undecryptable) +
+                                                 "\nuser_not_allowed:" + std::to_string(m_user->device()->c.not_allowed)
+                                           : std::string())
+                   : std::string("\ndatapath:kernel")) +
            "\nhome_relay:" + home_text() + "\nudp_ways:" + std::to_string(m_udp_ways.size()) + "\nrelays:" +
            std::to_string(m_map.relays.size()) +
            "\nfilter:" + (m_filter_set ? "policy" : m_have_map && m_map.filtered ? "failed" : "open") +
@@ -2507,7 +2613,7 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                          : !m_self.stun ? std::string("the coordination answers no STUN (--stun 0), so only what peers see is known")
                          : m_c.stun_answered ? std::string("yes, STUN answered")
                                              : std::string("no STUN answer yet: UDP to the coordination may be blocked")) +
-              "\nipv6: " + (m_raw.has_v6() ? "yes" : "no") + "\naddresses: " + (local.empty() ? "none" : local) +
+              "\nipv6: " + (wg_has_v6() ? "yes" : "no") + "\naddresses: " + (local.empty() ? "none" : local) +
               "\nas the internet sees it: " + (m_reflexive.empty() ? std::string("unknown") : m_reflexive) + "\nnat: " +
               nat_text() + "\npeers: " + std::to_string(direct) + " direct, " + std::to_string(relayed) +
               " through the relay\nportmap: " + m_portmap.text() + "\nfirewall: " +
@@ -2556,6 +2662,28 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                 ok = false;
                 out = "no member of the network this node sees is " + std::string(arg) + "\n";
             }
+        }
+    }
+    else if (v == "wireguard")
+    {
+        // The interface as `wg show <interface> dump` gives it, whichever WireGuard carries it: the device's line, then a
+        // line a peer, tab-separated; the private key never.
+        if (m_user)
+            m_device = m_user->snapshot();
+        out = "(hidden)\t" + base64::encode(std::string_view(reinterpret_cast<const char*>(m_node.pub.data()), 32)) + "\t" +
+              std::to_string(m_port) + "\t" + (m_table ? std::to_string(m_table) : std::string("off")) + "\n";
+        const int64_t now = wall::now_sec();
+        for (const wg::peer_state& k : m_device.peers)
+        {
+            std::string allowed;
+            for (const ip_block& b : k.allowed)
+                allowed += (allowed.empty() ? "" : ",") + block_text(b);
+            out += base64::encode(std::string_view(reinterpret_cast<const char*>(k.pub.data()), 32)) + "\t(none)\t" +
+                   (k.endpoint.ss_family ? endpoint_text(k.endpoint) : std::string("(none)")) + "\t" +
+                   (allowed.empty() ? std::string("(none)") : allowed) + "\t" +
+                   std::to_string(k.last_handshake_s > 0 && k.last_handshake_s <= now ? k.last_handshake_s : 0) + "\t" +
+                   std::to_string(k.rx) + "\t" + std::to_string(k.tx) + "\t" +
+                   (k.keepalive ? std::to_string(k.keepalive) : std::string("off")) + "\n";
         }
     }
     else if (v == "peers" || v == "status")
@@ -2715,7 +2843,7 @@ void node_run::send_disco(uint32_t peer, const sockaddr_storage* to, const disco
     if (!disco::seal_with(m_disco.pub, k->second.second, m, packet))
         return;
     if (to)
-        m_raw.send(*to, packet);
+        wg_send(*to, packet);
     else if (relay_send(peer, packet)) {}
 }
 
@@ -2887,7 +3015,7 @@ void node_run::send_probes(int64_t now)
             continue;
         // A mapping's ping goes only as far as this side's NAT, so the far NAT never sees it: one that did would hold
         // a flow for the very address a probe of the peer's has to leave from, and send that probe from another port.
-        if (b.from_port ? m_probe.send_from(b.from_port, b.to, packet, m_probe_ttl) : m_raw.send(b.to, packet))
+        if (b.from_port ? m_probe.send_from(b.from_port, b.to, packet, m_probe_ttl) : wg_send(b.to, packet))
             m_birthday_tx[std::string(reinterpret_cast<const char*>(ping.tx.data()), ping.tx.size())] = {b.peer, b.to, b.from_port, now};
         else
             ++m_c.probes_refused;
@@ -3111,7 +3239,7 @@ void node_run::on_disco(const sockaddr_storage* from, std::string_view packet)
             {
                 if (sent >= 8)
                     break;
-                if ((e.ss_family != AF_INET && !(e.ss_family == AF_INET6 && m_raw.has_v6())) ||
+                if ((e.ss_family != AF_INET && !(e.ss_family == AF_INET6 && wg_has_v6())) ||
                     !random_bytes(ping.tx.data(), ping.tx.size()))
                     continue;
                 const sockaddr_storage& to = e;

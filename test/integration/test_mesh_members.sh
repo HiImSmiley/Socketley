@@ -196,8 +196,9 @@ NEWPUB=$(sed -n 's/^PrivateKey = //p' "$T/phone/new.conf" | wg pubkey 2>/dev/nul
 check "member rotate gives a configuration with a new key and the address it had" \
     '[ "$rc" -eq 0 ] && [ -n "$NEWPUB" ] && [ "$NEWPUB" != "$OLDPUB" ] && grep -q "^Address = $AM/32" "$T/phone/new.conf"' "$(cat "$T/phone/new.conf")"
 gone=""
-for _ in $(seq 1 50); do wg show sl-h peers | grep -qF "$OLDPUB" || { gone=1; break; }; sleep 0.1; done
-check "the hub drops the old key at once and holds the new one" '[ -n "$gone" ] && wg show sl-h peers | grep -qF "$NEWPUB"' "$(wg show sl-h peers 2>&1)"
+hubkeys() { wg_dump sl-h "$BIN" h | cut -f1; }
+for _ in $(seq 1 50); do hubkeys | grep -qF "$OLDPUB" || { gone=1; break; }; sleep 0.1; done
+check "the hub drops the old key at once and holds the new one" '[ -n "$gone" ] && hubkeys | grep -qF "$NEWPUB"' "$(hubkeys 2>&1)"
 check "the old configuration reaches the hub no more" '! inm ping -c 2 -W 1 "$AH" >/dev/null 2>&1' ""
 inm env PATH="$T/bin:$PATH" bash "$WGQ" down "$T/phone/wgm.conf" >/dev/null 2>&1
 cp "$T/phone/new.conf" "$T/phone/wgm.conf"; chmod 600 "$T/phone/wgm.conf"
@@ -212,9 +213,9 @@ check "a node that is no hub is refused as one" '[ "$rc" -ne 0 ] && [[ "$out" ==
 out=$("$BIN" home member add fritz --routes 192.168.178.0/24 --public-key "$(wg genkey | wg pubkey)" 2>&1); rc=$?
 check "a member is added with the prefix behind it" '[ "$rc" -eq 0 ] && grep -q "^\[Peer\]" <<<"$out"' "rc $rc: $out"
 held=""
-for _ in $(seq 1 50); do wg show sl-h allowed-ips | grep -q "192.168.178.0/24" && held=1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do wg_dump sl-h "$BIN" h | cut -f4 | grep -q "192.168.178.0/24" && held=1 && break; sleep 0.1; done
 check "its hub holds the prefix for it, as allowed addresses and as a route of its table" \
-    '[ -n "$held" ] && ip route show table all | grep -q "192.168.178.0/24 dev sl-h"' "$(wg show sl-h allowed-ips 2>&1); $(ip route show table all | grep 178)"
+    '[ -n "$held" ] && ip route show table all | grep -q "192.168.178.0/24 dev sl-h"' "$(wg_dump sl-h "$BIN" h | cut -f1,4 2>&1); $(ip route show table all | grep 178)"
 out=$("$BIN" home member add bad --routes 0.0.0.0/0 2>&1); rc=$?
 check "a member's routes take no default route" '[ "$rc" -ne 0 ] && [[ "$out" == *"no default route"* ]]' "rc $rc: $out"
 out=$("$BIN" home member add bad --routes "${AH%.*.*}.0.0/16" 2>&1); rc=$?

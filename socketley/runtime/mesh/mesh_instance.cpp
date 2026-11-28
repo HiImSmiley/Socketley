@@ -115,7 +115,7 @@ std::string mesh_instance::config_refusal() const
             return "mesh: a relay that has not joined needs --join, a key `socketley <mesh> key create` printed\n";
         if (!m_interface.empty() || !m_tags.empty() || !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns ||
             !m_advertise_routes.empty() || m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() ||
-            m_exit_node_lan || m_flow_logs || !m_anycast.empty() ||
+            m_exit_node_lan || m_flow_logs || m_kernel_wireguard || !m_anycast.empty() ||
             !m_idp.empty() || !m_idp_audience.empty() || !m_prefixes.empty() || m_device_approval ||
             m_key_expiry != socketley::mesh::default_key_expiry_s || !m_acl.empty() || m_stun >= 0 || !m_notify_targets.empty())
             return "mesh: a relay takes --to, --join, --region, --hostname, -p, --domain or --bind, --udp-relay, --shards and "
@@ -153,9 +153,11 @@ std::string mesh_instance::config_refusal() const
         if (!m_hostname.empty() || !m_interface.empty() || !m_tags.empty() ||
             !m_hub.empty() || m_mtu != socketley::mesh::default_mtu || m_no_dns || !m_advertise_routes.empty() ||
             m_accept_routes || m_no_snat || m_advertise_exit_node || !m_exit_node.empty() || m_exit_node_lan || m_flow_logs ||
+            m_kernel_wireguard ||
             !m_anycast.empty())
             return "mesh: --hostname, --interface, --mtu, --tags, --hub, --no-dns, --advertise-routes, "
-                   "--accept-routes, --no-snat, --advertise-exit-node, --exit-node and --anycast are a node's; this is a "
+                   "--accept-routes, --no-snat, --advertise-exit-node, --exit-node, --kernel-wireguard and --anycast are a node's; this "
+                   "is a "
                    "coordination (--mode node for one)\n";
         if (!m_prefixes.empty())
         {

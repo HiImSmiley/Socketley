@@ -295,21 +295,33 @@ s.sendall(b"after the worker"); print("same" if s.recv(64) == b"after the worker
 PY
 HELD=$!
 for _ in $(seq 1 100); do [ -e "$TMPB/held" ] && break; sleep 0.1; done
-peers_before=$(wg show sl-a dump 2>/dev/null | tail -n +2 | awk '{print $1, $4}' | sort)
+peers_before=$(wg_dump sl-a "$BIN" a | awk '{print $1, $4}' | sort)
+# The kernel's interface outlives the worker that made it; socketley's TUN goes with its worker and comes back with the
+# next, whose peers then make new sessions.
+KERNEL=""; "$BIN" stats a 2>/dev/null | grep -q '^datapath:kernel' && KERNEL=1
 if [ -n "$WPID" ]; then
     kill -9 "$WPID"
     sleep 0.3
-    check "the interface outlives its worker" 'ip link show sl-a >/dev/null 2>&1'
-    running "$BIN" a
-    after=$(ip -o link show sl-a 2>/dev/null | awk '{print $1}')
-    check "the worker that came back took the same interface over" '[ -n "$before" ] && [ "$before" = "$after" ]' \
-        "before=$before after=$after"
+    if [ -n "$KERNEL" ]; then
+        check "the interface outlives its worker" 'ip link show sl-a >/dev/null 2>&1'
+        running "$BIN" a
+        after=$(ip -o link show sl-a 2>/dev/null | awk '{print $1}')
+        check "the worker that came back took the same interface over" '[ -n "$before" ] && [ "$before" = "$after" ]' \
+            "before=$before after=$after"
+    else
+        running "$BIN" a
+        back=""
+        for _ in $(seq 1 50); do ip link show sl-a >/dev/null 2>&1 && back=1 && break; sleep 0.1; done
+        check "the worker that came back has the interface again" '[ -n "$back" ]' "$(ip -br link)"
+    fi
     reaches 30 "$AA" "$AB"; r=$?
     check "and the network carries packets after it" '[ $r -eq 0 ]' \
         "$("$BIN" a peers 2>&1); $(wg show sl-a 2>&1)"
     # wireguard-tools is what reads them out; a machine without it is not asked.
-    command -v wg >/dev/null && check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg show sl-a dump | tail -n +2 | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
-        "$peers_before / $(wg show sl-a dump 2>&1 | tail -n +2 | awk '{print $1, $4}')"
+    # The worker that came back holds them once the coordination's netmap is in, a moment after it runs.
+    for _ in $(seq 1 100); do [ "$(wg_dump sl-a "$BIN" a | awk '{print $1, $4}' | sort)" = "$peers_before" ] && break; sleep 0.1; done
+    check "with the peers and allowed addresses the interface had" '[ -n "$peers_before" ] && [ "$(wg_dump sl-a "$BIN" a | awk "{print \$1, \$4}" | sort)" = "$peers_before" ]' \
+        "$peers_before / $(wg_dump sl-a "$BIN" a 2>&1 | awk '{print $1, $4}')"
     touch "$TMPB/go"
     wait "$HELD" 2>/dev/null
     check "a TCP connection open before the worker died carries data after" '[ "$(cat "$TMPB/held.out")" = same ]' "$(cat "$TMPB/held.out")"
