@@ -225,6 +225,8 @@ Three more come with the fleet:
   MS-SMB2 3.3.5.2.7.2 has it; one naming anything but all ones was answered FILE_CLOSED (smbtorture
   smb2.compound_async.getinfo_middle). A rename that waits for a lease break sends no interim STATUS_PENDING, as
   Windows' does: its answer, and the rest of its compound, go once it is made (compound_async.rename_*).
+- SMB: a client's lease break goes out on its oldest connection when its sessions seal too, sealed with a session of
+  that connection; it stayed on the open's (smbtorture smb2.lease.v2_complex1 with encryption).
 - A storage that is stopped lets an SFTP upload and an FTP transfer under way finish (within 1.5 s) before it
   closes their connections. The drain counted neither: an SFTP client between two WRITEs of one file, or with a
   packet half sent, owed nothing, and an FTP control connection is not busy while its data flows. Both were cut, and

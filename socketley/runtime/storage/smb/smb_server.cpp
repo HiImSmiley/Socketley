@@ -5201,17 +5201,40 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
         for (auto& [v, x] : m_opens)
             if (x.leased && x.lease.key == o->lease.key)
                 x.lease.epoch = b.epoch;
-    // A session that seals has everything to its client sealed (MS-SMB2 3.3.4.1.4), with its own key here.
+    // A session that seals has everything to its client sealed (MS-SMB2 3.3.4.1.4). A lease's break goes out on the
+    // client's oldest connection, which acknowledges it for this one (lease_elsewhere), sealed too (smbtorture
+    // smb2.lease.v2_complex1 with encryption): under a session there that seals, the same user's first; with none
+    // there it stays here, under the open's session's key.
     const auto s = m_sessions.find(o->session);
     const bool sealed = s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals);
-    if (sealed)
+    connection* on = o->leased ? lease_channel() : this;
+    uint64_t seal_sid = 0;
+    if (sealed && on != this)
+    {
+        for (const bool same_user : {true, false})
+        {
+            for (const auto& [sid, x] : on->m_sessions)
+                if (x.valid && (x.encrypt || x.client_seals) && (!same_user || x.who.user == s->second.who.user))
+                {
+                    seal_sid = sid;
+                    break;
+                }
+            if (seal_sid)
+                break;
+        }
+        if (!seal_sid)
+            on = this;
+    }
+    if (sealed && on == this)
         msg = seal_out(o->session, s->second.keys.encrypt, s->second.nonce, msg);
+    else if (sealed)
+    {
+        auto& t = on->m_sessions.at(seal_sid);
+        msg = on->seal_out(seal_sid, t.keys.encrypt, t.nonce, msg);
+    }
     std::string out;
     write_frame_length(out, msg.size());
     out += msg;
-    // A lease's break goes out on the client's oldest connection, which acknowledges it for this one (lease_elsewhere);
-    // a sealed one stays here, under its session's key.
-    connection* on = o->leased && !sealed ? lease_channel() : this;
     on->push_any(std::move(out));
 }
 
