@@ -454,6 +454,10 @@ private:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    // A producer's next requests read while the ones before wait for their sync (librdkafka keeps five of up to 1 MiB
+    // in flight), so they go into the sync after it together rather than one a sync.
+    size_t waiting_read_max(const socketley::http::server_conn&) const override { return waiting_read_bytes; }
+    static constexpr size_t waiting_read_bytes = 8u << 20;
 
     socketley::http::conn_server* server_of(const std::shared_ptr<kconn>& c);
     // One request, answered now (true) or later through finish() (false).
