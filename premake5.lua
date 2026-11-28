@@ -2574,7 +2574,10 @@ project "fuzz_quic_endpoint"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
-    links { "ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto" }
+    -- Without QUIC's libraries the target is an empty one (its source says so), so the tree builds either way.
+    if http3 then
+        links { "ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto" }
+    end
 
     fuzz_target_settings()
 
@@ -2592,7 +2595,10 @@ project "fuzz_doq"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
-    links { "ngtcp2" }
+    -- Without QUIC's libraries the target is an empty one (its source says so), so the tree builds either way.
+    if http3 then
+        links { "ngtcp2" }
+    end
 
     fuzz_target_settings()
 

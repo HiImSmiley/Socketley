@@ -674,7 +674,7 @@ struct doq_client::impl
 };
 doq_client::doq_client(event_loop&, io_handler*, answer_fn, std::string) : m(std::make_unique<impl>()) {}
 doq_client::~doq_client() = default;
-bool doq_client::send(uint64_t, const sockaddr_storage&, socklen_t, const std::string&, const uint8_t*, size_t)
+bool doq_client::send(uint64_t, const sockaddr_storage&, socklen_t, const std::string&, const uint8_t*, size_t, bool)
 {
     return false;
 }

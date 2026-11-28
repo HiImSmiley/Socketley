@@ -7,6 +7,9 @@
 // stream is a two-byte length and that many bytes with ID 0; a protocol error ends the connection with code 2 and
 // nothing is read after it.
 #include "fuzz_common.h"
+// Without QUIC's libraries (scripts/build-thirdparty.sh http3) doq.cpp is its stub, with no connection to read
+// streams on: the target builds, and takes every input as read.
+#if SOCKETLEY_HTTP3
 #include "shared/dns/doq.cpp"
 
 #include <cstring>
@@ -104,3 +107,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     (void)answered;
     return 0;
 }
+#else
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t*, size_t) { return 0; }
+#endif   // SOCKETLEY_HTTP3

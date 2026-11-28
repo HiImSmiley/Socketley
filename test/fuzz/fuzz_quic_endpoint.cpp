@@ -7,6 +7,9 @@
 // ring). Properties: no crash, no read past a datagram; the endpoint holds no more connections than it is allowed,
 // none past one client address's share; every connection ID it keeps names a connection it holds.
 #include "fuzz_common.h"
+// Without QUIC's libraries (scripts/build-thirdparty.sh http3) there is no endpoint to read datagrams: the target
+// builds, and takes every input as read.
+#if SOCKETLEY_HTTP3
 #include "shared/net/quic_endpoint.cpp"
 
 #include <openssl/evp.h>
@@ -128,3 +131,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     delete e;
     return 0;
 }
+#else
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t*, size_t) { return 0; }
+#endif   // SOCKETLEY_HTTP3
