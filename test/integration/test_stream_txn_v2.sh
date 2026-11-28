@@ -11,6 +11,10 @@
 #   * a late produce at the old epoch taken into the next transaction (the hanging transaction KIP-890 closes)
 #   * an EndTxn retried after a lost answer fenced instead of answered
 #   * an abort of a transaction that wrote nothing refused, or a commit of nothing taken
+#   * a batch at the raised epoch taken before its sequence 0 (the marker left the producer no batch there), so the
+#     batch 0 refused while the coordinator still marks the last end is refused for ever after (OUT_OF_ORDER, and the
+#     transaction's commit waits until EndTxn times out: Kafka's perf test with transactions at 20,000 records)
+#   * the same after a restart: a marker of a raised epoch read back from the log, the epoch before's batches kept
 #   * offsets of a v5 TxnOffsetCommit left pending at the commit, since no AddOffsetsToTxn named the group
 #   * ApiVersions not finalizing transaction.version 2, or not serving Produce 12 / EndTxn 5 / TxnOffsetCommit 5
 #   * Kafka's Java client (4.4) failing a commit, an abort, an abort of nothing, offsets with a commit, or fencing,
@@ -46,7 +50,7 @@ printf 'allow User:ANONYMOUS all cluster\nallow User:ANONYMOUS all topic:*\nallo
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create t --partitions 1 >/dev/null 2>&1 || bad "a topic is made" ""
 
-tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" "$T/after" 2>&1 <<'PY'
 import struct, sys, time
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
@@ -168,8 +172,11 @@ err, _, _ = end_txn(pid, epoch, False)
 check("a retry that asks the other outcome is refused", err == INVALID_TXN_STATE, err)
 
 # The next transaction at the raised epoch, its sequence from 0; with the consumer's offsets added by the group's
-# coordinator itself (v5), then aborted.
+# coordinator itself (v5), then aborted. A batch past 0 is refused first: the marker left the producer no batch at
+# the raised epoch, so none but 0 follows on.
 epoch = nepoch
+e, _ = retried(produce12, pid, epoch, 1, b"gap")
+check("at the raised epoch a batch past sequence 0 is refused as out of order", e == 45, e)
 e, _ = retried(produce12, pid, epoch, 0, b"three")
 check("the next transaction writes at the raised epoch from sequence 0", e == 0, e)
 oc = retried(txn_offset_commit, pid, epoch, "g1", 7)
@@ -196,6 +203,11 @@ check("an abort of nothing begun is taken and raises the epoch", err == 0 and ne
 epoch = nepoch
 err, _, _ = retried(end_txn, pid, epoch, True)
 check("a commit of nothing begun is refused", err == INVALID_TXN_STATE, err)
+# One more committed, its marker at the raised epoch the partition's last word on the producer before a restart.
+e, _ = retried(produce12, pid, epoch, 0, b"five")
+err, _, nepoch = retried(end_txn, pid, epoch, True)
+check("a last commit before the restart", e == 0 and err == 0, (e, err))
+open(sys.argv[3], "w").write("%d %d\n" % (pid, nepoch))
 print("end")
 PY
 )
@@ -203,6 +215,46 @@ PY
 st=$("$BIN" stats ev 2>&1)
 n=$(sed -n 's/^txn_implicit_adds://p' <<<"$st" | head -1)
 [ "${n:-0}" -ge 3 ] && ok || bad "stats counts the implicit adds" "txn_implicit_adds '$n'"
+
+# The stream started again: the partition's producers read back from its log, the last marker's raised epoch with
+# no batch of its own, so the next transaction begins at sequence 0 there as before the restart. Two records, so the
+# batch is not the last one's of the epoch before (sequence 0 to 0) answered as its duplicate and dropped.
+"$BIN" stop ev >/dev/null 2>&1; "$BIN" start ev >/dev/null 2>&1 || bad "the stream starts again" "$(tail -3 "$SOCKETLEY_DLOG")"
+for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
+tally_to_end < <(timeout 60 python3 -u - "$P" "$HERE" $(cat "$T/after" 2>/dev/null) 2>&1 <<'PY'
+import sys, time
+port, pid, epoch = int(sys.argv[1]), int(sys.argv[3]), int(sys.argv[4]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+c = None
+def produce12(seq):
+    blob = k.batch([(b"k", b"six", []), (b"k", b"seven", [])], producer_id=pid, epoch=epoch, base_seq=seq, attributes=0x10)
+    w = k.W(True)
+    w.string("tv2").i16(-1).i32(10000).count(1).string("t").count(1).i32(0).bytes_(blob).tags().tags().tags()
+    r = c.call(0, 12, w.b, flexible=True)
+    def part():
+        r.i32(); e = r.i16(); r.i64(); r.i64(); r.i64()
+        r.array(lambda: (r.i32(), r.string(), r.tags())); r.string(); r.tags()
+        return e
+    return r.array(lambda: (r.string(), r.array(part), r.tags())[:2])[0][1][0]
+# Asked again while the stream comes up (not leader yet, the coordinator loading, between ends).
+e = None
+for _ in range(100):
+    try:
+        if c is None:
+            c = k.Conn(port)
+        e = produce12(0)
+    except Exception as x:
+        c, e = None, repr(x)
+    if e not in (6, 14, 15, 16, 19, 51) and not isinstance(e, str):
+        break
+    time.sleep(0.2)
+good = e == 0
+print(("ok " if good else "bad ") + "after a restart the raised epoch's next transaction begins at sequence 0"
+      + ("" if good else " -- %s" % (e,)))
+print("end")
+PY
+)
+
 
 # ─── Apache Kafka's Java client (4.4) under transaction.version 2, then 1 ─────
 # Kafka's own transactional producer takes version 2 when the broker finalizes it (its partitions added by Produce

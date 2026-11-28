@@ -1566,7 +1566,12 @@ void stream_run::recover_producer(partition& p, const seglog::batch_view& b)
         if (auto it = p.producers.find(b.producer_id); it != p.producers.end())
         {
             it->second.txn_first = -1;
-            it->second.epoch = std::max(it->second.epoch, b.producer_epoch);
+            // A marker of a raised epoch: the producer begins again at it, its batches of the epoch before not its own.
+            if (b.producer_epoch > it->second.epoch)
+            {
+                it->second.epoch = b.producer_epoch;
+                it->second.recent.clear();
+            }
         }
         return;
     }

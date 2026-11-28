@@ -953,7 +953,9 @@ int16_t stream_run::check_producer(partition& p, const seglog::batch_view& b, pr
             is_dup = true;
             return err::none;
         }
-    if (!e.recent.empty() && b.base_sequence != next_seq(e.recent.back().last_seq))
+    // At its epoch with no batch yet (a marker raised it, KIP-890 part 2), the producer begins at sequence 0, as Kafka's
+    // inSequence(NO_SEQUENCE, first) holds: a later batch taken first would leave the one before it refused for ever.
+    if (e.recent.empty() ? b.base_sequence != 0 : b.base_sequence != next_seq(e.recent.back().last_seq))
         return err::out_of_order_sequence_number;
     return err::none;
 }
